@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::context::ExtensionContext;
+use crate::runtime::{ExecutionScope, InputOutcome, InputRefusal, ModelJobStatus};
 
 /// Why a session lifecycle started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -79,10 +80,13 @@ pub enum EventKind {
     ToolCallEnd,
     SystemPrompt,
     Custom,
+    AgentSettled,
+    ExtensionInputResult,
+    ModelComplete,
 }
 
 impl EventKind {
-    pub const ALL: [EventKind; 12] = [
+    pub const ALL: [EventKind; 15] = [
         EventKind::SessionStart,
         EventKind::SessionShutdown,
         EventKind::AgentStart,
@@ -95,6 +99,9 @@ impl EventKind {
         EventKind::ToolCallEnd,
         EventKind::SystemPrompt,
         EventKind::Custom,
+        EventKind::AgentSettled,
+        EventKind::ExtensionInputResult,
+        EventKind::ModelComplete,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -111,6 +118,9 @@ impl EventKind {
             Self::ToolCallEnd => "tool_call_end",
             Self::SystemPrompt => "system_prompt",
             Self::Custom => "custom",
+            Self::AgentSettled => "agent_settled",
+            Self::ExtensionInputResult => "extension_input_result",
+            Self::ModelComplete => "model_complete",
         }
     }
 
@@ -137,6 +147,10 @@ impl fmt::Display for EventKind {
 pub enum ExtensionEvent {
     SessionStart {
         reason: SessionStartReason,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<ExecutionScope>,
     },
     SessionShutdown {
         reason: SessionShutdownReason,
@@ -174,6 +188,30 @@ pub enum ExtensionEvent {
         name: String,
         payload: Value,
     },
+    AgentSettled {
+        scope: ExecutionScope,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<AgentEndReason>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<LoomError>,
+    },
+    ExtensionInputResult {
+        request_id: String,
+        outcome: InputOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<InputRefusal>,
+    },
+    ModelComplete {
+        job_id: String,
+        purpose: String,
+        status: ModelJobStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<Message>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<LoomError>,
+    },
 }
 
 impl ExtensionEvent {
@@ -191,6 +229,9 @@ impl ExtensionEvent {
             Self::ToolCallEnd { .. } => EventKind::ToolCallEnd,
             Self::SystemPrompt { .. } => EventKind::SystemPrompt,
             Self::Custom { .. } => EventKind::Custom,
+            Self::AgentSettled { .. } => EventKind::AgentSettled,
+            Self::ExtensionInputResult { .. } => EventKind::ExtensionInputResult,
+            Self::ModelComplete { .. } => EventKind::ModelComplete,
         }
     }
 }
@@ -200,4 +241,15 @@ impl ExtensionEvent {
 pub trait EventHandler: Send + Sync {
     async fn handle(&self, event: &ExtensionEvent, ctx: &ExtensionContext)
     -> Result<(), LoomError>;
+
+    /// Scoped variant used by host adapters that know the execution scope.
+    /// The default delegates to [`EventHandler::handle`].
+    async fn handle_scoped(
+        &self,
+        event: &ExtensionEvent,
+        _scope: &ExecutionScope,
+        ctx: &ExtensionContext,
+    ) -> Result<(), LoomError> {
+        self.handle(event, ctx).await
+    }
 }

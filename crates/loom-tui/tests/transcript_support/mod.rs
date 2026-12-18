@@ -27,6 +27,7 @@ pub fn snapshot(messages: Vec<Message>) -> Snapshot {
         history_cursor: None,
         pending_interactions: Vec::new(),
         usage: None,
+        extension_states: Vec::new(),
     }
 }
 

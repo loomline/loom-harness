@@ -143,6 +143,35 @@ pub struct SessionUsageSummary {
     pub cost_usd: Option<f64>,
 }
 
+/// Severity level of an extension-provided session status line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtensionStateLevel {
+    Info,
+    Warning,
+    Error,
+    Success,
+}
+
+/// Display status attached to a replayable extension state value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionStateStatus {
+    pub text: String,
+    pub level: ExtensionStateLevel,
+}
+
+/// Latest folded value of one `(extension, key)` state pair on the active
+/// branch. `revision` is monotonic in active-branch log order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExtensionStateSnapshot {
+    pub extension: String,
+    pub key: String,
+    pub revision: u64,
+    pub value: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<ExtensionStateStatus>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 // Wire schema is fixed by the protocol; boxing the widest variants would
 // change the public shape for consumers constructing events directly.
@@ -246,5 +275,13 @@ pub enum SessionEvent {
         error: LoomError,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn_id: Option<String>,
+    },
+    ExtensionState {
+        extension: String,
+        key: String,
+        revision: u64,
+        value: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<ExtensionStateStatus>,
     },
 }

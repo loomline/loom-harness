@@ -72,6 +72,7 @@ fn snapshot(session_id: &str, name: Option<&str>) -> Snapshot {
         history_cursor: None,
         pending_interactions: Vec::new(),
         usage: None,
+        extension_states: Vec::new(),
     }
 }
 

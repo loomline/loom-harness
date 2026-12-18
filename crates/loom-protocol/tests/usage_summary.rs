@@ -13,6 +13,7 @@ fn snapshot(usage: Option<SessionUsageSummary>) -> Snapshot {
         history_cursor: None,
         pending_interactions: vec![],
         usage,
+        extension_states: vec![],
     }
 }
 

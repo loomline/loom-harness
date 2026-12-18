@@ -777,6 +777,7 @@ impl SessionRuntime {
             history_cursor,
             pending_interactions,
             usage: state.usage.clone(),
+            extension_states: Vec::new(),
         })
     }
 }

@@ -1,8 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
-use loom_core::{ContentBlock, LoomError, Message, Role};
+use loom_core::{ContentBlock, ContextTrust, LoomError, Message, MessageProvenance, Role};
 
-use crate::entry::{EntryId, EntryKind, SessionEntry, SubagentNotificationKind};
+use crate::entry::{
+    EntryId, EntryKind, ExtensionInputVisibility, SessionEntry, SubagentNotificationKind,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Session {
@@ -75,6 +77,37 @@ impl Session {
         let path = self.path(leaf)?;
         project_messages(&path)
     }
+
+    /// Project the client-visible transcript for the current leaf, omitting
+    /// `model_only` extension inputs while keeping compaction rules unchanged.
+    pub fn project_client(&self) -> Result<Vec<Message>, LoomError> {
+        let path = self.current_path()?;
+        project_client_messages(&path)
+    }
+
+    /// Client-visible projection paired with backing entry ids.
+    pub fn project_client_entries(&self) -> Result<Vec<(Option<EntryId>, Message)>, LoomError> {
+        let path = self.current_path()?;
+        client_effective_messages(&path)
+    }
+
+    /// Client-visible projection for an explicit leaf.
+    pub fn project_client_at(&self, leaf: &str) -> Result<Vec<Message>, LoomError> {
+        let path = self.path(leaf)?;
+        project_client_messages(&path)
+    }
+}
+
+/// Whether an entry appears in client-visible history. Only `model_only`
+/// extension inputs are hidden; all other entries retain existing behavior.
+pub fn is_client_visible_entry(entry: &SessionEntry) -> bool {
+    !matches!(
+        &entry.kind,
+        EntryKind::ExtensionInput {
+            visibility: ExtensionInputVisibility::ModelOnly,
+            ..
+        }
+    )
 }
 
 /// Validate path linkage and return entries in root->leaf order.
@@ -156,6 +189,27 @@ pub(crate) fn project_entry(entry: &SessionEntry) -> Option<Message> {
             definition.as_deref(),
             text,
         ))),
+        EntryKind::ExtensionInput {
+            extension,
+            source,
+            message,
+            ..
+        } => {
+            let mut message = message.clone();
+            if message.provenance.is_none() {
+                let source = if source.is_empty() {
+                    format!("extension:{extension}")
+                } else {
+                    source.clone()
+                };
+                message.provenance = Some(MessageProvenance {
+                    source,
+                    trust: ContextTrust::Untrusted,
+                    kind: "extension_input".to_string(),
+                });
+            }
+            Some(message)
+        }
         _ => None,
     }
 }
@@ -288,6 +342,27 @@ pub(crate) fn effective_messages(
 /// Apply message selection + compaction over a root->leaf path.
 pub fn project_messages(path: &[&SessionEntry]) -> Result<Vec<Message>, LoomError> {
     Ok(effective_messages(path)?
+        .into_iter()
+        .map(|(_, message)| message)
+        .collect())
+}
+
+fn client_effective_messages(
+    path: &[&SessionEntry],
+) -> Result<Vec<(Option<EntryId>, Message)>, LoomError> {
+    let hidden: HashSet<&str> = path
+        .iter()
+        .filter(|entry| !is_client_visible_entry(entry))
+        .map(|entry| entry.id.as_str())
+        .collect();
+    Ok(effective_messages(path)?
+        .into_iter()
+        .filter(|(id, _)| id.as_deref().is_none_or(|id| !hidden.contains(id)))
+        .collect())
+}
+
+fn project_client_messages(path: &[&SessionEntry]) -> Result<Vec<Message>, LoomError> {
+    Ok(client_effective_messages(path)?
         .into_iter()
         .map(|(_, message)| message)
         .collect())

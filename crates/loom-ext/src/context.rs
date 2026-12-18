@@ -3,20 +3,72 @@
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use loom_core::{ErrorKind, LoomError};
+use loom_core::{ErrorKind, LoomError, Message};
 use serde_json::Value;
 
 use crate::api::ExtensionId;
-use crate::capability::{CapabilityGrant, SESSION_WRITE, UI_REQUEST};
+use crate::capability::{
+    CapabilityGrant, MODEL_CALL, SESSION_READ, SESSION_WRITE, STATE_WRITE, TURN_REQUEST, UI_REQUEST,
+};
 use crate::event::Generation;
+use crate::runtime::{
+    ExecutionScope, ExtensionReadEntry, ExtensionStateStatus, ModelCompleteRequest, ModelJobSink,
+    RuntimeInputRequest, RuntimeInputSink,
+};
 use crate::ui::{
     ExtensionUiBroker, ExtensionUiHandle, ExtensionUiRequest, ExtensionUiResponse, UiDocument,
 };
 
 /// Host sink for entries appended by extensions. Persistence lives outside
 /// this crate; implementations attach a namespace to the session log.
+///
+/// `append_entry` is the legacy required method. Hosts that support
+/// extension-attributed custom/state entries, scoped reads, and session
+/// message snapshots override the defaulted methods; the defaults either
+/// delegate to `append_entry` or fail closed with a config error.
 pub trait EntrySink: Send + Sync {
     fn append_entry(&self, namespace: &str, data: Value) -> Result<String, LoomError>;
+
+    fn append_extension_entry(
+        &self,
+        _extension: &str,
+        namespace: &str,
+        data: Value,
+    ) -> Result<String, LoomError> {
+        self.append_entry(namespace, data)
+    }
+
+    fn append_state(
+        &self,
+        _extension: &str,
+        _key: &str,
+        _value: Value,
+        _status: Option<ExtensionStateStatus>,
+    ) -> Result<String, LoomError> {
+        Err(LoomError::new(
+            ErrorKind::Config,
+            "extension state entries are not supported by this entry sink",
+        ))
+    }
+
+    fn read_entries(
+        &self,
+        _extension: &str,
+        _namespace: Option<&str>,
+        _after: Option<&str>,
+    ) -> Result<Vec<ExtensionReadEntry>, LoomError> {
+        Err(LoomError::new(
+            ErrorKind::Config,
+            "extension session reads are not supported by this entry sink",
+        ))
+    }
+
+    fn session_messages(&self, _extension: &str) -> Result<Vec<Message>, LoomError> {
+        Err(LoomError::new(
+            ErrorKind::Config,
+            "session message reads are not supported by this entry sink",
+        ))
+    }
 }
 
 /// Builds the stale write error; the message contains the required
@@ -121,6 +173,10 @@ pub struct ExtensionContext {
     clock: Arc<GenerationClock>,
     entry_sink: Option<Arc<dyn EntrySink>>,
     ui_broker: Option<Arc<dyn ExtensionUiBroker>>,
+    input_sink: Option<Arc<dyn RuntimeInputSink>>,
+    model_job_sink: Option<Arc<dyn ModelJobSink>>,
+    config: Option<Value>,
+    scope: Option<ExecutionScope>,
 }
 
 impl ExtensionContext {
@@ -137,6 +193,10 @@ impl ExtensionContext {
             clock,
             entry_sink: None,
             ui_broker: None,
+            input_sink: None,
+            model_job_sink: None,
+            config: None,
+            scope: None,
         }
     }
 
@@ -148,6 +208,34 @@ impl ExtensionContext {
     pub fn with_ui_broker(mut self, broker: Arc<dyn ExtensionUiBroker>) -> Self {
         self.ui_broker = Some(broker);
         self
+    }
+
+    pub fn with_input_sink(mut self, sink: Arc<dyn RuntimeInputSink>) -> Self {
+        self.input_sink = Some(sink);
+        self
+    }
+
+    pub fn with_model_job_sink(mut self, sink: Arc<dyn ModelJobSink>) -> Self {
+        self.model_job_sink = Some(sink);
+        self
+    }
+
+    pub fn with_config(mut self, config: Value) -> Self {
+        self.config = Some(config);
+        self
+    }
+
+    pub fn with_scope(mut self, scope: ExecutionScope) -> Self {
+        self.scope = Some(scope);
+        self
+    }
+
+    /// Clone this context with a replaced execution scope, preserving identity,
+    /// capabilities, generation, sinks, and config.
+    pub fn scoped(&self, scope: ExecutionScope) -> ExtensionContext {
+        let mut context = self.clone();
+        context.scope = Some(scope);
+        context
     }
 
     pub fn extension_id(&self) -> &ExtensionId {
@@ -190,6 +278,55 @@ impl ExtensionContext {
 
     pub fn ui_broker(&self) -> Option<Arc<dyn ExtensionUiBroker>> {
         self.ui_broker.clone()
+    }
+
+    pub fn input_sink(&self) -> Option<Arc<dyn RuntimeInputSink>> {
+        self.input_sink.clone()
+    }
+
+    pub fn model_job_sink(&self) -> Option<Arc<dyn ModelJobSink>> {
+        self.model_job_sink.clone()
+    }
+
+    pub fn config(&self) -> Option<&Value> {
+        self.config.as_ref()
+    }
+
+    pub fn scope(&self) -> Option<&ExecutionScope> {
+        self.scope.as_ref()
+    }
+
+    fn entry_sink_required(&self) -> Result<Arc<dyn EntrySink>, LoomError> {
+        self.entry_sink.clone().ok_or_else(|| {
+            LoomError::new(
+                ErrorKind::Config,
+                format!(
+                    "extension `{}` has no session entry sink",
+                    self.extension_id
+                ),
+            )
+        })
+    }
+
+    fn input_sink_required(&self) -> Result<Arc<dyn RuntimeInputSink>, LoomError> {
+        self.input_sink.clone().ok_or_else(|| {
+            LoomError::new(
+                ErrorKind::Config,
+                format!(
+                    "extension `{}` has no runtime input sink",
+                    self.extension_id
+                ),
+            )
+        })
+    }
+
+    fn model_job_sink_required(&self) -> Result<Arc<dyn ModelJobSink>, LoomError> {
+        self.model_job_sink.clone().ok_or_else(|| {
+            LoomError::new(
+                ErrorKind::Config,
+                format!("extension `{}` has no model job sink", self.extension_id),
+            )
+        })
     }
 
     fn authorize_ui(&self) -> Result<(), LoomError> {
@@ -297,7 +434,88 @@ impl ExtensionContext {
                 ),
             ));
         };
-        sink.append_entry(namespace, data)
+        sink.append_extension_entry(self.extension_id.as_str(), namespace, data)
+    }
+
+    /// Appends a durable extension state entry keyed by `(extension, key)`.
+    /// Fails closed when the extension lacks `state:write`, its generation is
+    /// stale, the key is empty, or no sink is attached.
+    pub fn append_state(
+        &self,
+        key: &str,
+        value: Value,
+        status: Option<ExtensionStateStatus>,
+    ) -> Result<String, LoomError> {
+        self.capabilities.require(STATE_WRITE)?;
+        self.ensure_current()?;
+        if key.is_empty() {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                "state key must not be empty",
+            ));
+        }
+        let sink = self.entry_sink_required()?;
+        sink.append_state(self.extension_id.as_str(), key, value, status)
+    }
+
+    /// Reads the active branch's entries owned by this extension.
+    pub fn read_entries(
+        &self,
+        namespace: Option<&str>,
+        after: Option<&str>,
+    ) -> Result<Vec<ExtensionReadEntry>, LoomError> {
+        self.capabilities.require(SESSION_READ)?;
+        self.ensure_current()?;
+        let sink = self.entry_sink_required()?;
+        sink.read_entries(self.extension_id.as_str(), namespace, after)
+    }
+
+    /// Returns the active branch's projected session messages.
+    pub fn session_messages(&self) -> Result<Vec<Message>, LoomError> {
+        self.capabilities.require(SESSION_READ)?;
+        self.ensure_current()?;
+        let sink = self.entry_sink_required()?;
+        sink.session_messages(self.extension_id.as_str())
+    }
+
+    /// Submits a host-admitted runtime input request. The host stamps the
+    /// source as `extension:<id>` so scripts cannot spoof another extension.
+    pub fn request_input(&self, mut request: RuntimeInputRequest) -> Result<String, LoomError> {
+        self.capabilities.require(TURN_REQUEST)?;
+        self.ensure_current()?;
+        let sink = self.input_sink_required()?;
+        request.source = format!("extension:{}", self.extension_id);
+        sink.request_input(self.extension_id.as_str(), self.generation, request)
+    }
+
+    /// Flushes queued runtime input callbacks. Errors are ignored; hosts call
+    /// this after extension callbacks return.
+    pub fn flush_runtime_inputs(&self) {
+        if let Some(sink) = &self.input_sink {
+            sink.flush();
+        }
+    }
+
+    /// Submits a tool-less auxiliary model completion job.
+    pub fn model_complete(&self, request: ModelCompleteRequest) -> Result<String, LoomError> {
+        self.capabilities.require(MODEL_CALL)?;
+        self.ensure_current()?;
+        if request.purpose.is_empty() {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                "model completion purpose must not be empty",
+            ));
+        }
+        let sink = self.model_job_sink_required()?;
+        sink.submit_model_complete(self.extension_id.as_str(), self.generation, request)
+    }
+
+    /// Cancels a pending auxiliary model job owned by this extension.
+    pub fn cancel_model_job(&self, job_id: &str) -> Result<bool, LoomError> {
+        self.capabilities.require(MODEL_CALL)?;
+        self.ensure_current()?;
+        let sink = self.model_job_sink_required()?;
+        sink.cancel_job(self.extension_id.as_str(), self.generation, job_id)
     }
 }
 
@@ -312,6 +530,10 @@ impl fmt::Debug for ExtensionContext {
             .field("capabilities", &self.capabilities)
             .field("has_entry_sink", &self.entry_sink.is_some())
             .field("has_ui_broker", &self.ui_broker.is_some())
+            .field("has_input_sink", &self.input_sink.is_some())
+            .field("has_model_job_sink", &self.model_job_sink.is_some())
+            .field("has_config", &self.config.is_some())
+            .field("has_scope", &self.scope.is_some())
             .finish()
     }
 }

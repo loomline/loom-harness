@@ -20,6 +20,7 @@ fn state_with_panel() -> AppState {
         history_cursor: None,
         pending_interactions: Vec::new(),
         usage: None,
+        extension_states: Vec::new(),
     };
     let mut state = AppState::from_snapshot(&snapshot, "/work".to_string());
     state.side_panel = Some(SubagentSidePanel {

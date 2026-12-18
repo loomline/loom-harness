@@ -402,7 +402,8 @@ impl Transcript {
             | SessionEvent::TurnStart { .. }
             | SessionEvent::TurnEnd { .. }
             | SessionEvent::InteractionPending { .. }
-            | SessionEvent::InteractionResolved { .. } => false,
+            | SessionEvent::InteractionResolved { .. }
+            | SessionEvent::ExtensionState { .. } => false,
         }
     }
 

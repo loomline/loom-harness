@@ -533,6 +533,7 @@ mod tests {
             history_cursor: None,
             pending_interactions: Vec::new(),
             usage: None,
+            extension_states: Vec::new(),
         };
         let mut state = AppState::from_snapshot(&snapshot, "/work".to_string());
         state.set_vim_settings(VimSettings::enabled(true));

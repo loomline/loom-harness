@@ -298,6 +298,7 @@ fn builtin_manifest(name: &str, capabilities: &[&str]) -> ExtensionManifest {
         description: Some(format!("loom coding-agent built-in `{name}` extension")),
         skills: Vec::new(),
         prompts: Vec::new(),
+        config_schema: None,
     }
 }
 

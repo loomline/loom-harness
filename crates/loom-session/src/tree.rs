@@ -85,6 +85,8 @@ fn entry_kind_name(kind: &EntryKind) -> &'static str {
         EntryKind::PendingInteraction { .. } => "pending_interaction",
         EntryKind::InteractionResolved { .. } => "interaction_resolved",
         EntryKind::SubagentNotification { .. } => "subagent_notification",
+        EntryKind::ExtensionInput { .. } => "extension_input",
+        EntryKind::ExtensionState { .. } => "extension_state",
     }
 }
 
@@ -138,6 +140,20 @@ fn entry_label(entry: &SessionEntry) -> Option<String> {
             kind,
             ..
         } => format!("subagent {}: {child_session_id}", kind.as_str()),
+        EntryKind::ExtensionInput { trigger, .. } => format!("extension input: {trigger}"),
+        EntryKind::ExtensionState {
+            extension,
+            key,
+            status,
+            ..
+        } => match status {
+            Some(status) => format!(
+                "state: {extension}.{key} ({}: {})",
+                status.level.as_str(),
+                status.text
+            ),
+            None => format!("state: {extension}.{key}"),
+        },
     };
     preview(&label)
 }

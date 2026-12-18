@@ -37,6 +37,7 @@ fn test_state() -> AppState {
         history_cursor: None,
         pending_interactions: Vec::new(),
         usage: None,
+        extension_states: Vec::new(),
     };
     AppState::from_snapshot(&snapshot, "/work".to_string())
 }

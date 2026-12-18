@@ -267,6 +267,7 @@ fn loose_script(
         description: None,
         skills: Vec::new(),
         prompts: Vec::new(),
+        config_schema: None,
     };
     manifest
         .validate()

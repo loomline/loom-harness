@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use loom_core::{ArtifactRef, MediaKind, Message, PendingInteraction};
 
-use crate::events::{SessionInfo, SessionUsageSummary};
+use crate::events::{ExtensionStateSnapshot, SessionInfo, SessionUsageSummary};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionIdResult {
@@ -266,6 +266,9 @@ pub struct Snapshot {
     pub pending_interactions: Vec<PendingInteraction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<SessionUsageSummary>,
+    /// Latest extension state per `(extension, key)` on the active branch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extension_states: Vec<ExtensionStateSnapshot>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -53,6 +53,7 @@ pub fn snapshot_with(messages: Vec<SnapshotMessage>) -> Snapshot {
             cache_creation_input_tokens: 5,
             cost_usd: Some(0.0123),
         }),
+        extension_states: Vec::new(),
     }
 }
 

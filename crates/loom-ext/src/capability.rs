@@ -35,11 +35,23 @@ pub const TEMPLATE_REGISTER: &str = "template:register";
 pub const SUBAGENT_REGISTER: &str = "subagent:register";
 /// Capability required to show, update, close, or wait on extension custom UI.
 pub const UI_REQUEST: &str = "ui:request";
+/// Capability required to request host-admitted runtime input turns.
+pub const TURN_REQUEST: &str = "turn:request";
+/// Capability required to read session entries and projected messages.
+pub const SESSION_READ: &str = "session:read";
+/// Capability required to submit or cancel auxiliary model completion jobs.
+pub const MODEL_CALL: &str = "model:call";
+/// Capability required to append durable extension state entries.
+pub const STATE_WRITE: &str = "state:write";
 
 /// Operation tokens the host supports out of the box. They still must be
 /// listed in a manifest's `requires` to enter that extension's grant.
 pub const STANDARD_CAPABILITIES: &[&str] = &[
     SESSION_WRITE,
+    SESSION_READ,
+    STATE_WRITE,
+    TURN_REQUEST,
+    MODEL_CALL,
     EVENT_SUBSCRIBE,
     TOOL_REGISTER,
     COMMAND_REGISTER,

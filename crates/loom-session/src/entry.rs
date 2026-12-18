@@ -35,6 +35,46 @@ impl SubagentNotificationKind {
     }
 }
 
+/// Whether an admitted extension input is shown to the user or only to the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtensionInputVisibility {
+    #[default]
+    User,
+    ModelOnly,
+}
+
+/// Severity of an extension state status line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtensionStateLevel {
+    Info,
+    Warning,
+    Error,
+    Success,
+}
+
+impl ExtensionStateLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Warning => "warning",
+            Self::Error => "error",
+            Self::Success => "success",
+        }
+    }
+}
+
+/// Optional user-visible status attached to an extension state entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionStateStatus {
+    pub text: String,
+    pub level: ExtensionStateLevel,
+}
+
+// JSONL wire enum keeps flat variants matching the log shape; boxing a variant
+// would change the serde/public shape for callers.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EntryKind {
@@ -103,6 +143,25 @@ pub enum EntryKind {
         tool_use_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<Usage>,
+    },
+    /// Host-admitted input from an extension, projected into the model-visible
+    /// transcript with provenance and idempotency metadata.
+    ExtensionInput {
+        extension: String,
+        source: String,
+        trigger: String,
+        #[serde(default)]
+        visibility: ExtensionInputVisibility,
+        idempotency_key: String,
+        message: Message,
+    },
+    /// Replayable extension state folded along the active branch path.
+    ExtensionState {
+        extension: String,
+        key: String,
+        value: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<ExtensionStateStatus>,
     },
 }
 
@@ -247,6 +306,8 @@ impl<'de> Deserialize<'de> for LeafRecord {
     }
 }
 
+// Public parser result shape; boxing `SessionEntry` would change call sites.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum ParsedLine {
     Entry(SessionEntry),

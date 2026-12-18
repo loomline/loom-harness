@@ -20,6 +20,7 @@ fn snapshot(
         history_cursor: None,
         pending_interactions,
         usage: None,
+        extension_states: Vec::new(),
     }
 }
 

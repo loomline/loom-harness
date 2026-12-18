@@ -374,6 +374,7 @@ fn results_roundtrip_and_wire_names() {
             None,
         )],
         usage: None,
+        extension_states: vec![],
     };
     let value = serde_json::to_value(&snapshot).unwrap();
     assert_eq!(value["status"], "running");
@@ -405,6 +406,7 @@ fn results_roundtrip_and_wire_names() {
         history_cursor: None,
         pending_interactions: vec![],
         usage: None,
+        extension_states: vec![],
     };
     let value = serde_json::to_value(&idle).unwrap();
     assert!(value.get("active_turn").is_none());

@@ -6,9 +6,11 @@
 //! required fields, and invalid values are errors.
 
 use std::fmt;
+use std::panic::AssertUnwindSafe;
 
 use loom_core::LoomError;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::capability::CapabilitySet;
 
@@ -37,6 +39,8 @@ pub struct ExtensionManifest {
     pub skills: Vec<String>,
     #[serde(default)]
     pub prompts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_schema: Option<String>,
 }
 
 fn default_entry() -> String {
@@ -57,6 +61,7 @@ struct RawManifest {
     skills: Vec<String>,
     #[serde(default)]
     prompts: Vec<String>,
+    config_schema: Option<String>,
 }
 
 fn manifest_error(message: impl Into<String>) -> LoomError {
@@ -83,6 +88,7 @@ pub fn parse_manifest_toml(source: &str) -> Result<ExtensionManifest, LoomError>
         description: raw.description,
         skills: raw.skills,
         prompts: raw.prompts,
+        config_schema: raw.config_schema,
     };
     manifest.validate()?;
     Ok(manifest)
@@ -113,6 +119,9 @@ impl ExtensionManifest {
         }
         for prompt in &self.prompts {
             validate_relative_path("prompts", prompt)?;
+        }
+        if let Some(config_schema) = &self.config_schema {
+            validate_relative_path("config_schema", config_schema)?;
         }
         Ok(())
     }
@@ -213,6 +222,144 @@ fn validate_sha256(value: &str) -> Result<(), LoomError> {
         )));
     }
     Ok(())
+}
+
+/// Validates a merged, non-`enabled` extension config object against an
+/// optional JSON Schema (draft 2020-12).
+///
+/// Null or empty configs are always valid. Without a schema only the empty
+/// object is accepted, so unknown keys fail closed. Object schemas default
+/// missing `additionalProperties` to `false` recursively, unless the schema
+/// object is a `$ref` or sets `additionalProperties` explicitly.
+pub fn validate_config(schema: Option<&Value>, config: &Value) -> Result<(), LoomError> {
+    if config.is_null() {
+        return Ok(());
+    }
+    let Some(object) = config.as_object() else {
+        return Err(LoomError::config(
+            "invalid extension config: config must be a JSON object",
+        ));
+    };
+    if object.is_empty() {
+        return Ok(());
+    }
+    let Some(schema) = schema else {
+        let keys: Vec<&str> = object.keys().map(String::as_str).collect();
+        return Err(LoomError::config(format!(
+            "invalid extension config: unknown config keys without a config schema: {}",
+            keys.join(", ")
+        )));
+    };
+    if !schema.is_object() {
+        return Err(LoomError::config(
+            "invalid extension config schema: schema must be a JSON object schema",
+        ));
+    }
+    if !schema_declares_object(schema) {
+        return Err(LoomError::config(
+            "invalid extension config schema: schema must describe a JSON object",
+        ));
+    }
+    let closed = close_object_schemas(schema);
+    let compiled =
+        std::panic::catch_unwind(AssertUnwindSafe(|| jsonschema::validator_for(&closed)));
+    let validator = match compiled {
+        Ok(Ok(validator)) => validator,
+        Ok(Err(error)) => {
+            return Err(LoomError::config(format!(
+                "invalid extension config schema: {error}"
+            )));
+        }
+        Err(_) => {
+            return Err(LoomError::config(
+                "invalid extension config schema: validator panicked",
+            ));
+        }
+    };
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| validator.validate(config)));
+    match result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(LoomError::config(format!(
+            "invalid extension config: {error}"
+        ))),
+        Err(_) => Err(LoomError::config(
+            "invalid extension config: validation panicked",
+        )),
+    }
+}
+
+fn schema_declares_object(schema: &Value) -> bool {
+    match schema.get("type") {
+        Some(Value::String(kind)) => kind == "object",
+        Some(Value::Array(kinds)) => kinds.iter().any(|kind| kind.as_str() == Some("object")),
+        _ => false,
+    }
+}
+
+fn is_object_schema_node(map: &Map<String, Value>) -> bool {
+    map.contains_key("properties")
+        || match map.get("type") {
+            Some(Value::String(kind)) => kind == "object",
+            Some(Value::Array(kinds)) => kinds.iter().any(|kind| kind.as_str() == Some("object")),
+            _ => false,
+        }
+}
+
+fn close_object_schemas(schema: &Value) -> Value {
+    match schema {
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (key, child) in map {
+                let child = match key.as_str() {
+                    // Literal instance data, not subschemas.
+                    "default" | "const" | "enum" | "examples" => child.clone(),
+                    "properties" | "$defs" | "definitions" | "patternProperties"
+                    | "dependentSchemas" => match child.as_object() {
+                        Some(entries) => Value::Object(
+                            entries
+                                .iter()
+                                .map(|(name, value)| (name.clone(), close_object_schemas(value)))
+                                .collect(),
+                        ),
+                        None => child.clone(),
+                    },
+                    "dependencies" => match child.as_object() {
+                        Some(entries) => Value::Object(
+                            entries
+                                .iter()
+                                .map(|(name, value)| {
+                                    let value = if value.is_object() {
+                                        close_object_schemas(value)
+                                    } else {
+                                        value.clone()
+                                    };
+                                    (name.clone(), value)
+                                })
+                                .collect(),
+                        ),
+                        None => child.clone(),
+                    },
+                    "items" => match child {
+                        Value::Array(items) => {
+                            Value::Array(items.iter().map(close_object_schemas).collect())
+                        }
+                        _ => close_object_schemas(child),
+                    },
+                    _ => close_object_schemas(child),
+                };
+                out.insert(key.clone(), child);
+            }
+            if !map.contains_key("$ref")
+                && is_object_schema_node(&out)
+                && !out.contains_key("additionalProperties")
+            {
+                out.insert("additionalProperties".to_string(), Value::Bool(false));
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(close_object_schemas).collect()),
+        other => other.clone(),
+    }
 }
 
 /// Lexical relative-path guard used for package-relative file references.

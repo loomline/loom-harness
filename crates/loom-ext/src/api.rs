@@ -17,6 +17,7 @@ use crate::capability::{
 use crate::context::{CommandContext, ExtensionContext};
 use crate::event::{EventHandler, EventKind, Generation, SessionShutdownReason};
 use crate::registry::ExtensionRegistry;
+use crate::settled::SettledHandler;
 
 /// Identifies one extension instance in a registry generation.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -254,6 +255,16 @@ impl<'a> ExtensionApi<'a> {
         Ok(self
             .registry
             .add_event_handler(&self.context, kind, handler))
+    }
+
+    /// Registers an actionable settled-idle handler. Requires
+    /// `event:subscribe` and an active generation.
+    pub fn on_settled(
+        &mut self,
+        handler: Arc<dyn SettledHandler>,
+    ) -> Result<RegistrationHandle, LoomError> {
+        self.authorize(EVENT_SUBSCRIBE)?;
+        Ok(self.registry.add_settled_handler(&self.context, handler))
     }
 
     pub fn register_hook(&mut self, hook: Arc<dyn Hook>) -> Result<RegistrationHandle, LoomError> {

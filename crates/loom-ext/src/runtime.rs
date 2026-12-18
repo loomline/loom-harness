@@ -1,0 +1,218 @@
+//! Runtime contracts for goal-capable extensions: execution scope, host
+//! mediated input requests, auxiliary model jobs, and durable extension state
+//! reads.
+
+use loom_core::{AgentInput, LoomError, Message};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::event::Generation;
+
+/// Whether an execution scope belongs to the root agent or a child subagent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentKind {
+    #[default]
+    Main,
+    Subagent,
+}
+
+/// Summary of in-flight background work relevant to settled-idle decisions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BackgroundWorkSummary {
+    #[serde(default)]
+    pub active: usize,
+    #[serde(default)]
+    pub queued: usize,
+}
+
+/// Identity and runtime context for an extension callback or event. Hosts
+/// build one per session/agent and attach it to extension contexts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionScope {
+    pub session_id: String,
+    pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    #[serde(default)]
+    pub agent_kind: AgentKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
+    #[serde(default)]
+    pub plan_mode: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<String>,
+    #[serde(default)]
+    pub background_work: BackgroundWorkSummary,
+}
+
+/// Scope carried by extension lifecycle events.
+pub type EventScope = ExecutionScope;
+
+/// How the host should admit a runtime input request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputDelivery {
+    StartIfIdle,
+    Steer,
+    Queue,
+}
+
+/// Whether an input is visible to clients and transcripts or only the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputVisibility {
+    #[default]
+    User,
+    ModelOnly,
+}
+
+/// Extension-initiated runtime input. The host owns admission, source
+/// stamping, idempotency, and turn submission.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RuntimeInputRequest {
+    pub source: String,
+    pub trigger: String,
+    pub delivery: InputDelivery,
+    #[serde(default)]
+    pub visibility: InputVisibility,
+    pub idempotency_key: String,
+    pub input: AgentInput,
+}
+
+impl RuntimeInputRequest {
+    pub fn new(
+        trigger: impl Into<String>,
+        delivery: InputDelivery,
+        idempotency_key: impl Into<String>,
+        input: AgentInput,
+    ) -> Self {
+        Self {
+            source: String::new(),
+            trigger: trigger.into(),
+            delivery,
+            visibility: InputVisibility::User,
+            idempotency_key: idempotency_key.into(),
+            input,
+        }
+    }
+
+    pub fn with_visibility(mut self, visibility: InputVisibility) -> Self {
+        self.visibility = visibility;
+        self
+    }
+}
+
+/// Admission result emitted as an extension input result event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputOutcome {
+    Started,
+    Queued,
+    Refused,
+}
+
+/// Stable structured refusal codes for runtime input admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputRefusal {
+    Busy,
+    NoActiveTurn,
+    TurnNotSteerable,
+    PendingUserInput,
+    BackgroundWork,
+    Interrupted,
+    Disabled,
+    ConfigLimit,
+    AdmissionLimit,
+    Duplicate,
+    Cancelled,
+    PlanMode,
+    CapabilityDenied,
+    InvalidInput,
+}
+
+/// Request for a host-owned, tool-less auxiliary model completion.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelCompleteRequest {
+    pub purpose: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<String>,
+    pub messages: Vec<Message>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+}
+
+/// Terminal status of an auxiliary model job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelJobStatus {
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+/// Severity of a replayable extension state status line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtensionStateLevel {
+    Info,
+    Warning,
+    Error,
+    Success,
+}
+
+/// Optional status attached to an extension state entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionStateStatus {
+    pub text: String,
+    pub level: ExtensionStateLevel,
+}
+
+/// Entry returned by extension-scoped session reads.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ExtensionReadEntry {
+    Custom {
+        entry_id: String,
+        namespace: String,
+        data: Value,
+    },
+    State {
+        entry_id: String,
+        key: String,
+        revision: u64,
+        value: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<ExtensionStateStatus>,
+    },
+}
+
+/// Host sink for extension runtime input requests.
+pub trait RuntimeInputSink: Send + Sync {
+    fn request_input(
+        &self,
+        extension_id: &str,
+        generation: Generation,
+        request: RuntimeInputRequest,
+    ) -> Result<String, LoomError>;
+    fn flush(&self) {}
+}
+
+/// Host sink for asynchronous auxiliary model completion jobs.
+pub trait ModelJobSink: Send + Sync {
+    fn submit_model_complete(
+        &self,
+        extension_id: &str,
+        generation: Generation,
+        request: ModelCompleteRequest,
+    ) -> Result<String, LoomError>;
+    fn cancel_job(
+        &self,
+        extension_id: &str,
+        generation: Generation,
+        job_id: &str,
+    ) -> Result<bool, LoomError>;
+}

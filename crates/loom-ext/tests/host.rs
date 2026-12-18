@@ -569,6 +569,13 @@ fn event_kinds_have_snake_case_names_and_serde_tags() {
     assert_eq!(EventKind::ToolCallEnd.as_str(), "tool_call_end");
     assert_eq!(EventKind::SystemPrompt.as_str(), "system_prompt");
     assert_eq!(EventKind::Custom.as_str(), "custom");
+    assert_eq!(EventKind::AgentSettled.as_str(), "agent_settled");
+    assert_eq!(
+        EventKind::ExtensionInputResult.as_str(),
+        "extension_input_result"
+    );
+    assert_eq!(EventKind::ModelComplete.as_str(), "model_complete");
+    assert_eq!(EventKind::ALL.len(), 15);
     for kind in EventKind::ALL {
         assert_eq!(EventKind::parse(kind.as_str()), Some(kind));
         assert_eq!(kind.to_string(), kind.as_str());
@@ -587,7 +594,9 @@ fn event_kinds_have_snake_case_names_and_serde_tags() {
 
     assert_eq!(
         ExtensionEvent::SessionStart {
-            reason: SessionStartReason::Reload
+            reason: SessionStartReason::Reload,
+            session_id: None,
+            scope: None,
         }
         .kind(),
         EventKind::SessionStart

@@ -24,6 +24,7 @@ use crate::api::{
 use crate::context::{ExtensionContext, GenerationClock, stale_generation_error};
 use crate::event::{EventHandler, EventKind, Generation};
 use crate::lock::AsyncMutex;
+use crate::settled::{RegisteredSettledEntry, SettledHandler};
 
 /// Metadata for one loaded extension instance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +91,7 @@ pub(crate) struct RegistrationState {
     templates: Vec<Registration<RegisteredTemplate>>,
     subagents: Vec<Registration<SubagentDefinition>>,
     handlers: Vec<Registration<RegisteredHandlerEntry>>,
+    settled: Vec<Registration<RegisteredSettledEntry>>,
 }
 
 #[derive(Clone)]
@@ -213,7 +215,8 @@ impl ExtensionRegistry {
             || remove_by_id(&mut state.skills, &handle)
             || remove_by_id(&mut state.templates, &handle)
             || remove_by_id(&mut state.subagents, &handle)
-            || remove_by_id(&mut state.handlers, &handle);
+            || remove_by_id(&mut state.handlers, &handle)
+            || remove_by_id(&mut state.settled, &handle);
         if removed {
             Ok(())
         } else {
@@ -248,6 +251,7 @@ impl ExtensionRegistry {
             templates: active_values(state.templates),
             subagents: active_values(state.subagents),
             handlers: active_values(state.handlers),
+            settled: active_values(state.settled),
             errors: self.errors,
         }
     }
@@ -290,6 +294,25 @@ impl ExtensionRegistry {
             context: context.clone(),
         };
         self.registrations.handlers.push(Registration {
+            id: handle.id,
+            extension_id: handle.extension_id.clone(),
+            active: true,
+            value,
+        });
+        handle
+    }
+
+    pub(crate) fn add_settled_handler(
+        &mut self,
+        context: &ExtensionContext,
+        handler: Arc<dyn SettledHandler>,
+    ) -> RegistrationHandle {
+        let handle = allocate(&mut self.registrations, context);
+        let value = RegisteredSettledEntry {
+            handler,
+            context: context.clone(),
+        };
+        self.registrations.settled.push(Registration {
             id: handle.id,
             extension_id: handle.extension_id.clone(),
             active: true,
@@ -465,6 +488,7 @@ pub struct ExtensionSnapshot {
     pub(crate) templates: Vec<RegisteredTemplate>,
     pub(crate) subagents: Vec<SubagentDefinition>,
     pub(crate) handlers: Vec<RegisteredHandlerEntry>,
+    pub(crate) settled: Vec<RegisteredSettledEntry>,
     pub(crate) errors: Vec<ExtensionError>,
 }
 
@@ -494,6 +518,7 @@ impl ExtensionSnapshot {
             templates: Vec::new(),
             subagents: Vec::new(),
             handlers: Vec::new(),
+            settled: Vec::new(),
             errors: Vec::new(),
         }
     }
@@ -599,6 +624,15 @@ impl ExtensionSnapshot {
             .collect()
     }
 
+    /// Settled-idle handlers in registration order, paired with the context
+    /// of the extension that registered them.
+    pub fn settled_handlers(&self) -> Vec<(Arc<dyn SettledHandler>, ExtensionContext)> {
+        self.settled
+            .iter()
+            .map(|entry| (Arc::clone(&entry.handler), entry.context.clone()))
+            .collect()
+    }
+
     /// Composes core's hook registry in registration order. First
     /// non-`Continue` decision wins there, matching core hook semantics.
     pub fn hook_registry(&self) -> HookRegistry {
@@ -645,6 +679,7 @@ impl fmt::Debug for ExtensionSnapshot {
             .field("templates", &self.templates.len())
             .field("subagents", &self.subagents.len())
             .field("handlers", &self.handlers.len())
+            .field("settled", &self.settled.len())
             .field("errors", &self.errors.len())
             .finish()
     }

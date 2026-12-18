@@ -21,6 +21,7 @@ version = "1.2.3"
     assert_eq!(manifest.description, None);
     assert!(manifest.skills.is_empty());
     assert!(manifest.prompts.is_empty());
+    assert_eq!(manifest.config_schema, None);
 }
 
 #[test]
@@ -278,6 +279,7 @@ fn check_api_version_defaults_and_failures() {
         description: None,
         skills: Vec::new(),
         prompts: Vec::new(),
+        config_schema: None,
     };
     manifest.check_api_version(EXTENSION_API_VERSION).unwrap();
     let error = manifest

@@ -61,6 +61,8 @@ mod host;
 mod lock;
 mod manifest;
 mod registry;
+mod runtime;
+mod settled;
 mod ui;
 
 pub use api::{
@@ -69,24 +71,33 @@ pub use api::{
 };
 pub use capability::{
     COMMAND_REGISTER, CapabilityGrant, CapabilitySet, EVENT_SUBSCRIBE, HOOK_REGISTER,
-    HostCapabilities, MIDDLEWARE_REGISTER, PROVIDER_REGISTER, RESOURCE_REGISTER, SESSION_WRITE,
-    SKILL_REGISTER, STANDARD_CAPABILITIES, SUBAGENT_REGISTER, TEMPLATE_REGISTER, TOOL_REGISTER,
-    UI_REQUEST, validate_capability_token,
+    HostCapabilities, MIDDLEWARE_REGISTER, MODEL_CALL, PROVIDER_REGISTER, RESOURCE_REGISTER,
+    SESSION_READ, SESSION_WRITE, SKILL_REGISTER, STANDARD_CAPABILITIES, STATE_WRITE,
+    SUBAGENT_REGISTER, TEMPLATE_REGISTER, TOOL_REGISTER, TURN_REQUEST, UI_REQUEST,
+    validate_capability_token,
 };
 pub use context::{CommandContext, EntrySink, ExtensionContext, GenerationClock};
 pub use event::{
     EventHandler, EventKind, ExtensionEvent, Generation, SessionShutdownReason, SessionStartReason,
 };
 pub use host::{
-    ExtensionBuilder, ExtensionHost, GenerationHost, dispatch_event, notify_event,
-    run_session_shutdown, run_session_start,
+    ExtensionBuilder, ExtensionHost, GenerationHost, dispatch_event, dispatch_event_with_scope,
+    notify_event, notify_event_with_scope, run_session_shutdown, run_session_start,
 };
 pub use manifest::{
     ApiVersionRange, DEFAULT_ENTRY, EXTENSION_API_VERSION, ExtensionManifest, parse_manifest_toml,
+    validate_config,
 };
 pub use registry::{
     ExtensionError, ExtensionInfo, ExtensionRegistry, ExtensionSet, ExtensionSnapshot,
 };
+pub use runtime::{
+    AgentKind, BackgroundWorkSummary, EventScope, ExecutionScope, ExtensionReadEntry,
+    ExtensionStateLevel, ExtensionStateStatus, InputDelivery, InputOutcome, InputRefusal,
+    InputVisibility, ModelCompleteRequest, ModelJobSink, ModelJobStatus, RuntimeInputRequest,
+    RuntimeInputSink,
+};
+pub use settled::{SettledHandler, SettledRequest, collect_settled_requests};
 pub use ui::{
     ExtensionUiAction, ExtensionUiBroker, ExtensionUiHandle, ExtensionUiRequest,
     ExtensionUiResponse, UiDocument, UiListItem, UiNode,

@@ -7,10 +7,12 @@
 //! swaps it in. Contexts and registration handles from older generations fail
 //! writes with `stale extension generation`.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, RwLock};
 
 use loom_core::{ErrorKind, LoomError};
+use serde_json::Value;
 
 use crate::api::{Extension, ExtensionApi, ExtensionId};
 use crate::capability::{CapabilityGrant, HostCapabilities};
@@ -18,6 +20,7 @@ use crate::context::{EntrySink, ExtensionContext, GenerationClock};
 use crate::event::{ExtensionEvent, Generation, SessionShutdownReason, SessionStartReason};
 use crate::manifest::{EXTENSION_API_VERSION, ExtensionManifest};
 use crate::registry::{ExtensionError, ExtensionInfo, ExtensionRegistry, ExtensionSnapshot};
+use crate::runtime::{ExecutionScope, ModelJobSink, RuntimeInputSink};
 use crate::ui::ExtensionUiBroker;
 
 /// Owns the current published [`ExtensionSnapshot`] and its generation clock.
@@ -29,6 +32,9 @@ pub struct ExtensionHost {
     host_capabilities: RwLock<HostCapabilities>,
     entry_sink: Option<Arc<dyn EntrySink>>,
     ui_broker: Option<Arc<dyn ExtensionUiBroker>>,
+    input_sink: Option<Arc<dyn RuntimeInputSink>>,
+    model_job_sink: Option<Arc<dyn ModelJobSink>>,
+    extension_configs: BTreeMap<String, Value>,
 }
 
 /// Alternative name for [`ExtensionHost`] emphasizing generation ownership.
@@ -48,6 +54,9 @@ impl ExtensionHost {
             host_capabilities: RwLock::new(host_capabilities),
             entry_sink: None,
             ui_broker: None,
+            input_sink: None,
+            model_job_sink: None,
+            extension_configs: BTreeMap::new(),
         }
     }
 
@@ -58,6 +67,23 @@ impl ExtensionHost {
 
     pub fn with_ui_broker(mut self, broker: Arc<dyn ExtensionUiBroker>) -> Self {
         self.ui_broker = Some(broker);
+        self
+    }
+
+    pub fn with_input_sink(mut self, sink: Arc<dyn RuntimeInputSink>) -> Self {
+        self.input_sink = Some(sink);
+        self
+    }
+
+    pub fn with_model_job_sink(mut self, sink: Arc<dyn ModelJobSink>) -> Self {
+        self.model_job_sink = Some(sink);
+        self
+    }
+
+    /// Merged non-`enabled` extension configs keyed by manifest name (or
+    /// extension id as a fallback). Attached to each extension context.
+    pub fn with_extension_configs(mut self, configs: BTreeMap<String, Value>) -> Self {
+        self.extension_configs = configs;
         self
     }
 
@@ -85,6 +111,18 @@ impl ExtensionHost {
 
     pub fn ui_broker(&self) -> Option<Arc<dyn ExtensionUiBroker>> {
         self.ui_broker.clone()
+    }
+
+    pub fn input_sink(&self) -> Option<Arc<dyn RuntimeInputSink>> {
+        self.input_sink.clone()
+    }
+
+    pub fn model_job_sink(&self) -> Option<Arc<dyn ModelJobSink>> {
+        self.model_job_sink.clone()
+    }
+
+    pub fn extension_configs(&self) -> BTreeMap<String, Value> {
+        self.extension_configs.clone()
     }
 
     /// Currently published snapshot. Clones the `Arc`; old snapshots remain
@@ -117,6 +155,7 @@ impl ExtensionHost {
             host: self,
             generation,
             registry: Some(ExtensionRegistry::new(Arc::clone(&self.clock))),
+            scope: None,
             handed_off: false,
         }
     }
@@ -146,6 +185,9 @@ impl fmt::Debug for ExtensionHost {
             .field("host_capabilities", &self.host_capabilities())
             .field("has_entry_sink", &self.entry_sink.is_some())
             .field("has_ui_broker", &self.ui_broker.is_some())
+            .field("has_input_sink", &self.input_sink.is_some())
+            .field("has_model_job_sink", &self.model_job_sink.is_some())
+            .field("extension_configs", &self.extension_configs.len())
             .finish()
     }
 }
@@ -155,6 +197,7 @@ pub struct ExtensionBuilder<'a> {
     host: &'a ExtensionHost,
     generation: Generation,
     registry: Option<ExtensionRegistry>,
+    scope: Option<ExecutionScope>,
     handed_off: bool,
 }
 
@@ -165,6 +208,11 @@ impl<'a> ExtensionBuilder<'a> {
 
     pub fn host_capabilities(&self) -> HostCapabilities {
         self.host.host_capabilities()
+    }
+
+    /// Sets the execution scope attached to contexts built in this generation.
+    pub fn set_scope(&mut self, scope: Option<ExecutionScope>) {
+        self.scope = scope;
     }
 
     fn registry_ref(&self) -> &ExtensionRegistry {
@@ -220,6 +268,27 @@ impl<'a> ExtensionBuilder<'a> {
         };
         let context = match &self.host.ui_broker {
             Some(broker) => context.with_ui_broker(Arc::clone(broker)),
+            None => context,
+        };
+        let context = match &self.host.input_sink {
+            Some(sink) => context.with_input_sink(Arc::clone(sink)),
+            None => context,
+        };
+        let context = match &self.host.model_job_sink {
+            Some(sink) => context.with_model_job_sink(Arc::clone(sink)),
+            None => context,
+        };
+        let config = self
+            .host
+            .extension_configs
+            .get(&manifest.name)
+            .or_else(|| self.host.extension_configs.get(id.as_str()));
+        let context = match config {
+            Some(config) => context.with_config(config.clone()),
+            None => context,
+        };
+        let context = match &self.scope {
+            Some(scope) => context.with_scope(scope.clone()),
             None => context,
         };
         let info = ExtensionInfo {
@@ -375,6 +444,46 @@ pub async fn notify_event(
     Ok(())
 }
 
+/// Strict scoped dispatch: calls matching handlers' `handle_scoped` in
+/// registration order and stops at the first error.
+pub async fn dispatch_event_with_scope(
+    snapshot: &ExtensionSnapshot,
+    event: &ExtensionEvent,
+    scope: &ExecutionScope,
+) -> Result<(), LoomError> {
+    for entry in snapshot.handlers_matching(event.kind()) {
+        entry
+            .handler
+            .handle_scoped(event, scope, &entry.context)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Scoped notification dispatch: calls matching handlers' `handle_scoped` in
+/// registration order, logging and swallowing errors so every handler runs.
+pub async fn notify_event_with_scope(
+    snapshot: &ExtensionSnapshot,
+    event: &ExtensionEvent,
+    scope: &ExecutionScope,
+) -> Result<(), LoomError> {
+    for entry in snapshot.handlers_matching(event.kind()) {
+        if let Err(error) = entry
+            .handler
+            .handle_scoped(event, scope, &entry.context)
+            .await
+        {
+            tracing::warn!(
+                extension = %entry.context.extension_id(),
+                event = event.kind().as_str(),
+                error = %error,
+                "extension event handler failed"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Runs `Extension::session_start` for each loaded extension in load order,
 /// then notifies `session_start` event handlers. Callback and handler errors
 /// are logged and swallowed.
@@ -394,7 +503,15 @@ pub async fn run_session_start(
             }
         }
     }
-    notify_event(snapshot, &ExtensionEvent::SessionStart { reason }).await
+    notify_event(
+        snapshot,
+        &ExtensionEvent::SessionStart {
+            reason,
+            session_id: None,
+            scope: None,
+        },
+    )
+    .await
 }
 
 /// Runs `Extension::session_shutdown` for each loaded extension in load order,
@@ -426,6 +543,22 @@ impl ExtensionSnapshot {
 
     pub async fn notify_event(&self, event: &ExtensionEvent) -> Result<(), LoomError> {
         notify_event(self, event).await
+    }
+
+    pub async fn dispatch_event_with_scope(
+        &self,
+        event: &ExtensionEvent,
+        scope: &ExecutionScope,
+    ) -> Result<(), LoomError> {
+        dispatch_event_with_scope(self, event, scope).await
+    }
+
+    pub async fn notify_event_with_scope(
+        &self,
+        event: &ExtensionEvent,
+        scope: &ExecutionScope,
+    ) -> Result<(), LoomError> {
+        notify_event_with_scope(self, event, scope).await
     }
 
     pub async fn run_session_start(&self, reason: SessionStartReason) -> Result<(), LoomError> {
