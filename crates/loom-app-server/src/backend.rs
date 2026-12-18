@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use async_trait::async_trait;
 use loom_core::{
@@ -6,7 +7,7 @@ use loom_core::{
     PendingInteraction, PermissionBroker, PermissionRequest, UserInputBroker,
 };
 use loom_protocol::results::{CommandInfo, ExtensionInfo, ModelSummary};
-use loom_protocol::{ContextUsage, SessionInfo, SessionUsageSummary};
+use loom_protocol::{ContextUsage, ExtensionStateSnapshot, SessionInfo, SessionUsageSummary};
 use loom_session::SessionStore;
 
 use crate::extension_ui::ExtensionUiBroker;
@@ -61,6 +62,9 @@ pub struct WakeInput {
     /// True when the backend reserved an advisory wake slot for this input;
     /// the runtime promotes only inputs carrying a reservation.
     pub reserved_slot: bool,
+    /// True when the input must join the runtime queue instead of steering
+    /// the active turn (host `delivery = "queue"` admission).
+    pub queue_only: bool,
 }
 
 impl WakeInput {
@@ -70,21 +74,30 @@ impl WakeInput {
             input,
             entry_backed: false,
             reserved_slot: true,
+            queue_only: false,
         }
     }
 
-    /// Wake input already represented by a persisted notification entry and
-    /// owning a reserved wake slot.
+    /// Wake input already represented by a persisted entry and owning a
+    /// reserved wake slot.
     pub fn entry_backed(input: AgentInput) -> Self {
         Self {
             input,
             entry_backed: true,
             reserved_slot: true,
+            queue_only: false,
         }
     }
 
     pub fn with_reserved_slot(mut self, reserved_slot: bool) -> Self {
         self.reserved_slot = reserved_slot;
+        self
+    }
+
+    /// Marks the input as queue-only so it is never steered into an active
+    /// turn; it runs as an ordered follow-up instead.
+    pub fn queue_only(mut self) -> Self {
+        self.queue_only = true;
         self
     }
 }
@@ -144,6 +157,25 @@ pub trait SessionBackend: Send {
     fn take_wake_inputs(&mut self) -> Vec<WakeInput> {
         Vec::new()
     }
+
+    /// Receives the runtime's shared flag reporting whether queued user input
+    /// (follow-ups or pending steers) is waiting. Backends use it when gating
+    /// extension-initiated input admission.
+    fn set_user_input_pending_flag(&mut self, _flag: Arc<AtomicBool>) {}
+
+    /// Drains extension state changes appended since the previous call so the
+    /// runtime can emit replayable `extension_state` events in seq order.
+    fn take_extension_state_updates(&mut self) -> Vec<ExtensionStateSnapshot> {
+        Vec::new()
+    }
+
+    /// Called when the runtime becomes truly idle: no active turn, no queued
+    /// follow-up, not compacting, and not closed. Backends dispatch extension
+    /// `agent_settled` handlers here and may admit wake inputs through
+    /// [`Self::take_wake_inputs`].
+    async fn notify_settled(&mut self, _reason: Option<AgentEndReason>, _error: Option<LoomError>) {
+    }
+
     fn steering_handle(&self) -> Box<dyn SteerSink>;
 
     // The explicit `for<'a>` binder is required: `async_trait` hoists elided

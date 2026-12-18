@@ -72,6 +72,9 @@ pub struct RuntimeShared {
     /// connection so `session/history` can report a child's forwarded-event
     /// cursor consistently across runtimes.
     child_event_seqs: Arc<std::sync::Mutex<HashMap<String, u64>>>,
+    /// True while queued user input (follow-ups or not-yet-installed steers)
+    /// is waiting. Shared with the backend for extension input admission.
+    pub user_input_pending: Arc<AtomicBool>,
 }
 
 /// A synthesized user message awaiting persistence in the session store.
@@ -87,10 +90,23 @@ pub struct PendingUserMessage {
     pub entry_backed: bool,
 }
 
+/// Compares two transcript messages for pending-message reconciliation
+/// ignoring provenance, which the session projection stamps onto extension
+/// inputs after the synthetic client message was emitted.
+pub(crate) fn messages_match(left: &Message, right: &Message) -> bool {
+    left.role == right.role
+        && left.content == right.content
+        && left.stop_reason == right.stop_reason
+        && left.usage == right.usage
+        && left.provider == right.provider
+        && left.model == right.model
+}
+
 /// Drops pending synthetic user messages that are now present in the store
 /// projection, matching by per-message occurrence counts so identical
 /// duplicate prompts stay distinct from copies persisted earlier. Entry-backed
-/// messages match one-to-one against notification-projected messages.
+/// messages match one-to-one against persisted entry-projected messages
+/// (subagent notifications and extension inputs).
 pub fn reconcile_pending_user_messages(
     pending: Vec<PendingUserMessage>,
     store_messages: &[Message],
@@ -103,17 +119,17 @@ pub fn reconcile_pending_user_messages(
         if entry.entry_backed {
             let notification_count = notification_messages
                 .iter()
-                .filter(|candidate| **candidate == entry.message)
+                .filter(|candidate| messages_match(candidate, &entry.message))
                 .count();
             let already_matched = matched_notifications
                 .iter()
-                .find(|(message, _)| *message == entry.message)
+                .find(|(message, _)| messages_match(message, &entry.message))
                 .map(|(_, count)| *count)
                 .unwrap_or(0);
             if notification_count > already_matched {
                 match matched_notifications
                     .iter_mut()
-                    .find(|(message, _)| *message == entry.message)
+                    .find(|(message, _)| messages_match(message, &entry.message))
                 {
                     Some((_, count)) => *count += 1,
                     None => matched_notifications.push((entry.message.clone(), 1)),
@@ -125,17 +141,17 @@ pub fn reconcile_pending_user_messages(
         }
         let store_count = store_messages
             .iter()
-            .filter(|candidate| **candidate == entry.message)
+            .filter(|candidate| messages_match(candidate, &entry.message))
             .count();
         let already_matched = matched
             .iter()
-            .find(|(message, _)| *message == entry.message)
+            .find(|(message, _)| messages_match(message, &entry.message))
             .map(|(_, count)| *count)
             .unwrap_or(0);
         if store_count > entry.persisted_before.saturating_add(already_matched) {
             match matched
                 .iter_mut()
-                .find(|(message, _)| *message == entry.message)
+                .find(|(message, _)| messages_match(message, &entry.message))
             {
                 Some((_, count)) => *count += 1,
                 None => matched.push((entry.message.clone(), 1)),
@@ -238,15 +254,21 @@ pub(crate) fn projected_store_messages(shared: &RuntimeShared) -> Option<Vec<Mes
         .store
         .load(&shared.session_id)
         .ok()
-        .and_then(|session| session.project().ok())
+        .and_then(|session| session.project_client().ok())
 }
 
-/// Notification-framed messages currently in the store projection, matched
-/// one-to-one with entry-backed pending wake inputs.
+/// Persisted entry-projected messages (subagent notifications and extension
+/// inputs) matched one-to-one with entry-backed pending wake inputs.
 pub(crate) fn notification_messages(messages: &[Message]) -> Vec<Message> {
     messages
         .iter()
-        .filter(|message| loom_session::is_subagent_notification_message(message))
+        .filter(|message| {
+            loom_session::is_subagent_notification_message(message)
+                || message
+                    .provenance
+                    .as_ref()
+                    .is_some_and(|provenance| provenance.kind == "extension_input")
+        })
         .cloned()
         .collect()
 }
@@ -478,7 +500,20 @@ impl RuntimeShared {
             deleting: AtomicBool::new(false),
             unsubscribed: AtomicBool::new(false),
             child_event_seqs: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            user_input_pending: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Updates the shared pending-user-input flag from the current runtime
+    /// state. Callers hold the state lock after mutating `follow_ups`,
+    /// `pending_steers`, or `active`.
+    pub fn sync_user_input_pending(&self, state: &RuntimeState) {
+        let pending = !state.follow_ups.is_empty()
+            || state
+                .active
+                .as_ref()
+                .is_some_and(|active| !active.pending_steers.is_empty());
+        self.user_input_pending.store(pending, Ordering::SeqCst);
     }
 
     /// Assigns the next `seq`, records the event in the bounded journal (and
@@ -725,7 +760,7 @@ impl SessionRuntime {
     /// lock so the snapshot is consistent with journal/seq.
     pub fn snapshot_locked(&self, state: &mut RuntimeState) -> Result<Snapshot, LoomError> {
         let session = self.shared.store.load(&self.shared.session_id)?;
-        let mut entries = session.project_entries()?;
+        let mut entries = session.project_client_entries()?;
         let store_messages: Vec<Message> =
             entries.iter().map(|(_, message)| message.clone()).collect();
         // A synthesized user message_end may have advanced seq before the
@@ -759,6 +794,7 @@ impl SessionRuntime {
             });
         }
         let pending_interactions = loom_session::pending_interactions(&session)?;
+        let extension_states = extension_state_snapshots(&session)?;
         Ok(Snapshot {
             session_id: self.shared.session_id.clone(),
             log_epoch: state.log_epoch,
@@ -777,8 +813,64 @@ impl SessionRuntime {
             history_cursor,
             pending_interactions,
             usage: state.usage.clone(),
-            extension_states: Vec::new(),
+            extension_states,
         })
+    }
+}
+
+fn extension_state_snapshots(
+    session: &Session,
+) -> Result<Vec<loom_protocol::ExtensionStateSnapshot>, LoomError> {
+    Ok(loom_session::extension_states(session)?
+        .into_iter()
+        .map(|state| loom_protocol::ExtensionStateSnapshot {
+            extension: state.extension,
+            key: state.key,
+            revision: state.revision,
+            value: state.value,
+            status: state
+                .status
+                .map(|status| loom_protocol::ExtensionStateStatus {
+                    text: status.text,
+                    level: match status.level {
+                        loom_session::ExtensionStateLevel::Info => {
+                            loom_protocol::ExtensionStateLevel::Info
+                        }
+                        loom_session::ExtensionStateLevel::Warning => {
+                            loom_protocol::ExtensionStateLevel::Warning
+                        }
+                        loom_session::ExtensionStateLevel::Error => {
+                            loom_protocol::ExtensionStateLevel::Error
+                        }
+                        loom_session::ExtensionStateLevel::Success => {
+                            loom_protocol::ExtensionStateLevel::Success
+                        }
+                    },
+                }),
+        })
+        .collect())
+}
+
+/// Emits backend extension state updates as replayable events while the
+/// caller holds the runtime state lock, preserving seq order.
+pub(crate) async fn emit_extension_state_updates_locked(
+    shared: &Arc<RuntimeShared>,
+    state: &mut RuntimeState,
+    updates: Vec<loom_protocol::ExtensionStateSnapshot>,
+) {
+    for update in updates {
+        shared
+            .emit_locked(
+                state,
+                SessionEvent::ExtensionState {
+                    extension: update.extension,
+                    key: update.key,
+                    revision: update.revision,
+                    value: update.value,
+                    status: update.status,
+                },
+            )
+            .await;
     }
 }
 

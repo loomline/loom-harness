@@ -1,6 +1,7 @@
 //! Host implementation for delegating bounded work to fresh child sessions.
 
 mod background;
+mod background_tracker;
 mod child;
 mod derive;
 mod notifications;
@@ -71,6 +72,14 @@ pub struct SubagentContext {
     /// Names of active tools owned by the built-in layer. Extension and MCP
     /// tools are excluded, even when they replace a built-in tool name.
     pub builtin_tool_names: HashSet<String>,
+    /// Extension-provided hooks separate from inherited built-in hooks so a
+    /// child derivation can replace them with child-scoped adapters.
+    #[cfg(feature = "scripting")]
+    pub extension_hooks: HookRegistry,
+    /// Loaded scripting extensions, if any, for deriving scoped child tools,
+    /// hooks, and middlewares.
+    #[cfg(feature = "scripting")]
+    pub extension_set: Option<Arc<loom_script::ExtensionSet>>,
 }
 
 impl SubagentContext {
@@ -82,6 +91,10 @@ impl SubagentContext {
             hooks.add(context_hook.clone());
         }
         for hook in self.hooks.hooks() {
+            hooks.add(hook.clone());
+        }
+        #[cfg(feature = "scripting")]
+        for hook in self.extension_hooks.hooks() {
             hooks.add(hook.clone());
         }
         hooks
@@ -120,6 +133,7 @@ pub(crate) struct HostInner {
     pub(crate) registry: StdMutex<SubagentRegistry>,
     pub(crate) steers: StdMutex<HashMap<String, SteerHandle>>,
     extension_source_fingerprint: StdMutex<Option<u64>>,
+    pub(crate) background: background_tracker::BackgroundTracker,
 }
 
 pub(crate) struct HostContexts {
@@ -205,6 +219,7 @@ impl SubagentHost {
                 registry: StdMutex::new(registry),
                 steers: StdMutex::new(HashMap::new()),
                 extension_source_fingerprint: StdMutex::new(extension_source_fingerprint),
+                background: background_tracker::BackgroundTracker::default(),
             }),
         })
     }
@@ -429,6 +444,7 @@ impl SubagentHost {
     /// Cancel all running background children and refuse future background
     /// launches or sends on this host's runtime.
     pub fn shutdown(&self) {
+        self.clear_background();
         self.inner.runtime.shutdown();
     }
 
@@ -524,6 +540,10 @@ mod tests {
             budget: None,
             extension_definitions: Vec::new(),
             builtin_tool_names: Default::default(),
+            #[cfg(feature = "scripting")]
+            extension_hooks: loom_core::HookRegistry::new(),
+            #[cfg(feature = "scripting")]
+            extension_set: None,
         };
         let host = SubagentHost::new(context).unwrap();
         (host, root.id, store)

@@ -25,10 +25,13 @@ use crate::artifacts::FileBlobStore;
 use crate::builtins::{BuiltinInputs, BuiltinSet, McpBuiltin, build_builtins};
 use crate::config::{self, Config, ResolvedModel};
 use crate::cost::{CostReport, cost_report_for};
+use crate::extension_runtime::ExtensionRuntime;
 use crate::extension_ui::{ExtensionUiSlot, extension_ui_slot};
+#[cfg(feature = "scripting")]
+use crate::extensions::extension_only_hooks;
 use crate::extensions::{
     Extensions, extension_hooks, extension_middlewares, extension_subagents, extension_tools,
-    load_session_extensions, select_provider_lua,
+    initial_main_scope, load_session_extensions, select_provider_lua,
 };
 use crate::mcp::{McpManager, McpServerStatus};
 use crate::permission::{CodingPermissionSnapshot, PlanModeState};
@@ -47,6 +50,7 @@ pub use crate::prompt::{build_system_prompt, build_system_prompt_sections};
 pub use crate::session_build::{SESSIONS_SUBDIR, SteerHandle, config_dir, sessions_dir};
 
 mod lifecycle;
+mod runtime;
 mod turn;
 
 pub struct CodingSession {
@@ -89,6 +93,7 @@ pub struct CodingSession {
     prompt_capture: PromptCapture,
     activated_groups: Vec<String>,
     budget: Option<Arc<RolloutBudget>>,
+    extension_runtime: ExtensionRuntime,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -296,13 +301,28 @@ impl CodingSession {
         )?));
         let mcp_dirty = Arc::new(AtomicBool::new(false));
         let plan = PlanModeState::new(&workspace, &session_id);
+        let extension_runtime = ExtensionRuntime::new(
+            store.clone(),
+            session_id_shared.clone(),
+            config.extension_runtime.clone(),
+        );
+        extension_runtime.set_configs(config.extensions.clone());
+        let main_scope = initial_main_scope(
+            &session_id,
+            &resolved.model,
+            &permission_mode,
+            plan.is_active(),
+            &extension_runtime.last_trigger(),
+        );
         let loaded = load_session_extensions(
             &workspace,
             &config,
             store.clone(),
             session_id_shared.clone(),
+            extension_runtime.clone(),
             &base_resources,
             extension_ui_slot.clone(),
+            &main_scope,
         );
         let extensions = loaded.extensions;
         let resources = loaded.resources;
@@ -344,6 +364,10 @@ impl CodingSession {
             extension_definitions: extension_subagents(&extensions),
             model_info: Some(resolved.info.clone()),
             builtin_tool_names: HashSet::new(),
+            #[cfg(feature = "scripting")]
+            extension_hooks: extension_only_hooks(&extensions, &main_scope),
+            #[cfg(feature = "scripting")]
+            extension_set: extensions.as_ref().map(|host| host.current()),
         })?;
         let builtins = construct_builtins(
             &workspace,
@@ -360,11 +384,14 @@ impl CodingSession {
             &plan,
             &budget,
         );
-        let (tools, builtin_tool_names) =
-            assemble_tools(&workspace, extension_tools(&builtins, &extensions), &config);
-        let hooks = extension_hooks(&builtins, &extensions);
+        let (tools, builtin_tool_names) = assemble_tools(
+            &workspace,
+            extension_tools(&builtins, &extensions, &main_scope),
+            &config,
+        );
+        let hooks = extension_hooks(&builtins, &extensions, &main_scope);
         let builtin_middlewares = builtins.middlewares();
-        let extension_middlewares = extension_middlewares(&extensions);
+        let extension_middlewares = extension_middlewares(&extensions, &main_scope);
         let prompt_capture = PromptCapture::new();
         let (agent, toolkit, system_prompt, middlewares) = rebuild_agent(AgentBuild {
             workspace: &workspace,
@@ -430,7 +457,10 @@ impl CodingSession {
             prompt_capture,
             activated_groups: Vec::new(),
             budget,
+            extension_runtime,
         };
+        session.sync_extension_runtime_context();
+        session.install_extension_event_emitter();
         session.refresh_subagent_context();
         Ok(session)
     }
@@ -609,13 +639,29 @@ impl CodingSession {
         // Resuming starts outside plan mode; an existing plan file still shows up
         // in the system prompt via `PlanModeState::plan_contents`.
         let plan = PlanModeState::new(&workspace, session_id);
+        let extension_runtime = ExtensionRuntime::new(
+            store.clone(),
+            session_id_shared.clone(),
+            config.extension_runtime.clone(),
+        );
+        extension_runtime.set_configs(config.extensions.clone());
+        extension_runtime.set_last_trigger("resume");
+        let main_scope = initial_main_scope(
+            session_id,
+            &resolved.model,
+            &permission_mode,
+            plan.is_active(),
+            &extension_runtime.last_trigger(),
+        );
         let loaded = load_session_extensions(
             &workspace,
             &config,
             store.clone(),
             session_id_shared.clone(),
+            extension_runtime.clone(),
             &base_resources,
             extension_ui_slot.clone(),
+            &main_scope,
         );
         let extensions = loaded.extensions;
         let resources = loaded.resources;
@@ -649,6 +695,10 @@ impl CodingSession {
             extension_definitions: extension_subagents(&extensions),
             model_info: Some(resolved.info.clone()),
             builtin_tool_names: HashSet::new(),
+            #[cfg(feature = "scripting")]
+            extension_hooks: extension_only_hooks(&extensions, &main_scope),
+            #[cfg(feature = "scripting")]
+            extension_set: extensions.as_ref().map(|host| host.current()),
         })?;
         let builtins = construct_builtins(
             &workspace,
@@ -665,11 +715,14 @@ impl CodingSession {
             &plan,
             &budget,
         );
-        let (tools, builtin_tool_names) =
-            assemble_tools(&workspace, extension_tools(&builtins, &extensions), &config);
-        let hooks = extension_hooks(&builtins, &extensions);
+        let (tools, builtin_tool_names) = assemble_tools(
+            &workspace,
+            extension_tools(&builtins, &extensions, &main_scope),
+            &config,
+        );
+        let hooks = extension_hooks(&builtins, &extensions, &main_scope);
         let builtin_middlewares = builtins.middlewares();
-        let extension_middlewares = extension_middlewares(&extensions);
+        let extension_middlewares = extension_middlewares(&extensions, &main_scope);
         let prompt_capture = PromptCapture::new();
         let (agent, toolkit, _system_prompt, middlewares) = rebuild_agent(AgentBuild {
             workspace: &workspace,
@@ -728,7 +781,10 @@ impl CodingSession {
             prompt_capture,
             activated_groups: Vec::new(),
             budget,
+            extension_runtime,
         };
+        session.sync_extension_runtime_context();
+        session.install_extension_event_emitter();
         session.refresh_subagent_context();
         Ok(session)
     }
@@ -945,6 +1001,9 @@ impl CodingSession {
 
     pub fn set_plan_mode(&mut self, active: bool) {
         self.plan.set_active(active);
+        self.extension_runtime.set_plan_mode(active);
+        self.sync_extension_runtime_context();
+        let _ = self.rebuild_current();
     }
 
     pub fn is_plan_mode(&self) -> bool {
@@ -1019,6 +1078,7 @@ impl CodingSession {
         SteerHandle {
             agent: self.agent.clone(),
             pending: self.pending_steering.clone(),
+            pending_flag: Some(self.extension_runtime.local_user_pending_flag()),
         }
     }
 
@@ -1037,6 +1097,7 @@ impl CodingSession {
     /// Install the callback invoked when a background child notification is
     /// queued as a wake input.
     pub fn set_wake_notifier(&self, notifier: Arc<dyn Fn() + Send + Sync>) {
+        self.extension_runtime.set_waker(Some(notifier.clone()));
         self.notifications.set_waker(Some(notifier));
     }
 
@@ -1054,7 +1115,7 @@ impl CodingSession {
 
     /// Drain queued background-child wake inputs in delivery order.
     pub fn take_wake_inputs(&self) -> Vec<WakeInput> {
-        self.notifications.take_wake_inputs()
+        self.take_all_wake_inputs()
     }
 
     pub fn budget(&self) -> Option<Arc<RolloutBudget>> {
@@ -1068,8 +1129,10 @@ impl CodingSession {
 
 impl Drop for CodingSession {
     fn drop(&mut self) {
-        // Dropping the session cancels running background children instead of
-        // detaching them with no owner.
+        // Dropping the session cancels running background children and model
+        // jobs instead of detaching them with no owner.
+        self.extension_runtime.set_shutdown();
+        self.extension_runtime.cancel_all_jobs();
         self.subagent.shutdown();
     }
 }

@@ -3,8 +3,9 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use loom_app_client::{
-    ActiveTurn, CommandInfo, ContextUsage, ModelSummary, PendingInteraction, PendingInteractions,
-    SessionCursor, SessionInfo, SessionStatus, SessionUsageSummary, Snapshot,
+    ActiveTurn, CommandInfo, ContextUsage, ExtensionStateSnapshot, ExtensionStateStatus,
+    ModelSummary, PendingInteraction, PendingInteractions, SessionCursor, SessionInfo,
+    SessionStatus, SessionUsageSummary, Snapshot,
 };
 use loom_core::{ContentBlock, Message, Role};
 
@@ -60,6 +61,8 @@ pub struct AppState {
     pub usage: Option<SessionUsageSummary>,
     /// Latest context-window usage.
     pub context: Option<ContextUsage>,
+    /// Latest replayable extension state entries, sorted by `(extension, key)`.
+    pub extension_states: Vec<ExtensionStateSnapshot>,
     /// Workspace root shown in the header.
     pub workspace: String,
     /// Scrollable transcript document.
@@ -166,6 +169,7 @@ impl AppState {
             info: snapshot.info.clone(),
             usage: snapshot.usage.clone(),
             context: snapshot.info.context.clone(),
+            extension_states: normalize_extension_states(&snapshot.extension_states),
             workspace,
             transcript: Transcript::from_snapshot(snapshot),
             side_panel: None,
@@ -239,6 +243,44 @@ impl AppState {
     /// Replace the available models list.
     pub fn set_models(&mut self, models: Vec<ModelSummary>) {
         self.models = models;
+    }
+
+    /// Replace extension states from a snapshot, sorted by `(extension, key)`
+    /// with the highest revision kept for duplicate pairs.
+    pub(crate) fn set_extension_states(&mut self, states: &[ExtensionStateSnapshot]) {
+        self.extension_states = normalize_extension_states(states);
+    }
+
+    /// Apply one replayable extension state update.
+    ///
+    /// Revisions are monotonic per `(extension, key)` in active-branch log
+    /// order, so strictly older revisions are ignored. The list stays sorted by
+    /// `(extension, key)` for deterministic footer rendering.
+    pub fn apply_extension_state(
+        &mut self,
+        extension: &str,
+        key: &str,
+        revision: u64,
+        value: serde_json::Value,
+        status: Option<ExtensionStateStatus>,
+    ) {
+        let entry = ExtensionStateSnapshot {
+            extension: extension.to_string(),
+            key: key.to_string(),
+            revision,
+            value,
+            status,
+        };
+        match self.extension_states.binary_search_by(|existing| {
+            (existing.extension.as_str(), existing.key.as_str()).cmp(&(extension, key))
+        }) {
+            Ok(index) => {
+                if revision >= self.extension_states[index].revision {
+                    self.extension_states[index] = entry;
+                }
+            }
+            Err(index) => self.extension_states.insert(index, entry),
+        }
     }
 
     /// Replace the active keymap, for example with user-configured bindings.
@@ -467,6 +509,27 @@ impl AppState {
             self.queue_notification_trigger(&NotificationTrigger::Interaction { id, kind });
         }
     }
+}
+
+/// Normalize snapshot extension states into deterministic order.
+///
+/// The protocol snapshot carries one entry per `(extension, key)`, but keeping
+/// this fold here makes duplicate or out-of-order snapshots safe to apply.
+pub(crate) fn normalize_extension_states(
+    states: &[ExtensionStateSnapshot],
+) -> Vec<ExtensionStateSnapshot> {
+    let mut by_pair: BTreeMap<(&str, &str), &ExtensionStateSnapshot> = BTreeMap::new();
+    for state in states {
+        let pair = (state.extension.as_str(), state.key.as_str());
+        if by_pair
+            .get(&pair)
+            .is_some_and(|existing| existing.revision >= state.revision)
+        {
+            continue;
+        }
+        by_pair.insert(pair, state);
+    }
+    by_pair.into_values().cloned().collect()
 }
 
 /// Build fork choices from the user messages that carry snapshot entry ids.

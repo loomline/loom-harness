@@ -1,15 +1,15 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
-use loom_core::{AgentEvent, AgentInput, CancellationToken, Role};
+use loom_core::{AgentEndReason, AgentEvent, AgentInput, CancellationToken, Role};
 use loom_protocol::SessionEvent;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::runtime::{
     ActiveTurnState, PauseRequest, PendingUserMessage, QueuedTurn, RuntimeShared, RuntimeState,
-    SessionRuntime, apply_context_info, notification_messages, projected_store_messages,
-    reconcile_pending_user_messages,
+    SessionRuntime, apply_context_info, emit_extension_state_updates_locked, messages_match,
+    notification_messages, projected_store_messages, reconcile_pending_user_messages,
 };
 use crate::translate::Translator;
 
@@ -24,6 +24,12 @@ pub async fn emit_user_message_locked(
     input: &AgentInput,
     entry_backed: bool,
 ) {
+    // An entry-backed wake input with empty content is a model-only extension
+    // input: the persisted entry carries the model-visible message, and the
+    // client transcript must not synthesize a user turn for it.
+    if entry_backed && input.is_empty() {
+        return;
+    }
     let message_id = Uuid::new_v4().simple().to_string();
     let message = input.to_user_message();
     shared
@@ -55,7 +61,7 @@ pub async fn emit_user_message_locked(
             .map(|messages| {
                 messages
                     .iter()
-                    .filter(|candidate| *candidate == &message)
+                    .filter(|candidate| messages_match(candidate, &message))
                     .count()
             })
             .unwrap_or(0)
@@ -155,11 +161,13 @@ pub(crate) async fn promote_follow_up_locked(
         queued.entry_backed,
     )
     .await;
+    runtime.shared.sync_user_input_pending(state);
     true
 }
 
-/// Handles a backend wake notification: drains backend-originated wake
-/// inputs and steers, queues, or starts a turn for each in order.
+/// Handles a backend wake notification: drains pending extension state
+/// updates and backend-originated wake inputs, emitting state events and
+/// steering, queueing, or starting a turn for each input in order.
 pub(crate) async fn handle_wake_signal(runtime: &Arc<SessionRuntime>) {
     let shared = runtime.shared.clone();
     if shared.is_closed() {
@@ -167,25 +175,30 @@ pub(crate) async fn handle_wake_signal(runtime: &Arc<SessionRuntime>) {
     }
     // Backend lock first: turn tasks and prompt paths acquire backend then
     // state, and state must never be held while waiting on the backend.
-    let inputs = {
+    let (extension_updates, inputs) = {
         let mut backend = runtime.backend.lock().await;
         if shared.is_closed() {
             return;
         }
-        backend.take_wake_inputs()
+        (
+            backend.take_extension_state_updates(),
+            backend.take_wake_inputs(),
+        )
     };
-    if inputs.is_empty() {
+    if extension_updates.is_empty() && inputs.is_empty() {
         return;
     }
     let mut state = shared.state.lock().await;
     if shared.is_closed() {
         return;
     }
+    emit_extension_state_updates_locked(&shared, &mut state, extension_updates).await;
     for input in inputs {
         if !input.reserved_slot {
             continue;
         }
         let entry_backed = input.entry_backed;
+        let queue_only = input.queue_only;
         let input = input.input;
         if state.compacting {
             state.follow_ups.push_back(QueuedTurn {
@@ -196,11 +209,15 @@ pub(crate) async fn handle_wake_signal(runtime: &Arc<SessionRuntime>) {
             });
             continue;
         }
-        let steer_turn = state
-            .active
-            .as_ref()
-            .filter(|active| active.accepting_steer && active.steer.is_some())
-            .map(|active| active.turn_id.clone());
+        let steer_turn = if queue_only {
+            None
+        } else {
+            state
+                .active
+                .as_ref()
+                .filter(|active| active.accepting_steer && active.steer.is_some())
+                .map(|active| active.turn_id.clone())
+        };
         if let Some(turn_id) = steer_turn {
             if !entry_backed {
                 emit_user_message_locked(&shared, &mut state, &turn_id, &input, false).await;
@@ -239,6 +256,7 @@ pub(crate) async fn handle_wake_signal(runtime: &Arc<SessionRuntime>) {
         )
         .await;
     }
+    shared.sync_user_input_pending(&state);
 }
 
 async fn run_turn_task(
@@ -288,6 +306,7 @@ async fn run_turn_task(
                 }
             }
         }
+        shared.sync_user_input_pending(&state);
     }
     let context_window = backend.context_window();
     let mut translator =
@@ -385,35 +404,67 @@ async fn run_turn_task(
     let context_window = backend.context_window();
     let mut info = backend.session_info();
     apply_context_info(&mut info, context_window, context_usage);
+    let extension_updates = backend.take_extension_state_updates();
+    let settled_reason = match &result {
+        Ok(reason) => Some(reason.clone()),
+        Err(_) => Some(AgentEndReason::Error),
+    };
+    let settled_error = match &result {
+        Ok(_) => None,
+        Err(error) => Some(error.clone()),
+    };
     let _ = crate::broker::resolve_all_pending(&shared, "cancelled").await;
     drop(backend);
     // Promote a queued follow-up atomically with clearing the active turn so a
     // concurrent prompt or delete cannot observe a half-started turn.
-    let mut state = shared.state.lock().await;
-    if shared.is_deleted() || shared.is_deleting() {
-        state.active = None;
-        state.follow_ups.clear();
-    } else {
-        state.usage = usage;
-        state.context_window = context_window;
-        if info.name.is_none() {
-            info.name = state.info.name.clone();
-        }
-        if info.model.is_none() {
-            info.model = state.model.clone();
-        }
-        if info.model.is_some() {
-            state.model = info.model.clone();
-        }
-        shared.update_info_locked(&mut state, info).await;
-        let is_current = state
-            .active
-            .as_ref()
-            .is_some_and(|active| active.turn_id == turn_id);
-        if is_current && !promote_follow_up_locked(&runtime, &mut state).await {
+    {
+        let mut state = shared.state.lock().await;
+        emit_extension_state_updates_locked(&shared, &mut state, extension_updates).await;
+        if shared.is_deleted() || shared.is_deleting() {
             state.active = None;
+            state.follow_ups.clear();
+        } else {
+            state.usage = usage;
+            state.context_window = context_window;
+            if info.name.is_none() {
+                info.name = state.info.name.clone();
+            }
+            if info.model.is_none() {
+                info.model = state.model.clone();
+            }
+            if info.model.is_some() {
+                state.model = info.model.clone();
+            }
+            shared.update_info_locked(&mut state, info).await;
+            let is_current = state
+                .active
+                .as_ref()
+                .is_some_and(|active| active.turn_id == turn_id);
+            if is_current && !promote_follow_up_locked(&runtime, &mut state).await {
+                state.active = None;
+            }
+        }
+        shared.sync_user_input_pending(&state);
+    }
+    // Notify the backend only when the session is truly idle. Acquire the
+    // backend lock before the state lock to preserve the runtime lock order,
+    // then release the state lock before awaiting `notify_settled`.
+    let mut backend = runtime.backend.lock().await;
+    if !shared.is_closed() {
+        let idle = {
+            let state = shared.state.lock().await;
+            state.active.is_none() && state.follow_ups.is_empty() && !state.compacting
+        };
+        if idle {
+            backend.notify_settled(settled_reason, settled_error).await;
+            let updates = backend.take_extension_state_updates();
+            if !updates.is_empty() {
+                let mut state = shared.state.lock().await;
+                emit_extension_state_updates_locked(&shared, &mut state, updates).await;
+            }
         }
     }
+    drop(backend);
 }
 
 async fn emit_translated(

@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -13,7 +14,9 @@ use loom_core::{
 };
 use loom_policy::PermissionRule;
 use loom_protocol::results::{CommandInfo, ExtensionInfo, ModelSummary};
-use loom_protocol::{ContextUsage, SessionInfo, SessionPlanState, SessionUsageSummary};
+use loom_protocol::{
+    ContextUsage, ExtensionStateSnapshot, SessionInfo, SessionPlanState, SessionUsageSummary,
+};
 use loom_session::SessionStore;
 
 use crate::config::{self, Config};
@@ -120,6 +123,19 @@ impl SessionBackend for CodingSessionBackend {
 
     fn take_wake_inputs(&mut self) -> Vec<WakeInput> {
         self.session.take_wake_inputs()
+    }
+
+    fn set_user_input_pending_flag(&mut self, flag: Arc<AtomicBool>) {
+        self.session.set_extension_user_input_pending_flag(flag);
+    }
+
+    fn take_extension_state_updates(&mut self) -> Vec<ExtensionStateSnapshot> {
+        self.session.take_extension_state_updates()
+    }
+
+    async fn notify_settled(&mut self, reason: Option<AgentEndReason>, error: Option<LoomError>) {
+        let trigger = self.session.extension_runtime().last_trigger();
+        let _ = self.session.dispatch_settled(&trigger, reason, error).await;
     }
 
     fn steering_handle(&self) -> Box<dyn SteerSink> {

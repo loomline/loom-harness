@@ -1,7 +1,9 @@
 //! `Tool` adapter for Lua-registered tools.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
-use loom_core::{ContentBlock, LoomError, Tool, ToolContext, ToolResult};
+use loom_core::{ContentBlock, ExecutionMode, LoomError, Tool, ToolContext, ToolResult, ToolScope};
 use loom_ext::ExtensionContext;
 use serde_json::Value as JsonValue;
 
@@ -15,6 +17,10 @@ pub(crate) struct LuaTool {
     pub(crate) description: String,
     pub(crate) parameters: JsonValue,
     pub(crate) callback_key: String,
+    pub(crate) execution_mode: ExecutionMode,
+    pub(crate) timeout: Option<Duration>,
+    pub(crate) read_only: bool,
+    pub(crate) scope: ToolScope,
 }
 
 impl LuaTool {
@@ -43,6 +49,22 @@ impl Tool for LuaTool {
         self.parameters.clone()
     }
 
+    fn execution_mode(&self) -> ExecutionMode {
+        self.execution_mode
+    }
+
+    fn timeout(&self) -> Option<Duration> {
+        self.timeout
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    fn scope(&self) -> ToolScope {
+        self.scope
+    }
+
     async fn execute(&self, args: JsonValue, ctx: ToolContext) -> ToolResult {
         let reply = self
             .actor
@@ -56,6 +78,7 @@ impl Tool for LuaTool {
                 ctx.updates,
             )
             .await;
+        self.context.flush_runtime_inputs();
         match reply {
             Ok(reply) => match convert_tool_result(reply) {
                 Ok(result) => result,

@@ -297,6 +297,15 @@ impl SubagentNotifications {
     pub fn set_waker(&self, waker: Option<Arc<dyn Fn() + Send + Sync>>) {
         *self.waker.lock().unwrap_or_else(|error| error.into_inner()) = waker;
     }
+
+    /// Queued notification wake inputs not yet drained by the runtime.
+    pub fn pending_wake_count(&self) -> usize {
+        self.wake
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .inputs
+            .len()
+    }
 }
 
 pub(crate) fn notifications_for_context(context: &SubagentContext) -> SubagentNotifications {

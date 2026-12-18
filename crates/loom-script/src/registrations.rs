@@ -5,6 +5,9 @@
 //! descriptors after script execution and registers adapters through
 //! `loom_ext::ExtensionApi`.
 
+use std::time::Duration;
+
+use loom_core::{ExecutionMode, ToolScope};
 use loom_ext::EventKind;
 use loom_subagent::SubagentDefinition;
 use serde_json::Value as JsonValue;
@@ -20,6 +23,7 @@ pub(crate) enum HookEvent {
     BeforeToolCall,
     AfterToolCall,
     OnSystemPrompt,
+    RequestContext,
     /// Notification/lifecycle event delivered through `loom_ext` handlers.
     Notification(EventKind),
 }
@@ -36,6 +40,7 @@ impl HookEvent {
             "before_tool_call" => Self::BeforeToolCall,
             "after_tool_call" => Self::AfterToolCall,
             "on_system_prompt" => Self::OnSystemPrompt,
+            "request_context" => Self::RequestContext,
             "system_prompt_assembled" => Self::Notification(EventKind::SystemPrompt),
             other => Self::Notification(EventKind::parse(other)?),
         };
@@ -67,15 +72,30 @@ impl MiddlewarePoint {
     }
 }
 
+/// Structured tool registration retained for scoped adapter views.
+#[derive(Debug, Clone)]
+pub(crate) struct ToolRegistration {
+    pub(crate) name: String,
+    pub(crate) description: String,
+    pub(crate) parameters: JsonValue,
+    pub(crate) callback_key: String,
+    pub(crate) execution_mode: ExecutionMode,
+    pub(crate) timeout: Option<Duration>,
+    pub(crate) read_only: bool,
+    pub(crate) scope: ToolScope,
+}
+
+/// Structured middleware registration retained for scoped adapter views.
+#[derive(Debug, Clone)]
+pub(crate) struct MiddlewareRegistration {
+    pub(crate) name: Option<String>,
+    pub(crate) callbacks: Vec<(MiddlewarePoint, String)>,
+}
+
 /// One registration collected from a script while its generation is active.
 #[derive(Debug, Clone)]
 pub(crate) enum RegistrationDescriptor {
-    Tool {
-        name: String,
-        description: String,
-        parameters: JsonValue,
-        callback_key: String,
-    },
+    Tool(ToolRegistration),
     Hook {
         event: HookEvent,
         event_name: String,
@@ -86,10 +106,10 @@ pub(crate) enum RegistrationDescriptor {
         event_name: String,
         callback_key: String,
     },
-    Middleware {
-        name: Option<String>,
-        callbacks: Vec<(MiddlewarePoint, String)>,
+    Settled {
+        callback_key: String,
     },
+    Middleware(MiddlewareRegistration),
     Command {
         name: String,
         description: String,

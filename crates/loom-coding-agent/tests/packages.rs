@@ -688,7 +688,7 @@ fn lifecycle_stages(session: &CodingSession) -> Vec<(String, Option<String>)> {
             loom_session::EntryKind::Custom {
                 namespace: Some(namespace),
                 data,
-            } if namespace == "extension:lifecycle" => {
+            } if namespace.starts_with("extension:") && namespace.ends_with(":lifecycle") => {
                 let stage = data["stage"].as_str().unwrap_or("").to_string();
                 let reason = data["reason"].as_str().map(str::to_string);
                 Some((stage, reason))

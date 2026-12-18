@@ -36,6 +36,10 @@ impl CodingSession {
         let input: AgentInput = input.into();
         self.notifications.clear_wake_inputs();
         self.notifications.reset_wake_turns();
+        self.extension_runtime.note_user_prompt();
+        self.extension_runtime.set_last_trigger("user");
+        self.extension_runtime
+            .set_root_scope(Some(self.main_scope()));
         self.run_turn_inner(input, TurnMode::Prompt, cancel, on_event)
             .await
     }
@@ -49,7 +53,20 @@ impl CodingSession {
         cancel: CancellationToken,
         on_event: &mut F,
     ) -> Result<AgentEndReason, LoomError> {
-        self.notifications.begin_wake_turn(&input);
+        let extension_trigger = self.extension_runtime.match_wake_trigger(&input);
+        if extension_trigger.is_none() {
+            self.notifications.begin_wake_turn(&input);
+        }
+        let trigger = extension_trigger.unwrap_or_else(|| {
+            if loom_session::is_subagent_notification_message(&input.to_user_message()) {
+                "subagent".to_string()
+            } else {
+                "background".to_string()
+            }
+        });
+        self.extension_runtime.set_last_trigger(trigger);
+        self.extension_runtime
+            .set_root_scope(Some(self.main_scope()));
         self.run_turn_inner(AgentInput::default(), TurnMode::Wake, cancel, on_event)
             .await
     }
@@ -61,6 +78,7 @@ impl CodingSession {
         cancel: CancellationToken,
         on_event: &mut F,
     ) -> Result<AgentEndReason, LoomError> {
+        let mut turn_guard = self.extension_runtime.begin_turn_guard(cancel.clone());
         // Approvals remembered by the broker while the previous turn held the
         // backend lock become in-memory rules before the next agent run.
         self.apply_pending_approval_rules();
@@ -160,6 +178,7 @@ impl CodingSession {
         let agent = self.agent.clone();
         let pending = self.pending_steering.clone();
         self.prompt_capture.reset();
+        self.extension_runtime.set_steerable(true);
         let mut stream = agent.run(context, agent_input, cancel);
         let mut turn_tool_results: Vec<ContentBlock> = Vec::new();
         let mut result_ids: HashSet<String> = HashSet::new();
@@ -204,6 +223,8 @@ impl CodingSession {
                                     false
                                 }
                             };
+                            let extension_steered =
+                                self.extension_runtime.consume_steered_message(message);
                             // Notification-framed wake inputs are persisted as
                             // SubagentNotification entries before delivery, so
                             // steering them must not duplicate a user message.
@@ -212,7 +233,7 @@ impl CodingSession {
                             if delivered {
                                 if loom_session::is_subagent_notification_message(message) {
                                     self.notifications.release_steered(message);
-                                } else {
+                                } else if !extension_steered {
                                     store.append(
                                         &session_id,
                                         EntryKind::Message {
@@ -221,6 +242,8 @@ impl CodingSession {
                                     )?;
                                 }
                             }
+                            self.extension_runtime
+                                .clear_local_user_pending_if_drained(&pending);
                         }
                     } else {
                         if message.role == Role::Assistant {
@@ -276,12 +299,16 @@ impl CodingSession {
                     pending_calls.retain(|(id, _)| !result_ids.contains(id));
                 }
                 AgentEvent::AgentEnd { reason } => {
+                    turn_guard.end_reason(Some(reason));
                     end_reason = Some(reason.clone());
                 }
                 _ => {}
             }
             on_event(&event);
         }
+        self.extension_runtime.set_steerable(false);
+        turn_guard.end_reason(end_reason.as_ref());
+        turn_guard.finish();
 
         // Some run-end paths can leave persisted assistant tool calls
         // unanswered. Flush any results that were observed, then synthesize an
@@ -423,6 +450,7 @@ impl CodingSession {
         if cancel.is_cancelled() {
             return Err(LoomError::cancel());
         }
+        self.extension_runtime.cancel_all_jobs();
         if !summarize {
             let outcome =
                 loom_session::switch_leaf(self.store.as_ref(), &self.session_id, entry_id)?;
@@ -467,6 +495,7 @@ impl CodingSession {
         if cancel.is_cancelled() {
             return Err(LoomError::cancel());
         }
+        self.extension_runtime.cancel_all_jobs();
         let summarizer = ProviderSummarizer::new(
             self.provider.clone(),
             self.resolved.model.clone(),

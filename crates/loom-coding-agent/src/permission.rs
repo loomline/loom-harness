@@ -289,6 +289,11 @@ impl CodingPermissionSnapshot {
         &self.mode
     }
 
+    /// Whether the plan-mode flag shared with the parent is active.
+    pub fn is_plan_mode(&self) -> bool {
+        self.plan.is_active()
+    }
+
     /// Narrow this snapshot for a child policy. The restriction can add
     /// further restrictions but can never widen the parent snapshot.
     pub fn narrowed(&self, restriction: Option<Arc<dyn PermissionPolicy>>) -> NarrowedPolicy {

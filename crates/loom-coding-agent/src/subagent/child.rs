@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 
 use async_trait::async_trait;
@@ -501,6 +502,7 @@ impl SubagentHost {
         }
         let agent = builder.build();
         let pending_steering = Arc::new(StdMutex::new(Vec::<AgentInput>::new()));
+        let pending_steering_flag = Arc::new(AtomicBool::new(false));
         self.inner
             .steers
             .lock()
@@ -510,6 +512,7 @@ impl SubagentHost {
                 SteerHandle {
                     agent: agent.clone(),
                     pending: pending_steering.clone(),
+                    pending_flag: Some(pending_steering_flag.clone()),
                 },
             );
         let mut steer_guard = SteerGuard::new(&self.inner, child_session_id);
@@ -577,6 +580,12 @@ impl SubagentHost {
                                             steer.to_user_message() == *message
                                         }) {
                                             queue.remove(0);
+                                            let empty = queue.is_empty();
+                                            drop(queue);
+                                            if empty {
+                                                pending_steering_flag
+                                                    .store(false, Ordering::SeqCst);
+                                            }
                                             true
                                         } else {
                                             false
@@ -1011,6 +1020,10 @@ mod tests {
             extension_definitions: Vec::new(),
             model_info: None,
             builtin_tool_names: Default::default(),
+            #[cfg(feature = "scripting")]
+            extension_hooks: loom_core::HookRegistry::new(),
+            #[cfg(feature = "scripting")]
+            extension_set: None,
         };
         let host = SubagentHost::new(context).unwrap();
         let definition = host.resolve_definition("default").unwrap();

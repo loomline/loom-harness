@@ -38,11 +38,12 @@ fn command_output(reply: LuaReply) -> Result<String, String> {
 #[async_trait]
 impl CommandHandler for LuaCommand {
     async fn execute(&self, args: &str, ctx: &CommandContext) -> Result<String, LoomError> {
-        let reply = self
+        let result = self
             .actor
             .call_command(self.callback_key.clone(), args.to_string(), ctx.clone())
-            .await
-            .map_err(|message| self.fail(message))?;
+            .await;
+        ctx.flush_runtime_inputs();
+        let reply = result.map_err(|message| self.fail(message))?;
         command_output(reply).map_err(|message| self.fail(message))
     }
 }

@@ -5,13 +5,12 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use loom_core::{Hook, HookRegistry, LoomError, Middleware, ModelProvider, Tool};
+use loom_core::{Hook, HookRegistry, LoomError, Middleware, ModelProvider, PermissionMode, Tool};
+use loom_ext::{AgentKind, BackgroundWorkSummary, ExecutionScope};
 use loom_protocol::results::{CommandInfo, CommandKind, ExtensionInfo};
 use loom_resources::ResourceSet;
 #[cfg(feature = "scripting")]
 use loom_resources::{PromptTemplate, ResourceSource, Skill};
-#[cfg(feature = "scripting")]
-use loom_session::EntryKind;
 use loom_session::SessionStore;
 
 use crate::builtins::{BUILTIN_SOURCE, BuiltinSet};
@@ -24,31 +23,195 @@ pub(crate) type Extensions = Option<Arc<loom_script::ExtensionHost>>;
 #[derive(Clone)]
 pub(crate) struct Extensions;
 
-#[cfg(feature = "scripting")]
-struct SessionEntrySink {
-    store: Arc<dyn SessionStore>,
-    session_id: Arc<Mutex<String>>,
+/// Build the initial root execution scope before a session object exists.
+pub(crate) fn initial_main_scope(
+    session_id: &str,
+    model: &str,
+    permission_mode: &PermissionMode,
+    plan_mode: bool,
+    trigger: &str,
+) -> ExecutionScope {
+    ExecutionScope {
+        session_id: session_id.to_string(),
+        agent_id: session_id.to_string(),
+        parent_session_id: None,
+        agent_kind: AgentKind::Main,
+        model: Some(model.to_string()),
+        permission_mode: Some(permission_mode.as_str().to_string()),
+        plan_mode,
+        trigger: Some(trigger.to_string()),
+        background_work: BackgroundWorkSummary::default(),
+    }
 }
 
-#[cfg(feature = "scripting")]
-impl loom_script::EntrySink for SessionEntrySink {
-    fn append_entry(&self, namespace: &str, data: serde_json::Value) -> Result<String, LoomError> {
-        let session_id = self
-            .session_id
+/// Session-backed entry sink shared by extension contexts: attributes custom
+/// entries and state to their owning extension and forwards state updates to
+/// the runtime's protocol queue.
+#[cfg(any(feature = "scripting", test))]
+pub(crate) struct SessionEntrySink {
+    pub(crate) store: Arc<dyn SessionStore>,
+    pub(crate) session_id: Arc<Mutex<String>>,
+    pub(crate) runtime: crate::extension_runtime::ExtensionRuntime,
+}
+
+#[cfg(any(feature = "scripting", test))]
+impl SessionEntrySink {
+    pub(crate) fn new(
+        store: Arc<dyn SessionStore>,
+        session_id: Arc<Mutex<String>>,
+        runtime: crate::extension_runtime::ExtensionRuntime,
+    ) -> Self {
+        Self {
+            store,
+            session_id,
+            runtime,
+        }
+    }
+
+    fn session_id(&self) -> String {
+        self.session_id
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone();
+            .clone()
+    }
+}
+
+#[cfg(any(feature = "scripting", test))]
+impl loom_ext::EntrySink for SessionEntrySink {
+    fn append_entry(&self, namespace: &str, data: serde_json::Value) -> Result<String, LoomError> {
+        let session_id = self.session_id();
         let entry = self
             .store
             .append(
                 &session_id,
-                EntryKind::Custom {
+                loom_session::EntryKind::Custom {
                     namespace: Some(format!("extension:{namespace}")),
                     data,
                 },
             )
             .map_err(|e| LoomError::session(format!("failed to append extension entry: {e}")))?;
         Ok(entry.id)
+    }
+
+    fn append_extension_entry(
+        &self,
+        extension: &str,
+        namespace: &str,
+        data: serde_json::Value,
+    ) -> Result<String, LoomError> {
+        if extension.trim().is_empty() {
+            return Err(LoomError::new(
+                loom_core::ErrorKind::InvalidRequest,
+                "extension id must not be empty",
+            ));
+        }
+        if namespace.is_empty() {
+            return Err(LoomError::new(
+                loom_core::ErrorKind::InvalidRequest,
+                "entry namespace must not be empty",
+            ));
+        }
+        let session_id = self.session_id();
+        let entry = self
+            .store
+            .append(
+                &session_id,
+                loom_session::EntryKind::Custom {
+                    namespace: Some(loom_session::extension_namespace(extension, namespace)),
+                    data,
+                },
+            )
+            .map_err(|e| LoomError::session(format!("failed to append extension entry: {e}")))?;
+        Ok(entry.id)
+    }
+
+    fn append_state(
+        &self,
+        extension: &str,
+        key: &str,
+        value: serde_json::Value,
+        status: Option<loom_ext::ExtensionStateStatus>,
+    ) -> Result<String, LoomError> {
+        if extension.trim().is_empty() {
+            return Err(LoomError::new(
+                loom_core::ErrorKind::InvalidRequest,
+                "extension id must not be empty",
+            ));
+        }
+        if key.is_empty() {
+            return Err(LoomError::new(
+                loom_core::ErrorKind::InvalidRequest,
+                "state key must not be empty",
+            ));
+        }
+        let session_id = self.session_id();
+        let entry = self
+            .store
+            .append(
+                &session_id,
+                loom_session::EntryKind::ExtensionState {
+                    extension: extension.to_string(),
+                    key: key.to_string(),
+                    value,
+                    status: crate::extension_runtime::to_session_status(status),
+                },
+            )
+            .map_err(|e| LoomError::session(format!("failed to append extension state: {e}")))?;
+        if let Ok(session) = self.store.load(&session_id)
+            && let Ok(states) = loom_session::extension_states(&session)
+            && let Some(snapshot) = states
+                .into_iter()
+                .find(|snapshot| snapshot.extension == extension && snapshot.key == key)
+        {
+            self.runtime
+                .push_state_update(crate::extension_runtime::to_protocol_snapshot(snapshot));
+            self.runtime.wake();
+        }
+        Ok(entry.id)
+    }
+
+    fn read_entries(
+        &self,
+        extension: &str,
+        namespace: Option<&str>,
+        after: Option<&str>,
+    ) -> Result<Vec<loom_ext::ExtensionReadEntry>, LoomError> {
+        let session_id = self.session_id();
+        let session = self.store.load(&session_id)?;
+        let entries = loom_session::read_extension_entries(&session, extension, namespace, after)?;
+        Ok(entries
+            .into_iter()
+            .map(|entry| match entry {
+                loom_session::ExtensionReadEntry::Custom {
+                    entry_id,
+                    namespace,
+                    data,
+                } => loom_ext::ExtensionReadEntry::Custom {
+                    entry_id,
+                    namespace,
+                    data,
+                },
+                loom_session::ExtensionReadEntry::State {
+                    entry_id,
+                    key,
+                    revision,
+                    value,
+                    status,
+                } => loom_ext::ExtensionReadEntry::State {
+                    entry_id,
+                    key,
+                    revision,
+                    value,
+                    status: crate::extension_runtime::to_extension_status(status),
+                },
+            })
+            .collect())
+    }
+
+    fn session_messages(&self, _extension: &str) -> Result<Vec<loom_core::Message>, LoomError> {
+        let session_id = self.session_id();
+        let session = self.store.load(&session_id)?;
+        session.project()
     }
 }
 
@@ -58,14 +221,17 @@ pub(crate) struct SessionExtensions {
     pub(crate) package_dirs: Vec<PathBuf>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn load_extensions(
     workspace: &Path,
     config: &Config,
     store: Arc<dyn SessionStore>,
     session_id: Arc<Mutex<String>>,
+    runtime: crate::extension_runtime::ExtensionRuntime,
     resources: &ResourceSet,
     package_dirs: &[PathBuf],
     ui_slot: crate::extension_ui::ExtensionUiSlot,
+    scope: &ExecutionScope,
 ) -> Extensions {
     #[cfg(feature = "scripting")]
     {
@@ -73,12 +239,20 @@ pub(crate) fn load_extensions(
             ui_slot,
             session_id.clone(),
         ));
+        let entry_sink = Arc::new(SessionEntrySink::new(store, session_id, runtime.clone()));
+        let input_sink: Arc<dyn loom_ext::RuntimeInputSink> = Arc::new(runtime.clone());
+        let job_sink: Arc<dyn loom_ext::ModelJobSink> = Arc::new(runtime);
         let options = loom_script::ExtensionOptions::default()
-            .with_entry_sink(Arc::new(SessionEntrySink { store, session_id }))
+            .with_entry_sink(entry_sink)
             .with_ui_broker(ui_broker)
+            .with_input_sink(input_sink)
+            .with_model_job_sink(job_sink)
+            .with_extension_configs(config.extension_configs())
             .with_host_capabilities(packages::host_capabilities(resources))
             .with_package_dirs(package_dirs.to_vec())
-            .with_workspace_trusted(config.trust_project);
+            .with_workspace_trusted(config.trust_project)
+            .with_scope(scope.clone())
+            .with_session_id(scope.session_id.clone());
         Some(Arc::new(loom_script::ExtensionHost::load_with_options(
             workspace.to_path_buf(),
             Some(crate::session_build::config_dir(workspace)),
@@ -92,9 +266,11 @@ pub(crate) fn load_extensions(
             config,
             store,
             session_id,
+            runtime,
             resources,
             package_dirs,
             ui_slot,
+            scope,
         );
         Extensions
     }
@@ -189,13 +365,16 @@ pub(crate) fn merge_extension_resources(
 }
 
 /// Loads installed package resources and the extension host for a session.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn load_session_extensions(
     workspace: &Path,
     config: &Config,
     store: Arc<dyn SessionStore>,
     session_id: Arc<Mutex<String>>,
+    runtime: crate::extension_runtime::ExtensionRuntime,
     base_resources: &ResourceSet,
     ui_slot: crate::extension_ui::ExtensionUiSlot,
+    scope: &ExecutionScope,
 ) -> SessionExtensions {
     crate::context_files::record_workspace_trust(workspace, config.trust_project);
     let layer = packages::discover_package_layer(workspace, config);
@@ -205,9 +384,11 @@ pub(crate) fn load_session_extensions(
         config,
         store,
         session_id,
+        runtime,
         &capability_resources,
         &layer.dirs,
         ui_slot,
+        scope,
     );
     let resources = merge_extension_resources(&extensions, &layer.resources, base_resources);
     SessionExtensions {
@@ -225,13 +406,17 @@ pub(crate) fn reload_session_extensions(
     config: &Config,
     store: Arc<dyn SessionStore>,
     session_id: Arc<Mutex<String>>,
+    runtime: crate::extension_runtime::ExtensionRuntime,
     base_resources: &ResourceSet,
     current_resources: &ResourceSet,
     extensions: &mut Extensions,
     package_dirs: &mut Vec<PathBuf>,
     ui_slot: crate::extension_ui::ExtensionUiSlot,
+    scope: &ExecutionScope,
 ) -> Option<Arc<ResourceSet>> {
     crate::context_files::record_workspace_trust(workspace, config.trust_project);
+    #[cfg(not(feature = "scripting"))]
+    let _ = scope;
     let layer = packages::discover_package_layer(workspace, config);
     let dirs_changed = layer.dirs != *package_dirs;
     let reloaded = {
@@ -249,9 +434,11 @@ pub(crate) fn reload_session_extensions(
                         config,
                         store,
                         session_id,
+                        runtime,
                         &capability_resources,
                         &layer.dirs,
                         ui_slot,
+                        scope,
                     );
                 }
                 *package_dirs = layer.dirs.clone();
@@ -264,7 +451,7 @@ pub(crate) fn reload_session_extensions(
         }
         #[cfg(not(feature = "scripting"))]
         {
-            let _ = (store, session_id, ui_slot);
+            let _ = (store, session_id, runtime, ui_slot);
             if dirs_changed {
                 *package_dirs = layer.dirs.clone();
                 true
@@ -455,7 +642,11 @@ pub(crate) struct ExtensionToolSet {
 /// Built-in extension tools with external extension tools merged on top.
 /// A later external registration with the same name replaces the built-in tool
 /// in place; new external tools append after built-ins.
-pub(crate) fn extension_tools(builtins: &BuiltinSet, extensions: &Extensions) -> ExtensionToolSet {
+pub(crate) fn extension_tools(
+    builtins: &BuiltinSet,
+    extensions: &Extensions,
+    scope: &ExecutionScope,
+) -> ExtensionToolSet {
     #[cfg_attr(not(feature = "scripting"), allow(unused_mut))]
     let mut tools = builtins.tools();
     #[cfg_attr(not(feature = "scripting"), allow(unused_mut))]
@@ -463,7 +654,7 @@ pub(crate) fn extension_tools(builtins: &BuiltinSet, extensions: &Extensions) ->
         builtins.mcp_tool_names().iter().cloned().collect();
     #[cfg(feature = "scripting")]
     if let Some(host) = extensions.as_ref() {
-        for tool in host.current().tools() {
+        for tool in host.current().scoped(scope.clone()).tools() {
             non_builtin_names.insert(tool.name().to_string());
             if let Some(slot) = tools
                 .iter_mut()
@@ -476,7 +667,7 @@ pub(crate) fn extension_tools(builtins: &BuiltinSet, extensions: &Extensions) ->
         }
     }
     #[cfg(not(feature = "scripting"))]
-    let _ = extensions;
+    let _ = (extensions, scope);
     ExtensionToolSet {
         tools,
         non_builtin_names,
@@ -485,29 +676,30 @@ pub(crate) fn extension_tools(builtins: &BuiltinSet, extensions: &Extensions) ->
 
 /// Built-in hooks first (context files, plan prompt), then external extension
 /// hooks so scripts observe the fully assembled prompt sections.
-pub(crate) fn extension_hooks(builtins: &BuiltinSet, extensions: &Extensions) -> HookRegistry {
+pub(crate) fn extension_hooks(
+    builtins: &BuiltinSet,
+    extensions: &Extensions,
+    scope: &ExecutionScope,
+) -> HookRegistry {
     let mut hooks = HookRegistry::new();
     for hook in builtins.hooks() {
         hooks.add(hook);
     }
     #[cfg(feature = "scripting")]
     if let Some(host) = extensions.as_ref() {
-        for hook in host.current().hooks() {
+        for hook in host.current().scoped(scope.clone()).hooks() {
             hooks.add(hook);
         }
     }
     #[cfg(not(feature = "scripting"))]
-    let _ = extensions;
+    let _ = (extensions, scope);
     hooks
 }
 
 /// Hooks inherited by child sessions: built-in and external extension hooks
 /// except the workspace-bound context hook, which each child rebuilds for its
 /// own workspace.
-pub(crate) fn extension_shared_hooks(
-    builtins: &BuiltinSet,
-    extensions: &Extensions,
-) -> HookRegistry {
+pub(crate) fn builtin_shared_hooks(builtins: &BuiltinSet) -> HookRegistry {
     let mut hooks = HookRegistry::new();
     let context_hook: Arc<dyn Hook> = builtins.context_hook();
     for hook in builtins.hooks() {
@@ -516,25 +708,39 @@ pub(crate) fn extension_shared_hooks(
         }
         hooks.add(hook);
     }
+    hooks
+}
+
+/// Extension-provided hooks only, scoped to an execution scope.
+#[cfg(feature = "scripting")]
+pub(crate) fn extension_only_hooks(
+    extensions: &Extensions,
+    scope: &ExecutionScope,
+) -> HookRegistry {
+    #[cfg_attr(not(feature = "scripting"), allow(unused_mut))]
+    let mut hooks = HookRegistry::new();
     #[cfg(feature = "scripting")]
     if let Some(host) = extensions.as_ref() {
-        for hook in host.current().hooks() {
+        for hook in host.current().scoped(scope.clone()).hooks() {
             hooks.add(hook);
         }
     }
     #[cfg(not(feature = "scripting"))]
-    let _ = extensions;
+    let _ = (extensions, scope);
     hooks
 }
 
 /// Registered external extension middlewares in registration order, appended
 /// innermost after the built-in middleware chain.
-pub(crate) fn extension_middlewares(extensions: &Extensions) -> Vec<Arc<dyn Middleware>> {
+pub(crate) fn extension_middlewares(
+    extensions: &Extensions,
+    scope: &ExecutionScope,
+) -> Vec<Arc<dyn Middleware>> {
     #[cfg(feature = "scripting")]
     if let Some(host) = extensions.as_ref() {
-        return host.current().middlewares();
+        return host.current().scoped(scope.clone()).middlewares();
     }
     #[cfg(not(feature = "scripting"))]
-    let _ = extensions;
+    let _ = (extensions, scope);
     Vec::new()
 }

@@ -561,7 +561,17 @@ async fn snapshot_resubscribe_reloads_state_and_applies_buffered_live_events() {
     shell.handle_connection_event("conn-a", assistant_end("s1", 12, "m-live", "live"));
     assert_eq!(shell.tabs[0].buffered_events.len(), 2);
 
-    let fresh = snapshot_with_message("s1", 1, 10, "fresh");
+    let mut fresh = snapshot_with_message("s1", 1, 10, "fresh");
+    fresh.extension_states = vec![loom_app_client::ExtensionStateSnapshot {
+        extension: "loom-goal".to_string(),
+        key: "goal".to_string(),
+        revision: 4,
+        value: json!({"status": "active"}),
+        status: Some(loom_app_client::ExtensionStateStatus {
+            text: "reloaded".to_string(),
+            level: loom_app_client::ExtensionStateLevel::Success,
+        }),
+    }];
     let applied = shell.apply_resubscribe_outcome(ResubscribeOutcome {
         connection_id: "conn-a".to_string(),
         tab_id: 1,
@@ -594,6 +604,13 @@ async fn snapshot_resubscribe_reloads_state_and_applies_buffered_live_events() {
         shell.tabs[0].state.cursor.as_ref().map(|cursor| cursor.seq),
         Some(12)
     );
+    let states = &shell.tabs[0].state.extension_states;
+    assert_eq!(states.len(), 1);
+    assert_eq!(
+        (states[0].extension.as_str(), states[0].key.as_str()),
+        ("loom-goal", "goal")
+    );
+    assert_eq!(states[0].revision, 4);
     let text = transcript_text(&mut shell.tabs[0].state);
     assert!(text.contains("fresh"));
     assert!(!text.contains("old-text"));

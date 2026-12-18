@@ -75,11 +75,12 @@ impl LuaMiddleware {
         let Some(callback_key) = self.callback_key(point) else {
             return Ok(LuaReply::Nil);
         };
-        match self
+        let result = self
             .actor
             .invoke(callback_key.to_string(), payload, self.context.clone())
-            .await
-        {
+            .await;
+        self.context.flush_runtime_inputs();
+        match result {
             Ok(reply) => Ok(reply),
             Err(message) => Err(self.fail(point, message)),
         }

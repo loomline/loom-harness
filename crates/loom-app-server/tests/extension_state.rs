@@ -1,0 +1,413 @@
+mod common;
+mod support;
+
+use common::{create_session, prompt_params};
+use loom_protocol::{
+    ExtensionStateLevel, ExtensionStateSnapshot, ExtensionStateStatus, SessionEvent,
+};
+use loom_session::{
+    EntryKind, ExtensionInputVisibility, ExtensionStateLevel as SessionStateLevel,
+    ExtensionStateStatus as SessionStateStatus, SessionStore,
+};
+use serde_json::json;
+use support::{
+    Behavior, assistant_texts, collect_agent_ends, history_texts, snapshot_texts,
+    spawn_support_server, text_of, user_texts,
+};
+
+fn protocol_status(text: &str, level: ExtensionStateLevel) -> ExtensionStateStatus {
+    ExtensionStateStatus {
+        text: text.to_string(),
+        level,
+    }
+}
+
+fn session_status(text: &str, level: SessionStateLevel) -> SessionStateStatus {
+    SessionStateStatus {
+        text: text.to_string(),
+        level,
+    }
+}
+
+#[tokio::test]
+async fn snapshot_hydrates_latest_extension_states_sorted_by_key() {
+    let (mut client, _handle, env) = spawn_support_server();
+    client.initialize().await;
+    let session_id = create_session(&mut client).await;
+    let store = env.store();
+    store
+        .append(
+            &session_id,
+            EntryKind::ExtensionState {
+                extension: "alpha".to_string(),
+                key: "alpha".to_string(),
+                value: json!(1),
+                status: None,
+            },
+        )
+        .unwrap();
+    store
+        .append(
+            &session_id,
+            EntryKind::ExtensionState {
+                extension: "alpha".to_string(),
+                key: "alpha".to_string(),
+                value: json!({"step": 2}),
+                status: Some(session_status("alpha updated", SessionStateLevel::Warning)),
+            },
+        )
+        .unwrap();
+    store
+        .append(
+            &session_id,
+            EntryKind::ExtensionState {
+                extension: "loom-goal".to_string(),
+                key: "goal".to_string(),
+                value: json!({"status": "active", "objective": "ship it"}),
+                status: Some(session_status("Goal active", SessionStateLevel::Success)),
+            },
+        )
+        .unwrap();
+    store
+        .append(
+            &session_id,
+            EntryKind::ExtensionState {
+                extension: "alpha".to_string(),
+                key: "zeta".to_string(),
+                value: json!("last"),
+                status: None,
+            },
+        )
+        .unwrap();
+
+    let loaded = client
+        .call("session/load", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(
+        loaded["snapshot"]["extension_states"],
+        json!([
+            {
+                "extension": "alpha",
+                "key": "alpha",
+                "revision": 2,
+                "value": {"step": 2},
+                "status": {"text": "alpha updated", "level": "warning"}
+            },
+            {
+                "extension": "alpha",
+                "key": "zeta",
+                "revision": 4,
+                "value": "last"
+            },
+            {
+                "extension": "loom-goal",
+                "key": "goal",
+                "revision": 3,
+                "value": {"status": "active", "objective": "ship it"},
+                "status": {"text": "Goal active", "level": "success"}
+            }
+        ])
+    );
+
+    let subscribed = client
+        .call("session/subscribe", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(
+        subscribed["snapshot"]["extension_states"],
+        loaded["snapshot"]["extension_states"]
+    );
+}
+
+#[tokio::test]
+async fn model_only_extension_input_filtered_from_snapshot_and_history() {
+    let (mut client, _handle, env) = spawn_support_server();
+    client.initialize().await;
+    let session_id = create_session(&mut client).await;
+    let store = env.store();
+    store
+        .append(
+            &session_id,
+            EntryKind::Message {
+                message: loom_core::Message::user("question"),
+            },
+        )
+        .unwrap();
+    store
+        .append(
+            &session_id,
+            EntryKind::ExtensionInput {
+                extension: "loom-goal".to_string(),
+                source: "extension:loom-goal".to_string(),
+                trigger: "auto_continue".to_string(),
+                visibility: ExtensionInputVisibility::User,
+                idempotency_key: "visible-1".to_string(),
+                message: loom_core::Message::user("visible note"),
+            },
+        )
+        .unwrap();
+    store
+        .append(
+            &session_id,
+            EntryKind::Message {
+                message: loom_core::Message::assistant_text("answer"),
+            },
+        )
+        .unwrap();
+    store
+        .append(
+            &session_id,
+            EntryKind::ExtensionInput {
+                extension: "loom-goal".to_string(),
+                source: "extension:loom-goal".to_string(),
+                trigger: "auto_continue".to_string(),
+                visibility: ExtensionInputVisibility::ModelOnly,
+                idempotency_key: "hidden-1".to_string(),
+                message: loom_core::Message::user("hidden continuation"),
+            },
+        )
+        .unwrap();
+    store
+        .append(
+            &session_id,
+            EntryKind::Message {
+                message: loom_core::Message::assistant_text("after hidden"),
+            },
+        )
+        .unwrap();
+
+    let expected = vec![
+        "question".to_string(),
+        "visible note".to_string(),
+        "answer".to_string(),
+        "after hidden".to_string(),
+    ];
+    let loaded = client
+        .call("session/load", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(snapshot_texts(&loaded), expected);
+
+    let subscribed = client
+        .call("session/subscribe", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(snapshot_texts(&subscribed), expected);
+
+    let history = client
+        .call(
+            "session/history",
+            json!({"session_id": session_id, "limit": 100}),
+        )
+        .await;
+    assert_eq!(history_texts(&history), expected);
+}
+
+#[tokio::test]
+async fn live_extension_state_event_is_journaled_and_replayable() {
+    let (mut client, _handle, env) = spawn_support_server();
+    client.initialize().await;
+    let session_id = create_session(&mut client).await;
+    let loaded = client
+        .call("session/load", json!({"session_id": session_id}))
+        .await;
+    let epoch = loaded["snapshot"]["log_epoch"].as_u64().expect("epoch");
+    assert!(
+        loaded["snapshot"].get("extension_states").is_none(),
+        "empty extension state list is omitted: {loaded}"
+    );
+
+    env.store()
+        .append(
+            &session_id,
+            EntryKind::ExtensionState {
+                extension: "loom-goal".to_string(),
+                key: "goal".to_string(),
+                value: json!({"status": "active"}),
+                status: Some(session_status("Goal active", SessionStateLevel::Warning)),
+            },
+        )
+        .unwrap();
+    let update = ExtensionStateSnapshot {
+        extension: "loom-goal".to_string(),
+        key: "goal".to_string(),
+        revision: 1,
+        value: json!({"status": "active"}),
+        status: Some(protocol_status("Goal active", ExtensionStateLevel::Warning)),
+    };
+    env.hooks.queue_extension_update(update.clone());
+
+    let event = tokio::time::timeout(std::time::Duration::from_secs(2), client.next_event())
+        .await
+        .expect("extension state event before timeout");
+    assert_eq!(event.seq, 1);
+    assert_eq!(event.session_id, session_id);
+    match &event.event {
+        SessionEvent::ExtensionState {
+            extension,
+            key,
+            revision,
+            value,
+            status,
+        } => {
+            assert_eq!(extension, "loom-goal");
+            assert_eq!(key, "goal");
+            assert_eq!(*revision, 1);
+            assert_eq!(value, &json!({"status": "active"}));
+            assert_eq!(
+                status,
+                &Some(protocol_status("Goal active", ExtensionStateLevel::Warning))
+            );
+        }
+        other => panic!("expected extension state event, got {other:?}"),
+    }
+
+    let reloaded = client
+        .call("session/load", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(reloaded["snapshot"]["seq"], 1);
+    assert_eq!(
+        reloaded["snapshot"]["extension_states"][0],
+        serde_json::to_value(&update).unwrap()
+    );
+
+    let subscribed = client
+        .call(
+            "session/subscribe",
+            json!({
+                "session_id": session_id,
+                "after_seq": 0,
+                "log_epoch": epoch
+            }),
+        )
+        .await;
+    assert_eq!(subscribed["replayed"], true);
+    let replayed = tokio::time::timeout(std::time::Duration::from_secs(2), client.next_event())
+        .await
+        .expect("replayed event before timeout");
+    assert_eq!(replayed.seq, 1);
+    assert!(matches!(
+        replayed.event,
+        SessionEvent::ExtensionState { .. }
+    ));
+}
+
+#[tokio::test]
+async fn extension_state_updates_appended_during_turn_are_emitted_at_completion() {
+    let (mut client, _handle, _env) = spawn_support_server();
+    client.initialize().await;
+    let session_id = create_session(&mut client).await;
+
+    let update = ExtensionStateSnapshot {
+        extension: "loom-goal".to_string(),
+        key: "goal".to_string(),
+        revision: 2,
+        value: json!({"status": "complete"}),
+        status: Some(protocol_status(
+            "Goal complete",
+            ExtensionStateLevel::Success,
+        )),
+    };
+    _env.hooks.push_behavior(Behavior::UpdatesDuringTurn {
+        entries: vec![EntryKind::ExtensionState {
+            extension: "loom-goal".to_string(),
+            key: "goal".to_string(),
+            value: json!({"status": "complete"}),
+            status: Some(session_status("Goal complete", SessionStateLevel::Success)),
+        }],
+        updates: vec![update],
+        reply: "done".to_string(),
+    });
+
+    client
+        .call(
+            "session/prompt",
+            prompt_params(&session_id, "finish the goal", "follow_up"),
+        )
+        .await;
+    let mut events = collect_agent_ends(&mut client, 1).await;
+    let state_event = tokio::time::timeout(std::time::Duration::from_secs(2), client.next_event())
+        .await
+        .expect("extension state event after turn before timeout");
+    events.push(state_event);
+    assert_eq!(user_texts(&events), vec!["finish the goal"]);
+    assert_eq!(assistant_texts(&events), vec!["done"]);
+    assert!(events.iter().any(|params| matches!(
+        &params.event,
+        SessionEvent::ExtensionState {
+            extension,
+            key,
+            value,
+            ..
+        } if extension == "loom-goal"
+            && key == "goal"
+            && value == &json!({"status": "complete"})
+    )));
+
+    let loaded = client
+        .call("session/load", json!({"session_id": session_id}))
+        .await;
+    let states = loaded["snapshot"]["extension_states"].as_array().unwrap();
+    assert_eq!(states.len(), 1);
+    assert_eq!(states[0]["extension"], "loom-goal");
+    assert_eq!(states[0]["value"], json!({"status": "complete"}));
+    // The path is: user message (1), extension state (2), assistant (3).
+    assert_eq!(states[0]["revision"], 2);
+}
+
+#[tokio::test]
+async fn visible_extension_input_wake_input_emits_user_message_once() {
+    let (mut client, _handle, env) = spawn_support_server();
+    client.initialize().await;
+    let session_id = create_session(&mut client).await;
+
+    env.hooks.push_behavior(Behavior::ReplyWithEntries {
+        entries: vec![EntryKind::ExtensionInput {
+            extension: "loom-goal".to_string(),
+            source: "extension:loom-goal".to_string(),
+            trigger: "auto_continue".to_string(),
+            visibility: ExtensionInputVisibility::User,
+            idempotency_key: "visible-wake".to_string(),
+            message: loom_core::Message::user("visible continuation"),
+        }],
+        reply: "visible reply".to_string(),
+    });
+    env.hooks.queue_wake_input(loom_app_server::WakeInput::new(
+        loom_core::AgentInput::text("visible continuation"),
+    ));
+
+    let events = collect_agent_ends(&mut client, 1).await;
+    assert_eq!(user_texts(&events), vec!["visible continuation"]);
+    assert_eq!(assistant_texts(&events), vec!["visible reply"]);
+
+    let loaded = client
+        .call("session/load", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(
+        snapshot_texts(&loaded),
+        vec![
+            "visible continuation".to_string(),
+            "visible reply".to_string()
+        ],
+        "visible extension input must appear once in the snapshot"
+    );
+    let messages = loaded["snapshot"]["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    let user: loom_core::Message = serde_json::from_value(messages[0]["message"].clone()).unwrap();
+    assert_eq!(text_of(&user), Some("visible continuation".to_string()));
+    assert_eq!(
+        user.provenance.as_ref().map(|p| p.source.as_str()),
+        Some("extension:loom-goal")
+    );
+
+    let history = client
+        .call(
+            "session/history",
+            json!({"session_id": session_id, "limit": 100}),
+        )
+        .await;
+    assert_eq!(
+        history_texts(&history),
+        vec![
+            "visible continuation".to_string(),
+            "visible reply".to_string()
+        ]
+    );
+}

@@ -51,38 +51,50 @@ impl SubagentHost {
             let rejected = Arc::clone(&rejected);
             let record_error = Arc::clone(&record_error);
             Arc::new(move |event: SubAgentEvent| {
-                if let SubAgentEvent::Started {
-                    child_session_id, ..
-                } = &event
-                {
-                    if rejected
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .contains(child_session_id)
-                    {
-                        return;
-                    }
-                    let first = recorded
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .insert(child_session_id.clone());
-                    if first
-                        && let Err(error) = host.append_parent_record(
-                            &record_context,
-                            &record_spec,
-                            child_session_id,
-                        )
-                    {
-                        rejected
+                match &event {
+                    SubAgentEvent::Started {
+                        child_session_id, ..
+                    } => {
+                        if rejected
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .contains(child_session_id)
+                        {
+                            return;
+                        }
+                        let first = recorded
                             .lock()
                             .unwrap_or_else(|error| error.into_inner())
                             .insert(child_session_id.clone());
-                        *record_error
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner()) = Some(error);
-                        return;
+                        if first
+                            && let Err(error) = host.append_parent_record(
+                                &record_context,
+                                &record_spec,
+                                child_session_id,
+                            )
+                        {
+                            rejected
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .insert(child_session_id.clone());
+                            *record_error
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner()) = Some(error);
+                            return;
+                        }
+                        host.track_background(child_session_id);
                     }
-                } else if let Some(child_session_id) = event_child_session_id(&event)
+                    SubAgentEvent::Completed {
+                        child_session_id, ..
+                    }
+                    | SubAgentEvent::Failed {
+                        child_session_id, ..
+                    } => {
+                        host.untrack_background(child_session_id);
+                    }
+                    _ => {}
+                }
+                if let Some(child_session_id) = event_child_session_id(&event)
                     && rejected
                         .lock()
                         .unwrap_or_else(|error| error.into_inner())
@@ -119,7 +131,16 @@ impl SubagentHost {
         {
             let _ = self.inner.runtime.stop_child(&handle.child_session_id);
             self.abort_spawned_child(&handle.child_session_id, worktree);
+            self.untrack_background(&handle.child_session_id);
             return Err(error);
+        }
+        if self
+            .inner
+            .runtime
+            .child_status(&handle.child_session_id)
+            .is_some()
+        {
+            self.track_background(&handle.child_session_id);
         }
         Ok(handle)
     }
@@ -269,7 +290,9 @@ impl SubagentHost {
     ) -> Result<(), LoomError> {
         let context = self.context()?;
         find_parent_child_record(&context, caller_session_id, child_session_id)?;
-        self.runtime().stop_child(child_session_id)
+        self.runtime().stop_child(child_session_id)?;
+        self.untrack_background(child_session_id);
+        Ok(())
     }
 
     /// Stop a running background child owned by the host's current session.

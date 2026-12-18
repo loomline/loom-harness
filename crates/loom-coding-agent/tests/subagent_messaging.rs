@@ -588,6 +588,10 @@ async fn live_send_and_stop_reject_unowned_callers_and_allow_owner() {
         extension_definitions: Vec::new(),
         model_info: None,
         builtin_tool_names: Default::default(),
+        #[cfg(feature = "scripting")]
+        extension_hooks: loom_core::HookRegistry::new(),
+        #[cfg(feature = "scripting")]
+        extension_set: None,
     };
     let host = SubagentHost::new(context).unwrap();
     let definition = host.resolve_definition("worker").unwrap();

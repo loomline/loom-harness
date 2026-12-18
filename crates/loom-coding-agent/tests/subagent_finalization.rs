@@ -392,6 +392,10 @@ async fn child_events_are_forwarded_after_persistence_exactly_once() {
         extension_definitions: Vec::new(),
         model_info: None,
         builtin_tool_names: Default::default(),
+        #[cfg(feature = "scripting")]
+        extension_hooks: loom_core::HookRegistry::new(),
+        #[cfg(feature = "scripting")]
+        extension_set: None,
     };
     let host = SubagentHost::new(context).unwrap();
     let definition = host.resolve_definition("default").unwrap();
@@ -818,6 +822,10 @@ fn fail_store_host(
         extension_definitions: Vec::new(),
         model_info: None,
         builtin_tool_names: Default::default(),
+        #[cfg(feature = "scripting")]
+        extension_hooks: loom_core::HookRegistry::new(),
+        #[cfg(feature = "scripting")]
+        extension_set: None,
     };
     let host = SubagentHost::new(context).unwrap();
     (dir, store, parent.id, host)

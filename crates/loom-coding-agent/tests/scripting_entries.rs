@@ -151,13 +151,13 @@ loom.register_tool{
                 EntryKind::Custom {
                     namespace: Some(namespace),
                     ..
-                } if namespace == "extension:notes"
+                } if namespace == "extension:entries:notes"
             )
         })
         .expect("custom entry with extension namespace");
     match &entry.kind {
         EntryKind::Custom { namespace, data } => {
-            assert_eq!(namespace.as_deref(), Some("extension:notes"));
+            assert_eq!(namespace.as_deref(), Some("extension:entries:notes"));
             assert_eq!(data, &json!({"note": "hello", "count": 2}));
         }
         other => panic!("unexpected entry kind: {other:?}"),

@@ -3,6 +3,7 @@
 use loom_core::{AgentInput, ContentBlock, ContextTransform, LoomError, Message, PromptSection};
 use serde_json::{Value as JsonValue, json};
 
+use crate::bridge::parse_content_blocks_json;
 use crate::convert::{LuaReply, json_type_name};
 use crate::decision::{
     Decision, apply_sections_json, has_key, parse_decision, parse_messages_json,
@@ -11,20 +12,6 @@ use crate::decision::{
 use crate::registrations::HookEvent;
 
 use super::{HookRegistration, LuaHook};
-
-fn parse_content_blocks_json(json: JsonValue) -> Result<Vec<ContentBlock>, String> {
-    match json {
-        JsonValue::Object(map) if map.is_empty() => Ok(Vec::new()),
-        JsonValue::Array(_) => serde_json::from_value(json).map_err(|error| error.to_string()),
-        JsonValue::Object(_) => match serde_json::from_value::<Vec<ContentBlock>>(json.clone()) {
-            Ok(blocks) => Ok(blocks),
-            Err(_) => serde_json::from_value::<ContentBlock>(json)
-                .map(|block| vec![block])
-                .map_err(|error| error.to_string()),
-        },
-        other => Err(format!("expected table, got {}", json_type_name(&other))),
-    }
-}
 
 pub(super) async fn transform_input(
     hook: &LuaHook,

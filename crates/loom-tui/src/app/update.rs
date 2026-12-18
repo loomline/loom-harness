@@ -162,6 +162,21 @@ impl AppState {
             SessionEvent::Error { error, .. } => {
                 self.status_hint = Some(error.message.clone());
             }
+            SessionEvent::ExtensionState {
+                extension,
+                key,
+                revision,
+                value,
+                status,
+            } => {
+                self.apply_extension_state(
+                    extension,
+                    key,
+                    *revision,
+                    value.clone(),
+                    status.clone(),
+                );
+            }
             _ => {}
         }
         search_effects
@@ -227,6 +242,7 @@ impl AppState {
                     self.info = snapshot.info.clone();
                     self.usage = snapshot.usage.clone();
                     self.context = snapshot.info.context.clone();
+                    self.set_extension_states(&snapshot.extension_states);
                     self.fork_choices = fork_choices_from_snapshot(snapshot);
                 }
                 Vec::new()
@@ -466,6 +482,7 @@ impl AppState {
         self.info = snapshot.info.clone();
         self.usage = snapshot.usage.clone();
         self.context = snapshot.info.context.clone();
+        self.set_extension_states(&snapshot.extension_states);
         self.cursor = Some(SessionCursor::from_snapshot(snapshot));
         self.history_cursor = snapshot.history_cursor.clone();
         self.history_loading = false;
@@ -505,6 +522,7 @@ impl AppState {
         self.info = snapshot.info.clone();
         self.usage = snapshot.usage.clone();
         self.context = snapshot.info.context.clone();
+        self.set_extension_states(&snapshot.extension_states);
         self.cursor = Some(SessionCursor::from_snapshot(snapshot));
         self.history_cursor = snapshot.history_cursor.clone();
         self.history_loading = false;

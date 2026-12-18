@@ -11,9 +11,11 @@ use loom_resources::load_resources;
 use loom_session::EntryKind;
 
 use crate::config::{self, Config, ResolvedModel};
+#[cfg(feature = "scripting")]
+use crate::extensions::extension_only_hooks;
 use crate::extensions::{
-    extension_command_infos, extension_hooks, extension_infos, extension_middlewares,
-    extension_shared_hooks, extension_subagents, extension_tools, reload_session_extensions,
+    builtin_shared_hooks, extension_command_infos, extension_hooks, extension_infos,
+    extension_middlewares, extension_subagents, extension_tools, reload_session_extensions,
     select_provider, select_provider_lua,
 };
 #[cfg(feature = "scripting")]
@@ -42,6 +44,11 @@ impl CodingSession {
     /// subagent definitions while keeping the previous extension generation
     /// and subagent registry active.
     pub fn try_reload_extensions(&mut self) -> Result<bool, LoomError> {
+        #[cfg(feature = "scripting")]
+        let previous_generation = self
+            .extensions
+            .as_ref()
+            .map(|host| host.current().generation());
         let base_resources = load_resources(
             &self.workspace,
             &config_dir(&self.workspace),
@@ -64,19 +71,35 @@ impl CodingSession {
             #[cfg(not(feature = "scripting"))]
             let _ = &base_resources;
         }
+        let main_scope = self.main_scope();
         let Some(resources) = reload_session_extensions(
             &self.workspace,
             &self.config,
             self.store.clone(),
             self.session_id_shared.clone(),
+            self.extension_runtime(),
             &base_resources,
             &self.resources,
             &mut self.extensions,
             &mut self.package_dirs,
             self.extension_ui_slot.clone(),
+            &main_scope,
         ) else {
             return Ok(false);
         };
+        // Extension jobs are bound to a generation; only an actual host reload
+        // invalidates them. A no-op reload check must leave in-flight verifier
+        // and auxiliary model jobs running.
+        #[cfg(feature = "scripting")]
+        {
+            let next_generation = self
+                .extensions
+                .as_ref()
+                .map(|host| host.current().generation());
+            if next_generation != previous_generation {
+                self.extension_runtime.cancel_all_jobs();
+            }
+        }
         self.resources = resources;
         // An extension-provided provider may have changed with the reload;
         // only explicit overrides pin the provider across reloads.
@@ -110,6 +133,7 @@ impl CodingSession {
         let capability_resources = merge_preview_resources(base_resources, &layer.resources);
         let options = loom_script::ExtensionOptions::default()
             .with_entry_sink(Arc::new(DiscardEntrySink))
+            .with_extension_configs(self.config.extension_configs())
             .with_host_capabilities(packages::host_capabilities(&capability_resources))
             .with_package_dirs(layer.dirs)
             .with_workspace_trusted(self.config.trust_project);
@@ -216,8 +240,10 @@ impl CodingSession {
             ),
             resources: self.resources.clone(),
             toolkit,
-            hooks: extension_shared_hooks(&self.builtins, &self.extensions),
-            middlewares: extension_middlewares(&self.extensions),
+            hooks: builtin_shared_hooks(&self.builtins),
+            #[cfg(feature = "scripting")]
+            extension_hooks: extension_only_hooks(&self.extensions, &self.main_scope()),
+            middlewares: extension_middlewares(&self.extensions, &self.main_scope()),
             context_hook: Some(self.builtins.context_hook()),
             provider_resolver: Some(self.provider_resolver()),
             notifications: Some(self.notifications.clone()),
@@ -225,6 +251,8 @@ impl CodingSession {
             extension_definitions: extension_subagents(&self.extensions),
             model_info: Some(self.resolved.info.clone()),
             builtin_tool_names,
+            #[cfg(feature = "scripting")]
+            extension_set: self.extensions.as_ref().map(|host| host.current()),
         }
     }
 
@@ -245,6 +273,7 @@ impl CodingSession {
         session_id: &str,
         plan: &PlanModeState,
     ) -> Result<SystemPrompt, LoomError> {
+        let main_scope = self.main_scope();
         // Builtins capture the definition registry when constructed (for the
         // delegate tool description), so refresh the host before building them.
         self.subagent.update_context(self.subagent_context())?;
@@ -265,12 +294,12 @@ impl CodingSession {
         );
         let (tools, builtin_tool_names) = assemble_tools(
             &self.workspace,
-            extension_tools(&builtins, &self.extensions),
+            extension_tools(&builtins, &self.extensions, &main_scope),
             &self.config,
         );
-        let hooks = extension_hooks(&builtins, &self.extensions);
+        let hooks = extension_hooks(&builtins, &self.extensions, &main_scope);
         let builtin_middlewares = builtins.middlewares();
-        let extension_middlewares = extension_middlewares(&self.extensions);
+        let extension_middlewares = extension_middlewares(&self.extensions, &main_scope);
         let (agent, toolkit, system_prompt, middlewares) = rebuild_agent(AgentBuild {
             workspace: &self.workspace,
             provider: &self.provider,
@@ -300,6 +329,8 @@ impl CodingSession {
         self.hooks = hooks;
         self.middlewares = middlewares;
         self.subagent.update_context(next_context)?;
+        self.extension_runtime.set_steer_target(self.agent.clone());
+        self.sync_extension_runtime_context();
         Ok(system_prompt)
     }
 
@@ -372,6 +403,7 @@ impl CodingSession {
         self.provider = new_provider;
         self.rebuild_current_agent();
         self.pending_steering = Arc::new(Mutex::new(Vec::new()));
+        self.extension_runtime.mark_local_user_pending(false);
         Ok(())
     }
 
@@ -426,6 +458,9 @@ impl CodingSession {
             return Err(error);
         }
         self.pending_steering = Arc::new(Mutex::new(Vec::new()));
+        self.extension_runtime.reset_for_session();
+        self.extension_runtime.set_last_trigger("user");
+        self.sync_extension_runtime_context();
         Ok(new_id)
     }
 }

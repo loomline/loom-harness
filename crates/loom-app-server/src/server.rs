@@ -383,6 +383,7 @@ async fn shutdown(state: &Arc<ConnectionState>) {
                     tasks.push(task);
                 }
             }
+            runtime.shared.sync_user_input_pending(&runtime_state);
         }
         let _ = crate::broker::resolve_all_pending(&runtime.shared, "cancelled").await;
     }

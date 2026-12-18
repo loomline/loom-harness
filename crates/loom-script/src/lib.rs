@@ -201,9 +201,12 @@
 //! errors) accumulate until drained by [`ExtensionSet::take_runtime_errors`].
 
 mod actor;
+mod bridge;
 mod command;
 mod convert;
 mod decision;
+mod event_payload;
+mod generation;
 mod hook;
 mod host;
 mod lua_api;
@@ -213,6 +216,7 @@ mod provider;
 mod registrations;
 mod runtime;
 mod set;
+mod settled;
 mod tool;
 mod ui;
 
@@ -228,7 +232,7 @@ pub use loom_ext::{
     SessionShutdownReason, SessionStartReason,
 };
 pub use loom_subagent::SubagentDefinition;
-pub use set::ExtensionSet;
+pub use set::{ExtensionSet, ScopedExtensionSet};
 
 /// Extension API version implemented by this runtime (matches
 /// `loom_ext::EXTENSION_API_VERSION`).

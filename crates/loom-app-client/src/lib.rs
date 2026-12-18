@@ -20,8 +20,9 @@ pub use events::{ClientEvent, EventStream, TryRecvError};
 pub use interactions::PendingInteractions;
 
 pub use loom_protocol::events::{
-    ContextUsage, MessageDelta, SessionEvent, SessionEventParams, SessionInfo, SessionPlanState,
-    SessionUsageSummary, ToolUpdate, TruncatedOutput,
+    ContextUsage, ExtensionStateLevel, ExtensionStateSnapshot, ExtensionStateStatus, MessageDelta,
+    SessionEvent, SessionEventParams, SessionInfo, SessionPlanState, SessionUsageSummary,
+    ToolUpdate, TruncatedOutput,
 };
 pub use loom_protocol::params::{
     ArtifactReadParams, AttachmentAbortParams, AttachmentBeginParams, AttachmentChunkParams,

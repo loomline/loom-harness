@@ -823,7 +823,7 @@ async fn reload_updates_extension_resources_and_dispatches_lifecycle() {
         .into_iter()
         .filter_map(|entry| match entry.kind {
             EntryKind::Custom { namespace, data }
-                if namespace.as_deref() == Some("extension:life") =>
+                if namespace.as_deref() == Some("extension:resources:life") =>
             {
                 Some(data)
             }

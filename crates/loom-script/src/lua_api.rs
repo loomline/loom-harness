@@ -7,8 +7,9 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Duration;
 
-use loom_core::PermissionMode;
+use loom_core::{ExecutionMode, PermissionMode, ToolScope};
 use loom_ext::{
     COMMAND_REGISTER, EVENT_SUBSCRIBE, HOOK_REGISTER, MIDDLEWARE_REGISTER, PROVIDER_REGISTER,
     SKILL_REGISTER, SUBAGENT_REGISTER, TEMPLATE_REGISTER, TOOL_REGISTER,
@@ -17,8 +18,12 @@ use loom_subagent::SubagentDefinition;
 use mlua::{Function, Lua, Result as LuaResult, Table, Value};
 use serde_json::json;
 
+use crate::bridge::{parse_model_complete_json, parse_state_status_json};
 use crate::convert::{field, lua_to_json};
-use crate::registrations::{HookEvent, MiddlewarePoint, RegistrationDescriptor, SetupState};
+use crate::registrations::{
+    HookEvent, MiddlewarePoint, MiddlewareRegistration, RegistrationDescriptor, SetupState,
+    ToolRegistration,
+};
 use crate::runtime::CALLBACKS_KEY;
 
 fn reg_err(message: impl Into<String>) -> mlua::Error {
@@ -214,18 +219,77 @@ pub(crate) fn setup_lua(lua: &Lua, state: &Rc<RefCell<SetupState>>) -> LuaResult
         let context = format!("loom.register_tool `{name}`");
         let description = optional_string(&spec, "description", &context)?;
         let parameters = parameters_from_spec(&spec, &context)?;
+        let execution_mode = match field(&spec, "execution_mode") {
+            Value::Nil => ExecutionMode::Parallel,
+            Value::String(mode) => match mode.to_string_lossy().as_str() {
+                "parallel" => ExecutionMode::Parallel,
+                "sequential" => ExecutionMode::Sequential,
+                other => {
+                    return Err(reg_err(format!(
+                        "{context}: `execution_mode` must be 'parallel' or 'sequential', got `{other}`"
+                    )));
+                }
+            },
+            other => {
+                return Err(reg_err(format!(
+                    "{context}: `execution_mode` must be a string, got {}",
+                    other.type_name()
+                )));
+            }
+        };
+        let timeout = match optional_unsigned(&spec, "timeout_ms", &context)? {
+            None => None,
+            Some(0) => {
+                return Err(reg_err(format!(
+                    "{context}: `timeout_ms` must be greater than 0"
+                )));
+            }
+            Some(millis) => Some(Duration::from_millis(millis)),
+        };
+        let read_only = match field(&spec, "read_only") {
+            Value::Nil => false,
+            Value::Boolean(value) => value,
+            other => {
+                return Err(reg_err(format!(
+                    "{context}: `read_only` must be a boolean, got {}",
+                    other.type_name()
+                )));
+            }
+        };
+        let scope = match field(&spec, "scope") {
+            Value::Nil => ToolScope::All,
+            Value::String(scope) => match scope.to_string_lossy().as_str() {
+                "all" => ToolScope::All,
+                "main" => ToolScope::Main,
+                other => {
+                    return Err(reg_err(format!(
+                        "{context}: `scope` must be 'all' or 'main', got `{other}`"
+                    )));
+                }
+            },
+            other => {
+                return Err(reg_err(format!(
+                    "{context}: `scope` must be a string, got {}",
+                    other.type_name()
+                )));
+            }
+        };
         let execute = required_function(&spec, "execute", &context)?;
         let callback_key = next_key(&state_ref, "tool", &name);
         store_callback(lua, &callback_key, execute)?;
         state_ref
             .borrow_mut()
             .registrations
-            .push(RegistrationDescriptor::Tool {
+            .push(RegistrationDescriptor::Tool(ToolRegistration {
                 name,
                 description,
                 parameters,
                 callback_key,
-            });
+                execution_mode,
+                timeout,
+                read_only,
+                scope,
+            }));
         Ok(())
     })?;
     loom.set("register_tool", register_tool)?;
@@ -247,6 +311,25 @@ pub(crate) fn setup_lua(lua: &Lua, state: &Rc<RefCell<SetupState>>) -> LuaResult
                     "loom.on: unknown hook event `{event_name}` (expected a hook point, life cycle event, or on_system_prompt)"
                 )));
             };
+            if event_name == "agent_settled" {
+                begin_registration(&state_ref, "loom.on", EVENT_SUBSCRIBE)?;
+                let callback = match callback {
+                    Value::Function(func) => func,
+                    other => {
+                        return Err(reg_err(format!(
+                            "loom.on `{event_name}`: callback must be a function, got {}",
+                            other.type_name()
+                        )));
+                    }
+                };
+                let callback_key = next_key(&state_ref, "settled", &event_name);
+                store_callback(lua, &callback_key, callback)?;
+                state_ref
+                    .borrow_mut()
+                    .registrations
+                    .push(RegistrationDescriptor::Settled { callback_key });
+                return Ok(());
+            }
             let token = if event.is_notification() {
                 EVENT_SUBSCRIBE
             } else {
@@ -341,7 +424,10 @@ pub(crate) fn setup_lua(lua: &Lua, state: &Rc<RefCell<SetupState>>) -> LuaResult
         state_ref
             .borrow_mut()
             .registrations
-            .push(RegistrationDescriptor::Middleware { name, callbacks });
+            .push(RegistrationDescriptor::Middleware(MiddlewareRegistration {
+                name,
+                callbacks,
+            }));
         Ok(())
     })?;
     loom.set("register_middleware", register_middleware)?;
@@ -524,6 +610,89 @@ pub(crate) fn setup_lua(lua: &Lua, state: &Rc<RefCell<SetupState>>) -> LuaResult
             .map_err(|error| reg_err(error.to_string()))
     })?;
     loom.set("append_entry", append_entry)?;
+
+    let state_ref = Rc::clone(state);
+    let set_state = lua.create_function(move |_, arg: Value| -> LuaResult<String> {
+        let context = current_context(&state_ref, "loom.set_state")?;
+        let options = expect_table(arg, "loom.set_state")?;
+        let key = match field(&options, "key") {
+            Value::String(key) if !key.to_string_lossy().is_empty() => key.to_string_lossy(),
+            Value::String(_) | Value::Nil => {
+                return Err(reg_err(
+                    "loom.set_state: `key` (state key) must be a non-empty string",
+                ));
+            }
+            other => {
+                return Err(reg_err(format!(
+                    "loom.set_state: `key` (state key) must be a string, got {}",
+                    other.type_name()
+                )));
+            }
+        };
+        let value = field(&options, "value");
+        if matches!(value, Value::Nil) {
+            return Err(reg_err("loom.set_state: `value` is required"));
+        }
+        let value = lua_to_json(value)
+            .map_err(|error| reg_err(format!("loom.set_state: invalid `value`: {error}")))?;
+        let status_value = field(&options, "status");
+        let status_json =
+            if matches!(status_value, Value::Nil) {
+                None
+            } else {
+                Some(lua_to_json(status_value).map_err(|error| {
+                    reg_err(format!("loom.set_state: invalid `status`: {error}"))
+                })?)
+            };
+        let status = parse_state_status_json(status_json)
+            .map_err(|error| reg_err(format!("loom.set_state: {error}")))?;
+        context
+            .append_state(&key, value, status)
+            .map_err(|error| reg_err(error.to_string()))
+    })?;
+    loom.set("set_state", set_state)?;
+
+    let state_ref = Rc::clone(state);
+    let model = lua.create_table()?;
+    let complete = lua.create_function(move |_, arg: Value| -> LuaResult<String> {
+        let context = current_context(&state_ref, "loom.model.complete")?;
+        let json =
+            lua_to_json(arg).map_err(|error| reg_err(format!("loom.model.complete: {error}")))?;
+        let request = parse_model_complete_json(json)
+            .map_err(|error| reg_err(format!("loom.model.complete: {error}")))?;
+        context
+            .model_complete(request)
+            .map_err(|error| reg_err(format!("loom.model.complete: {}", error.message)))
+    })?;
+    model.set("complete", complete)?;
+    loom.set("model", model)?;
+
+    let state_ref = Rc::clone(state);
+    let jobs = lua.create_table()?;
+    let cancel = lua.create_function(move |_, job_id: Value| -> LuaResult<bool> {
+        let context = current_context(&state_ref, "loom.jobs.cancel")?;
+        let job_id = match job_id {
+            Value::String(job_id) if !job_id.to_string_lossy().is_empty() => {
+                job_id.to_string_lossy()
+            }
+            Value::String(_) | Value::Nil => {
+                return Err(reg_err(
+                    "loom.jobs.cancel: `job_id` must be a non-empty job id string",
+                ));
+            }
+            other => {
+                return Err(reg_err(format!(
+                    "loom.jobs.cancel: `job_id` must be a job id string, got {}",
+                    other.type_name()
+                )));
+            }
+        };
+        context
+            .cancel_model_job(&job_id)
+            .map_err(|error| reg_err(format!("loom.jobs.cancel: {}", error.message)))
+    })?;
+    jobs.set("cancel", cancel)?;
+    loom.set("jobs", jobs)?;
 
     lua.globals().set("loom", loom)?;
     Ok(())

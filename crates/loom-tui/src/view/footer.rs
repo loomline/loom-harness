@@ -1,5 +1,6 @@
 //! Footer status line composition.
 
+use loom_app_client::ExtensionStateLevel;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
@@ -23,8 +24,8 @@ pub(crate) fn footer_line(state: &AppState, width: usize, theme: &Theme) -> Line
 }
 
 /// Left-aligned footer segments: Vim mode, hint, session, model, mode, plan,
-/// thinking. The Vim segment is omitted when modal editing is disabled so
-/// footer output stays unchanged by default.
+/// thinking, extension statuses. The Vim segment is omitted when modal editing
+/// is disabled so footer output stays unchanged by default.
 pub(crate) fn footer_left_spans(state: &AppState, theme: &Theme) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     if let Some(label) = state.vim.mode_label() {
@@ -62,6 +63,30 @@ pub(crate) fn footer_left_spans(state: &AppState, theme: &Theme) -> Vec<Span<'st
             theme.footer,
             theme,
         );
+    }
+    for extension_state in &state.extension_states {
+        let Some(status) = extension_state.status.as_ref() else {
+            continue;
+        };
+        let text = sanitize_inline(&status.text);
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let key = sanitize_inline(&extension_state.key);
+        let key = key.trim();
+        let label = if key.is_empty() {
+            text.to_string()
+        } else {
+            format!("{key}: {text}")
+        };
+        let style = match status.level {
+            ExtensionStateLevel::Info => theme.footer,
+            ExtensionStateLevel::Warning => theme.warning,
+            ExtensionStateLevel::Error => theme.error,
+            ExtensionStateLevel::Success => theme.success,
+        };
+        push_segment(&mut spans, &label, style, theme);
     }
     spans
 }

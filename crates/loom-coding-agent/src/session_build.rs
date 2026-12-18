@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use loom_artifacts::{BlobStore, OutputBudgetConfig, OutputBudgetMiddleware};
@@ -123,6 +124,7 @@ pub fn config_dir(workspace: &Path) -> PathBuf {
 pub struct SteerHandle {
     pub(crate) agent: Agent,
     pub(crate) pending: Arc<Mutex<Vec<AgentInput>>>,
+    pub(crate) pending_flag: Option<Arc<AtomicBool>>,
 }
 
 impl SteerHandle {
@@ -134,6 +136,9 @@ impl SteerHandle {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(input);
+        if let Some(flag) = &self.pending_flag {
+            flag.store(true, Ordering::SeqCst);
+        }
     }
 }
 

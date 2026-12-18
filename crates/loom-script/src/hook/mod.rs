@@ -8,12 +8,13 @@
 mod context;
 mod event;
 mod provider;
+mod request_context;
 mod tool;
 
 use async_trait::async_trait;
 use loom_core::{
-    AgentInput, ContextTransform, ErrorKind, ErrorPhase, Hook, HookDecision, LoomError, Message,
-    ModelRequest, PromptSection, ToolCallContext, ToolResult,
+    AgentInput, ContextItem, ContextTransform, ErrorKind, ErrorPhase, Hook, HookDecision,
+    LoomError, Message, ModelRequest, PromptSection, RequestContext, ToolCallContext, ToolResult,
 };
 use loom_ext::ExtensionContext;
 use serde::Serialize;
@@ -25,6 +26,7 @@ use crate::registrations::HookEvent;
 
 pub(crate) use event::{EventDispatchHook, LuaEventHandler};
 
+#[derive(Clone)]
 pub(crate) struct HookRegistration {
     pub(crate) event: HookEvent,
     pub(crate) event_name: String,
@@ -73,7 +75,7 @@ impl LuaHook {
         )
     }
 
-    pub(crate) fn serialize<T: Serialize>(
+    pub(crate) fn serialize<T: Serialize + ?Sized>(
         &self,
         reg: &HookRegistration,
         what: &str,
@@ -88,11 +90,12 @@ impl LuaHook {
         reg: &HookRegistration,
         event_json: JsonValue,
     ) -> Result<LuaReply, LoomError> {
-        match self
+        let result = self
             .actor
             .invoke(reg.callback_key.clone(), event_json, self.context.clone())
-            .await
-        {
+            .await;
+        self.context.flush_runtime_inputs();
+        match result {
             Ok(reply) => Ok(reply),
             Err(message) => Err(self.fail(reg, message)),
         }
@@ -141,5 +144,12 @@ impl Hook for LuaHook {
 
     async fn on_system_prompt(&self, sections: &mut Vec<PromptSection>) -> Result<(), LoomError> {
         context::on_system_prompt(self, sections).await
+    }
+
+    async fn request_context(
+        &self,
+        context: &RequestContext<'_>,
+    ) -> Result<Vec<ContextItem>, LoomError> {
+        request_context::request_context(self, context).await
     }
 }

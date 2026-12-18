@@ -1,12 +1,18 @@
 //! Child context derivation from the immediate parent's effective state.
 
+#[cfg(feature = "scripting")]
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
 use loom_artifacts::{BlobStore, OutputBudgetConfig, OutputBudgetMiddleware};
 use loom_compaction::{CompactionHandler, CompactionMiddleware};
+#[cfg(feature = "scripting")]
+use loom_core::ToolScope;
 use loom_core::{HookRegistry, LoomError, Middleware, RetryMiddleware, Tool, Toolkit};
+#[cfg(feature = "scripting")]
+use loom_ext::{AgentKind, BackgroundWorkSummary, ExecutionScope};
 use loom_providers::ModelInfo;
 use loom_session::Summarizer;
 use loom_subagent::{
@@ -74,6 +80,104 @@ pub(crate) fn derive_child_context(
         &parent.config,
     );
 
+    let permission_snapshot = parent
+        .permission_snapshot
+        .narrowed_by_mode(definition.permission_mode.as_ref());
+
+    let catalog = crate::config::build_catalog(&parent.config);
+    let (provider, provider_name, model, params, model_info): (_, _, _, _, ModelInfo) =
+        match definition.model.as_deref() {
+            Some(reference) => {
+                let resolved = crate::config::resolve_subagent_model(
+                    &parent.config,
+                    &catalog,
+                    &parent.provider_name,
+                    reference,
+                )?;
+                let same_target =
+                    resolved.provider == parent.provider_name && resolved.model == parent.model;
+                let provider = if resolved.provider == parent.provider_name {
+                    parent.provider.clone()
+                } else if let Some(resolver) = &parent.provider_resolver {
+                    resolver(&resolved)?
+                } else {
+                    crate::config::build_provider_with_config(&parent.config, &resolved)?
+                };
+                let (params, model_info) = if same_target {
+                    (
+                        parent.params.clone(),
+                        parent
+                            .model_info
+                            .clone()
+                            .unwrap_or_else(|| resolved.info.clone()),
+                    )
+                } else {
+                    (resolved.params.clone(), resolved.info.clone())
+                };
+                (
+                    provider,
+                    resolved.provider,
+                    resolved.model,
+                    params,
+                    model_info,
+                )
+            }
+            None => {
+                let model_info = parent
+                    .model_info
+                    .clone()
+                    .or_else(|| catalog.get(&parent.model).cloned())
+                    .unwrap_or_else(|| {
+                        config::fallback_model_info(&parent.model, &parent.provider_name)
+                    });
+                (
+                    parent.provider.clone(),
+                    parent.provider_name.clone(),
+                    parent.model.clone(),
+                    parent.params.clone(),
+                    model_info,
+                )
+            }
+        };
+
+    #[cfg(feature = "scripting")]
+    let child_scope = ExecutionScope {
+        session_id: child_session_id.to_string(),
+        agent_id: child_session_id.to_string(),
+        parent_session_id: Some(parent.session_id.clone()),
+        agent_kind: AgentKind::Subagent,
+        model: Some(model.clone()),
+        permission_mode: Some(permission_snapshot.mode().as_str().to_string()),
+        plan_mode: parent.permission_snapshot.is_plan_mode(),
+        trigger: Some("subagent".to_string()),
+        background_work: BackgroundWorkSummary::default(),
+    };
+    #[cfg(feature = "scripting")]
+    let child_scoped = parent
+        .extension_set
+        .as_ref()
+        .map(|set| set.scoped(child_scope.clone()));
+    #[cfg(feature = "scripting")]
+    let parent_extension_tool_names: HashSet<String> = parent
+        .extension_set
+        .as_ref()
+        .map(|set| {
+            set.tools()
+                .into_iter()
+                .map(|tool| tool.name().to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    #[cfg(feature = "scripting")]
+    let child_extension_tools: HashMap<String, Arc<dyn Tool>> = child_scoped
+        .as_ref()
+        .map(|set| {
+            set.tools()
+                .into_iter()
+                .map(|tool| (tool.name().to_string(), tool))
+                .collect()
+        })
+        .unwrap_or_default();
     let mut assembled_tools = Vec::with_capacity(parent_tools.len() + 4);
     if legacy_empty_parent {
         assembled_tools.push(delegate_tool.clone());
@@ -85,6 +189,16 @@ pub(crate) fn derive_child_context(
         let name = tool.name();
         if name == RESPOND_TO_COORDINATOR_TOOL_NAME {
             // Always reinjected below with the child's own session id.
+            continue;
+        }
+        #[cfg(feature = "scripting")]
+        if parent.extension_set.is_some() && parent_extension_tool_names.contains(name) {
+            if tool.scope() == ToolScope::Main {
+                continue;
+            }
+            if let Some(scoped_tool) = child_extension_tools.get(name) {
+                assembled_tools.push(scoped_tool.clone());
+            }
             continue;
         }
         if name == DELEGATE_TOOL_NAME
@@ -148,66 +262,6 @@ pub(crate) fn derive_child_context(
         .cloned()
         .collect();
 
-    let permission_snapshot = parent
-        .permission_snapshot
-        .narrowed_by_mode(definition.permission_mode.as_ref());
-
-    let catalog = crate::config::build_catalog(&parent.config);
-    let (provider, provider_name, model, params, model_info): (_, _, _, _, ModelInfo) =
-        match definition.model.as_deref() {
-            Some(reference) => {
-                let resolved = crate::config::resolve_subagent_model(
-                    &parent.config,
-                    &catalog,
-                    &parent.provider_name,
-                    reference,
-                )?;
-                let same_target =
-                    resolved.provider == parent.provider_name && resolved.model == parent.model;
-                let provider = if resolved.provider == parent.provider_name {
-                    parent.provider.clone()
-                } else if let Some(resolver) = &parent.provider_resolver {
-                    resolver(&resolved)?
-                } else {
-                    crate::config::build_provider_with_config(&parent.config, &resolved)?
-                };
-                let (params, model_info) = if same_target {
-                    (
-                        parent.params.clone(),
-                        parent
-                            .model_info
-                            .clone()
-                            .unwrap_or_else(|| resolved.info.clone()),
-                    )
-                } else {
-                    (resolved.params.clone(), resolved.info.clone())
-                };
-                (
-                    provider,
-                    resolved.provider,
-                    resolved.model,
-                    params,
-                    model_info,
-                )
-            }
-            None => {
-                let model_info = parent
-                    .model_info
-                    .clone()
-                    .or_else(|| catalog.get(&parent.model).cloned())
-                    .unwrap_or_else(|| {
-                        config::fallback_model_info(&parent.model, &parent.provider_name)
-                    });
-                (
-                    parent.provider.clone(),
-                    parent.provider_name.clone(),
-                    parent.model.clone(),
-                    parent.params.clone(),
-                    model_info,
-                )
-            }
-        };
-
     let mut hooks = HookRegistry::new();
     let context_hook = parent
         .context_hook
@@ -219,6 +273,19 @@ pub(crate) fn derive_child_context(
     for hook in parent.hooks.hooks() {
         hooks.add(hook.clone());
     }
+    #[cfg(feature = "scripting")]
+    let (extension_hooks, middlewares) = match &child_scoped {
+        Some(scoped) => {
+            let mut extension_hooks = HookRegistry::new();
+            for hook in scoped.hooks() {
+                extension_hooks.add(hook);
+            }
+            (extension_hooks, scoped.middlewares())
+        }
+        None => (parent.extension_hooks.clone(), parent.middlewares.clone()),
+    };
+    #[cfg(not(feature = "scripting"))]
+    let middlewares = parent.middlewares.clone();
 
     Ok(SubagentContext {
         workspace: child_workspace,
@@ -237,12 +304,16 @@ pub(crate) fn derive_child_context(
         hooks,
         // Only stateless extension middlewares are inherited; child run
         // middlewares are rebuilt from this context's own bindings.
-        middlewares: parent.middlewares.clone(),
+        middlewares,
         context_hook,
         provider_resolver: parent.provider_resolver.clone(),
         notifications: parent.notifications.clone(),
         budget: parent.budget.clone(),
         extension_definitions: parent.extension_definitions.clone(),
+        #[cfg(feature = "scripting")]
+        extension_hooks,
+        #[cfg(feature = "scripting")]
+        extension_set: parent.extension_set.clone(),
     })
 }
 
@@ -452,6 +523,10 @@ mod tests {
             extension_definitions: Vec::new(),
             model_info: None,
             builtin_tool_names,
+            #[cfg(feature = "scripting")]
+            extension_hooks: loom_core::HookRegistry::new(),
+            #[cfg(feature = "scripting")]
+            extension_set: None,
         };
         let host = SubagentHost::new(parent.clone()).unwrap();
         let child = derive_child_context(

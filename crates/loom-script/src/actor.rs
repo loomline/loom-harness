@@ -544,6 +544,7 @@ impl Actor {
             }
         };
 
+        let flush_context = context.clone();
         let previous = {
             let mut state = self.state.borrow_mut();
             state.active_context.replace(context)
@@ -552,6 +553,7 @@ impl Actor {
         let result = func.call::<Value>((request_value, emit_fn));
         self.disarm_deadline();
         self.state.borrow_mut().active_context = previous;
+        flush_context.flush_runtime_inputs();
 
         match result {
             Ok(value) => {

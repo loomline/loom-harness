@@ -7,13 +7,14 @@
 //! checks, and fail-closed capability checks. Invalid entries and unsatisfied
 //! requirements become load errors instead of failing the whole load.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use loom_ext::{
     CapabilityGrant, EXTENSION_API_VERSION, ExtensionManifest, HostCapabilities,
-    parse_manifest_toml,
+    parse_manifest_toml, validate_config,
 };
+use serde_json::{Map, Value};
 
 use crate::ExtensionError;
 use crate::host::extension_dirs_with_trust;
@@ -22,7 +23,18 @@ pub(crate) struct PlannedExtension {
     pub(crate) id: String,
     pub(crate) manifest: ExtensionManifest,
     pub(crate) entry_path: PathBuf,
+    pub(crate) package_dir: PathBuf,
+    pub(crate) manifest_path: Option<PathBuf>,
     pub(crate) source: String,
+    pub(crate) config: Value,
+}
+
+impl PlannedExtension {
+    fn config_source(&self) -> &Path {
+        self.manifest_path
+            .as_deref()
+            .unwrap_or(self.entry_path.as_path())
+    }
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -86,6 +98,178 @@ fn resolve_entry_path(package_dir: &Path, entry: &str) -> Result<PathBuf, String
         ));
     }
     Ok(resolved)
+}
+
+fn resolve_schema_path(package_dir: &Path, schema: &str) -> Result<PathBuf, String> {
+    if schema.is_empty() {
+        return Err("invalid config schema path: path must not be empty".to_string());
+    }
+    let path = Path::new(schema);
+    if path.is_absolute() {
+        return Err(format!(
+            "invalid config schema path: `{schema}` must be relative"
+        ));
+    }
+    let mut relative = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => relative.push(part),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(format!(
+                    "invalid config schema path: `{schema}` must not contain `..`"
+                ));
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "invalid config schema path: `{schema}` must be relative"
+                ));
+            }
+        }
+    }
+    if relative.as_os_str().is_empty() {
+        return Err(format!(
+            "invalid config schema path: `{schema}` does not name a file"
+        ));
+    }
+    let resolved = package_dir.join(&relative);
+    if !resolved.starts_with(package_dir) {
+        return Err(format!(
+            "invalid config schema path: `{schema}` escapes the package directory"
+        ));
+    }
+    Ok(resolved)
+}
+
+fn load_config_schema(
+    package_dir: &Path,
+    manifest: &ExtensionManifest,
+) -> Result<Option<Value>, String> {
+    let Some(schema_ref) = manifest.config_schema.as_deref() else {
+        return Ok(None);
+    };
+    let schema_path = resolve_schema_path(package_dir, schema_ref)?;
+    let meta = std::fs::symlink_metadata(&schema_path).map_err(|_| {
+        format!(
+            "invalid config schema `{schema_ref}`: file not found at {}",
+            schema_path.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "invalid config schema `{schema_ref}`: must not be a symbolic link"
+        ));
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "invalid config schema `{schema_ref}`: not a regular file"
+        ));
+    }
+    let canonical_package = std::fs::canonicalize(package_dir)
+        .map_err(|e| format!("invalid config schema `{schema_ref}`: {e}"))?;
+    let canonical_schema = std::fs::canonicalize(&schema_path)
+        .map_err(|e| format!("invalid config schema `{schema_ref}`: {e}"))?;
+    if !canonical_schema.starts_with(&canonical_package) {
+        return Err(format!(
+            "invalid config schema `{schema_ref}`: escapes the package directory"
+        ));
+    }
+    let text = std::fs::read_to_string(&schema_path)
+        .map_err(|e| format!("failed to read config schema `{schema_ref}`: {e}"))?;
+    serde_json::from_str::<Value>(&text)
+        .map(Some)
+        .map_err(|e| format!("invalid config schema `{schema_ref}`: {e}"))
+}
+
+/// Validates one extension's raw config, stripping the host-owned `enabled`
+/// flag. Returns `Ok(None)` when the extension is disabled.
+fn apply_extension_config(
+    planned: &mut PlannedExtension,
+    configs: &BTreeMap<String, Value>,
+) -> Result<(), ConfigOutcome> {
+    let source = planned.config_source().to_path_buf();
+    let error = |message: String| ConfigOutcome::Error(manifest_error(&source, message));
+    let raw = configs
+        .get(&planned.manifest.name)
+        .cloned()
+        .unwrap_or(Value::Null);
+    let cleaned = match raw {
+        Value::Null => Value::Object(Map::new()),
+        Value::Object(mut map) => {
+            if let Some(enabled) = map.remove("enabled") {
+                match enabled.as_bool() {
+                    Some(true) => {}
+                    Some(false) => return Err(ConfigOutcome::Disabled),
+                    None => {
+                        return Err(error(
+                            "invalid extension config: `enabled` must be a boolean".to_string(),
+                        ));
+                    }
+                }
+            }
+            Value::Object(map)
+        }
+        other => {
+            return Err(error(
+                validate_config(None, &other)
+                    .err()
+                    .map(|e| e.message)
+                    .unwrap_or_else(|| {
+                        "invalid extension config: config must be a JSON object".to_string()
+                    }),
+            ));
+        }
+    };
+    if planned.manifest.config_schema.is_some() {
+        let schema = match load_config_schema(&planned.package_dir, &planned.manifest) {
+            Ok(schema) => schema,
+            Err(message) => return Err(error(message)),
+        };
+        if let Err(e) = validate_config(schema.as_ref(), &cleaned) {
+            return Err(error(e.message));
+        }
+    } else if let Err(e) = validate_config(None, &cleaned) {
+        return Err(error(e.message));
+    }
+    planned.config = cleaned;
+    Ok(())
+}
+
+enum ConfigOutcome {
+    Error(ExtensionError),
+    Disabled,
+}
+
+/// A config value suitable for `loom_ext::ExtensionHost::with_extension_configs`:
+/// host-owned `enabled` is stripped, disabled or malformed entries are omitted,
+/// and absent configs stay absent (the context then exposes an empty object).
+pub(crate) fn cleaned_extension_configs(
+    configs: &BTreeMap<String, Value>,
+) -> BTreeMap<String, Value> {
+    let mut cleaned = BTreeMap::new();
+    for (name, raw) in configs {
+        let Some(cleaned_value) = preclean_config(raw) else {
+            continue;
+        };
+        cleaned.insert(name.clone(), cleaned_value);
+    }
+    cleaned
+}
+
+fn preclean_config(raw: &Value) -> Option<Value> {
+    match raw {
+        Value::Object(map) => {
+            if let Some(enabled) = map.get("enabled")
+                && !enabled.as_bool()?
+            {
+                return None;
+            }
+            let mut out = map.clone();
+            out.remove("enabled");
+            Some(Value::Object(out))
+        }
+        _ => None,
+    }
 }
 
 fn load_package(
@@ -194,7 +378,10 @@ fn load_package(
         id: manifest.name.clone(),
         manifest,
         entry_path,
+        package_dir: package_dir.to_path_buf(),
+        manifest_path: Some(manifest_path),
         source,
+        config: Value::Object(Map::new()),
     })
 }
 
@@ -279,7 +466,10 @@ fn loose_script(
         id: name,
         manifest,
         entry_path: path.to_path_buf(),
+        package_dir: path.parent().map(Path::to_path_buf).unwrap_or_default(),
+        manifest_path: None,
         source: path.to_string_lossy().into_owned(),
+        config: Value::Object(Map::new()),
     })
 }
 
@@ -293,6 +483,7 @@ pub(crate) fn discover(
     package_dirs: &[PathBuf],
     host_capabilities: &HostCapabilities,
     workspace_trusted: bool,
+    extension_configs: &BTreeMap<String, Value>,
 ) -> Vec<LoadPlanItem> {
     let mut plan = Vec::new();
     let mut used_ids = HashSet::new();
@@ -328,31 +519,45 @@ pub(crate) fn discover(
         scripts.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
         for path in scripts {
             match loose_script(&path, host_capabilities) {
-                Ok(mut planned) => {
-                    planned.id = unique_id(std::mem::take(&mut planned.id), &path, &mut used_ids);
-                    plan.push(LoadPlanItem::Extension(planned));
-                }
+                Ok(mut planned) => match apply_extension_config(&mut planned, extension_configs) {
+                    Ok(()) => {
+                        planned.id =
+                            unique_id(std::mem::take(&mut planned.id), &path, &mut used_ids);
+                        plan.push(LoadPlanItem::Extension(planned));
+                    }
+                    Err(ConfigOutcome::Disabled) => {}
+                    Err(ConfigOutcome::Error(error)) => plan.push(LoadPlanItem::Error(error)),
+                },
                 Err(error) => plan.push(LoadPlanItem::Error(error)),
             }
         }
         packages.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
         for package_dir in packages {
             match load_package(&package_dir, host_capabilities) {
-                Ok(mut planned) => {
-                    planned.id =
-                        unique_id(std::mem::take(&mut planned.id), &package_dir, &mut used_ids);
-                    plan.push(LoadPlanItem::Extension(planned));
-                }
+                Ok(mut planned) => match apply_extension_config(&mut planned, extension_configs) {
+                    Ok(()) => {
+                        planned.id =
+                            unique_id(std::mem::take(&mut planned.id), &package_dir, &mut used_ids);
+                        plan.push(LoadPlanItem::Extension(planned));
+                    }
+                    Err(ConfigOutcome::Disabled) => {}
+                    Err(ConfigOutcome::Error(error)) => plan.push(LoadPlanItem::Error(error)),
+                },
                 Err(error) => plan.push(LoadPlanItem::Error(error)),
             }
         }
     }
     for package_dir in package_dirs {
         match load_package(package_dir, host_capabilities) {
-            Ok(mut planned) => {
-                planned.id = unique_id(std::mem::take(&mut planned.id), package_dir, &mut used_ids);
-                plan.push(LoadPlanItem::Extension(planned));
-            }
+            Ok(mut planned) => match apply_extension_config(&mut planned, extension_configs) {
+                Ok(()) => {
+                    planned.id =
+                        unique_id(std::mem::take(&mut planned.id), package_dir, &mut used_ids);
+                    plan.push(LoadPlanItem::Extension(planned));
+                }
+                Err(ConfigOutcome::Disabled) => {}
+                Err(ConfigOutcome::Error(error)) => plan.push(LoadPlanItem::Error(error)),
+            },
             Err(error) => plan.push(LoadPlanItem::Error(error)),
         }
     }

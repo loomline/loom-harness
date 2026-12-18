@@ -12,7 +12,8 @@ use loom_ext::ExtensionContext;
 use mlua::{Function, Lua, Result as LuaResult, Table, Value, Variadic};
 
 use crate::ExtensionError;
-use crate::convert::{lua_to_json, lua_value_to_text};
+use crate::bridge::parse_runtime_input_json;
+use crate::convert::{field, json_to_lua, lua_to_json, lua_value_to_text};
 use crate::ui::attach_ui_functions;
 
 pub(crate) const CALLBACKS_KEY: &str = "__loom_callbacks";
@@ -82,6 +83,111 @@ fn set_path_fields(table: &Table, workspace: &Path, config_dir: Option<&Path>) -
     Ok(())
 }
 
+fn optional_field_string(table: &Table, key: &str, what: &str) -> Result<Option<String>, String> {
+    match field(table, key) {
+        Value::Nil => Ok(None),
+        Value::String(value) => Ok(Some(value.to_string_lossy())),
+        other => Err(format!(
+            "{what}: `{key}` must be a string, got {}",
+            other.type_name()
+        )),
+    }
+}
+
+/// Adds the goal-era bridge surfaces (`config`, scope fields, `session`,
+/// `read_entries`, `request_input`) shared by every callback and tool context.
+fn attach_context_bridge(lua: &Lua, ctx: &Table, context: &ExtensionContext) -> LuaResult<()> {
+    let config = match context.config() {
+        Some(value) if !value.is_null() => json_to_lua(lua, value)?,
+        _ => Value::Table(lua.create_table()?),
+    };
+    ctx.set("config", config)?;
+
+    if let Some(scope) = context.scope() {
+        let scope_json = serde_json::to_value(scope).map_err(|error| {
+            mlua::Error::RuntimeError(format!("failed to serialize execution scope: {error}"))
+        })?;
+        let scope_table = match json_to_lua(lua, &scope_json)? {
+            Value::Table(table) => table,
+            _ => lua.create_table()?,
+        };
+        if let Some(map) = scope_json.as_object() {
+            for (key, value) in map {
+                ctx.set(key.as_str(), json_to_lua(lua, value)?)?;
+            }
+        }
+        ctx.set("scope", scope_table)?;
+    }
+
+    let session = lua.create_table()?;
+    let messages_context = context.clone();
+    session.set(
+        "messages",
+        lua.create_function(move |lua, ()| -> LuaResult<Value> {
+            let messages = messages_context.session_messages().map_err(|error| {
+                mlua::Error::RuntimeError(format!("ctx.session.messages: {}", error.message))
+            })?;
+            let json = serde_json::to_value(messages).map_err(|error| {
+                mlua::Error::RuntimeError(format!(
+                    "ctx.session.messages: failed to serialize messages: {error}"
+                ))
+            })?;
+            json_to_lua(lua, &json)
+        })?,
+    )?;
+    ctx.set("session", session)?;
+
+    let read_context = context.clone();
+    ctx.set(
+        "read_entries",
+        lua.create_function(move |lua, arg: Option<Value>| -> LuaResult<Value> {
+            let (namespace, after) = match arg {
+                None | Some(Value::Nil) => (None, None),
+                Some(Value::Table(table)) => (
+                    optional_field_string(&table, "namespace", "ctx.read_entries")
+                        .map_err(mlua::Error::RuntimeError)?,
+                    optional_field_string(&table, "after", "ctx.read_entries")
+                        .map_err(mlua::Error::RuntimeError)?,
+                ),
+                Some(other) => {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "ctx.read_entries: expected a table argument, got {}",
+                        other.type_name()
+                    )));
+                }
+            };
+            let entries = read_context
+                .read_entries(namespace.as_deref(), after.as_deref())
+                .map_err(|error| {
+                    mlua::Error::RuntimeError(format!("ctx.read_entries: {}", error.message))
+                })?;
+            let json = serde_json::to_value(entries).map_err(|error| {
+                mlua::Error::RuntimeError(format!(
+                    "ctx.read_entries: failed to serialize entries: {error}"
+                ))
+            })?;
+            json_to_lua(lua, &json)
+        })?,
+    )?;
+
+    let input_context = context.clone();
+    ctx.set(
+        "request_input",
+        lua.create_function(move |_, arg: Value| -> LuaResult<String> {
+            let json = lua_to_json(arg).map_err(|error| {
+                mlua::Error::RuntimeError(format!("ctx.request_input: {error}"))
+            })?;
+            let request = parse_runtime_input_json(json).map_err(|error| {
+                mlua::Error::RuntimeError(format!("ctx.request_input: {error}"))
+            })?;
+            input_context.request_input(request).map_err(|error| {
+                mlua::Error::RuntimeError(format!("ctx.request_input: {}", error.message))
+            })
+        })?,
+    )?;
+    Ok(())
+}
+
 fn base_ctx_table(
     lua: &Lua,
     workspace: &Path,
@@ -96,6 +202,7 @@ fn base_ctx_table(
         ctx.set("append_entry", append_entry)?;
     }
     attach_ui_functions(lua, &ctx, context)?;
+    attach_context_bridge(lua, &ctx, context)?;
     Ok(ctx)
 }
 
@@ -135,6 +242,7 @@ pub(crate) fn tool_ctx_table(
         ctx.set("append_entry", append_entry)?;
     }
     attach_ui_functions(lua, &ctx, context)?;
+    attach_context_bridge(lua, &ctx, context)?;
     Ok(ctx)
 }
 

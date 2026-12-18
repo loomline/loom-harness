@@ -387,7 +387,7 @@ pub(super) async fn session_history(
         (session, cursor)
     };
     let projected: Vec<SnapshotMessage> = session
-        .project_entries()
+        .project_client_entries()
         .map_err(map_session_error)?
         .into_iter()
         .map(|(entry_id, message)| SnapshotMessage { entry_id, message })
@@ -574,13 +574,15 @@ pub(super) async fn session_delete(
                 let mut runtime_state = runtime.shared.state.lock().await;
                 runtime.shared.mark_deleting();
                 runtime_state.follow_ups.clear();
-                match runtime_state.active.take() {
+                let task = match runtime_state.active.take() {
                     Some(active) => {
                         active.cancel.cancel();
                         active.task
                     }
                     None => None,
-                }
+                };
+                runtime.shared.sync_user_input_pending(&runtime_state);
+                task
             }
             None => None,
         };

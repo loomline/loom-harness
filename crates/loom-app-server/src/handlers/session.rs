@@ -103,6 +103,7 @@ async fn create_runtime(
     let broker = Arc::new(ProtocolPermissionBroker::new(shared.clone()));
     backend.set_permission_broker(Some(broker.clone()));
     backend.set_user_input_broker(Some(broker));
+    backend.set_user_input_pending_flag(shared.user_input_pending.clone());
     backend.set_extension_ui_broker(Some(Arc::new(ProtocolExtensionUiBroker::new(
         state.extension_ui.clone(),
     ))));
@@ -408,7 +409,7 @@ pub(super) async fn unsubscribe(
             });
         };
         {
-            let runtime_state = runtime.shared.state.lock().await;
+            let mut runtime_state = runtime.shared.state.lock().await;
             if runtime_state.active.is_some() {
                 return Err(RpcError::invalid_state(
                     "cannot unsubscribe while a turn is running; cancel it or keep the session registered first",
@@ -422,6 +423,8 @@ pub(super) async fn unsubscribe(
             // Mark and detach under both locks so an emit that already holds
             // the state lock is linearized before the unsubscribe and any
             // later emit from this runtime is dropped.
+            runtime_state.follow_ups.clear();
+            runtime.shared.sync_user_input_pending(&runtime_state);
             runtime.shared.mark_unsubscribed();
             sessions.remove(&params.session_id);
         }
@@ -507,6 +510,7 @@ async fn try_prompt(
         let cancel = active.cancel.clone();
         let index = active.index.clone();
         runtime_state.active = Some(active);
+        shared.sync_user_input_pending(&runtime_state);
         let value = serde_json::to_value(SessionPromptResult {
             turn_id: Some(turn_id.clone()),
             queued: false,
@@ -548,6 +552,7 @@ async fn try_prompt(
             Some(steer) => steer.steer(input),
             None => active.pending_steers.push(input),
         }
+        shared.sync_user_input_pending(&runtime_state);
     } else {
         let turn_id = Uuid::new_v4().simple().to_string();
         runtime_state.follow_ups.push_back(QueuedTurn {
@@ -556,6 +561,7 @@ async fn try_prompt(
             wake: false,
             entry_backed: false,
         });
+        shared.sync_user_input_pending(&runtime_state);
         let value = serde_json::to_value(SessionPromptResult {
             turn_id: Some(turn_id),
             queued: true,
@@ -691,6 +697,7 @@ pub(super) async fn compact(
         {
             crate::turn::promote_follow_up_locked(&runtime, &mut runtime_state).await;
         }
+        shared.sync_user_input_pending(&runtime_state);
     }
     let status = outcome?;
     to_value(SessionCompactResult { status })
