@@ -11,8 +11,8 @@ use crate::cancellation::CancellationToken;
 use crate::error::{ErrorKind, ErrorPhase, LoomError};
 use crate::event::{AgentEndReason, AgentEvent, ModelEvent};
 use crate::guard::{guard_hook, guard_sync, guarded, panic_error};
-use crate::hooks::{ContextTransform, Hook, HookDecision, HookEvent, HookRegistry};
-use crate::message::{AgentInput, ContentBlock, Message, StopReason};
+use crate::hooks::{ContextTransform, Hook, HookDecision, HookEvent, HookRegistry, RequestContext};
+use crate::message::{AgentInput, ContentBlock, Message, Role, StopReason};
 use crate::middleware::{Middleware, MiddlewareRegistry};
 use crate::permission::{PermissionBroker, PermissionMode, PermissionPolicy};
 use crate::prompt::SystemPrompt;
@@ -459,6 +459,27 @@ impl Agent {
                 // Provider-bound message copy: convert_to_llm rewrites only what
                 // the model sees and never mutates the working transcript.
                 let mut request_messages = messages.clone();
+                let request_context = RequestContext {
+                    messages: &messages,
+                    system_prompt: &prompt,
+                    tools: &tool_definitions,
+                    params: &config.params,
+                };
+                let context_items = match guard_hook(hooks.request_context(&request_context))
+                    .instrument(turn_span.clone())
+                    .await
+                {
+                    Ok(items) => items,
+                    Err(e) => {
+                        yield AgentEvent::Error { error: e };
+                        break 'run AgentEndReason::Error;
+                    }
+                };
+                for item in context_items {
+                    request_messages.push(
+                        Message::new(Role::User, item.content).with_provenance(item.provenance),
+                    );
+                }
                 if let Err(e) = guard_hook(hooks.convert_to_llm(&mut request_messages))
                     .instrument(turn_span.clone())
                     .await

@@ -269,6 +269,7 @@ data: {"type":"response.completed","response":{"id":"resp_1","status":"completed
             ModelEvent::BlockEnd { index: 0 },
             ModelEvent::BlockEnd { index: 1 },
             ModelEvent::Message(Message {
+                provenance: None,
                 provider: Some("openai-responses".into()),
                 model: Some("gpt-5".into()),
                 role: Role::Assistant,
@@ -334,6 +335,7 @@ data: {"type":"response.completed","response":{"id":"resp_2","status":"completed
             },
             ModelEvent::BlockEnd { index: 0 },
             ModelEvent::Message(Message {
+                provenance: None,
                 provider: Some("openai-responses".into()),
                 model: Some("gpt-5".into()),
                 role: Role::Assistant,
@@ -776,6 +778,7 @@ data: [DONE]
             ModelEvent::BlockEnd { index: 0 },
             ModelEvent::BlockEnd { index: 1 },
             ModelEvent::Message(Message {
+                provenance: None,
                 provider: Some("openai".into()),
                 model: Some("gpt-4o".into()),
                 role: Role::Assistant,

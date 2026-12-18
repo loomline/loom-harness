@@ -38,6 +38,7 @@ fn assistant_text(text: &str) -> Vec<ModelEvent> {
 
 fn assistant_tool_call(id: &str, name: &str, arguments: Value) -> Vec<ModelEvent> {
     vec![ModelEvent::Message(Message {
+        provenance: None,
         provider: None,
         model: None,
         role: Role::Assistant,

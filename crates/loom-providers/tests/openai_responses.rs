@@ -54,6 +54,7 @@ fn responses_request_mapping_full() {
         Message::system("legacy system"),
         Message::user("hello"),
         Message {
+            provenance: None,
             provider: None,
             model: None,
             role: Role::User,
@@ -97,6 +98,7 @@ fn responses_request_mapping_full() {
         ]),
         // Tool message with no ToolResult blocks is skipped.
         Message {
+            provenance: None,
             provider: None,
             model: None,
             role: Role::Tool,
@@ -257,6 +259,7 @@ fn responses_request_optional_params_omitted_and_media_rejected() {
     ];
     for block in cases {
         let err = build_responses_request(&request(vec![Message {
+            provenance: None,
             provider: None,
             model: None,
             role: Role::User,
@@ -340,6 +343,7 @@ data: {"type":"response.completed","response":{"id":"resp_1","status":"completed
         },
         ModelEvent::BlockEnd { index: 0 },
         ModelEvent::Message(Message {
+            provenance: None,
             provider: Some("openai-responses".to_string()),
             model: Some("gpt-4.1".to_string()),
             role: Role::Assistant,
@@ -413,6 +417,7 @@ data: {"type":"response.completed","response":{"id":"resp_2","status":"completed
         },
         ModelEvent::BlockEnd { index: 0 },
         ModelEvent::Message(Message {
+            provenance: None,
             provider: Some("openai-responses".to_string()),
             model: Some("gpt-4.1".to_string()),
             role: Role::Assistant,
@@ -583,6 +588,7 @@ data: {"type":"response.incomplete","response":{"status":"incomplete","incomplet
         },
         ModelEvent::BlockEnd { index: 0 },
         ModelEvent::Message(Message {
+            provenance: None,
             provider: Some("openai-responses".to_string()),
             model: Some("gpt-4.1".to_string()),
             role: Role::Assistant,

@@ -34,12 +34,16 @@ pub use event::{
     AgentEndReason, AgentEvent, CompactionOutcome, CompactionTrigger, MessageDelta, ModelEvent,
     RetryOutcome,
 };
-pub use hooks::{ContextTransform, Hook, HookDecision, HookEvent, HookRegistry, ToolCallContext};
+pub use hooks::{
+    ContextItem, ContextTransform, Hook, HookDecision, HookEvent, HookRegistry, RequestContext,
+    ToolCallContext,
+};
 pub use interaction::{
     InteractionKind, InteractionResolution, PendingInteraction, UserInputBroker,
 };
 pub use message::{
-    AgentInput, ContentBlock, MediaKind, MediaSource, Message, Role, StopReason, ToolResult, Usage,
+    AgentInput, ContentBlock, ContextTrust, MediaKind, MediaSource, Message, MessageProvenance,
+    Role, StopReason, ToolResult, Usage,
 };
 pub use middleware::{
     BoxFuture, CompactionNext, Middleware, MiddlewareRegistry, ModelCallNext, SystemPromptNext,
@@ -55,8 +59,8 @@ pub use provider::{
 pub use retry::{RetryConfig, RetryMiddleware, backoff_delay};
 pub use streaming_json::{StreamingJsonParser, parse_partial_json};
 pub use tool::{
-    ExecutionMode, Tool, ToolContext, ToolDefinition, ToolSpec, ToolUpdateSender, parse_tool_args,
-    schema_for,
+    ExecutionMode, Tool, ToolContext, ToolDefinition, ToolOrigin, ToolScope, ToolSpec,
+    ToolUpdateSender, parse_tool_args, schema_for,
 };
 pub use tool_validate::{coerce_tool_arguments, validate_tool_arguments};
 pub use toolkit::{SearchOutcome, ToolGroup, Toolkit};

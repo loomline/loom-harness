@@ -51,6 +51,7 @@ fn assistant_text(text: &str) -> Vec<ModelEvent> {
 
 fn assistant_tool_call(id: &str, name: &str, arguments: Value) -> Vec<ModelEvent> {
     vec![ModelEvent::Message(Message {
+        provenance: None,
         provider: None,
         model: None,
         role: Role::Assistant,
@@ -136,6 +137,7 @@ async fn text_mode_clears_earlier_text_when_final_assistant_message_has_no_text(
     let (_dir, ws) = workspace();
     std::fs::write(ws.join("notes.txt"), "file data\n").unwrap();
     let tool_turn = ModelEvent::Message(Message {
+        provenance: None,
         provider: None,
         model: None,
         role: Role::Assistant,

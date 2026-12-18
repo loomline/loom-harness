@@ -1051,6 +1051,7 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                 usage: Some(state.usage.finish()),
                 provider: Some("anthropic".to_string()),
                 model: Some(state.model.clone()),
+                provenance: None,
             }));
             return (events, true);
         }

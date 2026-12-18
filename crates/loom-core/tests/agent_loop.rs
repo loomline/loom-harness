@@ -587,6 +587,7 @@ fn cancellation_during_model_stream_ends_cancelled() {
                     usage: None,
                     provider: None,
                     model: None,
+                    provenance: None,
                 },
             },
             AgentEvent::TurnEnd { turn: 1 },

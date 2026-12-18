@@ -32,6 +32,7 @@ fn sample_request() -> ModelRequest {
             Message::user("first"),
             Message::assistant_text("reply"),
             Message {
+                provenance: None,
                 provider: None,
                 model: None,
                 role: Role::User,

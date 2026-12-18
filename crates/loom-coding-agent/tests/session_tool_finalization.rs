@@ -30,6 +30,7 @@ fn test_config() -> Config {
 
 fn assistant_tool_calls(calls: &[(&str, &str, serde_json::Value)]) -> Vec<ModelEvent> {
     vec![ModelEvent::Message(Message {
+        provenance: None,
         provider: None,
         model: None,
         role: Role::Assistant,

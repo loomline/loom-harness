@@ -1,3 +1,5 @@
+use std::fmt;
+use std::str::FromStr;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -5,7 +7,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::cancellation::CancellationToken;
-use crate::error::ErrorKind;
+use crate::error::{ErrorKind, LoomError};
 pub use crate::message::ToolResult;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -14,6 +16,97 @@ pub enum ExecutionMode {
     Sequential,
     #[default]
     Parallel,
+}
+
+/// Visibility scope for a tool. `Main` tools are visible only to the root
+/// session; hosts may narrow further. Scope is host policy and is absent from
+/// [`ToolDefinition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolScope {
+    #[default]
+    All,
+    Main,
+}
+
+/// Where a tool came from. Host-stamped in the toolkit and registration layer
+/// so precedence, child filtering, and worktree rebinding can attribute tools.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ToolOrigin {
+    Builtin,
+    Extension(String),
+    Package(String),
+    Mcp(String),
+}
+
+impl ToolOrigin {
+    pub fn extension(id: impl Into<String>) -> Self {
+        Self::Extension(id.into())
+    }
+
+    pub fn package(id: impl Into<String>) -> Self {
+        Self::Package(id.into())
+    }
+
+    pub fn mcp(server: impl Into<String>) -> Self {
+        Self::Mcp(server.into())
+    }
+}
+
+impl fmt::Display for ToolOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Builtin => f.write_str("builtin"),
+            Self::Extension(id) => write!(f, "extension:{id}"),
+            Self::Package(id) => write!(f, "package:{id}"),
+            Self::Mcp(server) => write!(f, "mcp:{server}"),
+        }
+    }
+}
+
+impl FromStr for ToolOrigin {
+    type Err = LoomError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        if raw == "builtin" {
+            return Ok(Self::Builtin);
+        }
+        let Some((kind, id)) = raw.split_once(':') else {
+            return Err(invalid_origin(raw));
+        };
+        if id.is_empty() {
+            return Err(invalid_origin(raw));
+        }
+        match kind {
+            "extension" => Ok(Self::Extension(id.to_string())),
+            "package" => Ok(Self::Package(id.to_string())),
+            "mcp" => Ok(Self::Mcp(id.to_string())),
+            _ => Err(invalid_origin(raw)),
+        }
+    }
+}
+
+fn invalid_origin(raw: &str) -> LoomError {
+    LoomError::config(format!("invalid tool origin: {raw:?}"))
+}
+
+impl Serialize for ToolOrigin {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for ToolOrigin {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse().map_err(serde::de::Error::custom)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -99,6 +192,12 @@ pub trait Tool: Send + Sync {
 
     fn execution_mode(&self) -> ExecutionMode {
         ExecutionMode::Parallel
+    }
+
+    /// Visibility scope for this tool; hosts hide `Main` tools from child
+    /// agents. Deliberately not part of the model-visible definition.
+    fn scope(&self) -> ToolScope {
+        ToolScope::All
     }
 
     /// Whether the tool only observes state. Permission policies use this to

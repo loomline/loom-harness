@@ -342,6 +342,7 @@ fn cancel_during_retry_backoff_ends_agent_cancelled_without_error_event() {
                     usage: None,
                     provider: None,
                     model: None,
+                    provenance: None,
                 },
             },
             AgentEvent::TurnEnd { turn: 1 },

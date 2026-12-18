@@ -22,6 +22,24 @@ pub enum MediaKind {
     File,
 }
 
+/// Whether context was authored by the host/user or supplied by an untrusted
+/// source (for example extension-provided goal text).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextTrust {
+    Trusted,
+    Untrusted,
+}
+
+/// Attribution for messages and request-only context items. Provider adapters
+/// ignore it and keep encoding role/content only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageProvenance {
+    pub source: String,
+    pub trust: ContextTrust,
+    pub kind: String,
+}
+
 /// Where a media block's bytes live. `Artifact` references a stored blob so
 /// large attachments are not duplicated in the transcript.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -395,6 +413,10 @@ pub struct Message {
     /// Model id that produced an assistant message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Origin of synthetic/request context carried by this message. Omitted on
+    /// the wire when absent so legacy session JSON decodes unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<MessageProvenance>,
 }
 
 impl Message {
@@ -406,7 +428,20 @@ impl Message {
             usage: None,
             provider: None,
             model: None,
+            provenance: None,
         }
+    }
+
+    /// Attach attribution for synthetic or extension-supplied context.
+    pub fn with_provenance(mut self, provenance: MessageProvenance) -> Self {
+        self.provenance = Some(provenance);
+        self
+    }
+
+    pub fn provenance_source(&self) -> Option<&str> {
+        self.provenance
+            .as_ref()
+            .map(|provenance| provenance.source.as_str())
     }
 
     /// Record the provider/model that produced this message.

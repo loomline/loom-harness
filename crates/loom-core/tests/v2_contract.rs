@@ -29,6 +29,7 @@ fn new_content_blocks_roundtrip_and_tags() {
         usage: None,
         provider: None,
         model: None,
+        provenance: None,
     };
     assert_roundtrip(&msg);
 

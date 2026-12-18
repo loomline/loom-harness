@@ -108,6 +108,7 @@ fn assistant_calls_with_usage(
         .map(|(id, name, arguments)| ContentBlock::tool_call(id, name, arguments))
         .collect();
     vec![ModelEvent::Message(Message {
+        provenance: None,
         provider: None,
         model: None,
         role: Role::Assistant,

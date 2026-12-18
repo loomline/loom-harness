@@ -5,10 +5,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::executor::block_on;
 use loom_core::{
-    AgentEndReason, AgentEvent, CancellationToken, ContentBlock, ErrorKind, ExecutionMode,
-    LoomError, MediaKind, Message, MessageDelta, ModelEvent, ModelParams, ModelProvider,
-    ModelRequest, Role, StopReason, Tool, ToolChoice, ToolContext, ToolDefinition, ToolResult,
-    Usage, parse_tool_args, schema_for,
+    AgentEndReason, AgentEvent, CancellationToken, ContentBlock, ContextItem, ContextTrust,
+    ErrorKind, ExecutionMode, LoomError, MediaKind, Message, MessageDelta, MessageProvenance,
+    ModelEvent, ModelParams, ModelProvider, ModelRequest, Role, StopReason, Tool, ToolChoice,
+    ToolContext, ToolDefinition, ToolResult, Usage, parse_tool_args, schema_for,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -29,6 +29,7 @@ fn message_serde_roundtrip_and_tags() {
         role: Role::Assistant,
         provider: None,
         model: None,
+        provenance: None,
         content: vec![
             ContentBlock::text("hello"),
             ContentBlock::thinking("hmm"),
@@ -175,6 +176,7 @@ fn agent_event_serde_roundtrip_and_tags() {
         usage: None,
         provider: None,
         model: None,
+        provenance: None,
     };
     let events = vec![
         AgentEvent::AgentStart,
@@ -430,6 +432,54 @@ fn message_source_metadata_roundtrip_and_legacy_omission() {
     let back: Message = serde_json::from_str(r#"{"role":"assistant","content":[]}"#).unwrap();
     assert_eq!(back.provider, None);
     assert_eq!(back.model, None);
+}
+
+#[test]
+fn message_provenance_serde_contract() {
+    let legacy = Message::user("legacy");
+    assert_eq!(legacy.provenance, None);
+    assert_eq!(legacy.provenance_source(), None);
+    let value = serde_json::to_value(&legacy).unwrap();
+    assert!(value.get("provenance").is_none(), "{value}");
+
+    // Legacy messages without provenance deserialize unchanged.
+    let decoded: Message =
+        serde_json::from_str(r#"{"role":"user","content":[{"type":"text","text":"legacy"}]}"#)
+            .unwrap();
+    assert_eq!(decoded, legacy);
+    assert_eq!(decoded.provenance, None);
+
+    let provenance = MessageProvenance {
+        source: "extension:loom-goal".into(),
+        trust: ContextTrust::Untrusted,
+        kind: "objective".into(),
+    };
+    let sourced = Message::user("goal objective").with_provenance(provenance.clone());
+    assert_eq!(sourced.provenance_source(), Some("extension:loom-goal"));
+    assert_roundtrip(&sourced);
+    let value = serde_json::to_value(&sourced).unwrap();
+    assert_eq!(
+        value["provenance"],
+        json!({
+            "source": "extension:loom-goal",
+            "trust": "untrusted",
+            "kind": "objective",
+        })
+    );
+
+    assert_eq!(
+        serde_json::to_value(ContextTrust::Trusted).unwrap(),
+        json!("trusted")
+    );
+    assert_eq!(
+        serde_json::to_value(ContextTrust::Untrusted).unwrap(),
+        json!("untrusted")
+    );
+    assert_roundtrip(&provenance);
+    assert_roundtrip(&ContextItem {
+        content: vec![ContentBlock::text("goal objective")],
+        provenance,
+    });
 }
 
 #[test]

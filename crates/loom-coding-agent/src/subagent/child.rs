@@ -958,6 +958,7 @@ mod tests {
             },
         );
         let message = Message {
+            provenance: None,
             provider: None,
             model: None,
             role: Role::Assistant,

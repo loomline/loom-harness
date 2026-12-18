@@ -63,7 +63,7 @@ impl Hook for ToolCallOrderHook {
 }
 
 enum Step {
-    Event(AgentEvent),
+    Event(Box<AgentEvent>),
     End,
     Timeout,
 }
@@ -74,7 +74,7 @@ fn next_within(run: &mut AgentRun, ms: u64) -> Step {
     futures::pin_mut!(next);
     futures::pin_mut!(delay);
     match block_on(futures::future::select(next, delay)) {
-        Either::Left((Some(event), _)) => Step::Event(event),
+        Either::Left((Some(event), _)) => Step::Event(Box::new(event)),
         Either::Left((None, _)) => Step::End,
         Either::Right(_) => Step::Timeout,
     }
@@ -113,6 +113,7 @@ fn parallel_tool_end_events_follow_completion_order_with_source_order_blocks() {
     loop {
         match next_within(&mut run, 300) {
             Step::Event(event) => {
+                let event = *event;
                 let is_fast_end = matches!(
                     &event,
                     AgentEvent::ToolExecutionEnd { tool_name, .. } if tool_name == "fast_b"

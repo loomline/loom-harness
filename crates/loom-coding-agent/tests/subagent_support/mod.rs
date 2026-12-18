@@ -85,6 +85,7 @@ pub fn assistant_calls(calls: Vec<(&str, &str, Value)>) -> Vec<ModelEvent> {
         .map(|(id, name, arguments)| ContentBlock::tool_call(id, name, arguments))
         .collect();
     vec![ModelEvent::Message(Message {
+        provenance: None,
         provider: None,
         model: None,
         role: Role::Assistant,

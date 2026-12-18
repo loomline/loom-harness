@@ -7,7 +7,7 @@ use serde_json::Value;
 use crate::cancellation::CancellationToken;
 use crate::error::LoomError;
 use crate::event::AgentEndReason;
-use crate::message::{AgentInput, Message, ToolResult};
+use crate::message::{AgentInput, ContentBlock, Message, MessageProvenance, ToolResult};
 use crate::prompt::{PromptSection, SystemPrompt};
 use crate::provider::{ModelParams, ModelRequest};
 use crate::tool::ToolDefinition;
@@ -38,6 +38,35 @@ pub struct ToolCallContext {
 /// unrelated state.
 pub struct ContextTransform<'a> {
     pub messages: &'a mut Vec<Message>,
+    pub system_prompt: &'a SystemPrompt,
+    pub tools: &'a [ToolDefinition],
+    pub params: &'a ModelParams,
+}
+
+/// Model-visible context supplied by a hook for a single provider request.
+/// The host materializes each item as a synthetic user message in the
+/// request-only copy and keeps its provenance for clients and audit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContextItem {
+    pub content: Vec<ContentBlock>,
+    pub provenance: MessageProvenance,
+}
+
+impl ContextItem {
+    pub fn new(content: Vec<ContentBlock>, provenance: MessageProvenance) -> Self {
+        Self {
+            content,
+            provenance,
+        }
+    }
+}
+
+/// Read-only request snapshot visible to [`Hook::request_context`].
+///
+/// `messages` is the working transcript after `transform_context`; returned
+/// context items are appended only to the provider-bound copy.
+pub struct RequestContext<'a> {
+    pub messages: &'a [Message],
     pub system_prompt: &'a SystemPrompt,
     pub tools: &'a [ToolDefinition],
     pub params: &'a ModelParams,
@@ -94,6 +123,17 @@ pub trait Hook: Send + Sync {
         _context: &mut ContextTransform<'_>,
     ) -> Result<(), LoomError> {
         Ok(())
+    }
+
+    /// Supply extra request-only context (for example extension-provided goal
+    /// objectives or reminders). Items are appended to the provider-bound copy
+    /// after `transform_context` and before `convert_to_llm`; the working
+    /// transcript is never mutated.
+    async fn request_context(
+        &self,
+        _context: &RequestContext<'_>,
+    ) -> Result<Vec<ContextItem>, LoomError> {
+        Ok(Vec::new())
     }
 
     /// Rewrite the model-visible copy of the messages after `transform_context`
@@ -185,6 +225,19 @@ impl HookRegistry {
             hook.transform_context(context).await?;
         }
         Ok(())
+    }
+
+    /// Collect request-only context from hooks in registration order. Errors
+    /// propagate unchanged so the request fails closed.
+    pub async fn request_context(
+        &self,
+        context: &RequestContext<'_>,
+    ) -> Result<Vec<ContextItem>, LoomError> {
+        let mut items = Vec::new();
+        for hook in &self.hooks {
+            items.extend(hook.request_context(context).await?);
+        }
+        Ok(items)
     }
 
     pub async fn convert_to_llm(&self, messages: &mut Vec<Message>) -> Result<(), LoomError> {

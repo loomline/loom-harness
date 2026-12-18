@@ -34,6 +34,7 @@ fn anthropic_request_mapping_full() {
     let messages = vec![
         Message::system("system one"),
         Message {
+            provenance: None,
             provider: None,
             model: None,
             role: Role::System,
@@ -43,6 +44,7 @@ fn anthropic_request_mapping_full() {
         },
         Message::user("hello"),
         Message {
+            provenance: None,
             provider: None,
             model: None,
             role: Role::Assistant,
@@ -186,6 +188,7 @@ fn anthropic_request_mapping_full() {
 fn anthropic_images_params_and_empty_message_dropping() {
     let messages = vec![
         Message {
+            provenance: None,
             provider: None,
             model: None,
             role: Role::User,
@@ -198,6 +201,7 @@ fn anthropic_images_params_and_empty_message_dropping() {
         },
         // Maps to empty because unsigned thinking is skipped and no other blocks survive.
         Message {
+            provenance: None,
             provider: None,
             model: None,
             role: Role::Assistant,
@@ -279,6 +283,7 @@ fn anthropic_thinking_budget_override_and_no_system_when_empty() {
 fn openai_request_mapping_full() {
     let messages = vec![
         Message {
+            provenance: None,
             provider: None,
             model: None,
             role: Role::System,
@@ -288,6 +293,7 @@ fn openai_request_mapping_full() {
         },
         Message::user("plain user text"),
         Message {
+            provenance: None,
             provider: None,
             model: None,
             role: Role::User,
@@ -299,6 +305,7 @@ fn openai_request_mapping_full() {
             usage: None,
         },
         Message {
+            provenance: None,
             provider: None,
             model: None,
             role: Role::Assistant,
@@ -332,6 +339,7 @@ fn openai_request_mapping_full() {
         ]),
         // Tool message with no ToolResult blocks is skipped.
         Message {
+            provenance: None,
             provider: None,
             model: None,
             role: Role::Tool,
@@ -493,6 +501,7 @@ fn anthropic_system_only_from_request_system_and_legacy_system_messages_ignored(
 fn anthropic_hint_renders_as_text_and_custom_is_skipped() {
     let messages = vec![
         Message {
+            provenance: None,
             provider: None,
             model: None,
             role: Role::User,
@@ -556,6 +565,7 @@ fn openai_system_prepended_legacy_system_ignored_hint_text_and_custom_skipped() 
     let messages = vec![
         Message::system("legacy system"),
         Message {
+            provenance: None,
             provider: None,
             model: None,
             role: Role::User,

@@ -345,6 +345,7 @@ async fn child_events_are_forwarded_after_persistence_exactly_once() {
         }
     }));
     let tool_message = Message {
+        provenance: None,
         provider: None,
         model: None,
         role: Role::Assistant,

@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use crate::error::LoomError;
-use crate::tool::{Tool, ToolDefinition};
+use crate::tool::{Tool, ToolDefinition, ToolOrigin};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolGroup {
@@ -131,18 +131,41 @@ fn metadata_lines(groups: &[ToolGroup]) -> String {
         .join("\n")
 }
 
+#[derive(Clone)]
+struct ToolEntry {
+    tool: Arc<dyn Tool>,
+    origin: ToolOrigin,
+}
+
 /// Tool registry with on-demand tool groups. Ungrouped tools are always active;
 /// grouped tools are visible only while at least one of their groups is active.
 #[derive(Clone)]
 pub struct Toolkit {
-    tools: Vec<Arc<dyn Tool>>,
+    entries: Vec<ToolEntry>,
     groups: Vec<ToolGroup>,
     runtime: Arc<GroupRuntime>,
 }
 
 impl Toolkit {
     pub fn new(tools: Vec<Arc<dyn Tool>>, groups: Vec<ToolGroup>) -> Self {
-        let (entries, grouped_tools) = runtime_parts(&tools, &groups);
+        Self::new_with_origins(
+            tools
+                .into_iter()
+                .map(|tool| (tool, ToolOrigin::Builtin))
+                .collect(),
+            groups,
+        )
+    }
+
+    pub fn new_with_origins(
+        tools: Vec<(Arc<dyn Tool>, ToolOrigin)>,
+        groups: Vec<ToolGroup>,
+    ) -> Self {
+        let entries: Vec<ToolEntry> = tools
+            .into_iter()
+            .map(|(tool, origin)| ToolEntry { tool, origin })
+            .collect();
+        let (runtime_entries, grouped_tools) = runtime_parts(&entries, &groups);
         let mut active = HashSet::new();
         for group in &groups {
             if group.default_active {
@@ -150,14 +173,28 @@ impl Toolkit {
             }
         }
         let runtime = Arc::new(GroupRuntime {
-            entries,
+            entries: runtime_entries,
             grouped_tools,
             active: Arc::new(Mutex::new(active)),
         });
-
         Self {
-            tools,
+            entries,
             groups,
+            runtime,
+        }
+    }
+
+    /// Derive a toolkit with new entries while sharing activation state.
+    fn derived(&self, entries: Vec<ToolEntry>) -> Toolkit {
+        let (runtime_entries, grouped_tools) = runtime_parts(&entries, &self.groups);
+        let runtime = Arc::new(GroupRuntime {
+            entries: runtime_entries,
+            grouped_tools,
+            active: self.runtime.active.clone(),
+        });
+        Self {
+            entries,
+            groups: self.groups.clone(),
             runtime,
         }
     }
@@ -171,69 +208,88 @@ impl Toolkit {
     /// shares activation state with this toolkit, so dynamically activated
     /// groups stay visible across both views.
     pub fn with_tool(&self, tool: Arc<dyn Tool>) -> Toolkit {
-        let mut tools = self.tools.clone();
-        tools.push(tool);
-        let (entries, grouped_tools) = runtime_parts(&tools, &self.groups);
-        let runtime = Arc::new(GroupRuntime {
-            entries,
-            grouped_tools,
-            active: self.runtime.active.clone(),
-        });
-        Self {
-            tools,
-            groups: self.groups.clone(),
-            runtime,
-        }
+        self.with_tool_origin(tool, ToolOrigin::Builtin)
+    }
+
+    /// Like [`Toolkit::with_tool`] with an explicit host-stamped origin. The
+    /// existing tools keep their origins.
+    pub fn with_tool_origin(&self, tool: Arc<dyn Tool>, origin: ToolOrigin) -> Toolkit {
+        let mut entries = self.entries.clone();
+        entries.push(ToolEntry { tool, origin });
+        self.derived(entries)
     }
 
     /// Returns a derived toolkit with `tool` replacing any existing tools of
     /// the same name, or appended when the name is unused. Activation state is
     /// shared with this toolkit just like [`Toolkit::with_tool`].
     pub fn with_replaced_tool(&self, tool: Arc<dyn Tool>) -> Toolkit {
+        self.with_replaced_tool_origin(tool, ToolOrigin::Builtin)
+    }
+
+    /// Like [`Toolkit::with_replaced_tool`] with an explicit origin for the
+    /// replacement. Other tools keep their origins.
+    pub fn with_replaced_tool_origin(&self, tool: Arc<dyn Tool>, origin: ToolOrigin) -> Toolkit {
         let name = tool.name().to_string();
-        let mut tools = Vec::with_capacity(self.tools.len() + 1);
+        let mut entries = Vec::with_capacity(self.entries.len() + 1);
         let mut replaced = false;
-        for existing in &self.tools {
-            if existing.name() == name {
+        for existing in &self.entries {
+            if existing.tool.name() == name {
                 if !replaced {
-                    tools.push(tool.clone());
+                    entries.push(ToolEntry {
+                        tool: tool.clone(),
+                        origin: origin.clone(),
+                    });
                     replaced = true;
                 }
             } else {
-                tools.push(existing.clone());
+                entries.push(existing.clone());
             }
         }
         if !replaced {
-            tools.push(tool);
+            entries.push(ToolEntry { tool, origin });
         }
-        let (entries, grouped_tools) = runtime_parts(&tools, &self.groups);
-        let runtime = Arc::new(GroupRuntime {
-            entries,
-            grouped_tools,
-            active: self.runtime.active.clone(),
-        });
-        Self {
-            tools,
-            groups: self.groups.clone(),
-            runtime,
-        }
+        self.derived(entries)
     }
 
     pub fn all_tools(&self) -> Vec<Arc<dyn Tool>> {
-        self.tools.clone()
+        self.entries
+            .iter()
+            .map(|entry| entry.tool.clone())
+            .collect()
     }
 
     pub fn active_tools(&self) -> Vec<Arc<dyn Tool>> {
+        self.active_tools_with_origins()
+            .into_iter()
+            .map(|(tool, _)| tool)
+            .collect()
+    }
+
+    pub fn all_tools_with_origins(&self) -> Vec<(Arc<dyn Tool>, ToolOrigin)> {
+        self.entries
+            .iter()
+            .map(|entry| (entry.tool.clone(), entry.origin.clone()))
+            .collect()
+    }
+
+    pub fn active_tools_with_origins(&self) -> Vec<(Arc<dyn Tool>, ToolOrigin)> {
         let active = self
             .runtime
             .active
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        self.tools
+        self.entries
             .iter()
-            .filter(|tool| self.runtime.tool_active_with(&active, tool.name()))
-            .cloned()
+            .filter(|entry| self.runtime.tool_active_with(&active, entry.tool.name()))
+            .map(|entry| (entry.tool.clone(), entry.origin.clone()))
             .collect()
+    }
+
+    pub fn origin_of(&self, name: &str) -> Option<&ToolOrigin> {
+        self.entries
+            .iter()
+            .find(|entry| entry.tool.name() == name)
+            .map(|entry| &entry.origin)
     }
 
     pub fn active_definitions(&self) -> Vec<ToolDefinition> {
@@ -244,7 +300,7 @@ impl Toolkit {
     }
 
     pub fn is_tool_active(&self, name: &str) -> bool {
-        if !self.tools.iter().any(|tool| tool.name() == name) {
+        if !self.entries.iter().any(|entry| entry.tool.name() == name) {
             return false;
         }
         let active = self
@@ -301,13 +357,15 @@ impl Toolkit {
     }
 }
 
-fn runtime_parts(
-    tools: &[Arc<dyn Tool>],
-    groups: &[ToolGroup],
-) -> (Vec<GroupEntry>, HashSet<String>) {
+fn runtime_parts(tools: &[ToolEntry], groups: &[ToolGroup]) -> (Vec<GroupEntry>, HashSet<String>) {
     let descriptions: Vec<(String, String)> = tools
         .iter()
-        .map(|t| (t.name().to_string(), t.description().to_string()))
+        .map(|entry| {
+            (
+                entry.tool.name().to_string(),
+                entry.tool.description().to_string(),
+            )
+        })
         .collect();
     let entries: Vec<GroupEntry> = groups
         .iter()

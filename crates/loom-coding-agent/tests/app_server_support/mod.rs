@@ -82,6 +82,7 @@ pub fn text_response(text: &str) -> Vec<ModelEvent> {
 
 pub fn tool_call_response(id: &str, name: &str, arguments: Value) -> Vec<ModelEvent> {
     vec![ModelEvent::Message(Message {
+        provenance: None,
         provider: None,
         model: None,
         role: Role::Assistant,

@@ -811,6 +811,7 @@ impl OpenAiState {
             usage: Some(self.usage()),
             provider: Some("openai".to_string()),
             model: Some(self.model.clone()),
+            provenance: None,
         }));
         block_ends
     }

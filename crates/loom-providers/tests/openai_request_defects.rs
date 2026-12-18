@@ -15,6 +15,7 @@ fn request(messages: Vec<Message>) -> ModelRequest {
 
 fn assistant(blocks: Vec<ContentBlock>) -> Message {
     Message {
+        provenance: None,
         provider: None,
         model: None,
         role: Role::Assistant,
@@ -60,6 +61,7 @@ fn adjacent_user_text_blocks_are_newline_separated() {
 #[test]
 fn user_messages_without_renderable_blocks_are_skipped() {
     let custom_only = Message {
+        provenance: None,
         provider: None,
         model: None,
         role: Role::User,
