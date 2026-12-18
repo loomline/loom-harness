@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/loomline-logo.svg" alt="loomline" width="128" height="128">
+</p>
+
 # loom-harness
 
 A library-first Rust agent harness framework. `loom-core` provides a pi-style
