@@ -15,9 +15,9 @@ use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::mpsc;
 
 use crate::attachments::Upload;
-use crate::backend::BackendFactory;
+use crate::backend::{BackendCapabilities, BackendFactory};
 use crate::extension_ui::{DEFAULT_EXTENSION_UI_TIMEOUT, ExtensionUiShared};
-use crate::handlers;
+use crate::handlers::{self, MethodHandler, MethodOutcome};
 use crate::runtime::SessionRuntime;
 
 /// Source of model summaries for `model/list` when no session runtime is
@@ -49,6 +49,13 @@ pub struct ServerConfig {
     /// the server emits `extension/ui/close` and fails the waiter with a
     /// timeout error.
     pub extension_ui_timeout: Duration,
+    /// Backend capabilities advertised during `initialize` and used to gate
+    /// method dispatch. Defaults enable every capability.
+    pub capabilities: BackendCapabilities,
+    /// Additional method handlers registered by the embedding host. They are
+    /// dispatched through the same registry as built-in methods; a custom
+    /// handler with a built-in name replaces the built-in.
+    pub method_handlers: HashMap<String, Arc<MethodHandler>>,
 }
 
 impl ServerConfig {
@@ -66,7 +73,25 @@ impl ServerConfig {
             models: None,
             workspace: None,
             extension_ui_timeout: DEFAULT_EXTENSION_UI_TIMEOUT,
+            capabilities: BackendCapabilities::default(),
+            method_handlers: HashMap::new(),
         }
+    }
+
+    pub fn with_capabilities(mut self, capabilities: BackendCapabilities) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
+
+    /// Registers a custom JSON-RPC method handler on this server config.
+    pub fn with_method<F, Fut>(mut self, name: impl Into<String>, handler: F) -> Self
+    where
+        F: Fn(Arc<ConnectionState>, Request) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<MethodOutcome, RpcError>> + Send + 'static,
+    {
+        self.method_handlers
+            .insert(name.into(), Arc::new(MethodHandler::new(handler)));
+        self
     }
 
     pub fn with_extension_ui_timeout(mut self, timeout: Duration) -> Self {
@@ -144,6 +169,9 @@ pub struct ConnectionState {
     /// Serializes child-event persistence/forwarding with `session/history`
     /// snapshots so messages and forwarded-event cursors are observed together.
     pub(crate) child_event_sync: Arc<std::sync::Mutex<()>>,
+    /// Registered JSON-RPC method handlers: built-ins plus host-provided
+    /// custom registrations.
+    method_handlers: HashMap<String, Arc<MethodHandler>>,
     initialized: AtomicBool,
     /// Cancelled when the connection stops reading so queued outbound sends
     /// release any runtime state locks they hold, letting shutdown cancel and
@@ -163,6 +191,7 @@ impl ConnectionState {
             outbound_close.clone(),
             config.extension_ui_timeout,
         ));
+        let method_handlers = handlers::build_registry(&config.method_handlers);
         Self {
             config,
             factory,
@@ -175,9 +204,39 @@ impl ConnectionState {
             extension_ui,
             child_event_seqs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             child_event_sync: Arc::new(std::sync::Mutex::new(())),
+            method_handlers,
             initialized: AtomicBool::new(false),
             outbound_close,
         }
+    }
+
+    pub(crate) fn method_handler(&self, method: &str) -> Option<Arc<MethodHandler>> {
+        self.method_handlers.get(method).cloned()
+    }
+
+    /// Methods registered on this connection and enabled by capabilities:
+    /// protocol methods in `methods::ALL` order followed by sorted custom
+    /// method names.
+    pub fn advertised_methods(&self) -> Vec<String> {
+        let capabilities = &self.config.capabilities;
+        let mut advertised: Vec<String> = methods::ALL
+            .iter()
+            .filter(|method| {
+                self.method_handlers.contains_key(**method) && capabilities.supports_method(method)
+            })
+            .map(|method| (*method).to_string())
+            .collect();
+        let mut custom: Vec<String> = self
+            .method_handlers
+            .keys()
+            .filter(|name| {
+                !methods::ALL.contains(&name.as_str()) && capabilities.supports_method(name)
+            })
+            .cloned()
+            .collect();
+        custom.sort();
+        advertised.extend(custom);
+        advertised
     }
 
     pub fn is_initialized(&self) -> bool {
@@ -344,10 +403,7 @@ where
 async fn handle_incoming_request(state: Arc<ConnectionState>, request: Request) {
     let id = request.id.clone();
     if request.method == methods::INITIALIZE {
-        match handlers::initialize(&state, &request).await {
-            Ok(result) => state.send_result(id, result).await,
-            Err(error) => state.send_error(id, error).await,
-        }
+        handlers::dispatch(state, request).await;
         return;
     }
     if !state.is_initialized() {

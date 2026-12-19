@@ -48,17 +48,15 @@ async fn next_state_changed(client: &mut TestClient) -> SessionInfo {
 #[tokio::test]
 async fn snapshot_seeds_info_with_store_name_and_backend_context() {
     let env = TestEnv::new(vec![]);
-    env.set_session_info(Some(SessionInfo {
-        name: None,
-        model: Some("info-model".to_string()),
-        permission_mode: Some("default".to_string()),
-        thinking_level: Some("medium".to_string()),
-        plan: SessionPlanState {
-            active: true,
-            contents: Some("plan text".to_string()),
-        },
-        context: None,
-    }));
+    let mut info = SessionInfo::default();
+    info.model = Some("info-model".to_string());
+    info.permission_mode = Some("default".to_string());
+    info.thinking_level = Some("medium".to_string());
+    info.plan = Some(SessionPlanState {
+        active: true,
+        contents: Some("plan text".to_string()),
+    });
+    env.set_session_info(Some(info));
     env.set_context_window(Some(2000));
     env.set_context_usage(Some(ContextUsage {
         prompt_tokens: 321,
@@ -244,14 +242,12 @@ async fn session_set_thinking_is_rejected_while_a_turn_runs() {
 #[tokio::test]
 async fn control_mutations_emit_state_changed_only_when_info_changes() {
     let env = TestEnv::new(vec![]);
-    env.set_session_info(Some(SessionInfo {
-        name: None,
-        model: Some("model-a".to_string()),
-        permission_mode: Some("default".to_string()),
-        thinking_level: Some("low".to_string()),
-        plan: SessionPlanState::default(),
-        context: None,
-    }));
+    let mut info = SessionInfo::default();
+    info.model = Some("model-a".to_string());
+    info.permission_mode = Some("default".to_string());
+    info.thinking_level = Some("low".to_string());
+    info.plan = Some(SessionPlanState::default());
+    env.set_session_info(Some(info));
     let (mut client, _handle) = spawn_server(&env);
     client.initialize().await;
     let session_id = create_session(&mut client).await;
@@ -319,8 +315,9 @@ async fn control_mutations_emit_state_changed_only_when_info_changes() {
     assert_eq!(plan_result["active"], true);
     assert_eq!(plan_result["plan"], "draft plan");
     let info = next_state_changed(&mut client).await;
-    assert!(info.plan.active);
-    assert_eq!(info.plan.contents.as_deref(), Some("draft plan"));
+    let plan = info.plan.as_ref().expect("plan state");
+    assert!(plan.active);
+    assert_eq!(plan.contents.as_deref(), Some("draft plan"));
     client
         .call(
             "session/plan",
@@ -358,8 +355,9 @@ async fn turn_end_refresh_emits_state_changed_for_backend_info_changes() {
     client.until_agent_end().await;
 
     let info = next_state_changed(&mut client).await;
-    assert!(info.plan.active);
-    assert_eq!(info.plan.contents.as_deref(), Some("step 1"));
+    let plan = info.plan.as_ref().expect("plan state");
+    assert!(plan.active);
+    assert_eq!(plan.contents.as_deref(), Some("step 1"));
     let loaded = client
         .call("session/load", json!({"session_id": session_id}))
         .await;

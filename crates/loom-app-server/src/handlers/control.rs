@@ -487,10 +487,10 @@ pub(super) async fn session_plan(
     {
         let mut runtime_state = runtime.shared.state.lock().await;
         let mut info = runtime_state.info.clone();
-        info.plan = SessionPlanState {
+        info.plan = Some(SessionPlanState {
             active: plan.active,
             contents: plan.contents.clone(),
-        };
+        });
         runtime
             .shared
             .update_info_locked(&mut runtime_state, info)

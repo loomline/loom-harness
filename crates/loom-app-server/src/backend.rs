@@ -3,9 +3,10 @@ use std::sync::atomic::AtomicBool;
 
 use async_trait::async_trait;
 use loom_core::{
-    AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, LoomError,
+    AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, LoomError, MediaKind,
     PendingInteraction, PermissionBroker, PermissionRequest, UserInputBroker,
 };
+use loom_protocol::methods;
 use loom_protocol::results::{CommandInfo, ExtensionInfo, ModelSummary};
 use loom_protocol::ui_descriptors::{UiDescriptor, UiRenderDescriptor, UiResourceDeclaration};
 use loom_protocol::{ContextUsage, ExtensionStateSnapshot, SessionInfo, SessionUsageSummary};
@@ -103,12 +104,85 @@ impl WakeInput {
     }
 }
 
+/// Host capabilities declared for one server connection. The app-server uses
+/// these flags to decide which features and methods it advertises in
+/// `initialize` and whether a method request is accepted. Defaults enable every
+/// capability.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackendCapabilities {
+    pub plan: bool,
+    pub commands: bool,
+    pub extensions: bool,
+    pub files_search: bool,
+    pub attachments: bool,
+    pub steering: bool,
+    pub compaction_events: bool,
+    pub retry_events: bool,
+    pub durable_journal: bool,
+    pub ui_descriptors: bool,
+    pub ui_rich_documents: bool,
+    pub ui_resources: bool,
+    pub streaming: bool,
+    pub media: Vec<MediaKind>,
+}
+
+impl Default for BackendCapabilities {
+    fn default() -> Self {
+        Self {
+            plan: true,
+            commands: true,
+            extensions: true,
+            files_search: true,
+            attachments: true,
+            steering: true,
+            compaction_events: true,
+            retry_events: true,
+            durable_journal: true,
+            ui_descriptors: true,
+            ui_rich_documents: true,
+            ui_resources: true,
+            streaming: true,
+            media: vec![
+                MediaKind::Image,
+                MediaKind::Audio,
+                MediaKind::Video,
+                MediaKind::File,
+            ],
+        }
+    }
+}
+
+impl BackendCapabilities {
+    /// Whether `method` is enabled under these capabilities. Feature switches
+    /// without a dedicated request method (media, compaction/retry events, UI
+    /// documents) are reflected in `initialize` capabilities and prompt
+    /// validation.
+    pub fn supports_method(&self, method: &str) -> bool {
+        match method {
+            methods::SESSION_PLAN => self.plan,
+            methods::COMMAND_LIST | methods::COMMAND_RUN => self.commands,
+            methods::EXTENSION_LIST | methods::EXTENSION_RELOAD | methods::EXTENSION_UI_RESOLVE => {
+                self.extensions
+            }
+            methods::FILES_SEARCH | methods::FILES_SEARCH_CANCEL => self.files_search,
+            methods::ATTACHMENT_BEGIN
+            | methods::ATTACHMENT_CHUNK
+            | methods::ATTACHMENT_COMMIT
+            | methods::ATTACHMENT_ABORT
+            | methods::ARTIFACT_READ => self.attachments,
+            _ => true,
+        }
+    }
+}
+
 /// Parameters for constructing or resuming a backend. `session_id: None`
 /// creates a new session; `Some` resumes an existing one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BackendRequest {
     pub session_id: Option<String>,
     pub model: Option<String>,
+    /// Host capabilities configured on the connection that opened the backend.
+    pub capabilities: BackendCapabilities,
 }
 
 pub type BackendFactory =
@@ -327,10 +401,9 @@ pub trait SessionBackend: Send {
 
     /// Current session metadata for snapshots and `state_changed` events.
     fn session_info(&self) -> SessionInfo {
-        SessionInfo {
-            model: self.model(),
-            ..Default::default()
-        }
+        let mut info = SessionInfo::default();
+        info.model = self.model();
+        info
     }
 
     fn context_window(&self) -> Option<u64> {

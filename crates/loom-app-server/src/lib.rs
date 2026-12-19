@@ -25,12 +25,13 @@ pub mod translate;
 pub mod turn;
 
 pub use backend::{
-    ApprovalRecorder, BackendFactory, BackendRequest, ChildEventSerializer, PlanState,
-    RememberedApproval, SessionBackend, SteerSink, WakeInput,
+    ApprovalRecorder, BackendCapabilities, BackendFactory, BackendRequest, ChildEventSerializer,
+    PlanState, RememberedApproval, SessionBackend, SteerSink, WakeInput,
 };
 pub use extension_ui::{
     DEFAULT_EXTENSION_UI_TIMEOUT, ExtensionUiBroker, ExtensionUiHandle, ExtensionUiRequest,
     ProtocolExtensionUiBroker, REASON_EXTENSION_UI_UNSUPPORTED, filter_descriptors_for_client,
     filter_resources_for_client,
 };
+pub use handlers::{MethodHandler, MethodOutcome};
 pub use server::{ServerConfig, serve};

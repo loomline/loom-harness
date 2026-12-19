@@ -111,6 +111,7 @@ async fn resume_then_switch_to_another_provider_adapter() {
     let mut resumed = factory(BackendRequest {
         session_id: Some(session_id),
         model: None,
+        ..Default::default()
     })
     .unwrap();
     resumed.set_model("model-a").await.unwrap();
@@ -142,6 +143,7 @@ async fn resume_uses_persisted_model_provider_adapter() {
     let mut resumed = factory(BackendRequest {
         session_id: Some(session_id),
         model: None,
+        ..Default::default()
     })
     .unwrap();
     run_turn(&mut resumed, "hello again").await;

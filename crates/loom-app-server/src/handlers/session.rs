@@ -221,6 +221,7 @@ pub(super) async fn load_or_get(
     let backend = (state.factory)(BackendRequest {
         session_id: Some(session_id.to_string()),
         model: None,
+        capabilities: state.config.capabilities.clone(),
     })
     .map_err(map_session_error)?;
     let runtime = create_runtime(state, backend, true)
@@ -239,6 +240,7 @@ pub(super) async fn create(
     let backend = (state.factory)(BackendRequest {
         session_id: None,
         model: params.model,
+        capabilities: state.config.capabilities.clone(),
     })
     .map_err(|error| map_loom_error(error, error_codes::INTERNAL_ERROR))?;
     let runtime = create_runtime(state, backend, false)
@@ -471,6 +473,10 @@ async fn try_prompt(
     if params.content.is_empty() {
         return Err(RpcError::invalid_params("content must not be empty"));
     }
+    if params.streaming_behavior == StreamingBehavior::Steer && !state.config.capabilities.steering
+    {
+        return Err(RpcError::invalid_params("steering is not supported"));
+    }
     // Resolve the session before touching attachment blobs so an unregistered
     // session is reported as session_not_found even with a missing blob.
     let runtime = get_registered(state, &params.session_id)
@@ -481,6 +487,15 @@ async fn try_prompt(
         match item {
             PromptContent::Text { text } => blocks.push(ContentBlock::Text { text: text.clone() }),
             PromptContent::Attachment { attachment } => {
+                if !state.config.capabilities.attachments {
+                    return Err(RpcError::invalid_params("attachments are not supported"));
+                }
+                if !state.config.capabilities.media.contains(&attachment.kind) {
+                    return Err(RpcError::unsupported_media(format!(
+                        "media kind is not supported: {:?}",
+                        attachment.kind
+                    )));
+                }
                 state
                     .config
                     .blob_store

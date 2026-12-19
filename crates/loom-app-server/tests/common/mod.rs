@@ -226,15 +226,14 @@ impl SessionBackend for TestBackend {
         if let Some(info) = self.hooks.session_info.lock().unwrap().clone() {
             return info;
         }
-        SessionInfo {
-            model: self.model.clone(),
-            thinking_level: self.hooks.thinking_level.lock().unwrap().clone(),
-            plan: SessionPlanState {
-                active: *self.hooks.plan_active.lock().unwrap(),
-                contents: self.hooks.plan_contents.lock().unwrap().clone(),
-            },
-            ..Default::default()
-        }
+        let mut info = SessionInfo::default();
+        info.model = self.model.clone();
+        info.thinking_level = self.hooks.thinking_level.lock().unwrap().clone();
+        info.plan = Some(SessionPlanState {
+            active: *self.hooks.plan_active.lock().unwrap(),
+            contents: self.hooks.plan_contents.lock().unwrap().clone(),
+        });
+        info
     }
 
     fn context_window(&self) -> Option<u64> {

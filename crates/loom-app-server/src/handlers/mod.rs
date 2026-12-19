@@ -1,14 +1,14 @@
 mod commands;
 mod control;
 mod files;
+mod registry;
 mod session;
 
 use std::sync::Arc;
 
-use loom_core::{ErrorKind, LoomError, MediaKind};
+use loom_core::{ErrorKind, LoomError};
 use loom_protocol::error_codes;
 use loom_protocol::jsonrpc::{Request, RpcError};
-use loom_protocol::methods;
 use loom_protocol::params::{
     EXTENSION_API_VERSION, InitializeParams, InitializeResult, PROTOCOL_VERSION,
     ServerCapabilities, ServerInfo, StreamingCapabilities,
@@ -16,6 +16,9 @@ use loom_protocol::params::{
 use loom_protocol::ui_descriptors::UiCapabilitySlot;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+
+pub(crate) use registry::build_registry;
+pub use registry::{MethodHandler, MethodOutcome};
 
 use crate::server::ConnectionState;
 
@@ -68,6 +71,20 @@ pub async fn initialize(state: &ConnectionState, request: &Request) -> Result<Va
             .map_err(|error| RpcError::with_error_info(error_codes::INVALID_REQUEST, error))?;
     state.extension_ui.set_capabilities(ui_capabilities);
     state.mark_initialized();
+    let capabilities = &state.config.capabilities;
+    let steering = if capabilities.steering {
+        vec!["steer".to_string(), "follow_up".to_string()]
+    } else {
+        Vec::new()
+    };
+    let ui_descriptors = if capabilities.ui_descriptors {
+        UiCapabilitySlot::ALL
+            .iter()
+            .map(|slot| slot.as_str().to_string())
+            .collect()
+    } else {
+        Vec::new()
+    };
     let result = InitializeResult {
         server_info: ServerInfo {
             name: state.config.server_name.clone(),
@@ -76,95 +93,49 @@ pub async fn initialize(state: &ConnectionState, request: &Request) -> Result<Va
         protocol_version: PROTOCOL_VERSION,
         api_version: EXTENSION_API_VERSION,
         capabilities: ServerCapabilities {
-            attachments: true,
+            attachments: capabilities.attachments,
             streaming: StreamingCapabilities {
-                text: true,
-                thinking: true,
-                tool_input: true,
-                tool_output: true,
+                text: capabilities.streaming,
+                thinking: capabilities.streaming,
+                tool_input: capabilities.streaming,
+                tool_output: capabilities.streaming,
             },
-            media: vec![
-                MediaKind::Image,
-                MediaKind::Audio,
-                MediaKind::Video,
-                MediaKind::File,
-            ],
-            steering: vec!["steer".to_string(), "follow_up".to_string()],
-            compaction_events: true,
-            retry_events: true,
-            methods: methods::ALL
-                .iter()
-                .map(|method| (*method).to_string())
-                .collect(),
-            durable_journal: state.config.journal_dir.is_some(),
-            ui_descriptors: UiCapabilitySlot::ALL
-                .iter()
-                .map(|slot| slot.as_str().to_string())
-                .collect(),
-            ui_rich_documents: true,
-            ui_resources: true,
+            media: capabilities.media.clone(),
+            steering,
+            compaction_events: capabilities.compaction_events,
+            retry_events: capabilities.retry_events,
+            methods: state.advertised_methods(),
+            durable_journal: capabilities.durable_journal && state.config.journal_dir.is_some(),
+            ui_descriptors,
+            ui_rich_documents: capabilities.ui_descriptors && capabilities.ui_rich_documents,
+            ui_resources: capabilities.ui_descriptors && capabilities.ui_resources,
         },
         workspace: state.config.workspace.clone(),
     };
     to_value(result)
 }
 
-/// Routes a post-handshake request. Handlers that need custom response ordering
-/// (prompt, subscribe/resume) send their own response and return.
+/// Routes a request through the connection's method registry. Handlers that
+/// need custom response ordering send their own response and return
+/// [`MethodOutcome::Responded`].
 pub async fn dispatch(state: Arc<ConnectionState>, request: Request) {
     let id = request.id.clone();
-    let result = match request.method.as_str() {
-        methods::SESSION_CREATE => session::create(&state, &request).await,
-        methods::SESSION_LOAD => {
-            session::load(&state, &request, id).await;
-            return;
-        }
-        methods::SESSION_SUBSCRIBE => {
-            session::subscribe(&state, &request, id, false).await;
-            return;
-        }
-        methods::SESSION_UNSUBSCRIBE => session::unsubscribe(&state, &request).await,
-        methods::SESSION_RESUME => {
-            session::subscribe(&state, &request, id, true).await;
-            return;
-        }
-        methods::SESSION_PROMPT => {
-            session::prompt(&state, &request, id).await;
-            return;
-        }
-        methods::SESSION_CANCEL => session::cancel(&state, &request).await,
-        methods::SESSION_COMPACT => session::compact(&state, &request).await,
-        methods::MODEL_LIST => control::model_list(&state, &request).await,
-        methods::SESSION_LIST => control::session_list(&state, &request).await,
-        methods::SESSION_SET_MODEL => control::session_set_model(&state, &request).await,
-        methods::SESSION_SET_PERMISSION_MODE => {
-            control::session_set_permission_mode(&state, &request).await
-        }
-        methods::SESSION_SET_THINKING => control::session_set_thinking(&state, &request).await,
-        methods::SESSION_FORK => control::session_fork(&state, &request).await,
-        methods::SESSION_TREE => control::session_tree(&state, &request).await,
-        methods::SESSION_HISTORY => control::session_history(&state, &request).await,
-        methods::SESSION_SWITCH_LEAF => control::session_switch_leaf(&state, &request).await,
-        methods::SESSION_PLAN => control::session_plan(&state, &request).await,
-        methods::SESSION_SET_NAME => control::session_set_name(&state, &request).await,
-        methods::SESSION_DELETE => control::session_delete(&state, &request).await,
-        methods::INTERACTION_RESOLVE => session::resolve_interaction(&state, &request).await,
-        methods::ATTACHMENT_BEGIN => files::attachment_begin(&state, &request).await,
-        methods::ATTACHMENT_CHUNK => files::attachment_chunk(&state, &request).await,
-        methods::ATTACHMENT_COMMIT => files::attachment_commit(&state, &request).await,
-        methods::ATTACHMENT_ABORT => files::attachment_abort(&state, &request).await,
-        methods::ARTIFACT_READ => files::artifact_read(&state, &request).await,
-        methods::COMMAND_LIST => commands::command_list(&state, &request).await,
-        methods::COMMAND_RUN => commands::command_run(&state, &request).await,
-        methods::EXTENSION_LIST => commands::extension_list(&state, &request).await,
-        methods::EXTENSION_RELOAD => commands::extension_reload(&state, &request).await,
-        methods::EXTENSION_UI_RESOLVE => session::resolve_extension_ui(&state, &request).await,
-        methods::FILES_SEARCH => files::file_search(&state, &request).await,
-        methods::FILES_SEARCH_CANCEL => files::file_search_cancel(&state, &request).await,
-        other => Err(RpcError::method_not_found(other)),
+    let method = request.method.clone();
+    if !state.config.capabilities.supports_method(&method) {
+        state
+            .send_error(id, RpcError::method_not_found(&method))
+            .await;
+        return;
+    }
+    let Some(handler) = state.method_handler(&method) else {
+        state
+            .send_error(id, RpcError::method_not_found(&method))
+            .await;
+        return;
     };
-    match result {
-        Ok(value) => state.send_result(id, value).await,
+    match handler.call(state.clone(), request).await {
+        Ok(MethodOutcome::Result(value)) => state.send_result(id, value).await,
+        Ok(MethodOutcome::Responded) => {}
         Err(error) => state.send_error(id, error).await,
     }
 }
