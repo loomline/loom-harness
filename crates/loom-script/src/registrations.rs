@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use loom_core::{ExecutionMode, ToolScope};
+use loom_core::{ExecutionMode, ToolAnnotations, ToolExposure, ToolScope};
 use loom_ext::EventKind;
 use loom_subagent::SubagentDefinition;
 use serde_json::Value as JsonValue;
@@ -43,6 +43,7 @@ pub(crate) enum HookEvent {
     AfterToolCall,
     OnSystemPrompt,
     RequestContext,
+    ToolLoadout,
     SessionMutation(SessionMutationHook),
     /// Notification/lifecycle event delivered through `loom_ext` handlers.
     Notification(EventKind),
@@ -61,6 +62,7 @@ impl HookEvent {
             "after_tool_call" => Self::AfterToolCall,
             "on_system_prompt" => Self::OnSystemPrompt,
             "request_context" => Self::RequestContext,
+            "tool_loadout" => Self::ToolLoadout,
             "session_before_switch" => Self::SessionMutation(SessionMutationHook::Switch),
             "session_before_fork" => Self::SessionMutation(SessionMutationHook::Fork),
             "session_before_tree" => Self::SessionMutation(SessionMutationHook::Tree),
@@ -106,6 +108,10 @@ pub(crate) struct ToolRegistration {
     pub(crate) timeout: Option<Duration>,
     pub(crate) read_only: bool,
     pub(crate) scope: ToolScope,
+    pub(crate) exposure: ToolExposure,
+    pub(crate) namespace: Option<String>,
+    pub(crate) default_active: bool,
+    pub(crate) annotations: ToolAnnotations,
 }
 
 /// Structured middleware registration retained for scoped adapter views.
@@ -172,15 +178,17 @@ pub(crate) struct SetupState {
     pub(crate) accepting: bool,
     pub(crate) next_seq: u64,
     pub(crate) registrations: Vec<RegistrationDescriptor>,
+    pub(crate) reentrant: crate::reentrant::ReentrantStack,
 }
 
 impl SetupState {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(reentrant: crate::reentrant::ReentrantStack) -> Self {
         Self {
             active_context: None,
             accepting: false,
             next_seq: 0,
             registrations: Vec::new(),
+            reentrant,
         }
     }
 

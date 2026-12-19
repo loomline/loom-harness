@@ -215,7 +215,9 @@ mod lifetimes;
 mod lua_api;
 mod manifest;
 mod middleware;
+mod nested_tool;
 mod provider;
+mod reentrant;
 mod registrations;
 mod runtime;
 mod session_api;
@@ -224,6 +226,7 @@ mod set;
 mod settled;
 mod thread_bridge;
 mod tool;
+mod tool_meta;
 mod ui;
 
 use serde::Serialize;

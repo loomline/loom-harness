@@ -9,6 +9,7 @@ fn ctx(tool: &str) -> ToolContext {
         tool_name: tool.into(),
         cancel: CancellationToken::new(),
         updates: None,
+        nested_depth: 0,
     }
 }
 

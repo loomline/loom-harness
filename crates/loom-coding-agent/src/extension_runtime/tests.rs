@@ -3,6 +3,7 @@
 mod admission;
 mod control;
 mod jobs;
+mod nested;
 mod sink;
 
 use std::sync::{Arc, Mutex};

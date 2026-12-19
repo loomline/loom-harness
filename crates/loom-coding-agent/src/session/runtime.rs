@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use loom_app_server::WakeInput;
-use loom_core::{AgentEndReason, LoomError};
+use loom_core::{AgentEndReason, LoomError, NestedToolCallRecord};
 use loom_ext::{AgentKind, BackgroundWorkSummary, ExecutionScope, ExtensionEvent, TURN_REQUEST};
 
 use crate::extension_runtime::{ExtensionRuntime, ModelRuntimeContext};
@@ -103,7 +103,13 @@ impl CodingSession {
             }
         }
         runtime.set_steer_target(self.agent.clone());
+        runtime.set_nested_agent(self.agent.clone());
         runtime.set_root_scope(Some(self.main_scope()));
+    }
+
+    /// Bounded history of nested extension tool calls executed by this session.
+    pub fn nested_tool_records(&self) -> Vec<NestedToolCallRecord> {
+        self.extension_runtime.nested_tool_records()
     }
 
     /// Install the scripting host event emitter used by host-originated

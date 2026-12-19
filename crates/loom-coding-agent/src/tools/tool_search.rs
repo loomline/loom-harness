@@ -1,24 +1,70 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use loom_core::{
-    ExecutionMode, Tool, ToolContext, ToolGroup, ToolResult, Toolkit, parse_tool_args,
+    ExecutionMode, Tool, ToolContext, ToolExposure, ToolGroup, ToolOrigin, ToolResult, Toolkit,
+    parse_tool_args,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-/// Tool that activates deferred [`ToolGroup`]s by keyword.
+/// Tool that activates deferred tools and [`ToolGroup`]s by keyword.
 pub struct ToolSearchTool {
     description: String,
     toolkit: Toolkit,
 }
 
+fn searchable_namespaces(toolkit: &Toolkit) -> Vec<String> {
+    let mut namespaces: BTreeSet<String> = BTreeSet::new();
+    for tool in toolkit.all_tools() {
+        if tool.exposure() == ToolExposure::Hidden {
+            continue;
+        }
+        if let Some(namespace) = tool.namespace() {
+            namespaces.insert(namespace.to_string());
+        }
+    }
+    namespaces.into_iter().collect()
+}
+
+fn deferred_tool_lines(toolkit: &Toolkit) -> Vec<String> {
+    toolkit
+        .all_tools()
+        .into_iter()
+        .filter(|tool| tool.exposure() == ToolExposure::Deferred)
+        .map(|tool| format!("- {}: {}", tool.name(), tool.description()))
+        .collect()
+}
+
+fn has_searchable_deferred_tool(toolkit: &Toolkit) -> bool {
+    toolkit
+        .all_tools()
+        .iter()
+        .any(|tool| tool.exposure() == ToolExposure::Deferred)
+}
+
 impl ToolSearchTool {
     pub fn new(toolkit: Toolkit) -> Self {
-        let description = format!(
+        let mut description = format!(
             "Activate on-demand tool groups by keyword. Matched groups become available on the next turn.\nAvailable groups:\n{}",
             toolkit.groups_metadata()
         );
+        let namespaces = searchable_namespaces(&toolkit);
+        if !namespaces.is_empty() {
+            description.push_str("\nAvailable namespaces:\n");
+            for namespace in namespaces {
+                description.push_str(&format!("- {namespace}\n"));
+            }
+            if description.ends_with('\n') {
+                description.pop();
+            }
+        }
+        let deferred = deferred_tool_lines(&toolkit);
+        if !deferred.is_empty() {
+            description.push_str("\nAvailable deferred tools:\n");
+            description.push_str(&deferred.join("\n"));
+        }
         Self {
             description,
             toolkit,
@@ -26,25 +72,44 @@ impl ToolSearchTool {
     }
 }
 
-/// Build a toolkit and, when it has groups and no existing `tool_search` tool,
-/// inject the coding-agent tool search implementation.
+/// Build a toolkit and, when it has groups or Deferred tools and no existing
+/// `tool_search` tool, inject the coding-agent tool search implementation.
 pub fn toolkit_with_tool_search(tools: Vec<Arc<dyn Tool>>, groups: Vec<ToolGroup>) -> Toolkit {
-    let toolkit = Toolkit::new(tools, groups);
-    if toolkit.groups().is_empty()
-        || toolkit
-            .all_tools()
-            .iter()
-            .any(|tool| tool.name() == "tool_search")
-    {
+    let tools_with_origins = tools
+        .into_iter()
+        .map(|tool| (tool, ToolOrigin::Builtin))
+        .collect();
+    toolkit_with_tool_search_with_origins(tools_with_origins, groups)
+}
+
+/// [`toolkit_with_tool_search`] preserving host-stamped tool origins.
+pub fn toolkit_with_tool_search_with_origins(
+    tools: Vec<(Arc<dyn Tool>, ToolOrigin)>,
+    groups: Vec<ToolGroup>,
+) -> Toolkit {
+    let toolkit = Toolkit::new_with_origins(tools, groups);
+    let has_search = toolkit
+        .all_tools()
+        .iter()
+        .any(|tool| tool.name() == "tool_search");
+    if has_search || (toolkit.groups().is_empty() && !has_searchable_deferred_tool(&toolkit)) {
         return toolkit;
     }
     let search = Arc::new(ToolSearchTool::new(toolkit.clone()));
-    toolkit.with_tool(search)
+    toolkit.with_tool_origin(search, ToolOrigin::Builtin)
 }
 
 #[derive(Deserialize)]
 struct ToolSearchArgs {
     query: String,
+}
+
+fn display_matches(matches: &[String]) -> String {
+    if matches.is_empty() {
+        "none".to_string()
+    } else {
+        matches.join(", ")
+    }
 }
 
 #[async_trait]
@@ -92,7 +157,10 @@ impl Tool for ToolSearchTool {
             Err(err) => return err,
         };
         let outcome = self.toolkit.search_and_activate(&args.query);
-        if outcome.matched_groups.is_empty() {
+        if outcome.matched_groups.is_empty()
+            && outcome.matched_namespaces.is_empty()
+            && outcome.matched_tools.is_empty()
+        {
             let available: Vec<&str> = self
                 .toolkit
                 .groups()
@@ -104,18 +172,35 @@ impl Tool for ToolSearchTool {
             } else {
                 available.join(", ")
             };
-            return ToolResult::text(format!(
-                "no tool groups matched; available groups: {available}"
-            ));
+            let mut message = format!("no tool groups matched; available groups: {available}");
+            let namespaces = searchable_namespaces(&self.toolkit);
+            if !namespaces.is_empty() {
+                message.push_str(&format!(
+                    "\navailable namespaces: {}",
+                    namespaces.join(", ")
+                ));
+            }
+            let deferred: Vec<String> = self
+                .toolkit
+                .all_tools()
+                .into_iter()
+                .filter(|tool| tool.exposure() == ToolExposure::Deferred)
+                .map(|tool| tool.name().to_string())
+                .collect();
+            if !deferred.is_empty() {
+                message.push_str(&format!(
+                    "\navailable deferred tools: {}",
+                    deferred.join(", ")
+                ));
+            }
+            return ToolResult::text(message);
         }
-        let newly = if outcome.newly_active_tools.is_empty() {
-            "none".to_string()
-        } else {
-            outcome.newly_active_tools.join(", ")
-        };
         ToolResult::text(format!(
-            "matched groups: {}\nnewly activated tools: {newly}",
-            outcome.matched_groups.join(", ")
+            "matched groups: {}\nmatched namespaces: {}\nmatched tools: {}\nnewly activated tools: {}",
+            display_matches(&outcome.matched_groups),
+            display_matches(&outcome.matched_namespaces),
+            display_matches(&outcome.matched_tools),
+            display_matches(&outcome.newly_active_tools),
         ))
     }
 }

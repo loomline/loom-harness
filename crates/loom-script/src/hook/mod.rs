@@ -7,6 +7,7 @@
 
 mod context;
 mod event;
+mod loadout;
 mod provider;
 mod request_context;
 mod tool;
@@ -14,7 +15,8 @@ mod tool;
 use async_trait::async_trait;
 use loom_core::{
     AgentInput, ContextItem, ContextTransform, ErrorKind, ErrorPhase, Hook, HookDecision,
-    LoomError, Message, ModelRequest, PromptSection, RequestContext, ToolCallContext, ToolResult,
+    LoomError, Message, ModelRequest, PromptSection, RequestContext, ToolCallContext,
+    ToolCallPayload, ToolLoadout, ToolResult, ToolResultAction,
 };
 use loom_ext::ExtensionContext;
 use serde::Serialize;
@@ -134,12 +136,31 @@ impl Hook for LuaHook {
         tool::before_tool_call(self, call).await
     }
 
+    async fn before_tool_call_typed(
+        &self,
+        call: &mut ToolCallPayload,
+    ) -> Result<HookDecision, LoomError> {
+        tool::before_tool_call_typed(self, call).await
+    }
+
     async fn after_tool_call(
         &self,
         call: &ToolCallContext,
         result: &mut ToolResult,
     ) -> Result<(), LoomError> {
         tool::after_tool_call(self, call, result).await
+    }
+
+    async fn after_tool_call_action(
+        &self,
+        call: &ToolCallPayload,
+        result: &mut ToolResult,
+    ) -> Result<ToolResultAction, LoomError> {
+        tool::after_tool_call_action(self, call, result).await
+    }
+
+    async fn tool_loadout(&self, loadout: &mut ToolLoadout) -> Result<(), LoomError> {
+        loadout::tool_loadout(self, loadout).await
     }
 
     async fn on_system_prompt(&self, sections: &mut Vec<PromptSection>) -> Result<(), LoomError> {

@@ -22,8 +22,8 @@ use crate::extensions::{
 use crate::packages;
 use crate::permission::{CodingPermissionSnapshot, PlanModeState};
 use crate::session_build::{
-    AgentBuild, append_initial_entries, assemble_tools, extension_source_fingerprint,
-    rebuild_agent, tool_names_from_definitions,
+    AgentBuild, AssembledTools, append_initial_entries, assemble_tools,
+    extension_source_fingerprint, rebuild_agent, tool_names_from_definitions,
 };
 use crate::subagent::{ProviderResolver, SubagentContext};
 use loom_core::Toolkit;
@@ -317,7 +317,11 @@ impl CodingSession {
             plan,
             &self.budget,
         );
-        let (tools, builtin_tool_names) = assemble_tools(
+        let AssembledTools {
+            tools,
+            tool_origins,
+            builtin_tool_names,
+        } = assemble_tools(
             &self.workspace,
             extension_tools(&builtins, &self.extensions, &main_scope),
             &self.config,
@@ -330,6 +334,7 @@ impl CodingSession {
             provider: &self.provider,
             resolved: &self.resolved,
             tools: &tools,
+            tool_origins: &tool_origins,
             extra_groups: builtins.extra_groups(),
             resources: &self.resources,
             hooks: hooks.clone(),

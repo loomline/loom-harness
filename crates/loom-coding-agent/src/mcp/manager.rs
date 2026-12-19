@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use loom_core::error::{ErrorKind, ErrorPhase};
-use loom_core::{LoomError, Tool, ToolGroup};
+use loom_core::{LoomError, Tool, ToolGroup, ToolOrigin};
 use loom_mcp::{McpClient, ServerNotification};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
@@ -259,6 +259,19 @@ impl McpManager {
 
     pub fn tools(&self) -> &[Arc<dyn Tool>] {
         &self.tools
+    }
+
+    /// Current MCP tools paired with the server that owns each tool.
+    pub fn tools_with_origins(&self) -> Vec<(Arc<dyn Tool>, ToolOrigin)> {
+        self.server_tools
+            .iter()
+            .flat_map(|(server, tools)| {
+                tools
+                    .iter()
+                    .cloned()
+                    .map(move |tool| (tool, ToolOrigin::mcp(server.clone())))
+            })
+            .collect()
     }
 
     pub fn groups(&self) -> &[ToolGroup] {

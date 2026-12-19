@@ -12,7 +12,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use loom_core::{
-    Hook, HookRegistry, LoomError, Middleware, MiddlewareRegistry, ModelProvider, Tool,
+    Hook, HookRegistry, LoomError, Middleware, MiddlewareRegistry, ModelProvider, Tool, ToolOrigin,
 };
 use loom_subagent::SubagentDefinition;
 use serde::{Deserialize, Serialize};
@@ -245,11 +245,24 @@ impl ExtensionRegistry {
     pub fn into_snapshot(self, generation: Generation) -> ExtensionSnapshot {
         let clock = Some(self.clock);
         let state = self.registrations;
+        let mut tools = Vec::new();
+        let mut tool_origins = Vec::new();
+        for entry in state.tools.into_iter().filter(|entry| entry.active) {
+            let id = entry.extension_id.as_str();
+            let origin = if id.starts_with("builtin:") {
+                ToolOrigin::Builtin
+            } else {
+                ToolOrigin::Extension(id.to_string())
+            };
+            tools.push(entry.value);
+            tool_origins.push(origin);
+        }
         ExtensionSnapshot {
             generation,
             clock,
             extensions: self.extensions,
-            tools: active_values(state.tools),
+            tools,
+            tool_origins,
             commands: active_values(state.commands),
             providers: active_values(state.providers),
             hooks: active_values(state.hooks),
@@ -529,6 +542,8 @@ pub struct ExtensionSnapshot {
     clock: Option<Arc<GenerationClock>>,
     pub(crate) extensions: Vec<RegisteredExtension>,
     pub(crate) tools: Vec<Arc<dyn Tool>>,
+    /// Parallel to `tools`: registration origin stamped by the extension id.
+    pub(crate) tool_origins: Vec<ToolOrigin>,
     pub(crate) commands: Vec<RegisteredCommandEntry>,
     pub(crate) providers: Vec<RegisteredProvider>,
     pub(crate) hooks: Vec<Arc<dyn Hook>>,
@@ -561,6 +576,7 @@ impl ExtensionSnapshot {
             clock: None,
             extensions: Vec::new(),
             tools: Vec::new(),
+            tool_origins: Vec::new(),
             commands: Vec::new(),
             providers: Vec::new(),
             hooks: Vec::new(),
@@ -596,6 +612,23 @@ impl ExtensionSnapshot {
 
     pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
         self.tools.clone()
+    }
+
+    /// Registered tools paired with their stamped origin in registration
+    /// order, preserving the same ordering as [`Self::tools`].
+    pub fn tools_with_origins(&self) -> Vec<(Arc<dyn Tool>, ToolOrigin)> {
+        self.tools
+            .iter()
+            .enumerate()
+            .map(|(index, tool)| {
+                let origin = self
+                    .tool_origins
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(|| ToolOrigin::Extension("unknown".into()));
+                (Arc::clone(tool), origin)
+            })
+            .collect()
     }
 
     pub fn commands(&self) -> Vec<RegisteredCommand> {

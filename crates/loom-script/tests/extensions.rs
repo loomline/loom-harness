@@ -52,6 +52,7 @@ fn tool_ctx(tool_name: &str, cancel: CancellationToken) -> ToolContext {
         tool_name: tool_name.to_string(),
         cancel,
         updates: None,
+        nested_depth: 0,
     }
 }
 

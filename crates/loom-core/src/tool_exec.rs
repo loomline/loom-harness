@@ -26,6 +26,7 @@ pub(crate) struct ToolExec {
     pub(crate) middlewares: MiddlewareRegistry,
     pub(crate) config: AgentConfig,
     pub(crate) cancel: CancellationToken,
+    pub(crate) nested_depth: usize,
 }
 
 pub(crate) enum ToolOutcome {
@@ -472,6 +473,7 @@ async fn execute_tool_call_inner(
     let body_cancel = tool_cancel.clone();
     let parent_cancel = (*cancel).clone();
     let body_tool = tool.clone();
+    let nested_depth = exec.nested_depth;
     // Shared across the middleware onion so after_tool_call can tell whether
     // the body actually returned and which context it executed with.
     #[derive(Default)]
@@ -504,6 +506,7 @@ async fn execute_tool_call_inner(
                 tool_name: call.tool_name,
                 cancel: call.cancel,
                 updates: updates_for_call,
+                nested_depth,
             };
             let result = body_tool.execute(call.arguments, tool_ctx).await;
             let mut state = body_state_for_call

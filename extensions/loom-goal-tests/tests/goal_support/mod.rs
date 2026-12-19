@@ -353,6 +353,7 @@ pub async fn call_tool(session: &CodingSession, name: &str, args: Value) -> Tool
         tool_name: name.to_string(),
         cancel: CancellationToken::new(),
         updates: None,
+        nested_depth: 0,
     };
     tool.execute(args, ctx).await
 }

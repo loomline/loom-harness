@@ -12,14 +12,16 @@ use crate::error::{ErrorKind, ErrorPhase, LoomError};
 use crate::event::{AgentEndReason, AgentEvent, ModelEvent};
 use crate::guard::{guard_hook, guard_sync, guarded, panic_error};
 use crate::hooks::{ContextTransform, Hook, HookDecision, HookEvent, HookRegistry, RequestContext};
-use crate::message::{AgentInput, ContentBlock, Message, Role, StopReason};
+use crate::message::{AgentInput, ContentBlock, Message, Role, StopReason, ToolResult};
 use crate::middleware::{Middleware, MiddlewareRegistry};
 use crate::permission::{PermissionBroker, PermissionMode, PermissionPolicy};
 use crate::prompt::SystemPrompt;
 use crate::provider::{ModelParams, ModelProvider, ModelRequest, ModelStream};
-use crate::tool::{Tool, ToolDefinition};
+use crate::tool::{Tool, ToolDefinition, ToolOrigin};
 use crate::tool_batch::{ToolBatchEvent, ToolCallSpec, run_tool_batch};
-use crate::tool_exec::ToolExec;
+use crate::tool_exec::{
+    PreflightOutcome, ToolExec, ToolOutcome, execute_tool_call, preflight_tool_call,
+};
 use crate::toolkit::Toolkit;
 
 /// Stream of events emitted by an [`Agent`] run.
@@ -273,6 +275,65 @@ impl Agent {
             }
         }
         derived
+    }
+
+    /// Origin stamped for `name`, if the tool is registered.
+    pub fn tool_origin(&self, name: &str) -> Option<ToolOrigin> {
+        if let Some(toolkit) = &self.toolkit {
+            return toolkit.origin_of(name).cloned();
+        }
+        self.tools
+            .iter()
+            .any(|tool| tool.name() == name)
+            .then_some(ToolOrigin::Builtin)
+    }
+
+    /// Execute one tool through the normal pipeline (coercion/validation,
+    /// typed hooks, permission policy/broker, middleware, timeout, cancel and
+    /// panic isolation, after hooks) against all registered tools including
+    /// Hidden ones. Cancellation returns an error; preflight and denial
+    /// failures return `Ok(ToolResult)`.
+    pub async fn execute_nested_tool(
+        &self,
+        tool_name: &str,
+        arguments: serde_json::Value,
+        call_id: Option<String>,
+        depth: usize,
+        cancel: CancellationToken,
+    ) -> Result<ToolResult, LoomError> {
+        let (tools, origins) = match &self.toolkit {
+            Some(toolkit) => {
+                let pairs = toolkit.all_tools_with_origins();
+                let mut tools = Vec::with_capacity(pairs.len());
+                let mut origins = HashMap::with_capacity(pairs.len());
+                for (tool, origin) in pairs {
+                    origins.insert(tool.name().to_string(), origin);
+                    tools.push(tool);
+                }
+                (tools, origins)
+            }
+            None => (self.tools.clone(), HashMap::new()),
+        };
+        let call_id = call_id.unwrap_or_else(|| format!("nested-{tool_name}"));
+        let exec = ToolExec {
+            tools,
+            origins,
+            hooks: self.hooks.clone(),
+            middlewares: self.middlewares.clone(),
+            config: self.config.clone(),
+            cancel: cancel.clone(),
+            nested_depth: depth,
+        };
+        match preflight_tool_call(&exec, call_id, tool_name.to_string(), arguments).await {
+            PreflightOutcome::Cancelled => Err(LoomError::cancel()),
+            PreflightOutcome::Result { result } => Ok(result),
+            PreflightOutcome::Execute { tool, call, .. } => {
+                match execute_tool_call(exec, tool, call, None).await {
+                    ToolOutcome::Cancelled => Err(LoomError::cancel()),
+                    ToolOutcome::Done { result } => Ok(result),
+                }
+            }
+        }
     }
 
     /// Lazily runs the loop; the returned stream drives execution when polled.
@@ -803,6 +864,7 @@ impl Agent {
                         middlewares: middlewares.clone(),
                         config: config.clone(),
                         cancel: cancel.clone(),
+                        nested_depth: 0,
                     };
                     let mut batch = run_tool_batch(
                         exec,

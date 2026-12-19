@@ -4,12 +4,16 @@
 mod control;
 mod extension_jobs;
 mod guard;
+mod nested;
 mod sinks;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use control::SessionControlRequest;
 pub(crate) use guard::{TurnActiveGuard, spawn_detached};
+pub(crate) use nested::NestedAgentSlot;
+#[cfg(feature = "scripting")]
+use nested::NestedToolSink;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -18,7 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use loom_app_server::WakeInput;
 use loom_core::{
     Agent, AgentInput, CancellationToken, ContentBlock, ContextTrust, ErrorKind, LoomError,
-    Message, MessageProvenance, Role,
+    Message, MessageProvenance, NestedToolCallRecord, NestedToolTracker, Role,
 };
 use loom_ext::{
     BackgroundWorkSummary, ExecutionScope, Generation, InputDelivery, InputOutcome, InputRefusal,
@@ -144,6 +148,8 @@ struct RuntimeInner {
     next_request_id: AtomicU64,
     next_job_id: AtomicU64,
     shutdown: AtomicBool,
+    nested_tracker: Mutex<NestedToolTracker>,
+    nested_agent: NestedAgentSlot,
     /// Host runtime captured when the session was constructed. Extension
     /// callbacks run on the Lua actor thread, whose own runtime has no timer
     /// reactor, so detached work must use the host runtime when one exists.
@@ -267,6 +273,8 @@ impl ExtensionRuntime {
                 next_request_id: AtomicU64::new(0),
                 next_job_id: AtomicU64::new(0),
                 shutdown: AtomicBool::new(false),
+                nested_tracker: Mutex::new(NestedToolTracker::new()),
+                nested_agent: Arc::new(Mutex::new(None)),
                 host_handle: tokio::runtime::Handle::try_current().ok(),
             }),
         };
@@ -391,6 +399,29 @@ impl ExtensionRuntime {
 
     pub(crate) fn set_steer_target(&self, agent: Agent) {
         *lock(&self.inner.steer_target) = Some(SteerTarget { agent });
+    }
+
+    /// Install the agent that executes nested extension tool calls. Child
+    /// runs use dedicated slots obtained from [`ExtensionRuntime::nested_sink_for_slot`].
+    pub(crate) fn set_nested_agent(&self, agent: Agent) {
+        *lock(&self.inner.nested_agent) = Some(agent);
+    }
+
+    pub(crate) fn nested_agent_slot(&self) -> NestedAgentSlot {
+        Arc::clone(&self.inner.nested_agent)
+    }
+
+    #[cfg(feature = "scripting")]
+    pub(crate) fn nested_sink_for_slot(
+        &self,
+        slot: NestedAgentSlot,
+    ) -> Arc<dyn loom_ext::NestedToolExecutor> {
+        Arc::new(NestedToolSink::new(self.clone(), slot))
+    }
+
+    /// Bounded history of nested tool calls executed by this runtime.
+    pub(crate) fn nested_tool_records(&self) -> Vec<NestedToolCallRecord> {
+        lock(&self.inner.nested_tracker).records()
     }
 
     pub(crate) fn set_model_context(&self, context: Option<ModelRuntimeContext>) {

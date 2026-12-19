@@ -15,6 +15,7 @@ fn ctx(name: &str) -> ToolContext {
         tool_name: name.into(),
         cancel: CancellationToken::new(),
         updates: None,
+        nested_depth: 0,
     }
 }
 

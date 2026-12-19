@@ -7,10 +7,10 @@
 
 use std::sync::Arc;
 
-use loom_core::{Hook, LoomError, Middleware, ModelProvider, Tool};
+use loom_core::{Hook, LoomError, Middleware, ModelProvider, Tool, ToolOrigin};
 use loom_ext::{
-    EventKind, ExecutionScope, ExtensionContext, ExtensionSnapshot, RegisteredSkill,
-    RegisteredTemplate,
+    EventKind, ExecutionScope, ExtensionContext, ExtensionSnapshot, NestedToolExecutor,
+    RegisteredSkill, RegisteredTemplate,
 };
 use loom_subagent::SubagentDefinition;
 
@@ -29,6 +29,14 @@ pub(crate) struct ScopedExtensionSource {
     pub(crate) tools: Vec<ToolRegistration>,
     pub(crate) hooks: Vec<HookRegistration>,
     pub(crate) middlewares: Vec<MiddlewareRegistration>,
+}
+
+fn origin_for_extension(id: &str) -> ToolOrigin {
+    if id.starts_with("builtin:") {
+        ToolOrigin::Builtin
+    } else {
+        ToolOrigin::Extension(id.to_string())
+    }
 }
 
 fn snapshot_has_event_handlers(snapshot: &ExtensionSnapshot) -> bool {
@@ -64,6 +72,10 @@ impl ExtensionSet {
         self.snapshot.tools()
     }
 
+    pub fn tools_with_origins(&self) -> Vec<(Arc<dyn Tool>, ToolOrigin)> {
+        self.snapshot.tools_with_origins()
+    }
+
     pub fn hooks(&self) -> Vec<Arc<dyn Hook>> {
         let mut hooks = self.snapshot.hooks();
         if self.has_event_handlers() {
@@ -84,6 +96,7 @@ impl ExtensionSet {
             snapshot: Arc::clone(&self.snapshot),
             scope,
             sources: self.sources.clone(),
+            nested_tool_executor: None,
         }
     }
 
@@ -167,12 +180,37 @@ pub struct ScopedExtensionSet {
     snapshot: Arc<ExtensionSnapshot>,
     scope: ExecutionScope,
     sources: Vec<ScopedExtensionSource>,
+    nested_tool_executor: Option<Arc<dyn NestedToolExecutor>>,
 }
 
 impl ScopedExtensionSet {
+    /// Overrides the nested tool executor attached to every rebuilt child
+    /// context, letting a subagent route nested calls to its own agent slot.
+    pub fn with_nested_tool_executor(
+        mut self,
+        executor: Arc<dyn NestedToolExecutor>,
+    ) -> ScopedExtensionSet {
+        self.nested_tool_executor = Some(executor);
+        self
+    }
+
+    fn scoped_context(&self, source: &ScopedExtensionSource) -> ExtensionContext {
+        let context = source.context.scoped(self.scope.clone());
+        match &self.nested_tool_executor {
+            Some(executor) => context.with_nested_tool_executor(Arc::clone(executor)),
+            None => context,
+        }
+    }
     /// Rebuilds Lua tools with scoped contexts; later same-name registrations
     /// win and move to the end, matching snapshot ordering.
     pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        self.tools_with_origins()
+            .into_iter()
+            .map(|(tool, _)| tool)
+            .collect()
+    }
+
+    pub fn tools_with_origins(&self) -> Vec<(Arc<dyn Tool>, ToolOrigin)> {
         let mut active: Vec<(usize, &ToolRegistration)> = Vec::new();
         for (index, source) in self.sources.iter().enumerate() {
             for reg in &source.tools {
@@ -189,9 +227,10 @@ impl ScopedExtensionSet {
             .into_iter()
             .map(|(index, reg)| {
                 let source = &self.sources[index];
-                Arc::new(LuaTool {
+                let origin = origin_for_extension(source.context.extension_id().as_str());
+                let tool = Arc::new(LuaTool {
                     actor: source.actor.clone(),
-                    context: source.context.scoped(self.scope.clone()),
+                    context: self.scoped_context(source),
                     name: reg.name.clone(),
                     description: reg.description.clone(),
                     parameters: reg.parameters.clone(),
@@ -200,7 +239,12 @@ impl ScopedExtensionSet {
                     timeout: reg.timeout,
                     read_only: reg.read_only,
                     scope: reg.scope,
-                }) as Arc<dyn Tool>
+                    exposure: reg.exposure,
+                    namespace: reg.namespace.clone(),
+                    default_active: reg.default_active,
+                    annotations: reg.annotations,
+                }) as Arc<dyn Tool>;
+                (tool, origin)
             })
             .collect()
     }
@@ -215,7 +259,7 @@ impl ScopedExtensionSet {
             }
             hooks.push(Arc::new(LuaHook {
                 actor: source.actor.clone(),
-                context: source.context.scoped(self.scope.clone()),
+                context: self.scoped_context(source),
                 hooks: source.hooks.clone(),
             }));
         }
@@ -235,7 +279,7 @@ impl ScopedExtensionSet {
             for registration in &source.middlewares {
                 middlewares.push(Arc::new(LuaMiddleware {
                     actor: source.actor.clone(),
-                    context: source.context.scoped(self.scope.clone()),
+                    context: self.scoped_context(source),
                     name: registration.name.clone(),
                     callbacks: registration.callbacks.clone(),
                 }));

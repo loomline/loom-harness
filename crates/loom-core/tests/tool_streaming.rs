@@ -446,6 +446,7 @@ fn emit_update_returns_false_without_receiver() {
         tool_name: "t".into(),
         cancel: CancellationToken::new(),
         updates: None,
+        nested_depth: 0,
     };
     assert!(!ctx.emit_update(json!({"n": 0})));
 
@@ -456,6 +457,7 @@ fn emit_update_returns_false_without_receiver() {
         tool_name: "t".into(),
         cancel: CancellationToken::new(),
         updates: Some(sender),
+        nested_depth: 0,
     };
     assert!(ctx.emit_update(json!({"n": 1})));
     drop(rx);

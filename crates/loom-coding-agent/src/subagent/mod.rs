@@ -23,6 +23,7 @@ use loom_subagent::{
 
 use crate::config::{Config, ResolvedModel, build_catalog, build_subagent_registry};
 use crate::context_files::ContextPromptHook;
+use crate::extension_runtime::{ExtensionRuntime, NestedAgentSlot};
 use crate::permission::CodingPermissionSnapshot;
 use crate::session_build::SteerHandle;
 
@@ -134,6 +135,8 @@ pub(crate) struct HostInner {
     pub(crate) steers: StdMutex<HashMap<String, SteerHandle>>,
     extension_source_fingerprint: StdMutex<Option<u64>>,
     pub(crate) background: background_tracker::BackgroundTracker,
+    nested_runtime: StdMutex<Option<ExtensionRuntime>>,
+    nested_agents: StdMutex<HashMap<String, NestedAgentSlot>>,
 }
 
 pub(crate) struct HostContexts {
@@ -179,6 +182,12 @@ impl Drop for ChildContextGuard {
             {
                 guard.derived.remove(&self.session_id);
             }
+            drop(guard);
+            inner
+                .nested_agents
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&self.session_id);
         }
     }
 }
@@ -220,12 +229,74 @@ impl SubagentHost {
                 steers: StdMutex::new(HashMap::new()),
                 extension_source_fingerprint: StdMutex::new(extension_source_fingerprint),
                 background: background_tracker::BackgroundTracker::default(),
+                nested_runtime: StdMutex::new(None),
+                nested_agents: StdMutex::new(HashMap::new()),
             }),
         })
     }
 
     pub fn runtime(&self) -> Arc<SubagentRuntime> {
         self.inner.runtime.clone()
+    }
+
+    /// Attach the session's extension runtime so derived children route nested
+    /// extension tool calls to their own agent instead of the root agent.
+    pub(crate) fn set_nested_runtime(&self, runtime: ExtensionRuntime) {
+        *self
+            .inner
+            .nested_runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(runtime);
+    }
+
+    /// Nested tool executor bound to `child_session_id`'s own agent slot.
+    #[cfg(feature = "scripting")]
+    pub(crate) fn nested_sink_for_child(
+        &self,
+        child_session_id: &str,
+    ) -> Option<Arc<dyn loom_ext::NestedToolExecutor>> {
+        let runtime = self
+            .inner
+            .nested_runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()?;
+        let slot = {
+            let mut slots = self
+                .inner
+                .nested_agents
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            slots
+                .entry(child_session_id.to_string())
+                .or_insert_with(|| Arc::new(StdMutex::new(None)))
+                .clone()
+        };
+        Some(runtime.nested_sink_for_slot(slot))
+    }
+
+    /// Install the agent of a running child into its nested tool slot.
+    pub(crate) fn set_child_nested_agent(&self, child_session_id: &str, agent: loom_core::Agent) {
+        let slot = {
+            let mut slots = self
+                .inner
+                .nested_agents
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            slots
+                .entry(child_session_id.to_string())
+                .or_insert_with(|| Arc::new(StdMutex::new(None)))
+                .clone()
+        };
+        *slot.lock().unwrap_or_else(|error| error.into_inner()) = Some(agent);
+    }
+
+    pub(crate) fn clear_child_nested_agent(&self, child_session_id: &str) {
+        self.inner
+            .nested_agents
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(child_session_id);
     }
 
     /// Clone the current definitions registry. Definitions are built-in
@@ -332,6 +403,7 @@ impl SubagentHost {
             current_id = parent_id;
         };
         chain.reverse();
+        let mut derived_now = Vec::new();
         for (child_id, metadata) in chain {
             let definition = metadata.definition_spec.ok_or_else(|| {
                 LoomError::new(
@@ -360,6 +432,12 @@ impl SubagentHost {
                 depth,
                 worktree_path.as_deref(),
             )?;
+            derived_now.push(child_id);
+        }
+        // Cold-derived contexts are not running; discard their nested tool
+        // slots so lookups cannot leave orphaned slots behind.
+        for child_id in derived_now {
+            self.clear_child_nested_agent(&child_id);
         }
         Ok(base)
     }

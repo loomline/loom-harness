@@ -22,7 +22,7 @@ use crate::approval::{
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::artifacts::FileBlobStore;
-use crate::builtins::{BuiltinInputs, BuiltinSet, McpBuiltin, build_builtins};
+use crate::builtins::BuiltinSet;
 use crate::config::{self, Config, ResolvedModel};
 use crate::cost::{CostReport, cost_report_for};
 use crate::extension_runtime::ExtensionRuntime;
@@ -37,18 +37,20 @@ use crate::mcp::{McpManager, McpServerStatus};
 use crate::permission::{CodingPermissionSnapshot, PlanModeState};
 use crate::prompt_capture::PromptCapture;
 use crate::session_build::{
-    AgentBuild, UserInputSlot, append_initial_entries, assemble_tools, rebuild_agent,
-    resolve_session_settings, tool_names_from_definitions,
+    AgentBuild, AssembledTools, UserInputSlot, append_initial_entries, assemble_tools,
+    rebuild_agent, resolve_session_settings, tool_names_from_definitions,
 };
 use crate::subagent::{
     ADVISORY_WAKE_TURN_LIMIT, SubagentContext, SubagentHost, SubagentNotifications,
 };
+use builtins::construct_builtins;
 
 pub use crate::compaction::{ProviderSummarizer, render_transcript};
 pub use crate::prompt::{build_system_prompt, build_system_prompt_sections};
 
 pub use crate::session_build::{SESSIONS_SUBDIR, SteerHandle, config_dir, sessions_dir};
 
+mod builtins;
 mod control;
 mod lifecycle;
 mod runtime;
@@ -95,48 +97,6 @@ pub struct CodingSession {
     activated_groups: Vec<String>,
     budget: Option<Arc<RolloutBudget>>,
     extension_runtime: ExtensionRuntime,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn construct_builtins(
-    workspace: &Path,
-    config: &Config,
-    resources: &Arc<ResourceSet>,
-    user_input_slot: &UserInputSlot,
-    subagent: &SubagentHost,
-    mcp: &Arc<AsyncMutex<McpManager>>,
-    mcp_dirty: &Arc<AtomicBool>,
-    provider: &Arc<dyn ModelProvider>,
-    resolved: &ResolvedModel,
-    store: &Arc<dyn SessionStore>,
-    session_id: &str,
-    plan: &PlanModeState,
-    budget: &Option<Arc<RolloutBudget>>,
-) -> BuiltinSet {
-    let (tools, groups) = {
-        let manager = futures::executor::block_on(mcp.lock());
-        (manager.tools().to_vec(), manager.groups().to_vec())
-    };
-    build_builtins(BuiltinInputs {
-        workspace: workspace.to_path_buf(),
-        config_dir: config_dir(workspace),
-        plan: plan.clone(),
-        session_id: session_id.to_string(),
-        resources: resources.clone(),
-        user_input: user_input_slot.clone(),
-        subagent: subagent.clone(),
-        mcp: McpBuiltin {
-            manager: mcp.clone(),
-            dirty: mcp_dirty.clone(),
-            tools,
-            groups,
-        },
-        provider: provider.clone(),
-        resolved: resolved.clone(),
-        store: store.clone(),
-        config: config.clone(),
-        budget: budget.clone(),
-    })
 }
 
 /// Resolves the model for a frontend request with an injectable environment.
@@ -370,6 +330,7 @@ impl CodingSession {
             #[cfg(feature = "scripting")]
             extension_set: extensions.as_ref().map(|host| host.current()),
         })?;
+        subagent.set_nested_runtime(extension_runtime.clone());
         let builtins = construct_builtins(
             &workspace,
             &config,
@@ -385,7 +346,11 @@ impl CodingSession {
             &plan,
             &budget,
         );
-        let (tools, builtin_tool_names) = assemble_tools(
+        let AssembledTools {
+            tools,
+            tool_origins,
+            builtin_tool_names,
+        } = assemble_tools(
             &workspace,
             extension_tools(&builtins, &extensions, &main_scope),
             &config,
@@ -399,6 +364,7 @@ impl CodingSession {
             provider: &provider,
             resolved: &resolved,
             tools: &tools,
+            tool_origins: &tool_origins,
             extra_groups: builtins.extra_groups(),
             resources: &resources,
             hooks: hooks.clone(),
@@ -701,6 +667,7 @@ impl CodingSession {
             #[cfg(feature = "scripting")]
             extension_set: extensions.as_ref().map(|host| host.current()),
         })?;
+        subagent.set_nested_runtime(extension_runtime.clone());
         let builtins = construct_builtins(
             &workspace,
             &config,
@@ -716,7 +683,11 @@ impl CodingSession {
             &plan,
             &budget,
         );
-        let (tools, builtin_tool_names) = assemble_tools(
+        let AssembledTools {
+            tools,
+            tool_origins,
+            builtin_tool_names,
+        } = assemble_tools(
             &workspace,
             extension_tools(&builtins, &extensions, &main_scope),
             &config,
@@ -730,6 +701,7 @@ impl CodingSession {
             provider: &provider,
             resolved: &resolved,
             tools: &tools,
+            tool_origins: &tool_origins,
             extra_groups: builtins.extra_groups(),
             resources: &resources,
             hooks: hooks.clone(),

@@ -4,12 +4,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::executor::block_on;
-use loom_coding_agent::tools::{ToolSearchTool, toolkit_with_tool_search};
+use loom_coding_agent::tools::{
+    ToolSearchTool, toolkit_with_tool_search, toolkit_with_tool_search_with_origins,
+};
 use loom_core::agent::Agent;
 use loom_core::cancellation::CancellationToken;
 use loom_core::event::{AgentEvent, ModelEvent};
 use loom_core::message::{ContentBlock, Message, ToolResult};
-use loom_core::tool::{Tool, ToolContext};
+use loom_core::tool::{Tool, ToolContext, ToolExposure, ToolOrigin};
 use loom_core::toolkit::{ToolGroup, Toolkit};
 use loom_testing::ScriptedProvider;
 use serde_json::{Value, json};
@@ -18,6 +20,9 @@ struct TestTool {
     name: &'static str,
     description: &'static str,
     calls: Arc<AtomicUsize>,
+    exposure: ToolExposure,
+    namespace: Option<&'static str>,
+    default_active: bool,
 }
 
 impl TestTool {
@@ -26,7 +31,17 @@ impl TestTool {
             name,
             description,
             calls: Arc::new(AtomicUsize::new(0)),
+            exposure: ToolExposure::Direct,
+            namespace: None,
+            default_active: true,
         }
+    }
+
+    fn exposure(mut self, exposure: ToolExposure, namespace: Option<&'static str>) -> Self {
+        self.exposure = exposure;
+        self.namespace = namespace;
+        self.default_active = !matches!(exposure, ToolExposure::Deferred | ToolExposure::Hidden);
+        self
     }
 
     fn calls(&self) -> usize {
@@ -46,6 +61,18 @@ impl Tool for TestTool {
 
     fn parameters(&self) -> Value {
         json!({"type": "object"})
+    }
+
+    fn exposure(&self) -> ToolExposure {
+        self.exposure
+    }
+
+    fn namespace(&self) -> Option<&str> {
+        self.namespace
+    }
+
+    fn default_active(&self) -> bool {
+        self.default_active
     }
 
     async fn execute(&self, args: Value, _ctx: ToolContext) -> ToolResult {
@@ -75,6 +102,7 @@ fn tool_context(name: &str) -> ToolContext {
         tool_name: name.to_string(),
         cancel: CancellationToken::new(),
         updates: None,
+        nested_depth: 0,
     }
 }
 
@@ -258,4 +286,101 @@ fn tool_search_tool_constructed_directly() {
     let result = block_on(search.execute(json!({"query": "web"}), tool_context("tool_search")));
     assert!(!result.is_error);
     assert!(text_of(&result.content).contains("matched groups: web"));
+}
+
+#[test]
+fn tool_search_discovers_deferred_tools_and_namespaces_and_excludes_hidden() {
+    let toolkit = toolkit_with_tool_search_with_origins(
+        vec![
+            (
+                Arc::new(TestTool::new("read_file", "read a file")) as Arc<dyn Tool>,
+                ToolOrigin::Builtin,
+            ),
+            (
+                Arc::new(
+                    TestTool::new("fetch", "fetch a url")
+                        .exposure(ToolExposure::Deferred, Some("web")),
+                ),
+                ToolOrigin::extension("ext"),
+            ),
+            (
+                Arc::new(
+                    TestTool::new("secret_tool", "hidden secret")
+                        .exposure(ToolExposure::Hidden, Some("secret")),
+                ),
+                ToolOrigin::extension("ext"),
+            ),
+        ],
+        vec![],
+    );
+    assert_eq!(
+        names(&toolkit.all_tools()),
+        vec!["read_file", "fetch", "secret_tool", "tool_search"]
+    );
+    assert_eq!(toolkit.origin_of("tool_search"), Some(&ToolOrigin::Builtin));
+    assert_eq!(toolkit.origin_of("read_file"), Some(&ToolOrigin::Builtin));
+    assert_eq!(
+        toolkit.origin_of("fetch"),
+        Some(&ToolOrigin::extension("ext"))
+    );
+    assert!(!toolkit.is_tool_active("fetch"));
+    assert!(!toolkit.is_tool_active("secret_tool"));
+
+    let search = toolkit
+        .all_tools()
+        .into_iter()
+        .find(|tool| tool.name() == "tool_search")
+        .unwrap();
+    let description = search.description();
+    assert!(
+        description.contains("Available namespaces:\n- web"),
+        "{description}"
+    );
+    assert!(
+        description.contains("Available deferred tools:\n- fetch: fetch a url"),
+        "{description}"
+    );
+    assert!(!description.contains("secret"), "{description}");
+    assert!(!description.contains("secret_tool"), "{description}");
+
+    let hidden = block_on(search.execute(json!({"query": "secret"}), tool_context("tool_search")));
+    assert!(!hidden.is_error);
+    assert_eq!(
+        text_of(&hidden.content),
+        "no tool groups matched; available groups: (none)\navailable namespaces: web\navailable deferred tools: fetch"
+    );
+
+    let activated = block_on(search.execute(json!({"query": "web"}), tool_context("tool_search")));
+    assert!(!activated.is_error);
+    assert_eq!(
+        text_of(&activated.content),
+        "matched groups: none\nmatched namespaces: web\nmatched tools: none\nnewly activated tools: fetch"
+    );
+    assert!(toolkit.is_tool_active("fetch"));
+    assert!(!toolkit.is_tool_active("secret_tool"));
+}
+
+#[test]
+fn tool_search_respects_loadout_overlay_denials() {
+    let toolkit = Toolkit::new(
+        vec![
+            Arc::new(TestTool::new("read_file", "read a file")),
+            Arc::new(
+                TestTool::new("fetch", "fetch a url").exposure(ToolExposure::Deferred, Some("web")),
+            ),
+        ],
+        vec![],
+    );
+    let mut loadout = toolkit.loadout();
+    assert!(loadout.disable("fetch"));
+    let derived = toolkit.apply_loadout(loadout);
+    let search = ToolSearchTool::new(derived.clone());
+    let result = block_on(search.execute(json!({"query": "fetch"}), tool_context("tool_search")));
+    assert!(!result.is_error);
+    assert_eq!(
+        text_of(&result.content),
+        "matched groups: none\nmatched namespaces: none\nmatched tools: fetch\nnewly activated tools: none"
+    );
+    assert!(!derived.is_tool_active("fetch"));
+    assert!(!toolkit.is_tool_active("fetch"));
 }

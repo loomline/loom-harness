@@ -22,6 +22,7 @@ use crate::context::{EntrySink, ExtensionContext, GenerationClock};
 use crate::event::{ExtensionEvent, Generation, SessionShutdownReason, SessionStartReason};
 use crate::lifecycle::SessionControlSink;
 use crate::manifest::{EXTENSION_API_VERSION, ExtensionManifest};
+use crate::nested_tool::NestedToolExecutor;
 use crate::registry::{ExtensionError, ExtensionInfo, ExtensionRegistry, ExtensionSnapshot};
 use crate::runtime::{ExecutionScope, ModelJobSink, RuntimeInputSink};
 use crate::ui::ExtensionUiBroker;
@@ -40,6 +41,7 @@ pub struct ExtensionHost {
     session_control_sink: Option<Arc<dyn SessionControlSink>>,
     bus_sink: Option<Arc<dyn BusSink>>,
     cache_sink: Option<Arc<dyn CacheSink>>,
+    nested_tool_executor: Option<Arc<dyn NestedToolExecutor>>,
     ephemeral_store: EphemeralStore,
     extension_configs: BTreeMap<String, Value>,
 }
@@ -66,6 +68,7 @@ impl ExtensionHost {
             session_control_sink: None,
             bus_sink: None,
             cache_sink: None,
+            nested_tool_executor: None,
             ephemeral_store: Arc::new(Mutex::new(HashMap::new())),
             extension_configs: BTreeMap::new(),
         }
@@ -103,6 +106,11 @@ impl ExtensionHost {
 
     pub fn with_cache_sink(mut self, sink: Arc<dyn CacheSink>) -> Self {
         self.cache_sink = Some(sink);
+        self
+    }
+
+    pub fn with_nested_tool_executor(mut self, executor: Arc<dyn NestedToolExecutor>) -> Self {
+        self.nested_tool_executor = Some(executor);
         self
     }
 
@@ -157,6 +165,10 @@ impl ExtensionHost {
 
     pub fn cache_sink(&self) -> Option<Arc<dyn CacheSink>> {
         self.cache_sink.clone()
+    }
+
+    pub fn nested_tool_executor(&self) -> Option<Arc<dyn NestedToolExecutor>> {
+        self.nested_tool_executor.clone()
     }
 
     /// Shared generation-scoped ephemeral store attached to every context.
@@ -240,6 +252,10 @@ impl fmt::Debug for ExtensionHost {
             )
             .field("has_bus_sink", &self.bus_sink.is_some())
             .field("has_cache_sink", &self.cache_sink.is_some())
+            .field(
+                "has_nested_tool_executor",
+                &self.nested_tool_executor.is_some(),
+            )
             .field("extension_configs", &self.extension_configs.len())
             .finish()
     }
@@ -341,6 +357,10 @@ impl<'a> ExtensionBuilder<'a> {
         };
         let context = match &self.host.cache_sink {
             Some(sink) => context.with_cache_sink(Arc::clone(sink)),
+            None => context,
+        };
+        let context = match &self.host.nested_tool_executor {
+            Some(executor) => context.with_nested_tool_executor(Arc::clone(executor)),
             None => context,
         };
         let context = context.with_ephemeral_store(Arc::clone(&self.host.ephemeral_store));

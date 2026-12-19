@@ -161,6 +161,7 @@ loom.register_tool{
                 tool_name: "seen".to_string(),
                 cancel: CancellationToken::new(),
                 updates: None,
+                nested_depth: 0,
             },
         )
         .await;
@@ -222,6 +223,7 @@ loom.register_tool{
                 tool_name: "ran".to_string(),
                 cancel: CancellationToken::new(),
                 updates: None,
+                nested_depth: 0,
             },
         )
         .await;

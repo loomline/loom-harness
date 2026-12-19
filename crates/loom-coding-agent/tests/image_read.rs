@@ -19,6 +19,7 @@ fn ctx() -> ToolContext {
         tool_name: "read".into(),
         cancel: CancellationToken::new(),
         updates: None,
+        nested_depth: 0,
     }
 }
 

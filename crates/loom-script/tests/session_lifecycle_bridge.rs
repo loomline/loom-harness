@@ -30,6 +30,7 @@ fn tool_ctx(name: &str) -> ToolContext {
         tool_name: name.to_string(),
         cancel: CancellationToken::new(),
         updates: None,
+        nested_depth: 0,
     }
 }
 

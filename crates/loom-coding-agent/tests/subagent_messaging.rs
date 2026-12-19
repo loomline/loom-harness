@@ -550,6 +550,7 @@ fn tool_context() -> ToolContext {
         tool_name: "tool".to_string(),
         cancel: CancellationToken::new(),
         updates: None,
+        nested_depth: 0,
     }
 }
 

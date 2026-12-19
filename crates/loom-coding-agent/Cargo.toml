@@ -57,6 +57,11 @@ vt100 = "0.15"
 wiremock = "0.6"
 
 [[test]]
+name = "tool_ecosystem_session"
+path = "tests/tool_ecosystem_session.rs"
+required-features = ["scripting"]
+
+[[test]]
 name = "builtins_scripting"
 path = "tests/builtins_scripting.rs"
 required-features = ["scripting"]

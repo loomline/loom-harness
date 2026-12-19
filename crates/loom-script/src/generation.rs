@@ -222,6 +222,10 @@ pub(crate) fn build_generation(
                                 timeout: registration.timeout,
                                 read_only: registration.read_only,
                                 scope: registration.scope,
+                                exposure: registration.exposure,
+                                namespace: registration.namespace.clone(),
+                                default_active: registration.default_active,
+                                annotations: registration.annotations,
                             });
                             match api.register_tool(tool) {
                                 Ok(_) => source_tools.push(registration),

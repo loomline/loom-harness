@@ -58,6 +58,7 @@ async fn call_tool(host: &ExtensionHost, name: &str) -> loom_core::ToolResult {
             tool_name: name.to_string(),
             cancel: loom_core::CancellationToken::new(),
             updates: None,
+            nested_depth: 0,
         },
     )
     .await
@@ -409,6 +410,7 @@ fn session_scope_and_id_flow_through_lifecycle_and_reload() {
             tool_name: "probe".to_string(),
             cancel: loom_core::CancellationToken::new(),
             updates: None,
+            nested_depth: 0,
         },
     ));
     assert_eq!(text_result(&result), "sess-scope:agent-a:sess-scope");

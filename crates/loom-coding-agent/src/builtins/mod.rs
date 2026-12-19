@@ -8,7 +8,7 @@
 //! external extensions: a later tool, command, or provider registration with
 //! the same name replaces the built-in one.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use futures::executor::block_on;
 use loom_artifacts::BlobStore;
 use loom_compaction::{CompactionHandler, CompactionMiddleware};
-use loom_core::{Hook, LoomError, Middleware, ModelProvider, Tool, ToolGroup};
+use loom_core::{Hook, LoomError, Middleware, ModelProvider, Tool, ToolGroup, ToolOrigin};
 use loom_ext::{
     CommandContext, CommandHandler, Extension, ExtensionApi, ExtensionBuilder, ExtensionHost,
     ExtensionManifest, ExtensionSnapshot, HostCapabilities, RegisteredCommand,
@@ -54,6 +54,7 @@ pub(crate) struct McpBuiltin {
     pub(crate) manager: Arc<AsyncMutex<McpManager>>,
     pub(crate) dirty: Arc<AtomicBool>,
     pub(crate) tools: Vec<Arc<dyn Tool>>,
+    pub(crate) tool_origins: HashMap<String, ToolOrigin>,
     pub(crate) groups: Vec<ToolGroup>,
 }
 
@@ -82,6 +83,7 @@ pub(crate) struct BuiltinSet {
     infos: Vec<ExtensionInfo>,
     extra_groups: Vec<ToolGroup>,
     mcp_tool_names: HashSet<String>,
+    mcp_tool_origins: HashMap<String, ToolOrigin>,
     context_hook: Arc<ContextPromptHook>,
 }
 
@@ -102,8 +104,21 @@ impl BuiltinSet {
         &self.extra_groups
     }
 
+    #[allow(dead_code)]
     pub(crate) fn tools(&self) -> Vec<Arc<dyn Tool>> {
         self.snapshot.tools()
+    }
+
+    /// Snapshot tools with host-stamped origins: built-in extensions report
+    /// `Builtin`, MCP tools report the server that owns them.
+    pub(crate) fn tools_with_origins(&self) -> Vec<(Arc<dyn Tool>, ToolOrigin)> {
+        let mut tools = self.snapshot.tools_with_origins();
+        for (tool, origin) in &mut tools {
+            if let Some(mcp_origin) = self.mcp_tool_origins.get(tool.name()) {
+                *origin = mcp_origin.clone();
+            }
+        }
+        tools
     }
 
     pub(crate) fn mcp_tool_names(&self) -> &HashSet<String> {
@@ -462,6 +477,7 @@ pub(crate) fn build_builtins(input: BuiltinInputs) -> BuiltinSet {
         infos,
         extra_groups: input.mcp.groups,
         mcp_tool_names,
+        mcp_tool_origins: input.mcp.tool_origins,
         context_hook,
     }
 }

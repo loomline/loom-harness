@@ -4,7 +4,9 @@
 //! called from within that thread only. The error record is shared with Rust
 //! adapters so callbacks can record failures from either side.
 
+use std::cell::RefCell;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Mutex;
 
 use loom_core::{CancellationToken, ToolUpdateSender};
@@ -14,6 +16,7 @@ use mlua::{Function, Lua, Result as LuaResult, Table, Value, Variadic};
 use crate::ExtensionError;
 use crate::bridge::parse_runtime_input_json;
 use crate::convert::{field, json_to_lua, lua_to_json, lua_value_to_text};
+use crate::registrations::SetupState;
 use crate::session_api::attach_session_functions;
 use crate::ui::attach_ui_functions;
 
@@ -57,6 +60,17 @@ pub(crate) fn callback(lua: &Lua, key: &str) -> LuaResult<Function> {
             other.type_name()
         ))),
     }
+}
+
+pub(crate) fn append_entry_function(lua: &Lua) -> LuaResult<Option<Function>> {
+    let loom: Value = lua.globals().get("loom")?;
+    let Value::Table(loom) = loom else {
+        return Ok(None);
+    };
+    loom.get::<Value>("append_entry").map(|value| match value {
+        Value::Function(func) => Some(func),
+        _ => None,
+    })
 }
 
 pub(crate) fn log_function(lua: &Lua) -> LuaResult<Function> {
@@ -197,6 +211,7 @@ fn base_ctx_table(
     config_dir: Option<&Path>,
     append_entry: Option<Function>,
     context: &ExtensionContext,
+    state: &Rc<RefCell<SetupState>>,
 ) -> LuaResult<Table> {
     let ctx = lua.create_table()?;
     set_path_fields(&ctx, workspace, config_dir)?;
@@ -206,6 +221,7 @@ fn base_ctx_table(
     }
     attach_ui_functions(lua, &ctx, context)?;
     attach_context_bridge(lua, &ctx, context)?;
+    crate::nested_tool::attach_execute_tool(lua, &ctx, context, state, workspace, config_dir)?;
     Ok(ctx)
 }
 
@@ -220,6 +236,7 @@ pub(crate) fn tool_ctx_table(
     updates: Option<ToolUpdateSender>,
     append_entry: Option<Function>,
     context: &ExtensionContext,
+    state: &Rc<RefCell<SetupState>>,
 ) -> LuaResult<Table> {
     let ctx = lua.create_table()?;
     ctx.set("tool_call_id", call_id)?;
@@ -246,6 +263,7 @@ pub(crate) fn tool_ctx_table(
     }
     attach_ui_functions(lua, &ctx, context)?;
     attach_context_bridge(lua, &ctx, context)?;
+    crate::nested_tool::attach_execute_tool(lua, &ctx, context, state, workspace, config_dir)?;
     Ok(ctx)
 }
 
@@ -255,8 +273,9 @@ pub(crate) fn command_ctx_table(
     config_dir: Option<&Path>,
     append_entry: Option<Function>,
     context: &ExtensionContext,
+    state: &Rc<RefCell<SetupState>>,
 ) -> LuaResult<Table> {
-    base_ctx_table(lua, workspace, config_dir, append_entry, context)
+    base_ctx_table(lua, workspace, config_dir, append_entry, context, state)
 }
 
 pub(crate) fn callback_ctx_table(
@@ -265,6 +284,7 @@ pub(crate) fn callback_ctx_table(
     config_dir: Option<&Path>,
     append_entry: Option<Function>,
     context: &ExtensionContext,
+    state: &Rc<RefCell<SetupState>>,
 ) -> LuaResult<Table> {
-    base_ctx_table(lua, workspace, config_dir, append_entry, context)
+    base_ctx_table(lua, workspace, config_dir, append_entry, context, state)
 }

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use loom_artifacts::{BlobStore, OutputBudgetConfig, OutputBudgetMiddleware};
 use loom_core::{
     Agent, AgentInput, HookRegistry, LoomError, Middleware, ModelProvider, PermissionBroker,
-    PermissionMode, RetryMiddleware, SystemPrompt, Tool, ToolDefinition, ToolGroup, Toolkit,
-    UserInputBroker,
+    PermissionMode, RetryMiddleware, SystemPrompt, Tool, ToolDefinition, ToolGroup, ToolOrigin,
+    Toolkit, UserInputBroker,
 };
 use loom_policy::{PermissionRule, PolicyEngine};
 use loom_resources::ResourceSet;
@@ -192,18 +192,33 @@ pub(crate) fn resolve_session_settings(
     ))
 }
 
+/// Final session tools with the provenance each registration carries and the
+/// names still owned by the built-in layer.
+pub(crate) struct AssembledTools {
+    pub(crate) tools: Vec<Arc<dyn Tool>>,
+    pub(crate) tool_origins: HashMap<String, ToolOrigin>,
+    pub(crate) builtin_tool_names: HashSet<String>,
+}
+
 /// Assemble final session tools and the set of names still owned by the
 /// built-in layer. Extension and MCP registrations are never reported as
-/// built-in, including when they replace a stock tool name.
+/// built-in, including when they replace a stock tool name. Origins follow the
+/// winning registration for every tool name.
 pub(crate) fn assemble_tools(
     workspace: &Path,
     extension_tools: ExtensionToolSet,
     config: &Config,
-) -> (Vec<Arc<dyn Tool>>, HashSet<String>) {
-    let mut tools = tools::base_builtin_tools_with_image_limit(
+) -> AssembledTools {
+    let base = tools::base_builtin_tools_with_image_limit(
         workspace.to_path_buf(),
         config.media.resolved_read_max_image_bytes(),
     );
+    let mut tools = Vec::new();
+    let mut tool_origins: HashMap<String, ToolOrigin> = HashMap::new();
+    for tool in base {
+        tool_origins.insert(tool.name().to_string(), ToolOrigin::Builtin);
+        tools.push(tool);
+    }
     // Built-in extension and external tools arrive in merged order; overlay
     // them onto the base list so a later same-named registration replaces a
     // base tool in place and new tools append deterministically.
@@ -211,15 +226,14 @@ pub(crate) fn assemble_tools(
         tools: extension_tools,
         non_builtin_names,
     } = extension_tools;
-    for tool in extension_tools {
-        if let Some(slot) = tools
-            .iter_mut()
-            .find(|existing| existing.name() == tool.name())
-        {
+    for (tool, origin) in extension_tools {
+        let name = tool.name().to_string();
+        if let Some(slot) = tools.iter_mut().find(|existing| existing.name() == name) {
             *slot = tool;
         } else {
             tools.push(tool);
         }
+        tool_origins.insert(name, origin);
     }
     let mut builtin_tool_names: HashSet<String> = tools
         .iter()
@@ -241,7 +255,11 @@ pub(crate) fn assemble_tools(
             })
             .collect();
     }
-    (tools, builtin_tool_names)
+    AssembledTools {
+        tools,
+        tool_origins,
+        builtin_tool_names,
+    }
 }
 
 pub(crate) fn tool_names_from_definitions(definitions: &[ToolDefinition]) -> Vec<String> {
@@ -256,6 +274,9 @@ pub(crate) struct AgentBuild<'a> {
     pub(crate) provider: &'a Arc<dyn ModelProvider>,
     pub(crate) resolved: &'a ResolvedModel,
     pub(crate) tools: &'a [Arc<dyn Tool>],
+    /// Host-stamped provenance for each tool by name; unlisted names default to
+    /// `Builtin`.
+    pub(crate) tool_origins: &'a HashMap<String, ToolOrigin>,
     /// Extra deferred tool groups (for example one `mcp:<server>` group per
     /// connected MCP server) appended after the builtin groups.
     pub(crate) extra_groups: &'a [ToolGroup],
@@ -285,7 +306,19 @@ pub(crate) fn rebuild_agent(
 ) -> (Agent, Toolkit, SystemPrompt, Vec<Arc<dyn Middleware>>) {
     let mut groups = builtin_groups(&build.config.tools);
     groups.extend(build.extra_groups.iter().cloned());
-    let toolkit = tools::toolkit_with_tool_search(build.tools.to_vec(), groups);
+    let tools_with_origins = build
+        .tools
+        .iter()
+        .map(|tool| {
+            let origin = build
+                .tool_origins
+                .get(tool.name())
+                .cloned()
+                .unwrap_or(ToolOrigin::Builtin);
+            (tool.clone(), origin)
+        })
+        .collect();
+    let toolkit = tools::toolkit_with_tool_search_with_origins(tools_with_origins, groups);
     for group in build.activated_groups {
         let _ = toolkit.activate_group(group);
     }

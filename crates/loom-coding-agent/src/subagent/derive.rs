@@ -1,8 +1,6 @@
 //! Child context derivation from the immediate parent's effective state.
 
-#[cfg(feature = "scripting")]
-use std::collections::HashMap;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -10,7 +8,9 @@ use loom_artifacts::{BlobStore, OutputBudgetConfig, OutputBudgetMiddleware};
 use loom_compaction::{CompactionHandler, CompactionMiddleware};
 #[cfg(feature = "scripting")]
 use loom_core::ToolScope;
-use loom_core::{HookRegistry, LoomError, Middleware, RetryMiddleware, Tool, Toolkit};
+use loom_core::{
+    HookRegistry, LoomError, Middleware, RetryMiddleware, Tool, ToolExposure, ToolOrigin, Toolkit,
+};
 #[cfg(feature = "scripting")]
 use loom_ext::{AgentKind, BackgroundWorkSummary, ExecutionScope};
 use loom_providers::ModelInfo;
@@ -50,7 +50,7 @@ pub(crate) fn derive_child_context(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| parent.workspace.clone());
     let max_image_bytes = parent.config.media.resolved_read_max_image_bytes();
-    let parent_tools = parent.toolkit.active_tools();
+    let parent_tools = parent.toolkit.active_tools_with_origins();
     let legacy_empty_parent = parent_tools.is_empty();
     // Legacy hand-built test contexts do not populate origin tracking; treat
     // an absent set as all-built-in so existing host tests keep working. The
@@ -153,10 +153,13 @@ pub(crate) fn derive_child_context(
         background_work: BackgroundWorkSummary::default(),
     };
     #[cfg(feature = "scripting")]
-    let child_scoped = parent
-        .extension_set
-        .as_ref()
-        .map(|set| set.scoped(child_scope.clone()));
+    let child_scoped = parent.extension_set.as_ref().map(|set| {
+        let scoped = set.scoped(child_scope.clone());
+        match host.nested_sink_for_child(child_session_id) {
+            Some(executor) => scoped.with_nested_tool_executor(executor),
+            None => scoped,
+        }
+    });
     #[cfg(feature = "scripting")]
     let parent_extension_tool_names: HashSet<String> = parent
         .extension_set
@@ -169,23 +172,24 @@ pub(crate) fn derive_child_context(
         })
         .unwrap_or_default();
     #[cfg(feature = "scripting")]
-    let child_extension_tools: HashMap<String, Arc<dyn Tool>> = child_scoped
+    let child_extension_tools: HashMap<String, (Arc<dyn Tool>, ToolOrigin)> = child_scoped
         .as_ref()
         .map(|set| {
-            set.tools()
+            set.tools_with_origins()
                 .into_iter()
-                .map(|tool| (tool.name().to_string(), tool))
+                .map(|(tool, origin)| (tool.name().to_string(), (tool, origin)))
                 .collect()
         })
         .unwrap_or_default();
-    let mut assembled_tools = Vec::with_capacity(parent_tools.len() + 4);
+    let mut assembled_pairs: Vec<(Arc<dyn Tool>, ToolOrigin)> =
+        Vec::with_capacity(parent_tools.len() + 4);
     if legacy_empty_parent {
-        assembled_tools.push(delegate_tool.clone());
-        assembled_tools.push(send_message_tool.clone());
-        assembled_tools.push(stop_subagent_tool.clone());
+        assembled_pairs.push((delegate_tool.clone(), ToolOrigin::Builtin));
+        assembled_pairs.push((send_message_tool.clone(), ToolOrigin::Builtin));
+        assembled_pairs.push((stop_subagent_tool.clone(), ToolOrigin::Builtin));
     }
     let mut placed_coordination = HashSet::new();
-    for tool in &parent_tools {
+    for (tool, origin) in &parent_tools {
         let name = tool.name();
         if name == RESPOND_TO_COORDINATOR_TOOL_NAME {
             // Always reinjected below with the child's own session id.
@@ -196,8 +200,8 @@ pub(crate) fn derive_child_context(
             if tool.scope() == ToolScope::Main {
                 continue;
             }
-            if let Some(scoped_tool) = child_extension_tools.get(name) {
-                assembled_tools.push(scoped_tool.clone());
+            if let Some((scoped_tool, scoped_origin)) = child_extension_tools.get(name) {
+                assembled_pairs.push((scoped_tool.clone(), scoped_origin.clone()));
             }
             continue;
         }
@@ -209,13 +213,13 @@ pub(crate) fn derive_child_context(
                 continue;
             }
             if !is_parent_builtin(name) {
-                assembled_tools.push(tool.clone());
+                assembled_pairs.push((tool.clone(), origin.clone()));
             } else if name == DELEGATE_TOOL_NAME {
-                assembled_tools.push(delegate_tool.clone());
+                assembled_pairs.push((delegate_tool.clone(), ToolOrigin::Builtin));
             } else if name == SEND_MESSAGE_TOOL_NAME {
-                assembled_tools.push(send_message_tool.clone());
+                assembled_pairs.push((send_message_tool.clone(), ToolOrigin::Builtin));
             } else {
-                assembled_tools.push(stop_subagent_tool.clone());
+                assembled_pairs.push((stop_subagent_tool.clone(), ToolOrigin::Builtin));
             }
             continue;
         }
@@ -224,16 +228,22 @@ pub(crate) fn derive_child_context(
             && let Some(rebound) =
                 workspace_tool(name, &child_workspace, max_image_bytes, &parent.config)
         {
-            assembled_tools.push(rebound);
+            assembled_pairs.push((rebound, origin.clone()));
         } else {
-            assembled_tools.push(tool.clone());
+            assembled_pairs.push((tool.clone(), origin.clone()));
         }
     }
+    let mut origin_by_name: HashMap<String, ToolOrigin> = assembled_pairs
+        .iter()
+        .map(|(tool, origin)| (tool.name().to_string(), origin.clone()))
+        .collect();
+    let assembled_tools: Vec<Arc<dyn Tool>> =
+        assembled_pairs.into_iter().map(|(tool, _)| tool).collect();
     let mut framework_excluded: Vec<&str> = SUBAGENT_EXCLUDED_TOOLS.to_vec();
     if depth >= max_depth {
         framework_excluded.extend([SEND_MESSAGE_TOOL_NAME, STOP_SUBAGENT_TOOL_NAME]);
     }
-    let mut child_tools = apply_tool_filter(
+    let child_tools = apply_tool_filter(
         assembled_tools,
         definition,
         depth,
@@ -241,6 +251,15 @@ pub(crate) fn derive_child_context(
         &framework_excluded,
     );
     ensure_toolset_non_empty(definition, &child_tools)?;
+    let mut child_pairs: Vec<(Arc<dyn Tool>, ToolOrigin)> = child_tools
+        .into_iter()
+        .map(|tool| {
+            let origin = origin_by_name
+                .remove(tool.name())
+                .unwrap_or(ToolOrigin::Builtin);
+            (tool, origin)
+        })
+        .collect();
     // Injected after the definition filter so allowlists cannot remove the
     // child's only way to report progress to its coordinator.
     let respond: Arc<dyn Tool> = wrap_child_tool(
@@ -250,12 +269,21 @@ pub(crate) fn derive_child_context(
         )),
         &parent.config,
     );
-    child_tools.push(respond);
+    child_pairs.push((respond, ToolOrigin::Builtin));
 
-    let child_tool_names: HashSet<String> = child_tools
+    let child_tool_names: HashSet<String> = child_pairs
         .iter()
-        .map(|tool| tool.name().to_string())
+        .map(|(tool, _)| tool.name().to_string())
         .collect();
+    // The child toolkit exposes the same active set the parent saw; Deferred
+    // metadata survives origin-preserving derivation, so re-activate those
+    // entries explicitly because the child adds no groups.
+    let child_toolkit = Toolkit::new_with_origins(child_pairs, Vec::new());
+    for (tool, _) in child_toolkit.all_tools_with_origins() {
+        if tool.exposure() == ToolExposure::Deferred {
+            let _ = child_toolkit.activate_tool(tool.name());
+        }
+    }
     let builtin_tool_names: HashSet<String> = child_tool_names
         .iter()
         .filter(|name| name.as_str() == RESPOND_TO_COORDINATOR_TOOL_NAME || is_parent_builtin(name))
@@ -299,7 +327,7 @@ pub(crate) fn derive_child_context(
         session_id: child_session_id.to_string(),
         permission_snapshot,
         resources: parent.resources.clone(),
-        toolkit: Toolkit::new(child_tools, Vec::new()),
+        toolkit: child_toolkit,
         builtin_tool_names,
         hooks,
         // Only stateless extension middlewares are inherited; child run
@@ -414,7 +442,7 @@ mod tests {
 
     use crate::extensions::ExtensionToolSet;
     use crate::permission::{CodingPermissionSnapshot, PlanModeState};
-    use crate::session_build::assemble_tools;
+    use crate::session_build::{AssembledTools, assemble_tools};
 
     struct ExtensionTool {
         name: &'static str,
@@ -450,6 +478,7 @@ mod tests {
             tool_name: name.into(),
             cancel: CancellationToken::new(),
             updates: None,
+            nested_depth: 0,
         }
     }
 
@@ -461,18 +490,25 @@ mod tests {
         std::fs::create_dir_all(&workspace).unwrap();
         std::fs::create_dir_all(&worktree).unwrap();
         let names = ["read", "write", "edit", "bash", "glob", "grep"];
-        let extension_tools: Vec<Arc<dyn Tool>> = names
+        let extension_tools: Vec<(Arc<dyn Tool>, ToolOrigin)> = names
             .iter()
             .map(|name| {
-                Arc::new(ExtensionTool {
-                    name,
-                    workspace: workspace.clone(),
-                }) as Arc<dyn Tool>
+                (
+                    Arc::new(ExtensionTool {
+                        name,
+                        workspace: workspace.clone(),
+                    }) as Arc<dyn Tool>,
+                    ToolOrigin::extension("test-extension"),
+                )
             })
             .collect();
         let non_builtin_names = names.iter().map(|name| (*name).to_string()).collect();
         let config = crate::config::Config::default();
-        let (tools, builtin_tool_names) = assemble_tools(
+        let AssembledTools {
+            tools,
+            builtin_tool_names,
+            ..
+        } = assemble_tools(
             &workspace,
             ExtensionToolSet {
                 tools: extension_tools,

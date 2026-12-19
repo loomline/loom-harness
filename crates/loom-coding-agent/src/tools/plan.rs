@@ -154,6 +154,7 @@ mod tests {
             tool_name: "exit_plan_mode".into(),
             cancel: CancellationToken::new(),
             updates: None,
+            nested_depth: 0,
         };
         let result = tool.execute(json!({"plan": "new plan"}), ctx).await;
         assert!(result.is_error, "{result:?}");
@@ -181,6 +182,7 @@ mod tests {
             tool_name: "exit_plan_mode".into(),
             cancel: CancellationToken::new(),
             updates: None,
+            nested_depth: 0,
         };
         let result = tool.execute(json!({"plan": "new plan"}), ctx).await;
         assert!(result.is_error, "{result:?}");

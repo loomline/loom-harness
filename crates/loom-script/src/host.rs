@@ -20,7 +20,8 @@ use loom_core::LoomError;
 use loom_ext::{
     BusSink, CacheSink, EntrySink, ExecutionScope, ExtensionEvent,
     ExtensionHost as LoomExtensionHost, ExtensionSnapshot, ExtensionUiBroker, HostCapabilities,
-    ModelJobSink, RuntimeInputSink, SessionControlSink, SessionShutdownReason, SessionStartReason,
+    ModelJobSink, NestedToolExecutor, RuntimeInputSink, SessionControlSink, SessionShutdownReason,
+    SessionStartReason,
 };
 use serde_json::Value as JsonValue;
 
@@ -126,6 +127,8 @@ pub struct ExtensionOptions {
     pub bus_sink: Option<Arc<dyn BusSink>>,
     /// Host sink for the persistent extension package cache.
     pub cache_sink: Option<Arc<dyn CacheSink>>,
+    /// Host sink for capability-gated nested tool execution.
+    pub nested_tool_executor: Option<Arc<dyn NestedToolExecutor>>,
     /// Execution scope attached to generation contexts and lifecycle events.
     pub scope: Option<ExecutionScope>,
     /// Session id carried by lifecycle events.
@@ -148,6 +151,7 @@ impl Default for ExtensionOptions {
             session_control_sink: None,
             bus_sink: None,
             cache_sink: None,
+            nested_tool_executor: None,
             scope: None,
             session_id: None,
         }
@@ -220,6 +224,11 @@ impl ExtensionOptions {
 
     pub fn with_cache_sink(mut self, sink: Arc<dyn CacheSink>) -> Self {
         self.cache_sink = Some(sink);
+        self
+    }
+
+    pub fn with_nested_tool_executor(mut self, executor: Arc<dyn NestedToolExecutor>) -> Self {
+        self.nested_tool_executor = Some(executor);
         self
     }
 
@@ -409,6 +418,9 @@ impl ExtensionHost {
         }
         if let Some(sink) = &options.cache_sink {
             loom_host = loom_host.with_cache_sink(Arc::clone(sink));
+        }
+        if let Some(executor) = &options.nested_tool_executor {
+            loom_host = loom_host.with_nested_tool_executor(Arc::clone(executor));
         }
         loom_host =
             loom_host.with_extension_configs(cleaned_extension_configs(&options.extension_configs));

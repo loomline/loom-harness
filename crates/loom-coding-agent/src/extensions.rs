@@ -5,7 +5,9 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use loom_core::{Hook, HookRegistry, LoomError, Middleware, ModelProvider, PermissionMode, Tool};
+use loom_core::{
+    Hook, HookRegistry, LoomError, Middleware, ModelProvider, PermissionMode, Tool, ToolOrigin,
+};
 use loom_ext::{AgentKind, BackgroundWorkSummary, ExecutionScope};
 use loom_protocol::results::{CommandInfo, CommandKind, ExtensionInfo};
 use loom_resources::ResourceSet;
@@ -242,6 +244,7 @@ pub(crate) fn load_extensions(
         let entry_sink = Arc::new(SessionEntrySink::new(store, session_id, runtime.clone()));
         let input_sink: Arc<dyn loom_ext::RuntimeInputSink> = Arc::new(runtime.clone());
         let job_sink: Arc<dyn loom_ext::ModelJobSink> = Arc::new(runtime.clone());
+        let nested_executor: Arc<dyn loom_ext::NestedToolExecutor> = Arc::new(runtime.clone());
         let session_control_sink: Arc<dyn loom_ext::SessionControlSink> = Arc::new(runtime);
         let bus_sink = Arc::new(crate::extension_ecosystem::ExtensionBusSink::new());
         let cache_sink: Arc<dyn loom_ext::CacheSink> = Arc::new(
@@ -252,6 +255,7 @@ pub(crate) fn load_extensions(
             .with_ui_broker(ui_broker)
             .with_input_sink(input_sink)
             .with_model_job_sink(job_sink)
+            .with_nested_tool_executor(nested_executor)
             .with_session_control_sink(session_control_sink)
             .with_bus_sink(bus_sink.clone())
             .with_cache_sink(cache_sink)
@@ -645,7 +649,7 @@ pub(crate) fn extension_subagents(
 /// extension or MCP layers. Names in `non_builtin_names` are not owned by the
 /// built-in layer even when they replace a built-in tool of the same name.
 pub(crate) struct ExtensionToolSet {
-    pub(crate) tools: Vec<Arc<dyn Tool>>,
+    pub(crate) tools: Vec<(Arc<dyn Tool>, ToolOrigin)>,
     pub(crate) non_builtin_names: HashSet<String>,
 }
 
@@ -658,21 +662,21 @@ pub(crate) fn extension_tools(
     scope: &ExecutionScope,
 ) -> ExtensionToolSet {
     #[cfg_attr(not(feature = "scripting"), allow(unused_mut))]
-    let mut tools = builtins.tools();
+    let mut tools = builtins.tools_with_origins();
     #[cfg_attr(not(feature = "scripting"), allow(unused_mut))]
     let mut non_builtin_names: HashSet<String> =
         builtins.mcp_tool_names().iter().cloned().collect();
     #[cfg(feature = "scripting")]
     if let Some(host) = extensions.as_ref() {
-        for tool in host.current().scoped(scope.clone()).tools() {
+        for (tool, origin) in host.current().scoped(scope.clone()).tools_with_origins() {
             non_builtin_names.insert(tool.name().to_string());
             if let Some(slot) = tools
                 .iter_mut()
-                .find(|existing| existing.name() == tool.name())
+                .find(|(existing, _)| existing.name() == tool.name())
             {
-                *slot = tool;
+                *slot = (tool, origin);
             } else {
-                tools.push(tool);
+                tools.push((tool, origin));
             }
         }
     }

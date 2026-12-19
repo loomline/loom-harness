@@ -36,7 +36,9 @@ pub use respond_to_coordinator::{RESPOND_TO_COORDINATOR_TOOL_NAME, RespondToCoor
 pub use send_message::{SEND_MESSAGE_TOOL_NAME, SendMessageTool};
 pub use stop_subagent::{STOP_SUBAGENT_TOOL_NAME, StopSubagentTool};
 pub use timeout::TimeoutTool;
-pub use tool_search::{ToolSearchTool, toolkit_with_tool_search};
+pub use tool_search::{
+    ToolSearchTool, toolkit_with_tool_search, toolkit_with_tool_search_with_origins,
+};
 pub use write::WriteTool;
 
 /// Base agent tools bound to a workspace root, in order: read, write, edit,

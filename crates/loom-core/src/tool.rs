@@ -185,6 +185,9 @@ pub struct ToolContext {
     pub tool_name: String,
     pub cancel: CancellationToken,
     pub updates: Option<ToolUpdateSender>,
+    /// Nesting depth of this call: 0 for model-issued calls, incremented for
+    /// each host-invoked nested tool call.
+    pub nested_depth: usize,
 }
 
 impl ToolContext {

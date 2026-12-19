@@ -8,7 +8,7 @@ use loom_coding_agent::repl::{CommandAction, handle_command, usage};
 use loom_coding_agent::session::CodingSession;
 use loom_core::{
     AgentEndReason, AgentEvent, CancellationToken, ContentBlock, Message, ModelEvent, Role,
-    StopReason,
+    StopReason, ToolOrigin,
 };
 use serde_json::{Value, json};
 use tempfile::tempdir;
@@ -148,6 +148,14 @@ async fn session_connects_mcp_before_turn_and_tool_search_exposes_it() {
         AgentEndReason::Completed
     );
 
+    assert_eq!(
+        session.toolkit().origin_of("mcp__fake__echo"),
+        Some(&ToolOrigin::mcp("fake"))
+    );
+    assert_eq!(
+        session.toolkit().origin_of("mcp__fake__read_resource"),
+        Some(&ToolOrigin::mcp("fake"))
+    );
     let statuses = session.mcp_statuses();
     assert_eq!(statuses.len(), 1);
     assert_eq!(statuses[0].name, "fake");

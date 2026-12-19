@@ -61,6 +61,7 @@ fn tool_ctx(tool_name: &str, updates: Option<ToolUpdateSender>) -> ToolContext {
         tool_name: tool_name.to_string(),
         cancel: CancellationToken::new(),
         updates,
+        nested_depth: 0,
     }
 }
 

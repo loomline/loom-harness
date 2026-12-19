@@ -3,12 +3,16 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use loom_core::{ContentBlock, ExecutionMode, LoomError, Tool, ToolContext, ToolResult, ToolScope};
+use loom_core::{
+    ContentBlock, ExecutionMode, LoomError, Tool, ToolAnnotations, ToolContext, ToolExposure,
+    ToolResult, ToolScope,
+};
 use loom_ext::ExtensionContext;
+use mlua::{Lua, Result as LuaResult, Value as LuaValue};
 use serde_json::Value as JsonValue;
 
 use crate::actor::ActorHandle;
-use crate::convert::{LuaReply, json_type_name};
+use crate::convert::{LuaReply, json_to_lua, json_type_name};
 
 pub(crate) struct LuaTool {
     pub(crate) actor: ActorHandle,
@@ -21,6 +25,10 @@ pub(crate) struct LuaTool {
     pub(crate) timeout: Option<Duration>,
     pub(crate) read_only: bool,
     pub(crate) scope: ToolScope,
+    pub(crate) exposure: ToolExposure,
+    pub(crate) namespace: Option<String>,
+    pub(crate) default_active: bool,
+    pub(crate) annotations: ToolAnnotations,
 }
 
 impl LuaTool {
@@ -65,13 +73,34 @@ impl Tool for LuaTool {
         self.scope
     }
 
+    fn exposure(&self) -> ToolExposure {
+        self.exposure
+    }
+
+    fn namespace(&self) -> Option<&str> {
+        self.namespace.as_deref()
+    }
+
+    fn default_active(&self) -> bool {
+        self.default_active
+    }
+
+    fn annotations(&self) -> ToolAnnotations {
+        self.annotations
+    }
+
     async fn execute(&self, args: JsonValue, ctx: ToolContext) -> ToolResult {
+        let context = self.context.clone().with_active_tool_call(
+            ctx.call_id.clone(),
+            ctx.nested_depth,
+            ctx.cancel.clone(),
+        );
         let reply = self
             .actor
             .call_tool(
                 self.callback_key.clone(),
                 args,
-                self.context.clone(),
+                context,
                 ctx.call_id,
                 ctx.tool_name,
                 ctx.cancel,
@@ -124,15 +153,29 @@ fn blocks_summary(blocks: &[ContentBlock]) -> String {
     }
 }
 
+fn parse_structured_output(
+    map: &serde_json::Map<String, JsonValue>,
+) -> Result<Option<JsonValue>, String> {
+    match map.get("structured_output") {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(value) => Ok(Some(value.clone())),
+    }
+}
+
 fn convert_table(json: JsonValue) -> Result<ToolResult, String> {
     let JsonValue::Object(map) = &json else {
         let text = serde_json::to_string(&json).map_err(|error| error.to_string())?;
         return Ok(ToolResult::text(text));
     };
+    let structured_output = parse_structured_output(map)?;
     if let Some(value) = map.get("error") {
         match value {
             JsonValue::Null => {}
-            JsonValue::String(message) => return Ok(ToolResult::error(message.clone())),
+            JsonValue::String(message) => {
+                let mut result = ToolResult::error(message.clone());
+                result.structured_output = structured_output;
+                return Ok(result);
+            }
             other => {
                 return Err(format!(
                     "`error` must be a string, got {}",
@@ -143,11 +186,15 @@ fn convert_table(json: JsonValue) -> Result<ToolResult, String> {
     }
     let Some(content) = map.get("content") else {
         let text = serde_json::to_string(&json).map_err(|error| error.to_string())?;
-        return Ok(ToolResult::text(text));
+        let mut result = ToolResult::text(text);
+        result.structured_output = structured_output;
+        return Ok(result);
     };
     if content.is_null() {
         let text = serde_json::to_string(&json).map_err(|error| error.to_string())?;
-        return Ok(ToolResult::text(text));
+        let mut result = ToolResult::text(text);
+        result.structured_output = structured_output;
+        return Ok(result);
     }
     let is_error = match map.get("is_error") {
         None | Some(JsonValue::Null) => false,
@@ -179,7 +226,7 @@ fn convert_table(json: JsonValue) -> Result<ToolResult, String> {
         content: blocks,
         is_error,
         error,
-        structured_output: None,
+        structured_output,
     })
 }
 
@@ -191,4 +238,24 @@ pub(crate) fn convert_tool_result(reply: LuaReply) -> Result<ToolResult, String>
         LuaReply::Number(number) => Ok(ToolResult::text(number.to_string())),
         LuaReply::Table(json) => convert_table(json),
     }
+}
+
+/// Converts a host `ToolResult` into the Lua table returned by
+/// `ctx.execute_tool`: `{ content = <block array>, is_error, error?, structured_output? }`.
+pub(crate) fn tool_result_to_lua(lua: &Lua, result: &ToolResult) -> LuaResult<LuaValue> {
+    let table = lua.create_table()?;
+    let content = serde_json::to_value(&result.content).map_err(|error| {
+        mlua::Error::RuntimeError(format!("failed to serialize tool result content: {error}"))
+    })?;
+    table.set("content", json_to_lua(lua, &content)?)?;
+    table.set("is_error", result.is_error)?;
+    match &result.error {
+        Some(error) => table.set("error", error.message.clone())?,
+        None => table.set("error", LuaValue::Nil)?,
+    }
+    match &result.structured_output {
+        Some(value) => table.set("structured_output", json_to_lua(lua, value)?)?,
+        None => table.set("structured_output", LuaValue::Nil)?,
+    }
+    Ok(LuaValue::Table(table))
 }

@@ -3,18 +3,21 @@
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use loom_core::{ErrorKind, LoomError, Message};
+use loom_core::{ErrorKind, LoomError, Message, ToolResult};
 use serde_json::Value;
 
 use crate::api::ExtensionId;
 use crate::bus::BusSink;
 use crate::cache::{CacheSink, EphemeralStore};
 use crate::capability::{
-    CapabilityGrant, MODEL_CALL, SESSION_READ, SESSION_WRITE, STATE_WRITE, TURN_REQUEST,
-    UI_REQUEST, UI_RESOURCE,
+    CapabilityGrant, MODEL_CALL, SESSION_READ, SESSION_WRITE, STATE_WRITE, TOOL_EXECUTE,
+    TURN_REQUEST, UI_REQUEST, UI_RESOURCE,
 };
 use crate::event::Generation;
 use crate::lifecycle::SessionControlSink;
+use crate::nested_tool::{
+    ActiveToolCall, NestedToolExecutor, NestedToolOptions, NestedToolRequest,
+};
 use crate::runtime::{
     ExecutionScope, ExtensionReadEntry, ExtensionStateStatus, ModelCompleteRequest, ModelJobSink,
     RuntimeInputRequest, RuntimeInputSink,
@@ -185,6 +188,8 @@ pub struct ExtensionContext {
     ephemeral_store: Option<EphemeralStore>,
     config: Option<Value>,
     scope: Option<ExecutionScope>,
+    nested_tool_executor: Option<Arc<dyn NestedToolExecutor>>,
+    active_tool_call: Option<ActiveToolCall>,
 }
 
 impl ExtensionContext {
@@ -209,6 +214,8 @@ impl ExtensionContext {
             ephemeral_store: None,
             config: None,
             scope: None,
+            nested_tool_executor: None,
+            active_tool_call: None,
         }
     }
 
@@ -259,6 +266,25 @@ impl ExtensionContext {
 
     pub fn with_scope(mut self, scope: ExecutionScope) -> Self {
         self.scope = Some(scope);
+        self
+    }
+
+    pub fn with_nested_tool_executor(mut self, executor: Arc<dyn NestedToolExecutor>) -> Self {
+        self.nested_tool_executor = Some(executor);
+        self
+    }
+
+    pub fn with_active_tool_call(
+        mut self,
+        call_id: impl Into<String>,
+        depth: usize,
+        cancel: loom_core::cancellation::CancellationToken,
+    ) -> Self {
+        self.active_tool_call = Some(ActiveToolCall {
+            call_id: call_id.into(),
+            depth,
+            cancel,
+        });
         self
     }
 
@@ -342,6 +368,67 @@ impl ExtensionContext {
 
     pub fn scope(&self) -> Option<&ExecutionScope> {
         self.scope.as_ref()
+    }
+
+    pub fn nested_tool_executor(&self) -> Option<Arc<dyn NestedToolExecutor>> {
+        self.nested_tool_executor.clone()
+    }
+
+    pub fn active_tool_call(&self) -> Option<&ActiveToolCall> {
+        self.active_tool_call.as_ref()
+    }
+
+    fn nested_tool_executor_required(&self) -> Result<Arc<dyn NestedToolExecutor>, LoomError> {
+        self.nested_tool_executor.clone().ok_or_else(|| {
+            LoomError::new(
+                ErrorKind::Config,
+                format!(
+                    "extension `{}` has no nested tool executor",
+                    self.extension_id
+                ),
+            )
+        })
+    }
+
+    /// Executes one tool through the host nested-tool path. Fails closed when
+    /// the grant lacks `tool:execute`, the generation is stale, the name is
+    /// empty, or the host has not attached an executor.
+    pub async fn execute_tool(
+        &self,
+        tool_name: &str,
+        arguments: Value,
+        options: Option<NestedToolOptions>,
+    ) -> Result<ToolResult, LoomError> {
+        self.capabilities.require(TOOL_EXECUTE)?;
+        self.ensure_current()?;
+        if tool_name.trim().is_empty() {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                "nested tool name must not be empty",
+            ));
+        }
+        let executor = self.nested_tool_executor_required()?;
+        let active = self.active_tool_call.as_ref();
+        let parent_call_id = options
+            .and_then(|options| options.parent)
+            .or_else(|| active.map(|active| active.call_id.clone()));
+        let depth = active.map_or(1, |active| active.depth.saturating_add(1));
+        let cancel = active
+            .map(|active| active.cancel.child_token())
+            .unwrap_or_default();
+        executor
+            .execute_tool(
+                self.extension_id.as_str(),
+                self.generation,
+                NestedToolRequest {
+                    tool_name: tool_name.to_string(),
+                    arguments,
+                    parent_call_id,
+                    depth,
+                    cancel,
+                },
+            )
+            .await
     }
 
     fn entry_sink_required(&self) -> Result<Arc<dyn EntrySink>, LoomError> {
@@ -624,6 +711,11 @@ impl fmt::Debug for ExtensionContext {
             .field("has_ephemeral_store", &self.ephemeral_store.is_some())
             .field("has_config", &self.config.is_some())
             .field("has_scope", &self.scope.is_some())
+            .field(
+                "has_nested_tool_executor",
+                &self.nested_tool_executor.is_some(),
+            )
+            .field("has_active_tool_call", &self.active_tool_call.is_some())
             .finish()
     }
 }

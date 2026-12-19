@@ -71,6 +71,7 @@ async fn tool_text(set: &ExtensionSet, name: &str) -> String {
                 tool_name: name.to_string(),
                 cancel: CancellationToken::new(),
                 updates: None,
+                nested_depth: 0,
             },
         )
         .await;

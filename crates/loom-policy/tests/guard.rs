@@ -76,6 +76,7 @@ fn context() -> ToolContext {
         tool_name: "echo".to_string(),
         cancel: CancellationToken::new(),
         updates: None,
+        nested_depth: 0,
     }
 }
 

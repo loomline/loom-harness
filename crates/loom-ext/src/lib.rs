@@ -63,6 +63,7 @@ mod host;
 mod lifecycle;
 mod lock;
 mod manifest;
+mod nested_tool;
 mod registry;
 mod runtime;
 mod settled;
@@ -80,7 +81,7 @@ pub use capability::{
     EVENT_SUBSCRIBE, HOOK_REGISTER, HostCapabilities, MIDDLEWARE_REGISTER, MODEL_CALL,
     PROVIDER_REGISTER, RESOURCE_REGISTER, SESSION_CONTROL, SESSION_READ, SESSION_WRITE,
     SKILL_REGISTER, STANDARD_CAPABILITIES, STATE_WRITE, SUBAGENT_REGISTER, TEMPLATE_REGISTER,
-    TOOL_REGISTER, TURN_REQUEST, UI_REQUEST, UI_RESOURCE, validate_capability_token,
+    TOOL_EXECUTE, TOOL_REGISTER, TURN_REQUEST, UI_REQUEST, UI_RESOURCE, validate_capability_token,
 };
 pub use context::{CommandContext, EntrySink, ExtensionContext, GenerationClock};
 pub use event::{
@@ -98,6 +99,7 @@ pub use manifest::{
     ApiVersionRange, DEFAULT_ENTRY, EXTENSION_API_VERSION, ExtensionManifest, parse_manifest_toml,
     topological_extension_order, validate_config,
 };
+pub use nested_tool::{ActiveToolCall, NestedToolExecutor, NestedToolOptions, NestedToolRequest};
 pub use registry::{
     ExtensionError, ExtensionInfo, ExtensionRegistry, ExtensionSet, ExtensionSnapshot,
 };

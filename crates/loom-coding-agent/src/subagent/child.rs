@@ -451,8 +451,9 @@ impl SubagentHost {
         )?;
         let _context_guard = self.register_child_context(child_session_id, context.clone());
         let child_workspace = context.workspace.clone();
-        let child_tools = context.toolkit.active_tools();
-        let definitions: Vec<ToolDefinition> = child_tools
+        let definitions: Vec<ToolDefinition> = context
+            .toolkit
+            .active_tools()
             .iter()
             .map(|tool| ToolDefinition::from(&tool.spec()))
             .collect();
@@ -490,7 +491,7 @@ impl SubagentHost {
         let child_model = context.model.clone();
         let child_params = context.params.clone();
         let mut builder = Agent::builder(child_provider, child_model.clone())
-            .tools(child_tools)
+            .toolkit(context.toolkit.clone())
             .hooks(context.hooks_for_child_run())
             .params(child_params)
             .max_turns(max_turns)
@@ -501,6 +502,7 @@ impl SubagentHost {
             builder = builder.middleware(middleware);
         }
         let agent = builder.build();
+        self.set_child_nested_agent(child_session_id, agent.clone());
         let pending_steering = Arc::new(StdMutex::new(Vec::<AgentInput>::new()));
         let pending_steering_flag = Arc::new(AtomicBool::new(false));
         self.inner

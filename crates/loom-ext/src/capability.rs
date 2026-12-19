@@ -17,6 +17,8 @@ pub const SESSION_WRITE: &str = "session:write";
 pub const EVENT_SUBSCRIBE: &str = "event:subscribe";
 /// Capability required to register a tool.
 pub const TOOL_REGISTER: &str = "tool:register";
+/// Capability required to execute a tool through the host nested-tool path.
+pub const TOOL_EXECUTE: &str = "tool:execute";
 /// Capability required to register a slash-style command.
 pub const COMMAND_REGISTER: &str = "command:register";
 /// Capability required to register a model provider.
@@ -68,6 +70,7 @@ pub const STANDARD_CAPABILITIES: &[&str] = &[
     CACHE_READ,
     CACHE_WRITE,
     TOOL_REGISTER,
+    TOOL_EXECUTE,
     COMMAND_REGISTER,
     PROVIDER_REGISTER,
     HOOK_REGISTER,

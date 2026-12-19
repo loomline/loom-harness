@@ -37,6 +37,7 @@ fn ctx() -> ToolContext {
         tool_name: "skill".to_string(),
         cancel: CancellationToken::new(),
         updates: None,
+        nested_depth: 0,
     }
 }
 

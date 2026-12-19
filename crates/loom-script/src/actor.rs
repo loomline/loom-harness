@@ -8,7 +8,7 @@
 //! while separate generations are fully independent.
 
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,16 +18,18 @@ use std::time::{Duration, Instant};
 use futures::channel::mpsc::UnboundedSender as EventSender;
 use loom_core::{CancellationToken, LoomError, ModelEvent, ToolUpdateSender};
 use loom_ext::{ExtensionContext, Generation};
-use mlua::{Function, HookTriggers, Lua, Value, VmState};
+use mlua::{HookTriggers, Lua, Value, VmState};
 use serde_json::Value as JsonValue;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::convert::{LuaReply, json_to_lua, lua_to_json, reply_from_value};
 use crate::lua_api::setup_lua;
 use crate::provider::parse_provider_event;
+use crate::reentrant::{ReentrantRequest, ReentrantStack};
 use crate::registrations::{RegistrationDescriptor, SetupState};
 use crate::runtime::{
-    RuntimeErrors, callback, callback_ctx_table, command_ctx_table, tool_ctx_table,
+    RuntimeErrors, append_entry_function, callback, callback_ctx_table, command_ctx_table,
+    tool_ctx_table,
 };
 
 pub(crate) struct ScriptOutcome {
@@ -83,6 +85,7 @@ struct ActorInner {
     join: Mutex<Option<JoinHandle<()>>>,
     shutdown: Arc<AtomicBool>,
     runtime_errors: Arc<RuntimeErrors>,
+    reentrant: ReentrantStack,
 }
 
 impl Drop for ActorInner {
@@ -150,6 +153,20 @@ impl ActorHandle {
         payload: JsonValue,
         context: ExtensionContext,
     ) -> Result<LuaReply, String> {
+        if let Some(sender) = self.inner.reentrant.top() {
+            let (tx, rx) = oneshot::channel();
+            sender
+                .send(ReentrantRequest::Invoke {
+                    context,
+                    callback_key,
+                    payload,
+                    reply: tx,
+                })
+                .map_err(|_| "nested tool bridge stopped before replying".to_string())?;
+            return rx
+                .await
+                .map_err(|_| "nested tool bridge stopped before replying".to_string())?;
+        }
         let (tx, rx) = oneshot::channel();
         self.send(ActorCommand::Invoke {
             context,
@@ -172,6 +189,24 @@ impl ActorHandle {
         cancel: CancellationToken,
         updates: Option<ToolUpdateSender>,
     ) -> Result<LuaReply, String> {
+        if let Some(sender) = self.inner.reentrant.top() {
+            let (tx, rx) = oneshot::channel();
+            sender
+                .send(ReentrantRequest::Tool {
+                    context,
+                    callback_key,
+                    args,
+                    call_id,
+                    tool_name,
+                    cancel,
+                    updates,
+                    reply: tx,
+                })
+                .map_err(|_| "nested tool bridge stopped before replying".to_string())?;
+            return rx
+                .await
+                .map_err(|_| "nested tool bridge stopped before replying".to_string())?;
+        }
         let (tx, rx) = oneshot::channel();
         self.send(ActorCommand::Tool {
             context,
@@ -193,6 +228,20 @@ impl ActorHandle {
         args: String,
         context: ExtensionContext,
     ) -> Result<LuaReply, String> {
+        if let Some(sender) = self.inner.reentrant.top() {
+            let (tx, rx) = oneshot::channel();
+            sender
+                .send(ReentrantRequest::Command {
+                    context,
+                    callback_key,
+                    args,
+                    reply: tx,
+                })
+                .map_err(|_| "nested tool bridge stopped before replying".to_string())?;
+            return rx
+                .await
+                .map_err(|_| "nested tool bridge stopped before replying".to_string())?;
+        }
         let (tx, rx) = oneshot::channel();
         self.send(ActorCommand::Command {
             context,
@@ -212,6 +261,9 @@ impl ActorHandle {
         context: ExtensionContext,
         events: EventSender<ModelEvent>,
     ) -> Result<(), String> {
+        if self.inner.reentrant.top().is_some() {
+            return Err("provider stream unsupported during nested tool execution".to_string());
+        }
         self.send(ActorCommand::Stream {
             context,
             callback_key,
@@ -255,17 +307,6 @@ impl Actor {
         self.deadline.set(None);
     }
 
-    fn append_entry_function(&self) -> mlua::Result<Option<Function>> {
-        let loom: Value = self.lua.globals().get("loom")?;
-        let Value::Table(loom) = loom else {
-            return Ok(None);
-        };
-        loom.get::<Value>("append_entry").map(|value| match value {
-            Value::Function(func) => Some(func),
-            _ => None,
-        })
-    }
-
     async fn handle(&mut self, message: ActorMessage) {
         let generation = self.state_generation();
         if message.generation != generation {
@@ -307,7 +348,14 @@ impl Actor {
                 payload,
                 reply,
             } => {
-                let result = match self.build_invoke_args(&context, payload) {
+                let result = match build_invoke_args(
+                    &self.lua,
+                    &self.state,
+                    &self.workspace,
+                    self.config_dir.as_deref(),
+                    &context,
+                    payload,
+                ) {
                     Ok(args) => self.invoke_callback(context, args, callback_key).await,
                     Err(error) => Err(error),
                 };
@@ -323,9 +371,18 @@ impl Actor {
                 updates,
                 reply,
             } => {
-                let result = match self
-                    .build_tool_args(&context, args, &call_id, &tool_name, cancel, updates)
-                {
+                let result = match build_tool_args(
+                    &self.lua,
+                    &self.state,
+                    &self.workspace,
+                    self.config_dir.as_deref(),
+                    &context,
+                    args,
+                    &call_id,
+                    &tool_name,
+                    cancel,
+                    updates,
+                ) {
                     Ok(args) => self.invoke_callback(context, args, callback_key).await,
                     Err(error) => Err(error),
                 };
@@ -337,7 +394,14 @@ impl Actor {
                 args,
                 reply,
             } => {
-                let result = match self.build_command_args(&context, args) {
+                let result = match build_command_args(
+                    &self.lua,
+                    &self.state,
+                    &self.workspace,
+                    self.config_dir.as_deref(),
+                    &context,
+                    args,
+                ) {
                     Ok(args) => self.invoke_callback(context, args, callback_key).await,
                     Err(error) => Err(error),
                 };
@@ -360,81 +424,155 @@ impl Actor {
     fn state_generation(&self) -> Generation {
         self.generation
     }
+}
 
-    fn build_invoke_args(
-        &self,
-        context: &ExtensionContext,
-        payload: JsonValue,
-    ) -> Result<Vec<Value>, String> {
-        let value = json_to_lua(&self.lua, &payload)
-            .map_err(|error| format!("failed to convert callback payload: {error}"))?;
-        let append_entry = self
-            .append_entry_function()
-            .map_err(|error| error.to_string())?;
-        let ctx = callback_ctx_table(
-            &self.lua,
-            &self.workspace,
-            self.config_dir.as_deref(),
-            append_entry,
-            context,
-        )
+#[allow(clippy::too_many_arguments)]
+fn build_invoke_args(
+    lua: &Lua,
+    state: &Rc<RefCell<SetupState>>,
+    workspace: &Path,
+    config_dir: Option<&Path>,
+    context: &ExtensionContext,
+    payload: JsonValue,
+) -> Result<Vec<Value>, String> {
+    let value = json_to_lua(lua, &payload)
+        .map_err(|error| format!("failed to convert callback payload: {error}"))?;
+    let append_entry = append_entry_function(lua).map_err(|error| error.to_string())?;
+    let ctx = callback_ctx_table(lua, workspace, config_dir, append_entry, context, state)
         .map_err(|error| error.to_string())?;
-        Ok(vec![value, Value::Table(ctx)])
-    }
+    Ok(vec![value, Value::Table(ctx)])
+}
 
-    fn build_tool_args(
-        &self,
-        context: &ExtensionContext,
-        args: JsonValue,
-        call_id: &str,
-        tool_name: &str,
-        cancel: CancellationToken,
-        updates: Option<ToolUpdateSender>,
-    ) -> Result<Vec<Value>, String> {
-        let args = json_to_lua(&self.lua, &args)
-            .map_err(|error| format!("failed to convert arguments to Lua: {error}"))?;
-        let append_entry = self
-            .append_entry_function()
-            .map_err(|error| error.to_string())?;
-        let ctx = tool_ctx_table(
-            &self.lua,
+#[allow(clippy::too_many_arguments)]
+fn build_tool_args(
+    lua: &Lua,
+    state: &Rc<RefCell<SetupState>>,
+    workspace: &Path,
+    config_dir: Option<&Path>,
+    context: &ExtensionContext,
+    args: JsonValue,
+    call_id: &str,
+    tool_name: &str,
+    cancel: CancellationToken,
+    updates: Option<ToolUpdateSender>,
+) -> Result<Vec<Value>, String> {
+    let args = json_to_lua(lua, &args)
+        .map_err(|error| format!("failed to convert arguments to Lua: {error}"))?;
+    let append_entry = append_entry_function(lua).map_err(|error| error.to_string())?;
+    let ctx = tool_ctx_table(
+        lua,
+        call_id,
+        tool_name,
+        workspace,
+        config_dir,
+        cancel,
+        updates,
+        append_entry,
+        context,
+        state,
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(vec![args, Value::Table(ctx)])
+}
+
+fn build_command_args(
+    lua: &Lua,
+    state: &Rc<RefCell<SetupState>>,
+    workspace: &Path,
+    config_dir: Option<&Path>,
+    context: &ExtensionContext,
+    args: String,
+) -> Result<Vec<Value>, String> {
+    let append_entry = append_entry_function(lua).map_err(|error| error.to_string())?;
+    let ctx = command_ctx_table(lua, workspace, config_dir, append_entry, context, state)
+        .map_err(|error| error.to_string())?;
+    let args = Value::String(
+        lua.create_string(&args)
+            .map_err(|error| error.to_string())?,
+    );
+    Ok(vec![args, Value::Table(ctx)])
+}
+
+fn invoke_reentrant(
+    lua: &Lua,
+    state: &Rc<RefCell<SetupState>>,
+    context: &ExtensionContext,
+    args: Vec<Value>,
+    callback_key: &str,
+) -> Result<LuaReply, String> {
+    let func = callback(lua, callback_key).map_err(|e| e.to_string())?;
+    let previous = {
+        let mut state = state.borrow_mut();
+        state.active_context.replace(context.clone())
+    };
+    let result = func
+        .call::<Value>(mlua::MultiValue::from_vec(args))
+        .map_err(|e| e.to_string())
+        .and_then(reply_from_value);
+    state.borrow_mut().active_context = previous;
+    result
+}
+
+pub(crate) fn handle_reentrant_request(
+    lua: &Lua,
+    state: &Rc<RefCell<SetupState>>,
+    workspace: &Path,
+    config_dir: Option<&Path>,
+    request: ReentrantRequest,
+) {
+    match request {
+        ReentrantRequest::Invoke {
+            context,
+            callback_key,
+            payload,
+            reply,
+        } => {
+            let result =
+                match build_invoke_args(lua, state, workspace, config_dir, &context, payload) {
+                    Ok(args) => invoke_reentrant(lua, state, &context, args, &callback_key),
+                    Err(error) => Err(error),
+                };
+            context.flush_runtime_inputs();
+            let _ = reply.send(result);
+        }
+        ReentrantRequest::Tool {
+            context,
+            callback_key,
+            args,
             call_id,
             tool_name,
-            &self.workspace,
-            self.config_dir.as_deref(),
             cancel,
             updates,
-            append_entry,
+            reply,
+        } => {
+            let result = match build_tool_args(
+                lua, state, workspace, config_dir, &context, args, &call_id, &tool_name, cancel,
+                updates,
+            ) {
+                Ok(args) => invoke_reentrant(lua, state, &context, args, &callback_key),
+                Err(error) => Err(error),
+            };
+            context.flush_runtime_inputs();
+            let _ = reply.send(result);
+        }
+        ReentrantRequest::Command {
             context,
-        )
-        .map_err(|error| error.to_string())?;
-        Ok(vec![args, Value::Table(ctx)])
+            callback_key,
+            args,
+            reply,
+        } => {
+            let result = match build_command_args(lua, state, workspace, config_dir, &context, args)
+            {
+                Ok(args) => invoke_reentrant(lua, state, &context, args, &callback_key),
+                Err(error) => Err(error),
+            };
+            context.flush_runtime_inputs();
+            let _ = reply.send(result);
+        }
     }
+}
 
-    fn build_command_args(
-        &self,
-        context: &ExtensionContext,
-        args: String,
-    ) -> Result<Vec<Value>, String> {
-        let append_entry = self
-            .append_entry_function()
-            .map_err(|error| error.to_string())?;
-        let ctx = command_ctx_table(
-            &self.lua,
-            &self.workspace,
-            self.config_dir.as_deref(),
-            append_entry,
-            context,
-        )
-        .map_err(|error| error.to_string())?;
-        let args = Value::String(
-            self.lua
-                .create_string(&args)
-                .map_err(|error| error.to_string())?,
-        );
-        Ok(vec![args, Value::Table(ctx)])
-    }
-
+impl Actor {
     async fn execute_script(
         &mut self,
         context: ExtensionContext,
@@ -629,10 +767,12 @@ pub(crate) fn spawn_actor(
 ) -> Result<ActorHandle, String> {
     let runtime_errors = Arc::new(RuntimeErrors::new());
     let shutdown = Arc::new(AtomicBool::new(false));
+    let reentrant = ReentrantStack::new();
     let (sender, receiver) = mpsc::unbounded_channel();
     let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
     let thread_errors = Arc::clone(&runtime_errors);
     let thread_shutdown = Arc::clone(&shutdown);
+    let thread_reentrant = reentrant.clone();
     let thread_workspace = workspace.clone();
     let thread_config_dir = config_dir.clone();
     let join = std::thread::Builder::new()
@@ -648,7 +788,7 @@ pub(crate) fn spawn_actor(
             let local = tokio::task::LocalSet::new();
             local.block_on(&runtime, async move {
                 let lua = Lua::new();
-                let state = Rc::new(RefCell::new(SetupState::new()));
+                let state = Rc::new(RefCell::new(SetupState::new(thread_reentrant)));
                 if let Err(error) = setup_lua(&lua, &state) {
                     let _ = init_tx.send(Err(error.to_string()));
                     return;
@@ -698,6 +838,7 @@ pub(crate) fn spawn_actor(
                 join: Mutex::new(Some(join)),
                 shutdown,
                 runtime_errors,
+                reentrant,
             }),
         }),
         Ok(Err(error)) => {

@@ -28,6 +28,7 @@ use crate::registrations::{
     ToolRegistration,
 };
 use crate::runtime::CALLBACKS_KEY;
+use crate::tool_meta::{parse_annotations, parse_default_active, parse_exposure, parse_namespace};
 
 pub(crate) fn reg_err(message: impl Into<String>) -> mlua::Error {
     mlua::Error::RuntimeError(message.into())
@@ -277,6 +278,10 @@ pub(crate) fn setup_lua(lua: &Lua, state: &Rc<RefCell<SetupState>>) -> LuaResult
                 )));
             }
         };
+        let exposure = parse_exposure(&spec, &context)?;
+        let namespace = parse_namespace(&spec, &context)?;
+        let default_active = parse_default_active(&spec, &context, exposure)?;
+        let annotations = parse_annotations(&spec, &context)?;
         let execute = required_function(&spec, "execute", &context)?;
         let callback_key = next_key(&state_ref, "tool", &name);
         store_callback(lua, &callback_key, execute)?;
@@ -292,6 +297,10 @@ pub(crate) fn setup_lua(lua: &Lua, state: &Rc<RefCell<SetupState>>) -> LuaResult
                 timeout,
                 read_only,
                 scope,
+                exposure,
+                namespace,
+                default_active,
+                annotations,
             }));
         Ok(())
     })?;
