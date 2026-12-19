@@ -21,6 +21,7 @@ mod selection;
 pub(crate) mod side_panel;
 mod tab_bar;
 mod tree;
+mod ui_descriptors;
 
 #[cfg(test)]
 mod inline_side_panel_tests;
@@ -56,6 +57,12 @@ pub fn render_frame(frame: &mut Frame<'_>, state: &mut AppState, theme: &Theme) 
         .into_iter()
         .map(|row| row.line)
         .collect();
+    if let Some(region) = scene.header {
+        frame.render_widget(Paragraph::new(region.lines).style(base_style), region.area);
+    }
+    if let Some(region) = scene.ui_widget {
+        frame.render_widget(Paragraph::new(region.lines).style(base_style), region.area);
+    }
     if let Some(region) = scene.tab_bar {
         frame.render_widget(Paragraph::new(region.lines).style(base_style), region.area);
     }

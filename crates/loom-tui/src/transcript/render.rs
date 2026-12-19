@@ -46,8 +46,12 @@ pub(crate) fn render_cell(
             is_error,
             duration_ms,
             truncated,
+            render_text,
             ..
         } => {
+            if let Some(text) = render_text {
+                return render_descriptor_fallback(text, None, None, width, theme);
+            }
             let fields = ToolFields {
                 name,
                 arguments,
@@ -80,8 +84,54 @@ pub(crate) fn render_cell(
             theme,
         ),
         CellKind::Notice { text, level } => render_notice(text, *level, width, theme),
+        CellKind::Rendered {
+            title, label, text, ..
+        } => render_descriptor_fallback(text, title.as_deref(), label.as_deref(), width, theme),
         CellKind::Error { message } => render_error(message, width, theme),
     }
+}
+
+/// Render the plain-text fallback of a declarative render descriptor.
+///
+/// The TUI does not execute rich structured content; it always shows the
+/// descriptor's plain-text fallback, optionally prefixed by title and label.
+fn render_descriptor_fallback(
+    text: &str,
+    title: Option<&str>,
+    label: Option<&str>,
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    let mut header = Vec::new();
+    if let Some(title) = title {
+        let cleaned = sanitize_text(title);
+        let cleaned = cleaned.trim();
+        if !cleaned.is_empty() {
+            header.push(Span::styled(cleaned.to_string(), theme.accent));
+        }
+    }
+    if let Some(label) = label {
+        let cleaned = sanitize_text(label);
+        let cleaned = cleaned.trim();
+        if !cleaned.is_empty() {
+            if !header.is_empty() {
+                header.push(Span::styled(" · ", theme.dim));
+            }
+            header.push(Span::styled(cleaned.to_string(), theme.dim));
+        }
+    }
+    if !header.is_empty() {
+        out.extend(wrap_line(Line::from(header), width));
+    }
+    let cleaned = sanitize_text(text);
+    if !cleaned.trim().is_empty() {
+        out.extend(wrap_line(
+            Line::from(Span::styled(cleaned, theme.assistant)),
+            width,
+        ));
+    }
+    out
 }
 
 fn emit_prefixed(

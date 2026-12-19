@@ -77,6 +77,15 @@ async fn create_runtime(
     let commands = backend.list_commands(&session_id).await;
     let extensions = backend.list_extensions(&session_id).await;
     let models = backend.models();
+    let (initial_descriptors, initial_render_descriptors) = backend.client_ui_state();
+    let initial_ui_state =
+        crate::runtime::normalize_ui_state(initial_descriptors, initial_render_descriptors);
+    let mut initial_resources = backend.ui_resources();
+    initial_resources.sort_by(|left, right| left.uri.cmp(&right.uri));
+    initial_resources.dedup_by(|left, right| left.uri == right.uri);
+    if loom_protocol::ui_descriptors::validate_ui_resources(&initial_resources).is_err() {
+        initial_resources.clear();
+    }
     let shared = Arc::new(
         RuntimeShared::with_journal_and_usage(
             session_id,
@@ -99,6 +108,11 @@ async fn create_runtime(
         runtime_state.info = info;
         runtime_state.context_window = context_window;
         runtime_state.approval_recorder = approval_recorder;
+        if let Some((descriptors, render_descriptors)) = initial_ui_state {
+            runtime_state.ui_descriptors = descriptors;
+            runtime_state.ui_render_descriptors = render_descriptors;
+        }
+        runtime_state.ui_resources = initial_resources;
     }
     let broker = Arc::new(ProtocolPermissionBroker::new(shared.clone()));
     backend.set_permission_broker(Some(broker.clone()));
@@ -110,6 +124,7 @@ async fn create_runtime(
     let runtime = Arc::new(SessionRuntime {
         shared,
         backend: AsyncMutex::new(backend),
+        extension_ui: Some(state.extension_ui.clone()),
     });
     let (wake_tx, mut wake_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     let (child_tx, mut child_rx) = tokio::sync::mpsc::unbounded_channel::<SessionEventParams>();

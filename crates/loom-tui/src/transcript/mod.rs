@@ -6,6 +6,7 @@
 //! [`RenderOptions`]; the viewport renderer clones only the visible window.
 
 mod cell;
+mod descriptors;
 mod history;
 mod inline;
 mod render;
@@ -16,12 +17,13 @@ pub use cell::{AssistantPart, Cell, CellId, CellKind, NoticeLevel, RenderOptions
 pub(crate) use subagent::is_subagent_notification_message;
 pub use view::TranscriptRow;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use loom_core::{
     CompactionOutcome, CompactionTrigger, ContentBlock, LoomError, MediaKind, Message,
     RetryOutcome, Role, ToolResult,
 };
+use loom_protocol::ui_descriptors::{UiRenderDescriptor, UiRenderKind};
 use loom_protocol::{MessageDelta, SessionEvent, Snapshot, ToolUpdate};
 use serde_json::Value;
 
@@ -86,6 +88,7 @@ pub struct Transcript {
     generation: u64,
     pub(super) pending_scroll: Option<ScrollTarget>,
     top_anchor: Option<(CellId, usize, bool)>,
+    render_descriptors: BTreeMap<(String, UiRenderKind, String), UiRenderDescriptor>,
 }
 
 impl Transcript {
@@ -103,14 +106,32 @@ impl Transcript {
             generation: 0,
             pending_scroll: None,
             top_anchor: None,
+            render_descriptors: BTreeMap::new(),
         }
     }
 
     /// Reconstruct a transcript from a protocol session snapshot.
     pub fn from_snapshot(snapshot: &Snapshot) -> Self {
+        Self::from_snapshot_with_render_descriptors(snapshot, BTreeMap::new())
+    }
+
+    /// Reconstruct a transcript using declarative render descriptors.
+    pub fn from_snapshot_with_render_descriptors(
+        snapshot: &Snapshot,
+        render_descriptors: BTreeMap<(String, UiRenderKind, String), UiRenderDescriptor>,
+    ) -> Self {
         let mut transcript = Self::new();
+        transcript.render_descriptors = render_descriptors;
         transcript.replace_snapshot(snapshot);
         transcript
+    }
+
+    /// Replace render descriptors and refresh matching transcript cells.
+    pub fn set_render_descriptors(
+        &mut self,
+        render_descriptors: BTreeMap<(String, UiRenderKind, String), UiRenderDescriptor>,
+    ) {
+        descriptors::set_render_descriptors(self, render_descriptors);
     }
 
     /// Replace the transcript contents from a snapshot.
@@ -166,6 +187,16 @@ impl Transcript {
     }
 
     fn push_snapshot_message(&mut self, message: &Message) {
+        let has_tool_call = message
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::ToolCall { .. }));
+        if !has_tool_call
+            && let Some(kind) = descriptors::message_cell_kind(message, &self.render_descriptors)
+        {
+            self.push_cell(kind, true);
+            return;
+        }
         match message.role {
             Role::System => {}
             Role::User => {
@@ -199,6 +230,10 @@ impl Transcript {
                                 is_error: false,
                                 duration_ms: None,
                                 truncated: false,
+                                render_text: descriptors::tool_render_text(
+                                    name,
+                                    &self.render_descriptors,
+                                ),
                             },
                             false,
                         );
@@ -242,6 +277,10 @@ impl Transcript {
                                     is_error: *is_error,
                                     duration_ms: None,
                                     truncated: false,
+                                    render_text: descriptors::tool_render_text(
+                                        tool_name.as_deref().unwrap_or("tool"),
+                                        &self.render_descriptors,
+                                    ),
                                 },
                                 true,
                             );
@@ -403,7 +442,8 @@ impl Transcript {
             | SessionEvent::TurnEnd { .. }
             | SessionEvent::InteractionPending { .. }
             | SessionEvent::InteractionResolved { .. }
-            | SessionEvent::ExtensionState { .. } => false,
+            | SessionEvent::ExtensionState { .. }
+            | SessionEvent::UiDescriptors { .. } => false,
         }
     }
 
@@ -530,6 +570,24 @@ impl Transcript {
     }
 
     fn apply_message_end(&mut self, message_id: &str, message: &Message) -> bool {
+        if !matches!(message.role, Role::System)
+            && let Some(kind) = descriptors::message_cell_kind(message, &self.render_descriptors)
+        {
+            let reuse = self
+                .active
+                .as_ref()
+                .filter(|active| active.message_id == message_id)
+                .map(|active| active.cell_index);
+            if let Some(index) = reuse {
+                self.cells[index].kind = kind;
+                self.cells[index].invalidate();
+                self.cells[index].set_finalized(true);
+            } else {
+                self.push_cell(kind, true);
+            }
+            self.active = None;
+            return true;
+        }
         match message.role {
             Role::User => {
                 self.push_cell(user_cell_kind(message), true);
@@ -578,6 +636,7 @@ impl Transcript {
                 is_error,
                 duration_ms,
                 truncated,
+                render_text,
                 ..
             } = &mut self.cells[index].kind
             {
@@ -589,6 +648,7 @@ impl Transcript {
                 *is_error = false;
                 *duration_ms = None;
                 *truncated = false;
+                *render_text = descriptors::tool_render_text(tool_name, &self.render_descriptors);
             }
             self.cells[index].invalidate();
             self.cells[index].set_finalized(false);
@@ -604,6 +664,7 @@ impl Transcript {
                     is_error: false,
                     duration_ms: None,
                     truncated: false,
+                    render_text: descriptors::tool_render_text(tool_name, &self.render_descriptors),
                 },
                 false,
             );
@@ -708,6 +769,7 @@ impl Transcript {
                     is_error,
                     duration_ms,
                     truncated,
+                    render_text: descriptors::tool_render_text(tool_name, &self.render_descriptors),
                 },
                 true,
             );

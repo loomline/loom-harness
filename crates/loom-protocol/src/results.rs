@@ -269,6 +269,15 @@ pub struct Snapshot {
     /// Latest extension state per `(extension, key)` on the active branch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extension_states: Vec<ExtensionStateSnapshot>,
+    /// Declarative UI descriptors filtered to the client's capabilities.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ui_descriptors: Vec<crate::ui_descriptors::UiDescriptor>,
+    /// Structured render descriptors filtered to the client's capabilities.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ui_render_descriptors: Vec<crate::ui_descriptors::UiRenderDescriptor>,
+    /// Optional rich resource declarations when the client supports them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ui_resources: Vec<crate::ui_descriptors::UiResourceDeclaration>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

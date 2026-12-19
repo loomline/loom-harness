@@ -17,6 +17,13 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// Maximum byte length of any single UI text field.
+pub const MAX_UI_TEXT_BYTES: usize = 4096;
+/// Maximum byte length of an interactive field id or descriptor id.
+pub const MAX_UI_ID_BYTES: usize = 64;
+/// Maximum serialized UI document or descriptor collection size in bytes.
+pub const MAX_UI_DOCUMENT_BYTES: usize = 64 * 1024;
+
 /// Declarative UI request shown to the user. `body` is a bounded tree of
 /// nodes; interactive nodes carry unique ids that map to response values.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,4 +152,23 @@ pub trait ExtensionUiBroker: Send + Sync {
         reason: Option<String>,
     ) -> Result<(), LoomError>;
     async fn wait(&self, handle: &ExtensionUiHandle) -> Result<ExtensionUiResponse, LoomError>;
+
+    /// Declares or replaces a sandboxed `ui://` resource. Hosts that do not
+    /// implement the optional rich UI surface fail closed by default.
+    async fn declare_resource(
+        &self,
+        _declaration: crate::ui_descriptors::UiResourceDeclaration,
+    ) -> Result<(), LoomError> {
+        Err(crate::ui_descriptors::ui_unsupported(
+            "ui resources are not supported by this host",
+        ))
+    }
+
+    /// Withdraws a previously declared resource by URI. Fails closed by
+    /// default when the host has no rich resource surface.
+    async fn withdraw_resource(&self, _uri: &str) -> Result<(), LoomError> {
+        Err(crate::ui_descriptors::ui_unsupported(
+            "ui resources are not supported by this host",
+        ))
+    }
 }

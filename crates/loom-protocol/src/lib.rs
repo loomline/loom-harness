@@ -10,6 +10,7 @@ pub mod methods;
 pub mod params;
 pub mod results;
 pub mod ui;
+pub mod ui_descriptors;
 
 pub use codec::{
     DEFAULT_MAX_FRAME_BYTES, FrameError, is_blank, parse_frame_bytes, strip_line_ending,
@@ -61,4 +62,15 @@ pub use ui::{
     MAX_UI_TEXT_BYTES, MAX_UI_VALUE_BYTES, MAX_UI_VALUES, REASON_INVALID_UI_DOCUMENT,
     REASON_INVALID_UI_VALUES, UiDocument, UiListItem, UiNode, validate_ui_document,
     validate_ui_response, validate_ui_values,
+};
+pub use ui_descriptors::{
+    ClientUiCapabilities, MAX_UI_CSP_ENTRIES, MAX_UI_CSP_ORIGIN_BYTES, MAX_UI_DESCRIPTOR_BYTES,
+    MAX_UI_DESCRIPTORS, MAX_UI_RENDER_DESCRIPTORS, MAX_UI_RESOURCE_MESSAGE_BYTES, MAX_UI_RESOURCES,
+    MAX_UI_STRUCTURED_CONTENT_BYTES, REASON_INVALID_UI_DESCRIPTOR, REASON_INVALID_UI_RESOURCE,
+    REASON_UI_UNSUPPORTED, UiCapabilitySlot, UiCspPolicy, UiDescriptor, UiDescriptorLevel,
+    UiDescriptorProgress, UiRenderDescriptor, UiRenderKind, UiResourceDeclaration, UiResourceError,
+    UiResourceMessage, UiResourcePermission, UiSlot, parse_client_ui_capabilities,
+    validate_ui_descriptor, validate_ui_descriptors, validate_ui_render_descriptor,
+    validate_ui_render_descriptors, validate_ui_resource_declaration, validate_ui_resource_message,
+    validate_ui_resources,
 };

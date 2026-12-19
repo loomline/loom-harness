@@ -30,6 +30,7 @@ pub use backend::{
 };
 pub use extension_ui::{
     DEFAULT_EXTENSION_UI_TIMEOUT, ExtensionUiBroker, ExtensionUiHandle, ExtensionUiRequest,
-    ProtocolExtensionUiBroker, REASON_EXTENSION_UI_UNSUPPORTED,
+    ProtocolExtensionUiBroker, REASON_EXTENSION_UI_UNSUPPORTED, filter_descriptors_for_client,
+    filter_resources_for_client,
 };
 pub use server::{ServerConfig, serve};

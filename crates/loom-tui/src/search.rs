@@ -257,6 +257,7 @@ pub(crate) fn cell_search_text(cell: &Cell) -> String {
             name,
             arguments,
             output,
+            render_text,
             ..
         } => {
             let rendered_arguments = if arguments.is_null() {
@@ -264,8 +265,26 @@ pub(crate) fn cell_search_text(cell: &Cell) -> String {
             } else {
                 arguments.to_string()
             };
-            join_nonempty([name.as_str(), rendered_arguments.as_str(), output.as_str()].into_iter())
+            join_nonempty(
+                [
+                    name.as_str(),
+                    rendered_arguments.as_str(),
+                    output.as_str(),
+                    render_text.as_deref().unwrap_or_default(),
+                ]
+                .into_iter(),
+            )
         }
+        CellKind::Rendered {
+            title, label, text, ..
+        } => join_nonempty(
+            [
+                title.as_deref().unwrap_or_default(),
+                label.as_deref().unwrap_or_default(),
+                text.as_str(),
+            ]
+            .into_iter(),
+        ),
         CellKind::CompactionSummary { text, .. } | CellKind::BranchSummary { text, .. } => {
             text.clone()
         }

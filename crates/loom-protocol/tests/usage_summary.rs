@@ -14,6 +14,9 @@ fn snapshot(usage: Option<SessionUsageSummary>) -> Snapshot {
         pending_interactions: vec![],
         usage,
         extension_states: vec![],
+        ui_descriptors: Vec::new(),
+        ui_render_descriptors: Vec::new(),
+        ui_resources: Vec::new(),
     }
 }
 

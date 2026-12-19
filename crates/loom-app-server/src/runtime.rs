@@ -11,6 +11,10 @@ use loom_protocol::methods;
 use loom_protocol::results::{
     CommandInfo, ExtensionInfo, ModelSummary, SNAPSHOT_MESSAGE_LIMIT, SnapshotMessage,
 };
+use loom_protocol::ui_descriptors::{
+    ClientUiCapabilities, UiDescriptor, UiRenderDescriptor, UiResourceDeclaration,
+    validate_ui_descriptors, validate_ui_render_descriptors,
+};
 use loom_protocol::{
     ActiveTurn, ContextUsage, Notification, SessionEvent, SessionEventParams, SessionInfo,
     SessionStatus, SessionUsageSummary, Snapshot,
@@ -20,6 +24,9 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::backend::{ApprovalRecorder, RememberedApproval, SessionBackend, SteerSink};
+use crate::extension_ui::{
+    ExtensionUiShared, filter_descriptors_for_client, filter_resources_for_client,
+};
 use crate::journal::JournalFile;
 use crate::server::Outbound;
 
@@ -305,6 +312,12 @@ pub struct RuntimeState {
     pub remembered_approvals: Vec<Arc<dyn RememberedApproval>>,
     pub approval_recorder: Option<Arc<dyn ApprovalRecorder>>,
     pub context_window: Option<u64>,
+    /// Latest declarative UI descriptors for the active branch.
+    pub ui_descriptors: Vec<UiDescriptor>,
+    /// Latest structured render descriptors for the active branch.
+    pub ui_render_descriptors: Vec<UiRenderDescriptor>,
+    /// Resource declarations supplied by the backend for snapshots.
+    pub ui_resources: Vec<UiResourceDeclaration>,
 }
 
 /// Request for the turn task to drain pending events and pause polling the
@@ -377,6 +390,7 @@ pub struct QueuedTurn {
 pub struct SessionRuntime {
     pub(crate) shared: Arc<RuntimeShared>,
     pub(crate) backend: AsyncMutex<Box<dyn SessionBackend>>,
+    pub(crate) extension_ui: Option<Arc<ExtensionUiShared>>,
 }
 
 impl RuntimeShared {
@@ -492,6 +506,9 @@ impl RuntimeShared {
                 remembered_approvals: Vec::new(),
                 approval_recorder: None,
                 context_window: None,
+                ui_descriptors: Vec::new(),
+                ui_render_descriptors: Vec::new(),
+                ui_resources: Vec::new(),
             }),
             interaction_lock: AsyncMutex::new(()),
             max_journal_events,
@@ -795,6 +812,23 @@ impl SessionRuntime {
         }
         let pending_interactions = loom_session::pending_interactions(&session)?;
         let extension_states = extension_state_snapshots(&session)?;
+        let capabilities = self
+            .extension_ui
+            .as_ref()
+            .map(|ui| ui.capabilities())
+            .unwrap_or_else(ClientUiCapabilities::all);
+        let (ui_descriptors, ui_render_descriptors) = filter_descriptors_for_client(
+            &capabilities,
+            state.ui_descriptors.clone(),
+            state.ui_render_descriptors.clone(),
+        );
+        let mut ui_resources = state.ui_resources.clone();
+        if let Some(extension_ui) = &self.extension_ui {
+            ui_resources.extend(extension_ui.ui_resources());
+        }
+        ui_resources.sort_by(|left, right| left.uri.cmp(&right.uri));
+        ui_resources.dedup_by(|left, right| left.uri == right.uri);
+        let ui_resources = filter_resources_for_client(&capabilities, ui_resources);
         Ok(Snapshot {
             session_id: self.shared.session_id.clone(),
             log_epoch: state.log_epoch,
@@ -814,6 +848,9 @@ impl SessionRuntime {
             pending_interactions,
             usage: state.usage.clone(),
             extension_states,
+            ui_descriptors,
+            ui_render_descriptors,
+            ui_resources,
         })
     }
 }
@@ -872,6 +909,73 @@ pub(crate) async fn emit_extension_state_updates_locked(
             )
             .await;
     }
+}
+
+/// Sorts descriptors deterministically by their protocol keys and validates
+/// bounds; invalid updates are dropped fail-closed.
+pub(crate) fn normalize_ui_state(
+    descriptors: Vec<UiDescriptor>,
+    mut render_descriptors: Vec<UiRenderDescriptor>,
+) -> Option<(Vec<UiDescriptor>, Vec<UiRenderDescriptor>)> {
+    let mut descriptors = descriptors;
+    descriptors.sort_by(|left, right| {
+        (left.extension.as_str(), left.id.as_str())
+            .cmp(&(right.extension.as_str(), right.id.as_str()))
+    });
+    render_descriptors.sort_by(|left, right| {
+        (
+            left.extension.as_str(),
+            left.kind.as_str(),
+            left.custom_type.as_str(),
+        )
+            .cmp(&(
+                right.extension.as_str(),
+                right.kind.as_str(),
+                right.custom_type.as_str(),
+            ))
+    });
+    if validate_ui_descriptors(&descriptors).is_err() {
+        return None;
+    }
+    if validate_ui_render_descriptors(&render_descriptors).is_err() {
+        return None;
+    }
+    Some((descriptors, render_descriptors))
+}
+
+pub(crate) async fn emit_ui_descriptor_updates_locked(
+    shared: &Arc<RuntimeShared>,
+    state: &mut RuntimeState,
+    extension_ui: Option<&Arc<ExtensionUiShared>>,
+    update: Option<(Vec<UiDescriptor>, Vec<UiRenderDescriptor>)>,
+) {
+    let Some((descriptors, render_descriptors)) = update else {
+        return;
+    };
+    let Some((descriptors, render_descriptors)) =
+        normalize_ui_state(descriptors, render_descriptors)
+    else {
+        return;
+    };
+    state.ui_descriptors = descriptors.clone();
+    state.ui_render_descriptors = render_descriptors.clone();
+    let capabilities = extension_ui
+        .map(|ui| ui.capabilities())
+        .unwrap_or_else(ClientUiCapabilities::all);
+    if !capabilities.is_enabled() {
+        return;
+    }
+    let (descriptors, render_descriptors) =
+        filter_descriptors_for_client(&capabilities, descriptors, render_descriptors);
+    shared
+        .emit_locked(
+            state,
+            SessionEvent::UiDescriptors {
+                descriptors,
+                render_descriptors,
+            },
+        )
+        .await;
 }
 
 fn event_context(event: &SessionEvent) -> Option<&ContextUsage> {

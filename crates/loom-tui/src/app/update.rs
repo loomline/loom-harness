@@ -177,6 +177,12 @@ impl AppState {
                     status.clone(),
                 );
             }
+            SessionEvent::UiDescriptors {
+                descriptors,
+                render_descriptors,
+            } => {
+                self.apply_ui_descriptor_event(descriptors, render_descriptors);
+            }
             _ => {}
         }
         search_effects
@@ -205,6 +211,7 @@ impl AppState {
                 };
                 self.transcript.push_error(message.clone());
                 self.status_hint = Some(message);
+                self.clear_ui_descriptors();
                 Vec::new()
             }
         }
@@ -243,6 +250,10 @@ impl AppState {
                     self.usage = snapshot.usage.clone();
                     self.context = snapshot.info.context.clone();
                     self.set_extension_states(&snapshot.extension_states);
+                    self.set_ui_descriptors(
+                        &snapshot.ui_descriptors,
+                        &snapshot.ui_render_descriptors,
+                    );
                     self.fork_choices = fork_choices_from_snapshot(snapshot);
                 }
                 Vec::new()
@@ -477,7 +488,11 @@ impl AppState {
         let outgoing_session = self.session_id.clone();
         let effects = self.cancel_pending_extension_ui(&outgoing_session);
         self.session_id = opened.session_id;
-        self.transcript = crate::transcript::Transcript::from_snapshot(snapshot);
+        self.hydrate_ui_descriptor_maps(snapshot);
+        self.transcript = crate::transcript::Transcript::from_snapshot_with_render_descriptors(
+            snapshot,
+            self.ui_render_descriptors.clone(),
+        );
         self.side_panel = None;
         self.info = snapshot.info.clone();
         self.usage = snapshot.usage.clone();
@@ -517,7 +532,11 @@ impl AppState {
         let outgoing_session = self.session_id.clone();
         let effects = self.cancel_pending_extension_ui(&outgoing_session);
         self.session_id = snapshot.session_id.clone();
-        self.transcript = crate::transcript::Transcript::from_snapshot(snapshot);
+        self.hydrate_ui_descriptor_maps(snapshot);
+        self.transcript = crate::transcript::Transcript::from_snapshot_with_render_descriptors(
+            snapshot,
+            self.ui_render_descriptors.clone(),
+        );
         self.side_panel = None;
         self.info = snapshot.info.clone();
         self.usage = snapshot.usage.clone();

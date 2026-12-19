@@ -284,4 +284,12 @@ pub enum SessionEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         status: Option<ExtensionStateStatus>,
     },
+    /// Full replacement of the active branch's declarative UI descriptors and
+    /// render descriptors, filtered to the client's negotiated capabilities.
+    UiDescriptors {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        descriptors: Vec<crate::ui_descriptors::UiDescriptor>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        render_descriptors: Vec<crate::ui_descriptors::UiRenderDescriptor>,
+    },
 }

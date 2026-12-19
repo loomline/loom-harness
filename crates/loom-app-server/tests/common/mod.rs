@@ -20,6 +20,7 @@ use loom_core::{
 };
 use loom_protocol::jsonrpc::{Request, RequestId};
 use loom_protocol::results::{CommandInfo, ExtensionInfo};
+use loom_protocol::ui_descriptors::{UiDescriptor, UiRenderDescriptor, UiResourceDeclaration};
 use loom_protocol::{
     ContextUsage, SessionEvent, SessionEventParams, SessionInfo, SessionPlanState,
     SessionUsageSummary, read_frame, write_frame,
@@ -143,6 +144,9 @@ pub struct SharedHooks {
     pub plan_contents: Mutex<Option<String>>,
     pub switch_leaf_calls: Mutex<Vec<(String, bool)>>,
     pub extension_ui: extension_ui::ExtensionUiHooks,
+    pub ui_state: Mutex<(Vec<UiDescriptor>, Vec<UiRenderDescriptor>)>,
+    pub ui_update: Mutex<Option<(Vec<UiDescriptor>, Vec<UiRenderDescriptor>)>>,
+    pub ui_resources: Mutex<Vec<UiResourceDeclaration>>,
 }
 
 struct TestSummarizer;
@@ -605,6 +609,20 @@ impl SessionBackend for TestBackend {
         *self.hooks.extension_reloads.lock().unwrap() += 1;
         *self.hooks.extension_reload_result.lock().unwrap()
     }
+
+    fn client_ui_state(&self) -> (Vec<UiDescriptor>, Vec<UiRenderDescriptor>) {
+        self.hooks.ui_state.lock().unwrap().clone()
+    }
+
+    fn take_ui_descriptor_updates(
+        &mut self,
+    ) -> Option<(Vec<UiDescriptor>, Vec<UiRenderDescriptor>)> {
+        self.hooks.ui_update.lock().unwrap().take()
+    }
+
+    fn ui_resources(&self) -> Vec<UiResourceDeclaration> {
+        self.hooks.ui_resources.lock().unwrap().clone()
+    }
 }
 
 pub fn assistant_with_usage(text: &str, usage: Option<Usage>) -> Message {
@@ -655,6 +673,9 @@ impl TestEnv {
             plan_contents: Mutex::new(None),
             switch_leaf_calls: Mutex::new(Vec::new()),
             extension_ui: extension_ui::ExtensionUiHooks::default(),
+            ui_state: Mutex::new((Vec::new(), Vec::new())),
+            ui_update: Mutex::new(None),
+            ui_resources: Mutex::new(Vec::new()),
         });
         let requests = Arc::new(Mutex::new(Vec::new()));
         let model = Some("test-model".to_string());
@@ -779,6 +800,26 @@ impl TestEnv {
     pub fn set_plan(&self, active: bool, contents: Option<&str>) {
         *self.hooks.plan_active.lock().unwrap() = active;
         *self.hooks.plan_contents.lock().unwrap() = contents.map(str::to_string);
+    }
+
+    pub fn set_ui_state(
+        &self,
+        descriptors: Vec<UiDescriptor>,
+        render_descriptors: Vec<UiRenderDescriptor>,
+    ) {
+        *self.hooks.ui_state.lock().unwrap() = (descriptors, render_descriptors);
+    }
+
+    pub fn set_ui_update(
+        &self,
+        descriptors: Vec<UiDescriptor>,
+        render_descriptors: Vec<UiRenderDescriptor>,
+    ) {
+        *self.hooks.ui_update.lock().unwrap() = Some((descriptors, render_descriptors));
+    }
+
+    pub fn set_ui_resources(&self, resources: Vec<UiResourceDeclaration>) {
+        *self.hooks.ui_resources.lock().unwrap() = resources;
     }
 }
 

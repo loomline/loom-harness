@@ -10,6 +10,8 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::Line;
 
+use loom_app_client::UiSlot;
+
 use crate::app::AppState;
 use crate::theme::Theme;
 use crate::transcript::TranscriptRow;
@@ -34,6 +36,10 @@ pub struct Scene {
     pub area: Rect,
     /// Base style filling `area` before any region is drawn.
     pub base_style: Style,
+    /// Optional header descriptor row at the top of the viewport.
+    pub header: Option<SceneRegion>,
+    /// Optional widget descriptor row below the header.
+    pub ui_widget: Option<SceneRegion>,
     /// Optional shell tab bar row.
     pub tab_bar: Option<SceneRegion>,
     /// Transcript viewport and its rows.
@@ -148,6 +154,8 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
         return Scene {
             area,
             base_style: theme.base,
+            header: None,
+            ui_widget: None,
             tab_bar: None,
             transcript: empty_transcript_scene(Rect::new(area.x, area.y, 0, 0), state),
             side_panel: None,
@@ -160,8 +168,37 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
     }
 
     let composer_render = state.composer.render(state.composer_width(), theme);
+    let mut body = area;
+    let header =
+        super::ui_descriptors::slot_line(state, UiSlot::Header, body.width as usize, theme)
+            .and_then(|line| {
+                if body.height == 0 {
+                    return None;
+                }
+                let rect = Rect::new(body.x, body.y, body.width, 1);
+                body.y = body.y.saturating_add(1);
+                body.height = body.height.saturating_sub(1);
+                Some(SceneRegion {
+                    area: rect,
+                    lines: vec![line],
+                })
+            });
+    let ui_widget =
+        super::ui_descriptors::slot_line(state, UiSlot::Widget, body.width as usize, theme)
+            .and_then(|line| {
+                if body.height == 0 {
+                    return None;
+                }
+                let rect = Rect::new(body.x, body.y, body.width, 1);
+                body.y = body.y.saturating_add(1);
+                body.height = body.height.saturating_sub(1);
+                Some(SceneRegion {
+                    area: rect,
+                    lines: vec![line],
+                })
+            });
     let layout = compute_layout_with_tab_bar(
-        area,
+        body,
         !state.attachments.is_empty(),
         composer_render.lines.len(),
         tab_bar_visible(state),
@@ -312,6 +349,8 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
     Scene {
         area,
         base_style: theme.base,
+        header,
+        ui_widget,
         tab_bar,
         transcript,
         side_panel,

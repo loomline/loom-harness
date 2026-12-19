@@ -3,9 +3,8 @@
 //! `show`/`update`/`wait` while holding their own locks, and the
 //! `extension/ui/resolve` handler never needs the backend or runtime locks.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -15,6 +14,10 @@ use loom_protocol::methods;
 use loom_protocol::ui::{
     ExtensionUiCloseParams, ExtensionUiResponse, ExtensionUiShowParams, ExtensionUiUpdateParams,
     UiDocument, validate_ui_document, validate_ui_response,
+};
+use loom_protocol::ui_descriptors::{
+    ClientUiCapabilities, REASON_UI_UNSUPPORTED, UiDescriptor, UiRenderDescriptor,
+    UiResourceDeclaration, validate_ui_resource_declaration,
 };
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
@@ -71,6 +74,62 @@ pub trait ExtensionUiBroker: Send + Sync {
     ) -> Result<(), LoomError>;
     async fn wait(&self, handle: &ExtensionUiHandle) -> Result<ExtensionUiResponse, LoomError>;
     async fn close_session(&self, _session_id: &str, _reason: &str) {}
+
+    /// Declares or replaces a sandboxed `ui://` resource. Hosts without the
+    /// optional rich resource surface fail closed by default.
+    async fn declare_ui_resource(
+        &self,
+        _declaration: UiResourceDeclaration,
+    ) -> Result<(), LoomError> {
+        Err(ui_resource_unsupported())
+    }
+
+    /// Withdraws a declared resource by URI.
+    async fn withdraw_ui_resource(&self, _uri: &str) -> Result<(), LoomError> {
+        Err(ui_resource_unsupported())
+    }
+}
+
+fn ui_resource_unsupported() -> LoomError {
+    invalid_request(
+        REASON_UI_UNSUPPORTED,
+        "client does not support rich UI resources",
+    )
+}
+
+/// Filters declarative descriptors to the slots the connected client
+/// negotiated. A client without any UI capability receives no descriptors.
+pub fn filter_descriptors_for_client(
+    capabilities: &ClientUiCapabilities,
+    descriptors: Vec<UiDescriptor>,
+    render_descriptors: Vec<UiRenderDescriptor>,
+) -> (Vec<UiDescriptor>, Vec<UiRenderDescriptor>) {
+    if !capabilities.is_enabled() {
+        return (Vec::new(), Vec::new());
+    }
+    let descriptors = descriptors
+        .into_iter()
+        .filter(|descriptor| capabilities.supports_slot(descriptor.slot))
+        .collect();
+    let render_descriptors = if capabilities.supports_render() {
+        render_descriptors
+    } else {
+        Vec::new()
+    };
+    (descriptors, render_descriptors)
+}
+
+/// Filters rich resource declarations to clients that negotiated both rich UI
+/// documents and UI resources; other clients fall back to plain text.
+pub fn filter_resources_for_client(
+    capabilities: &ClientUiCapabilities,
+    resources: Vec<UiResourceDeclaration>,
+) -> Vec<UiResourceDeclaration> {
+    if capabilities.supports_resources() {
+        resources
+    } else {
+        Vec::new()
+    }
 }
 
 struct PendingUi {
@@ -104,11 +163,12 @@ fn close_error(reason: Option<&str>) -> LoomError {
 /// Per-connection extension UI state shared by the connection, the
 /// `extension/ui/resolve` handler, and every runtime's broker.
 pub struct ExtensionUiShared {
-    enabled: AtomicBool,
+    capabilities: RwLock<ClientUiCapabilities>,
     timeout: Duration,
     outbound: mpsc::Sender<Outbound>,
     outbound_close: CancellationToken,
     registry: Mutex<Registry>,
+    resources: Mutex<BTreeMap<String, UiResourceDeclaration>>,
 }
 
 impl ExtensionUiShared {
@@ -118,20 +178,77 @@ impl ExtensionUiShared {
         timeout: Duration,
     ) -> Self {
         Self {
-            enabled: AtomicBool::new(false),
+            capabilities: RwLock::new(ClientUiCapabilities::none()),
             timeout,
             outbound,
             outbound_close,
             registry: Mutex::new(Registry::default()),
+            resources: Mutex::new(BTreeMap::new()),
         }
     }
 
+    /// Legacy boolean capability toggle: true advertises every descriptor
+    /// slot and render descriptors, false clears all UI capabilities.
     pub fn set_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Ordering::SeqCst);
+        self.set_capabilities(if enabled {
+            ClientUiCapabilities::all()
+        } else {
+            ClientUiCapabilities::none()
+        });
+    }
+
+    pub fn set_capabilities(&self, capabilities: ClientUiCapabilities) {
+        *self
+            .capabilities
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = capabilities;
+    }
+
+    pub fn capabilities(&self) -> ClientUiCapabilities {
+        self.capabilities
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.enabled.load(Ordering::SeqCst)
+        self.capabilities().is_enabled()
+    }
+
+    pub fn declare_resource(&self, declaration: UiResourceDeclaration) -> Result<(), LoomError> {
+        validate_ui_resource_declaration(&declaration)?;
+        if !self.capabilities().supports_resources() {
+            return Err(ui_resource_unsupported());
+        }
+        if self.outbound_close.is_cancelled() {
+            return Err(LoomError::cancel());
+        }
+        self.resources
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(declaration.uri.clone(), declaration);
+        Ok(())
+    }
+
+    pub fn withdraw_resource(&self, uri: &str) -> Result<(), LoomError> {
+        if !self.capabilities().supports_resources() {
+            return Err(ui_resource_unsupported());
+        }
+        self.resources
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(uri);
+        Ok(())
+    }
+
+    /// Currently declared resources, sorted by URI.
+    pub fn ui_resources(&self) -> Vec<UiResourceDeclaration> {
+        self.resources
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .cloned()
+            .collect()
     }
 
     fn lock_registry(&self) -> MutexGuard<'_, Registry> {
@@ -455,5 +572,16 @@ impl ExtensionUiBroker for ProtocolExtensionUiBroker {
 
     async fn close_session(&self, session_id: &str, reason: &str) {
         self.shared.close_session(session_id, reason).await;
+    }
+
+    async fn declare_ui_resource(
+        &self,
+        declaration: UiResourceDeclaration,
+    ) -> Result<(), LoomError> {
+        self.shared.declare_resource(declaration)
+    }
+
+    async fn withdraw_ui_resource(&self, uri: &str) -> Result<(), LoomError> {
+        self.shared.withdraw_resource(uri)
     }
 }

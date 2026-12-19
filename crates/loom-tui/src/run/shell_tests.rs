@@ -73,6 +73,9 @@ fn snapshot(session_id: &str, name: Option<&str>) -> Snapshot {
         pending_interactions: Vec::new(),
         usage: None,
         extension_states: Vec::new(),
+        ui_descriptors: Vec::new(),
+        ui_render_descriptors: Vec::new(),
+        ui_resources: Vec::new(),
     }
 }
 

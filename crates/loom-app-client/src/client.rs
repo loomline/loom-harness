@@ -30,6 +30,7 @@ use loom_protocol::results::{
     SessionUnsubscribeResult,
 };
 use loom_protocol::ui::{ExtensionUiAction, ExtensionUiResolveParams, ExtensionUiResolveResult};
+use loom_protocol::ui_descriptors::UiCapabilitySlot;
 use loom_protocol::{
     DEFAULT_MAX_FRAME_BYTES, FrameError, PROTOCOL_VERSION, parse_frame_bytes, parse_incoming,
     read_frame, write_frame,
@@ -61,6 +62,13 @@ pub struct ClientConfig {
     /// Advertises the `extension_ui` initialize capability when true. Off by
     /// default so existing clients keep their handshake unchanged.
     pub extension_ui: bool,
+    /// Descriptor/render capability slots advertised when `extension_ui` is
+    /// enabled. Defaults to every slot.
+    pub ui_slots: Vec<UiCapabilitySlot>,
+    /// Advertises the optional rich UI document surface (`rich_ui`).
+    pub ui_rich_documents: bool,
+    /// Advertises optional `ui://` resource declarations (`ui_resources`).
+    pub ui_resources: bool,
 }
 
 impl ClientConfig {
@@ -74,6 +82,9 @@ impl ClientConfig {
             protocol_version: PROTOCOL_VERSION,
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             extension_ui: false,
+            ui_slots: UiCapabilitySlot::ALL.to_vec(),
+            ui_rich_documents: false,
+            ui_resources: false,
         }
     }
 
@@ -81,6 +92,63 @@ impl ClientConfig {
     pub fn with_extension_ui(mut self, enabled: bool) -> Self {
         self.extension_ui = enabled;
         self
+    }
+
+    /// Restricts the advertised descriptor/render capability slots and enables
+    /// the `extension_ui` capability.
+    pub fn with_ui_slots<I>(mut self, slots: I) -> Self
+    where
+        I: IntoIterator<Item = UiCapabilitySlot>,
+    {
+        self.ui_slots = slots.into_iter().collect();
+        self.ui_slots.sort();
+        self.ui_slots.dedup();
+        self.extension_ui = true;
+        self
+    }
+
+    /// Enables advertising the optional rich UI document capability.
+    pub fn with_rich_ui(mut self, enabled: bool) -> Self {
+        self.ui_rich_documents = enabled;
+        if enabled {
+            self.extension_ui = true;
+        }
+        self
+    }
+
+    /// Enables advertising optional `ui://` resource support.
+    pub fn with_ui_resources(mut self, enabled: bool) -> Self {
+        self.ui_resources = enabled;
+        if enabled {
+            self.extension_ui = true;
+        }
+        self
+    }
+
+    /// Builds the `initialize` capabilities payload, preserving the legacy
+    /// `extension_ui: true` form when every default slot is enabled without
+    /// rich flags.
+    fn initialize_capabilities(&self) -> Option<Value> {
+        if !self.extension_ui {
+            return None;
+        }
+        if self.ui_slots == UiCapabilitySlot::ALL.to_vec()
+            && !self.ui_rich_documents
+            && !self.ui_resources
+        {
+            return Some(serde_json::json!({"extension_ui": true}));
+        }
+        Some(serde_json::json!({
+            "extension_ui": {
+                "slots": self
+                    .ui_slots
+                    .iter()
+                    .map(|slot| slot.as_str())
+                    .collect::<Vec<_>>(),
+                "rich_ui": self.ui_rich_documents,
+                "ui_resources": self.ui_resources,
+            }
+        }))
     }
 }
 
@@ -201,11 +269,7 @@ impl AppClient {
     /// Performs the `initialize` handshake with the configured client info and
     /// protocol version. Connecting does not call this automatically.
     pub async fn initialize(&self) -> Result<InitializeResult, ClientError> {
-        let capabilities = self
-            .inner
-            .config
-            .extension_ui
-            .then(|| serde_json::json!({"extension_ui": true}));
+        let capabilities = self.inner.config.initialize_capabilities();
         let params = InitializeParams {
             client_info: self.inner.config.client_info.clone(),
             protocol_version: self.inner.config.protocol_version,

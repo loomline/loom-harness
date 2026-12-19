@@ -67,6 +67,7 @@ mod registry;
 mod runtime;
 mod settled;
 mod ui;
+mod ui_descriptors;
 
 pub use api::{
     CommandHandler, CommandInfo, Extension, ExtensionApi, ExtensionId, RegisteredCommand,
@@ -79,7 +80,7 @@ pub use capability::{
     EVENT_SUBSCRIBE, HOOK_REGISTER, HostCapabilities, MIDDLEWARE_REGISTER, MODEL_CALL,
     PROVIDER_REGISTER, RESOURCE_REGISTER, SESSION_CONTROL, SESSION_READ, SESSION_WRITE,
     SKILL_REGISTER, STANDARD_CAPABILITIES, STATE_WRITE, SUBAGENT_REGISTER, TEMPLATE_REGISTER,
-    TOOL_REGISTER, TURN_REQUEST, UI_REQUEST, validate_capability_token,
+    TOOL_REGISTER, TURN_REQUEST, UI_REQUEST, UI_RESOURCE, validate_capability_token,
 };
 pub use context::{CommandContext, EntrySink, ExtensionContext, GenerationClock};
 pub use event::{
@@ -109,5 +110,17 @@ pub use runtime::{
 pub use settled::{SettledHandler, SettledRequest, collect_settled_requests};
 pub use ui::{
     ExtensionUiAction, ExtensionUiBroker, ExtensionUiHandle, ExtensionUiRequest,
-    ExtensionUiResponse, UiDocument, UiListItem, UiNode,
+    ExtensionUiResponse, MAX_UI_DOCUMENT_BYTES, MAX_UI_ID_BYTES, MAX_UI_TEXT_BYTES, UiDocument,
+    UiListItem, UiNode,
+};
+pub use ui_descriptors::{
+    ClientUiCapabilities, MAX_UI_CSP_ENTRIES, MAX_UI_CSP_ORIGIN_BYTES, MAX_UI_DESCRIPTOR_BYTES,
+    MAX_UI_DESCRIPTORS, MAX_UI_RENDER_DESCRIPTORS, MAX_UI_RESOURCE_MESSAGE_BYTES, MAX_UI_RESOURCES,
+    MAX_UI_STRUCTURED_CONTENT_BYTES, REASON_INVALID_UI_DESCRIPTOR, REASON_INVALID_UI_RESOURCE,
+    REASON_UI_UNSUPPORTED, UiCapabilitySlot, UiCspPolicy, UiDescriptor, UiDescriptorLevel,
+    UiDescriptorProgress, UiRenderDescriptor, UiRenderKind, UiResourceDeclaration, UiResourceError,
+    UiResourceMessage, UiResourcePermission, UiSlot, parse_client_ui_capabilities, ui_unsupported,
+    validate_ui_descriptor, validate_ui_descriptors, validate_ui_render_descriptor,
+    validate_ui_render_descriptors, validate_ui_resource_declaration, validate_ui_resource_message,
+    validate_ui_resources,
 };

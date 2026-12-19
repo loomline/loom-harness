@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use loom_app_server::{ExtensionUiBroker, ExtensionUiRequest};
 use loom_core::{ErrorKind, LoomError};
 use loom_protocol::ui::{ExtensionUiResponse, UiDocument};
+use loom_protocol::ui_descriptors::UiResourceDeclaration;
 use serde_json::Value;
 
 use super::{SharedHooks, TestEnv};
@@ -21,6 +22,12 @@ pub enum ExtensionUiCommand {
     ShowCloseWait {
         document: UiDocument,
         reason: Option<String>,
+    },
+    DeclareResource {
+        declaration: UiResourceDeclaration,
+    },
+    WithdrawResource {
+        uri: String,
     },
 }
 
@@ -135,6 +142,35 @@ async fn run_command(
             let result = broker.wait(&handle).await;
             record_outcome(hooks, &result);
             result.map(|_| "ui command complete".to_string())
+        }
+        ExtensionUiCommand::DeclareResource { declaration } => {
+            let uri = declaration.uri.clone();
+            match broker.declare_ui_resource(declaration).await {
+                Ok(()) => Ok(format!("resource declared {uri}")),
+                Err(error) => {
+                    hooks
+                        .extension_ui
+                        .outcomes
+                        .lock()
+                        .unwrap()
+                        .push(error_outcome(&error));
+                    Err(error)
+                }
+            }
+        }
+        ExtensionUiCommand::WithdrawResource { uri } => {
+            match broker.withdraw_ui_resource(&uri).await {
+                Ok(()) => Ok(format!("resource withdrawn {uri}")),
+                Err(error) => {
+                    hooks
+                        .extension_ui
+                        .outcomes
+                        .lock()
+                        .unwrap()
+                        .push(error_outcome(&error));
+                    Err(error)
+                }
+            }
         }
     }
 }

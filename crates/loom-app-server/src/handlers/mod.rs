@@ -13,6 +13,7 @@ use loom_protocol::params::{
     EXTENSION_API_VERSION, InitializeParams, InitializeResult, PROTOCOL_VERSION,
     ServerCapabilities, ServerInfo, StreamingCapabilities,
 };
+use loom_protocol::ui_descriptors::UiCapabilitySlot;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -62,13 +63,10 @@ pub async fn initialize(state: &ConnectionState, request: &Request) -> Result<Va
             error,
         ));
     }
-    let extension_ui = params
-        .capabilities
-        .as_ref()
-        .and_then(|capabilities| capabilities.get("extension_ui"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    state.extension_ui.set_enabled(extension_ui);
+    let ui_capabilities =
+        loom_protocol::ui_descriptors::parse_client_ui_capabilities(params.capabilities.as_ref())
+            .map_err(|error| RpcError::with_error_info(error_codes::INVALID_REQUEST, error))?;
+    state.extension_ui.set_capabilities(ui_capabilities);
     state.mark_initialized();
     let result = InitializeResult {
         server_info: ServerInfo {
@@ -99,6 +97,12 @@ pub async fn initialize(state: &ConnectionState, request: &Request) -> Result<Va
                 .map(|method| (*method).to_string())
                 .collect(),
             durable_journal: state.config.journal_dir.is_some(),
+            ui_descriptors: UiCapabilitySlot::ALL
+                .iter()
+                .map(|slot| slot.as_str().to_string())
+                .collect(),
+            ui_rich_documents: true,
+            ui_resources: true,
         },
         workspace: state.config.workspace.clone(),
     };

@@ -10,7 +10,8 @@ use crate::api::ExtensionId;
 use crate::bus::BusSink;
 use crate::cache::{CacheSink, EphemeralStore};
 use crate::capability::{
-    CapabilityGrant, MODEL_CALL, SESSION_READ, SESSION_WRITE, STATE_WRITE, TURN_REQUEST, UI_REQUEST,
+    CapabilityGrant, MODEL_CALL, SESSION_READ, SESSION_WRITE, STATE_WRITE, TURN_REQUEST,
+    UI_REQUEST, UI_RESOURCE,
 };
 use crate::event::Generation;
 use crate::lifecycle::SessionControlSink;
@@ -458,6 +459,41 @@ impl ExtensionContext {
     pub async fn request_ui(&self, document: UiDocument) -> Result<ExtensionUiResponse, LoomError> {
         let handle = self.show_ui(document).await?;
         self.wait_ui(&handle).await
+    }
+
+    fn authorize_ui_resource(&self) -> Result<(), LoomError> {
+        self.capabilities.require(UI_RESOURCE)?;
+        self.ensure_current()
+    }
+
+    /// Declares or replaces a sandboxed `ui://` resource. Fails closed when the
+    /// grant lacks `ui:resource`, the declaration is invalid or belongs to
+    /// another extension, the generation is stale, or the host does not
+    /// support the optional rich UI resource surface.
+    pub async fn declare_ui_resource(
+        &self,
+        declaration: crate::ui_descriptors::UiResourceDeclaration,
+    ) -> Result<(), LoomError> {
+        self.authorize_ui_resource()?;
+        if declaration.extension != self.extension_id.as_str() {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!(
+                    "ui resource declaration belongs to extension `{}`, not `{}`",
+                    declaration.extension, self.extension_id
+                ),
+            ));
+        }
+        crate::ui_descriptors::validate_ui_resource_declaration(&declaration)?;
+        let broker = self.ui_broker_required()?;
+        broker.declare_resource(declaration).await
+    }
+
+    /// Withdraws a previously declared resource by URI.
+    pub async fn withdraw_ui_resource(&self, uri: &str) -> Result<(), LoomError> {
+        self.authorize_ui_resource()?;
+        let broker = self.ui_broker_required()?;
+        broker.withdraw_resource(uri).await
     }
 
     /// Appends an entry to the session log. Fails closed when the extension

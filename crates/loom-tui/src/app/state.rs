@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, VecDeque};
 use loom_app_client::{
     ActiveTurn, CommandInfo, ContextUsage, ExtensionStateSnapshot, ExtensionStateStatus,
     ModelSummary, PendingInteraction, PendingInteractions, SessionCursor, SessionInfo,
-    SessionStatus, SessionUsageSummary, Snapshot,
+    SessionStatus, SessionUsageSummary, Snapshot, UiDescriptor, UiRenderDescriptor, UiRenderKind,
 };
 use loom_core::{ContentBlock, Message, Role};
 
@@ -36,6 +36,7 @@ use super::search::SearchResume;
 use super::selection::ClickState;
 use super::shell::TabBarState;
 use super::side_panel::SubagentSidePanel;
+use super::ui_descriptors::{normalize_ui_descriptors, normalize_ui_render_descriptors};
 
 /// Default terminal width before the first resize event.
 pub const DEFAULT_VIEWPORT_WIDTH: usize = 80;
@@ -63,6 +64,10 @@ pub struct AppState {
     pub context: Option<ContextUsage>,
     /// Latest replayable extension state entries, sorted by `(extension, key)`.
     pub extension_states: Vec<ExtensionStateSnapshot>,
+    /// Declarative UI descriptors keyed by `(extension, id)`.
+    pub ui_descriptors: BTreeMap<(String, String), UiDescriptor>,
+    /// Render descriptors keyed by `(extension, kind, custom_type)`.
+    pub ui_render_descriptors: BTreeMap<(String, UiRenderKind, String), UiRenderDescriptor>,
     /// Workspace root shown in the header.
     pub workspace: String,
     /// Scrollable transcript document.
@@ -164,14 +169,22 @@ impl AppState {
         let mut palette = SlashPalette::new();
         palette.set_commands(commands.clone());
         let running = snapshot.status == SessionStatus::Running;
+        let ui_descriptors = normalize_ui_descriptors(&snapshot.ui_descriptors);
+        let ui_render_descriptors =
+            normalize_ui_render_descriptors(&snapshot.ui_render_descriptors);
         let mut state = Self {
             session_id: snapshot.session_id.clone(),
             info: snapshot.info.clone(),
             usage: snapshot.usage.clone(),
             context: snapshot.info.context.clone(),
             extension_states: normalize_extension_states(&snapshot.extension_states),
+            ui_descriptors,
+            ui_render_descriptors: ui_render_descriptors.clone(),
             workspace,
-            transcript: Transcript::from_snapshot(snapshot),
+            transcript: Transcript::from_snapshot_with_render_descriptors(
+                snapshot,
+                ui_render_descriptors,
+            ),
             side_panel: None,
             composer: Composer::new(),
             palette,
@@ -597,6 +610,9 @@ mod tests {
             pending_interactions: Vec::new(),
             usage: None,
             extension_states: Vec::new(),
+            ui_descriptors: Vec::new(),
+            ui_render_descriptors: Vec::new(),
+            ui_resources: Vec::new(),
         };
         let mut state = AppState::from_snapshot(&snapshot, "/work".to_string());
         state.set_vim_settings(VimSettings::enabled(true));

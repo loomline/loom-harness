@@ -79,6 +79,20 @@ pub struct ServerCapabilities {
     /// can replay across restarts.
     #[serde(default)]
     pub durable_journal: bool,
+    /// UI descriptor capability slots the server supports (`status`, `widget`,
+    /// `header`, `footer`, `toast`, `render`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ui_descriptors: Vec<String>,
+    /// True when the server can handle rich sandboxed UI resources.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ui_rich_documents: bool,
+    /// True when the server accepts `ui://` resource declarations.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ui_resources: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

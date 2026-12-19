@@ -10,6 +10,8 @@ use ratatui::layout::{Position, Rect};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Clear, Paragraph, Widget};
 
+use loom_app_client::UiSlot;
+
 use crate::app::AppState;
 use crate::theme::Theme;
 
@@ -61,6 +63,11 @@ pub(crate) fn compose_inline_live(
 
     let composer_render = state.composer.render(state.composer_width(), theme);
     let composer_lines = composer_render.lines.len();
+    let header_line =
+        super::ui_descriptors::slot_line(state, UiSlot::Header, width as usize, theme);
+    let widget_line =
+        super::ui_descriptors::slot_line(state, UiSlot::Widget, width as usize, theme);
+    let descriptor_rows = u16::from(header_line.is_some()) + u16::from(widget_line.is_some());
     let has_attachments = !state.attachments.is_empty();
     let has_tab_bar = tab_bar_visible(state);
     let options = state.render_options();
@@ -92,9 +99,10 @@ pub(crate) fn compose_inline_live(
 
     let mut live_height = max_height;
     for _ in 0..4 {
-        let area = Rect::new(0, 0, width, live_height);
+        let content_top = descriptor_rows.min(live_height);
+        let body = Rect::new(0, content_top, width, live_height - content_top);
         let layout =
-            compute_layout_with_tab_bar(area, has_attachments, composer_lines, has_tab_bar);
+            compute_layout_with_tab_bar(body, has_attachments, composer_lines, has_tab_bar);
         let chrome = live_height.saturating_sub(layout.transcript.height);
         let mut wanted_transcript = total.max(side_total).min(max_height as usize) as u16;
         if palette_active {
@@ -116,7 +124,9 @@ pub(crate) fn compose_inline_live(
     }
 
     let area = Rect::new(0, 0, width, live_height);
-    let layout = compute_layout_with_tab_bar(area, has_attachments, composer_lines, has_tab_bar);
+    let content_top = descriptor_rows.min(live_height);
+    let body = Rect::new(0, content_top, width, live_height - content_top);
+    let layout = compute_layout_with_tab_bar(body, has_attachments, composer_lines, has_tab_bar);
     let (main_area, side_panel_area) =
         split_transcript(layout.transcript, state.side_panel.is_some());
     let mut rows = if main_area.height > 0 {
@@ -137,6 +147,22 @@ pub(crate) fn compose_inline_live(
 
     let mut buffer = Buffer::empty(area);
     Block::default().style(theme.base).render(area, &mut buffer);
+    let mut descriptor_top = 0u16;
+    if let Some(line) = header_line
+        && descriptor_top < live_height
+    {
+        Paragraph::new(vec![line])
+            .style(theme.base)
+            .render(Rect::new(0, descriptor_top, width, 1), &mut buffer);
+        descriptor_top += 1;
+    }
+    if let Some(line) = widget_line
+        && descriptor_top < live_height
+    {
+        Paragraph::new(vec![line])
+            .style(theme.base)
+            .render(Rect::new(0, descriptor_top, width, 1), &mut buffer);
+    }
     if let Some(rect) = layout.tab_bar
         && let Some(line) = tab_bar_line(state, rect.width as usize, theme)
     {

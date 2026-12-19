@@ -7,6 +7,7 @@ use loom_core::{
     PendingInteraction, PermissionBroker, PermissionRequest, UserInputBroker,
 };
 use loom_protocol::results::{CommandInfo, ExtensionInfo, ModelSummary};
+use loom_protocol::ui_descriptors::{UiDescriptor, UiRenderDescriptor, UiResourceDeclaration};
 use loom_protocol::{ContextUsage, ExtensionStateSnapshot, SessionInfo, SessionUsageSummary};
 use loom_session::SessionStore;
 
@@ -166,6 +167,29 @@ pub trait SessionBackend: Send {
     /// Drains extension state changes appended since the previous call so the
     /// runtime can emit replayable `extension_state` events in seq order.
     fn take_extension_state_updates(&mut self) -> Vec<ExtensionStateSnapshot> {
+        Vec::new()
+    }
+
+    /// Current declarative UI descriptors and structured render descriptors
+    /// for the active branch. Hosts that do not publish descriptors return
+    /// empty lists.
+    fn client_ui_state(&self) -> (Vec<UiDescriptor>, Vec<UiRenderDescriptor>) {
+        (Vec::new(), Vec::new())
+    }
+
+    /// Drains a full descriptor replacement when descriptor state changed.
+    /// The runtime validates, filters by client capabilities, stores the
+    /// replacement for snapshots, and emits a replayable `ui_descriptors`
+    /// event.
+    fn take_ui_descriptor_updates(
+        &mut self,
+    ) -> Option<(Vec<UiDescriptor>, Vec<UiRenderDescriptor>)> {
+        None
+    }
+
+    /// Declared optional `ui://` resources for the active session. Clients
+    /// without rich UI resource support receive only plain-text fallbacks.
+    fn ui_resources(&self) -> Vec<UiResourceDeclaration> {
         Vec::new()
     }
 

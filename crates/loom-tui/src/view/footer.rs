@@ -88,6 +88,9 @@ pub(crate) fn footer_left_spans(state: &AppState, theme: &Theme) -> Vec<Span<'st
         };
         push_segment(&mut spans, &label, style, theme);
     }
+    for (label, style) in super::ui_descriptors::footer_descriptor_segments(state, theme) {
+        push_segment(&mut spans, &label, style, theme);
+    }
     spans
 }
 

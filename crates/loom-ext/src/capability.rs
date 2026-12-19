@@ -35,6 +35,8 @@ pub const TEMPLATE_REGISTER: &str = "template:register";
 pub const SUBAGENT_REGISTER: &str = "subagent:register";
 /// Capability required to show, update, close, or wait on extension custom UI.
 pub const UI_REQUEST: &str = "ui:request";
+/// Capability required to declare optional sandboxed `ui://` UI resources.
+pub const UI_RESOURCE: &str = "ui:resource";
 /// Capability required to request host-admitted runtime input turns.
 pub const TURN_REQUEST: &str = "turn:request";
 /// Capability required to read session entries and projected messages.
@@ -75,6 +77,7 @@ pub const STANDARD_CAPABILITIES: &[&str] = &[
     TEMPLATE_REGISTER,
     SUBAGENT_REGISTER,
     UI_REQUEST,
+    UI_RESOURCE,
 ];
 
 fn capability_error(token: &str) -> LoomError {

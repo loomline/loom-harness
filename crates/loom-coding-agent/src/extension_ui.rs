@@ -22,6 +22,7 @@ use loom_ext::{
     ExtensionUiResponse, UiDocument,
 };
 use loom_protocol::ui::{ExtensionUiResponse as WireResponse, UiDocument as WireDocument};
+use loom_protocol::ui_descriptors::UiResourceDeclaration as WireResourceDeclaration;
 
 /// Shared slot holding the host broker for one session. `None` means no UI
 /// transport is attached (headless, direct session, or before the app-server
@@ -185,6 +186,23 @@ impl ExtExtensionUiBroker for SessionExtensionUiBroker {
         let result = host.wait(&host_handle).await;
         self.forget_handle(handle);
         from_wire_response(result?)
+    }
+
+    async fn declare_resource(
+        &self,
+        declaration: loom_ext::UiResourceDeclaration,
+    ) -> Result<(), LoomError> {
+        let host = self.host()?;
+        let value = serde_json::to_value(declaration)
+            .map_err(|error| conversion_error("resource declaration", error))?;
+        let wire: WireResourceDeclaration = serde_json::from_value(value)
+            .map_err(|error| conversion_error("resource declaration", error))?;
+        host.declare_ui_resource(wire).await
+    }
+
+    async fn withdraw_resource(&self, uri: &str) -> Result<(), LoomError> {
+        let host = self.host()?;
+        host.withdraw_ui_resource(uri).await
     }
 }
 

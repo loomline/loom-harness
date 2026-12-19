@@ -74,6 +74,7 @@ fn snapshot_reconstructs_cells_in_order() {
             is_error,
             duration_ms,
             truncated,
+            render_text: _,
         } => {
             assert_eq!(call_id, "c1");
             assert_eq!(name, "bash");
@@ -562,6 +563,7 @@ fn tool_end_without_start_and_error_fallbacks() {
             content: vec![],
             is_error: false,
             error: None,
+            structured_output: None,
         },
         true,
         Some(LoomError::new(ErrorKind::Upstream, "boom")),
@@ -579,6 +581,7 @@ fn tool_end_without_start_and_error_fallbacks() {
             is_error,
             duration_ms,
             truncated,
+            render_text: _,
         } => {
             assert_eq!(call_id, "c1");
             assert_eq!(name, "grep");
@@ -601,6 +604,7 @@ fn tool_end_without_start_and_error_fallbacks() {
             content: vec![],
             is_error: true,
             error: Some(LoomError::new(ErrorKind::ToolError, "denied")),
+            structured_output: None,
         },
         false,
         None,
@@ -625,6 +629,7 @@ fn tool_end_without_start_and_error_fallbacks() {
             content: vec![text_block("see"), media(MediaKind::Image, Some("plot.png")),],
             is_error: false,
             error: None,
+            structured_output: None,
         },
         false,
         None,
@@ -836,6 +841,7 @@ fn snapshot_and_live_event_sequence_render_equivalently() {
         content: vec![text_block("a.txt\nb.txt")],
         is_error: false,
         error: None,
+        structured_output: None,
     };
     let sn = snapshot(vec![
         user.clone(),

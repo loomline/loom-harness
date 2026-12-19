@@ -8,8 +8,9 @@ use uuid::Uuid;
 
 use crate::runtime::{
     ActiveTurnState, PauseRequest, PendingUserMessage, QueuedTurn, RuntimeShared, RuntimeState,
-    SessionRuntime, apply_context_info, emit_extension_state_updates_locked, messages_match,
-    notification_messages, projected_store_messages, reconcile_pending_user_messages,
+    SessionRuntime, apply_context_info, emit_extension_state_updates_locked,
+    emit_ui_descriptor_updates_locked, messages_match, notification_messages,
+    projected_store_messages, reconcile_pending_user_messages,
 };
 use crate::translate::Translator;
 
@@ -175,17 +176,18 @@ pub(crate) async fn handle_wake_signal(runtime: &Arc<SessionRuntime>) {
     }
     // Backend lock first: turn tasks and prompt paths acquire backend then
     // state, and state must never be held while waiting on the backend.
-    let (extension_updates, inputs) = {
+    let (extension_updates, ui_updates, inputs) = {
         let mut backend = runtime.backend.lock().await;
         if shared.is_closed() {
             return;
         }
         (
             backend.take_extension_state_updates(),
+            backend.take_ui_descriptor_updates(),
             backend.take_wake_inputs(),
         )
     };
-    if extension_updates.is_empty() && inputs.is_empty() {
+    if extension_updates.is_empty() && ui_updates.is_none() && inputs.is_empty() {
         return;
     }
     let mut state = shared.state.lock().await;
@@ -193,6 +195,13 @@ pub(crate) async fn handle_wake_signal(runtime: &Arc<SessionRuntime>) {
         return;
     }
     emit_extension_state_updates_locked(&shared, &mut state, extension_updates).await;
+    emit_ui_descriptor_updates_locked(
+        &shared,
+        &mut state,
+        runtime.extension_ui.as_ref(),
+        ui_updates,
+    )
+    .await;
     for input in inputs {
         if !input.reserved_slot {
             continue;
@@ -405,6 +414,7 @@ async fn run_turn_task(
     let mut info = backend.session_info();
     apply_context_info(&mut info, context_window, context_usage);
     let extension_updates = backend.take_extension_state_updates();
+    let ui_updates = backend.take_ui_descriptor_updates();
     let settled_reason = match &result {
         Ok(reason) => Some(reason.clone()),
         Err(_) => Some(AgentEndReason::Error),
@@ -420,6 +430,13 @@ async fn run_turn_task(
     {
         let mut state = shared.state.lock().await;
         emit_extension_state_updates_locked(&shared, &mut state, extension_updates).await;
+        emit_ui_descriptor_updates_locked(
+            &shared,
+            &mut state,
+            runtime.extension_ui.as_ref(),
+            ui_updates,
+        )
+        .await;
         if shared.is_deleted() || shared.is_deleting() {
             state.active = None;
             state.follow_ups.clear();
@@ -458,9 +475,17 @@ async fn run_turn_task(
         if idle {
             backend.notify_settled(settled_reason, settled_error).await;
             let updates = backend.take_extension_state_updates();
-            if !updates.is_empty() {
+            let ui_updates = backend.take_ui_descriptor_updates();
+            if !updates.is_empty() || ui_updates.is_some() {
                 let mut state = shared.state.lock().await;
                 emit_extension_state_updates_locked(&shared, &mut state, updates).await;
+                emit_ui_descriptor_updates_locked(
+                    &shared,
+                    &mut state,
+                    runtime.extension_ui.as_ref(),
+                    ui_updates,
+                )
+                .await;
             }
         }
     }
@@ -573,6 +598,7 @@ mod tests {
                 store,
                 wake_inputs: vec![WakeInput::new(AgentInput::text("wake steer"))],
             })),
+            extension_ui: None,
         });
         let steers = Arc::new(Mutex::new(Vec::new()));
         {
@@ -641,6 +667,7 @@ mod tests {
                 store,
                 wake_inputs: vec![WakeInput::entry_backed(AgentInput::text(framed))],
             })),
+            extension_ui: None,
         });
         let steers = Arc::new(Mutex::new(Vec::new()));
         {
@@ -694,6 +721,7 @@ mod tests {
                     WakeInput::new(AgentInput::text("unreserved wake")).with_reserved_slot(false),
                 ],
             })),
+            extension_ui: None,
         });
         let steers = Arc::new(Mutex::new(Vec::new()));
         {

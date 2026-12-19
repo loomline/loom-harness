@@ -1,5 +1,6 @@
 //! Transcript cell types and per-cell rendered-line caches.
 
+use loom_protocol::ui_descriptors::UiRenderKind;
 use ratatui::text::Line;
 use serde_json::Value;
 
@@ -66,6 +67,26 @@ pub enum CellKind {
         duration_ms: Option<u64>,
         /// Whether upstream output was truncated.
         truncated: bool,
+        /// Plain-text fallback supplied by a matching tool render descriptor.
+        render_text: Option<String>,
+    },
+    /// Extension message or entry rendered through a declarative render
+    /// descriptor, with the plain-text fallback always shown.
+    Rendered {
+        /// Extension that owns the render descriptor.
+        extension: String,
+        /// Descriptor kind used for the lookup key.
+        kind: UiRenderKind,
+        /// Extension-defined custom type.
+        custom_type: String,
+        /// Optional descriptor title.
+        title: Option<String>,
+        /// Optional descriptor label.
+        label: Option<String>,
+        /// Optional descriptor accent token.
+        accent: Option<String>,
+        /// Plain-text fallback body.
+        text: String,
     },
     /// Compaction summary message rendered under a dim header.
     CompactionSummary {

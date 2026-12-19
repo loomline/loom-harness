@@ -21,6 +21,9 @@ fn snapshot(
         pending_interactions,
         usage: None,
         extension_states: Vec::new(),
+        ui_descriptors: Vec::new(),
+        ui_render_descriptors: Vec::new(),
+        ui_resources: Vec::new(),
     }
 }
 

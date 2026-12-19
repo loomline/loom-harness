@@ -61,6 +61,17 @@ pub use loom_protocol::ui::{
     REASON_INVALID_UI_VALUES, UiDocument, UiListItem, UiNode, validate_ui_document,
     validate_ui_response, validate_ui_values,
 };
+pub use loom_protocol::ui_descriptors::{
+    ClientUiCapabilities, MAX_UI_CSP_ENTRIES, MAX_UI_CSP_ORIGIN_BYTES, MAX_UI_DESCRIPTOR_BYTES,
+    MAX_UI_DESCRIPTORS, MAX_UI_RENDER_DESCRIPTORS, MAX_UI_RESOURCE_MESSAGE_BYTES, MAX_UI_RESOURCES,
+    MAX_UI_STRUCTURED_CONTENT_BYTES, REASON_INVALID_UI_DESCRIPTOR, REASON_INVALID_UI_RESOURCE,
+    REASON_UI_UNSUPPORTED, UiCapabilitySlot, UiCspPolicy, UiDescriptor, UiDescriptorLevel,
+    UiDescriptorProgress, UiRenderDescriptor, UiRenderKind, UiResourceDeclaration, UiResourceError,
+    UiResourceMessage, UiResourcePermission, UiSlot, parse_client_ui_capabilities,
+    validate_ui_descriptor, validate_ui_descriptors, validate_ui_render_descriptor,
+    validate_ui_render_descriptors, validate_ui_resource_declaration, validate_ui_resource_message,
+    validate_ui_resources,
+};
 pub use loom_protocol::{DEFAULT_MAX_FRAME_BYTES, RpcError, error_codes, methods};
 
 pub use loom_core::{

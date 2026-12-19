@@ -54,6 +54,9 @@ pub fn snapshot_with(messages: Vec<SnapshotMessage>) -> Snapshot {
             cost_usd: Some(0.0123),
         }),
         extension_states: Vec::new(),
+        ui_descriptors: Vec::new(),
+        ui_render_descriptors: Vec::new(),
+        ui_resources: Vec::new(),
     }
 }
 

@@ -49,6 +49,7 @@ mod shell;
 mod side_panel;
 mod state;
 mod tree;
+mod ui_descriptors;
 mod update;
 
 pub use commands::INIT_PROMPT;

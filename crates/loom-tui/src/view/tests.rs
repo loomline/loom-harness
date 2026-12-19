@@ -38,6 +38,9 @@ fn test_state() -> AppState {
         pending_interactions: Vec::new(),
         usage: None,
         extension_states: Vec::new(),
+        ui_descriptors: Vec::new(),
+        ui_render_descriptors: Vec::new(),
+        ui_resources: Vec::new(),
     };
     AppState::from_snapshot(&snapshot, "/work".to_string())
 }
@@ -648,4 +651,54 @@ fn inline_live_renders_tab_bar_when_multiple_tabs_exist() {
     let live = compose_inline_live(&mut single, 0, false, 70, 10, &theme);
     let row = buffer_row_text(&live.buffer, 0, 70);
     assert!(!row.contains("main @ local"), "{row}");
+}
+
+#[test]
+fn inline_live_renders_header_and_widget_descriptors() {
+    use super::inline::compose_inline_live;
+    use loom_app_client::{UiDescriptor, UiDescriptorProgress, UiSlot};
+
+    let mut state = test_state();
+    state.set_ui_descriptors(
+        &[
+            UiDescriptor {
+                extension: "ext".to_string(),
+                id: "header".to_string(),
+                slot: UiSlot::Header,
+                text: "HEADER TEXT".to_string(),
+                title: None,
+                detail: None,
+                level: None,
+                progress: None,
+                custom_type: None,
+                ephemeral: false,
+            },
+            UiDescriptor {
+                extension: "ext".to_string(),
+                id: "widget".to_string(),
+                slot: UiSlot::Widget,
+                text: "WIDGET TEXT".to_string(),
+                title: Some("Widget".to_string()),
+                detail: None,
+                level: None,
+                progress: Some(UiDescriptorProgress {
+                    current: 2,
+                    total: Some(5),
+                }),
+                custom_type: None,
+                ephemeral: false,
+            },
+        ],
+        &[],
+    );
+    let theme = Theme::dark();
+    let live = compose_inline_live(&mut state, 0, false, 80, 8, &theme);
+    let header = buffer_row_text(&live.buffer, 0, 80);
+    let widget = buffer_row_text(&live.buffer, 1, 80);
+    assert!(header.contains("HEADER TEXT"), "{header}");
+    assert!(widget.contains("Widget: WIDGET TEXT 2/5"), "{widget}");
+
+    for (width, height) in [(10, 1), (4, 2), (0, 0)] {
+        let _ = compose_inline_live(&mut state, 0, false, width, height, &theme);
+    }
 }
