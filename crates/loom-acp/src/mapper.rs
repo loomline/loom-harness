@@ -1,0 +1,672 @@
+//! Maps loom app-server session events onto ACP session updates.
+
+use std::collections::HashMap;
+
+use loom_app_client::{AppClient, MessageDelta, SessionEvent, ToolUpdate};
+use loom_core::{
+    AgentEndReason, ContentBlock as CoreContentBlock, InteractionKind, InteractionResolution, Role,
+    StopReason, ToolResult,
+};
+use serde_json::json;
+
+use crate::backend::AcpEventSink;
+use crate::protocol::{
+    AcpEvent, AcpStopReason, PermissionToolCall, PlanEntry, PlanEntryPriority, PlanEntryStatus,
+    RequestPermissionParams, SessionUpdate, ToolCallContent, ToolCallStatus, ToolKind,
+};
+
+#[derive(Default)]
+struct StreamFlags {
+    text: bool,
+    thinking: bool,
+}
+
+/// Stateful per-prompt translator from app-server events to ACP updates and
+/// stop reasons.
+pub(crate) struct EventMapper {
+    target_turn: Option<String>,
+    seen_target_turn: bool,
+    turn_end_stop: Option<AcpStopReason>,
+    streams: HashMap<String, StreamFlags>,
+    last_plan: Option<String>,
+    client: Option<AppClient>,
+}
+
+impl EventMapper {
+    pub(crate) fn new(target_turn: Option<String>, client: Option<AppClient>) -> Self {
+        Self {
+            target_turn,
+            seen_target_turn: false,
+            turn_end_stop: None,
+            streams: HashMap::new(),
+            last_plan: None,
+            client,
+        }
+    }
+
+    /// Applies one session event and returns the stop reason when the target
+    /// turn reaches its terminal `AgentEnd`.
+    pub(crate) fn map_event(
+        &mut self,
+        event: SessionEvent,
+        events: &AcpEventSink,
+    ) -> Option<AcpStopReason> {
+        match event {
+            SessionEvent::TurnStart { turn_id, .. } => {
+                if self.turn_is_target(&turn_id) {
+                    self.seen_target_turn = true;
+                }
+                None
+            }
+            SessionEvent::TurnEnd {
+                turn_id,
+                stop_reason,
+                reason,
+                ..
+            } => {
+                if self.turn_is_target(&turn_id) {
+                    if self.target_turn.as_deref() == Some(turn_id.as_str()) {
+                        self.seen_target_turn = true;
+                    }
+                    if let Some(stop) = reason.as_ref().and_then(agent_end_reason_stop) {
+                        self.turn_end_stop = Some(stop);
+                    } else if let Some(stop) = stop_reason.as_ref().and_then(stop_reason_to_acp) {
+                        self.turn_end_stop = Some(stop);
+                    }
+                }
+                None
+            }
+            SessionEvent::AgentEnd { reason } => {
+                if self.target_turn.is_some() && !self.seen_target_turn {
+                    return None;
+                }
+                let stop = match reason {
+                    AgentEndReason::Cancelled => AcpStopReason::Cancelled,
+                    AgentEndReason::Error => AcpStopReason::Refusal,
+                    AgentEndReason::Completed | AgentEndReason::MaxTurns => {
+                        self.turn_end_stop.unwrap_or(AcpStopReason::EndTurn)
+                    }
+                };
+                Some(stop)
+            }
+            SessionEvent::MessageStart {
+                message_id, role, ..
+            } => {
+                if role == Role::Assistant {
+                    self.streams.entry(message_id).or_default();
+                }
+                None
+            }
+            SessionEvent::MessageDelta { message_id, delta } => {
+                match delta {
+                    MessageDelta::TextDelta { delta, .. } if !delta.is_empty() => {
+                        self.streams.entry(message_id).or_default().text = true;
+                        emit(events, SessionUpdate::message_chunk(delta));
+                    }
+                    MessageDelta::ThinkingDelta { delta, .. } if !delta.is_empty() => {
+                        self.streams.entry(message_id).or_default().thinking = true;
+                        emit(events, SessionUpdate::thought_chunk(delta));
+                    }
+                    _ => {}
+                }
+                None
+            }
+            SessionEvent::MessageEnd {
+                message_id,
+                message,
+                ..
+            } => {
+                let flags = self.streams.remove(&message_id).unwrap_or_default();
+                if message.role == Role::Assistant {
+                    if !flags.thinking {
+                        for block in &message.content {
+                            if let CoreContentBlock::Thinking { thinking, .. } = block
+                                && !thinking.is_empty()
+                            {
+                                emit(events, SessionUpdate::thought_chunk(thinking.clone()));
+                            }
+                        }
+                    }
+                    if !flags.text {
+                        for block in &message.content {
+                            if let CoreContentBlock::Text { text } = block
+                                && !text.is_empty()
+                            {
+                                emit(events, SessionUpdate::message_chunk(text.clone()));
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            SessionEvent::ToolStart {
+                tool_call_id,
+                tool_name,
+                arguments,
+            } => {
+                emit(
+                    events,
+                    SessionUpdate::tool_call(tool_call_id, tool_name, Some(arguments)),
+                );
+                None
+            }
+            SessionEvent::ToolUpdate {
+                tool_call_id,
+                update,
+                ..
+            } => {
+                let text = match update {
+                    ToolUpdate::StdoutDelta { delta } => delta,
+                    ToolUpdate::StderrDelta { delta } => delta,
+                    ToolUpdate::Progress { data } => format!("progress: {data}"),
+                };
+                if !text.is_empty() {
+                    emit(
+                        events,
+                        SessionUpdate::tool_call_update(
+                            tool_call_id,
+                            ToolCallStatus::InProgress,
+                            Some(vec![ToolCallContent::text(text)]),
+                            None,
+                        ),
+                    );
+                }
+                None
+            }
+            SessionEvent::ToolEnd {
+                tool_call_id,
+                tool_name,
+                result,
+                is_error,
+                error,
+                truncated,
+                ..
+            } => {
+                let ToolResult {
+                    content: blocks,
+                    structured_output,
+                    ..
+                } = result;
+                let mut content = Vec::new();
+                render_authored_blocks(&blocks, &mut content);
+                if content.is_empty() {
+                    if let Some(error) = &error {
+                        content.push(ToolCallContent::text(error.message.clone()));
+                    } else if is_error {
+                        content.push(ToolCallContent::text("tool failed"));
+                    }
+                }
+                let update = SessionUpdate::ToolCallUpdate {
+                    tool_call_id,
+                    status: Some(if is_error {
+                        ToolCallStatus::Failed
+                    } else {
+                        ToolCallStatus::Completed
+                    }),
+                    title: Some(tool_name),
+                    kind: Some(ToolKind::Other),
+                    content: (!content.is_empty()).then_some(content),
+                    raw_input: None,
+                    raw_output: Some(json!({
+                        "isError": is_error,
+                        "error": error,
+                        "truncated": truncated,
+                        "structuredOutput": structured_output,
+                    })),
+                };
+                emit(events, update);
+                None
+            }
+            SessionEvent::InteractionPending { interaction } => {
+                match interaction.kind {
+                    InteractionKind::ToolApproval {
+                        call_id,
+                        tool_name,
+                        arguments,
+                        reason,
+                    } => {
+                        let title = match reason {
+                            Some(reason) if !reason.is_empty() => {
+                                format!("{tool_name} ({reason})")
+                            }
+                            _ => tool_name,
+                        };
+                        events(AcpEvent::PermissionRequest {
+                            interaction_id: interaction.id,
+                            tool_call: PermissionToolCall::new(call_id, title, Some(arguments)),
+                            options: RequestPermissionParams::default_options(),
+                        });
+                    }
+                    InteractionKind::UserInput { .. } => {
+                        // ACP permission requests cannot carry free-form input;
+                        // deny fail-closed so the prompt does not stall.
+                        if let Some(client) = self.client.clone() {
+                            let interaction_id = interaction.id;
+                            tokio::spawn(async move {
+                                let _ = client
+                                    .interaction_resolve(
+                                        &interaction_id,
+                                        InteractionResolution::denied(Some(
+                                            "interactive user input is not supported over ACP"
+                                                .to_string(),
+                                        )),
+                                    )
+                                    .await;
+                            });
+                        }
+                    }
+                }
+                None
+            }
+            SessionEvent::StateChanged { info } => {
+                let current = if info.plan.active {
+                    info.plan.contents
+                } else {
+                    None
+                };
+                if current != self.last_plan {
+                    let entries = current.as_deref().map(plan_entries).unwrap_or_default();
+                    emit(events, SessionUpdate::Plan { entries });
+                    self.last_plan = current;
+                }
+                None
+            }
+            SessionEvent::AgentStart
+            | SessionEvent::InteractionResolved { .. }
+            | SessionEvent::RetryStart { .. }
+            | SessionEvent::RetryEnd { .. }
+            | SessionEvent::CompactionStart { .. }
+            | SessionEvent::CompactionEnd { .. }
+            | SessionEvent::Error { .. }
+            | SessionEvent::ExtensionState { .. }
+            | SessionEvent::UiDescriptors { .. } => None,
+        }
+    }
+
+    fn turn_is_target(&self, turn_id: &str) -> bool {
+        self.target_turn
+            .as_deref()
+            .is_none_or(|target| target == turn_id)
+    }
+}
+
+fn emit(events: &AcpEventSink, update: SessionUpdate) {
+    events(AcpEvent::Update(update));
+}
+
+fn stop_reason_to_acp(stop: &StopReason) -> Option<AcpStopReason> {
+    Some(match stop {
+        StopReason::EndTurn | StopReason::ToolUse | StopReason::StopSequence => {
+            AcpStopReason::EndTurn
+        }
+        StopReason::MaxTokens => AcpStopReason::MaxTokens,
+        StopReason::Cancelled => AcpStopReason::Cancelled,
+        StopReason::Error => AcpStopReason::Refusal,
+    })
+}
+
+fn agent_end_reason_stop(reason: &AgentEndReason) -> Option<AcpStopReason> {
+    match reason {
+        AgentEndReason::Cancelled => Some(AcpStopReason::Cancelled),
+        AgentEndReason::Error => Some(AcpStopReason::Refusal),
+        AgentEndReason::Completed | AgentEndReason::MaxTurns => None,
+    }
+}
+
+fn plan_entries(contents: &str) -> Vec<PlanEntry> {
+    contents
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| PlanEntry {
+            content: line.to_string(),
+            priority: PlanEntryPriority::Medium,
+            status: PlanEntryStatus::Pending,
+        })
+        .collect()
+}
+
+fn render_authored_blocks(blocks: &[CoreContentBlock], out: &mut Vec<ToolCallContent>) {
+    for block in blocks {
+        match block {
+            CoreContentBlock::Text { text } => {
+                if !text.is_empty() {
+                    out.push(ToolCallContent::text(text.clone()));
+                }
+            }
+            CoreContentBlock::Thinking { thinking, .. } => {
+                if !thinking.is_empty() {
+                    out.push(ToolCallContent::text(thinking.clone()));
+                }
+            }
+            CoreContentBlock::ToolCall {
+                id,
+                name,
+                arguments,
+            } => {
+                out.push(ToolCallContent::text(format!(
+                    "tool call {name} ({id}): {arguments}"
+                )));
+            }
+            CoreContentBlock::ToolResult { content, .. } => {
+                render_authored_blocks(content, out);
+            }
+            CoreContentBlock::Media { media_type, .. } => {
+                out.push(ToolCallContent::text(format!("[media: {media_type}]")));
+            }
+            CoreContentBlock::Hint { hint } => {
+                if !hint.is_empty() {
+                    out.push(ToolCallContent::text(hint.clone()));
+                }
+            }
+            CoreContentBlock::Custom { kind, data } => {
+                out.push(ToolCallContent::text(format!("{kind}: {data}")));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::json;
+
+    use super::*;
+
+    fn recorder() -> (AcpEventSink, Arc<Mutex<Vec<AcpEvent>>>) {
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let target = recorded.clone();
+        let sink: AcpEventSink = Arc::new(move |event| target.lock().unwrap().push(event));
+        (sink, recorded)
+    }
+
+    fn event(value: serde_json::Value) -> SessionEvent {
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn updates(recorded: &Arc<Mutex<Vec<AcpEvent>>>) -> Vec<SessionUpdate> {
+        recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                AcpEvent::Update(update) => Some(update.clone()),
+                AcpEvent::PermissionRequest { .. } => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn maps_deltas_tools_permissions_and_max_tokens_stop() {
+        let (sink, recorded) = recorder();
+        let mut mapper = EventMapper::new(Some("t1".to_string()), None);
+
+        let events = [
+            json!({"type": "turn_start", "turn_id": "t1", "index": 0}),
+            json!({"type": "message_start", "message_id": "m1", "role": "assistant", "turn_id": "t1"}),
+            json!({"type": "message_delta", "message_id": "m1", "delta": {"type": "thinking_delta", "index": 0, "delta": "plan"}}),
+            json!({"type": "message_delta", "message_id": "m1", "delta": {"type": "text_delta", "index": 1, "delta": "Hel"}}),
+            json!({"type": "message_delta", "message_id": "m1", "delta": {"type": "text_delta", "index": 1, "delta": "lo"}}),
+            json!({"type": "message_delta", "message_id": "m1", "delta": {"type": "thinking_signature_delta", "index": 0, "delta": "sig"}}),
+            json!({"type": "message_delta", "message_id": "m1", "delta": {"type": "tool_call_start", "index": 2, "id": "stream-call", "name": "ignored"}}),
+            json!({
+                "type": "message_end",
+                "message_id": "m1",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "plan"},
+                        {"type": "text", "text": "Hello"}
+                    ]
+                }
+            }),
+            json!({"type": "message_end", "message_id": "u1", "message": {"role": "user", "content": [{"type": "text", "text": "ignored"}]}}),
+            json!({"type": "tool_start", "tool_call_id": "call-1", "tool_name": "read_file", "arguments": {"path": "a.rs"}}),
+            json!({"type": "tool_update", "tool_call_id": "call-1", "tool_name": "read_file", "update": {"kind": "stdout_delta", "delta": "out\n"}}),
+            json!({
+                "type": "tool_end",
+                "tool_call_id": "call-1",
+                "tool_name": "read_file",
+                "result": {"content": [{"type": "text", "text": "done"}], "is_error": false},
+                "is_error": false
+            }),
+            json!({
+                "type": "interaction_pending",
+                "interaction": {
+                    "id": "int-1",
+                    "kind": {
+                        "type": "tool_approval",
+                        "call_id": "call-1",
+                        "tool_name": "shell",
+                        "arguments": {"cmd": "ls"}
+                    }
+                }
+            }),
+            json!({"type": "turn_end", "turn_id": "t1", "index": 0, "stop_reason": "max_tokens"}),
+            json!({"type": "agent_end", "reason": "completed"}),
+        ];
+        let mut stop = None;
+        for value in events {
+            stop = mapper.map_event(event(value), &sink);
+        }
+        assert_eq!(stop, Some(AcpStopReason::MaxTokens));
+
+        let updates = updates(&recorded);
+        assert_eq!(updates[0], SessionUpdate::thought_chunk("plan"));
+        assert_eq!(updates[1], SessionUpdate::message_chunk("Hel"));
+        assert_eq!(updates[2], SessionUpdate::message_chunk("lo"));
+        assert!(matches!(updates[3], SessionUpdate::ToolCall { .. }));
+        assert!(matches!(
+            &updates[4],
+            SessionUpdate::ToolCallUpdate {
+                status: Some(ToolCallStatus::InProgress),
+                ..
+            }
+        ));
+        assert!(matches!(
+            &updates[5],
+            SessionUpdate::ToolCallUpdate {
+                status: Some(ToolCallStatus::Completed),
+                content: Some(_),
+                ..
+            }
+        ));
+        assert_eq!(updates.len(), 6);
+
+        let events = recorded.lock().unwrap();
+        match events.last().unwrap() {
+            AcpEvent::PermissionRequest {
+                interaction_id,
+                tool_call,
+                options,
+            } => {
+                assert_eq!(interaction_id, "int-1");
+                assert_eq!(tool_call.tool_call_id, "call-1");
+                assert_eq!(tool_call.title, "shell");
+                assert_eq!(options.len(), 4);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn message_end_falls_back_when_no_deltas_were_streamed() {
+        let (sink, recorded) = recorder();
+        let mut mapper = EventMapper::new(None, None);
+        let event = event(json!({
+            "type": "message_end",
+            "message_id": "m1",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "why"},
+                    {"type": "text", "text": "answer"}
+                ]
+            }
+        }));
+        assert_eq!(mapper.map_event(event, &sink), None);
+        let updates = updates(&recorded);
+        assert_eq!(
+            updates,
+            vec![
+                SessionUpdate::thought_chunk("why"),
+                SessionUpdate::message_chunk("answer")
+            ]
+        );
+    }
+
+    #[test]
+    fn stop_reason_waits_for_target_turn_and_maps_cancel_error_completed() {
+        let (sink, _) = recorder();
+        let mut mapper = EventMapper::new(Some("t2".to_string()), None);
+        // Stale AgentEnd for a previous turn is ignored.
+        assert_eq!(
+            mapper.map_event(
+                event(json!({"type": "agent_end", "reason": "completed"})),
+                &sink
+            ),
+            None
+        );
+        assert_eq!(
+            mapper.map_event(
+                event(json!({"type": "turn_start", "turn_id": "t2", "index": 1})),
+                &sink
+            ),
+            None
+        );
+        assert_eq!(
+            mapper.map_event(
+                event(json!({"type": "turn_end", "turn_id": "t2", "index": 1, "stop_reason": "end_turn"})),
+                &sink
+            ),
+            None
+        );
+        assert_eq!(
+            mapper.map_event(
+                event(json!({"type": "agent_end", "reason": "completed"})),
+                &sink
+            ),
+            Some(AcpStopReason::EndTurn)
+        );
+
+        let mut mapper = EventMapper::new(Some("t3".to_string()), None);
+        mapper.map_event(
+            event(json!({"type": "turn_end", "turn_id": "t3", "index": 0, "reason": "cancelled"})),
+            &sink,
+        );
+        assert_eq!(
+            mapper.map_event(
+                event(json!({"type": "agent_end", "reason": "cancelled"})),
+                &sink
+            ),
+            Some(AcpStopReason::Cancelled)
+        );
+
+        let mut mapper = EventMapper::new(None, None);
+        assert_eq!(
+            mapper.map_event(
+                event(json!({"type": "agent_end", "reason": "error"})),
+                &sink
+            ),
+            Some(AcpStopReason::Refusal)
+        );
+        let mut mapper = EventMapper::new(None, None);
+        assert_eq!(
+            mapper.map_event(
+                event(json!({"type": "agent_end", "reason": "max_turns"})),
+                &sink
+            ),
+            Some(AcpStopReason::EndTurn)
+        );
+    }
+
+    #[test]
+    fn tool_end_errors_render_fallback_content_and_plan_changes_emit_once() {
+        let (sink, recorded) = recorder();
+        let mut mapper = EventMapper::new(None, None);
+        mapper.map_event(
+            event(json!({
+                "type": "tool_end",
+                "tool_call_id": "call-1",
+                "tool_name": "shell",
+                "result": {"content": [], "is_error": true},
+                "is_error": true,
+                "error": {"kind": "tool_error", "message": "denied"}
+            })),
+            &sink,
+        );
+        match &updates(&recorded)[0] {
+            SessionUpdate::ToolCallUpdate {
+                status: Some(ToolCallStatus::Failed),
+                content: Some(content),
+                raw_output: Some(raw),
+                ..
+            } => {
+                assert_eq!(content, &vec![ToolCallContent::text("denied")]);
+                assert_eq!(raw["isError"], true);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let (sink, recorded) = recorder();
+        let mut mapper = EventMapper::new(None, None);
+        mapper.map_event(
+            event(json!({
+                "type": "state_changed",
+                "info": {"plan": {"active": true, "contents": "step 1\n\nstep 2"}}
+            })),
+            &sink,
+        );
+        // Duplicate state does not emit duplicate plan updates.
+        mapper.map_event(
+            event(json!({
+                "type": "state_changed",
+                "info": {"plan": {"active": true, "contents": "step 1\n\nstep 2"}}
+            })),
+            &sink,
+        );
+        mapper.map_event(
+            event(json!({
+                "type": "state_changed",
+                "info": {"plan": {"active": false}}
+            })),
+            &sink,
+        );
+        assert_eq!(
+            updates(&recorded),
+            vec![
+                SessionUpdate::Plan {
+                    entries: vec![
+                        PlanEntry {
+                            content: "step 1".to_string(),
+                            priority: PlanEntryPriority::Medium,
+                            status: PlanEntryStatus::Pending,
+                        },
+                        PlanEntry {
+                            content: "step 2".to_string(),
+                            priority: PlanEntryPriority::Medium,
+                            status: PlanEntryStatus::Pending,
+                        },
+                    ]
+                },
+                SessionUpdate::Plan { entries: vec![] }
+            ]
+        );
+    }
+
+    #[test]
+    fn user_input_interaction_is_ignored_without_client() {
+        let (sink, recorded) = recorder();
+        let mut mapper = EventMapper::new(None, None);
+        let stop = mapper.map_event(
+            event(json!({
+                "type": "interaction_pending",
+                "interaction": {"id": "int-1", "kind": {"type": "user_input", "prompt": "name?"}}
+            })),
+            &sink,
+        );
+        assert_eq!(stop, None);
+        assert!(recorded.lock().unwrap().is_empty());
+    }
+}
