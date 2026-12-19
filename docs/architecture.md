@@ -39,27 +39,31 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
     tests/             agent_loop, context_pipeline, contract, v2_contract, middleware, toolkit, permission,
                        error_taxonomy, event_protocol, media_input, panic_isolation, retry_middleware,
                        streaming_json, tool_streaming, tool_validate, preflight_and_hooks
-  loom-layout/         WorkspaceLayout (explicit workspace root, state directory name, optional user config dir)
+  loom-layout/         WorkspaceLayout pure path data (workspace root, explicit state directory name,
+                       optional user config dir, derived resource/package/blob paths; no I/O or env access)
   loom-artifacts/      Artifact, BlobStore, OutputBudgetConfig/apply_output_budget, OutputBudgetMiddleware;
-                       file::FileBlobStore (`<state_dir>/blobs/<sha256>`)
+                       file::FileBlobStore (`<state_dir>/blobs/<sha256>` via `for_layout`/`for_dir`)
   loom-compaction/     CompactionHandler trait, CompactionMiddleware, token estimators, media token constants
   loom-structured/     run_structured<T> schema loop (final_answer tool + text fallback, 3 attempts)
-  loom-subagent/       SubagentRuntime bounded delegation, ChildSessionLauncher/ChildAgentRunner, contract types
+  loom-subagent/       SubagentRuntime bounded delegation, ChildSessionLauncher/ChildAgentRunner, contract types,
+                       extension-value definition adapter (extension.rs)
   loom-testing/        ScriptedProvider, MemorySessionStore, MemoryBlobStore, MockUiBroker fixtures + conformance tests
-  loom-ext/            Extension manifest/jobs/bus/cache/lifecycle/nested-tool/UI-descriptor contracts, generation registry,
-                       host/api, extension UI contracts/broker (ui.rs, ui_descriptors.rs)
+  loom-ext/            Extension manifest/jobs/bus/cache/lifecycle/nested-tool/UI-descriptor contracts, generic
+                       ExtensionValue registrations, generation registry, host/api, extension UI contracts/broker
+                       (ui.rs, ui_descriptors.rs)
   loom-packages/       Package sources, PackageManager, content-addressed lockfile (digests/dependencies/rollback/local links/provenance),
-                       static inspect, consent
+                       static inspect, optional PackageValidator delegation, consent
   loom-script/         Lua extension layer on loom-ext: per-generation actor VM with reentrant nested-tool bridge,
                        hooks/middleware/tools/ecosystem APIs, context UI bridge (ui.rs), behind `scripting`
   loom-ext-rpc/        Optional out-of-process JSON-RPC 2.0 extension host (language/fault isolation, not a sandbox)
   loom-acp/            Separate ACP adapter (wire/codec, server, AppClientBackend, CLI wrapper)
   loom-embed/          Rust embedding facade (EmbeddingBuilder, EmbeddedSession, app-server composition)
   loom-protocol/       Wire-only JSON-RPC 2.0 app-server protocol (envelope, LF codec, 34 methods, error codes,
-                       params/results, SessionEvent, extension UI/descriptors/resources, schema module, initialize protocol_version/api_version)
-  loom-app-server/     App-server host library (dispatch, runtime snapshots, durable journal, event translation,
-                       broker bridge, extension UI broker, attachments, commands/extensions, bounded workspace file search,
-                       handlers/control.rs, search.rs)
+                       params/results, SessionEvent, optional SessionInfo plan/metadata, extension UI/descriptors/resources,
+                       schema module, initialize protocol_version/api_version)
+  loom-app-server/     App-server host library (MethodHandler registry and capability negotiation/filtering, dispatch,
+                       runtime snapshots, durable journal, event translation, broker bridge, extension UI broker, attachments,
+                       commands/extensions, bounded workspace file search, handlers/control.rs, search.rs)
   loom-app-client/     App-server protocol client: typed methods, event stream, extension UI events/resolve, session cursor,
                        pending interactions, attachment upload (client.rs, events.rs, cursor.rs, interactions.rs, error.rs)
   loom-tui/            Coding-agent terminal frontend: terminal engine/drawing, input and keymap, theme, width/wrapping,
@@ -111,6 +115,18 @@ frontends.
   It owns the loop, provider/tool/message/event contracts, hooks, middleware,
   permissions, interactions, retry, toolkit, streaming JSON parsing, and error
   taxonomy. Every capability crate depends on it, never the reverse.
+- Workspace path derivation lives in `loom-layout::WorkspaceLayout`, which is
+  pure data with no filesystem or environment access: `new(workspace_root)`
+  defaults the state directory to `.loom`, `with_config_dir` adds the user
+  resource root, `with_state_dir_name` overrides `.loom`, and methods derive
+  state/user blob, package, extension, skill, prompt, and theme paths. Harness
+  crates accept a layout instead of re-deriving paths:
+  `ResourceLoader::load(&WorkspaceLayout, project_trusted)` and
+  `load_resources`, `FileBlobStore::for_layout`,
+  `loom_script::ExtensionOptions::{with_layout, with_script_dirs}`,
+  `ExtensionHost::load_with_layout`/`extension_dirs`, `loom_packages` roots,
+  and coding-agent `config::workspace_layout`/
+  `workspace_layout_with_config_dir` plus `SessionServices::layout()`.
 - The loop hard-codes no storage, filesystem, or UI: it runs on an injected
   streaming `ModelProvider`, the tool list/toolkit, hooks, middleware,
   permission policy/broker, and steering.
@@ -152,6 +168,11 @@ frontends.
 - `Tool` stays object-safe. `ToolSpec.timeout` is `Option` with no global
   default; `execution_mode` defaults to `parallel`. `is_read_only` defaults
   false and `is_concurrency_safe` defaults true. `tool_search` is sequential.
+  `ToolAnnotations` (`read_only_hint`, `destructive_hint`, `idempotent_hint`,
+  `open_world_hint`, `file_edit_hint`, `shell_command_arg`) are advisory hints
+  for hosts, policy, and UI; providers never see them and enforcement remains
+  in the permission layer. `ToolSpec`/`Tool` carry annotations, and preflight
+  copies the resolved tool's annotations into `PermissionRequest`.
 - `Hook::after_tool_call(&ToolCallContext, &mut ToolResult)` runs only when the
   tool body returned a result and can rewrite it; preflight failures, permission
   denials, timeouts, cancellations, and panics skip it. Tool calls in a model
@@ -223,6 +244,19 @@ frontends.
   broker (or a broker returning `Ask`/failing) is denied. The coding agent's
   `permission_mode` config defaults to `bypass` when omitted; configured values
   must be builtin modes.
+- Permission evaluation is annotation-driven: `PermissionRequest` carries the
+  tool's `ToolAnnotations`. Command rules, dangerous-command checks, and the
+  coding-agent always-allow rule read the command key from
+  `annotations.shell_command_arg` (falling back to `"command"`); accept-edits
+  auto-allows only tools with `file_edit_hint`; read-only fallback and the
+  plan-mode overlay honor `read_only_hint`; plan mode allows edits under
+  `.loom/plans` through `file_edit_hint` plus the `path` argument and keeps an
+  explicit `Ask` for `exit_plan_mode` while planning. Always-allow scopes a
+  path glob only for `file_edit_hint` tools with a `path` argument and
+  otherwise falls back to a tool-name rule, so custom annotated tools do not
+  need hardcoded names. Pending `InteractionKind::ToolApproval` interactions
+  carry the same annotations (omitted on the wire when default) through
+  brokers so remembered approvals can apply the same scoping.
 - The JSONL session log is the source of truth. Schema v2 entries migrate v1
   `System` messages to `PromptSnapshot` at load; projection is System-free;
   compaction only changes the model-visible chain, using inclusive
@@ -291,7 +325,12 @@ frontends.
   config load, bare model provider ownership and dynamic tool names resolve at
   session/spawn time, registry precedence is built-in < extension < config
   (extension definitions register through the `subagent:register` capability /
-  Lua `loom.register_subagent`), and definitions are pinned into child
+  Lua `loom.register_subagent`, backed by `loom_subagent::extension` on the
+  generic `loom-ext` extension-value channel: `SUBAGENT_DEFINITION_KIND =
+  "subagent"`, `encode_subagent_definition`/`decode_subagent_definition`,
+  `register_subagent`, and `subagent_definitions`, preserving capability
+  checks, stale-generation errors, validation, and last-wins by name), and
+  definitions are pinned into child
   `Custom("subagent")` metadata (`"record":"child_metadata"`, legacy untagged
   entries readable) for cold resume. `SubagentRuntime` also carries the
   optional shared `RolloutBudget` (`limit_tokens`, `enforce_limit`, reminder
@@ -334,16 +373,26 @@ frontends.
   foreground child reports reach a busy parent only at its next turn boundary.
 - Runtime extensions are defined by `loom-ext`: `manifest.toml` with `name`,
   `version`, optional `api_version` range, `entry` (default `main.lua`),
-  optional `runtime` (for example `lua`), `requires`, `sha256`, `description`,
-  `skills`, `prompts`, and optional
+  optional `runtime` (validated identifier, for example `lua`), `requires`,
+  `sha256`, `description`, `skills`, `prompts`, and optional
   `config_schema` (JSON Schema draft 2020-12);
   `EXTENSION_API_VERSION = 1`. Capability tokens are `session:write`,
   `session:read`, `state:write`, `turn:request`, `model:call`,
-  `event:subscribe`, `tool:register`, `command:register`, `provider:register`,
-  `hook:register`, `middleware:register`, `resource:register`, `skill:register`,
-  `template:register`, `subagent:register`, `ui:request`; host compatibility kinds are added as
-  `mode:*`, `skill:*`, `feature:*`, `tool:*` requirements. Missing requirements fail
-  closed at load; unauthorized API calls return `Permission` errors. The host
+  `event:subscribe`, `event:publish`, `session:control`, `cache:read`,
+  `cache:write`, `tool:register`, `tool:execute`, `command:register`,
+  `provider:register`, `hook:register`, `middleware:register`,
+  `resource:register`, `skill:register`, `template:register`,
+  `subagent:register`, `ui:request`, and `ui:resource`; host compatibility
+  kinds are added as `mode:*`, `skill:*`, `feature:*`, `tool:*` requirements.
+  Capability tokens are authorization, consent, and attribution records, not a
+  confinement boundary; in-process extensions run as trusted code with host
+  privileges. Missing requirements fail closed at load; unauthorized API calls
+  return `Permission` errors. `ExtensionApi::register_extension_value` stores
+  opaque host-defined values (`ExtensionValue { kind, name, value }`) with
+  capability and generation checks and last-wins replacement per
+  `(kind, name)`; `ExtensionSnapshot::extension_values` and
+  `extension_values_of_kind` expose the active snapshot (the subagent adapter
+  uses kind `subagent`). The host
   publishes immutable generations (`ExtensionHost::current/generation`), and
   callbacks carrying a stale generation fail with `stale extension generation`.
   Extension config comes from layered `[extensions.<name>]` (project layer only
@@ -366,7 +415,12 @@ frontends.
   `request_context` provenance, typed tool metadata (`execution_mode`,
   `timeout_ms`, `read_only`, `scope`), and tool-less auxiliary `loom.model.complete`
   jobs with cancellation, generation/session/branch binding, session usage and
-  rollout-budget accounting, and `model_complete` events. Main/child agents get
+  rollout-budget accounting, and `model_complete` events. `ExecutionScope`
+  carries generic `host` key/value metadata (`host_value`/`host_str`/
+  `host_bool`/`insert_host`/`with_host`); the coding agent supplies
+  `permission_mode` and `plan_mode`, and host-specific admission refusals use
+  `InputRefusal::Host { code, message }` (plan admission uses
+  `code: "plan_mode"`). Main/child agents get
   scoped extension adapters (main-scope tools hidden from children; child usage
   attributable). `extensions/loom-goal/` is the bundled default-enabled goal
   plugin (state machine, verifier, continuation, budget, blocker audit, `/goal`
@@ -374,12 +428,15 @@ frontends.
 - Lua scripts run in `loom-script` (`mlua`) behind the `scripting` cargo
   feature: each generation owns one actor OS thread with a `!Send` Lua state
   and local task set, communicating over JSON actor messages; scripts are
-  trusted code (no sandbox). WASM runtimes are deferred. Extension directories
-  are `<config_dir>/extensions`, then `<workspace>/<state_dir>/extensions`
-  (coding-agent: `.loom`) only when `trust_project` (sorted; symlinks
-  rejected), plus installed package directories. `ExtensionHost` takes an
-  explicit `WorkspaceLayout` (`load_with_layout`); it never synthesizes a
-  default state directory name. Loose top-level `*.lua` files are user-trusted synthesized
+  trusted code with host privileges (capability tokens are not a sandbox).
+  WASM runtimes are deferred. Extension directories are derived by
+  `extension_dirs(layout, workspace_trusted)`: `<config_dir>/extensions`, then
+  `<workspace>/<state_dir>/extensions` (coding-agent: `.loom`) only when
+  `trust_project` (sorted; symlinks rejected), plus installed package
+  directories. `ExtensionHost` takes an explicit `WorkspaceLayout`
+  (`load_with_layout`) and never synthesizes a default state directory name;
+  `ExtensionOptions` can replace script roots with `script_dirs`. Loose
+  top-level `*.lua` files are user-trusted synthesized
   extensions. Reload fingerprints
   regular files, runs `session_shutdown(reload)` on the old generation, builds,
   validates and publishes the new generation (load-time registrations and
@@ -392,8 +449,19 @@ frontends.
   events include `transform_input`,
   `transform_context`, `convert_to_llm`, `before_provider_request`,
   `after_provider_response`, `before_tool_call`, `after_tool_call`,
-  `on_system_prompt`, `session_start`, `session_shutdown`, and agent/turn/model/
-  tool lifecycle notifications.
+  `on_system_prompt`, `model_select`, `thinking_select`, `provider_headers`,
+  `resource_discovery`, `request_context`, `session_before_switch`,
+  `session_before_fork`, `session_before_tree`, `agent_settled`,
+  `session_start`, `session_shutdown`, and agent/turn/model/tool lifecycle
+  notifications. Model/thinking selection hooks can replace or reject
+  selection, `provider_headers` contributes request headers, `resource_discovery`
+  contributes skills/prompts/themes, `request_context` injects request-only
+  untrusted context, and session-mutation hooks veto fail-closed. The Lua
+  surface also exposes `loom.append_content`/`ctx.append_content`,
+  `loom.models.list/get/providers`, session name/label/bookmark/generic
+  metadata helpers, and flattened scope fields plus host metadata;
+  `stubs/loom.lua` and `docs/lua-api.md` are kept in sync with registration
+  tables by `crates/loom-script/tests/lua_surface_drift.rs`.
 - Packages live in `loom-packages`: sources are local directories, git
   repositories, sha256-verified `.tar.gz` archives (direct or via a static JSON
   registry index), and `[packages].registry` points at an HTTP(S) URL or a
@@ -418,7 +486,16 @@ frontends.
   modifies permission rules. Discovery validates installed manifests
   (api version, requirements, entry containment, sha256) before admitting
   bundled resources and selects one active version per package (lockfile
-  version, else highest semantic version). Archive extraction bounds expanded
+  version, else highest semantic version). `loom-packages` stays
+  language-agnostic: manifest `runtime` is a validated identifier, and an
+  optional injected `PackageValidator` receives the validated manifest and
+  package directory for runtime-specific entry checks
+  (`loom_script::LuaPackageValidator` checks Lua syntax without execution,
+  skips packages declaring another runtime, and treats an absent runtime as
+  `lua`). Capability validation, consent, static inspection, lockfile digests,
+  and provenance metadata are trust decisions and attribution records, not a
+  sandbox or OS-level confinement; installed extension code runs with host
+  privileges. Archive extraction bounds expanded
   entries (10,000 raw entries including GNU/PAX extension headers, 64 MiB
   payload bytes, and a decompressed stream cap covering headers/padding); local
   sources whose canonical path contains the staging destination (for example
@@ -442,8 +519,16 @@ frontends.
   wiring, compaction middleware, and other default surface) are exposed through
   a built-in extension layer backed by `loom-ext` (`builtin:*` names, source
   `"builtin"`); the base tools are read/write/edit/bash/glob/grep. Merged with
-  Lua/package registrations, later same-name tools/commands/providers replace
-  built-ins deterministically, built-in hooks run before Lua hooks, built-in
+  Lua/package/MCP registrations, later same-name tools/commands/providers
+  replace replaceable built-ins deterministically; external tools whose names
+  map to a non-replaceable built-in policy entry (for example
+  `tool:respond_to_coordinator`) are rejected or hidden through
+  `builtin_policy::allows_external_registration`, and built-in UI entries are
+  non-replaceable/non-disableable in the same policy table. Built-in tools
+  declare `ToolAnnotations` (read-only tools, file-edit tools, and `bash`'s
+  `shell_command_arg = "command"`) consumed by the annotation-driven
+  permission policy for built-in and custom tools alike. Built-in hooks run
+  before Lua hooks, built-in
   middlewares keep the established order ahead of Lua middlewares, and resource
   precedence is disk < package-bundled < extension-registered. The library
   runtime modules are embeddable; frontend modules under `frontend/` (`tui`,
@@ -576,7 +661,8 @@ frontends.
   `loom-protocol` depends only on `loom-core` contracts (+ serde/thiserror and
   optional tokio `io`); `loom-app-server` depends on core/protocol/session, not
   on the coding agent.
-- App-server has 34 request methods, including control (`model/list`,
+- App-server serves the 34 protocol request methods through a connection
+  `MethodHandler` registry (`handlers/registry.rs`), including control (`model/list`,
   `session/list`, `session/set_model`, `session/set_permission_mode`,
   `session/set_thinking`, `session/fork`, `session/tree`,
   `session/history`, `session/switch_leaf`, `session/plan`, `session/set_name`,
@@ -584,20 +670,38 @@ frontends.
   `command/run`), extensions
   (`extension/list`, `extension/reload`), workspace file search
   (`files/search`, `files/search/cancel`), and extension UI resolution
-  (`extension/ui/resolve`). Control and command/extension
+  (`extension/ui/resolve`). Built-in handlers are registered first and merged
+  with host handlers from `ServerConfig::with_method`; a custom handler with a
+  built-in name replaces the built-in, and handlers return
+  `MethodOutcome::Result(Value)` or `MethodOutcome::Responded` after streaming
+  their own response and notifications. Control and command/extension
   mutations go through default `SessionBackend` hooks and require an idle
   session; `command/list`/`extension/list` are read-only and load on demand.
   `command/list` kinds are `extension`, `skill`, `template`, `builtin`;
   `command/run` returns text output; `extension/list` returns the generation
   and extension metadata/errors; `extension/reload` reports `reloaded`.
-  `initialize` advertises `protocol_version` (1), `api_version`
-  (`loom_protocol::EXTENSION_API_VERSION`, 1) in its result, `capabilities.methods`
-  (all 34 methods), `durable_journal`, and optional `workspace`
-  (`WorkspaceInfo { root, name? }`, set via `ServerConfig::with_workspace`;
-  coding-agent `app_server_components` reports the workspace path and
-  directory basename, and unset servers omit the field). Snapshots carry `info: SessionInfo`
-  (name, model, permission mode, thinking level, plan state, context usage)
-  and `messages: Vec<SnapshotMessage { entry_id?, message }>` capped to the
+  `ServerConfig::with_capabilities(BackendCapabilities)` (defaults enable every
+  capability and all four media kinds; `BackendRequest.capabilities` passes the
+  connection capabilities to backend factories) selects advertised capabilities
+  and dispatchable methods: `supports_method` gates plan, commands, extensions,
+  files search, and attachments/artifact methods, dispatch rejects disabled or
+  unknown methods with `-32601`, and `initialize` advertises
+  `protocol_version` (1), `api_version`
+  (`loom_protocol::EXTENSION_API_VERSION`, 1), `capabilities` (attachments,
+  streaming flags, media, steering, compaction/retry event flags, `methods` as
+  `advertised_methods()`: registered built-ins in `methods::ALL` order plus
+  sorted custom names filtered by capabilities, `durable_journal` only when
+  enabled and a journal directory is configured, `ui_descriptors` slots when
+  enabled, and `ui_rich_documents`/`ui_resources` gated by `ui_descriptors`),
+  and optional `workspace` (`WorkspaceInfo { root, name? }`, set via
+  `ServerConfig::with_workspace`; coding-agent `app_server_components` reports
+  the workspace path and directory basename, and unset servers omit the field).
+  Snapshots carry `info: SessionInfo` (`#[non_exhaustive]`, every field
+  optional: name, model, permission mode, thinking level, optional `plan:
+  SessionPlanState { active, contents? }`, optional context usage, and
+  `metadata: BTreeMap<String, Value>` host-defined values; absent or empty
+  fields are omitted) and `messages: Vec<SnapshotMessage { entry_id?, message
+  }>` capped to the
   newest `SNAPSHOT_MESSAGE_LIMIT` (200) persisted projected messages plus
   pending synthesized messages without `entry_id`, `history_cursor` naming the
   oldest included persisted message when older ones exist, plus
@@ -1006,9 +1110,18 @@ frontends.
   reload/disable/fork, and recover abandoned starts on resume.
 - Tool ecosystem (`loom-core`, `loom-script`, `loom-coding-agent`):
   `ToolExposure`/`ToolAnnotations`/namespace/default_active metadata stays out
-  of `ToolDefinition`; `ToolLoadout` + `Hook::tool_loadout` compute per-turn
+  of `ToolDefinition`; `ToolAnnotations` fields (`read_only_hint`,
+  `destructive_hint`, `idempotent_hint`, `open_world_hint`, `file_edit_hint`,
+  `shell_command_arg`) travel from `ToolSpec`/`Tool` into `PermissionRequest`,
+  approval interactions, permission rules, accept-edits/read-only fallbacks,
+  dangerous-command extraction, and coding-agent plan/always-allow decisions as
+  advisory hints enforced by the permission layer (providers never see them).
+  `ToolLoadout` + `Hook::tool_loadout` compute per-turn
   active/user-visible tools while host ceilings only narrow; `ToolOrigin` is
-  host-stamped (`builtin`, `extension:*`, `package:*`, `mcp:*`); `tool_search`
+  host-stamped (`builtin`, `extension:*`, `package:*`, `mcp:*`);
+  `builtin_policy::allows_external_registration` blocks external tools from
+  replacing or hiding non-replaceable built-ins while replaceable built-ins
+  keep deterministic override behavior; `tool_search`
   activates groups/namespaces/deferred tools; typed tool hooks revalidate
   rewrites and support block/replace; `ToolResult.structured_output` is exposed
   separately; nested `ctx.execute_tool` uses bounded depth/records, unique call
@@ -1030,17 +1143,24 @@ frontends.
   summarizer, auth stores, config dir, clock, model catalog, resource loader,
   and event sink.
 - Packaging and embedding: package manifests validate statically (including
-  config schema, resources, and subagent files) and `loom-packages` stays
-  language-agnostic by delegating entry validation to an optional injected
-  `PackageValidator` (`loom-script::LuaPackageValidator` checks Lua entry syntax
-  without execution when `runtime` is absent or `lua`);
+  optional `runtime` identifier, config schema, resources, and subagent files)
+  and `loom-packages` stays language-agnostic by delegating entry validation to
+  an optional injected `PackageValidator` (`loom-script::LuaPackageValidator`
+  checks Lua entry syntax without execution when `runtime` is absent or `lua`
+  and skips packages declaring another runtime);
   lockfiles pin deterministic tree digests and declarative dependencies, retain
   previous generations for rollback, support developer-mode local links, and
   treat provenance/attestations as digest-bound metadata only (never granting
-  capabilities or bypassing consent); `loom-embed` builds sessions and
+  capabilities or bypassing consent); capability tokens, static validation,
+  consent, and provenance are trust decisions and attribution records, not a
+  sandbox or OS-level confinement, and loaded extension code runs with host
+  privileges. `loom-embed` builds sessions and
   app-server hosts from injected services without owning contracts; `loom-ext-rpc`
-  and `loom-acp` are separate optional boundaries (not internal protocols or
-  security sandboxes).
+  is a capability-negotiated subset over a same-user subprocess (proxied tools
+  and commands, one-way event notifications, hooks reserved/rejected) with
+  language/fault isolation, not semantic parity or a security sandbox;
+  `loom-acp` is a separate adapter boundary. Neither is an internal protocol or
+  security sandbox.
 
 ## Configuration
 
@@ -1117,11 +1237,19 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
 - Dangerous-command heuristic unwraps `nohup`, `exec`, `setsid`, `time`,
   `timeout`, and `eval` (including wrapped process substitution) and resolves
   `.`/`..` segments lexically before comparing rm/chmod targets to root, home,
-  and system directories. The permission glob matcher uses an iterative NFA so
-  long inputs cannot overflow the stack.
+  and system directories. Command extraction reads the key declared by
+  `ToolAnnotations.shell_command_arg` when present, else `"command"`, so
+  custom shell tools participate through annotations. The permission glob
+  matcher uses an iterative NFA so long inputs cannot overflow the stack.
 - Permission fail-closed: an `Ask` with no broker, a broker failure/disconnect,
   or a broker returning `Ask` denies the call; coding-agent default
-  `permission_mode` is `bypass` when omitted. The dangerous-command heuristic
+  `permission_mode` is `bypass` when omitted. Policy evaluation is
+  annotation-driven: command rules and dangerous-command checks use
+  `shell_command_arg` (fallback `"command"`), accept-edits auto-allows only
+  `file_edit_hint`, read-only fallback/plan overlay honor `read_only_hint`, and
+  always-allow scopes command/path globs from annotations (path only for
+  `file_edit_hint` with a `path` argument, otherwise tool-name-only) instead of
+  hardcoded tool names. The dangerous-command heuristic
   is advisory only, not a security boundary, and escalates allow/read-only
   rules to Ask/Deny (explicit deny wins; bypass skips it). `trust_project`,
   `permission_mode`, `[ui]` (`theme`, `mode`, `notifications`, `keymap`, `vim`,
@@ -1134,15 +1262,19 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
 - Plan mode is a restriction overlay on the base policy: explicit user rules
   (including deny/ask) still apply, base mode fallback decisions do not
   override plan-mode restrictions, and `exit_plan_mode` asks while active and
-  rejects when plan mode is inactive. Plan mode writes are restricted by
-  lexical path checks to `.loom/plans`; resuming starts outside plan mode
-  though an existing plan still appears in the system prompt.
+  rejects when plan mode is inactive. The overlay uses `read_only_hint` and
+  `file_edit_hint` so custom annotated tools follow the same rules without
+  hardcoded names: plan mode writes are restricted by lexical path checks to
+  `.loom/plans`; resuming starts outside plan mode though an existing plan
+  still appears in the system prompt.
 - Extension capability requirements fail closed at load (`missing requirement:
   <token>`), and call-time API authorization returns `Permission` for a
   missing capability; manifests must declare the matching tokens for the APIs
-  they use. Resource and extension discovery reject symbolic links and
-  fingerprint walks never follow them. Loose top-level Lua scripts are
-  user-trusted with all host capabilities.
+  they use. Capability tokens are authorization, consent, and attribution
+  records, not a sandbox or OS-level confinement: in-process extensions are
+  trusted code that runs with host privileges. Resource and extension
+  discovery reject symbolic links and fingerprint walks never follow them.
+  Loose top-level Lua scripts are user-trusted with all host capabilities.
 - Extension generations: the new generation is published before scripts
   execute, so load-time registrations and `append_entry` succeed; any callback
   or registration holding a stale generation fails with
@@ -1156,7 +1288,13 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   add capabilities fail closed unless consent approves exactly the added
   tokens. CLI `--approve-added-capabilities` accepts only an exact comma list;
   package management never edits permission rules. Installed package manifests
-  are validated (`name`, `version`, relative paths with no escapes, sha256 hex).
+  are validated (`name`, `version`, relative paths with no escapes, sha256 hex,
+  optional `runtime` identifier); runtime-specific entry validation is
+  delegated to an optional injected `PackageValidator` and `LuaPackageValidator`
+  performs syntax-only checks for Lua. Consent, static validation, and
+  provenance metadata are trust decisions and attribution records, not a
+  sandbox or OS-level confinement; loaded package code runs with host
+  privileges.
 - `CompactionMiddleware` retries overflow only when the first downstream event
   is an error; it never retries after any content was emitted.
   `RetryMiddleware` sees leading `CompactionStart`/`CompactionEnd` metadata
@@ -1286,12 +1424,29 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   OpenAI Chat maps `response_schema` to `response_format`; OpenAI Responses maps
   it to `text.format`; neither OpenAI kind consumes `prompt_cache`.
   `ModelParams.extra` is merged last and wins over mapped fields.
-- Built-in extension overrides: Lua/package registrations with the same name
-  replace built-in tools/commands/providers deterministically; built-in hooks
+- Built-in extension overrides: Lua/package/MCP registrations with the same
+  name replace replaceable built-in tools/commands/providers deterministically,
+  while external tools whose name maps to a non-replaceable built-in policy
+  entry (`tool:respond_to_coordinator`) are rejected or hidden through
+  `builtin_policy::allows_external_registration`; non-replaceable/non-disableable
+  entries in the same policy table include built-in UI. Built-in hooks
   and middlewares run in the established order before Lua hooks/middlewares;
   rebuilding an agent or reloading creates fresh built-in state so PlanMode
   state/resources/session transitions do not go stale across new_session,
   reload, or model switches.
+- Workspace paths: harness crates derive state/user paths through
+  `WorkspaceLayout`; do not re-derive `<workspace>/.loom` or `<config_dir>`
+  paths in individual crates. `WorkspaceLayout::new` takes the workspace root
+  and defaults the state directory to `.loom`; use `with_config_dir` to attach
+  the user resource root and `with_state_dir_name` to override the state
+  directory.
+- SessionInfo and app-server capabilities: `SessionInfo` is `#[non_exhaustive]`
+  with every field optional (`name`, `model`, `permission_mode`,
+  `thinking_level`, `plan`, `context`, host `metadata`); absent/empty fields
+  are omitted and clients must tolerate unknown fields. `initialize`
+  `capabilities.methods` reflects registered handlers filtered by
+  `BackendCapabilities` (built-ins in `methods::ALL` order plus sorted custom
+  methods); dispatch returns `-32601` for disabled or unknown methods.
 - `CLAUDE.md` is a symlink to `AGENTS.md` and `.claude` points at `.agents`;
   edit through the real paths.
 - TUI frontend boundaries: `loom-tui` depends on `loom-protocol` and

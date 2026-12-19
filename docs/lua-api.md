@@ -1,10 +1,14 @@
 # Lua extension API
 
 Lua extension packages run in `loom-script` on Lua 5.4 through MLua. Each
-extension generation owns one actor thread and one Lua state; scripts are
-trusted code (there is no sandbox). The editor stub is
-[`stubs/loom.lua`](../stubs/loom.lua) (`---@meta`, LuaLS); it loads cleanly in
-Lua 5.4, registers nothing at runtime, and mirrors the installed surface.
+extension generation owns one actor thread and one Lua state.
+
+**Trust warning:** in-process Lua extensions are trusted code. Capability
+tokens gate host operations and record consent and attribution, but they are
+not a sandbox or OS-level confinement; a script can run arbitrary Lua and
+block its actor thread. Only install trusted extension code. The editor stub
+[`stubs/loom.lua`](../stubs/loom.lua) (`---@meta`, LuaLS) loads cleanly in Lua
+5.4, registers nothing at runtime, and mirrors the installed surface.
 
 Runtime code lives in `crates/loom-script/src/lua_api.rs` and its sibling
 modules. This page summarizes the surface and its contracts; the stub records
@@ -23,9 +27,9 @@ exact field shapes.
 - Reload builds a complete new generation. Calls and registrations made by an
   older generation fail with `stale extension generation`; old handles stay
   usable only for their generation's in-flight work.
-- `loom.register_*` and `loom.on` are load-time registrations. Calling them
-  from a runtime callback fails because registrations are only accepted while
-  scripts are loading.
+- `loom.register_*`, `loom.on`, and `loom.bus.subscribe` are load-time
+  registrations. Calling them from a runtime callback fails because
+  registrations are only accepted while scripts are loading.
 
 ## Global `loom`
 
@@ -40,10 +44,29 @@ exact field shapes.
 | `register_subagent(spec)` | `subagent:register` | Subagent definition (`name`, `description`, `prompt`, `model`, `tools`, `disallowed_tools`, `permission_mode`, `max_turns`, `timeout_ms`) |
 | `on(event, callback)` | `hook:register` (transforms), `event:subscribe` (notifications) | Register a hook or lifecycle handler, see below |
 | `append_entry{namespace?, data}` | `session:write` | Append an extension entry (`data` required) |
+| `append_content(spec)` | `session:write` | Append an extension content entry (`custom_type`, `content`, optional `visibility`, `provenance`), see below |
 | `set_state{key, value, status?}` | `state:write` | Append extension state (`status = {text, level}` with `level` in `info`, `warning`, `error`, `success`) |
 
 Registration calls require an `EntrySink`/host sink where noted by the host
 context; missing sinks fail closed.
+
+### Model catalog and auxiliary completions
+
+- `loom.model.complete{spec}` submits an auxiliary model completion job and
+  returns its id (`model:call` and a model job sink). The spec is `{purpose,
+  system?, messages, max_tokens?, idempotency_key?}`; `purpose`,
+  `idempotency_key` must be non-empty, `messages` non-empty, and `max_tokens`
+  positive.
+- `loom.models.list()` returns the model catalog snapshot available when the
+  generation loaded as an array of catalog entry tables (empty when no catalog
+  is configured); `loom.models.get(id)` returns the entry whose `id` matches
+  the string argument or `nil`; `loom.models.providers()` returns sorted unique
+  provider ids from the catalog. These are synchronous snapshots with no host
+  call.
+- `loom.jobs.submit(spec)` submits the same auxiliary model job spec (optional
+  `kind`/`type` must be `model_complete`), `loom.jobs.status(job_id)` returns a
+  job info table or `nil`, `loom.jobs.list()` returns job info tables, and
+  `loom.jobs.cancel(job_id)` cancels when the host supports it.
 
 ### Events
 
@@ -58,20 +81,68 @@ Transform and decision hooks (`hook:register`):
 - `before_tool_call` (`{ deny = ... }` or replaced arguments/`tool_name`),
   `after_tool_call` (replacement `ToolResult`).
 - `on_system_prompt`: mutate prompt sections.
-- `request_context`, `tool_loadout`, `session_before_switch`,
-  `session_before_fork`, `session_before_tree`: request/loadout and session
-  mutation hooks.
+- `tool_loadout`: inspect/rewrite the per-turn tool loadout.
+- `model_select`, `thinking_select`, `provider_headers`, `resource_discovery`:
+  provider/model selection and resource discovery, see hook contracts below.
+- `request_context`: inject request-only context items.
+- `session_before_switch`, `session_before_fork`, `session_before_tree`:
+  vetoable session mutation hooks.
 
 Notifications (`event:subscribe`): `session_start`, `session_shutdown`,
-`agent_start`, `agent_end`, `agent_settled` (awake/on-settled semantics),
-`turn_start`, `turn_end`, `model_call_start`, `model_call_end`,
-`tool_call_start`, `tool_call_end`, `system_prompt` /
+`agent_start`, `agent_end`, `agent_settled` (awake/on-settled semantics with
+continuation replies), `turn_start`, `turn_end`, `model_call_start`,
+`model_call_end`, `tool_call_start`, `tool_call_end`, `system_prompt` /
 `system_prompt_assembled`, `custom`, `extension_input_result`,
 `model_complete`.
 
 Callbacks receive `(event, ctx)`, run in registration order on the current
 context, and returning `nil`/`false` passes through. `ctx.log(...)` writes to
-stderr prefixed `[extension]`; there is no global `loom.log`.
+stderr prefixed `[extension]`; there is no global `loom.log`. Notification
+event tables carry `type` (the snake-case event name) and that event's fields
+from `loom_ext::ExtensionEvent`; execution-scoped events also flatten the scope
+fields.
+
+### Hook contracts and reply shapes
+
+Malformed transform/decision hook returns fail closed (a `LoomError` or
+non-retryable setup error); returning `nil`/`false` continues unless noted.
+
+- `model_select` and `thinking_select`: event `{type, event, provider, model,
+  params, thinking, trigger}`. Return `nil`/`false`, `"continue"`/`"pass"`,
+  or `{action = "continue" | "pass"}` to pass. A replacement table may set any
+  of `provider`/`model` (non-empty trimmed strings), `params` (model params
+  table), and `thinking` (level string, boolean, or thinking config table), or
+  use `{action = "replace" | "modify", ...}`. Reject with `{action = "reject" |
+  "deny", reason?}` or `{reject = reason | true, reason?}`; rejection is a
+  non-retryable invalid-request setup error.
+- `provider_headers`: event `{type, event, provider, model}`. Return a table
+  mapping header name to string value or an array of `{name | key, value}`
+  string entries; contributions accumulate across hooks. Invalid headers fail
+  closed with a non-retryable setup error.
+- `resource_discovery`: event `{type, event, workspace, config_dir,
+  project_trusted}`. Return a table with optional arrays `skills` and
+  `prompts` (entries `{name, description?, body}`; `name`/`body` strings) and
+  `themes` (entries `{name, description?, data}`; `data` required). Invalid
+  entries fail closed.
+- `request_context`: event `{type, messages, system_prompt = {sections,
+  prompt}, tools, params}`. Return `nil`/`false`, an empty table, an array of
+  context items, `{items = [...]}` (or `{items = {}}`), or a single item table
+  containing `content`. Each item has optional `kind` (default
+  `extension_context`) and required `content` (string or non-empty content
+  blocks). Items are appended request-only with host-stamped provenance
+  (`source = "extension:<id>"`, `trust = untrusted`); malformed replies fail
+  closed.
+- `session_before_switch`, `session_before_fork`, `session_before_tree`: event
+  carries `type` and the mutation fields (`target_entry_id` for switch/tree,
+  `from_entry_id` for fork). Return `nil`/`false` to continue or
+  `{veto = reason}`, `{deny = reason}`, or `{action = "veto", reason = ...}`
+  with a non-empty reason to veto. Malformed replies fail closed.
+- `agent_settled`: runs with the settled event (`type = "agent_settled"`,
+  `scope`, optional `branch`, `reason`, `error`, plus flattened scope fields).
+  Return `nil`/`false` to stay settled or `{action = "continue", input = spec}`
+  to wake the agent; `input` is a runtime-input spec whose `trigger` defaults to
+  `agent_settled` and whose `delivery` defaults to `start_if_idle`. Any other
+  shape fails closed.
 
 ## Context (`ctx`)
 
@@ -80,8 +151,26 @@ Callback contexts are host tables, not globals:
 - Base fields: `workspace`, `config_dir` (optional), `config` (extension
   config or empty table), `log(...)`.
 - Session data (`session:read`/`session:write` with an entry sink):
-  `append_entry{namespace?, data}`, `read_entries{namespace?, after?}`,
-  `session.messages()`.
+  `append_entry{namespace?, data}`, `append_content(spec)`,
+  `read_entries{namespace?, after?}`, `session.messages()`.
+- Extension content: `append_content{custom_type, content, visibility?,
+  provenance?}` appends a session content entry and returns its entry id.
+  `custom_type` is non-empty; `content` is a string or non-empty content-block
+  table; `visibility` is `model_only`, `user_only`, or `both` (default `both`);
+  `provenance` may set non-blank `source` (default `extension:<id>`), `trust`
+  (`trusted`/`untrusted`, default `untrusted`), and non-blank `kind` (default
+  `custom_type`). Requires `session:write` and an entry sink.
+- Session metadata (session read/write guards plus a session sink):
+  `session_name()` returns a string or `nil`; `set_session_name(name)` and
+  `clear_session_name()` return the appended entry id; `labels()` returns
+  recorded label strings; `add_label(label)` and `remove_label(label)` return
+  entry ids; `bookmarks()` returns `{entry_id, label?}` tables;
+  `set_bookmark(entry_id, label?)` and `remove_bookmark(entry_id)` return entry
+  ids; `session_metadata(namespace)` returns a key/value table;
+  `set_session_metadata` accepts `{namespace, key, value}` or
+  `(namespace, key, value)` and returns an entry id; `append_session_metadata`
+  is its alias; `remove_session_metadata` accepts `{namespace, key}` or
+  `(namespace, key)` and returns an entry id.
 - User input (`turn:request` and an input sink): `request_input{trigger?,
   delivery, visibility?, idempotency_key?, input}`. `delivery` is required
   (`start_if_idle`, `steer`, or `queue`); `visibility` defaults to `user`
@@ -94,6 +183,9 @@ Callback contexts are host tables, not globals:
   `is_idle()`, `wait_for_idle(timeout_ms?)`, `abort()`, `compact(instructions?)`,
   `fork(entry_id?)`, `switch_session(session_id)`, `navigate_tree(entry_id)`,
   `reload()`, `shutdown()`.
+- Extension UI (host UI broker): `show_ui(document)`, `update_ui(handle,
+  document)`, `close_ui(handle, reason?)`, `wait_ui(handle)`, and
+  `request_ui(document)`, see below.
 - Execution scope: `ctx.scope` and flattened fields `session_id`, `agent_id`,
   `parent_session_id`, `agent_kind` (`main`/`subagent`), `model`, `trigger`,
   `background_work{active, queued}`, and generic host metadata
@@ -111,23 +203,27 @@ follow the structures documented in the stub.
 
 ## Data, model, and messaging helpers
 
-- `loom.append_entry{namespace?, data}` / `ctx.request_input`: as above.
-- `loom.model.complete{purpose, system?, messages, max_tokens?,
-  idempotency_key?}` (`model:call` and a model job sink) submits an auxiliary
-  model completion job and returns its id. `loom.jobs.submit` accepts the same
-  spec, `status(job_id)` returns a job info table, `list()` lists jobs, and
-  `cancel(job_id)` cancels when the host supports it.
-- `loom.ephemeral.set/get/delete/clear`: generation-scoped in-memory values;
-  `set`/`delete`/`clear` require `state:write`, `get` requires `session:read`;
-  reload clears the previous generation's values.
-- `loom.cache.set/get/delete/list`: host-backed package cache; `cache:write`
-  for writes/deletes, `cache:read` for reads/lists, and a host `CacheSink`;
-  values persist across generations until the host evicts them.
-- `loom.bus.subscribe(topic, callback)` (load time, `event:subscribe`) and
-  `loom.bus.publish(topic, payload)` (runtime, `event:publish` and a
-  `BusSink`). Topics need at least two non-empty `/`-separated segments using
-  ASCII letters, digits, `_`, `-`, `.`, `:`. Delivery is best-effort,
-  non-durable, exact-topic; handler errors are recorded and swallowed.
+- `loom.append_entry{namespace?, data}`, `loom.append_content(spec)`, and
+  `ctx.request_input` work as described above.
+- `loom.model.complete`, `loom.models.list`, `loom.models.get`,
+  `loom.models.providers`, `loom.jobs.submit`, `loom.jobs.status`,
+  `loom.jobs.list`, and `loom.jobs.cancel` are described under global helpers.
+- `loom.ephemeral.set(key, value)` and `loom.ephemeral.delete(key)` return a
+  boolean, `loom.ephemeral.get(key)` returns the value or `nil`, and
+  `loom.ephemeral.clear()` returns `true`; values are generation-scoped
+  in-memory state cleared on reload. `set`/`delete`/`clear` require
+  `state:write`, `get` requires `session:read`.
+- `loom.cache.set(key, value)` and `loom.cache.delete(key)` return a boolean,
+  `loom.cache.get(key)` returns the value or `nil`, and `loom.cache.list()`
+  returns string keys; values persist in a host-backed package cache until the
+  host evicts them. Writes/deletes require `cache:write`, reads/lists require
+  `cache:read`, and the host must supply a `CacheSink`.
+- `loom.bus.subscribe(topic, callback)` is load-time (`event:subscribe`) and
+  `loom.bus.publish(topic, payload)` is runtime (`event:publish` plus a
+  `BusSink`); both return a boolean. Topics need at least two non-empty
+  `/`-separated segments using ASCII letters, digits, `_`, `-`, `.`, `:`.
+  Delivery is best-effort, non-durable, exact-topic; handler errors are
+  recorded and swallowed.
 
 ## Extension UI
 
@@ -181,7 +277,8 @@ resources, requiring a descriptor sink or resource-capable broker:
   `tool:register`, `tool:execute`, `command:register`, `provider:register`,
   `hook:register`, `middleware:register`, `resource:register`,
   `skill:register`, `template:register`, `subagent:register`, `ui:request`,
-  `ui:resource`.
+  `ui:resource`. Capability tokens are authorization and consent records, not
+  a sandbox or confinement boundary; in-process Lua code remains trusted code.
 
 See also [Protocol schema](protocol-schema.md) for the wire contracts the
 app-server exposes around extensions, and [Testing fixtures](testing-fixtures.md)

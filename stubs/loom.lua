@@ -82,6 +82,63 @@
 ---@field value any Required JSON-serializable value
 ---@field status? LoomStateStatus Optional display status
 
+---@class LoomContentProvenance
+---@field source? string Defaults to `extension:<id>`
+---@field trust? "trusted"|"untrusted" Defaults to `"untrusted"`
+---@field kind? string Defaults to `custom_type`
+
+---@class LoomAppendContentSpec
+---@field custom_type string Non-empty content entry type
+---@field content string|table Plain text or non-empty content-block table
+---@field visibility? "model_only"|"user_only"|"both" Defaults to `"both"`
+---@field provenance? LoomContentProvenance Host stamps missing/blank attribution defaults
+
+---@class LoomSessionBookmark
+---@field entry_id string
+---@field label? string
+
+---@class LoomSessionMetadataSetSpec
+---@field namespace string
+---@field key string
+---@field value any
+
+---@class LoomSessionMetadataRemoveSpec
+---@field namespace string
+---@field key string
+
+---@class LoomRequestContextItem
+---@field kind? string Defaults to `"extension_context"`
+---@field content string|table Plain text or content-block table
+
+---@class LoomModelSelectionReply
+---@field action? "continue"|"pass"|"replace"|"modify"|"reject"|"deny"
+---@field provider? string Replacement provider (non-blank)
+---@field model? string Replacement model id (non-blank)
+---@field params? table Replacement model params (same shape as model requests)
+---@field thinking? string|boolean|table Replacement thinking level/config (`false` disables)
+---@field reason? string Rejection reason (default `"rejected by extension"`)
+---@field reject? string|boolean Reject with a reason (or default reason when `true`)
+
+---@class LoomProviderHeaderEntry
+---@field name string Header name (alias: `key`)
+---@field key? string Alias for `name`
+---@field value string Header value
+
+---@class LoomResourceDiscoveryReply
+---@field skills? {name: string, description?: string, body: string}[]
+---@field prompts? {name: string, description?: string, body: string}[]
+---@field themes? {name: string, description?: string, data: any}[]
+
+---@class LoomAgentSettledDecision
+---@field action "continue" Continue the settled agent
+---@field input LoomRequestInputSpec Follow-up input (trigger defaults to `"agent_settled"`, delivery defaults to `"start_if_idle"`)
+
+---@class LoomSessionMutationDecision
+---@field veto? string Non-empty veto reason (alias: `deny`)
+---@field deny? string Non-empty veto reason
+---@field action? "veto" Explicit veto action; requires `reason`
+---@field reason? string Veto reason when `action` is `"veto"`
+
 ---@class LoomModelCompleteSpec
 ---@field purpose string Non-empty job purpose
 ---@field system? string
@@ -178,6 +235,7 @@
 ---@field config any Extension config value, or an empty table when unset
 ---@field log fun(...: any): nil Writes `[extension] ...` to stderr
 ---@field append_entry? fun(spec: LoomAppendEntrySpec): string Requires `session:write` and an EntrySink
+---@field append_content fun(spec: LoomAppendContentSpec): string Requires `session:write` and an EntrySink
 ---@field read_entries fun(options?: {namespace?: string, after?: string}): table[] Requires `session:read` and an EntrySink
 ---@field session {messages: fun(): table[]} Requires `session:read` and an EntrySink
 ---@field request_input fun(spec: LoomRequestInputSpec): string Requires `turn:request` and an input sink; stamps source `extension:<id>`
@@ -198,6 +256,19 @@
 ---@field shutdown fun(): boolean
 ---@field job_status fun(job_id: string): LoomJobInfo|nil Requires `model:call`
 ---@field list_jobs fun(): LoomJobInfo[]
+---@field session_name fun(): string|nil Requires `session:read` and a session sink
+---@field set_session_name fun(name: string): string Requires `session:write` and a session sink
+---@field clear_session_name fun(): string Requires `session:write` and a session sink
+---@field labels fun(): string[] Requires `session:read` and a session sink
+---@field add_label fun(label: string): string Requires `session:write` and a session sink
+---@field remove_label fun(label: string): string Requires `session:write` and a session sink
+---@field bookmarks fun(): LoomSessionBookmark[] Requires `session:read` and a session sink
+---@field set_bookmark fun(entry_id: string, label?: string): string Requires `session:write` and a session sink
+---@field remove_bookmark fun(entry_id: string): string Requires `session:write` and a session sink
+---@field session_metadata fun(namespace: string): table<string, any> Requires `session:read` and a session sink
+---@field set_session_metadata fun(namespace_or_spec: string|LoomSessionMetadataSetSpec, key?: string, value?: any): string Accepts `{namespace, key, value}` or `(namespace, key, value)`; requires `session:write`
+---@field append_session_metadata fun(namespace_or_spec: string|LoomSessionMetadataSetSpec, key?: string, value?: any): string Alias of `set_session_metadata`
+---@field remove_session_metadata fun(namespace_or_spec: string|LoomSessionMetadataRemoveSpec, key?: string): string Accepts `{namespace, key}` or `(namespace, key)`; requires `session:write`
 ---@field scope? LoomScope Flattened scope fields also appear directly on ctx when scoped
 ---@field session_id? string Flattened from scope
 ---@field agent_id? string Flattened from scope
@@ -242,6 +313,10 @@
 ---| "on_system_prompt"
 ---| "request_context"
 ---| "tool_loadout"
+---| "model_select"
+---| "thinking_select"
+---| "provider_headers"
+---| "resource_discovery"
 ---| "session_before_switch"
 ---| "session_before_fork"
 ---| "session_before_tree"
@@ -256,8 +331,10 @@
 ---@field register_subagent fun(spec: LoomSubagentSpec): nil Requires `subagent:register`
 ---@field on fun(event: LoomEventName, callback: fun(event: table, ctx: LoomContext): any): nil Transform events require `hook:register`; notifications require `event:subscribe`
 ---@field append_entry fun(spec: LoomAppendEntrySpec): string
+---@field append_content fun(spec: LoomAppendContentSpec): string Requires `session:write` and an EntrySink
 ---@field set_state fun(spec: LoomSetStateSpec): string Requires `state:write` and an EntrySink
 ---@field model {complete: fun(spec: LoomModelCompleteSpec): string} Requires `model:call` and a model job sink
+---@field models {list: fun(): table[], get: fun(id: string): table|nil, providers: fun(): string[]} Model catalog snapshot; entries are catalog tables keyed by `id`/`provider`
 ---@field jobs {submit: fun(spec: LoomModelCompleteSpec): string, status: fun(job_id: string): LoomJobInfo|nil, list: fun(): LoomJobInfo[], cancel: fun(job_id: string): boolean}
 ---@field bus {subscribe: fun(topic: string, callback: fun(event: table, ctx: LoomContext): nil): nil, publish: fun(topic: string, payload: any): boolean} Requires `event:subscribe` / `event:publish`; topics need >= 2 `/` segments
 ---@field ephemeral {set: fun(key: string, value: any): boolean, get: fun(key: string): any, delete: fun(key: string): boolean, clear: fun(): boolean} Generation-scoped, cleared on reload
@@ -276,10 +353,16 @@ function loom.register_template(spec) end
 function loom.register_subagent(spec) end
 function loom.on(event, callback) end
 function loom.append_entry(spec) end
+function loom.append_content(spec) end
 function loom.set_state(spec) end
 
 loom.model = {}
 function loom.model.complete(spec) end
+
+loom.models = {}
+function loom.models.list() end
+function loom.models.get(id) end
+function loom.models.providers() end
 
 loom.jobs = {}
 function loom.jobs.submit(spec) end
@@ -316,8 +399,13 @@ function loom.ui.withdraw_resource(uri) end
 -- are host tables passed to tools, commands, hooks, middleware, providers, and
 -- lifecycle handlers; they are not global values:
 --   ctx.workspace, ctx.config_dir, ctx.config, ctx.log(...)
---   ctx.append_entry(spec), ctx.read_entries(options), ctx.session.messages()
---   ctx.request_input(spec)
+--   ctx.append_entry(spec), ctx.append_content(spec), ctx.read_entries(options),
+--   ctx.session.messages(), ctx.request_input(spec)
+--   ctx.session_name(), ctx.set_session_name(name), ctx.clear_session_name(),
+--   ctx.labels(), ctx.add_label(label), ctx.remove_label(label),
+--   ctx.bookmarks(), ctx.set_bookmark(entry_id, label?), ctx.remove_bookmark(entry_id),
+--   ctx.session_metadata(namespace), ctx.set_session_metadata(...),
+--   ctx.append_session_metadata(...), ctx.remove_session_metadata(...)
 --   ctx.show_ui(document), ctx.update_ui(handle, document),
 --   ctx.close_ui(handle, reason), ctx.wait_ui(handle), ctx.request_ui(document)
 --   ctx.execute_tool(name, args, options)

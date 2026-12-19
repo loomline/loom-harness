@@ -21,6 +21,7 @@ scenarios against the loop.
 | Path | What it is |
 | --- | --- |
 | `crates/loom-core` | Minimal loop and contracts: messages, tools, tool preflight/validation, events, hooks, middleware, permissions, interactions, retry, streaming JSON, toolkit groups, cancellation, toolkit, error taxonomy. No filesystem, network, or storage I/O |
+| `crates/loom-layout` | `WorkspaceLayout` pure workspace/config/state path derivation (no I/O or environment access) |
 | `crates/loom-artifacts` | `Artifact`, `BlobStore`, output-budget configuration/middleware, and content-addressed `FileBlobStore` (`.loom/blobs/<sha256>`) |
 | `crates/loom-compaction` | `CompactionHandler`, `CompactionMiddleware`, token estimators, and media token estimates |
 | `crates/loom-structured` | `run_structured<T>` schema-validation loop (`final_answer` tool plus text fallback, 3 attempts) |
@@ -30,7 +31,7 @@ scenarios against the loop.
 | `crates/loom-packages` | Package sources (local, git, archive, registry index), lockfile, installer/manager, capability consent |
 | `crates/loom-script` | Lua extension runtime on `loom-ext` (per-generation actor VM), behind the `scripting` cargo feature |
 | `crates/loom-policy` | Permission rule engine (command/path globs, first-match), dangerous-command heuristic, `GuardedTool` |
-| `crates/loom-protocol` | Wire-only JSON-RPC 2.0 app-server protocol: envelope, LF codec, 26 methods, error codes, params/results, `SessionEvent` |
+| `crates/loom-protocol` | Wire-only JSON-RPC 2.0 app-server protocol: envelope, LF codec, 34 methods, error codes, params/results, `SessionEvent`, optional `SessionInfo` plan/metadata |
 | `crates/loom-app-server` | App-server host library: dispatch, runtime, snapshots, durable journal, event translation, broker bridge, attachments, command/extension handlers |
 | `crates/loom-providers` | Anthropic, OpenAI Chat Completions, and OpenAI Responses adapters, SSE, auth/OAuth refresh, catalog refresh, token counters, media capability gating, pricing, `Retry-After` parsing |
 | `crates/loom-session` | JSONL session schema v2 store and v1 migration, projection, compaction, media context budget, prompt snapshots, interactions, usage totals, microcompaction, branch summaries |
@@ -205,26 +206,33 @@ Runtime extensions are Lua scripts behind the `scripting` cargo feature
 (`loom-script` + `loom-ext`). Each generation runs its own actor VM; reload
 fingerprints regular files, shuts down the old generation, publishes the new
 one, and marks callbacks from stale generations as errors. Scripts are trusted
-code (no sandbox); manifest packages declare their capabilities:
+code that runs with user privileges; capability tokens gate host operations and
+record consent and attribution, but they are not a sandbox or OS-level
+confinement. Only install trusted extension code. Manifest packages declare
+their capabilities:
 
 - Manifest fields: `name`, `version`, optional `api_version` range (`1`),
-  `entry` (default `main.lua`), `requires`, `sha256`, `description`, `skills`,
-  `prompts`.
-- Capability tokens: `session:write`, `event:subscribe`, `tool:register`,
-  `command:register`, `provider:register`, `hook:register`,
-  `middleware:register`, `resource:register`, `skill:register`,
-  `template:register`, `ui:request`, plus host compatibility tokens (`mode:*`,
-  `skill:*`, `feature:*`, `tool:*`).
+  `entry` (default `main.lua`), optional `runtime` (default `lua`), `requires`,
+  `sha256`, `description`, `skills`, `prompts`.
+- Capability tokens: `session:read`, `session:write`, `state:write`,
+  `turn:request`, `model:call`, `event:subscribe`, `event:publish`,
+  `session:control`, `tool:register`, `tool:execute`, `command:register`,
+  `provider:register`, `hook:register`, `middleware:register`,
+  `resource:register`, `skill:register`, `template:register`,
+  `subagent:register`, `cache:read`, `cache:write`, `ui:request`,
+  `ui:resource`, plus host compatibility tokens (`mode:*`, `skill:*`,
+  `feature:*`, `tool:*`).
 - Extension directories: `<config dir>/extensions` then
   `<workspace>/.loom/extensions` (sorted, symlinks rejected) plus installed
   package directories. Loose top-level `*.lua` files are user-trusted with all
   host capabilities.
 - The Lua `loom` table registers tools, commands, providers, skills, templates,
   and middleware, and `loom.on` subscribes to hooks and notifications;
-  extension hooks cover input, tool, context, system-prompt, and provider
-  request/response transforms plus lifecycle notifications. Transform and
-  middleware errors fail closed; notification and lifecycle errors are recorded
-  and swallowed.
+  extension hooks cover input, tool, context, system-prompt, model selection,
+  provider headers, resource discovery, request context, and provider
+  request/response transforms plus session-mutation vetoes and lifecycle
+  notifications. Transform and middleware errors fail closed; notification and
+  lifecycle errors are recorded and swallowed.
 - Extension custom UI: Lua tool, command, hook, event, and middleware contexts
   expose `show_ui`, `update_ui`, `close_ui`, `wait_ui`, and `request_ui` when
   the host installs a UI broker (the coding agent's app-server path uses the
@@ -232,9 +240,10 @@ code (no sandbox); manifest packages declare their capabilities:
   without a broker fail immediately.
 - The coding agent's built-in capabilities (plan mode, delegation,
   `tool_search`, MCP wiring, compaction middleware) are exposed as built-in
-  extensions (`builtin:*`); a same-name Lua/package registration replaces the
-  built-in tool, command, or provider. The base agent tools are
-  read/write/edit/bash/glob/grep.
+  extensions (`builtin:*`); a same-name Lua/package registration replaces a
+  replaceable built-in tool, command, hook, or provider, while non-replaceable
+  entries (for example `respond_to_coordinator` and built-in UI) reject
+  external replacement. The base agent tools are read/write/edit/bash/glob/grep.
 
 Packages are installed copies of extensions (with optional bundled skills and
 prompts):
@@ -248,7 +257,9 @@ prompts):
   updates or reinstalls that add capabilities fail closed unless you approve
   exactly the added tokens (`/ext` prompts interactively; the CLI requires
   `--approve-added-capabilities <tok,...>` with the exact list). Package
-  management never changes permission rules.
+  management never changes permission rules. Consent, static validation, and
+  provenance metadata record trust decisions; they are not a sandbox or
+  confinement boundary, and packages execute trusted code when loaded.
 - REPL: `/ext list|search|install|remove|update ... [--project]`. CLI:
   `loom ext list|search|install|remove|update ... [--project] [--workspace
   DIR] [--approve-added-capabilities <tok,...>]`.
@@ -265,7 +276,7 @@ subagent git worktrees in `.loom/worktrees/`, and project packages/lockfile in
 ## Protocol and architecture docs
 
 - [App-server protocol reference](docs/protocol.md) — transport, framing,
-  handshake, every method (26 request methods including commands and
+  handshake, every method (34 request methods including commands and
   extensions), events, interactions, attachments, durable journal, and limits.
 - [Minimal core redesign](.agents/notes/implemented/architecture/2026-12-16-minimal-core-redesign.md)
   — core boundary, capability crate split, Lua actor runtime, packages and

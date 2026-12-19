@@ -59,7 +59,7 @@ Responses are `{"jsonrpc":"2.0","id":1,"result":{...}}` or
 | --- | --- | --- |
 | `-32700` | parse error | Invalid JSON or invalid UTF-8 frame |
 | `-32600` | invalid request | Malformed envelope, batch, unsupported `protocol_version`, oversize frame |
-| `-32601` | method not found | Unknown method name |
+| `-32601` | method not found | Unknown method name or method disabled by host capabilities |
 | `-32602` | invalid params | Params fail deserialization or validation (`parse_params`) |
 | `-32603` | internal error | Unexpected server or backend failure |
 | `-32001` | not initialized | Any non-`initialize` request before the handshake |
@@ -95,12 +95,16 @@ Params:
 }
 ```
 
-`capabilities` is optional. The server reads the top-level boolean
-`"extension_ui"`: `true` enables extension custom UI notifications for the
-connection; absent or `false` means the client does not support them. Other
-capability fields are ignored. `protocol_version` is optional for the client
-and defaults to the current `PROTOCOL_VERSION` (`1`). Any other value fails
-with `-32600` invalid request and `details.supported_protocol_versions: [1]`.
+`capabilities` is optional. The server parses the extension UI capability
+through `parse_client_ui_capabilities`: the legacy boolean
+`"extension_ui": true` enables every descriptor slot plus render descriptors,
+while a structured object under `extension_ui` (or `ui`/root fields as
+described in [Protocol schema](protocol-schema.md)) recognizes `slots`,
+`rich_ui`, and `ui_resources`; absent or false means no extension UI support.
+Other capability fields are ignored. `protocol_version` is optional for the
+client and defaults to the current `PROTOCOL_VERSION` (`1`). Any other value
+fails with `-32600` invalid request and
+`details.supported_protocol_versions: [1]`.
 
 Result:
 
@@ -117,7 +121,10 @@ Result:
     "compaction_events": true,
     "retry_events": true,
     "methods": ["initialize", "model/list", "session/create", "..."],
-    "durable_journal": true
+    "durable_journal": true,
+    "ui_descriptors": ["status", "widget", "header", "footer", "toast", "render"],
+    "ui_rich_documents": true,
+    "ui_resources": true
   },
   "workspace": {"root": "/path/to/workspace", "name": "workspace"}
 }
@@ -136,16 +143,29 @@ Result:
   the in-process TUI server report the workspace root and its basename.
 - `media` lists `MediaKind` values accepted by the host; `steering` lists the
   accepted `streaming_behavior` values.
-- `methods` enumerates every request method in `loom_protocol::methods::ALL`
-  (34 methods) for feature detection, including `session/set_thinking`,
-  `session/unsubscribe`,
-  `command/list`,
-  `command/run`, `extension/list`, `extension/reload`, `files/search`,
-  `files/search/cancel`, and `extension/ui/resolve`.
-- `durable_journal` is true only when the host configured a journal directory
-  (`ServerConfig::with_journal_dir`). The reference CLI `--app-server` enables
-  it under `<workspace>/.loom/sessions/journal` together with the file session
-  store and model catalog, so it advertises `true`.
+- `methods` enumerates the methods registered on this connection and enabled by
+  host capabilities: built-in protocol methods in the
+  `loom_protocol::methods::ALL` order (34 methods, including
+  `session/set_thinking`, `session/unsubscribe`, `command/list`, `command/run`,
+  `extension/list`, `extension/reload`, `files/search`, `files/search/cancel`,
+  and `extension/ui/resolve`) followed by sorted custom methods registered with
+  `ServerConfig::with_method`. A custom handler with a built-in name replaces
+  the built-in. Methods disabled by `BackendCapabilities` are omitted and
+  requests for them fail with `-32601`.
+- `durable_journal` is true only when the host capability enables it and the
+  host configured a journal directory (`ServerConfig::with_journal_dir`). The
+  reference CLI `--app-server` enables it under
+  `<workspace>/.loom/sessions/journal` together with the file session store and
+  model catalog, so it advertises `true`.
+- `ui_descriptors` lists the descriptor capability slots supported by the host
+  (`status`, `widget`, `header`, `footer`, `toast`, `render`) and is omitted
+  when host UI descriptors are disabled. `ui_rich_documents` and `ui_resources`
+  are present only when true and require host `ui_descriptors`; false values
+  are omitted on the wire.
+- Host capability flags (`ServerConfig::with_capabilities`) also gate the other
+  fields: `attachments`, `streaming`, `compaction_events`, and `retry_events`
+  reflect their flags; `steering` is `["steer", "follow_up"]` when enabled and
+  empty otherwise; `media` is the connection's configured media kind list.
 
 ## Sessions
 
@@ -639,7 +659,8 @@ The pending interaction shape:
 {"type": "interaction_pending", "interaction": {
   "id": "<interaction id>",
   "kind": {"type": "tool_approval", "call_id": "...", "tool_name": "bash",
-           "arguments": {"command": "ls"}, "reason": "optional"}
+           "arguments": {"command": "ls"}, "reason": "optional",
+           "annotations": {"shell_command_arg": "command"}}
 }}
 ```
 
@@ -652,7 +673,12 @@ or for user input:
 }}
 ```
 
-`UserInput` has no `call_id`/`tool_name`/`arguments` fields. `options` is
+`ToolApproval` optionally carries `annotations` (`ToolAnnotations` hints:
+`read_only_hint`, `destructive_hint`, `idempotent_hint`, `open_world_hint`,
+`file_edit_hint`, `shell_command_arg`); it is omitted when default and is
+propagated from the permission request by brokers so clients and remembered
+approvals can scope by command or file-edit hints. `UserInput` has no
+`call_id`/`tool_name`/`arguments`/`annotations` fields. `options` is
 optional and omitted when empty; the coding-agent `ask_user` tool forwards its
 structured `options` array so clients can render selectable choices alongside
 free-form input. Brokers that only implement the plain prompt method compose
@@ -693,10 +719,12 @@ connection. Resolution semantics are fail-closed:
   resolving or emitting `interaction_resolved` (fail-closed). The matcher is
   retained on the runtime so later permission requests that match it are
   auto-allowed before a pending interaction is created. The coding-agent
-  recorder writes an allow rule to the user config (escaping glob
-  metacharacters in `command`/`path` arguments) and queues it for the next run,
-  matching REPL `always` behavior; repeated identical approvals do not duplicate
-  the rule.
+  recorder writes an allow rule to the user config, scoping a command glob
+  from `annotations.shell_command_arg` (falling back to `"command"`), a path
+  glob only for `annotations.file_edit_hint` with a `path` argument, and
+  otherwise tool-name only, escaping glob metacharacters; it queues the rule
+  for the next run, matching REPL `always` behavior, and repeated identical
+  approvals do not duplicate the rule.
 - Persistence failure before emitting `interaction_pending` denies the approval
   (or fails the user-input request) without emitting an event.
 - A dropped waiter denies the approval (or fails the user-input request).
@@ -1028,7 +1056,8 @@ not leak into the next turn.
     "permission_mode": "default",
     "thinking_level": "medium",
     "plan": {"active": false},
-    "context": {"prompt_tokens": 1200, "context_window": 200000}
+    "context": {"prompt_tokens": 1200, "context_window": 200000},
+    "metadata": {"custom_key": "value"}
   },
   "messages": [
     {"entry_id": "<entry id>", "message": {"role": "user", "content": []}}
@@ -1045,10 +1074,13 @@ not leak into the next turn.
 }
 ```
 
-- `info: SessionInfo` carries the session's visible metadata: optional `name`,
-  `model`, `permission_mode`, `thinking_level`, `plan:
-  {active, contents?}`, and `context: {prompt_tokens, context_window}?`. Absent
-  fields are omitted. `model` is no longer a top-level snapshot field; read it
+- `info: SessionInfo` is `#[non_exhaustive]` and every field is optional:
+  optional `name`, `model`, `permission_mode`, `thinking_level`, `plan:
+  {active, contents?}`, `context: {prompt_tokens, context_window}`, and
+  `metadata` (a host-defined JSON object of session metadata). Absent fields
+  and empty `metadata` are omitted, so hosts without coding-agent concepts can
+  report only the metadata they support; clients must tolerate absent and
+  unknown fields. `model` is no longer a top-level snapshot field; read it
   from `info.model`.
 - `messages` is the newest page of the projected model-visible transcript
   (compaction applied, never containing `System` messages), each item as
@@ -1140,6 +1172,16 @@ These are host-library knobs on `ServerConfig`, not wire fields:
 - `workspace` — optional `WorkspaceInfo { root, name? }` reported in
   `initialize`; set with `ServerConfig::with_workspace` and omitted when unset.
   `files/search` requires it and uses `root` as its boundary.
+- `capabilities` — `BackendCapabilities` advertised in `initialize` and used to
+  gate method dispatch; set with `ServerConfig::with_capabilities` (defaults
+  enable every capability and all four media kinds). Connection capabilities
+  are also passed to backend factories in `BackendRequest.capabilities`.
+- `method_handlers` — custom `MethodHandler` registrations added through
+  `ServerConfig::with_method`; they dispatch in the same registry as built-ins,
+  a custom handler with a built-in name replaces the built-in, and handlers
+  return `MethodOutcome::Result(Value)` or `MethodOutcome::Responded` when they
+  already sent their own response. Custom handlers are advertised after
+  protocol methods in sorted order.
 
 The host binds the coding agent through the `SessionBackend` trait and
 `BackendFactory`: `SessionBackend` exposes `session_id`, `model`, `store`,

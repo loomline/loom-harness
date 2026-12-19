@@ -23,7 +23,12 @@ Top-level keys:
 - `protocol_version` (`1`, `PROTOCOL_VERSION`), `extension_api_version`
   (`1`), and `snapshot_message_limit` (`200`, the persisted message cap in
   `Snapshot.messages`).
-- `methods`: the 34 request method names from `loom_protocol::methods::ALL`.
+- `methods`: the 34 protocol request method names from
+  `loom_protocol::methods::ALL`. The runtime `initialize` result's
+  `capabilities.methods` is filtered by host capabilities and can additionally
+  list sorted custom methods registered with `ServerConfig::with_method`; the
+  static schema's `ServerCapabilities.methods` / `RequestMethod` enum covers
+  the protocol method set.
 - `notifications`: `session/event`, `extension/ui/show`,
   `extension/ui/update`, `extension/ui/close`.
 - `definitions`: all referenced wire types keyed by name and referenced with
@@ -83,6 +88,12 @@ capabilities (`InitializeParams`, `InitializeCapabilities`, `ClientInfo`,
   `Snapshot.ui_descriptors`, `Snapshot.ui_render_descriptors`, and
   `Snapshot.ui_resources` describe connection-visible extension UI and are
   filtered to the client's negotiated capabilities.
+- `SessionInfo` is `#[non_exhaustive]` with every field optional:
+  `name`, `model`, `permission_mode`, `thinking_level`, optional
+  `plan: {active, contents?}`, optional `context`, and `metadata` (host-defined
+  JSON object omitted when empty). Hosts without coding-agent concepts can
+  report only supported fields, and clients must tolerate unknown or absent
+  fields.
 
 ## Client capability negotiation
 
@@ -93,7 +104,9 @@ supports `slots` (subset of `status`, `widget`, `header`, `footer`, `toast`,
 `render`), `rich_ui`, and `ui_resources`. The server advertises extension UI
 support through `ServerCapabilities`; absent or false client support rejects
 broker `show` with `-32602` and `details.reason:
-"extension_ui_unsupported"`. Resource declarations use `ui://<extension>/<path>`
+"extension_ui_unsupported"`. Host `BackendCapabilities` can disable UI
+descriptor advertisement and related `ui_rich_documents`/`ui_resources` flags.
+Resource declarations use `ui://<extension>/<path>`
 URIs, CSP HTTPS origins, required `fallback_text`, and permissions from
 `read_session`, `write_session`, `clipboard_read`, `clipboard_write`, and
 `network`.

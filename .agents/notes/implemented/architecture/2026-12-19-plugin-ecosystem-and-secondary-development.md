@@ -71,16 +71,20 @@ introduced.
   stay compile-time first-party integrations, not a third-party dynamic ABI.
   QuickJS/TypeScript/WASM are not in-process plugin runtimes.
 - The optional out-of-process extension host lives in `loom-ext-rpc`: newline-
-  delimited JSON-RPC 2.0 over a managed child process with the same manifest,
-  API-version, capability-grant, config-schema, tool-schema, cancellation, and
-  event semantics as in-process extensions. It registers proxied tools and
-  commands through `loom_ext::ExtensionApi`, forwards progress updates, sends
-  `$/cancel`, enforces timeouts, fails pending calls on child exit, and
-  reaps/shuts down the child idempotently. Its README states that same-user
-  subprocesses provide language/fault isolation, not a security sandbox.
+  delimited JSON-RPC 2.0 over a managed child process that consumes the same
+  manifest, API-version, and capability requirements but exposes a
+  capability-negotiated subset of the in-process surface, not semantic parity.
+  It proxies tools and commands through `loom_ext::ExtensionApi`, forwards
+  progress updates, sends `$/cancel`, enforces timeouts, fails pending calls on
+  child exit, and reaps/shuts down the child idempotently. Event handlers are
+  one-way notifications only; hook descriptors are reserved and rejected.
+  Same-user subprocesses provide language and fault isolation, not a security
+  sandbox.
 - Capability tokens are authorization, consent, and attribution boundaries, not
-  confinement. Installer, package-author, and embedding documentation states
-  this explicitly.
+  confinement. In-process Lua extensions are trusted code that runs with user
+  privileges; capability tokens are not a sandbox or OS-level confinement.
+  `docs/lua-api.md`, `docs/embedding.md`, the root `README.md`, and
+  `loom-packages` module documentation state this explicitly.
 
 ### Extension lifecycle and context parity
 

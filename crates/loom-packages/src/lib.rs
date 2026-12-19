@@ -13,6 +13,12 @@
 //! `project_trusted` is set. Package management never touches permission
 //! rules; packages cannot grant themselves tool execution permissions.
 //!
+//! Package capability validation, consent, static inspection, lockfile
+//! digests, and provenance records are trust decisions and attribution
+//! metadata, not a sandbox or OS-level confinement. Installed extensions run as
+//! trusted code with the host process's privileges; only install trusted
+//! packages, and isolate untrusted code at the OS or container level.
+//!
 //! # Capability consent
 //!
 //! Fresh installs auto-grant the manifest's declared capabilities after they

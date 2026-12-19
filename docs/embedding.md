@@ -17,6 +17,18 @@ ACP adapters and the out-of-process JSON-RPC extension host are separate crates
 `loom-coding-agent` runtime APIs are usable without its frontend modules (TUI,
 line REPL, headless, renderer), as the alternate application example shows.
 
+## Trust boundary
+
+Embedding a session does not create a security boundary for extensions.
+In-process Lua extensions are trusted code that runs with the host process's
+privileges; capability tokens gate host operations and record consent and
+attribution, but they are not a sandbox or OS-level confinement. Only load
+trusted extension code. `loom-ext-rpc` provides language and fault isolation in
+a same-user subprocess rather than a security sandbox; ACP is an adapter
+boundary, not a sandbox. Isolate untrusted code at the OS or container level in
+the embedding host. See [Lua extension API](lua-api.md) and
+[`loom-ext-rpc`](../crates/loom-ext-rpc/README.md).
+
 ## Building a session
 
 ```rust
@@ -87,8 +99,9 @@ from the same base plus config updates. `model_list_summaries` and
 extension resource discovery hooks, and configured filters still apply on top
 during session creation, resume, extension reload/preview, package capability
 validation, and subagent fingerprinting. `loom_resources::ResourceLoader` has
-`load(workspace, config_dir, project_trusted) -> ResourceSet`;
-`DefaultResourceLoader` calls `loom_resources::load_resources`.
+`load(&loom_layout::WorkspaceLayout, bool) -> ResourceSet`, receiving the
+workspace layout and `project_trusted`; `DefaultResourceLoader` calls
+`loom_resources::load_resources`.
 
 ### Events
 
