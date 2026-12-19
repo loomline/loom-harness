@@ -1,0 +1,527 @@
+//! Child process lifecycle and JSON-RPC transport for an RPC extension.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use loom_core::{CancellationToken, ErrorKind, ErrorPhase, LoomError, ToolUpdateSender};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::connection::{ProgressGuard, RpcConnection};
+use crate::protocol::DEFAULT_MAX_MESSAGE_BYTES;
+
+/// Default time to wait for a child to exit after stdin closes before kill.
+pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_millis(200);
+
+/// Launch configuration for one RPC extension process.
+///
+/// `env` is merged over the host's inherited environment; `cwd` is only set
+/// when present. This is not a sandbox: the child runs with the same user
+/// privileges as the host process.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RpcProcessConfig {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
+}
+
+impl RpcProcessConfig {
+    pub fn new(command: impl Into<String>) -> Self {
+        Self {
+            command: command.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn arg(mut self, arg: impl Into<String>) -> Self {
+        self.args.push(arg.into());
+        self
+    }
+
+    pub fn args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.args.extend(args.into_iter().map(Into::into));
+        self
+    }
+
+    pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.insert(key.into(), value.into());
+        self
+    }
+
+    pub fn cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
+        self.cwd = Some(cwd.into());
+        self
+    }
+}
+
+/// Transport limits for one RPC process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RpcLimits {
+    pub max_message_bytes: usize,
+    pub shutdown_grace: Duration,
+}
+
+impl Default for RpcLimits {
+    fn default() -> Self {
+        Self {
+            max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+            shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
+        }
+    }
+}
+
+/// Observed child exit state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RpcExit {
+    pub code: Option<i32>,
+    pub success: bool,
+}
+
+struct ProcessShared {
+    pid: u32,
+    label: String,
+    connection: RpcConnection,
+    limits: RpcLimits,
+    shutdown_requested: AtomicBool,
+    exit: Mutex<Option<RpcExit>>,
+}
+
+struct ProcessInner {
+    shared: Arc<ProcessShared>,
+    supervisor: Mutex<Option<JoinHandle<()>>>,
+    stderr_thread: Mutex<Option<JoinHandle<()>>>,
+    shutdown_lock: Mutex<()>,
+}
+
+/// Handle to one running JSON-RPC extension process. Cloning shares the child
+/// and connection; dropping the last clone reaps the child.
+#[derive(Clone)]
+pub struct RpcProcess {
+    inner: Arc<ProcessInner>,
+}
+
+impl fmt::Debug for RpcProcess {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RpcProcess")
+            .field("pid", &self.pid())
+            .field("exited", &self.has_exited())
+            .finish()
+    }
+}
+
+impl RpcProcess {
+    /// Spawns the child with piped stdin/stdout/stderr and starts its reader,
+    /// writer, stderr-drain, and supervisor threads.
+    pub fn spawn(config: RpcProcessConfig, limits: RpcLimits) -> Result<Self, LoomError> {
+        if config.command.trim().is_empty() {
+            return Err(LoomError::config(
+                "RPC extension process command must not be empty",
+            ));
+        }
+        let mut command = Command::new(&config.command);
+        command.args(&config.args);
+        command.envs(&config.env);
+        if let Some(cwd) = &config.cwd {
+            command.current_dir(cwd);
+        }
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().map_err(|error| {
+            LoomError::config(format!(
+                "failed to spawn RPC extension command `{}`: {error}",
+                config.command
+            ))
+        })?;
+        let pid = child.id();
+        let stdin = child.stdin.take().ok_or_else(|| {
+            LoomError::new(
+                ErrorKind::Internal,
+                "failed to capture extension process stdin",
+            )
+        })?;
+        let stdout = child.stdout.take().ok_or_else(|| {
+            LoomError::new(
+                ErrorKind::Internal,
+                "failed to capture extension process stdout",
+            )
+        })?;
+        let stderr = child.stderr.take().ok_or_else(|| {
+            LoomError::new(
+                ErrorKind::Internal,
+                "failed to capture extension process stderr",
+            )
+        })?;
+        let label = config.command.clone();
+        let connection = match RpcConnection::new(
+            Box::new(stdout),
+            Box::new(stdin),
+            label.clone(),
+            limits.max_message_bytes,
+        ) {
+            Ok(connection) => connection,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        };
+        let shared = Arc::new(ProcessShared {
+            pid,
+            label: label.clone(),
+            connection,
+            limits,
+            shutdown_requested: AtomicBool::new(false),
+            exit: Mutex::new(None),
+        });
+        let stderr_label = label.clone();
+        let stderr_handle = match thread::Builder::new()
+            .name("loom-ext-rpc-stderr".to_string())
+            .spawn(move || stderr_loop(stderr, stderr_label))
+        {
+            Ok(handle) => handle,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let connection = shared.connection.clone();
+                connection.fail_closed(LoomError::new(
+                    ErrorKind::Internal,
+                    format!("failed to spawn extension stderr thread: {error}"),
+                ));
+                connection.close_input();
+                connection.join_background();
+                return Err(LoomError::new(
+                    ErrorKind::Internal,
+                    format!("failed to spawn extension stderr thread: {error}"),
+                ));
+            }
+        };
+        let child_slot = Arc::new(Mutex::new(Some(child)));
+        let supervisor_slot = Arc::clone(&child_slot);
+        let supervisor_shared = Arc::clone(&shared);
+        let supervisor_handle = match thread::Builder::new()
+            .name("loom-ext-rpc-supervisor".to_string())
+            .spawn(move || {
+                let child = supervisor_slot
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .take();
+                if let Some(child) = child {
+                    supervisor_loop(supervisor_shared, child);
+                }
+            }) {
+            Ok(handle) => handle,
+            Err(error) => {
+                let child = child_slot
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .take();
+                if let Some(mut child) = child {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                let connection = shared.connection.clone();
+                connection.fail_closed(LoomError::new(
+                    ErrorKind::Internal,
+                    format!("failed to spawn extension supervisor thread: {error}"),
+                ));
+                connection.close_input();
+                connection.join_background();
+                let _ = stderr_handle.join();
+                return Err(LoomError::new(
+                    ErrorKind::Internal,
+                    format!("failed to spawn extension supervisor thread: {error}"),
+                ));
+            }
+        };
+        Ok(Self {
+            inner: Arc::new(ProcessInner {
+                shared,
+                supervisor: Mutex::new(Some(supervisor_handle)),
+                stderr_thread: Mutex::new(Some(stderr_handle)),
+                shutdown_lock: Mutex::new(()),
+            }),
+        })
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.inner.shared.pid
+    }
+
+    pub fn has_exited(&self) -> bool {
+        self.inner
+            .shared
+            .exit
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_some()
+    }
+
+    pub fn exit_status(&self) -> Option<RpcExit> {
+        *self
+            .inner
+            .shared
+            .exit
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    pub fn exit_code(&self) -> Option<i32> {
+        self.exit_status().and_then(|exit| exit.code)
+    }
+
+    /// Sends one JSON-RPC request and waits up to `timeout`.
+    pub async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, LoomError> {
+        self.inner
+            .shared
+            .connection
+            .request(method, params, timeout)
+            .await
+    }
+
+    /// Sends one JSON-RPC notification.
+    pub fn notify(&self, method: &str, params: Value) -> Result<(), LoomError> {
+        self.inner.shared.connection.notify(method, params)
+    }
+
+    /// Closes stdin, waits the configured grace period, then kills and reaps
+    /// the child. Idempotent and safe to call from `Drop`.
+    pub fn shutdown(&self) {
+        self.inner.shutdown_blocking();
+    }
+
+    pub(crate) async fn request_cancellable(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        cancel: Option<&CancellationToken>,
+        cancel_notification: Option<(&str, Value)>,
+    ) -> Result<Value, LoomError> {
+        self.inner
+            .shared
+            .connection
+            .request_cancellable(method, params, timeout, cancel, cancel_notification)
+            .await
+    }
+
+    pub(crate) fn register_progress(
+        &self,
+        call_id: impl Into<String>,
+        sender: ToolUpdateSender,
+    ) -> ProgressGuard {
+        self.inner
+            .shared
+            .connection
+            .register_progress(call_id, sender)
+    }
+}
+
+impl ProcessInner {
+    fn shutdown_blocking(&self) {
+        let _guard = self
+            .shutdown_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.shared.shutdown_requested.store(true, Ordering::SeqCst);
+        self.shared.connection.close_input();
+        let supervisor = self
+            .supervisor
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(handle) = supervisor {
+            let _ = handle.join();
+        }
+        let has_exit = self
+            .shared
+            .exit
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_some();
+        if !has_exit {
+            let mut exit = self.shared.exit.lock().unwrap_or_else(|e| e.into_inner());
+            *exit = Some(RpcExit {
+                code: None,
+                success: false,
+            });
+            drop(exit);
+            self.shared.connection.fail_closed(
+                LoomError::new(
+                    ErrorKind::Upstream,
+                    format!(
+                        "extension process exited: supervisor stopped for `{}`",
+                        self.shared.label
+                    ),
+                )
+                .with_phase(ErrorPhase::Transport),
+            );
+        } else {
+            self.shared.connection.fail_closed(
+                LoomError::new(
+                    ErrorKind::Upstream,
+                    format!("extension process exited for `{}`", self.shared.label),
+                )
+                .with_phase(ErrorPhase::Transport),
+            );
+        }
+        let stderr = self
+            .stderr_thread
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(handle) = stderr {
+            let _ = handle.join();
+        }
+        self.shared.connection.join_background();
+    }
+}
+
+impl Drop for ProcessInner {
+    fn drop(&mut self) {
+        self.shutdown_blocking();
+    }
+}
+
+fn supervisor_loop(shared: Arc<ProcessShared>, mut child: Child) {
+    let mut deadline: Option<Instant> = None;
+    loop {
+        let shutting_down = shared.shutdown_requested.load(Ordering::SeqCst);
+        if shutting_down && deadline.is_none() {
+            deadline = Some(Instant::now() + shared.limits.shutdown_grace);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                finish_process(&shared, status, shutting_down);
+                return;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let _ = child.kill();
+                match child.wait() {
+                    Ok(status) => finish_process(&shared, status, shutting_down),
+                    Err(wait_error) => {
+                        record_exit(
+                            &shared,
+                            RpcExit {
+                                code: None,
+                                success: false,
+                            },
+                        );
+                        shared.connection.fail_closed(
+                            LoomError::new(
+                                ErrorKind::Upstream,
+                                format!(
+                                    "extension process exited: wait failed for `{}`: {wait_error} (initial error: {error})",
+                                    shared.label
+                                ),
+                            )
+                            .with_phase(ErrorPhase::Transport),
+                        );
+                    }
+                }
+                return;
+            }
+        }
+        if let Some(deadline) = deadline
+            && Instant::now() >= deadline
+        {
+            let _ = child.kill();
+            match child.wait() {
+                Ok(status) => finish_process(&shared, status, true),
+                Err(error) => {
+                    record_exit(
+                        &shared,
+                        RpcExit {
+                            code: None,
+                            success: false,
+                        },
+                    );
+                    shared.connection.fail_closed(
+                        LoomError::new(
+                            ErrorKind::Upstream,
+                            format!(
+                                "extension process exited: failed to reap `{}`: {error}",
+                                shared.label
+                            ),
+                        )
+                        .with_phase(ErrorPhase::Transport),
+                    );
+                }
+            }
+            return;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn finish_process(shared: &ProcessShared, status: ExitStatus, shutting_down: bool) {
+    record_exit(
+        shared,
+        RpcExit {
+            code: status.code(),
+            success: status.success(),
+        },
+    );
+    let message = if shutting_down {
+        format!("extension process exited: {status}")
+    } else {
+        format!("extension process exited unexpectedly: {status}")
+    };
+    shared.connection.fail_closed(
+        LoomError::new(ErrorKind::Upstream, message).with_phase(ErrorPhase::Transport),
+    );
+}
+
+fn record_exit(shared: &ProcessShared, exit: RpcExit) {
+    let mut slot = shared
+        .exit
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if slot.is_none() {
+        *slot = Some(exit);
+    }
+}
+
+fn stderr_loop(stderr: ChildStderr, label: String) {
+    let mut reader = BufReader::new(stderr);
+    let mut buffer = Vec::new();
+    loop {
+        buffer.clear();
+        match reader.read_until(b'\n', &mut buffer) {
+            Ok(0) => break,
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&buffer);
+                tracing::debug!(
+                    target: "loom_ext_rpc",
+                    extension = %label,
+                    stderr = %line.trim_end(),
+                    "extension stderr"
+                );
+            }
+            Err(_) => break,
+        }
+    }
+}
