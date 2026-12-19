@@ -7,8 +7,8 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::frontmatter::parse_markdown;
 use crate::resources::{
-    PromptTemplate, ResourceError, ResourceSet, ResourceSource, Skill, required_field,
-    validate_skill_name,
+    PromptTemplate, ResourceError, ResourceSet, ResourceSource, Skill, Theme, parse_theme_content,
+    required_field, validate_skill_name,
 };
 
 /// Loads a package's manifest-declared skills and prompt templates relative to
@@ -20,8 +20,21 @@ pub fn load_package_resources(
     prompts: &[String],
     source: ResourceSource,
 ) -> ResourceSet {
+    load_package_resources_with_themes(package_dir, skills, prompts, &[], source)
+}
+
+/// Like [`load_package_resources`], also loading manifest-declared `.json` and
+/// `.toml` theme files.
+pub fn load_package_resources_with_themes(
+    package_dir: &Path,
+    skills: &[String],
+    prompts: &[String],
+    themes: &[String],
+    source: ResourceSource,
+) -> ResourceSet {
     let mut skill_map = BTreeMap::new();
     let mut template_map = BTreeMap::new();
+    let mut theme_map = BTreeMap::new();
     let mut errors = Vec::new();
 
     for relative in skills {
@@ -36,10 +49,14 @@ pub fn load_package_resources(
             &mut errors,
         );
     }
+    for relative in themes {
+        load_bundled_theme(package_dir, relative, source, &mut theme_map, &mut errors);
+    }
 
     ResourceSet {
         skills: skill_map.into_values().collect(),
         templates: template_map.into_values().collect(),
+        themes: theme_map.into_values().collect(),
         errors,
     }
 }
@@ -352,6 +369,48 @@ fn load_bundled_prompt(
             path,
         },
     );
+}
+
+fn load_bundled_theme(
+    package_dir: &Path,
+    relative: &str,
+    source: ResourceSource,
+    themes: &mut BTreeMap<String, Theme>,
+    errors: &mut Vec<ResourceError>,
+) {
+    let Some(path) = resolve_relative(package_dir, relative, errors) else {
+        return;
+    };
+    if require_regular_file(&path, package_dir, errors).is_none() {
+        return;
+    }
+    let is_toml = match path.extension().and_then(|ext| ext.to_str()) {
+        Some("json") => false,
+        Some("toml") => true,
+        _ => {
+            errors.push(ResourceError::new(
+                &path,
+                "bundled theme must be a json or toml file",
+            ));
+            return;
+        }
+    };
+    let content = match fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(err) => {
+            errors.push(ResourceError::new(
+                &path,
+                format!("failed to read file: {err}"),
+            ));
+            return;
+        }
+    };
+    match parse_theme_content(&path, source, &content, is_toml) {
+        Ok(theme) => {
+            themes.insert(theme.name.clone(), theme);
+        }
+        Err(message) => errors.push(ResourceError::new(&path, message)),
+    }
 }
 
 #[cfg(test)]

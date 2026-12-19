@@ -1,6 +1,6 @@
 use loom_core::{
-    ContentBlock, InteractionResolution, LoomError, Message, PendingInteraction, PromptSection,
-    Role, Usage,
+    ContentBlock, InteractionResolution, LoomError, Message, MessageProvenance, PendingInteraction,
+    PromptSection, Role, Usage,
 };
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -42,6 +42,16 @@ pub enum ExtensionInputVisibility {
     #[default]
     User,
     ModelOnly,
+}
+
+/// Which projections an extension content entry is visible to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtensionContentVisibility {
+    ModelOnly,
+    UserOnly,
+    #[default]
+    Both,
 }
 
 /// Severity of an extension state status line.
@@ -162,6 +172,23 @@ pub enum EntryKind {
         value: serde_json::Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         status: Option<ExtensionStateStatus>,
+    },
+    /// Branch-scoped session metadata. `value: null` is an unset/removal
+    /// tombstone for `(namespace, key)`; host metadata never projects into a
+    /// model or client transcript.
+    SessionMetadata {
+        namespace: String,
+        key: String,
+        value: serde_json::Value,
+    },
+    /// Extension-authored content projected as a synthetic user-role message
+    /// according to `visibility` and stamped with explicit provenance.
+    ExtensionContent {
+        extension: String,
+        custom_type: String,
+        visibility: ExtensionContentVisibility,
+        provenance: MessageProvenance,
+        content: Vec<ContentBlock>,
     },
 }
 

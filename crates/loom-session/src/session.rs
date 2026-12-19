@@ -3,7 +3,8 @@ use std::collections::{HashMap, HashSet};
 use loom_core::{ContentBlock, ContextTrust, LoomError, Message, MessageProvenance, Role};
 
 use crate::entry::{
-    EntryId, EntryKind, ExtensionInputVisibility, SessionEntry, SubagentNotificationKind,
+    EntryId, EntryKind, ExtensionContentVisibility, ExtensionInputVisibility, SessionEntry,
+    SubagentNotificationKind,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -98,15 +99,19 @@ impl Session {
     }
 }
 
-/// Whether an entry appears in client-visible history. Only `model_only`
-/// extension inputs are hidden; all other entries retain existing behavior.
+/// Whether an entry appears in client-visible history. `model_only` extension
+/// inputs and extension content are hidden, as is host-only session metadata;
+/// all other entries retain existing behavior.
 pub fn is_client_visible_entry(entry: &SessionEntry) -> bool {
     !matches!(
         &entry.kind,
         EntryKind::ExtensionInput {
             visibility: ExtensionInputVisibility::ModelOnly,
             ..
-        }
+        } | EntryKind::ExtensionContent {
+            visibility: ExtensionContentVisibility::ModelOnly,
+            ..
+        } | EntryKind::SessionMetadata { .. }
     )
 }
 
@@ -210,7 +215,41 @@ pub(crate) fn project_entry(entry: &SessionEntry) -> Option<Message> {
             }
             Some(message)
         }
+        EntryKind::ExtensionContent {
+            visibility,
+            provenance,
+            content,
+            ..
+        } => match visibility {
+            ExtensionContentVisibility::UserOnly => None,
+            ExtensionContentVisibility::ModelOnly | ExtensionContentVisibility::Both => {
+                Some(Message::new(Role::User, content.clone()).with_provenance(provenance.clone()))
+            }
+        },
         _ => None,
+    }
+}
+
+/// Client projection for a single entry. Mirrors [`project_entry`] but swaps
+/// extension content visibility: `model_only` content is hidden and
+/// `user_only` content is shown to clients.
+fn project_entry_for_client(entry: &SessionEntry) -> Option<Message> {
+    match &entry.kind {
+        EntryKind::ExtensionContent {
+            visibility: ExtensionContentVisibility::ModelOnly,
+            ..
+        } => None,
+        EntryKind::ExtensionContent {
+            visibility: ExtensionContentVisibility::UserOnly | ExtensionContentVisibility::Both,
+            provenance,
+            content,
+            ..
+        } => Some(Message::new(Role::User, content.clone()).with_provenance(provenance.clone())),
+        EntryKind::ExtensionInput {
+            visibility: ExtensionInputVisibility::ModelOnly,
+            ..
+        } => None,
+        _ => project_entry(entry),
     }
 }
 
@@ -279,6 +318,13 @@ pub(crate) fn is_synthetic_summary_message(message: &Message) -> bool {
 pub(crate) fn effective_messages(
     path: &[&SessionEntry],
 ) -> Result<Vec<(Option<EntryId>, Message)>, LoomError> {
+    effective_messages_with(path, project_entry)
+}
+
+fn effective_messages_with(
+    path: &[&SessionEntry],
+    project: fn(&SessionEntry) -> Option<Message>,
+) -> Result<Vec<(Option<EntryId>, Message)>, LoomError> {
     let ordered = validated_path(path)?;
 
     // Find the last compaction entry on the path. v2 boundaries use
@@ -331,7 +377,7 @@ pub(crate) fn effective_messages(
         if keep_from.is_some_and(|start| idx < start) {
             continue;
         }
-        if let Some(message) = project_entry(entry) {
+        if let Some(message) = project(entry) {
             out.push((Some(entry.id.clone()), message));
         }
     }
@@ -350,15 +396,7 @@ pub fn project_messages(path: &[&SessionEntry]) -> Result<Vec<Message>, LoomErro
 fn client_effective_messages(
     path: &[&SessionEntry],
 ) -> Result<Vec<(Option<EntryId>, Message)>, LoomError> {
-    let hidden: HashSet<&str> = path
-        .iter()
-        .filter(|entry| !is_client_visible_entry(entry))
-        .map(|entry| entry.id.as_str())
-        .collect();
-    Ok(effective_messages(path)?
-        .into_iter()
-        .filter(|(id, _)| id.as_deref().is_none_or(|id| !hidden.contains(id)))
-        .collect())
+    effective_messages_with(path, project_entry_for_client)
 }
 
 fn project_client_messages(path: &[&SessionEntry]) -> Result<Vec<Message>, LoomError> {

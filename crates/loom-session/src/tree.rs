@@ -87,6 +87,8 @@ fn entry_kind_name(kind: &EntryKind) -> &'static str {
         EntryKind::SubagentNotification { .. } => "subagent_notification",
         EntryKind::ExtensionInput { .. } => "extension_input",
         EntryKind::ExtensionState { .. } => "extension_state",
+        EntryKind::SessionMetadata { .. } => "session_metadata",
+        EntryKind::ExtensionContent { .. } => "extension_content",
     }
 }
 
@@ -154,6 +156,14 @@ fn entry_label(entry: &SessionEntry) -> Option<String> {
             ),
             None => format!("state: {extension}.{key}"),
         },
+        EntryKind::SessionMetadata { namespace, key, .. } => {
+            format!("session metadata: {namespace}.{key}")
+        }
+        EntryKind::ExtensionContent {
+            extension,
+            custom_type,
+            ..
+        } => format!("extension content: {extension}.{custom_type}"),
     };
     preview(&label)
 }

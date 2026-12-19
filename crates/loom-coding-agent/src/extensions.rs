@@ -206,6 +206,22 @@ impl loom_ext::EntrySink for SessionEntrySink {
                     value,
                     status: crate::extension_runtime::to_extension_status(status),
                 },
+                loom_session::ExtensionReadEntry::Content {
+                    entry_id,
+                    custom_type,
+                    visibility,
+                    provenance,
+                    content,
+                } => loom_ext::ExtensionReadEntry::Custom {
+                    entry_id,
+                    namespace: custom_type,
+                    data: serde_json::json!({
+                        "type": "extension_content",
+                        "visibility": visibility,
+                        "provenance": provenance,
+                        "content": content,
+                    }),
+                },
             })
             .collect())
     }

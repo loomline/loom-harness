@@ -1,0 +1,232 @@
+//! Dynamic resource discovery hooks.
+//!
+//! Hooks run after base resource discovery and may contribute skills, prompt
+//! templates, and themes. Contributions always carry
+//! [`ResourceSource::Extension`] and a virtual `<extension>` path. Later hooks
+//! override earlier hooks and base resources with the same name per kind.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use loom_core::LoomError;
+use serde::{Deserialize, Serialize};
+
+use crate::filter::{ResourceFilterSet, ResourceScope};
+use crate::resources::{
+    PromptTemplate, ResourceError, ResourceSet, ResourceSource, Skill, Theme,
+    validate_resource_token_name, validate_skill_name, validate_theme_name,
+};
+
+/// Virtual path assigned to resources contributed by discovery hooks.
+pub const EXTENSION_VIRTUAL_PATH: &str = "<extension>";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceDiscoveryContext {
+    pub workspace: PathBuf,
+    pub config_dir: PathBuf,
+    pub project_trusted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillContribution {
+    pub name: String,
+    pub description: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptContribution {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThemeContribution {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub data: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredResources {
+    #[serde(default)]
+    pub skills: Vec<SkillContribution>,
+    #[serde(default)]
+    pub templates: Vec<PromptContribution>,
+    #[serde(default)]
+    pub themes: Vec<ThemeContribution>,
+}
+
+#[async_trait]
+pub trait ResourceDiscoveryHook: Send + Sync {
+    async fn discover(
+        &self,
+        context: &ResourceDiscoveryContext,
+        filter: &ResourceFilterSet,
+    ) -> Result<DiscoveredResources, LoomError>;
+}
+
+/// Runs `hooks` in order over `base`, records hook and contribution errors,
+/// merges valid contributions (later same-name entries win), and finally
+/// applies `filter` with each resource's own source scope.
+pub async fn apply_discovery_hooks(
+    base: ResourceSet,
+    hooks: &[Arc<dyn ResourceDiscoveryHook>],
+    context: &ResourceDiscoveryContext,
+    filter: &ResourceFilterSet,
+) -> ResourceSet {
+    let mut skills: BTreeMap<String, Skill> = base
+        .skills
+        .into_iter()
+        .map(|skill| (skill.name.clone(), skill))
+        .collect();
+    let mut templates: BTreeMap<String, PromptTemplate> = base
+        .templates
+        .into_iter()
+        .map(|template| (template.name.clone(), template))
+        .collect();
+    let mut themes: BTreeMap<String, Theme> = base
+        .themes
+        .into_iter()
+        .map(|theme| (theme.name.clone(), theme))
+        .collect();
+    let mut errors = base.errors;
+
+    for hook in hooks {
+        match hook.discover(context, filter).await {
+            Ok(discovered) => {
+                merge_skills(discovered.skills, &mut skills, &mut errors);
+                merge_templates(discovered.templates, &mut templates, &mut errors);
+                merge_themes(discovered.themes, &mut themes, &mut errors);
+            }
+            Err(err) => errors.push(ResourceError::new(
+                context.workspace.clone(),
+                format!("resource discovery hook failed: {err}"),
+            )),
+        }
+    }
+
+    let mut result = ResourceSet {
+        skills: skills.into_values().collect(),
+        templates: templates.into_values().collect(),
+        themes: themes.into_values().collect(),
+        errors,
+    };
+    filter.apply(&mut result, ResourceScope::All);
+    result
+}
+
+fn extension_path() -> PathBuf {
+    PathBuf::from(EXTENSION_VIRTUAL_PATH)
+}
+
+fn contribution_error(kind: &str, name: &str, message: impl AsRef<str>) -> ResourceError {
+    ResourceError::new(
+        EXTENSION_VIRTUAL_PATH,
+        format!("invalid {kind} contribution `{name}`: {}", message.as_ref()),
+    )
+}
+
+fn merge_skills(
+    contributions: Vec<SkillContribution>,
+    skills: &mut BTreeMap<String, Skill>,
+    errors: &mut Vec<ResourceError>,
+) {
+    for contribution in contributions {
+        if let Err(message) = validate_skill_name(&contribution.name) {
+            errors.push(contribution_error("skill", &contribution.name, message));
+            continue;
+        }
+        if contribution.description.trim().is_empty() {
+            errors.push(contribution_error(
+                "skill",
+                &contribution.name,
+                "description must not be empty",
+            ));
+            continue;
+        }
+        let name = contribution.name;
+        skills.insert(
+            name.clone(),
+            Skill {
+                name,
+                description: contribution.description,
+                body: contribution.body,
+                source: ResourceSource::Extension,
+                path: extension_path(),
+            },
+        );
+    }
+}
+
+fn merge_templates(
+    contributions: Vec<PromptContribution>,
+    templates: &mut BTreeMap<String, PromptTemplate>,
+    errors: &mut Vec<ResourceError>,
+) {
+    for contribution in contributions {
+        if let Err(message) = validate_resource_token_name("prompt", &contribution.name) {
+            errors.push(contribution_error("prompt", &contribution.name, message));
+            continue;
+        }
+        let name = contribution.name;
+        templates.insert(
+            name.clone(),
+            PromptTemplate {
+                name,
+                description: contribution.description,
+                body: contribution.body,
+                source: ResourceSource::Extension,
+                path: extension_path(),
+            },
+        );
+    }
+}
+
+fn merge_themes(
+    contributions: Vec<ThemeContribution>,
+    themes: &mut BTreeMap<String, Theme>,
+    errors: &mut Vec<ResourceError>,
+) {
+    for contribution in contributions {
+        if let Err(message) = validate_theme_name(&contribution.name) {
+            errors.push(contribution_error("theme", &contribution.name, message));
+            continue;
+        }
+        match &contribution.data {
+            serde_json::Value::Object(map) if !map.is_empty() => {}
+            serde_json::Value::Object(_) => {
+                errors.push(contribution_error(
+                    "theme",
+                    &contribution.name,
+                    "theme data object must not be empty",
+                ));
+                continue;
+            }
+            _ => {
+                errors.push(contribution_error(
+                    "theme",
+                    &contribution.name,
+                    "theme data must be an object",
+                ));
+                continue;
+            }
+        }
+        let name = contribution.name;
+        themes.insert(
+            name.clone(),
+            Theme {
+                name,
+                description: contribution.description,
+                data: contribution.data,
+                source: ResourceSource::Extension,
+                path: extension_path(),
+            },
+        );
+    }
+}

@@ -2,11 +2,14 @@
 
 use std::collections::BTreeMap;
 
-use loom_core::{ErrorKind, LoomError};
+use loom_core::{ContentBlock, ErrorKind, LoomError, MessageProvenance};
 use serde::{Deserialize, Serialize};
 
-use crate::entry::{EntryId, EntryKind, ExtensionStateStatus, SessionEntry};
+use crate::entry::{
+    EntryId, EntryKind, ExtensionContentVisibility, ExtensionStateStatus, SessionEntry,
+};
 use crate::session::Session;
+use crate::store::SessionStore;
 
 /// Build the prefixed namespace stored on custom entries owned by an extension.
 pub fn extension_namespace(extension: &str, namespace: &str) -> String {
@@ -52,6 +55,89 @@ pub enum ExtensionReadEntry {
         value: serde_json::Value,
         status: Option<ExtensionStateStatus>,
     },
+    Content {
+        entry_id: EntryId,
+        custom_type: String,
+        visibility: ExtensionContentVisibility,
+        provenance: MessageProvenance,
+        content: Vec<ContentBlock>,
+    },
+}
+
+const MAX_CUSTOM_TYPE_CHARS: usize = 64;
+
+fn invalid(message: impl Into<String>) -> LoomError {
+    LoomError::new(ErrorKind::InvalidRequest, message)
+}
+
+fn validate_extension_id(extension: &str) -> Result<(), LoomError> {
+    if extension.is_empty()
+        || !extension
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(invalid(format!(
+            "invalid extension id `{extension}`: allowed characters are ASCII letters, digits, `-`, and `_`"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_custom_type(custom_type: &str) -> Result<(), LoomError> {
+    if custom_type.is_empty() || custom_type.chars().count() > MAX_CUSTOM_TYPE_CHARS {
+        return Err(invalid(format!(
+            "invalid custom_type `{custom_type}`: must be 1..={MAX_CUSTOM_TYPE_CHARS} characters"
+        )));
+    }
+    if !custom_type
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-'))
+    {
+        return Err(invalid(format!(
+            "invalid custom_type `{custom_type}`: allowed characters are ASCII letters, digits, `_`, `.`, `:`, and `-`"
+        )));
+    }
+    Ok(())
+}
+
+/// Append an extension content entry with explicit provenance. The entry is
+/// projected according to `visibility`; model-facing projections render it as
+/// a synthetic user message and preserve `provenance` verbatim.
+#[allow(clippy::too_many_arguments)]
+pub fn append_extension_content(
+    store: &dyn SessionStore,
+    session_id: &str,
+    extension: &str,
+    custom_type: &str,
+    visibility: ExtensionContentVisibility,
+    provenance: MessageProvenance,
+    content: Vec<ContentBlock>,
+) -> Result<SessionEntry, LoomError> {
+    validate_extension_id(extension)?;
+    validate_custom_type(custom_type)?;
+    if content.is_empty() {
+        return Err(invalid("extension content must not be empty"));
+    }
+    if provenance.source.trim().is_empty() {
+        return Err(invalid(
+            "extension content provenance source must not be empty",
+        ));
+    }
+    if provenance.kind.trim().is_empty() {
+        return Err(invalid(
+            "extension content provenance kind must not be empty",
+        ));
+    }
+    store.append(
+        session_id,
+        EntryKind::ExtensionContent {
+            extension: extension.to_string(),
+            custom_type: custom_type.to_string(),
+            visibility,
+            provenance,
+            content,
+        },
+    )
 }
 
 /// Fold the active branch's `ExtensionState` entries into the latest snapshot
@@ -88,9 +174,10 @@ pub fn extension_states(session: &Session) -> Result<Vec<ExtensionStateSnapshot>
 ///
 /// Custom entries are owned when their namespace parses as
 /// `extension:<owner>:<declared>`; the returned `namespace` is the declared
-/// part. `namespace` filters custom entries only; extension state entries are
-/// always included. `after` must name an entry on the active path and makes the
-/// read incremental, starting strictly after that entry.
+/// part. `namespace` filters custom entries only; extension state and
+/// extension content entries are always included. `after` must name an entry on
+/// the active path and makes the read incremental, starting strictly after that
+/// entry.
 pub fn read_extension_entries(
     session: &Session,
     extension: &str,
@@ -144,6 +231,21 @@ pub fn read_extension_entries(
                     revision: revision_for(index),
                     value: value.clone(),
                     status: status.clone(),
+                });
+            }
+            EntryKind::ExtensionContent {
+                extension: owner,
+                custom_type,
+                visibility,
+                provenance,
+                content,
+            } if owner == extension => {
+                out.push(ExtensionReadEntry::Content {
+                    entry_id: entry.id.clone(),
+                    custom_type: custom_type.clone(),
+                    visibility: *visibility,
+                    provenance: provenance.clone(),
+                    content: content.clone(),
                 });
             }
             _ => {}

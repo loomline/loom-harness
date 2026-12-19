@@ -458,6 +458,7 @@ fn skills_metadata_body_is_deterministic() {
             },
         ],
         templates: Vec::new(),
+        themes: Vec::new(),
         errors: Vec::new(),
     };
     assert_eq!(

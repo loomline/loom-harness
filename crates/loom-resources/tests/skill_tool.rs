@@ -27,6 +27,7 @@ fn sample_set() -> Arc<ResourceSet> {
             },
         ],
         templates: Vec::new(),
+        themes: Vec::new(),
         errors: Vec::new(),
     })
 }

@@ -4,6 +4,7 @@ pub mod entry;
 pub mod extension;
 pub mod interaction;
 pub mod media;
+pub mod metadata;
 pub mod microcompact;
 pub mod prompt;
 pub mod session;
@@ -24,16 +25,23 @@ pub use compaction::{
     plan_compaction, plan_compaction_forced, plan_partial_compaction,
 };
 pub use entry::{
-    CURRENT_SCHEMA_VERSION, EntryId, EntryKind, ExtensionInputVisibility, ExtensionStateLevel,
-    ExtensionStateStatus, LeafRecord, ParsedLine, SessionEntry, SubagentNotificationKind,
-    migrate_entry, parse_entry_line, parse_entry_line_at,
+    CURRENT_SCHEMA_VERSION, EntryId, EntryKind, ExtensionContentVisibility,
+    ExtensionInputVisibility, ExtensionStateLevel, ExtensionStateStatus, LeafRecord, ParsedLine,
+    SessionEntry, SubagentNotificationKind, migrate_entry, parse_entry_line, parse_entry_line_at,
 };
 pub use extension::{
-    ExtensionReadEntry, ExtensionStateSnapshot, extension_namespace, extension_states,
-    find_extension_input, parse_extension_namespace, read_extension_entries,
+    ExtensionReadEntry, ExtensionStateSnapshot, append_extension_content, extension_namespace,
+    extension_states, find_extension_input, parse_extension_namespace, read_extension_entries,
 };
 pub use interaction::{pending_interactions, resolve_interaction};
 pub use media::{count_context_media, limit_context_media};
+pub use metadata::{
+    SESSION_METADATA_NAMESPACE, SessionBookmark, add_session_label, clear_session_name,
+    list_session_metadata_namespaces, remove_session_bookmark, remove_session_label,
+    remove_session_metadata, session_bookmarks, session_labels, session_metadata,
+    session_metadata_value, session_name, set_session_bookmark, set_session_metadata,
+    set_session_name,
+};
 pub use microcompact::{MicroCompactionConfig, microcompact_messages};
 pub use prompt::{PromptSnapshotRecord, latest_prompt_snapshot, record_prompt_snapshot};
 pub use session::{

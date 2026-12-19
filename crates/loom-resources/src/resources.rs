@@ -12,6 +12,7 @@ use crate::frontmatter::parse_markdown;
 pub enum ResourceSource {
     User,
     Project,
+    Extension,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,6 +144,19 @@ pub struct ResourceError {
     pub message: String,
 }
 
+/// Free-form UI theme contributed by user config, trusted project config, a
+/// package, or an extension discovery hook. `data` holds the parsed JSON/TOML
+/// object; frontends decide how to interpret its fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Theme {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub data: serde_json::Value,
+    pub source: ResourceSource,
+    pub path: PathBuf,
+}
+
 impl ResourceError {
     pub fn new(path: impl Into<PathBuf>, message: impl Into<String>) -> Self {
         Self {
@@ -168,6 +182,7 @@ impl std::error::Error for ResourceError {}
 pub struct ResourceSet {
     pub skills: Vec<Skill>,
     pub templates: Vec<PromptTemplate>,
+    pub themes: Vec<Theme>,
     pub errors: Vec<ResourceError>,
 }
 
@@ -178,6 +193,10 @@ impl ResourceSet {
 
     pub fn template(&self, name: &str) -> Option<&PromptTemplate> {
         self.templates.iter().find(|template| template.name == name)
+    }
+
+    pub fn theme(&self, name: &str) -> Option<&Theme> {
+        self.themes.iter().find(|theme| theme.name == name)
     }
 
     /// Deterministic skill metadata lines for prompt injection, including each
@@ -202,20 +221,21 @@ impl ResourceSet {
         Some(format!("{SKILL_PATH_GUIDANCE}\n\n{entries}"))
     }
 
-    /// True when no skills or templates loaded; discovery errors do not count
-    /// as resources.
+    /// True when no skills, templates, or themes loaded; discovery errors do
+    /// not count as resources.
     pub fn is_empty(&self) -> bool {
-        self.skills.is_empty() && self.templates.is_empty()
+        self.skills.is_empty() && self.templates.is_empty() && self.themes.is_empty()
     }
 }
 
 /// Discover user resources from `config_dir` and, when trusted, project
 /// resources from `workspace/.loom`. User resources load first, then project
-/// resources overwrite same-named entries; both lists are emitted sorted by
+/// resources overwrite same-named entries; all lists are emitted sorted by
 /// name so callers see deterministic output regardless of load order.
 pub fn load_resources(workspace: &Path, config_dir: &Path, project_trusted: bool) -> ResourceSet {
     let mut skills = BTreeMap::new();
     let mut templates = BTreeMap::new();
+    let mut themes = BTreeMap::new();
     let mut errors = Vec::new();
 
     load_skills(
@@ -228,6 +248,12 @@ pub fn load_resources(workspace: &Path, config_dir: &Path, project_trusted: bool
         &config_dir.join("prompts"),
         ResourceSource::User,
         &mut templates,
+        &mut errors,
+    );
+    load_themes(
+        &config_dir.join("themes"),
+        ResourceSource::User,
+        &mut themes,
         &mut errors,
     );
     if project_trusted {
@@ -243,11 +269,18 @@ pub fn load_resources(workspace: &Path, config_dir: &Path, project_trusted: bool
             &mut templates,
             &mut errors,
         );
+        load_themes(
+            &workspace.join(".loom").join("themes"),
+            ResourceSource::Project,
+            &mut themes,
+            &mut errors,
+        );
     }
 
     ResourceSet {
         skills: skills.into_values().collect(),
         templates: templates.into_values().collect(),
+        themes: themes.into_values().collect(),
         errors,
     }
 }
@@ -417,19 +450,23 @@ pub(crate) fn required_field(
     }
 }
 
-pub(crate) fn validate_skill_name(name: &str) -> Result<(), String> {
+pub(crate) fn validate_resource_token_name(kind: &str, name: &str) -> Result<(), String> {
     if name.is_empty() {
-        return Err("skill name must not be empty".to_string());
+        return Err(format!("{kind} name must not be empty"));
     }
     if name
         .chars()
         .any(|c| c.is_whitespace() || c == '/' || c == '\\')
     {
         return Err(format!(
-            "invalid skill name `{name}`: must be a single token without whitespace, `/`, or `\\`"
+            "invalid {kind} name `{name}`: must be a single token without whitespace, `/`, or `\\`"
         ));
     }
     Ok(())
+}
+
+pub(crate) fn validate_skill_name(name: &str) -> Result<(), String> {
+    validate_resource_token_name("skill", name)
 }
 
 fn load_templates(
@@ -505,4 +542,116 @@ fn load_templates(
             },
         );
     }
+}
+
+fn load_themes(
+    dir: &Path,
+    source: ResourceSource,
+    themes: &mut BTreeMap<String, Theme>,
+    errors: &mut Vec<ResourceError>,
+) {
+    for (_, path) in sorted_entries(dir, errors) {
+        let extension = path.extension().and_then(|ext| ext.to_str());
+        let is_toml = match extension {
+            Some("json") => false,
+            Some("toml") => true,
+            _ => continue,
+        };
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(err) => {
+                errors.push(ResourceError::new(
+                    &path,
+                    format!("failed to read metadata: {err}"),
+                ));
+                continue;
+            }
+        };
+        if metadata.file_type().is_symlink() {
+            errors.push(ResourceError::new(
+                &path,
+                "symbolic links are not allowed in resource directories",
+            ));
+            continue;
+        }
+        if !metadata.is_file() {
+            continue;
+        }
+        let content = match fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(err) => {
+                errors.push(ResourceError::new(
+                    &path,
+                    format!("failed to read file: {err}"),
+                ));
+                continue;
+            }
+        };
+        match parse_theme_content(&path, source, &content, is_toml) {
+            Ok(theme) => {
+                themes.insert(theme.name.clone(), theme);
+            }
+            Err(message) => errors.push(ResourceError::new(&path, message)),
+        }
+    }
+}
+
+pub(crate) fn validate_theme_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("theme name must not be empty".to_string());
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(format!(
+            "invalid theme name `{name}`: allowed characters are ASCII letters, digits, `-`, and `_`"
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_theme_content(
+    path: &Path,
+    source: ResourceSource,
+    content: &str,
+    is_toml: bool,
+) -> Result<Theme, String> {
+    let value = if is_toml {
+        let parsed: toml::Value =
+            toml::from_str(content).map_err(|err| format!("failed to parse theme TOML: {err}"))?;
+        serde_json::to_value(parsed)
+            .map_err(|err| format!("failed to convert theme TOML: {err}"))?
+    } else {
+        serde_json::from_str::<serde_json::Value>(content)
+            .map_err(|err| format!("failed to parse theme JSON: {err}"))?
+    };
+    let serde_json::Value::Object(map) = &value else {
+        return Err("theme must be a JSON/TOML object".to_string());
+    };
+    if map.is_empty() {
+        return Err("theme object must not be empty".to_string());
+    }
+    let name = match map.get("name") {
+        Some(serde_json::Value::String(name)) => name.clone(),
+        Some(_) => return Err("theme `name` must be a string".to_string()),
+        None => path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .map(str::to_string)
+            .ok_or_else(|| "theme file name is not valid UTF-8".to_string())?,
+    };
+    validate_theme_name(&name)?;
+    let description = match map.get("description") {
+        Some(serde_json::Value::String(description)) => Some(description.clone()),
+        Some(_) => return Err("theme `description` must be a string".to_string()),
+        None => None,
+    };
+    Ok(Theme {
+        name,
+        description,
+        data: value,
+        source,
+        path: path.to_path_buf(),
+    })
 }

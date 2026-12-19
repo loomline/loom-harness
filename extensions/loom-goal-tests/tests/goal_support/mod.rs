@@ -430,6 +430,7 @@ pub fn verification_records(session: &CodingSession) -> Vec<Value> {
                 (data.get("kind").and_then(Value::as_str) == Some("verification")).then_some(data)
             }
             ExtensionReadEntry::State { .. } => None,
+            ExtensionReadEntry::Content { .. } => None,
         })
         .collect()
 }
