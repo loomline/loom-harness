@@ -13,18 +13,21 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
   loom-core/           Minimal loop and contracts library; no I/O, light deps only
     src/
       agent.rs         pi-style loop, steering queue, AgentConfig/AgentBuilder, tool/permission gating, debug spans
-      tool.rs          Object-safe Tool trait, ToolSpec, ToolContext (+ updates/ToolUpdateSender), ToolDefinition, schema_for
+      tool.rs          Object-safe Tool trait, ToolSpec, ToolContext (+ updates/ToolUpdateSender), ToolDefinition, ToolExposure/ToolAnnotations/ToolOrigin, schema_for
+      loadout.rs       ToolDescriptor, ToolLoadout ceiling/narrowing/search/activation
+      nested_tool.rs   NestedToolTracker, bounded records/depth, unique call ids, origin attribution
       tool_validate.rs Tool argument coercion and jsonschema validation (returns structured InvalidRequest errors)
       tool_batch.rs    Private sequential preflight + parallel/sequential execution ordering
       tool_exec.rs     Private single tool execution: timeout/cancel, update stream, panic isolation, debug span
       streaming_json.rs Streaming tool-argument JSON parser (StreamingJsonParser, parse_partial_json)
       hooks.rs         Hook trait (transform_input, on_system_prompt, transform_context, convert_to_llm,
-                       before_provider_request, after_provider_response, before/after_tool_call, on_event), HookEvent, HookDecision, HookRegistry
+                       before_provider_request, after_provider_response, typed before/after_tool_call, tool_loadout,
+                       model/thinking selection, provider headers, on_event), HookEvent, HookDecision, HookRegistry
       middleware.rs    Middleware trait + MiddlewareRegistry (model_call/tool_call/compaction/system_prompt; system_prompt returns Result)
       retry.rs         RetryConfig, RetryMiddleware, backoff delay (sole retry owner)
       guard.rs         Private panic isolation helpers (catch_unwind wrappers, panic -> Internal LoomError)
       event.rs         AgentEvent, AgentEndReason, ModelEvent + indexed MessageDelta, RetryStart/End, CompactionStart/End
-      message.rs       Role, ContentBlock (Text/Thinking/ToolCall/ToolResult/Media/Hint/Custom), MediaKind, MediaSource, AgentInput, Message, Usage, StopReason, ToolResult (with error)
+      message.rs       Role, ContentBlock (Text/Thinking/ToolCall/ToolResult/Media/Hint/Custom), MediaKind, MediaSource, AgentInput, Message, Usage, StopReason, ToolResult (with error + structured_output)
       prompt.rs        PromptSection, SystemPrompt, PromptDiff
       provider.rs      ModelProvider trait, ModelRequest, ModelParams (top_p/stop/tool_choice/extra), ToolChoice, ThinkingConfig
       permission.rs    PermissionMode, PermissionRequest/Decision/Policy/Broker
@@ -41,14 +44,18 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
   loom-compaction/     CompactionHandler trait, CompactionMiddleware, token estimators, media token constants
   loom-structured/     run_structured<T> schema loop (final_answer tool + text fallback, 3 attempts)
   loom-subagent/       SubagentRuntime bounded delegation, ChildSessionLauncher/ChildAgentRunner, contract types
-  loom-testing/        ScriptedProvider mock for offline tests
-  loom-ext/            Extension manifest/api version/capabilities, generation registry, host/api/lifecycle/types,
-                       extension UI contracts/broker (ui.rs)
-  loom-packages/       Package sources (local/git/archive/registry index), PackageManager, lockfile, consent
-  loom-script/         Lua extension layer on loom-ext: per-generation actor VM, hooks/middleware/tools/etc.,
-                       context UI bridge (ui.rs), behind `scripting`
+  loom-testing/        ScriptedProvider, MemorySessionStore, MemoryBlobStore, MockUiBroker fixtures + conformance tests
+  loom-ext/            Extension manifest/jobs/bus/cache/lifecycle/nested-tool/UI-descriptor contracts, generation registry,
+                       host/api, extension UI contracts/broker (ui.rs, ui_descriptors.rs)
+  loom-packages/       Package sources, PackageManager, content-addressed lockfile (digests/dependencies/rollback/local links/provenance),
+                       static inspect, consent
+  loom-script/         Lua extension layer on loom-ext: per-generation actor VM with reentrant nested-tool bridge,
+                       hooks/middleware/tools/ecosystem APIs, context UI bridge (ui.rs), behind `scripting`
+  loom-ext-rpc/        Optional out-of-process JSON-RPC 2.0 extension host (language/fault isolation, not a sandbox)
+  loom-acp/            Separate ACP adapter (wire/codec, server, AppClientBackend, CLI wrapper)
+  loom-embed/          Rust embedding facade (EmbeddingBuilder, EmbeddedSession, app-server composition)
   loom-protocol/       Wire-only JSON-RPC 2.0 app-server protocol (envelope, LF codec, 34 methods, error codes,
-                       params/results, SessionEvent, extension UI documents, initialize protocol_version/api_version)
+                       params/results, SessionEvent, extension UI/descriptors/resources, schema module, initialize protocol_version/api_version)
   loom-app-server/     App-server host library (dispatch, runtime snapshots, durable journal, event translation,
                        broker bridge, extension UI broker, attachments, commands/extensions, bounded workspace file search,
                        handlers/control.rs, search.rs)
@@ -61,21 +68,28 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
                        (lib.rs, term.rs, input.rs, theme.rs, frame.rs, width.rs, editor.rs, markdown.rs, highlight.rs,
                        diff.rs, tool.rs, slash.rs, search.rs, selection.rs, mouse.rs, app/, view/, transcript/, run/)
   loom-providers/      Anthropic/OpenAI Chat/OpenAI Responses adapters (single-attempt classified errors, SSE, debug spans),
-                       auth/OAuth refresh, catalog refresh, token counters, media matrix/capability gating, Retry-After parsing, pricing
+                       auth/OAuth/API-key stores, catalog overlays/virtual models, selection/header hooks, token counters,
+                       media matrix/capability gating, Retry-After parsing, pricing
   loom-session/        JSONL schema v2 store (create/load/list/append/fork/delete) + migration, projection, compaction v2,
-                       context media budget, prompt snapshots, interactions, usage/totals, microcompact, branch summaries
+                       metadata (names/labels/bookmarks) and ExtensionContent entries, context media budget, prompt snapshots,
+                       interactions, usage/totals, microcompact, branch summaries
   loom-coding-agent/   Reference CLI/library (`loom`): runtime/session/config/built-in extension layer/MCP/packages/media/approval,
                        built-in base tools (read/write/edit/bash/glob/grep), TUI frontend (in-process app server),
                        line REPL, headless --print, --app-server, `loom ext`
   loom-policy/         Permission rule engine (command/path globs, escape_glob), dangerous-command heuristic, GuardedTool
-  loom-resources/      SKILL.md / prompt template discovery with project trust, template render/render_args, SkillTool,
-                       manifest-bundled package resources (load_package_resources)
-  loom-mcp/            MCP client (stdio + streamable HTTP, OAuth token-store trait, request timeouts, progress, tool adapters)
+  loom-resources/      SKILL.md / prompt / theme discovery with project trust, filters/discovery hooks, ResourceLoader,
+                       template render/render_args, SkillTool, manifest-bundled package resources
+  loom-mcp/            MCP client (stdio + streamable HTTP, injectable OAuth token stores incl memory/file, request timeouts, progress, tool adapters)
   loom-evals/          Offline eval scenario runner (`loom-eval` binary) with scripted responses, echo/fail test tools, TOML expectations
 evals/                 Shipped eval scenarios (*.toml)
-extensions/            Bundled extension packages (loom-goal: manifest/main.lua/config schema) and test package
-                       loom-goal-tests; embedded by loom-coding-agent and materialized into a temp cache at runtime
+extensions/            Bundled extension packages (loom-goal: manifest/main.lua/config schema), test package
+                       loom-goal-tests, and non-workspace examples (extensions/examples/loom-hello, loom-codemode)
+stubs/                 Lua API stubs (stubs/loom.lua)
 docs/protocol.md       User-facing app-server protocol reference
+        protocol-schema.md / protocol/schema.json  Published protocol schema and snapshot/replay notes
+        lua-api.md     Lua extension API reference
+        embedding.md   Rust embedding facade and example alternate application
+        testing-fixtures.md  loom-testing fixtures and conformance suite
 .agents/notes/         Durable design records (see Agent Notes in AGENTS.md)
 docs/agents/           Skill-facing workflow docs (issue tracker, triage, domain)
 tools/                 new_agent_note.py, verify_agent_notes.py,
@@ -965,6 +979,50 @@ frontends.
   `.loom/plans/` file. PA contracts and `loom-pa` are not part of this
   workspace; personal assistants are a separate project that consumes the
   harness crates.
+
+- Extension ecosystem contracts (`loom-ext`, `loom-script`, `loom-coding-agent`):
+  session mutation hooks (`session_before_switch/fork/tree`) veto fail-closed
+  and are serialized; guarded session operations (`session:control`) queue and
+  apply at safe points; the inter-extension bus (`event:subscribe`/`event:publish`)
+  is ordered, best-effort, and non-durable; ephemeral state is generation-bound
+  and resets on reload/session change; package cache lives under
+  `.loom/cache/extensions`; host jobs carry `JobInfo` metadata, enforce
+  per-branch idempotency, write durable `loom:jobs` records, cancel on
+  reload/disable/fork, and recover abandoned starts on resume.
+- Tool ecosystem (`loom-core`, `loom-script`, `loom-coding-agent`):
+  `ToolExposure`/`ToolAnnotations`/namespace/default_active metadata stays out
+  of `ToolDefinition`; `ToolLoadout` + `Hook::tool_loadout` compute per-turn
+  active/user-visible tools while host ceilings only narrow; `ToolOrigin` is
+  host-stamped (`builtin`, `extension:*`, `package:*`, `mcp:*`); `tool_search`
+  activates groups/namespaces/deferred tools; typed tool hooks revalidate
+  rewrites and support block/replace; `ToolResult.structured_output` is exposed
+  separately; nested `ctx.execute_tool` uses bounded depth/records, unique call
+  ids, cancellation, origin attribution, and a reentrant Lua actor bridge.
+- Extension UI (`loom-protocol`, `loom-app-server`, `loom-ext`, `loom-tui`):
+  bounded status/widget/header/footer/toast descriptors and message/entry/tool
+  render descriptors require plain-text fallbacks and negotiate client slots
+  (`extension_ui` bool or `{slots, rich_ui, ui_resources}`); snapshots hydrate
+  and `SessionEvent::UiDescriptors` replaces state; optional `ui://` resources
+  validate CSP/permissions/message shape and fall back on unsupported clients;
+  the harness ships no HTML/JS renderer and TUI advertises no rich UI.
+- Model/provider and session/resource extensions: catalog overlays/virtual
+  models/introspection live in `loom-providers`; selection and per-request
+  header hooks run fail-closed; API-key/OAuth stores are injectable; provider
+  header hooks reach adapters; `SessionMetadata` (names/labels/bookmarks/generic)
+  and `ExtensionContent` (provenance + visibility) are branch-aware session
+  entries; themes, resource filters (`!`, `+scope:pattern`, `-scope:pattern`),
+  and discovery hooks follow trust/precedence; `SessionOptions` injects stores,
+  summarizer, auth stores, config dir, clock, model catalog, resource loader,
+  and event sink.
+- Packaging and embedding: package manifests validate statically (including
+  config schema, resources, subagent files, Lua syntax without execution);
+  lockfiles pin deterministic tree digests and declarative dependencies, retain
+  previous generations for rollback, support developer-mode local links, and
+  treat provenance/attestations as digest-bound metadata only (never granting
+  capabilities or bypassing consent); `loom-embed` builds sessions and
+  app-server hosts from injected services without owning contracts; `loom-ext-rpc`
+  and `loom-acp` are separate optional boundaries (not internal protocols or
+  security sandboxes).
 
 ## Configuration
 

@@ -60,24 +60,28 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
   loom-compaction/     CompactionHandler trait, CompactionMiddleware, token estimators, media token constants
   loom-structured/     run_structured<T> schema loop (final_answer tool + text fallback, 3 attempts)
   loom-subagent/       SubagentRuntime bounded delegation, launcher/runner, contract types
-  loom-testing/        ScriptedProvider mock for offline tests
-  loom-ext/            Extension manifest/api version/capabilities, generation registry, host/api/lifecycle
-  loom-packages/       Package sources (local/git/archive/registry index), PackageManager, lockfile, consent
-  loom-script/         Lua extension layer on loom-ext: per-generation actor VM, behind `scripting`
+  loom-testing/        Offline fixtures: ScriptedProvider, MemorySessionStore, MemoryBlobStore, MockUiBroker, conformance tests
+  loom-ext/            Extension manifest/jobs/bus/cache/lifecycle/UI descriptors, generation registry, host/api
+  loom-packages/       Package sources, PackageManager, content-addressed lockfile, deps/rollback/local links/provenance, static inspect, consent
+  loom-script/         Lua extension layer on loom-ext: per-generation actor VM, ecosystem hooks/APIs, behind `scripting`
+  loom-ext-rpc/        Optional out-of-process JSON-RPC extension host (language/fault isolation, not a sandbox)
+  loom-acp/            Separate ACP adapter boundary over the app-server client
+  loom-embed/          Rust embedding facade with injectable services and alternate-app example
   loom-protocol/       Wire-only JSON-RPC 2.0 app-server protocol (envelope, LF codec, 34 methods, errors)
   loom-app-server/     App-server host library (dispatch, snapshots, durable journal, translations, handlers)
   loom-app-client/     App-server protocol client (typed methods, event stream, cursor, interactions, attachments)
   loom-tui/            Coding-agent terminal frontend: terminal engine, renderers, editor, transcript, app state/modals, runner
-  loom-providers/      Anthropic/OpenAI Chat/OpenAI Responses adapters, auth/OAuth, catalog, tokens, pricing
-  loom-session/        JSONL schema v2 store + migration, projection, compaction v2, media budget, microcompact
+  loom-providers/      Anthropic/OpenAI Chat/OpenAI Responses adapters, auth/OAuth/API-key stores, catalog overlays/selection/header hooks, tokens, pricing
+  loom-session/        JSONL schema v2 store + migration, projection, compaction v2, metadata/content entries, media budget, microcompact
   loom-coding-agent/   Reference CLI/library (`loom`): runtime, built-in extension layer, base tools, TUI (in-process app server), line REPL, headless, app-server
   loom-policy/         Permission rule engine (globs, escape_glob), dangerous-command heuristic, GuardedTool
-  loom-resources/      SKILL.md / prompt template discovery with project trust, SkillTool, package resources
-  loom-mcp/            MCP client (stdio + streamable HTTP, OAuth token-store trait, timeouts, progress)
+  loom-resources/      SKILL.md / prompt / theme discovery with project trust, filters/discovery hooks, SkillTool, package resources
+  loom-mcp/            MCP client (stdio + streamable HTTP, injectable OAuth token stores, timeouts, progress)
   loom-evals/          Offline eval scenario runner (`loom-eval` binary) with scripted responses, TOML expectations
 evals/                 Shipped eval scenarios (*.toml)
-extensions/            Bundled extension packages (loom-goal) and extension test packages (loom-goal-tests)
-docs/                  protocol.md (user-facing), architecture.md (reference), agents/ (skill-facing workflows)
+extensions/            Bundled extension packages (loom-goal), extension test crate (loom-goal-tests), and examples (extensions/examples)
+stubs/                 Lua API stubs (stubs/loom.lua)
+docs/                  protocol.md, protocol-schema.md, lua-api.md, embedding.md, testing-fixtures.md, architecture.md, agents/
 .agents/notes/         Durable design records (see Agent Notes below)
 tools/                 new_agent_note.py, verify_agent_notes.py, check_file_size.py, tests/
 .github/workflows/     checks.yml (Rust checks, Agent Notes, file-size gates)
@@ -110,6 +114,7 @@ cargo test -p loom-protocol
 cargo test -p loom-app-server
 cargo test -p loom-app-client
 cargo test -p loom-tui
+cargo test -p loom-embed -p loom-ext-rpc -p loom-acp
 cargo test --test agent_loop              # loop behavior
 cargo test --test contract                # type/serde contracts
 cargo test -p loom-coding-agent --features scripting
@@ -197,7 +202,12 @@ contract set, configuration surface, and pitfalls are in
 - Shared rollout budget (`[subagent.budget]`) is one session-lifetime `RolloutBudget` across parent and descendants: weighted tokens (provider units take precedence), compaction charged, request-only reminders, non-retryable post-response exhaustion, no sibling cancellation, and no spawn blocking.
 - Extension generations are immutable: a callback or registration holding a stale generation fails with `stale extension generation`; missing capability requirements fail closed at load.
 - Package trust and consent fail closed: project packages under `.loom/packages` require `trust_project`; installs/updates that add capabilities need exact consent; package management never edits permission rules.
-- Coding-agent built-in capabilities live in a built-in extension layer (`builtin:*`); later same-name Lua/package registrations replace built-ins deterministically; hooks and middlewares keep built-in order ahead of Lua.
+- Coding-agent built-in capabilities live in a built-in extension layer (`builtin:*`); later same-name Lua/package registrations replace built-ins deterministically; hooks and middlewares keep built-in order ahead of Lua; built-in replacement policy is declared uniformly in `builtin_policy.rs`.
+- Extension lifecycle/context: session mutation hooks are vetoable and fail closed; guarded session operations are capability-gated (`session:control`); the event bus is ordered/best-effort/non-durable; ephemeral state resets on reload/switch; host jobs carry metadata and durable `loom:jobs` records, enforce per-branch idempotency, cancel on reload/fork, and recover abandoned starts on resume.
+- Tool ecosystem: exposure/namespace/annotations/loadout hook decisions run per turn with host ceilings that only narrow; `ToolOrigin` is host-stamped; `tool_search` covers groups/namespaces/deferred tools; nested `execute_tool` has bounded depth/records, cancellation, and origin attribution; structured output is separate from model text.
+- Extension UI uses bounded protocol descriptors and optional `ui://` resource declarations with plain-text fallbacks and client capability negotiation; TUI renders descriptors only and advertises no rich UI; no HTML/JS renderer ships in the harness.
+- Packaging stays static/declarative: manifests parse without execution; lockfiles pin content digests and dependencies; previous generations roll back; local links require developer mode and project trust; provenance is digest-bound metadata only and never grants capabilities.
+- Embedding/RPC/ACP: `loom-embed` composes sessions/app servers through injectable services and never owns contracts; `loom-ext-rpc` and `loom-acp` are separate optional boundaries, not internal protocols or security sandboxes.
 - MCP lives in `loom-mcp`, not core; project MCP config loads only with `trust_project`; MCP adapters default to sequential execution.
 - App-server runtime failures travel as `session/event` notifications, never as JSON-RPC error responses. `loom-protocol` depends only on `loom-core` and stays wire-only (no client runtime); `loom-app-server` does not depend on the coding agent.
 - The TUI talks to the coding-agent runtime only through `loom-app-client` and the app-server protocol (in-process duplex in `loom`); `loom-tui` never depends on `loom-coding-agent`. The `loom` CLI defaults to the TUI only when stdin and stdout are terminals and `--repl`/`--app-server`/`--print`/help/version are absent; `--repl` or redirected streams use the line REPL. Repeatable `--workspace` and `--connect` (a shell command running `--app-server` over stdio) apply only to the TUI; non-TUI modes accept one workspace and no connect. The TUI restores the terminal (alternate screen, raw mode, panic hook) on exit.

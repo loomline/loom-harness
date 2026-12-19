@@ -45,7 +45,7 @@ goal state, strict user/runtime/model authority, idle-triggered continuation,
 an independent verifier, budget accounting, cancellation/resume semantics, and
 observable status. Broader plugin ecosystem and secondary-development surfaces
 are proposed separately in
-[Plugin ecosystem and secondary development](../../proposed/architecture/2026-12-19-plugin-ecosystem-and-secondary-development.md).
+[Plugin ecosystem and secondary development](2026-12-19-plugin-ecosystem-and-secondary-development.md).
 
 ## Decision
 
