@@ -357,3 +357,135 @@ loom.register_tool{
     assert!(sink.status_calls.lock().unwrap().is_empty());
     assert!(sink.list_calls.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn jobs_submit_alias_kind_and_capability_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    write_script(
+        dir.path(),
+        "ext.lua",
+        r#"
+local function request(args)
+  local req = {
+    purpose = "alias",
+    messages = { { role = "user", content = { { type = "text", text = "hi" } } } },
+  }
+  if args.kind ~= nil then req.kind = args.kind end
+  if args.type ~= nil then req.type = args.type end
+  if args.idempotency_key ~= nil then req.idempotency_key = args.idempotency_key end
+  return req
+end
+loom.register_tool{
+  name = "submit_alias",
+  execute = function(args, ctx)
+    local ok, value = pcall(function() return loom.jobs.submit(request(args)) end)
+    return ok and value or ("ERR:" .. tostring(value))
+  end,
+}
+"#,
+    );
+    let sink = Arc::new(RecordingJobSink::default());
+    let sink_dyn: Arc<dyn ModelJobSink> = sink.clone();
+    let host = ExtensionHost::load_with_options(
+        dir.path(),
+        None,
+        ExtensionOptions::default()
+            .with_model_job_sink(sink_dyn)
+            .with_workspace_trusted(true),
+    );
+    let set = host.current();
+    assert!(set.load_errors().is_empty(), "{:?}", set.load_errors());
+
+    assert_eq!(
+        run_named_tool(&set, "submit_alias", json!({})).await,
+        "job-1"
+    );
+    assert_eq!(
+        run_named_tool(&set, "submit_alias", json!({"kind": "model_complete"})).await,
+        "job-2"
+    );
+    assert_eq!(
+        run_named_tool(&set, "submit_alias", json!({"type": "model_complete"})).await,
+        "job-3"
+    );
+    let output = run_named_tool(&set, "submit_alias", json!({"kind": "shell"})).await;
+    assert!(output.starts_with("ERR:"), "{output}");
+    assert!(output.contains("unsupported job kind"), "{output}");
+    let output = run_named_tool(&set, "submit_alias", json!({"type": 5})).await;
+    assert!(output.starts_with("ERR:"), "{output}");
+    assert!(output.contains("invalid `type`"), "{output}");
+    let requests = sink.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 3);
+    for entry in &requests {
+        assert_eq!(entry.2.purpose, "alias");
+    }
+
+    let dir2 = tempfile::tempdir().unwrap();
+    write_package(
+        dir2.path(),
+        "limited",
+        "name = \"limited\"\nversion = \"0.1.0\"\nrequires = [\"tool:register\"]\n",
+        r#"
+loom.register_tool{
+  name = "submit_alias",
+  execute = function(args, ctx)
+    local ok, err = pcall(function()
+      return loom.jobs.submit({
+        purpose = "alias",
+        messages = { { role = "user", content = { { type = "text", text = "hi" } } } },
+      })
+    end)
+    return tostring(ok) .. ":" .. tostring(err)
+  end,
+}
+"#,
+    );
+    let sink2 = Arc::new(RecordingJobSink::default());
+    let sink2_dyn: Arc<dyn ModelJobSink> = sink2.clone();
+    let host2 = ExtensionHost::load_with_options(
+        dir2.path(),
+        None,
+        ExtensionOptions::default()
+            .with_model_job_sink(sink2_dyn)
+            .with_workspace_trusted(true),
+    );
+    let set2 = host2.current();
+    assert!(set2.load_errors().is_empty(), "{:?}", set2.load_errors());
+    let output = run_named_tool(&set2, "submit_alias", json!({})).await;
+    assert!(output.starts_with("false:"), "{output}");
+    assert!(
+        output.contains("missing capability: model:call"),
+        "{output}"
+    );
+    assert!(sink2.requests.lock().unwrap().is_empty());
+
+    let dir3 = tempfile::tempdir().unwrap();
+    write_script(
+        dir3.path(),
+        "nosink.lua",
+        r#"
+loom.register_tool{
+  name = "submit_alias",
+  execute = function(args, ctx)
+    local ok, err = pcall(function()
+      return loom.jobs.submit({
+        purpose = "alias",
+        messages = { { role = "user", content = { { type = "text", text = "hi" } } } },
+      })
+    end)
+    return tostring(ok) .. ":" .. tostring(err)
+  end,
+}
+"#,
+    );
+    let host3 = ExtensionHost::load_with_options(
+        dir3.path(),
+        None,
+        ExtensionOptions::default().with_workspace_trusted(true),
+    );
+    let set3 = host3.current();
+    assert!(set3.load_errors().is_empty(), "{:?}", set3.load_errors());
+    let output = run_named_tool(&set3, "submit_alias", json!({})).await;
+    assert!(output.starts_with("false:"), "{output}");
+    assert!(output.contains("has no model job sink"), "{output}");
+}

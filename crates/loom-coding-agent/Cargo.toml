@@ -120,3 +120,8 @@ required-features = ["scripting"]
 name = "extension_ecosystem_ephemeral"
 path = "tests/extension_ecosystem_ephemeral.rs"
 required-features = ["scripting"]
+
+[[test]]
+name = "extension_ecosystem_jobs"
+path = "tests/extension_ecosystem_jobs.rs"
+required-features = ["scripting"]

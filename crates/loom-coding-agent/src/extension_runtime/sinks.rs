@@ -2,7 +2,7 @@
 
 use loom_core::LoomError;
 use loom_ext::{
-    Generation, ModelCompleteRequest, ModelJobSink, RuntimeInputRequest, RuntimeInputSink,
+    Generation, JobInfo, ModelCompleteRequest, ModelJobSink, RuntimeInputRequest, RuntimeInputSink,
 };
 
 use super::{ExtensionRuntime, PendingRequest, lock};
@@ -46,5 +46,22 @@ impl ModelJobSink for ExtensionRuntime {
         job_id: &str,
     ) -> Result<bool, LoomError> {
         ExtensionRuntime::cancel_job(self, extension_id, generation, job_id)
+    }
+
+    fn job_status(
+        &self,
+        extension_id: &str,
+        generation: Generation,
+        job_id: &str,
+    ) -> Result<Option<JobInfo>, LoomError> {
+        ExtensionRuntime::job_status(self, extension_id, generation, job_id)
+    }
+
+    fn list_jobs(
+        &self,
+        extension_id: &str,
+        generation: Generation,
+    ) -> Result<Vec<JobInfo>, LoomError> {
+        ExtensionRuntime::list_jobs(self, extension_id, generation)
     }
 }

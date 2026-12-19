@@ -115,3 +115,20 @@ fn append_custom(store: &dyn SessionStore, session: &str, namespace: &str, data:
         )
         .unwrap();
 }
+
+fn job_records(fixture: &TestRuntime) -> Vec<Value> {
+    fixture
+        .store
+        .load(&fixture.session)
+        .unwrap()
+        .entries
+        .into_iter()
+        .filter_map(|entry| match entry.kind {
+            EntryKind::Custom {
+                namespace: Some(namespace),
+                data,
+            } if namespace == super::extension_jobs::JOB_RECORD_NAMESPACE => Some(data),
+            _ => None,
+        })
+        .collect()
+}

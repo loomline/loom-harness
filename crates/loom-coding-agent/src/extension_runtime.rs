@@ -22,7 +22,7 @@ use loom_core::{
 };
 use loom_ext::{
     BackgroundWorkSummary, ExecutionScope, Generation, InputDelivery, InputOutcome, InputRefusal,
-    InputVisibility, ModelCompleteRequest, RuntimeInputRequest,
+    InputVisibility, JobInfo, ModelCompleteRequest, RuntimeInputRequest,
 };
 use loom_protocol::ExtensionStateSnapshot as ProtocolStateSnapshot;
 #[cfg(any(feature = "scripting", test))]
@@ -140,6 +140,7 @@ struct RuntimeInner {
     background_source: RwLock<Option<Arc<dyn Fn() -> BackgroundWorkSummary + Send + Sync>>>,
     root_scope: RwLock<Option<ExecutionScope>>,
     jobs: Mutex<HashMap<String, extension_jobs::JobEntry>>,
+    job_records: Mutex<extension_jobs::JobRecords>,
     next_request_id: AtomicU64,
     next_job_id: AtomicU64,
     shutdown: AtomicBool,
@@ -241,7 +242,7 @@ impl ExtensionRuntime {
         session_id: Arc<Mutex<String>>,
         settings: ExtensionRuntimeSettings,
     ) -> Self {
-        Self {
+        let runtime = Self {
             inner: Arc::new(RuntimeInner {
                 store,
                 session_id,
@@ -262,12 +263,15 @@ impl ExtensionRuntime {
                 background_source: RwLock::new(None),
                 root_scope: RwLock::new(None),
                 jobs: Mutex::new(HashMap::new()),
+                job_records: Mutex::new(Default::default()),
                 next_request_id: AtomicU64::new(0),
                 next_job_id: AtomicU64::new(0),
                 shutdown: AtomicBool::new(false),
                 host_handle: tokio::runtime::Handle::try_current().ok(),
             }),
-        }
+        };
+        let _ = extension_jobs::recover_abandoned(&runtime);
+        runtime
     }
 
     pub(crate) fn session_id(&self) -> String {
@@ -508,6 +512,7 @@ impl ExtensionRuntime {
         lock(&self.inner.state_updates).clear();
         self.inner.local_user_pending.store(false, Ordering::SeqCst);
         self.inner.shutdown.store(false, Ordering::SeqCst);
+        let _ = extension_jobs::recover_abandoned(self);
     }
 
     pub(crate) fn set_shutdown(&self) {
@@ -986,6 +991,27 @@ impl ExtensionRuntime {
 
     pub(crate) fn cancel_all_jobs(&self) {
         extension_jobs::cancel_all(self);
+    }
+
+    pub(crate) fn job_status(
+        &self,
+        extension_id: &str,
+        generation: Generation,
+        job_id: &str,
+    ) -> Result<Option<JobInfo>, LoomError> {
+        extension_jobs::status(self, extension_id, generation, job_id)
+    }
+
+    pub(crate) fn list_jobs(
+        &self,
+        extension_id: &str,
+        generation: Generation,
+    ) -> Result<Vec<JobInfo>, LoomError> {
+        extension_jobs::list(self, extension_id, generation)
+    }
+
+    pub(crate) fn recover_abandoned_jobs(&self) -> Result<(), LoomError> {
+        extension_jobs::recover_abandoned(self)
     }
 
     pub(crate) fn active_job_count(&self) -> usize {

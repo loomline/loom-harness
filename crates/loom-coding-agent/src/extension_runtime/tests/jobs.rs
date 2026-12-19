@@ -6,12 +6,16 @@ use loom_core::{
     ContentBlock, ErrorKind, LoomError, Message, ModelEvent, ModelParams, ModelProvider,
     ModelRequest, ModelStream, Usage,
 };
-use loom_ext::{ExtensionEvent, Generation, ModelCompleteRequest, ModelJobStatus};
+use loom_ext::{
+    ExtensionEvent, Generation, JobInfo, JobStatus, ModelCompleteRequest, ModelJobStatus,
+};
 use loom_subagent::{RolloutBudget, RolloutBudgetConfig};
 use loom_testing::ScriptedProvider;
 use serde_json::json;
 
-use super::{build_snapshot, default_fixture, fixture, session_entry_kinds};
+use super::{
+    append_custom, build_snapshot, default_fixture, fixture, job_records, session_entry_kinds,
+};
 use crate::config::ExtensionRuntimeSettings;
 use crate::extension_runtime::{ExtensionRuntime, ModelRuntimeContext};
 
@@ -152,14 +156,23 @@ async fn completed_job_records_usage_budget_and_emits_event() {
     assert_eq!(sent.params.temperature, Some(0.5));
 
     let entries = session_entry_kinds(&fixture);
-    assert_eq!(entries.len(), 1);
-    match &entries[0] {
-        loom_session::EntryKind::Usage { usage, model } => {
-            assert_eq!(*usage, message.usage.unwrap());
-            assert_eq!(model.as_deref(), Some("test-model"));
-        }
-        other => panic!("unexpected entry: {other:?}"),
-    }
+    assert_eq!(entries.len(), 3);
+    let usage_entries: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            loom_session::EntryKind::Usage { usage, model } => Some((*usage, model.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(usage_entries.len(), 1);
+    let (recorded_usage, model) = &usage_entries[0];
+    assert_eq!(*recorded_usage, message.usage.unwrap());
+    assert_eq!(model.as_deref(), Some("test-model"));
+    let records = job_records(&fixture);
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["status"], "started");
+    assert_eq!(records[1]["status"], "completed");
+    assert!(records[1]["result"].is_object());
     assert!((budget.used_weighted_tokens() - 3.5).abs() < f64::EPSILON);
 }
 
@@ -196,7 +209,10 @@ async fn completed_job_without_usage_keeps_context_max_tokens() {
     ));
     let sent = &provider.requests()[0];
     assert_eq!(sent.params.max_tokens, Some(200));
-    assert!(session_entry_kinds(&fixture).is_empty());
+    assert_eq!(session_entry_kinds(&fixture).len(), 2);
+    let records = job_records(&fixture);
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1]["status"], "completed");
 }
 
 #[tokio::test]
@@ -234,7 +250,10 @@ async fn failed_job_emits_error_event_and_empty_stream_fails() {
         other => panic!("unexpected event: {other:?}"),
     }
     assert_eq!(runtime.active_job_count(), 0);
-    assert!(session_entry_kinds(&fixture).is_empty());
+    let records = job_records(&fixture);
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1]["status"], "failed");
+    assert_eq!(records[1]["error"]["kind"], "upstream");
 
     let other = default_fixture();
     let events = capture_events(&other.runtime);
@@ -462,7 +481,10 @@ async fn job_timeout_emits_timeout_failure() {
         other => panic!("unexpected event: {other:?}"),
     }
     assert_eq!(runtime.active_job_count(), 0);
-    assert!(session_entry_kinds(&fixture).is_empty());
+    let records = job_records(&fixture);
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1]["status"], "failed");
+    assert_eq!(records[1]["error"]["kind"], "timeout");
 }
 
 #[tokio::test]
@@ -488,4 +510,352 @@ async fn interrupted_turn_cancels_pending_jobs() {
             ..
         }
     ));
+}
+
+fn durable_job_value(info: &JobInfo, reason: Option<&str>) -> serde_json::Value {
+    let mut value = serde_json::to_value(info).unwrap();
+    let object = value.as_object_mut().unwrap();
+    object.insert("record".to_string(), json!("job"));
+    if let Some(reason) = reason {
+        object.insert("reason".to_string(), json!(reason));
+    }
+    value
+}
+
+fn sample_job_info(
+    fixture: &super::TestRuntime,
+    generation: Generation,
+    job_id: &str,
+    branch: Option<String>,
+) -> JobInfo {
+    JobInfo {
+        job_id: job_id.to_string(),
+        extension_id: "ext".to_string(),
+        generation,
+        session_id: fixture.session.clone(),
+        branch,
+        purpose: "work".to_string(),
+        idempotency_key: Some("key".to_string()),
+        status: JobStatus::Started,
+        result: None,
+        error: None,
+    }
+}
+
+#[tokio::test]
+async fn job_status_list_metadata_visibility_and_ownership() {
+    let fixture = default_fixture();
+    let (snapshot, generation) = build_snapshot(&[("ext", &[]), ("other", &[])]);
+    fixture.runtime.set_snapshot(Some(snapshot));
+    let runtime = &fixture.runtime;
+    let provider: Arc<dyn ModelProvider> = Arc::new(PendingProvider);
+    set_context(runtime, provider, ModelParams::default(), None, None);
+
+    let mut req = request("long");
+    req.idempotency_key = Some("  key-1  ".to_string());
+    let job_id = runtime
+        .submit_model_complete("ext", generation, req)
+        .unwrap();
+    assert_eq!(job_id, "job-1");
+
+    let status = runtime
+        .job_status("ext", generation, &job_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.job_id, job_id);
+    assert_eq!(status.extension_id, "ext");
+    assert_eq!(status.generation, generation);
+    assert_eq!(status.session_id, fixture.session);
+    assert_eq!(status.branch, None);
+    assert_eq!(status.purpose, "long");
+    assert_eq!(status.idempotency_key.as_deref(), Some("key-1"));
+    assert_eq!(status.status, JobStatus::Started);
+    assert!(status.result.is_none());
+    assert!(status.error.is_none());
+
+    assert_eq!(
+        runtime.list_jobs("ext", generation).unwrap(),
+        vec![status.clone()]
+    );
+    assert!(runtime.list_jobs("other", generation).unwrap().is_empty());
+    assert_eq!(
+        runtime.job_status("other", generation, &job_id).unwrap(),
+        None
+    );
+    let stale = Generation::new(generation.get() + 1);
+    assert!(
+        runtime
+            .job_status("ext", stale, &job_id)
+            .unwrap_err()
+            .message
+            .contains("stale extension generation")
+    );
+    assert!(
+        runtime
+            .list_jobs("missing", generation)
+            .unwrap_err()
+            .message
+            .contains("not loaded or is disabled")
+    );
+
+    let mut duplicate = request("long");
+    duplicate.idempotency_key = Some("key-1".to_string());
+    assert_eq!(
+        runtime
+            .submit_model_complete("ext", generation, duplicate)
+            .unwrap(),
+        job_id
+    );
+    assert_eq!(runtime.active_job_count(), 1);
+    assert_eq!(job_records(&fixture).len(), 1);
+
+    let mut empty_key = request("long");
+    empty_key.idempotency_key = Some("   ".to_string());
+    let error = runtime
+        .submit_model_complete("ext", generation, empty_key)
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::InvalidRequest);
+    assert!(error.message.contains("idempotency_key"));
+
+    assert!(runtime.cancel_job("ext", generation, &job_id).unwrap());
+    let status = runtime
+        .job_status("ext", generation, &job_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.status, JobStatus::Cancelled);
+    assert!(status.result.is_none());
+    assert!(status.error.is_none());
+    let records = job_records(&fixture);
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["status"], "started");
+    assert_eq!(records[1]["status"], "cancelled");
+    assert!(!runtime.cancel_job("ext", generation, &job_id).unwrap());
+}
+
+#[tokio::test]
+async fn idempotency_is_scoped_by_branch_and_terminal_records() {
+    let fixture = default_fixture();
+    let runtime = &fixture.runtime;
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
+        Message::assistant_text("done"),
+    )]]));
+    set_context(
+        runtime,
+        provider.clone() as Arc<dyn ModelProvider>,
+        ModelParams::default(),
+        None,
+        None,
+    );
+    let events = capture_events(runtime);
+    let mut req = request("complete");
+    req.idempotency_key = Some("dup".to_string());
+    let first = runtime
+        .submit_model_complete("ext", fixture.generation, req.clone())
+        .unwrap();
+    wait_events(&events, 1).await;
+    assert_eq!(
+        runtime
+            .submit_model_complete("ext", fixture.generation, req)
+            .unwrap(),
+        first
+    );
+    assert_eq!(provider.requests().len(), 1);
+    assert_eq!(job_records(&fixture).len(), 2);
+    let status = runtime
+        .job_status("ext", fixture.generation, &first)
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.status, JobStatus::Completed);
+    assert!(status.result.is_some());
+    assert!(status.error.is_none());
+
+    let branch_entry = fixture
+        .store
+        .append(
+            &fixture.session,
+            loom_session::EntryKind::Message {
+                message: Message::user("one"),
+            },
+        )
+        .unwrap();
+    let pending: Arc<dyn ModelProvider> = Arc::new(PendingProvider);
+    set_context(runtime, pending, ModelParams::default(), None, None);
+    let mut req = request("branch");
+    req.idempotency_key = Some("shared".to_string());
+    let first = runtime
+        .submit_model_complete("ext", fixture.generation, req.clone())
+        .unwrap();
+    assert_eq!(
+        runtime
+            .submit_model_complete("ext", fixture.generation, req.clone())
+            .unwrap(),
+        first
+    );
+    loom_session::switch_leaf(fixture.store.as_ref(), &fixture.session, &branch_entry.id).unwrap();
+    fixture
+        .store
+        .append(
+            &fixture.session,
+            loom_session::EntryKind::Message {
+                message: Message::user("two"),
+            },
+        )
+        .unwrap();
+    let second = runtime
+        .submit_model_complete("ext", fixture.generation, req)
+        .unwrap();
+    assert_ne!(first, second);
+    assert_eq!(runtime.active_job_count(), 2);
+    runtime.cancel_all_jobs();
+    assert_eq!(runtime.active_job_count(), 0);
+}
+
+#[tokio::test]
+async fn cancel_all_writes_terminal_records_to_bound_session() {
+    let fixture = default_fixture();
+    let runtime = &fixture.runtime;
+    let events = capture_events(runtime);
+    let provider: Arc<dyn ModelProvider> = Arc::new(PendingProvider);
+    set_context(runtime, provider, ModelParams::default(), None, None);
+    let job_id = runtime
+        .submit_model_complete("ext", fixture.generation, request("bound"))
+        .unwrap();
+    let other = fixture.store.create().unwrap();
+    *fixture.session_id.lock().unwrap() = other.id.clone();
+    runtime.cancel_all_jobs();
+    assert_eq!(runtime.active_job_count(), 0);
+    let bound_records = job_records(&fixture);
+    assert_eq!(bound_records.len(), 2);
+    assert_eq!(bound_records[0]["job_id"], job_id);
+    assert_eq!(bound_records[1]["status"], "cancelled");
+    assert!(
+        fixture.store.load(&other.id).unwrap().entries.is_empty(),
+        "cancel_all must append to the job's bound session, not the current one"
+    );
+    wait_events(&events, 1).await;
+    assert_eq!(job_records(&fixture).len(), 2);
+    assert_eq!(fixture.store.load(&other.id).unwrap().entries.len(), 0);
+}
+
+#[test]
+fn recovery_cancels_abandoned_records_and_hydrates_history() {
+    let fixture = default_fixture();
+    let (snapshot, generation) = build_snapshot(&[("ext", &[]), ("other", &[])]);
+    fixture.runtime.set_snapshot(Some(snapshot));
+    let runtime = &fixture.runtime;
+    let first = fixture
+        .store
+        .append(
+            &fixture.session,
+            loom_session::EntryKind::Message {
+                message: Message::user("root"),
+            },
+        )
+        .unwrap();
+    let branch = fixture
+        .store
+        .append(
+            &fixture.session,
+            loom_session::EntryKind::Message {
+                message: Message::user("branch"),
+            },
+        )
+        .unwrap();
+    let mut orphan = sample_job_info(&fixture, generation, "job-orphan", Some(branch.id.clone()));
+    orphan.idempotency_key = Some("orphan-key".to_string());
+    append_custom(
+        fixture.store.as_ref(),
+        &fixture.session,
+        "loom:jobs",
+        durable_job_value(&orphan, None),
+    );
+    append_custom(
+        fixture.store.as_ref(),
+        &fixture.session,
+        "loom:jobs",
+        json!({"record": "job", "job_id": 7, "broken": true}),
+    );
+    let mut done = sample_job_info(&fixture, generation, "job-done", Some(branch.id.clone()));
+    done.status = JobStatus::Completed;
+    done.result = Some(Message::assistant_text("done"));
+    done.idempotency_key = None;
+    append_custom(
+        fixture.store.as_ref(),
+        &fixture.session,
+        "loom:jobs",
+        durable_job_value(&done, None),
+    );
+    let leaf_before_recovery = fixture.store.load(&fixture.session).unwrap().leaf.unwrap();
+
+    runtime.recover_abandoned_jobs().unwrap();
+    let entries = fixture.store.load(&fixture.session).unwrap().entries;
+    let durable: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            loom_session::EntryKind::Custom {
+                namespace: Some(namespace),
+                data,
+            } if namespace == "loom:jobs" => Some(data.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(durable.len(), 4);
+    let cancelled: Vec<_> = durable
+        .iter()
+        .filter(|record| record["job_id"] == "job-orphan" && record["status"] == "cancelled")
+        .collect();
+    assert_eq!(cancelled.len(), 1);
+    assert_eq!(cancelled[0]["branch"], leaf_before_recovery);
+    assert_eq!(cancelled[0]["reason"], "resumed");
+    assert_eq!(
+        durable
+            .iter()
+            .filter(|record| record["job_id"] == "job-done")
+            .count(),
+        1
+    );
+
+    let orphan_status = runtime
+        .job_status("ext", generation, "job-orphan")
+        .unwrap()
+        .unwrap();
+    assert_eq!(orphan_status.status, JobStatus::Cancelled);
+    assert_eq!(orphan_status.branch, Some(leaf_before_recovery.clone()));
+    assert!(orphan_status.result.is_none());
+    let done_status = runtime
+        .job_status("ext", generation, "job-done")
+        .unwrap()
+        .unwrap();
+    assert_eq!(done_status.status, JobStatus::Completed);
+    assert_eq!(done_status.result, Some(Message::assistant_text("done")));
+    let listed: Vec<String> = runtime
+        .list_jobs("ext", generation)
+        .unwrap()
+        .into_iter()
+        .map(|job| job.job_id)
+        .collect();
+    assert_eq!(
+        listed,
+        vec!["job-done".to_string(), "job-orphan".to_string()]
+    );
+    assert_eq!(
+        runtime.job_status("other", generation, "job-done").unwrap(),
+        None
+    );
+
+    let entries_after_recovery = fixture.store.load(&fixture.session).unwrap().entries.len();
+    runtime.recover_abandoned_jobs().unwrap();
+    assert_eq!(
+        fixture.store.load(&fixture.session).unwrap().entries.len(),
+        entries_after_recovery,
+        "repeated recovery must not append duplicate terminal records"
+    );
+    assert_eq!(runtime.list_jobs("ext", generation).unwrap().len(), 2);
+
+    loom_session::switch_leaf(fixture.store.as_ref(), &fixture.session, &first.id).unwrap();
+    assert!(runtime.list_jobs("ext", generation).unwrap().is_empty());
+    assert_eq!(
+        runtime.job_status("ext", generation, "job-orphan").unwrap(),
+        None
+    );
 }

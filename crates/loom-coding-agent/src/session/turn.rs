@@ -470,6 +470,7 @@ impl CodingSession {
         if !summarize {
             let outcome =
                 loom_session::switch_leaf(self.store.as_ref(), &self.session_id, entry_id)?;
+            let _ = self.extension_runtime.recover_abandoned_jobs();
             return Ok(outcome.summary_entry.and_then(|entry| match entry.kind {
                 EntryKind::BranchSummary { summary, .. } => Some(summary),
                 _ => None,
@@ -492,6 +493,7 @@ impl CodingSession {
             &summarizer,
         )
         .await?;
+        let _ = self.extension_runtime.recover_abandoned_jobs();
         Ok(outcome.summary_entry.and_then(|entry| match entry.kind {
             EntryKind::BranchSummary { summary, .. } => Some(summary),
             _ => None,
@@ -530,6 +532,7 @@ impl CodingSession {
             &summarizer,
         )
         .await?;
+        let _ = self.extension_runtime.recover_abandoned_jobs();
         Ok(outcome.summary_entry.and_then(|entry| match entry.kind {
             EntryKind::BranchSummary { summary, .. } => Some(summary),
             _ => None,

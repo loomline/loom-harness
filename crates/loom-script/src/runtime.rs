@@ -187,6 +187,7 @@ fn attach_context_bridge(lua: &Lua, ctx: &Table, context: &ExtensionContext) -> 
         })?,
     )?;
     attach_session_functions(lua, ctx, context)?;
+    crate::jobs_api::attach_job_context_functions(lua, ctx, context)?;
     Ok(())
 }
 
