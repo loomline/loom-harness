@@ -54,6 +54,7 @@ impl ApprovalRecorder for CodingApprovalRecorder {
         let InteractionKind::ToolApproval {
             tool_name,
             arguments,
+            annotations,
             ..
         } = &interaction.kind
         else {
@@ -62,7 +63,7 @@ impl ApprovalRecorder for CodingApprovalRecorder {
                 "only tool approvals can be remembered",
             ));
         };
-        let rule = crate::permission::always_allow_rule(tool_name, arguments);
+        let rule = crate::permission::always_allow_rule(tool_name, arguments, annotations);
         let mut pending = self
             .pending_rules
             .lock()
@@ -581,7 +582,7 @@ fn map_missing_session(error: LoomError) -> LoomError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use loom_core::{PermissionDecision, PermissionRequest};
+    use loom_core::{PermissionDecision, PermissionRequest, ToolAnnotations};
     use serde_json::json;
     use tempfile::tempdir;
 
@@ -610,7 +611,8 @@ mod tests {
             "write",
             json!({"path": "src/a.rs"}),
             None,
-        );
+        )
+        .with_tool_annotations(ToolAnnotations::default().with_file_edit_hint(true));
         let matcher = recorder.remember_tool_approval(&interaction).unwrap();
         assert!(matcher.matches(&approval_request("write", json!({"path": "./src/a.rs"}))));
         assert!(!matcher.matches(&approval_request("write", json!({"path": "src/b.rs"}))));

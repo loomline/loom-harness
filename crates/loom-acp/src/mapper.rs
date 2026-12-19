@@ -225,6 +225,7 @@ impl EventMapper {
                         tool_name,
                         arguments,
                         reason,
+                        ..
                     } => {
                         let title = match reason {
                             Some(reason) if !reason.is_empty() => {

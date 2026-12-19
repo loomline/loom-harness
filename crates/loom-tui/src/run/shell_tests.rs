@@ -134,6 +134,7 @@ fn approval_pending(session_id: &str, seq: u64, interaction_id: &str) -> ClientE
             tool_name: "demo_tool".to_string(),
             arguments: json!({"action": "run"}),
             reason: None,
+            annotations: Default::default(),
         },
     );
     session_client_event(

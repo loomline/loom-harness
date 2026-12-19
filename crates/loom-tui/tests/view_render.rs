@@ -210,6 +210,7 @@ fn approval_interaction() -> PendingInteraction {
             tool_name: "bash".to_string(),
             arguments: serde_json::Value::Object(arguments),
             reason: Some("needs network access".to_string()),
+            annotations: Default::default(),
         },
     )
 }

@@ -3,7 +3,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use loom_core::{PermissionDecision, PermissionMode, PermissionPolicy, PermissionRequest};
+use loom_core::{
+    PermissionDecision, PermissionMode, PermissionPolicy, PermissionRequest, ToolAnnotations,
+};
 use loom_policy::{
     NarrowedPolicy, PermissionRule, PolicyEngine, PolicySnapshot, escape_glob, intersect_decisions,
 };
@@ -14,16 +16,23 @@ const PLAN_WRITE_DENIED: &str =
 pub const PLAN_MAX_BYTES: usize = 64 * 1024;
 
 /// Builds the allow rule recorded when a user chooses "always allow" for a
-/// tool approval: commands are scoped by the command glob, path tools by the
-/// path glob, and other tools by tool name only.
-pub(crate) fn always_allow_rule(tool_name: &str, arguments: &serde_json::Value) -> PermissionRule {
+/// tool approval: tools annotated with a shell command argument are scoped by
+/// that command glob, tools annotated as file edits by the path glob, and
+/// other tools by tool name only.
+pub(crate) fn always_allow_rule(
+    tool_name: &str,
+    arguments: &serde_json::Value,
+    annotations: &ToolAnnotations,
+) -> PermissionRule {
     let rule = PermissionRule::new(tool_name.to_string(), PermissionDecision::allow());
-    if tool_name == "bash"
-        && let Some(command) = arguments.get("command").and_then(|value| value.as_str())
+    if let Some(command_key) = annotations.shell_command_arg.as_deref()
+        && let Some(command) = arguments.get(command_key).and_then(|value| value.as_str())
     {
         return rule.with_command(escape_glob(command));
     }
-    if let Some(path) = arguments.get("path").and_then(|value| value.as_str()) {
+    if annotations.file_edit_hint
+        && let Some(path) = arguments.get("path").and_then(|value| value.as_str())
+    {
         return rule.with_path(escape_glob(path));
     }
     rule
@@ -198,16 +207,10 @@ fn apply_plan_overlay(
     if request.tool_name == "exit_plan_mode" {
         return PermissionDecision::ask("approve plan before leaving plan mode");
     }
-    if request.is_read_only {
+    if request.is_read_only || request.annotations.read_only_hint {
         return PermissionDecision::allow();
     }
-    if matches!(
-        request.tool_name.as_str(),
-        "enter_plan_mode" | "skill" | "tool_search"
-    ) {
-        return PermissionDecision::allow();
-    }
-    if matches!(request.tool_name.as_str(), "write" | "edit") {
+    if request.annotations.file_edit_hint {
         let Some(raw_path) = request
             .arguments
             .get("path")
@@ -361,6 +364,17 @@ mod tests {
         arguments: serde_json::Value,
         is_read_only: bool,
     ) -> PermissionRequest {
+        let annotations = match tool_name {
+            "write" | "edit" | "exit_plan_mode" => {
+                ToolAnnotations::default().with_file_edit_hint(true)
+            }
+            "read" | "glob" | "enter_plan_mode" | "skill" | "tool_search" => ToolAnnotations {
+                read_only_hint: true,
+                ..ToolAnnotations::default()
+            },
+            "bash" => ToolAnnotations::default().with_shell_command_arg("command"),
+            _ => ToolAnnotations::default(),
+        };
         PermissionRequest::new(
             "call-1",
             tool_name,
@@ -368,6 +382,7 @@ mod tests {
             PermissionMode::new("default"),
             is_read_only,
         )
+        .with_annotations(annotations)
     }
 
     #[test]
@@ -715,26 +730,94 @@ mod tests {
 
     #[test]
     fn always_allow_rule_scopes_by_command_path_or_tool() {
-        let bash = always_allow_rule("bash", &json!({"command": "echo hi*"}));
+        let shell = ToolAnnotations::default().with_shell_command_arg("command");
+        let bash = always_allow_rule("bash", &json!({"command": "echo hi*"}), &shell);
         assert_eq!(
             bash,
             PermissionRule::new("bash", PermissionDecision::allow()).with_command("echo hi\\*")
         );
-        let write = always_allow_rule("write", &json!({"path": "src/a.rs"}));
+        let edit = ToolAnnotations::default().with_file_edit_hint(true);
+        let write = always_allow_rule("write", &json!({"path": "src/a.rs"}), &edit);
         assert_eq!(
             write,
             PermissionRule::new("write", PermissionDecision::allow()).with_path("src/a.rs")
         );
-        let custom = always_allow_rule("custom", &json!({"other": 1}));
+        let custom = always_allow_rule("custom", &json!({"other": 1}), &ToolAnnotations::default());
         assert_eq!(
             custom,
             PermissionRule::new("custom", PermissionDecision::allow())
         );
-        // bash without a command falls back to path then tool-only.
-        let bash_with_path = always_allow_rule("bash", &json!({"path": "x"}));
+        // An annotated shell tool without its command argument stays tool-only.
+        let bash_with_path = always_allow_rule("bash", &json!({"path": "x"}), &shell);
         assert_eq!(
             bash_with_path,
-            PermissionRule::new("bash", PermissionDecision::allow()).with_path("x")
+            PermissionRule::new("bash", PermissionDecision::allow())
         );
+    }
+
+    #[test]
+    fn always_allow_rule_uses_annotated_argument_keys_for_custom_tools() {
+        let shell = ToolAnnotations::default().with_shell_command_arg("cmdline");
+        let custom_shell = always_allow_rule("run", &json!({"cmdline": "ls *"}), &shell);
+        assert_eq!(
+            custom_shell,
+            PermissionRule::new("run", PermissionDecision::allow()).with_command("ls \\*")
+        );
+        let edit = ToolAnnotations::default().with_file_edit_hint(true);
+        let custom_edit = always_allow_rule("apply_patch", &json!({"path": "a b.rs"}), &edit);
+        assert_eq!(
+            custom_edit,
+            PermissionRule::new("apply_patch", PermissionDecision::allow()).with_path("a b.rs")
+        );
+        // Paths only scope rules for tools that declare file editing.
+        let unannotated = always_allow_rule(
+            "custom",
+            &json!({"path": "src/a.rs"}),
+            &ToolAnnotations::default(),
+        );
+        assert_eq!(
+            unannotated,
+            PermissionRule::new("custom", PermissionDecision::allow())
+        );
+    }
+
+    #[test]
+    fn active_plan_uses_annotations_for_custom_tools() {
+        let plan = plan_state();
+        plan.set_active(true);
+        let policy = policy_with_base("bypass", &plan);
+        let edit = ToolAnnotations::default().with_file_edit_hint(true);
+
+        let allowed = request(
+            "apply_patch",
+            json!({"path": ".loom/plans/sess1.md"}),
+            false,
+        )
+        .with_annotations(edit.clone());
+        assert_eq!(policy.evaluate(&allowed), PermissionDecision::allow());
+
+        let denied =
+            request("apply_patch", json!({"path": "notes.txt"}), false).with_annotations(edit);
+        assert!(matches!(
+            policy.evaluate(&denied),
+            PermissionDecision::Deny { .. }
+        ));
+
+        let read_only =
+            request("inspect_state", json!({}), false).with_annotations(ToolAnnotations {
+                read_only_hint: true,
+                ..ToolAnnotations::default()
+            });
+        assert_eq!(policy.evaluate(&read_only), PermissionDecision::allow());
+
+        let unannotated = request(
+            "custom_mutate",
+            json!({"path": ".loom/plans/sess1.md"}),
+            false,
+        );
+        assert!(matches!(
+            policy.evaluate(&unannotated),
+            PermissionDecision::Deny { .. }
+        ));
     }
 }

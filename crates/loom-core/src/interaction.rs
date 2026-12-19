@@ -2,6 +2,11 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::error::LoomError;
+use crate::tool::ToolAnnotations;
+
+fn annotations_are_empty(annotations: &ToolAnnotations) -> bool {
+    annotations == &ToolAnnotations::default()
+}
 
 /// Stateless interaction vocabulary: describe a pending interaction and its
 /// resolution without owning any runtime waiting state.
@@ -14,6 +19,10 @@ pub enum InteractionKind {
         arguments: serde_json::Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        /// Tool hints carried from the permission request so remembered
+        /// approvals can scope rules by command or path without tool names.
+        #[serde(default, skip_serializing_if = "annotations_are_empty")]
+        annotations: ToolAnnotations,
     },
     UserInput {
         prompt: String,
@@ -51,8 +60,20 @@ impl PendingInteraction {
                 tool_name: tool_name.into(),
                 arguments,
                 reason,
+                annotations: ToolAnnotations::default(),
             },
         )
+    }
+
+    /// Attach tool hints to a tool approval interaction. No-op for user input.
+    pub fn with_tool_annotations(mut self, annotations: ToolAnnotations) -> Self {
+        if let InteractionKind::ToolApproval {
+            annotations: slot, ..
+        } = &mut self.kind
+        {
+            *slot = annotations;
+        }
+        self
     }
 
     pub fn user_input(id: impl Into<String>, prompt: impl Into<String>) -> Self {

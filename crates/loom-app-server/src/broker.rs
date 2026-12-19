@@ -39,7 +39,8 @@ impl PermissionBroker for ProtocolPermissionBroker {
             request.tool_name.clone(),
             request.arguments.clone(),
             None,
-        );
+        )
+        .with_tool_annotations(request.annotations.clone());
         let (tx, rx) = oneshot::channel();
         // Register the waiter and persist the pending entry under the
         // interaction lock so resolution paths cannot miss the waiter or

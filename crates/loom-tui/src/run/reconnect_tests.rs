@@ -143,6 +143,7 @@ fn approval(id: &str) -> PendingInteraction {
             tool_name: "demo_tool".to_string(),
             arguments: json!({"action": "run"}),
             reason: None,
+            annotations: Default::default(),
         },
     )
 }

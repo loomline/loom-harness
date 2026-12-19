@@ -314,7 +314,11 @@ fn answer_approval(
         writeln_out(out, "(approved)");
         None
     } else if normalized == "a" || normalized == "always" {
-        let rule = always_allow_rule(&approval.request.tool_name, &approval.request.arguments);
+        let rule = always_allow_rule(
+            &approval.request.tool_name,
+            &approval.request.arguments,
+            &approval.request.annotations,
+        );
         let _ = approval.respond_to.send(PermissionDecision::allow());
         writeln_out(out, "(approved)");
         Some(rule)

@@ -102,7 +102,8 @@ impl PermissionBroker for ChannelPermissionBroker {
             request.tool_name.clone(),
             request.arguments.clone(),
             None,
-        );
+        )
+        .with_tool_annotations(request.annotations.clone());
         if let Err(error) = self
             .store
             .append(&session_id, EntryKind::PendingInteraction { interaction })

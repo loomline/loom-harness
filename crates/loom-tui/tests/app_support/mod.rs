@@ -271,6 +271,7 @@ pub fn approval(id: &str) -> PendingInteraction {
             tool_name: "bash".to_string(),
             arguments: serde_json::json!({"command": "ls"}),
             reason: None,
+            annotations: Default::default(),
         },
     )
 }

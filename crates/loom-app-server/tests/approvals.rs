@@ -70,6 +70,7 @@ async fn approval_approve_resolves_waiter_and_persists_idempotently() {
         tool_name,
         arguments,
         reason,
+        ..
     } = &interaction.kind
     else {
         panic!("expected tool approval interaction");

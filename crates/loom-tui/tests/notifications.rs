@@ -63,6 +63,7 @@ fn approval(id: &str, tool: &str, reason: Option<&str>) -> NotificationTrigger {
             tool_name: tool.to_string(),
             arguments: serde_json::json!({}),
             reason: reason.map(str::to_string),
+            annotations: Default::default(),
         },
     }
 }
