@@ -71,9 +71,9 @@ fn host_compatibility_fails_closed_on_invalid_bounds_and_api() {
     assert_eq!(bad_version.kind, ErrorKind::Config);
 
     parse_manifest_toml(
-            "name = \"ext\"\nversion = \"1.0.0\"\n[host_compat]\nmin_host_version = \"0.1.0\"\nmax_host_version = \"0.1.0\"",
-        )
-        .unwrap();
+        "name = \"ext\"\nversion = \"1.0.0\"\n[host_compat]\nmin_host_version = \"0.1.0\"\nmax_host_version = \"0.1.0\"",
+    )
+    .unwrap();
 }
 
 #[test]

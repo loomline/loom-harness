@@ -993,5 +993,4 @@ impl fmt::Display for ApiVersionRange {
 }
 
 #[cfg(test)]
-#[path = "manifest_tests.rs"]
 mod tests;
