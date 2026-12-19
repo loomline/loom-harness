@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use loom_core::{PermissionDecision, PermissionMode, PermissionPolicy, PermissionRequest};
+use loom_core::{
+    PermissionDecision, PermissionMode, PermissionPolicy, PermissionRequest, ToolAnnotations,
+};
 use loom_policy::{PermissionRule, PolicyEngine};
 use serde_json::json;
 
@@ -215,12 +217,14 @@ fn narrowed_policy_preserves_parent_rule_combos_and_modes() {
             PermissionMode::BYPASS,
         )))));
     assert_eq!(
-        accept_edits.evaluate(&request(
-            "accept-edits",
-            "write",
-            json!({"path": "a.txt"}),
-            false
-        )),
+        accept_edits.evaluate(
+            &request("accept-edits", "write", json!({"path": "a.txt"}), false).with_annotations(
+                ToolAnnotations {
+                    file_edit_hint: true,
+                    ..ToolAnnotations::default()
+                }
+            )
+        ),
         PermissionDecision::allow()
     );
     assert_eq!(

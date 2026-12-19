@@ -84,7 +84,7 @@ impl ToolCallPayload {
     ) -> Self {
         let namespace = spec.namespace.clone();
         let exposure = spec.exposure;
-        let annotations = spec.annotations;
+        let annotations = spec.annotations.clone();
         Self {
             call_id: call.call_id.clone(),
             tool_name: call.tool_name.clone(),

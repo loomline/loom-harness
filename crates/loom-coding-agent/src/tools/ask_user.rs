@@ -1,7 +1,9 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use loom_core::{ExecutionMode, Tool, ToolContext, ToolResult, UserInputBroker, parse_tool_args};
+use loom_core::{
+    ExecutionMode, Tool, ToolAnnotations, ToolContext, ToolResult, UserInputBroker, parse_tool_args,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -48,6 +50,13 @@ impl Tool for AskUserTool {
 
     fn execution_mode(&self) -> ExecutionMode {
         ExecutionMode::Sequential
+    }
+
+    fn annotations(&self) -> ToolAnnotations {
+        ToolAnnotations {
+            read_only_hint: true,
+            ..ToolAnnotations::default()
+        }
     }
 
     fn is_read_only(&self) -> bool {

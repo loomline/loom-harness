@@ -1,4 +1,6 @@
-use loom_core::{PermissionDecision, PermissionMode, PermissionPolicy, PermissionRequest};
+use loom_core::{
+    PermissionDecision, PermissionMode, PermissionPolicy, PermissionRequest, ToolAnnotations,
+};
 use loom_policy::{PermissionRule, PolicyEngine};
 use serde_json::json;
 
@@ -31,15 +33,26 @@ fn default_mode_allows_read_only_and_asks_mutating() {
 }
 
 #[test]
-fn accept_edits_allows_edit_tools_and_asks_others() {
+fn accept_edits_allows_edit_annotated_tools_and_asks_others() {
     let engine = PolicyEngine::new(PermissionMode::new(PermissionMode::ACCEPT_EDITS));
-    for tool in ["write", "edit", "apply_patch"] {
+    let file_edit = ToolAnnotations {
+        file_edit_hint: true,
+        ..ToolAnnotations::default()
+    };
+    for tool in ["write", "edit", "apply_patch", "save_file"] {
         assert_eq!(
-            engine.evaluate(&request("accept-edits", tool, json!({}), false)),
+            engine.evaluate(
+                &request("accept-edits", tool, json!({}), false)
+                    .with_annotations(file_edit.clone())
+            ),
             PermissionDecision::allow(),
             "tool: {tool}"
         );
     }
+    assert_eq!(
+        engine.evaluate(&request("accept-edits", "write", json!({}), false)),
+        PermissionDecision::ask("tool `write` requires approval")
+    );
     assert_eq!(
         engine.evaluate(&request("accept-edits", "bash", json!({}), false)),
         PermissionDecision::ask("tool `bash` requires approval")

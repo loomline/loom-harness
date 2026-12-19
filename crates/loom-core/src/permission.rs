@@ -3,6 +3,8 @@ use std::fmt;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+use crate::tool::ToolAnnotations;
+
 /// Permission mode selecting how tool calls are gated. A newtype over `String`
 /// rather than an enum so hosts and config files can carry custom mode names
 /// without a core release.
@@ -65,6 +67,8 @@ pub struct PermissionRequest {
     pub mode: PermissionMode,
     #[serde(default)]
     pub is_read_only: bool,
+    #[serde(default)]
+    pub annotations: ToolAnnotations,
 }
 
 impl PermissionRequest {
@@ -81,7 +85,13 @@ impl PermissionRequest {
             arguments,
             mode,
             is_read_only,
+            annotations: ToolAnnotations::default(),
         }
+    }
+
+    pub fn with_annotations(mut self, annotations: ToolAnnotations) -> Self {
+        self.annotations = annotations;
+        self
     }
 }
 

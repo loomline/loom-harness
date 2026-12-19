@@ -53,6 +53,8 @@ loom.register_tool{
     destructive_hint = false,
     idempotent_hint = true,
     open_world_hint = true,
+    file_edit_hint = true,
+    shell_command_arg = "cmd",
   },
   execute = function() return "ok" end,
 }
@@ -104,6 +106,8 @@ loom.register_tool{
             destructive_hint: false,
             idempotent_hint: true,
             open_world_hint: true,
+            file_edit_hint: true,
+            shell_command_arg: Some("cmd".to_string()),
         }
     );
 
@@ -169,6 +173,21 @@ fn malformed_exposure_namespace_and_annotations_fail_registration() {
             "bad_annotations_destructive.lua",
             "annotations = { destructive_hint = 1 },",
             "annotations.destructive_hint",
+        ),
+        (
+            "bad_annotations_file_edit.lua",
+            "annotations = { file_edit_hint = \"yes\" },",
+            "annotations.file_edit_hint",
+        ),
+        (
+            "bad_annotations_shell_arg.lua",
+            "annotations = { shell_command_arg = 1 },",
+            "annotations.shell_command_arg",
+        ),
+        (
+            "bad_annotations_shell_arg_empty.lua",
+            "annotations = { shell_command_arg = \"\" },",
+            "annotations.shell_command_arg",
         ),
     ];
     let dir = tempfile::tempdir().unwrap();

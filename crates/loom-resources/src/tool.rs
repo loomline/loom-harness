@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use loom_core::{Tool, ToolContext, ToolResult, parse_tool_args};
+use loom_core::{Tool, ToolAnnotations, ToolContext, ToolResult, parse_tool_args};
 
 use crate::resources::{ResourceSet, SKILL_PATH_GUIDANCE};
 
@@ -60,6 +60,13 @@ impl Tool for SkillTool {
 
     fn parameters(&self) -> Value {
         self.parameters.clone()
+    }
+
+    fn annotations(&self) -> ToolAnnotations {
+        ToolAnnotations {
+            read_only_hint: true,
+            ..ToolAnnotations::default()
+        }
     }
 
     fn is_read_only(&self) -> bool {

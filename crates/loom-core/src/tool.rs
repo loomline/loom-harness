@@ -49,7 +49,7 @@ pub enum ToolExposure {
 
 /// Declarative, advisory tool hints for hosts, policy, and UI. Providers never
 /// see these annotations; enforcement remains the permission layer's job.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ToolAnnotations {
     #[serde(skip_serializing_if = "is_false")]
@@ -60,6 +60,25 @@ pub struct ToolAnnotations {
     pub idempotent_hint: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub open_world_hint: bool,
+    /// Tool edits files in the workspace, so accept-edits mode may auto-allow
+    /// it without matching a tool name.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub file_edit_hint: bool,
+    /// Argument key carrying the shell command string, when the tool runs one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_command_arg: Option<String>,
+}
+
+impl ToolAnnotations {
+    pub fn with_file_edit_hint(mut self, value: bool) -> Self {
+        self.file_edit_hint = value;
+        self
+    }
+
+    pub fn with_shell_command_arg(mut self, key: impl Into<String>) -> Self {
+        self.shell_command_arg = Some(key.into());
+        self
+    }
 }
 
 fn is_false(value: &bool) -> bool {

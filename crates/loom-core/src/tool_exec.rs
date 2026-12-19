@@ -13,7 +13,9 @@ use crate::hooks::{HookDecision, HookRegistry, ToolCallContext, ToolCallPayload}
 use crate::message::ToolResult;
 use crate::middleware::MiddlewareRegistry;
 use crate::permission::{PermissionBroker, PermissionDecision, PermissionRequest};
-use crate::tool::{ExecutionMode, Tool, ToolContext, ToolOrigin, ToolUpdateSender};
+use crate::tool::{
+    ExecutionMode, Tool, ToolAnnotations, ToolContext, ToolOrigin, ToolUpdateSender,
+};
 use crate::tool_validate::validate_tool_arguments;
 
 /// Owned snapshot of everything a tool call needs so concurrent calls can each
@@ -65,6 +67,7 @@ fn permission_request(
     ctx: &ToolCallContext,
     config: &AgentConfig,
     is_read_only: bool,
+    annotations: ToolAnnotations,
 ) -> PermissionRequest {
     PermissionRequest::new(
         ctx.call_id.clone(),
@@ -73,6 +76,7 @@ fn permission_request(
         config.permission_mode.clone(),
         is_read_only,
     )
+    .with_annotations(annotations)
 }
 
 async fn await_broker(
@@ -189,7 +193,7 @@ fn refresh_payload(
         payload.origin = origins.get(&payload.tool_name).cloned();
         payload.namespace = spec.namespace.clone();
         payload.exposure = spec.exposure;
-        payload.annotations = spec.annotations;
+        payload.annotations = spec.annotations.clone();
         payload.spec = spec;
     }
     Ok(())
@@ -325,7 +329,20 @@ pub(crate) async fn preflight_tool_call(
             };
         }
     };
-    let request = permission_request(&ctx, config, is_read_only);
+    let annotations = match guard_sync(ErrorPhase::Tool, "tool annotations", || {
+        effective_tool.annotations()
+    }) {
+        Ok(value) => value,
+        Err(error) => {
+            return PreflightOutcome::Result {
+                result: ToolResult::with_error(
+                    error.clone(),
+                    format!("tool metadata error: {error}"),
+                ),
+            };
+        }
+    };
+    let request = permission_request(&ctx, config, is_read_only, annotations);
     // Evaluate the hook ask and policy ask together so a policy deny wins
     // before any broker prompt and a combined ask consults the broker once.
     let policy_decision = match &config.permission_policy {

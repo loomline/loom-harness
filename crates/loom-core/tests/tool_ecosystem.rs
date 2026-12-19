@@ -114,7 +114,7 @@ impl Tool for MetaTool {
     }
 
     fn annotations(&self) -> ToolAnnotations {
-        self.annotations
+        self.annotations.clone()
     }
 
     fn is_read_only(&self) -> bool {
@@ -214,9 +214,13 @@ fn tool_annotations_default_false_and_serde_tolerates_partial_fields() {
         destructive_hint: true,
         idempotent_hint: true,
         open_world_hint: true,
+        file_edit_hint: true,
+        shell_command_arg: Some("cmd".to_string()),
     };
-    let value = serde_json::to_value(full).unwrap();
+    let value = serde_json::to_value(&full).unwrap();
     assert_eq!(value["destructive_hint"], json!(true));
+    assert_eq!(value["file_edit_hint"], json!(true));
+    assert_eq!(value["shell_command_arg"], json!("cmd"));
     assert_eq!(
         serde_json::from_value::<ToolAnnotations>(value).unwrap(),
         full
@@ -232,7 +236,7 @@ fn tool_spec_carries_metadata_and_definition_stays_model_visible_only() {
     let tool = MetaTool::new("fetch", "fetch a url")
         .with_exposure(ToolExposure::Deferred)
         .with_namespace("web")
-        .with_annotations(annotations)
+        .with_annotations(annotations.clone())
         .with_read_only(true);
     let spec: ToolSpec = tool.spec();
     assert_eq!(spec.exposure, ToolExposure::Deferred);
@@ -772,7 +776,7 @@ impl Hook for TypedBeforeHook {
             call.origin.clone(),
             call.namespace.clone(),
             call.exposure,
-            call.annotations,
+            call.annotations.clone(),
             call.spec.name == call.tool_name,
         ));
         if let Some(arguments) = &self.rewrite {

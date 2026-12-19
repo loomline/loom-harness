@@ -18,6 +18,8 @@
 ---@field destructive_hint? boolean
 ---@field idempotent_hint? boolean
 ---@field open_world_hint? boolean
+---@field file_edit_hint? boolean
+---@field shell_command_arg? string
 
 ---@class LoomToolSpec
 ---@field name string

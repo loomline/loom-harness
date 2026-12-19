@@ -5,8 +5,29 @@ use serde_json::Value;
 /// approval, not a security boundary, so it must stay dependency-free and
 /// deterministic.
 pub fn dangerous_command_reason(arguments: &Value) -> Option<String> {
-    let command = extract_command(arguments)?;
+    dangerous_command_reason_for(arguments, None)
+}
+
+/// Same heuristic as [`dangerous_command_reason`], reading the command from
+/// `shell_command_arg` when the tool declared one and from `"command"`
+/// otherwise.
+pub(crate) fn dangerous_command_reason_for(
+    arguments: &Value,
+    shell_command_arg: Option<&str>,
+) -> Option<String> {
+    let command = extract_command(arguments, shell_command_arg)?;
     analyze_command(command, 4)
+}
+
+/// String command argument for rule matching: annotated key when present,
+/// `"command"` otherwise.
+pub(crate) fn annotated_command<'a>(
+    arguments: &'a Value,
+    shell_command_arg: Option<&str>,
+) -> Option<&'a str> {
+    arguments
+        .get(shell_command_arg.unwrap_or("command"))
+        .and_then(Value::as_str)
 }
 
 fn analyze_command(command: &str, depth: usize) -> Option<String> {
@@ -72,7 +93,10 @@ fn analyze_command(command: &str, depth: usize) -> Option<String> {
     None
 }
 
-fn extract_command(arguments: &Value) -> Option<&str> {
+fn extract_command<'a>(arguments: &'a Value, shell_command_arg: Option<&str>) -> Option<&'a str> {
+    if let Some(key) = shell_command_arg {
+        return arguments.get(key).and_then(Value::as_str);
+    }
     if let Some(s) = arguments.get("command").and_then(Value::as_str) {
         return Some(s);
     }

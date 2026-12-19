@@ -1,7 +1,7 @@
 use loom_core::{PermissionDecision, PermissionMode, PermissionPolicy, PermissionRequest};
 use serde::{Deserialize, Serialize};
 
-use crate::danger::dangerous_command_reason;
+use crate::danger::{annotated_command, dangerous_command_reason_for};
 use crate::glob::{GlobMode, glob_match};
 
 /// Explicit policy rule. Rules are evaluated in order before mode-based
@@ -18,10 +18,11 @@ pub struct PermissionRule {
     /// backward compatibility with rules written before typed matchers existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub argument_contains: Option<String>,
-    /// Glob over the `command` argument of a shell tool. `*` matches any
-    /// sequence including `/` because commands are free-form text, and `?`
-    /// matches one character. A request without a string `command` argument
-    /// never matches a rule that specifies this field.
+    /// Glob over the shell command argument: the key named by
+    /// `annotations.shell_command_arg` when present, else `command`. `*`
+    /// matches any sequence including `/` because commands are free-form text,
+    /// and `?` matches one character. A request without a string argument at
+    /// that key never matches a rule that specifies this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
     /// Glob over the `path` argument of a file tool, after stripping a leading
@@ -72,7 +73,10 @@ impl PermissionRule {
             }
         }
         if let Some(pattern) = &self.command {
-            let Some(command) = request.arguments.get("command").and_then(|v| v.as_str()) else {
+            let Some(command) = annotated_command(
+                &request.arguments,
+                request.annotations.shell_command_arg.as_deref(),
+            ) else {
                 return false;
             };
             if !glob_match(pattern, command, GlobMode::Command) {
@@ -176,10 +180,13 @@ fn fallback_for(mode: &PermissionMode, request: &PermissionRequest) -> Permissio
     if mode_name == PermissionMode::BYPASS {
         return PermissionDecision::allow();
     }
-    if let Some(reason) = dangerous_command_reason(&request.arguments) {
+    if let Some(reason) = dangerous_command_reason_for(
+        &request.arguments,
+        request.annotations.shell_command_arg.as_deref(),
+    ) {
         return PermissionDecision::ask(format!("dangerous command: {reason}"));
     }
-    if request.is_read_only {
+    if request.is_read_only || request.annotations.read_only_hint {
         return PermissionDecision::allow();
     }
     let ask_reason = format!("tool `{}` requires approval", request.tool_name);
@@ -189,9 +196,7 @@ fn fallback_for(mode: &PermissionMode, request: &PermissionRequest) -> Permissio
             request.tool_name
         ));
     }
-    if mode_name == PermissionMode::ACCEPT_EDITS
-        && matches!(request.tool_name.as_str(), "write" | "edit" | "apply_patch")
-    {
+    if mode_name == PermissionMode::ACCEPT_EDITS && request.annotations.file_edit_hint {
         return PermissionDecision::allow();
     }
     PermissionDecision::ask(ask_reason)
@@ -230,8 +235,10 @@ pub(crate) fn evaluate_policy(
     // heuristic escalates any remaining Allow/Ask unless a rule explicitly
     // denies. Bypass mode deliberately skips the heuristic.
     let decision = if mode.as_str() != PermissionMode::BYPASS
-        && let Some(reason) = dangerous_command_reason(&request.arguments)
-    {
+        && let Some(reason) = dangerous_command_reason_for(
+            &request.arguments,
+            request.annotations.shell_command_arg.as_deref(),
+        ) {
         match decision {
             PermissionDecision::Allow => {
                 PermissionDecision::ask(format!("dangerous command: {reason}"))

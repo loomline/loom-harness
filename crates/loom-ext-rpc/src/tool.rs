@@ -118,7 +118,7 @@ impl Tool for RpcTool {
     }
 
     fn annotations(&self) -> ToolAnnotations {
-        self.annotations
+        self.annotations.clone()
     }
 
     fn is_read_only(&self) -> bool {

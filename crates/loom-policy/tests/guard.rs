@@ -2,9 +2,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use std::sync::Mutex;
+
 use loom_core::{
     CancellationToken, ExecutionMode, PermissionDecision, PermissionMode, PermissionPolicy,
-    PermissionRequest, Tool, ToolContext, ToolResult,
+    PermissionRequest, Tool, ToolAnnotations, ToolContext, ToolResult,
 };
 use loom_policy::{GuardedTool, PermissionRule, PolicyEngine};
 use serde_json::{Value, json};
@@ -14,6 +16,7 @@ struct EchoTool {
     concurrency_safe: bool,
     timeout: Option<Duration>,
     execution_mode: ExecutionMode,
+    annotations: ToolAnnotations,
 }
 
 impl EchoTool {
@@ -23,6 +26,7 @@ impl EchoTool {
             concurrency_safe: true,
             timeout: None,
             execution_mode: ExecutionMode::Parallel,
+            annotations: ToolAnnotations::default(),
         }
     }
 }
@@ -47,6 +51,10 @@ impl Tool for EchoTool {
 
     fn execution_mode(&self) -> ExecutionMode {
         self.execution_mode
+    }
+
+    fn annotations(&self) -> ToolAnnotations {
+        self.annotations.clone()
     }
 
     fn is_read_only(&self) -> bool {
@@ -130,6 +138,7 @@ fn forwards_tool_metadata() {
         concurrency_safe: false,
         timeout: Some(Duration::from_secs(5)),
         execution_mode: ExecutionMode::Sequential,
+        annotations: ToolAnnotations::default(),
     });
     let policy: Arc<dyn PermissionPolicy> = Arc::new(FixedPolicy(PermissionDecision::allow()));
     let tool = GuardedTool::new(inner, policy, PermissionMode::new(PermissionMode::DEFAULT));
@@ -144,6 +153,59 @@ fn forwards_tool_metadata() {
     assert_eq!(spec.name, "echo");
     assert_eq!(spec.timeout, Some(Duration::from_secs(5)));
     assert_eq!(spec.execution_mode, ExecutionMode::Sequential);
+}
+
+#[test]
+fn guarded_tool_attaches_inner_annotations_to_permission_request() {
+    struct RecordingPolicy(Mutex<Vec<PermissionRequest>>);
+
+    impl PermissionPolicy for RecordingPolicy {
+        fn evaluate(&self, request: &PermissionRequest) -> PermissionDecision {
+            self.0.lock().unwrap().push(request.clone());
+            PermissionDecision::allow()
+        }
+    }
+
+    let annotations = ToolAnnotations {
+        read_only_hint: true,
+        file_edit_hint: true,
+        shell_command_arg: Some("cmd".to_string()),
+        ..ToolAnnotations::default()
+    };
+    let mut inner = EchoTool::new();
+    inner.annotations = annotations.clone();
+    let inner: Arc<dyn Tool> = Arc::new(inner);
+    let record = Arc::new(RecordingPolicy(Mutex::new(Vec::new())));
+    let policy: Arc<dyn PermissionPolicy> = record.clone();
+    let tool = GuardedTool::new(inner, policy, PermissionMode::new(PermissionMode::DEFAULT));
+    assert_eq!(tool.annotations(), annotations);
+
+    let result = block_on_tool(&tool, json!({"cmd": "echo"}));
+    assert!(!result.is_error);
+    let requests = record.0.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].tool_name, "echo");
+    assert_eq!(requests[0].annotations, annotations);
+}
+
+#[test]
+fn guarded_tool_still_allows_file_edit_annotation_in_accept_edits_mode() {
+    let mut inner = EchoTool::new();
+    inner.annotations = ToolAnnotations {
+        file_edit_hint: true,
+        ..ToolAnnotations::default()
+    };
+    let inner: Arc<dyn Tool> = Arc::new(inner);
+    let engine: Arc<dyn PermissionPolicy> = Arc::new(PolicyEngine::new(PermissionMode::new(
+        PermissionMode::ACCEPT_EDITS,
+    )));
+    let tool = GuardedTool::new(
+        inner,
+        engine,
+        PermissionMode::new(PermissionMode::ACCEPT_EDITS),
+    );
+    let result = block_on_tool(&tool, json!({}));
+    assert!(!result.is_error, "{:?}", result.content);
 }
 
 fn block_on_tool(tool: &GuardedTool, args: Value) -> ToolResult {

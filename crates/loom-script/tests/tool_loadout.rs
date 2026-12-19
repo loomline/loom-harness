@@ -67,6 +67,8 @@ fn descriptor(
             destructive_hint: destructive,
             idempotent_hint: false,
             open_world_hint: false,
+            file_edit_hint: false,
+            shell_command_arg: None,
         },
     }
 }
@@ -214,6 +216,8 @@ loom.register_tool{
             "destructive_hint": false,
             "idempotent_hint": false,
             "open_world_hint": false,
+            "file_edit_hint": false,
+            "shell_command_arg": null,
         })
     );
     let hidden = &descriptors[2];

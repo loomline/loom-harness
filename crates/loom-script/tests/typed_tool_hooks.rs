@@ -72,6 +72,8 @@ fn payload(args: Value) -> ToolCallPayload {
             destructive_hint: false,
             idempotent_hint: true,
             open_world_hint: true,
+            file_edit_hint: true,
+            shell_command_arg: Some("cmd".to_string()),
         },
     };
     ToolCallPayload::from_context(&call, spec, Some(ToolOrigin::Builtin))
@@ -152,6 +154,8 @@ async fn typed_before_hook_receives_metadata_and_applies_rewrites() {
             "destructive_hint": false,
             "idempotent_hint": true,
             "open_world_hint": true,
+            "file_edit_hint": true,
+            "shell_command_arg": "cmd",
         })
     );
     assert_eq!(recorded["spec"]["name"], json!("demo_tool"));
@@ -169,6 +173,14 @@ async fn typed_before_hook_receives_metadata_and_applies_rewrites() {
     assert_eq!(
         recorded["spec"]["annotations"]["open_world_hint"],
         json!(true)
+    );
+    assert_eq!(
+        recorded["spec"]["annotations"]["file_edit_hint"],
+        json!(true)
+    );
+    assert_eq!(
+        recorded["spec"]["annotations"]["shell_command_arg"],
+        json!("cmd")
     );
 
     let mut renamed = payload(json!({"mode": "rename"}));
@@ -277,6 +289,8 @@ async fn typed_after_hook_receives_metadata_and_replaces_results() {
             "destructive_hint": false,
             "idempotent_hint": true,
             "open_world_hint": true,
+            "file_edit_hint": true,
+            "shell_command_arg": "cmd",
         })
     );
     assert_eq!(recorded["spec_name"], json!("demo_tool"));

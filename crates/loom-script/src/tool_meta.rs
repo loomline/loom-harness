@@ -86,6 +86,25 @@ fn annotation_flag(table: &Table, key: &str, context: &str) -> LuaResult<bool> {
     }
 }
 
+fn annotation_shell_command_arg(table: &Table, context: &str) -> LuaResult<Option<String>> {
+    match field(table, "shell_command_arg") {
+        Value::Nil => Ok(None),
+        Value::String(value) => {
+            let key = value.to_string_lossy();
+            if key.is_empty() {
+                return Err(reg_err(format!(
+                    "{context}: `annotations.shell_command_arg` must not be empty"
+                )));
+            }
+            Ok(Some(key.to_string()))
+        }
+        other => Err(reg_err(format!(
+            "{context}: `annotations.shell_command_arg` must be a string, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
 pub(crate) fn parse_annotations(spec: &Table, context: &str) -> LuaResult<ToolAnnotations> {
     match field(spec, "annotations") {
         Value::Nil => Ok(ToolAnnotations::default()),
@@ -94,6 +113,8 @@ pub(crate) fn parse_annotations(spec: &Table, context: &str) -> LuaResult<ToolAn
             destructive_hint: annotation_flag(&table, "destructive_hint", context)?,
             idempotent_hint: annotation_flag(&table, "idempotent_hint", context)?,
             open_world_hint: annotation_flag(&table, "open_world_hint", context)?,
+            file_edit_hint: annotation_flag(&table, "file_edit_hint", context)?,
+            shell_command_arg: annotation_shell_command_arg(&table, context)?,
         }),
         other => Err(reg_err(format!(
             "{context}: `annotations` must be a table, got {}",

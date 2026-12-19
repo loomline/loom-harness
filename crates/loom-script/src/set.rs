@@ -264,7 +264,7 @@ impl ScopedExtensionSet {
                     exposure: reg.exposure,
                     namespace: reg.namespace.clone(),
                     default_active: reg.default_active,
-                    annotations: reg.annotations,
+                    annotations: reg.annotations.clone(),
                 }) as Arc<dyn Tool>;
                 (tool, origin)
             })

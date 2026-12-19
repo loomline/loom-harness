@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use loom_core::{ExecutionMode, Tool, ToolContext, ToolResult, parse_tool_args, schema_for};
+use loom_core::{
+    ExecutionMode, Tool, ToolAnnotations, ToolContext, ToolResult, parse_tool_args, schema_for,
+};
 use regex::Regex;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -223,6 +225,13 @@ impl Tool for GrepTool {
 
     fn execution_mode(&self) -> ExecutionMode {
         ExecutionMode::Parallel
+    }
+
+    fn annotations(&self) -> ToolAnnotations {
+        ToolAnnotations {
+            read_only_hint: true,
+            ..ToolAnnotations::default()
+        }
     }
 
     fn is_read_only(&self) -> bool {

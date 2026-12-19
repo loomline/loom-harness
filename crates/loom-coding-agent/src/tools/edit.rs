@@ -1,7 +1,9 @@
 use std::path::PathBuf;
 
 use async_trait::async_trait;
-use loom_core::{ExecutionMode, Tool, ToolContext, ToolResult, parse_tool_args, schema_for};
+use loom_core::{
+    ExecutionMode, Tool, ToolAnnotations, ToolContext, ToolResult, parse_tool_args, schema_for,
+};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -137,6 +139,10 @@ impl Tool for EditTool {
 
     fn execution_mode(&self) -> ExecutionMode {
         ExecutionMode::Sequential
+    }
+
+    fn annotations(&self) -> ToolAnnotations {
+        ToolAnnotations::default().with_file_edit_hint(true)
     }
 
     fn is_concurrency_safe(&self) -> bool {

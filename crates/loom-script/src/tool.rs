@@ -86,7 +86,7 @@ impl Tool for LuaTool {
     }
 
     fn annotations(&self) -> ToolAnnotations {
-        self.annotations
+        self.annotations.clone()
     }
 
     async fn execute(&self, args: JsonValue, ctx: ToolContext) -> ToolResult {

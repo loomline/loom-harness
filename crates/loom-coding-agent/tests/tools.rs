@@ -726,6 +726,45 @@ fn builtin_tools_declare_read_only_and_concurrency_safety() {
             "{name} must not be concurrency-safe"
         );
     }
+    for name in ["read", "glob", "grep", "enter_plan_mode"] {
+        assert!(
+            by_name(name).annotations().read_only_hint,
+            "{name} must declare read_only_hint"
+        );
+        assert!(
+            !by_name(name).annotations().file_edit_hint,
+            "{name} must not declare file_edit_hint"
+        );
+    }
+    for name in ["write", "edit", "exit_plan_mode"] {
+        assert!(
+            by_name(name).annotations().file_edit_hint,
+            "{name} must declare file_edit_hint"
+        );
+        assert!(
+            !by_name(name).annotations().read_only_hint,
+            "{name} must not declare read_only_hint"
+        );
+    }
+    assert_eq!(
+        by_name("bash").annotations().shell_command_arg.as_deref(),
+        Some("command")
+    );
+    for name in [
+        "write",
+        "edit",
+        "read",
+        "glob",
+        "grep",
+        "enter_plan_mode",
+        "exit_plan_mode",
+    ] {
+        assert_eq!(
+            by_name(name).annotations().shell_command_arg,
+            None,
+            "{name} must not declare shell_command_arg"
+        );
+    }
 }
 
 #[tokio::test]

@@ -6,8 +6,8 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use loom_core::{
-    ContentBlock, ErrorKind, ExecutionMode, MediaKind, MediaSource, Tool, ToolContext, ToolResult,
-    parse_tool_args, schema_for,
+    ContentBlock, ErrorKind, ExecutionMode, MediaKind, MediaSource, Tool, ToolAnnotations,
+    ToolContext, ToolResult, parse_tool_args, schema_for,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -136,6 +136,13 @@ impl Tool for ReadTool {
 
     fn execution_mode(&self) -> ExecutionMode {
         ExecutionMode::Parallel
+    }
+
+    fn annotations(&self) -> ToolAnnotations {
+        ToolAnnotations {
+            read_only_hint: true,
+            ..ToolAnnotations::default()
+        }
     }
 
     fn is_read_only(&self) -> bool {

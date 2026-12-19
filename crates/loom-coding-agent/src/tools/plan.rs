@@ -1,5 +1,7 @@
 use async_trait::async_trait;
-use loom_core::{ErrorKind, ExecutionMode, Tool, ToolContext, ToolResult, parse_tool_args};
+use loom_core::{
+    ErrorKind, ExecutionMode, Tool, ToolAnnotations, ToolContext, ToolResult, parse_tool_args,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -31,6 +33,13 @@ impl Tool for EnterPlanModeTool {
 
     fn execution_mode(&self) -> ExecutionMode {
         ExecutionMode::Sequential
+    }
+
+    fn annotations(&self) -> ToolAnnotations {
+        ToolAnnotations {
+            read_only_hint: true,
+            ..ToolAnnotations::default()
+        }
     }
 
     fn is_read_only(&self) -> bool {
@@ -90,6 +99,10 @@ impl Tool for ExitPlanModeTool {
 
     fn execution_mode(&self) -> ExecutionMode {
         ExecutionMode::Sequential
+    }
+
+    fn annotations(&self) -> ToolAnnotations {
+        ToolAnnotations::default().with_file_edit_hint(true)
     }
 
     fn is_read_only(&self) -> bool {

@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use loom_core::{
-    ExecutionMode, Tool, ToolContext, ToolExposure, ToolGroup, ToolOrigin, ToolResult, Toolkit,
-    parse_tool_args,
+    ExecutionMode, Tool, ToolAnnotations, ToolContext, ToolExposure, ToolGroup, ToolOrigin,
+    ToolResult, Toolkit, parse_tool_args,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -153,6 +153,13 @@ impl Tool for ToolSearchTool {
         // Activation mutates shared toolkit state, so serialize any batch
         // that contains a search.
         ExecutionMode::Sequential
+    }
+
+    fn annotations(&self) -> ToolAnnotations {
+        ToolAnnotations {
+            read_only_hint: true,
+            ..ToolAnnotations::default()
+        }
     }
 
     fn is_read_only(&self) -> bool {

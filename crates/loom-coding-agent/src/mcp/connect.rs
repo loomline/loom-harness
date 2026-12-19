@@ -9,7 +9,8 @@ use async_trait::async_trait;
 use futures::FutureExt;
 use loom_core::error::{ErrorKind, ErrorPhase};
 use loom_core::{
-    ExecutionMode, LoomError, Tool, ToolContext, ToolGroup, ToolResult, parse_tool_args,
+    ExecutionMode, LoomError, Tool, ToolAnnotations, ToolContext, ToolGroup, ToolResult,
+    parse_tool_args,
 };
 use loom_mcp::{
     HttpConfig, McpClient, McpResource, McpToolAdapter, OAuthTokenStore, StdioConfig,
@@ -61,6 +62,13 @@ impl Tool for McpResourceTool {
 
     fn execution_mode(&self) -> ExecutionMode {
         ExecutionMode::Sequential
+    }
+
+    fn annotations(&self) -> ToolAnnotations {
+        ToolAnnotations {
+            read_only_hint: true,
+            ..ToolAnnotations::default()
+        }
     }
 
     fn is_read_only(&self) -> bool {

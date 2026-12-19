@@ -7,7 +7,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures_timer::Delay;
 use loom_core::{
-    ErrorKind, ExecutionMode, Tool, ToolContext, ToolResult, parse_tool_args, schema_for,
+    ErrorKind, ExecutionMode, Tool, ToolAnnotations, ToolContext, ToolResult, parse_tool_args,
+    schema_for,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -433,6 +434,10 @@ impl Tool for BashTool {
 
     fn execution_mode(&self) -> ExecutionMode {
         ExecutionMode::Sequential
+    }
+
+    fn annotations(&self) -> ToolAnnotations {
+        ToolAnnotations::default().with_shell_command_arg("command")
     }
 
     fn is_concurrency_safe(&self) -> bool {

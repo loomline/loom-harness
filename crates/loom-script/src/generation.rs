@@ -227,7 +227,7 @@ pub(crate) fn build_generation(
                                 exposure: registration.exposure,
                                 namespace: registration.namespace.clone(),
                                 default_active: registration.default_active,
-                                annotations: registration.annotations,
+                                annotations: registration.annotations.clone(),
                             });
                             match api.register_tool(tool) {
                                 Ok(_) => source_tools.push(registration),
