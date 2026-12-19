@@ -114,6 +114,30 @@ fn system_prompt_sections_render_v1_equivalent_text() {
     assert!(rendered.contains("\n\n# Guidelines\n- Use tools"));
 }
 
+fn expected_tool_names() -> Vec<String> {
+    let mut names: Vec<String> = [
+        "read",
+        "write",
+        "edit",
+        "bash",
+        "glob",
+        "grep",
+        "enter_plan_mode",
+        "exit_plan_mode",
+        "ask_user",
+        "delegate",
+        "send_message",
+        "stop_subagent",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    #[cfg(feature = "scripting")]
+    names.extend(["get_goal", "create_goal", "update_goal"].map(String::from));
+    names.push("tool_search".to_string());
+    names
+}
+
 #[tokio::test]
 async fn new_session_records_prompt_snapshot_and_v2_entries() {
     let (_dir, workspace) = make_workspace();
@@ -137,24 +161,7 @@ async fn new_session_records_prompt_snapshot_and_v2_entries() {
             .collect::<Vec<_>>(),
         vec!["role", "workspace", "tools", "guidelines"]
     );
-    assert_eq!(
-        snapshot.tools,
-        vec![
-            "read",
-            "write",
-            "edit",
-            "bash",
-            "glob",
-            "grep",
-            "enter_plan_mode",
-            "exit_plan_mode",
-            "ask_user",
-            "delegate",
-            "send_message",
-            "stop_subagent",
-            "tool_search"
-        ]
-    );
+    assert_eq!(snapshot.tools, expected_tool_names());
     let expected =
         build_system_prompt(&workspace, &tool_definitions(&session), session.resources());
     assert_eq!(snapshot.prompt, expected);

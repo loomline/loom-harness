@@ -89,3 +89,8 @@ required-features = ["scripting"]
 name = "extension_runtime_app_server"
 path = "tests/extension_runtime_app_server.rs"
 required-features = ["scripting"]
+
+
+
+
+

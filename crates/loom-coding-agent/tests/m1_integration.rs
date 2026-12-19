@@ -110,6 +110,30 @@ fn sample_usage(input_tokens: u64) -> Usage {
     }
 }
 
+fn expected_tool_names() -> Vec<String> {
+    let mut names: Vec<String> = [
+        "read",
+        "write",
+        "edit",
+        "bash",
+        "glob",
+        "grep",
+        "enter_plan_mode",
+        "exit_plan_mode",
+        "ask_user",
+        "delegate",
+        "send_message",
+        "stop_subagent",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    #[cfg(feature = "scripting")]
+    names.extend(["get_goal", "create_goal", "update_goal"].map(String::from));
+    names.push("tool_search".to_string());
+    names
+}
+
 #[tokio::test]
 async fn turn_records_usage_entry_after_assistant_message() {
     let (_dir, workspace) = make_workspace();
@@ -302,24 +326,7 @@ async fn toolkit_exposes_builtin_groups_and_tool_search() {
         .into_iter()
         .map(|definition| definition.name)
         .collect();
-    assert_eq!(
-        names,
-        [
-            "read",
-            "write",
-            "edit",
-            "bash",
-            "glob",
-            "grep",
-            "enter_plan_mode",
-            "exit_plan_mode",
-            "ask_user",
-            "delegate",
-            "send_message",
-            "stop_subagent",
-            "tool_search"
-        ]
-    );
+    assert_eq!(names, expected_tool_names());
 
     assert_eq!(run(&mut session, "hi").await, AgentEndReason::Completed);
     let requests = provider.requests();
@@ -329,24 +336,7 @@ async fn toolkit_exposes_builtin_groups_and_tool_search() {
         .iter()
         .map(|tool| tool.name.clone())
         .collect();
-    assert_eq!(
-        request_names,
-        [
-            "read",
-            "write",
-            "edit",
-            "bash",
-            "glob",
-            "grep",
-            "enter_plan_mode",
-            "exit_plan_mode",
-            "ask_user",
-            "delegate",
-            "send_message",
-            "stop_subagent",
-            "tool_search"
-        ]
-    );
+    assert_eq!(request_names, expected_tool_names());
     assert!(
         requests[0]
             .system
@@ -358,25 +348,7 @@ async fn toolkit_exposes_builtin_groups_and_tool_search() {
     let snapshot = loom_session::latest_prompt_snapshot(&loaded)
         .unwrap()
         .expect("snapshot");
-    assert_eq!(
-        snapshot.tools,
-        [
-            "read",
-            "write",
-            "edit",
-            "bash",
-            "glob",
-            "grep",
-            "enter_plan_mode",
-            "exit_plan_mode",
-            "ask_user",
-            "delegate",
-            "send_message",
-            "stop_subagent",
-            "tool_search"
-        ]
-        .map(String::from)
-    );
+    assert_eq!(snapshot.tools, expected_tool_names());
 }
 
 #[tokio::test]

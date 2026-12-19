@@ -78,6 +78,30 @@ async fn run(session: &mut CodingSession, input: &str) -> (AgentEndReason, Vec<A
     (reason, events)
 }
 
+fn expected_tool_names() -> Vec<String> {
+    let mut names: Vec<String> = [
+        "read",
+        "write",
+        "edit",
+        "bash",
+        "glob",
+        "grep",
+        "enter_plan_mode",
+        "exit_plan_mode",
+        "ask_user",
+        "delegate",
+        "send_message",
+        "stop_subagent",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    #[cfg(feature = "scripting")]
+    names.extend(["get_goal", "create_goal", "update_goal"].map(String::from));
+    names.push("tool_search".to_string());
+    names
+}
+
 #[tokio::test]
 async fn new_with_provider_creates_session_with_prompt_snapshot_and_model_change() {
     let (_dir, workspace) = make_workspace();
@@ -141,26 +165,8 @@ async fn new_with_provider_creates_session_with_prompt_snapshot_and_model_change
             }
             .render();
             assert_eq!(prompt, &expected_prompt);
-            assert_eq!(
-                tools.as_slice(),
-                [
-                    "read",
-                    "write",
-                    "edit",
-                    "bash",
-                    "glob",
-                    "grep",
-                    "enter_plan_mode",
-                    "exit_plan_mode",
-                    "ask_user",
-                    "delegate",
-                    "send_message",
-                    "stop_subagent",
-                    "tool_search"
-                ]
-                .map(String::from)
-                .as_slice()
-            );
+            let expected_tools = expected_tool_names();
+            assert_eq!(tools.as_slice(), expected_tools.as_slice());
             assert_eq!(changed_sections, &None);
             assert!(!tools_changed);
         }

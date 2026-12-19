@@ -1,0 +1,18 @@
+name = "loom-goal"
+version = "0.1.0"
+api_version = "1"
+entry = "main.lua"
+config_schema = "config.schema.json"
+description = "Goal tracking with independent verification, continuation, budget, and blocker accounting"
+requires = [
+  "event:subscribe",
+  "hook:register",
+  "tool:register",
+  "command:register",
+  "session:write",
+  "session:read",
+  "turn:request",
+  "model:call",
+  "state:write",
+  "ui:request",
+]

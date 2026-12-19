@@ -132,23 +132,26 @@ async fn six_builtin_tools_end_to_end() {
         .iter()
         .map(|tool| tool.name().to_string())
         .collect();
-    assert_eq!(
-        tool_names,
-        vec![
-            "read",
-            "write",
-            "edit",
-            "bash",
-            "glob",
-            "grep",
-            "enter_plan_mode",
-            "exit_plan_mode",
-            "ask_user",
-            "delegate",
-            "send_message",
-            "stop_subagent"
-        ]
-    );
+    #[cfg_attr(not(feature = "scripting"), allow(unused_mut))]
+    let mut expected_tools = vec![
+        "read",
+        "write",
+        "edit",
+        "bash",
+        "glob",
+        "grep",
+        "enter_plan_mode",
+        "exit_plan_mode",
+        "ask_user",
+        "delegate",
+        "send_message",
+        "stop_subagent",
+    ];
+    // The bundled loom-goal package is enabled by default when scripting is
+    // compiled in and appends its main-scope goal tools after built-ins.
+    #[cfg(feature = "scripting")]
+    expected_tools.extend(["get_goal", "create_goal", "update_goal"]);
+    assert_eq!(tool_names, expected_tools);
 
     // The system prompt lists all builtin tools in the same order (plus the
     // toolkit's tool_search meta tool).

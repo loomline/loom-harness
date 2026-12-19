@@ -1524,6 +1524,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "loom-goal-tests"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "futures",
+ "loom-app-server",
+ "loom-coding-agent",
+ "loom-core",
+ "loom-protocol",
+ "loom-session",
+ "ring",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "loom-mcp"
 version = "0.1.0"
 dependencies = [

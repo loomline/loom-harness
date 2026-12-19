@@ -30,7 +30,7 @@ DEFAULT_BASELINE = Path("tools/file-size-baseline.json")
 LIMIT = 1000
 SCAN_ROOTS = ("src", "tests", "benches", "examples", "benchmarks")
 CRATE_SCAN_ROOTS = ("src", "tests", "benches", "examples")
-CRATE_CONTAINER_ROOTS = ("crates",)
+CRATE_CONTAINER_ROOTS = ("crates", "extensions")
 
 RAW_STRING_RE = re.compile(r'(?:b?r)(?P<hashes>#*)"')
 CHAR_LITERAL_RE = re.compile(r"'(?:\\.|[^\\'\n])'")

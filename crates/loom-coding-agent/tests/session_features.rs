@@ -82,6 +82,25 @@ fn tool_result_texts(messages: &[Message]) -> Vec<(bool, String)> {
         .collect()
 }
 
+fn expected_initial_tools() -> Vec<String> {
+    let mut names: Vec<String> = [
+        "read",
+        "write",
+        "edit",
+        "ask_user",
+        "delegate",
+        "send_message",
+        "stop_subagent",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    #[cfg(feature = "scripting")]
+    names.extend(["get_goal", "create_goal", "update_goal"].map(String::from));
+    names.push("tool_search".to_string());
+    names
+}
+
 #[tokio::test]
 async fn active_groups_limits_tools_until_tool_search_activates_shell() {
     let (_dir, workspace) = make_workspace();
@@ -116,20 +135,7 @@ async fn active_groups_limits_tools_until_tool_search_activates_shell() {
         .into_iter()
         .map(|definition| definition.name)
         .collect();
-    assert_eq!(
-        initial_names,
-        [
-            "read",
-            "write",
-            "edit",
-            "ask_user",
-            "delegate",
-            "send_message",
-            "stop_subagent",
-            "tool_search"
-        ]
-        .map(String::from)
-    );
+    assert_eq!(initial_names, expected_initial_tools());
     assert!(!initial_names.contains(&"bash".to_string()));
 
     assert_eq!(

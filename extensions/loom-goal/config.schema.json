@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "empty_response_threshold": { "type": "integer", "minimum": 1 },
+    "failure_threshold": { "type": "integer", "minimum": 1 },
+    "blocker_audit_turns": { "type": "integer", "minimum": 1 },
+    "verifier_max_attempts": { "type": "integer", "minimum": 1 },
+    "verifier_max_tokens": { "type": "integer", "minimum": 1 }
+  },
+  "additionalProperties": false
+}

@@ -296,6 +296,72 @@ fn merge_resources(target: &mut ResourceSet, source: &ResourceSet, include_error
     }
 }
 
+#[cfg(feature = "scripting")]
+const BUNDLED_GOAL_VERSION: &str = "0.1.0";
+
+#[cfg(feature = "scripting")]
+const BUNDLED_GOAL_NAME: &str = "loom-goal";
+
+#[cfg(feature = "scripting")]
+const BUNDLED_GOAL_FILES: &[(&str, &str)] = &[
+    (
+        "manifest.toml",
+        include_str!("../../../extensions/loom-goal/manifest.toml"),
+    ),
+    (
+        "config.schema.json",
+        include_str!("../../../extensions/loom-goal/config.schema.json"),
+    ),
+    (
+        "main.lua",
+        include_str!("../../../extensions/loom-goal/main.lua"),
+    ),
+];
+
+/// Materializes the bundled `loom-goal` package into a deterministic cache
+/// directory outside the workspace and user config trees. File contents are
+/// written only when missing or different so concurrent sessions sharing the
+/// cache converge on identical bytes.
+#[cfg(feature = "scripting")]
+fn materialize_bundled_goal_package() -> Option<PathBuf> {
+    let dir = std::env::temp_dir()
+        .join("loom-bundled")
+        .join(format!("{BUNDLED_GOAL_NAME}-{BUNDLED_GOAL_VERSION}"));
+    if let Err(error) = materialize_bundled_goal_files(&dir) {
+        let _ = error;
+        return None;
+    }
+    Some(dir)
+}
+
+#[cfg(feature = "scripting")]
+fn materialize_bundled_goal_files(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let meta = std::fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(std::io::Error::other(format!(
+            "bundled package cache path is not a directory: {}",
+            dir.display()
+        )));
+    }
+    for (name, content) in BUNDLED_GOAL_FILES {
+        let path = dir.join(name);
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(std::io::Error::other(format!(
+                    "bundled package file is not a regular file: {}",
+                    path.display()
+                )));
+            }
+            if std::fs::read_to_string(&path).is_ok_and(|existing| existing == *content) {
+                continue;
+            }
+        }
+        std::fs::write(&path, content)?;
+    }
+    Ok(())
+}
+
 fn load_bundled_resources(package: &InstalledPackage) -> ResourceSet {
     load_package_resources(
         &package.dir,
@@ -378,7 +444,22 @@ pub(crate) fn discover_package_layer(workspace: &Path, config: &Config) -> Packa
         }
     }
     accepted.sort_by_key(|(index, _, _)| *index);
+    #[cfg(feature = "scripting")]
+    let bundled_goal = {
+        let installed_goal = accepted
+            .iter()
+            .any(|(_, package, _)| package.manifest.name == BUNDLED_GOAL_NAME);
+        if installed_goal {
+            None
+        } else {
+            materialize_bundled_goal_package()
+        }
+    };
     let mut dirs = Vec::new();
+    #[cfg(feature = "scripting")]
+    if let Some(dir) = bundled_goal {
+        dirs.push(dir);
+    }
     let mut resources = ResourceSet::default();
     for (_, package, package_resources) in accepted {
         dirs.push(package.dir);

@@ -478,7 +478,12 @@ impl ModelProvider for ScriptedThenPending {
         "scripted-then-pending"
     }
 
-    fn stream(&self, _request: loom_core::ModelRequest) -> loom_core::ModelStream {
+    fn stream(&self, request: loom_core::ModelRequest) -> loom_core::ModelStream {
+        // Tool-less auxiliary model jobs stay pending; only agent turns with
+        // tools consume the scripted responses.
+        if request.tools.is_empty() {
+            return Box::pin(futures::stream::pending());
+        }
         let next = self.responses.lock().unwrap().pop_front();
         match next {
             Some(events) => Box::pin(futures::stream::iter(events)),
