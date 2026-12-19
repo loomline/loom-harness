@@ -106,6 +106,15 @@ impl ExtensionSet {
         self.snapshot.run_command(name, args).await
     }
 
+    pub async fn run_command_scoped(
+        &self,
+        name: &str,
+        args: &str,
+        scope: ExecutionScope,
+    ) -> Result<Option<String>, LoomError> {
+        self.snapshot.run_command_scoped(name, args, &scope).await
+    }
+
     pub fn providers(&self) -> Vec<(String, Arc<dyn ModelProvider>)> {
         self.snapshot.providers()
     }

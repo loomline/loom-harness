@@ -133,7 +133,7 @@ impl CodingSession {
         let capability_resources = merge_preview_resources(base_resources, &layer.resources);
         let options = loom_script::ExtensionOptions::default()
             .with_entry_sink(Arc::new(DiscardEntrySink))
-            .with_extension_configs(self.config.extension_configs())
+            .with_extension_configs(self.config.extensions.clone())
             .with_host_capabilities(packages::host_capabilities(&capability_resources))
             .with_package_dirs(layer.dirs)
             .with_workspace_trusted(self.config.trust_project);
@@ -153,10 +153,20 @@ impl CodingSession {
         name: &str,
         args: &str,
     ) -> Result<Option<String>, LoomError> {
+        // A user-issued command is explicit user input: it clears the
+        // post-interrupt automatic-input gate and the consecutive extension
+        // turn cap before the command runs.
+        self.extension_runtime.note_user_prompt();
         self.reload_extensions();
         #[cfg(feature = "scripting")]
+        let main_scope = self.main_scope();
+        #[cfg(feature = "scripting")]
         let lua_output = match self.extensions.clone() {
-            Some(host) => host.current().run_command(name, args).await?,
+            Some(host) => {
+                host.current()
+                    .run_command_scoped(name, args, main_scope)
+                    .await?
+            }
             None => None,
         };
         #[cfg(not(feature = "scripting"))]

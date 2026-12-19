@@ -347,3 +347,35 @@ fn settled_handlers_make_set_non_empty() {
     assert_eq!(set.snapshot().settled_handlers().len(), 1);
     assert!(!set.is_empty());
 }
+
+const COMMAND_SCRIPT: &str = r#"
+loom.register_command{
+  name = "scope_cmd",
+  execute = function(args, ctx)
+    return table.concat({
+      tostring(ctx.session_id),
+      tostring(ctx.agent_id),
+      tostring(ctx.plan_mode),
+      tostring(ctx.scope and ctx.scope.plan_mode),
+    }, "|")
+  end,
+}
+"#;
+
+#[tokio::test]
+async fn scoped_command_execution_uses_current_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    write_script(dir.path(), "cmd.lua", COMMAND_SCRIPT);
+    let host = ExtensionHost::load_with_options(
+        dir.path(),
+        None,
+        ExtensionOptions::default().with_workspace_trusted(true),
+    );
+    let set = host.current();
+    let output = set
+        .run_command_scoped("scope_cmd", "", scope("sess-cmd", "agent-cmd"))
+        .await
+        .unwrap()
+        .expect("command output");
+    assert_eq!(output, "sess-cmd|agent-cmd|true|true");
+}

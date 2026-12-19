@@ -24,6 +24,7 @@ use crate::api::{
 use crate::context::{ExtensionContext, GenerationClock, stale_generation_error};
 use crate::event::{EventHandler, EventKind, Generation};
 use crate::lock::AsyncMutex;
+use crate::runtime::ExecutionScope;
 use crate::settled::{RegisteredSettledEntry, SettledHandler};
 
 /// Metadata for one loaded extension instance.
@@ -580,6 +581,30 @@ impl ExtensionSnapshot {
             .command
             .handler
             .execute(args, &entry.context)
+            .await
+            .map(Some)
+    }
+
+    /// Executes a registered command with a current execution scope attached
+    /// to the registering extension's context.
+    pub async fn run_command_scoped(
+        &self,
+        name: &str,
+        args: &str,
+        scope: &ExecutionScope,
+    ) -> Result<Option<String>, LoomError> {
+        let Some(entry) = self
+            .commands
+            .iter()
+            .find(|entry| entry.command.name == name)
+        else {
+            return Ok(None);
+        };
+        let context = entry.context.scoped(scope.clone());
+        entry
+            .command
+            .handler
+            .execute(args, &context)
             .await
             .map(Some)
     }

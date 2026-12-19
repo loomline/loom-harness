@@ -247,7 +247,7 @@ pub(crate) fn load_extensions(
             .with_ui_broker(ui_broker)
             .with_input_sink(input_sink)
             .with_model_job_sink(job_sink)
-            .with_extension_configs(config.extension_configs())
+            .with_extension_configs(config.extensions.clone())
             .with_host_capabilities(packages::host_capabilities(resources))
             .with_package_dirs(package_dirs.to_vec())
             .with_workspace_trusted(config.trust_project)
