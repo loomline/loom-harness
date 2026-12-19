@@ -90,6 +90,11 @@ name = "extension_runtime_app_server"
 path = "tests/extension_runtime_app_server.rs"
 required-features = ["scripting"]
 
+[[test]]
+name = "tui_goal_e2e"
+path = "tests/tui_goal_e2e.rs"
+required-features = ["scripting"]
+
 
 
 

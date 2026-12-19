@@ -61,6 +61,24 @@ impl PtyHarness {
         ui_extra: &str,
     ) -> (Self, MockServer) {
         let server = mount_server(assistant_text, delay).await;
+        Self::with_server(server, ui_extra)
+    }
+
+    /// Build a harness backed by a dynamic responder for `/chat/completions`.
+    pub async fn new_with_responder<R>(responder: R, ui_extra: &str) -> (Self, MockServer)
+    where
+        R: wiremock::Respond + 'static,
+    {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(responder)
+            .mount(&server)
+            .await;
+        Self::with_server(server, ui_extra)
+    }
+
+    fn with_server(server: MockServer, ui_extra: &str) -> (Self, MockServer) {
         let dir = tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let home = root.join("home");
