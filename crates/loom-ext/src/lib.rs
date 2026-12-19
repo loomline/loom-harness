@@ -105,10 +105,10 @@ pub use registry::{
     ExtensionError, ExtensionInfo, ExtensionRegistry, ExtensionSet, ExtensionSnapshot,
 };
 pub use runtime::{
-    AgentKind, BackgroundWorkSummary, EventScope, ExecutionScope, ExtensionReadEntry,
-    ExtensionStateLevel, ExtensionStateStatus, InputDelivery, InputOutcome, InputRefusal,
-    InputVisibility, JobInfo, JobStatus, ModelCompleteRequest, ModelJobSink, ModelJobStatus,
-    RuntimeInputRequest, RuntimeInputSink,
+    AgentKind, BackgroundWorkSummary, EventScope, ExecutionScope, ExtensionContentVisibility,
+    ExtensionReadEntry, ExtensionStateLevel, ExtensionStateStatus, InputDelivery, InputOutcome,
+    InputRefusal, InputVisibility, JobInfo, JobStatus, ModelCompleteRequest, ModelJobSink,
+    ModelJobStatus, RuntimeInputRequest, RuntimeInputSink, SessionBookmarkInfo,
 };
 pub use settled::{SettledHandler, SettledRequest, collect_settled_requests};
 pub use ui::{

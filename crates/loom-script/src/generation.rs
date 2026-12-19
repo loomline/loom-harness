@@ -71,6 +71,7 @@ pub(crate) fn build_generation(
     plan: Vec<LoadPlanItem>,
     callback_timeout: Duration,
     scope: Option<ExecutionScope>,
+    model_catalog: Option<serde_json::Value>,
 ) -> BuiltGeneration {
     let mut builder = loom_host.begin_generation();
     builder.set_scope(scope);
@@ -83,6 +84,7 @@ pub(crate) fn build_generation(
         workspace.to_path_buf(),
         config_dir.map(Path::to_path_buf),
         callback_timeout,
+        model_catalog,
     ) {
         Ok(actor) => Some(actor),
         Err(error) => {

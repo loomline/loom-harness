@@ -12,12 +12,13 @@ use loom_ext::{
     EventKind, ExecutionScope, ExtensionContext, ExtensionSnapshot, NestedToolExecutor,
     RegisteredSkill, RegisteredTemplate,
 };
+use loom_resources::ResourceDiscoveryHook;
 use loom_subagent::SubagentDefinition;
 
 use crate::actor::ActorHandle;
-use crate::hook::{EventDispatchHook, HookRegistration, LuaHook};
+use crate::hook::{EventDispatchHook, HookRegistration, LuaHook, LuaResourceDiscoveryHook};
 use crate::middleware::LuaMiddleware;
-use crate::registrations::{MiddlewareRegistration, ToolRegistration};
+use crate::registrations::{HookEvent, MiddlewareRegistration, ToolRegistration};
 use crate::tool::LuaTool;
 use crate::{ExtensionCommandInfo, ExtensionError, ExtensionInfo};
 
@@ -126,6 +127,27 @@ impl ExtensionSet {
         scope: ExecutionScope,
     ) -> Result<Option<String>, LoomError> {
         self.snapshot.run_command_scoped(name, args, &scope).await
+    }
+
+    /// Discovery hooks for every extension that registered
+    /// `resource_discovery`, in extension load order.
+    pub fn resource_discovery_hooks(&self) -> Vec<Arc<dyn ResourceDiscoveryHook>> {
+        self.sources
+            .iter()
+            .filter(|source| {
+                source
+                    .hooks
+                    .iter()
+                    .any(|reg| reg.event == HookEvent::ResourceDiscovery)
+            })
+            .map(|source| {
+                Arc::new(LuaResourceDiscoveryHook {
+                    actor: source.actor.clone(),
+                    context: source.context.clone(),
+                    hooks: source.hooks.clone(),
+                }) as Arc<dyn ResourceDiscoveryHook>
+            })
+            .collect()
     }
 
     pub fn providers(&self) -> Vec<(String, Arc<dyn ModelProvider>)> {

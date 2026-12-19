@@ -966,6 +966,7 @@ mod tests {
                 provider: Some("openai".to_string()),
                 context_window: None,
                 max_output_tokens: None,
+                ..Default::default()
             },
         );
         let message = Message {
@@ -996,6 +997,7 @@ mod tests {
         let context = SubagentContext {
             workspace: workspace.clone(),
             store: store.clone(),
+            services: None,
             provider,
             provider_name: "openai".to_string(),
             model: "test-model".to_string(),

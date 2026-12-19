@@ -17,7 +17,7 @@ use crate::ExtensionError;
 use crate::bridge::parse_runtime_input_json;
 use crate::convert::{field, json_to_lua, lua_to_json, lua_value_to_text};
 use crate::registrations::SetupState;
-use crate::session_api::attach_session_functions;
+use crate::session_api::{attach_metadata_functions, attach_session_functions};
 use crate::ui::attach_ui_functions;
 
 pub(crate) const CALLBACKS_KEY: &str = "__loom_callbacks";
@@ -201,6 +201,7 @@ fn attach_context_bridge(lua: &Lua, ctx: &Table, context: &ExtensionContext) -> 
         })?,
     )?;
     attach_session_functions(lua, ctx, context)?;
+    attach_metadata_functions(lua, ctx, context)?;
     crate::jobs_api::attach_job_context_functions(lua, ctx, context)?;
     Ok(())
 }

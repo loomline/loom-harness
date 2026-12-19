@@ -116,6 +116,7 @@ pub(super) async fn connect_client(
     name: &str,
     config: &McpServerConfig,
     config_dir: &Path,
+    oauth_store: Option<Arc<dyn OAuthTokenStore>>,
 ) -> Result<McpClient, LoomError> {
     if let Some(url) = config
         .url
@@ -127,8 +128,8 @@ pub(super) async fn connect_client(
         for (key, value) in &config.headers {
             http = http.with_header(key, value);
         }
-        let store: Arc<dyn OAuthTokenStore> =
-            Arc::new(FileOAuthTokenStore::for_config_dir(config_dir));
+        let store: Arc<dyn OAuthTokenStore> = oauth_store
+            .unwrap_or_else(|| Arc::new(FileOAuthTokenStore::for_config_dir(config_dir)));
         http = http.with_oauth(store, name);
         McpClient::connect_http(http).await
     } else if let Some(command) = config
@@ -236,8 +237,9 @@ async fn connect_server_inner(
     name: &str,
     config: &McpServerConfig,
     config_dir: &Path,
+    oauth_store: Option<Arc<dyn OAuthTokenStore>>,
 ) -> Result<ServerSetup, LoomError> {
-    let client = Arc::new(connect_client(name, config, config_dir).await?);
+    let client = Arc::new(connect_client(name, config, config_dir, oauth_store).await?);
     let discovered = discover_server(name, &client).await?;
     Ok(ServerSetup { client, discovered })
 }
@@ -247,8 +249,14 @@ pub(super) async fn connect_server(
     config: &McpServerConfig,
     config_dir: &Path,
     timeout: Duration,
+    oauth_store: Option<Arc<dyn OAuthTokenStore>>,
 ) -> Result<ServerSetup, LoomError> {
-    match tokio::time::timeout(timeout, connect_server_inner(name, config, config_dir)).await {
+    match tokio::time::timeout(
+        timeout,
+        connect_server_inner(name, config, config_dir, oauth_store),
+    )
+    .await
+    {
         Ok(result) => result,
         Err(_) => Err(LoomError::new(
             ErrorKind::Timeout,
@@ -266,8 +274,15 @@ pub(super) async fn guarded_connect(
     config: McpServerConfig,
     config_dir: std::path::PathBuf,
     timeout: Duration,
+    oauth_store: Option<Arc<dyn OAuthTokenStore>>,
 ) -> Result<ServerSetup, LoomError> {
-    let guard = std::panic::AssertUnwindSafe(connect_server(&name, &config, &config_dir, timeout));
+    let guard = std::panic::AssertUnwindSafe(connect_server(
+        &name,
+        &config,
+        &config_dir,
+        timeout,
+        oauth_store,
+    ));
     match guard.catch_unwind().await {
         Ok(result) => result,
         Err(_) => Err(LoomError::new(

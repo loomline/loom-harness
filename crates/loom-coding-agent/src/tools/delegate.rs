@@ -337,6 +337,7 @@ mod tests {
                 provider: Some("openai".to_string()),
                 context_window: None,
                 max_output_tokens: None,
+                ..Default::default()
             },
         );
         config
@@ -375,6 +376,7 @@ mod tests {
         let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
         let context = SubagentContext {
             workspace: workspace.clone(),
+            services: None,
             store: store.clone(),
             provider,
             provider_name: "openai".to_string(),
@@ -451,10 +453,12 @@ mod tests {
                 provider: Some("openai".to_string()),
                 context_window: None,
                 max_output_tokens: None,
+                ..Default::default()
             },
         );
         let context = SubagentContext {
             workspace: workspace.clone(),
+            services: None,
             store: store.clone(),
             provider,
             provider_name: "openai".to_string(),

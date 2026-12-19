@@ -101,11 +101,6 @@ name = "tui_goal_e2e"
 path = "tests/tui_goal_e2e.rs"
 required-features = ["scripting"]
 
-
-
-
-
-
 [[test]]
 name = "extension_ecosystem_session"
 path = "tests/extension_ecosystem_session.rs"
@@ -140,3 +135,34 @@ required-features = ["scripting"]
 name = "extension_ui_descriptors_app_server"
 path = "tests/extension_ui_descriptors_app_server.rs"
 required-features = ["scripting"]
+
+[[test]]
+name = "model_provider_hooks"
+path = "tests/model_provider_hooks.rs"
+required-features = ["scripting"]
+
+[[test]]
+name = "provider_headers"
+path = "tests/provider_headers.rs"
+required-features = ["scripting"]
+
+[[test]]
+name = "resources_discovery"
+path = "tests/resources_discovery.rs"
+required-features = ["scripting"]
+
+[[test]]
+name = "session_services"
+path = "tests/session_services.rs"
+required-features = ["scripting"]
+
+[[test]]
+name = "session_metadata_content"
+path = "tests/session_metadata_content.rs"
+required-features = ["scripting"]
+
+[[test]]
+name = "session_content"
+path = "tests/session_content.rs"
+required-features = ["scripting"]
+

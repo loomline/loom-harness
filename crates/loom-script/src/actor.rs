@@ -764,6 +764,7 @@ pub(crate) fn spawn_actor(
     workspace: PathBuf,
     config_dir: Option<PathBuf>,
     callback_timeout: Duration,
+    model_catalog: Option<JsonValue>,
 ) -> Result<ActorHandle, String> {
     let runtime_errors = Arc::new(RuntimeErrors::new());
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -788,7 +789,10 @@ pub(crate) fn spawn_actor(
             let local = tokio::task::LocalSet::new();
             local.block_on(&runtime, async move {
                 let lua = Lua::new();
-                let state = Rc::new(RefCell::new(SetupState::new(thread_reentrant)));
+                let state = Rc::new(RefCell::new(SetupState::new(
+                    thread_reentrant,
+                    model_catalog,
+                )));
                 if let Err(error) = setup_lua(&lua, &state) {
                     let _ = init_tx.send(Err(error.to_string()));
                     return;

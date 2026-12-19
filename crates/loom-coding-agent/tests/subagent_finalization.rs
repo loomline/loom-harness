@@ -41,6 +41,7 @@ fn test_config() -> Config {
             provider: Some("openai".to_string()),
             context_window: None,
             max_output_tokens: None,
+            ..Default::default()
         },
     );
     config
@@ -364,6 +365,7 @@ async fn child_events_are_forwarded_after_persistence_exactly_once() {
     let context = SubagentContext {
         workspace: workspace.clone(),
         store: store.clone(),
+        services: None,
         provider,
         provider_name: "openai".to_string(),
         model: "test-model".to_string(),
@@ -795,6 +797,7 @@ fn fail_store_host(
     let context = SubagentContext {
         workspace: workspace.to_path_buf(),
         store: store.clone(),
+        services: None,
         provider,
         provider_name: "openai".to_string(),
         model: "test-model".to_string(),

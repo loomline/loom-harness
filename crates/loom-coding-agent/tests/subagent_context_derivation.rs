@@ -609,6 +609,7 @@ fn resolve_subagent_model_applies_top_level_thinking_and_target_output_limit() {
             provider: Some("openai".to_string()),
             context_window: None,
             max_output_tokens: Some(2048),
+            ..Default::default()
         },
     );
     config.models.insert(
@@ -617,6 +618,7 @@ fn resolve_subagent_model_applies_top_level_thinking_and_target_output_limit() {
             provider: Some("anthropic".to_string()),
             context_window: None,
             max_output_tokens: Some(2048),
+            ..Default::default()
         },
     );
     let catalog = build_catalog(&config);
@@ -660,6 +662,7 @@ async fn delegate_definition_model_applies_top_level_thinking_clamped_to_target_
             provider: Some("openai".to_string()),
             context_window: None,
             max_output_tokens: Some(2048),
+            ..Default::default()
         },
     );
     config.subagents.insert(

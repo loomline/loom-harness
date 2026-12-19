@@ -8,15 +8,18 @@
 mod context;
 mod event;
 mod loadout;
+mod model;
 mod provider;
 mod request_context;
+mod resource;
 mod tool;
 
 use async_trait::async_trait;
 use loom_core::{
     AgentInput, ContextItem, ContextTransform, ErrorKind, ErrorPhase, Hook, HookDecision,
-    LoomError, Message, ModelRequest, PromptSection, RequestContext, ToolCallContext,
-    ToolCallPayload, ToolLoadout, ToolResult, ToolResultAction,
+    LoomError, Message, ModelRequest, ModelSelectionAction, ModelSelectionContext, PromptSection,
+    ProviderHeaderContext, RequestContext, ToolCallContext, ToolCallPayload, ToolLoadout,
+    ToolResult, ToolResultAction,
 };
 use loom_ext::ExtensionContext;
 use serde::Serialize;
@@ -27,6 +30,7 @@ use crate::convert::LuaReply;
 use crate::registrations::HookEvent;
 
 pub(crate) use event::{EventDispatchHook, LuaEventHandler};
+pub(crate) use resource::LuaResourceDiscoveryHook;
 
 #[derive(Clone)]
 pub(crate) struct HookRegistration {
@@ -172,5 +176,37 @@ impl Hook for LuaHook {
         context: &RequestContext<'_>,
     ) -> Result<Vec<ContextItem>, LoomError> {
         request_context::request_context(self, context).await
+    }
+
+    fn has_model_selection_hook(&self, thinking: bool) -> bool {
+        let event = if thinking {
+            HookEvent::ThinkingSelect
+        } else {
+            HookEvent::ModelSelect
+        };
+        self.hooks_for(event).next().is_some()
+    }
+
+    async fn model_select(
+        &self,
+        selection: &mut ModelSelectionContext,
+    ) -> Result<ModelSelectionAction, LoomError> {
+        model::model_select(self, selection).await?;
+        Ok(ModelSelectionAction::Continue)
+    }
+
+    async fn thinking_select(
+        &self,
+        selection: &mut ModelSelectionContext,
+    ) -> Result<ModelSelectionAction, LoomError> {
+        model::thinking_select(self, selection).await?;
+        Ok(ModelSelectionAction::Continue)
+    }
+
+    async fn provider_headers(
+        &self,
+        context: &ProviderHeaderContext,
+    ) -> Result<Vec<(String, String)>, LoomError> {
+        model::provider_headers(self, context).await
     }
 }

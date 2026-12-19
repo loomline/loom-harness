@@ -134,6 +134,7 @@ async fn child_threshold_compaction_touches_only_child_session() {
             provider: Some("openai".to_string()),
             context_window: Some(100),
             max_output_tokens: None,
+            ..Default::default()
         },
     );
     config.compaction = Some(CompactionSettings {
@@ -448,6 +449,7 @@ fn host_context(
     SubagentContext {
         workspace: workspace.to_path_buf(),
         store,
+        services: None,
         provider,
         provider_name: "openai".to_string(),
         model: "parent-vision".to_string(),

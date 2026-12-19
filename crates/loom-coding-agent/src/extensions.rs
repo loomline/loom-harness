@@ -10,9 +10,10 @@ use loom_core::{
 };
 use loom_ext::{AgentKind, BackgroundWorkSummary, ExecutionScope};
 use loom_protocol::results::{CommandInfo, CommandKind, ExtensionInfo};
-use loom_resources::ResourceSet;
+use loom_providers::{ApiKeyStore, RequestHeaderHook};
 #[cfg(feature = "scripting")]
 use loom_resources::{PromptTemplate, ResourceSource, Skill};
+use loom_resources::{ResourceDiscoveryContext, ResourceSet, apply_discovery_hooks};
 use loom_session::SessionStore;
 
 use crate::builtins::{BUILTIN_SOURCE, BuiltinSet};
@@ -212,15 +213,12 @@ impl loom_ext::EntrySink for SessionEntrySink {
                     visibility,
                     provenance,
                     content,
-                } => loom_ext::ExtensionReadEntry::Custom {
+                } => loom_ext::ExtensionReadEntry::Content {
                     entry_id,
-                    namespace: custom_type,
-                    data: serde_json::json!({
-                        "type": "extension_content",
-                        "visibility": visibility,
-                        "provenance": provenance,
-                        "content": content,
-                    }),
+                    custom_type,
+                    visibility: ext_content_visibility(visibility),
+                    provenance,
+                    content,
                 },
             })
             .collect())
@@ -231,6 +229,184 @@ impl loom_ext::EntrySink for SessionEntrySink {
         let session = self.store.load(&session_id)?;
         session.project()
     }
+
+    fn append_extension_content(
+        &self,
+        extension: &str,
+        custom_type: &str,
+        visibility: loom_ext::ExtensionContentVisibility,
+        provenance: loom_core::MessageProvenance,
+        content: Vec<loom_core::ContentBlock>,
+    ) -> Result<String, LoomError> {
+        let session_id = self.session_id();
+        let entry = loom_session::append_extension_content(
+            self.store.as_ref(),
+            &session_id,
+            extension,
+            custom_type,
+            session_content_visibility(visibility),
+            provenance,
+            content,
+        )?;
+        Ok(entry.id)
+    }
+
+    fn set_session_name(&self, _extension: &str, name: &str) -> Result<String, LoomError> {
+        let session_id = self.session_id();
+        Ok(loom_session::set_session_name(self.store.as_ref(), &session_id, name)?.id)
+    }
+
+    fn clear_session_name(&self, _extension: &str) -> Result<String, LoomError> {
+        let session_id = self.session_id();
+        Ok(loom_session::clear_session_name(self.store.as_ref(), &session_id)?.id)
+    }
+
+    fn add_session_label(&self, _extension: &str, label: &str) -> Result<String, LoomError> {
+        let session_id = self.session_id();
+        Ok(loom_session::add_session_label(self.store.as_ref(), &session_id, label)?.id)
+    }
+
+    fn remove_session_label(&self, _extension: &str, label: &str) -> Result<String, LoomError> {
+        let session_id = self.session_id();
+        Ok(loom_session::remove_session_label(self.store.as_ref(), &session_id, label)?.id)
+    }
+
+    fn set_session_bookmark(
+        &self,
+        _extension: &str,
+        entry_id: &str,
+        label: Option<&str>,
+    ) -> Result<String, LoomError> {
+        let session_id = self.session_id();
+        Ok(
+            loom_session::set_session_bookmark(self.store.as_ref(), &session_id, entry_id, label)?
+                .id,
+        )
+    }
+
+    fn remove_session_bookmark(
+        &self,
+        _extension: &str,
+        entry_id: &str,
+    ) -> Result<String, LoomError> {
+        let session_id = self.session_id();
+        Ok(loom_session::remove_session_bookmark(self.store.as_ref(), &session_id, entry_id)?.id)
+    }
+
+    fn append_session_metadata(
+        &self,
+        _extension: &str,
+        namespace: &str,
+        key: &str,
+        value: serde_json::Value,
+    ) -> Result<String, LoomError> {
+        let session_id = self.session_id();
+        Ok(loom_session::set_session_metadata(
+            self.store.as_ref(),
+            &session_id,
+            namespace,
+            key,
+            value,
+        )?
+        .id)
+    }
+
+    fn remove_session_metadata(
+        &self,
+        _extension: &str,
+        namespace: &str,
+        key: &str,
+    ) -> Result<String, LoomError> {
+        let session_id = self.session_id();
+        Ok(
+            loom_session::remove_session_metadata(
+                self.store.as_ref(),
+                &session_id,
+                namespace,
+                key,
+            )?
+            .id,
+        )
+    }
+
+    fn read_session_name(&self, _extension: &str) -> Result<Option<String>, LoomError> {
+        let session = self.load()?;
+        Ok(loom_session::session_name(&session))
+    }
+
+    fn read_session_labels(&self, _extension: &str) -> Result<Vec<String>, LoomError> {
+        let session = self.load()?;
+        Ok(loom_session::session_labels(&session))
+    }
+
+    fn read_session_bookmarks(
+        &self,
+        _extension: &str,
+    ) -> Result<Vec<loom_ext::SessionBookmarkInfo>, LoomError> {
+        let session = self.load()?;
+        Ok(loom_session::session_bookmarks(&session)
+            .into_iter()
+            .map(|bookmark| loom_ext::SessionBookmarkInfo {
+                entry_id: bookmark.entry_id,
+                label: bookmark.label,
+            })
+            .collect())
+    }
+
+    fn read_session_metadata(
+        &self,
+        _extension: &str,
+        namespace: &str,
+    ) -> Result<std::collections::BTreeMap<String, serde_json::Value>, LoomError> {
+        let session = self.load()?;
+        Ok(loom_session::session_metadata(&session, namespace))
+    }
+}
+
+#[cfg(any(feature = "scripting", test))]
+impl SessionEntrySink {
+    fn load(&self) -> Result<loom_session::Session, LoomError> {
+        self.store.load(&self.session_id())
+    }
+}
+
+#[cfg(any(feature = "scripting", test))]
+fn ext_content_visibility(
+    visibility: loom_session::ExtensionContentVisibility,
+) -> loom_ext::ExtensionContentVisibility {
+    match visibility {
+        loom_session::ExtensionContentVisibility::ModelOnly => {
+            loom_ext::ExtensionContentVisibility::ModelOnly
+        }
+        loom_session::ExtensionContentVisibility::UserOnly => {
+            loom_ext::ExtensionContentVisibility::UserOnly
+        }
+        loom_session::ExtensionContentVisibility::Both => {
+            loom_ext::ExtensionContentVisibility::Both
+        }
+    }
+}
+
+#[cfg(any(feature = "scripting", test))]
+fn session_content_visibility(
+    visibility: loom_ext::ExtensionContentVisibility,
+) -> loom_session::ExtensionContentVisibility {
+    match visibility {
+        loom_ext::ExtensionContentVisibility::ModelOnly => {
+            loom_session::ExtensionContentVisibility::ModelOnly
+        }
+        loom_ext::ExtensionContentVisibility::UserOnly => {
+            loom_session::ExtensionContentVisibility::UserOnly
+        }
+        loom_ext::ExtensionContentVisibility::Both => {
+            loom_session::ExtensionContentVisibility::Both
+        }
+    }
+}
+
+fn model_catalog_json(config: &Config) -> serde_json::Value {
+    let models: Vec<_> = config::build_catalog(config).iter().cloned().collect();
+    serde_json::to_value(models).unwrap_or(serde_json::Value::Null)
 }
 
 pub(crate) struct SessionExtensions {
@@ -244,6 +420,7 @@ pub(crate) struct SessionExtensions {
 pub(crate) fn load_extensions(
     workspace: &Path,
     config: &Config,
+    config_dir: &Path,
     store: Arc<dyn SessionStore>,
     session_id: Arc<Mutex<String>>,
     runtime: crate::extension_runtime::ExtensionRuntime,
@@ -283,10 +460,11 @@ pub(crate) fn load_extensions(
             .with_package_dirs(package_dirs.to_vec())
             .with_workspace_trusted(config.trust_project)
             .with_scope(scope.clone())
-            .with_session_id(scope.session_id.clone());
+            .with_session_id(scope.session_id.clone())
+            .with_model_catalog(model_catalog_json(config));
         let host = Arc::new(loom_script::ExtensionHost::load_with_options(
             workspace.to_path_buf(),
-            Some(crate::session_build::config_dir(workspace)),
+            Some(config_dir.to_path_buf()),
             options,
         ));
         bus_sink.set_host(host.clone());
@@ -297,6 +475,7 @@ pub(crate) fn load_extensions(
         let _ = (
             workspace,
             config,
+            config_dir,
             store,
             session_id,
             runtime,
@@ -360,6 +539,8 @@ pub(crate) fn merge_extension_resources(
     bundled: &ResourceSet,
     base: &ResourceSet,
     config: &Config,
+    workspace: &Path,
+    config_dir: &Path,
 ) -> Arc<ResourceSet> {
     #[cfg_attr(not(feature = "scripting"), allow(unused_mut))]
     let mut merged = merge_bundled_resources(base, bundled);
@@ -407,6 +588,22 @@ pub(crate) fn merge_extension_resources(
     }
     #[cfg(not(feature = "scripting"))]
     let _ = extensions;
+    let filter = config::resource_filters(config).unwrap_or_default();
+    let context = ResourceDiscoveryContext {
+        workspace: workspace.to_path_buf(),
+        config_dir: config_dir.to_path_buf(),
+        project_trusted: config.trust_project,
+    };
+    #[cfg_attr(not(feature = "scripting"), allow(unused_mut))]
+    let mut hooks = Vec::new();
+    #[cfg(feature = "scripting")]
+    if let Some(host) = extensions.as_ref() {
+        hooks = host.current().resource_discovery_hooks();
+    }
+    // Discovery hooks see package and registered resources as their base so
+    // a dynamic contribution can override any same-named resource; the final
+    // filter pass applies config filters to contributions too.
+    merged = futures::executor::block_on(apply_discovery_hooks(merged, &hooks, &context, &filter));
     crate::builtin_policy::apply_resource_policy(&mut merged, config);
     Arc::new(merged)
 }
@@ -416,6 +613,7 @@ pub(crate) fn merge_extension_resources(
 pub(crate) fn load_session_extensions(
     workspace: &Path,
     config: &Config,
+    config_dir: &Path,
     store: Arc<dyn SessionStore>,
     session_id: Arc<Mutex<String>>,
     runtime: crate::extension_runtime::ExtensionRuntime,
@@ -424,12 +622,13 @@ pub(crate) fn load_session_extensions(
     scope: &ExecutionScope,
 ) -> SessionExtensions {
     crate::context_files::record_workspace_trust(workspace, config.trust_project);
-    let layer = packages::discover_package_layer(workspace, config);
+    let layer = packages::discover_package_layer_with_config_dir(workspace, config, config_dir);
     let mut capability_resources = merge_bundled_resources(base_resources, &layer.resources);
     crate::builtin_policy::apply_resource_policy(&mut capability_resources, config);
     let extensions = load_extensions(
         workspace,
         config,
+        config_dir,
         store,
         session_id,
         runtime,
@@ -438,8 +637,14 @@ pub(crate) fn load_session_extensions(
         ui_slot,
         scope,
     );
-    let resources =
-        merge_extension_resources(&extensions, &layer.resources, base_resources, config);
+    let resources = merge_extension_resources(
+        &extensions,
+        &layer.resources,
+        base_resources,
+        config,
+        workspace,
+        config_dir,
+    );
     SessionExtensions {
         extensions,
         resources,
@@ -454,6 +659,7 @@ pub(crate) fn load_session_extensions(
 pub(crate) fn reload_session_extensions(
     workspace: &Path,
     config: &Config,
+    config_dir: &Path,
     store: Arc<dyn SessionStore>,
     session_id: Arc<Mutex<String>>,
     runtime: crate::extension_runtime::ExtensionRuntime,
@@ -467,7 +673,7 @@ pub(crate) fn reload_session_extensions(
     crate::context_files::record_workspace_trust(workspace, config.trust_project);
     #[cfg(not(feature = "scripting"))]
     let _ = scope;
-    let layer = packages::discover_package_layer(workspace, config);
+    let layer = packages::discover_package_layer_with_config_dir(workspace, config, config_dir);
     let dirs_changed = layer.dirs != *package_dirs;
     let reloaded = {
         #[cfg(feature = "scripting")]
@@ -483,6 +689,7 @@ pub(crate) fn reload_session_extensions(
                     *extensions = load_extensions(
                         workspace,
                         config,
+                        config_dir,
                         store,
                         session_id,
                         runtime,
@@ -502,7 +709,7 @@ pub(crate) fn reload_session_extensions(
         }
         #[cfg(not(feature = "scripting"))]
         {
-            let _ = (store, session_id, runtime, ui_slot);
+            let _ = (config_dir, store, session_id, runtime, ui_slot);
             if dirs_changed {
                 *package_dirs = layer.dirs.clone();
                 true
@@ -511,7 +718,14 @@ pub(crate) fn reload_session_extensions(
             }
         }
     };
-    let refreshed = merge_extension_resources(extensions, &layer.resources, base_resources, config);
+    let refreshed = merge_extension_resources(
+        extensions,
+        &layer.resources,
+        base_resources,
+        config,
+        workspace,
+        config_dir,
+    );
     if !reloaded && refreshed.as_ref() == current_resources {
         return None;
     }
@@ -623,6 +837,8 @@ pub(crate) fn select_provider_lua(
     #[cfg_attr(not(feature = "scripting"), allow(unused_variables))] extensions: &Extensions,
     config: &Config,
     resolved: &ResolvedModel,
+    api_key_store: &dyn ApiKeyStore,
+    header_hook: Option<Arc<dyn RequestHeaderHook>>,
 ) -> Result<Arc<dyn ModelProvider>, LoomError> {
     #[cfg(feature = "scripting")]
     {
@@ -639,7 +855,12 @@ pub(crate) fn select_provider_lua(
     config
         .disabled_builtins()
         .ensure_provider_enabled(&resolved.provider)?;
-    config::build_provider_with_config(config, resolved)
+    config::build_provider_with_api_key_store_and_header_hook(
+        config,
+        resolved,
+        api_key_store,
+        header_hook,
+    )
 }
 
 pub(crate) fn select_provider(
@@ -647,6 +868,8 @@ pub(crate) fn select_provider(
     extensions: &Extensions,
     config: &Config,
     resolved: &ResolvedModel,
+    api_key_store: &dyn ApiKeyStore,
+    header_hook: Option<Arc<dyn RequestHeaderHook>>,
 ) -> Result<Arc<dyn ModelProvider>, LoomError> {
     #[cfg(feature = "scripting")]
     if let Some(host) = extensions.as_ref()
@@ -671,7 +894,12 @@ pub(crate) fn select_provider(
     {
         return Ok(provider);
     }
-    config::build_provider_with_config(config, resolved)
+    config::build_provider_with_api_key_store_and_header_hook(
+        config,
+        resolved,
+        api_key_store,
+        header_hook,
+    )
 }
 
 /// Subagent definitions registered by loaded extensions, empty without
@@ -786,7 +1014,6 @@ pub(crate) fn builtin_shared_hooks(builtins: &BuiltinSet) -> HookRegistry {
 }
 
 /// Extension-provided hooks only, scoped to an execution scope.
-#[cfg(feature = "scripting")]
 pub(crate) fn extension_only_hooks(
     extensions: &Extensions,
     scope: &ExecutionScope,

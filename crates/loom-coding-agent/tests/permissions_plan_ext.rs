@@ -26,6 +26,7 @@ fn test_config_with_mode(mode: Option<&str>) -> Config {
             provider: Some("openai".to_string()),
             context_window: None,
             max_output_tokens: None,
+            ..Default::default()
         },
     );
     config

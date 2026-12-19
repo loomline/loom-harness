@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use super::{
     BuiltinsSettings, CompactionSettings, Config, MediaSettings, ModelOverride, ModelParams,
-    PackagesSettings, PermissionsSettings, ProviderSettings, RetrySettings,
+    PackagesSettings, PermissionsSettings, ProviderSettings, ResourcesSettings, RetrySettings,
     SubagentDefinitionConfig, SubagentSettings, ToolsSettings, UiSettings,
 };
 
@@ -150,6 +150,7 @@ struct RawConfig {
     media: MediaSettings,
     subagent: SubagentSettings,
     subagents: BTreeMap<String, SubagentDefinitionConfig>,
+    resources: ResourcesSettings,
     ui: UiSettings,
     extensions: BTreeMap<String, toml::Value>,
     extension_runtime: ExtensionRuntimeSettings,
@@ -188,6 +189,7 @@ impl<'de> Deserialize<'de> for Config {
             media: raw.media,
             subagent: raw.subagent,
             subagents: raw.subagents,
+            resources: raw.resources,
             ui: raw.ui,
             extensions,
             extension_runtime,

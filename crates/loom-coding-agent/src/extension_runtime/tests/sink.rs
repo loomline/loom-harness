@@ -168,7 +168,7 @@ fn read_entries_are_owned_and_filtered_with_after_cursor() {
         ExtensionReadEntry::Custom {
             namespace, data, ..
         } => Some((namespace.clone(), data.clone())),
-        ExtensionReadEntry::State { .. } => None,
+        ExtensionReadEntry::State { .. } | ExtensionReadEntry::Content { .. } => None,
     };
     assert_eq!(declared(&all[0]), Some(("notes".into(), json!({"n": 1}))));
     assert_eq!(declared(&all[1]), Some(("notes".into(), json!({"n": 2}))));

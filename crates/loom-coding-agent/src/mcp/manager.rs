@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use loom_core::error::{ErrorKind, ErrorPhase};
 use loom_core::{LoomError, Tool, ToolGroup, ToolOrigin};
-use loom_mcp::{McpClient, ServerNotification};
+use loom_mcp::{McpClient, OAuthTokenStore, ServerNotification};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -40,6 +40,7 @@ pub struct McpManager {
     user_config_dir: PathBuf,
     trust_project: bool,
     connect_timeout: Duration,
+    oauth_store: Option<Arc<dyn OAuthTokenStore>>,
     settings: McpSettings,
     state: BTreeMap<String, McpServerState>,
     pending: BTreeMap<String, JoinHandle<Result<ServerSetup, LoomError>>>,
@@ -176,6 +177,39 @@ impl McpManager {
         trust_project: bool,
         connect_timeout: Duration,
     ) -> Result<Self, LoomError> {
+        Self::new_with_timeout_and_oauth(
+            workspace,
+            user_config_dir,
+            trust_project,
+            connect_timeout,
+            None,
+        )
+    }
+
+    /// Builder for hosts that inject an OAuth token store (for example a
+    /// memory-backed store in embedded sessions).
+    pub fn new_with_oauth_store(
+        workspace: impl Into<PathBuf>,
+        user_config_dir: impl Into<PathBuf>,
+        trust_project: bool,
+        oauth_store: Option<Arc<dyn OAuthTokenStore>>,
+    ) -> Result<Self, LoomError> {
+        Self::new_with_timeout_and_oauth(
+            workspace,
+            user_config_dir,
+            trust_project,
+            MCP_CONNECT_TIMEOUT,
+            oauth_store,
+        )
+    }
+
+    fn new_with_timeout_and_oauth(
+        workspace: impl Into<PathBuf>,
+        user_config_dir: impl Into<PathBuf>,
+        trust_project: bool,
+        connect_timeout: Duration,
+        oauth_store: Option<Arc<dyn OAuthTokenStore>>,
+    ) -> Result<Self, LoomError> {
         let workspace = workspace.into();
         let user_config_dir = user_config_dir.into();
         let settings = load_mcp_config(&workspace, &user_config_dir, trust_project)?;
@@ -185,6 +219,7 @@ impl McpManager {
             user_config_dir,
             trust_project,
             connect_timeout,
+            oauth_store,
             settings: McpSettings::default(),
             state: BTreeMap::new(),
             pending: BTreeMap::new(),
@@ -325,9 +360,10 @@ impl McpManager {
         for (name, config) in entries {
             let task_name = name.clone();
             let config_dir = self.user_config_dir.clone();
+            let oauth_store = self.oauth_store.clone();
             let timeout = self.connect_timeout;
             let join = handle.spawn(async move {
-                guarded_connect(task_name, config, config_dir, timeout).await
+                guarded_connect(task_name, config, config_dir, timeout, oauth_store).await
             });
             self.pending.insert(name, join);
         }
@@ -362,12 +398,15 @@ impl McpManager {
             .collect();
         if !remaining.is_empty() {
             let config_dir = self.user_config_dir.clone();
+            let oauth_store = self.oauth_store.clone();
             let timeout = self.connect_timeout;
             let futures = remaining.into_iter().map(|(name, config)| {
                 let config_dir = config_dir.clone();
+                let oauth_store = oauth_store.clone();
                 let task_name = name.clone();
                 async move {
-                    let result = guarded_connect(task_name, config, config_dir, timeout).await;
+                    let result =
+                        guarded_connect(task_name, config, config_dir, timeout, oauth_store).await;
                     (name, result)
                 }
             });

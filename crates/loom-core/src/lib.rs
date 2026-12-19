@@ -37,7 +37,8 @@ pub use event::{
     RetryOutcome,
 };
 pub use hooks::{
-    ContextItem, ContextTransform, Hook, HookDecision, HookEvent, HookRegistry, RequestContext,
+    ContextItem, ContextTransform, Hook, HookDecision, HookEvent, HookRegistry,
+    ModelSelectionAction, ModelSelectionContext, ProviderHeaderContext, RequestContext,
     ToolCallContext, ToolCallPayload, ToolResultAction,
 };
 pub use interaction::{

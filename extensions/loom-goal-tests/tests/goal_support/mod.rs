@@ -49,6 +49,7 @@ pub fn base_config() -> Config {
             provider: Some("openai".to_string()),
             context_window: None,
             max_output_tokens: None,
+            ..Default::default()
         },
     );
     config

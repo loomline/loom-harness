@@ -100,6 +100,14 @@ pub(crate) fn derive_child_context(
                     parent.provider.clone()
                 } else if let Some(resolver) = &parent.provider_resolver {
                     resolver(&resolved)?
+                } else if let Some(services) = &parent.services {
+                    let keys = services.api_key_store();
+                    crate::config::build_provider_with_api_key_store_and_header_hook(
+                        &parent.config,
+                        &resolved,
+                        keys.as_ref(),
+                        Some(services.header_hook()),
+                    )?
                 } else {
                     crate::config::build_provider_with_config(&parent.config, &resolved)?
                 };
@@ -318,6 +326,7 @@ pub(crate) fn derive_child_context(
     Ok(SubagentContext {
         workspace: child_workspace,
         store: parent.store.clone(),
+        services: parent.services.clone(),
         provider,
         provider_name,
         model,
@@ -354,7 +363,10 @@ pub(crate) fn child_runtime_middlewares(context: &SubagentContext) -> Vec<Arc<dy
         .clone()
         .or_else(|| catalog.get(&context.model).cloned())
         .unwrap_or_else(|| config::fallback_model_info(&context.model, &context.provider_name));
-    let blob_store: Arc<dyn BlobStore> = Arc::new(FileBlobStore::for_workspace(&context.workspace));
+    let blob_store: Arc<dyn BlobStore> = match &context.services {
+        Some(services) => services.blob_store_for_workspace(&context.workspace),
+        None => Arc::new(FileBlobStore::for_workspace(&context.workspace)),
+    };
     // Mirrors `session_build::runtime_middlewares` order with child-bound
     // components: media resolution and capability gating, retry, compaction
     // against the child session, shared budget, output-budget artifacts in the
@@ -366,14 +378,31 @@ pub(crate) fn child_runtime_middlewares(context: &SubagentContext) -> Vec<Arc<dy
         )),
         Arc::new(RetryMiddleware::new(context.config.retry.resolved())),
     ];
-    let summarizer: Arc<dyn Summarizer> = Arc::new(
-        ProviderSummarizer::new(
-            context.provider.clone(),
-            context.model.clone(),
-            context.params.clone(),
-        )
-        .with_budget(context.budget.clone()),
-    );
+    let summarizer: Arc<dyn Summarizer> = match &context.services {
+        Some(services) => {
+            let resolved = crate::config::ResolvedModel {
+                model: context.model.clone(),
+                provider: context.provider_name.clone(),
+                base_url: None,
+                params: context.params.clone(),
+                info: model_info.clone(),
+            };
+            services.summarizer(
+                context.provider.clone(),
+                &resolved,
+                context.budget.clone(),
+                None,
+            )
+        }
+        None => Arc::new(
+            ProviderSummarizer::new(
+                context.provider.clone(),
+                context.model.clone(),
+                context.params.clone(),
+            )
+            .with_budget(context.budget.clone()),
+        ),
+    };
     let handler: Arc<dyn CompactionHandler> = Arc::new(CodingCompactionHandler::new(
         context.store.clone(),
         context.session_id.clone(),
@@ -532,11 +561,13 @@ mod tests {
                 provider: Some("openai".to_string()),
                 context_window: None,
                 max_output_tokens: None,
+                ..Default::default()
             },
         );
         let parent = SubagentContext {
             workspace: workspace.clone(),
             store: store.clone(),
+            services: None,
             provider,
             provider_name: "openai".to_string(),
             model: "test-model".to_string(),

@@ -32,6 +32,7 @@ fn make_host_context(
     SubagentContext {
         workspace: workspace.to_path_buf(),
         store,
+        services: None,
         provider,
         provider_name: "openai".to_string(),
         model: "test-model".to_string(),

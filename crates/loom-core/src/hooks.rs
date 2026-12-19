@@ -23,6 +23,34 @@ pub enum HookDecision {
     Ask(String),
 }
 
+/// Mutable model/thinking selection visible to selection hooks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelSelectionContext {
+    pub provider: String,
+    pub model: String,
+    pub params: ModelParams,
+    pub trigger: Option<String>,
+}
+
+/// Outcome of one model or thinking selection hook.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ModelSelectionAction {
+    Continue,
+    Replace {
+        provider: Option<String>,
+        model: Option<String>,
+        params: Option<ModelParams>,
+    },
+    Reject(String),
+}
+
+/// Request identity passed to provider header hooks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderHeaderContext {
+    pub provider: String,
+    pub model: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct ToolCallContext {
     pub call_id: String,
@@ -277,8 +305,73 @@ pub trait Hook: Send + Sync {
         Ok(())
     }
 
+    /// Whether this hook participates in the given selection phase. Hosts use
+    /// this to skip catalog validation when an extension only registers
+    /// unrelated hooks.
+    fn has_model_selection_hook(&self, _thinking: bool) -> bool {
+        false
+    }
+
+    /// Model selection hook. Replacements are validated by the host against
+    /// the current catalog before later hooks run.
+    async fn model_select(
+        &self,
+        _selection: &mut ModelSelectionContext,
+    ) -> Result<ModelSelectionAction, LoomError> {
+        Ok(ModelSelectionAction::Continue)
+    }
+
+    /// Thinking selection hook; runs after model selection and may update
+    /// params (including `thinking`) or reject.
+    async fn thinking_select(
+        &self,
+        _selection: &mut ModelSelectionContext,
+    ) -> Result<ModelSelectionAction, LoomError> {
+        Ok(ModelSelectionAction::Continue)
+    }
+
+    /// Per-request provider headers. Values override existing headers
+    /// case-insensitively; invalid names/values fail closed in the provider.
+    async fn provider_headers(
+        &self,
+        _context: &ProviderHeaderContext,
+    ) -> Result<Vec<(String, String)>, LoomError> {
+        Ok(Vec::new())
+    }
+
     async fn on_event(&self, _event: &HookEvent) -> Result<(), LoomError> {
         Ok(())
+    }
+}
+
+fn apply_selection_action(
+    selection: &mut ModelSelectionContext,
+    action: ModelSelectionAction,
+) -> Result<(), LoomError> {
+    match action {
+        ModelSelectionAction::Continue => Ok(()),
+        ModelSelectionAction::Replace {
+            provider,
+            model,
+            params,
+        } => {
+            if let Some(provider) = provider {
+                selection.provider = provider;
+            }
+            if let Some(model) = model {
+                selection.model = model;
+            }
+            if let Some(params) = params {
+                selection.params = params;
+            }
+            Ok(())
+        }
+        ModelSelectionAction::Reject(reason) => Err(LoomError::new(
+            ErrorKind::InvalidRequest,
+            format!("model selection rejected: {reason}"),
+        )
+        .with_retryable(false)
+        .with_phase(crate::ErrorPhase::Setup)),
     }
 }
 
@@ -448,6 +541,43 @@ impl HookRegistry {
             }
         }
         Ok(())
+    }
+
+    /// Run model selection hooks in order, applying replacements to the
+    /// context. Rejections stop the chain.
+    pub async fn model_select(
+        &self,
+        selection: &mut ModelSelectionContext,
+    ) -> Result<(), LoomError> {
+        for hook in &self.hooks {
+            let action = hook.model_select(selection).await?;
+            apply_selection_action(selection, action)?;
+        }
+        Ok(())
+    }
+
+    /// Run thinking selection hooks in order, applying replacements.
+    pub async fn thinking_select(
+        &self,
+        selection: &mut ModelSelectionContext,
+    ) -> Result<(), LoomError> {
+        for hook in &self.hooks {
+            let action = hook.thinking_select(selection).await?;
+            apply_selection_action(selection, action)?;
+        }
+        Ok(())
+    }
+
+    /// Collect provider header hooks in registration order.
+    pub async fn provider_headers(
+        &self,
+        context: &ProviderHeaderContext,
+    ) -> Result<Vec<(String, String)>, LoomError> {
+        let mut headers = Vec::new();
+        for hook in &self.hooks {
+            headers.extend(hook.provider_headers(context).await?);
+        }
+        Ok(headers)
     }
 
     /// Run tool-loadout hooks in registration order. Errors propagate so the

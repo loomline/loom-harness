@@ -28,7 +28,7 @@ use crate::session_build::{
 use crate::subagent::{ProviderResolver, SubagentContext};
 use loom_core::Toolkit;
 
-use super::{CodingSession, config_dir, construct_builtins};
+use super::{CodingSession, construct_builtins};
 
 impl CodingSession {
     /// Reload extensions when watched files or installed packages changed,
@@ -49,12 +49,10 @@ impl CodingSession {
             .extensions
             .as_ref()
             .map(|host| host.current().generation());
-        let base_resources = load_resources(
-            &self.workspace,
-            &config_dir(&self.workspace),
-            self.config.trust_project,
-        );
-        let fingerprint = extension_source_fingerprint(&self.workspace, &self.config);
+        let config_dir = self.services.config_dir().to_path_buf();
+        let base_resources =
+            load_resources(&self.workspace, &config_dir, self.config.trust_project);
+        let fingerprint = extension_source_fingerprint(&self.workspace, &self.config, &config_dir);
         let source_changed = !self.subagent.extension_sources_match(fingerprint);
         if source_changed {
             // The extension host has no rollback API, so validate a candidate
@@ -75,6 +73,7 @@ impl CodingSession {
         let Some((resources, package_subagents)) = reload_session_extensions(
             &self.workspace,
             &self.config,
+            &config_dir,
             self.store.clone(),
             self.session_id_shared.clone(),
             self.extension_runtime(),
@@ -111,9 +110,15 @@ impl CodingSession {
         self.package_subagents = package_subagents;
         // An extension-provided provider may have changed with the reload;
         // only explicit overrides pin the provider across reloads.
+        let api_key_store = self.services.api_key_store();
         if self.provider_override.is_none()
-            && let Ok(provider) =
-                select_provider_lua(&self.extensions, &self.config, &self.resolved)
+            && let Ok(provider) = select_provider_lua(
+                &self.extensions,
+                &self.config,
+                &self.resolved,
+                api_key_store.as_ref(),
+                Some(self.services.header_hook()),
+            )
         {
             self.provider = provider;
         }
@@ -137,7 +142,12 @@ impl CodingSession {
                 Ok(String::new())
             }
         }
-        let layer = packages::discover_package_layer(&self.workspace, &self.config);
+        let config_dir = self.services.config_dir();
+        let layer = packages::discover_package_layer_with_config_dir(
+            &self.workspace,
+            &self.config,
+            config_dir,
+        );
         let capability_resources = merge_preview_resources(base_resources, &layer.resources);
         let options = loom_script::ExtensionOptions::default()
             .with_entry_sink(Arc::new(DiscardEntrySink))
@@ -147,7 +157,7 @@ impl CodingSession {
             .with_workspace_trusted(self.config.trust_project);
         let preview = loom_script::ExtensionHost::load_with_options(
             self.workspace.clone(),
-            Some(config_dir(&self.workspace)),
+            Some(config_dir.to_path_buf()),
             options,
         );
         let mut definitions = layer.subagents;
@@ -247,9 +257,18 @@ impl CodingSession {
         let extensions = self.extensions.clone();
         let config = self.config.clone();
         let provider_override = self.provider_override.clone();
+        let api_key_store = self.services.api_key_store();
+        let header_hook = self.services.header_hook();
         Arc::new(move |resolved: &ResolvedModel| match &provider_override {
             Some(provider) => Ok(provider.clone()),
-            None => select_provider(&builtins, &extensions, &config, resolved),
+            None => select_provider(
+                &builtins,
+                &extensions,
+                &config,
+                resolved,
+                api_key_store.as_ref(),
+                Some(header_hook.clone()),
+            ),
         })
     }
 
@@ -262,6 +281,7 @@ impl CodingSession {
         SubagentContext {
             workspace: self.workspace.clone(),
             store: self.store.clone(),
+            services: Some(self.services.clone()),
             provider: self.provider.clone(),
             provider_name: self.resolved.provider.clone(),
             model: self.resolved.model.clone(),
@@ -329,6 +349,7 @@ impl CodingSession {
             session_id,
             plan,
             &self.budget,
+            &self.services,
         );
         let AssembledTools {
             tools,
@@ -342,6 +363,7 @@ impl CodingSession {
         let hooks = extension_hooks(&builtins, &self.extensions, &main_scope);
         let builtin_middlewares = builtins.middlewares();
         let extension_middlewares = extension_middlewares(&self.extensions, &main_scope);
+        let blob_store = self.services.blob_store();
         let (agent, toolkit, system_prompt, middlewares) = rebuild_agent(AgentBuild {
             workspace: &self.workspace,
             provider: &self.provider,
@@ -361,9 +383,12 @@ impl CodingSession {
             prompt_capture: &self.prompt_capture,
             activated_groups: &self.activated_groups,
             budget: self.budget.as_ref(),
+            blob_store: &blob_store,
+            config_dir: self.services.config_dir(),
         });
         let next_context = self.subagent_context_with(toolkit.clone(), builtin_tool_names.clone());
         self.subagent.validate_context(&next_context)?;
+        self.services.set_header_hooks(&hooks);
         self.builtins = builtins;
         self.tools = tools;
         self.builtin_tool_names = builtin_tool_names;
@@ -395,11 +420,19 @@ impl CodingSession {
         let _ = self.rebuild_current();
     }
 
-    fn select_provider_for(
+    pub(super) fn select_provider_for(
         &self,
         resolved: &ResolvedModel,
     ) -> Result<Arc<dyn ModelProvider>, LoomError> {
-        select_provider(&self.builtins, &self.extensions, &self.config, resolved)
+        let api_key_store = self.services.api_key_store();
+        select_provider(
+            &self.builtins,
+            &self.extensions,
+            &self.config,
+            resolved,
+            api_key_store.as_ref(),
+            Some(self.services.header_hook()),
+        )
     }
 
     pub fn switch_model(&mut self, model: &str) -> Result<(), LoomError> {
@@ -419,12 +452,19 @@ impl CodingSession {
                 std::env::var(key).ok()
             }
         })?;
-        let new_config = Config {
+        let mut new_config = Config {
             model: Some(new_resolved.model.clone()),
             provider: Some(new_resolved.provider.clone()),
             ..new_config
         };
         new_resolved.params.thinking = config::resolved_thinking(&new_config)?;
+        config::apply_selection_hooks_sync(
+            &self.hooks,
+            &new_catalog,
+            &mut new_config,
+            &mut new_resolved,
+            Some("switch_model".to_string()),
+        )?;
         // Bare subagent model ids resolve against the parent provider; fail
         // the switch instead of keeping stale definitions that only fail later
         // at delegation time.
@@ -433,13 +473,17 @@ impl CodingSession {
             Some(provider) => provider.clone(),
             None => self.select_provider_for(&new_resolved)?,
         };
-        self.store.append(
-            &self.session_id,
-            EntryKind::ModelChange {
-                model: new_resolved.model.clone(),
-                provider: Some(new_resolved.provider.clone()),
-            },
-        )?;
+        let target_changed = new_resolved.model != self.resolved.model
+            || new_resolved.provider != self.resolved.provider;
+        if target_changed {
+            self.store.append(
+                &self.session_id,
+                EntryKind::ModelChange {
+                    model: new_resolved.model.clone(),
+                    provider: Some(new_resolved.provider.clone()),
+                },
+            )?;
+        }
         self.config = new_config;
         self.catalog = new_catalog;
         self.resolved = new_resolved;

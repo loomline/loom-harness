@@ -567,6 +567,7 @@ async fn live_send_and_stop_reject_unowned_callers_and_allow_owner() {
     let context = SubagentContext {
         workspace: ws.clone(),
         store: store.clone(),
+        services: None,
         provider: provider.clone() as Arc<dyn ModelProvider>,
         provider_name: "openai".to_string(),
         model: "test-model".to_string(),

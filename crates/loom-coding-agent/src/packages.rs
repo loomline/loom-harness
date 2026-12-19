@@ -524,15 +524,19 @@ fn load_package_subagents(
 /// packages. Static validation (API version, entry path, sha256) runs first;
 /// capability requirements are then checked to a fixed point so rejected
 /// packages never contribute skills or other host capabilities. Later accepted
-/// packages override same-named entries; errors accumulate.
-pub(crate) fn discover_package_layer(workspace: &Path, config: &Config) -> PackageLayer {
-    let config_dir = config_dir(workspace);
+/// packages override same-named entries; errors accumulate. The explicit user
+/// config directory keeps embedded sessions independent of HOME and
+/// `LOOM_CONFIG_DIR`.
+pub(crate) fn discover_package_layer_with_config_dir(
+    workspace: &Path,
+    config: &Config,
+    config_dir: &Path,
+) -> PackageLayer {
     let mut errors = Vec::new();
     let mut candidates = Vec::new();
-    for (index, package) in
-        discover_installed_packages(workspace, &config_dir, config.trust_project)
-            .into_iter()
-            .enumerate()
+    for (index, package) in discover_installed_packages(workspace, config_dir, config.trust_project)
+        .into_iter()
+        .enumerate()
     {
         match validate_package_static(&package) {
             Ok(()) => {
@@ -550,7 +554,7 @@ pub(crate) fn discover_package_layer(workspace: &Path, config: &Config) -> Packa
             )),
         }
     }
-    let base = load_resources(workspace, &config_dir, config.trust_project);
+    let base = load_resources(workspace, config_dir, config.trust_project);
     let mut accepted: Vec<(
         usize,
         InstalledPackage,
@@ -658,8 +662,9 @@ pub(crate) fn build_package_manager(
     workspace: &Path,
     config: &Config,
     resources: &ResourceSet,
+    config_dir: &Path,
 ) -> Result<PackageManager, LoomError> {
-    let mut package_config = PackageConfig::new(config_dir(workspace), workspace)
+    let mut package_config = PackageConfig::new(config_dir, workspace)
         .with_project_trusted(config.trust_project)
         .with_host_capabilities(host_capabilities(resources));
     if let Some(locator) = &config.packages.registry {
@@ -670,9 +675,9 @@ pub(crate) fn build_package_manager(
 
 /// Host-capability resources matching extension loading: disk resources plus
 /// bundled skills from installed packages.
-fn capability_resources(workspace: &Path, config: &Config) -> ResourceSet {
-    let mut resources = load_resources(workspace, &config_dir(workspace), config.trust_project);
-    let layer = discover_package_layer(workspace, config);
+fn capability_resources(workspace: &Path, config: &Config, config_dir: &Path) -> ResourceSet {
+    let mut resources = load_resources(workspace, config_dir, config.trust_project);
+    let layer = discover_package_layer_with_config_dir(workspace, config, config_dir);
     for skill in layer.resources.skills {
         if let Some(existing) = resources
             .skills
@@ -694,6 +699,15 @@ pub(crate) fn build_package_manager_for_workspace(
     workspace: &Path,
     config: &Config,
 ) -> Result<PackageManager, LoomError> {
-    let resources = capability_resources(workspace, config);
-    build_package_manager(workspace, config, &resources)
+    build_package_manager_for_workspace_with_config_dir(workspace, config, &config_dir(workspace))
+}
+
+/// Builds the package manager rooted at an explicit user config directory.
+pub(crate) fn build_package_manager_for_workspace_with_config_dir(
+    workspace: &Path,
+    config: &Config,
+    config_dir: &Path,
+) -> Result<PackageManager, LoomError> {
+    let resources = capability_resources(workspace, config, config_dir);
+    build_package_manager(workspace, config, &resources, config_dir)
 }

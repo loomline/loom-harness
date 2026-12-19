@@ -73,6 +73,7 @@ fn default_mode_config() -> Config {
             provider: Some("openai".to_string()),
             context_window: Some(64_000),
             max_output_tokens: None,
+            ..Default::default()
         },
     );
     config

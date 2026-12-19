@@ -28,6 +28,7 @@ fn test_config() -> Config {
             provider: Some("openai".to_string()),
             context_window: None,
             max_output_tokens: None,
+            ..Default::default()
         },
     );
     config
@@ -869,6 +870,7 @@ async fn run_model_override(reference: &str, expected_provider: &str, expected_m
             provider: Some("openai".to_string()),
             context_window: None,
             max_output_tokens: None,
+            ..Default::default()
         },
     );
     config.subagents.insert(

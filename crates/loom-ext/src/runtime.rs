@@ -204,6 +204,24 @@ pub struct ExtensionStateStatus {
     pub level: ExtensionStateLevel,
 }
 
+/// Which session projections an extension content entry is visible to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtensionContentVisibility {
+    ModelOnly,
+    UserOnly,
+    #[default]
+    Both,
+}
+
+/// One bookmark on the session's active branch path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionBookmarkInfo {
+    pub entry_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
 /// Entry returned by extension-scoped session reads.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -220,6 +238,13 @@ pub enum ExtensionReadEntry {
         value: Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         status: Option<ExtensionStateStatus>,
+    },
+    Content {
+        entry_id: String,
+        custom_type: String,
+        visibility: ExtensionContentVisibility,
+        provenance: loom_core::MessageProvenance,
+        content: Vec<loom_core::ContentBlock>,
     },
 }
 

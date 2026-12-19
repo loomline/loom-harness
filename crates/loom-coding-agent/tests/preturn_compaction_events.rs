@@ -21,6 +21,7 @@ fn threshold_config() -> Config {
             provider: Some("openai".to_string()),
             context_window: Some(4),
             max_output_tokens: None,
+            ..Default::default()
         },
     );
     config.compaction = Some(CompactionSettings {

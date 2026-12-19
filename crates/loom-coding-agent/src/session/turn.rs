@@ -15,10 +15,10 @@ use loom_session::{
 
 use crate::compaction::latest_relevant_usage;
 use crate::config;
-use crate::prompt::system_prompt_for_with_trust;
+use crate::prompt::system_prompt_for_with_trust_and_config_dir;
 use crate::session_build::tool_names_from_definitions;
 
-use super::{CodingSession, ProviderSummarizer};
+use super::CodingSession;
 
 enum TurnMode {
     Prompt,
@@ -26,6 +26,30 @@ enum TurnMode {
 }
 
 impl CodingSession {
+    async fn apply_runtime_model_selection(&mut self) -> Result<(), LoomError> {
+        let previous_provider = self.resolved.provider.clone();
+        let previous_model = self.resolved.model.clone();
+        let trigger = Some(self.extension_runtime.last_trigger());
+        let changed = config::apply_selection_hooks_async(
+            &self.hooks,
+            &self.catalog,
+            &mut self.config,
+            &mut self.resolved,
+            trigger,
+        )
+        .await?;
+        if !changed {
+            return Ok(());
+        }
+        if (self.resolved.provider != previous_provider || self.resolved.model != previous_model)
+            && self.provider_override.is_none()
+        {
+            self.provider = self.select_provider_for(&self.resolved)?;
+        }
+        self.rebuild_current_agent();
+        Ok(())
+    }
+
     /// Drive one user turn.
     pub async fn run_turn<F: FnMut(&AgentEvent) + ?Sized>(
         &mut self,
@@ -83,6 +107,7 @@ impl CodingSession {
         on_event: &mut F,
     ) -> Result<AgentEndReason, LoomError> {
         let mut turn_guard = self.extension_runtime.begin_turn_guard(cancel.clone());
+        self.apply_runtime_model_selection().await?;
         // Approvals remembered by the broker while the previous turn held the
         // backend lock become in-memory rules before the next agent run.
         self.apply_pending_approval_rules();
@@ -366,12 +391,13 @@ impl CodingSession {
             }
             None => {
                 let definitions = self.toolkit.active_definitions();
-                let prompt = system_prompt_for_with_trust(
+                let prompt = system_prompt_for_with_trust_and_config_dir(
                     &self.workspace,
                     &definitions,
                     &self.resources,
                     &self.plan,
                     self.config.trust_project,
+                    self.services.config_dir(),
                 );
                 (
                     prompt.render(),
@@ -415,13 +441,12 @@ impl CodingSession {
             return Err(LoomError::cancel());
         }
         let compaction_config = config::compaction_config(&self.resolved, &self.config);
-        let summarizer = ProviderSummarizer::new(
+        let summarizer = self.services.summarizer(
             self.provider.clone(),
-            self.resolved.model.clone(),
-            self.resolved.params.clone(),
-        )
-        .with_cancel(cancel.clone())
-        .with_budget(self.budget.clone());
+            &self.resolved,
+            self.budget.clone(),
+            Some(cancel.clone()),
+        );
         let options = CompactionOptions {
             force,
             instructions,
@@ -431,7 +456,7 @@ impl CodingSession {
             self.store.as_ref(),
             &self.session_id,
             &compaction_config,
-            &summarizer,
+            summarizer.as_ref(),
             &options,
             &cancel,
         )
@@ -476,13 +501,12 @@ impl CodingSession {
                 _ => None,
             }));
         }
-        let summarizer = ProviderSummarizer::new(
+        let summarizer = self.services.summarizer(
             self.provider.clone(),
-            self.resolved.model.clone(),
-            self.resolved.params.clone(),
-        )
-        .with_cancel(cancel)
-        .with_budget(self.budget.clone());
+            &self.resolved,
+            self.budget.clone(),
+            Some(cancel),
+        );
         let compaction = config::compaction_config(&self.resolved, &self.config);
         let budget = (compaction.context_window > 0).then(|| compaction.input_budget());
         let outcome = loom_session::switch_leaf_with_summary_with_budget(
@@ -490,7 +514,7 @@ impl CodingSession {
             &self.session_id,
             entry_id,
             budget,
-            &summarizer,
+            summarizer.as_ref(),
         )
         .await?;
         let _ = self.extension_runtime.recover_abandoned_jobs();
@@ -515,13 +539,12 @@ impl CodingSession {
         }
         self.check_session_mutation_before_fork(entry_id)?;
         self.extension_runtime.cancel_all_jobs();
-        let summarizer = ProviderSummarizer::new(
+        let summarizer = self.services.summarizer(
             self.provider.clone(),
-            self.resolved.model.clone(),
-            self.resolved.params.clone(),
-        )
-        .with_cancel(cancel)
-        .with_budget(self.budget.clone());
+            &self.resolved,
+            self.budget.clone(),
+            Some(cancel),
+        );
         let compaction = config::compaction_config(&self.resolved, &self.config);
         let budget = (compaction.context_window > 0).then(|| compaction.input_budget());
         let outcome = loom_session::fork_with_summary_with_budget(
@@ -529,7 +552,7 @@ impl CodingSession {
             &self.session_id,
             entry_id,
             budget,
-            &summarizer,
+            summarizer.as_ref(),
         )
         .await?;
         let _ = self.extension_runtime.recover_abandoned_jobs();

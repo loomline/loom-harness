@@ -367,6 +367,7 @@ fn build_catalog_builtin_known_and_unknown() {
             provider: None,
             context_window: Some(300_000),
             max_output_tokens: None,
+            ..Default::default()
         },
     );
     models.insert(
@@ -375,6 +376,7 @@ fn build_catalog_builtin_known_and_unknown() {
             provider: Some("openai".to_string()),
             context_window: Some(64_000),
             max_output_tokens: Some(2048),
+            ..Default::default()
         },
     );
     models.insert(
@@ -383,6 +385,7 @@ fn build_catalog_builtin_known_and_unknown() {
             provider: None,
             context_window: None,
             max_output_tokens: None,
+            ..Default::default()
         },
     );
     let config = Config {
@@ -456,6 +459,7 @@ fn build_catalog_clamps_overrides_to_declared_limits() {
             provider: None,
             context_window: Some(500_000),
             max_output_tokens: Some(500_000),
+            ..Default::default()
         },
     );
     models.insert(
@@ -464,6 +468,7 @@ fn build_catalog_clamps_overrides_to_declared_limits() {
             provider: None,
             context_window: Some(32_000),
             max_output_tokens: Some(2_000),
+            ..Default::default()
         },
     );
     let config = Config {
@@ -719,6 +724,7 @@ fn resolve_provider_prefix_and_unknown_errors() {
             provider: Some("openai".to_string()),
             context_window: Some(32_000),
             max_output_tokens: Some(1024),
+            ..Default::default()
         },
     );
     let catalog = build_catalog(&config);
@@ -890,6 +896,7 @@ fn effective_capabilities_override_feeds_compaction_config() {
             provider: None,
             context_window: Some(32_000),
             max_output_tokens: Some(2_048),
+            ..Default::default()
         },
     );
     let catalog = build_catalog(&config);

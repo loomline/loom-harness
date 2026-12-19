@@ -28,7 +28,6 @@ use loom_session::{SessionStore, Summarizer};
 use loom_subagent::RolloutBudget;
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::artifacts::FileBlobStore;
 use crate::compaction::{CodingCompactionHandler, ProviderSummarizer};
 use crate::config::{self, Config, ResolvedModel};
 use crate::context_files::ContextPromptHook;
@@ -73,6 +72,8 @@ pub(crate) struct BuiltinInputs {
     pub(crate) store: Arc<dyn SessionStore>,
     pub(crate) config: Config,
     pub(crate) budget: Option<Arc<RolloutBudget>>,
+    pub(crate) blob_store: Arc<dyn BlobStore>,
+    pub(crate) summarizer: Option<Arc<dyn Summarizer>>,
 }
 
 /// Immutable built-in registration snapshot plus host-specific contributions
@@ -392,15 +393,17 @@ pub(crate) fn build_builtins(input: BuiltinInputs) -> BuiltinSet {
         .map(|tool| tool.name().to_string())
         .collect();
     let compaction_config = config::compaction_config(&input.resolved, &input.config);
-    let summarizer: Arc<dyn Summarizer> = Arc::new(
-        ProviderSummarizer::new(
-            input.provider.clone(),
-            input.resolved.model.clone(),
-            input.resolved.params.clone(),
+    let summarizer: Arc<dyn Summarizer> = input.summarizer.clone().unwrap_or_else(|| {
+        Arc::new(
+            ProviderSummarizer::new(
+                input.provider.clone(),
+                input.resolved.model.clone(),
+                input.resolved.params.clone(),
+            )
+            .with_budget(input.budget.clone()),
         )
-        .with_budget(input.budget.clone()),
-    );
-    let blob_store: Arc<dyn BlobStore> = Arc::new(FileBlobStore::for_workspace(&input.workspace));
+    });
+    let blob_store = input.blob_store.clone();
     let handler: Arc<dyn CompactionHandler> = Arc::new(CodingCompactionHandler::new(
         input.store.clone(),
         input.session_id.clone(),

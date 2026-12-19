@@ -30,6 +30,7 @@ fn test_config(context_window: Option<usize>, max_output_tokens: Option<usize>) 
             provider: Some("openai".to_string()),
             context_window,
             max_output_tokens,
+            ..Default::default()
         },
     );
     config

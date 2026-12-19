@@ -20,7 +20,7 @@ use serde_json::json;
 
 use crate::bridge::{parse_model_complete_json, parse_state_status_json};
 use crate::bus::install_bus;
-use crate::convert::{field, lua_to_json};
+use crate::convert::{field, json_to_lua, lua_to_json};
 use crate::jobs_api::install_jobs;
 use crate::lifetimes::install_lifetimes;
 use crate::registrations::{
@@ -28,6 +28,7 @@ use crate::registrations::{
     ToolRegistration,
 };
 use crate::runtime::CALLBACKS_KEY;
+use crate::session_api::parse_append_content;
 use crate::tool_meta::{parse_annotations, parse_default_active, parse_exposure, parse_namespace};
 
 pub(crate) fn reg_err(message: impl Into<String>) -> mlua::Error {
@@ -203,6 +204,62 @@ fn parameters_from_spec(spec: &Table, context: &str) -> LuaResult<serde_json::Va
             other.type_name()
         ))),
     }
+}
+
+fn install_models(lua: &Lua, loom: &Table, state: &Rc<RefCell<SetupState>>) -> LuaResult<()> {
+    let entries = match state.borrow().model_catalog.clone() {
+        Some(serde_json::Value::Array(entries)) => entries,
+        _ => Vec::new(),
+    };
+    let models = lua.create_table()?;
+    let list_entries = entries.clone();
+    let list = lua.create_function(move |lua: &Lua, ()| -> LuaResult<Value> {
+        json_to_lua(lua, &serde_json::Value::Array(list_entries.clone()))
+    })?;
+    models.set("list", list)?;
+    let get_entries = entries.clone();
+    let get = lua.create_function(move |lua: &Lua, id: Value| -> LuaResult<Value> {
+        let id = match id {
+            Value::String(id) => id.to_string_lossy(),
+            other => {
+                return Err(reg_err(format!(
+                    "loom.models.get: model id must be a string, got {}",
+                    other.type_name()
+                )));
+            }
+        };
+        let found = get_entries
+            .iter()
+            .find(|entry| entry.get("id").and_then(serde_json::Value::as_str) == Some(id.as_ref()));
+        match found {
+            Some(entry) => json_to_lua(lua, entry),
+            None => Ok(Value::Nil),
+        }
+    })?;
+    models.set("get", get)?;
+    let mut providers: Vec<String> = entries
+        .iter()
+        .filter_map(|entry| {
+            entry
+                .get("provider")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .collect();
+    providers.sort();
+    providers.dedup();
+    let providers_json = serde_json::Value::Array(
+        providers
+            .into_iter()
+            .map(serde_json::Value::String)
+            .collect(),
+    );
+    let providers = lua.create_function(move |lua: &Lua, ()| -> LuaResult<Value> {
+        json_to_lua(lua, &providers_json)
+    })?;
+    models.set("providers", providers)?;
+    loom.set("models", models)?;
+    Ok(())
 }
 
 /// Installs the `loom` global table and the hidden callback table.
@@ -636,6 +693,17 @@ pub(crate) fn setup_lua(lua: &Lua, state: &Rc<RefCell<SetupState>>) -> LuaResult
     loom.set("append_entry", append_entry)?;
 
     let state_ref = Rc::clone(state);
+    let append_content = lua.create_function(move |_, arg: Value| -> LuaResult<String> {
+        let context = current_context(&state_ref, "loom.append_content")?;
+        let (custom_type, visibility, provenance, content) =
+            parse_append_content(arg, &context, "loom.append_content")?;
+        context
+            .append_extension_content(&custom_type, visibility, provenance, content)
+            .map_err(|error| reg_err(format!("loom.append_content: {}", error.message)))
+    })?;
+    loom.set("append_content", append_content)?;
+
+    let state_ref = Rc::clone(state);
     let set_state = lua.create_function(move |_, arg: Value| -> LuaResult<String> {
         let context = current_context(&state_ref, "loom.set_state")?;
         let options = expect_table(arg, "loom.set_state")?;
@@ -690,6 +758,8 @@ pub(crate) fn setup_lua(lua: &Lua, state: &Rc<RefCell<SetupState>>) -> LuaResult
     })?;
     model.set("complete", complete)?;
     loom.set("model", model)?;
+
+    install_models(lua, &loom, state)?;
 
     install_lifetimes(lua, &loom, state)?;
     install_bus(lua, &loom, state)?;

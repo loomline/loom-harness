@@ -15,7 +15,8 @@ use crate::builtins::{BuiltinInputs, BuiltinSet, McpBuiltin, build_builtins};
 use crate::config::{Config, ResolvedModel};
 use crate::mcp::McpManager;
 use crate::permission::PlanModeState;
-use crate::session_build::{UserInputSlot, config_dir};
+use crate::session::SessionServices;
+use crate::session_build::UserInputSlot;
 use crate::subagent::SubagentHost;
 
 #[allow(clippy::too_many_arguments)]
@@ -33,6 +34,7 @@ pub(super) fn construct_builtins(
     session_id: &str,
     plan: &PlanModeState,
     budget: &Option<Arc<RolloutBudget>>,
+    services: &SessionServices,
 ) -> BuiltinSet {
     let (tools, tool_origins, groups) = {
         let manager = futures::executor::block_on(mcp.lock());
@@ -49,7 +51,7 @@ pub(super) fn construct_builtins(
     };
     build_builtins(BuiltinInputs {
         workspace: workspace.to_path_buf(),
-        config_dir: config_dir(workspace),
+        config_dir: services.config_dir().to_path_buf(),
         plan: plan.clone(),
         session_id: session_id.to_string(),
         resources: resources.clone(),
@@ -67,5 +69,7 @@ pub(super) fn construct_builtins(
         store: store.clone(),
         config: config.clone(),
         budget: budget.clone(),
+        blob_store: services.blob_store(),
+        summarizer: services.injected_summarizer(),
     })
 }

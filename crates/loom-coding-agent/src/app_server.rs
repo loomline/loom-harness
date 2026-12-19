@@ -643,6 +643,7 @@ mod tests {
                 provider: Some("openai".to_string()),
                 context_window: None,
                 max_output_tokens: None,
+                ..Default::default()
             },
         );
         let provider = Arc::new(loom_testing::ScriptedProvider::new(vec![]));

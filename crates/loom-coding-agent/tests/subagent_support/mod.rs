@@ -46,6 +46,7 @@ pub fn add_model(config: &mut Config, model: &str) {
             provider: Some("openai".to_string()),
             context_window: None,
             max_output_tokens: None,
+            ..Default::default()
         },
     );
 }

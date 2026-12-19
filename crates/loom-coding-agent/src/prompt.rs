@@ -43,7 +43,14 @@ pub fn build_system_prompt_sections_with_trust(
     resources: &ResourceSet,
     trust_project: bool,
 ) -> SystemPrompt {
-    build_system_prompt_sections_inner(workspace, tools, resources, None, trust_project)
+    build_system_prompt_sections_inner(
+        workspace,
+        tools,
+        resources,
+        None,
+        trust_project,
+        &crate::session::config_dir(workspace),
+    )
 }
 
 /// Like [`build_system_prompt_sections`], adding the persisted plan section
@@ -56,7 +63,14 @@ pub fn build_system_prompt_sections_with_plan(
     plan: Option<&PlanModeState>,
 ) -> SystemPrompt {
     let trust_project = crate::context_files::workspace_is_trusted(workspace);
-    build_system_prompt_sections_inner(workspace, tools, resources, plan, trust_project)
+    build_system_prompt_sections_inner(
+        workspace,
+        tools,
+        resources,
+        plan,
+        trust_project,
+        &crate::session::config_dir(workspace),
+    )
 }
 
 fn build_system_prompt_sections_inner(
@@ -65,6 +79,7 @@ fn build_system_prompt_sections_inner(
     resources: &ResourceSet,
     plan: Option<&PlanModeState>,
     trust_project: bool,
+    config_dir: &Path,
 ) -> SystemPrompt {
     let workspace_path = std::fs::canonicalize(workspace)
         .or_else(|_| std::path::absolute(workspace))
@@ -96,7 +111,7 @@ fn build_system_prompt_sections_inner(
     crate::context_files::apply_context_sections_with_trust(
         &mut prompt.sections,
         workspace,
-        &crate::session::config_dir(workspace),
+        config_dir,
         trust_project,
     );
     prompt
@@ -159,12 +174,20 @@ pub fn build_system_prompt(
     build_system_prompt_sections(workspace, tools, resources).render()
 }
 
-pub(crate) fn system_prompt_for_with_trust(
+pub(crate) fn system_prompt_for_with_trust_and_config_dir(
     workspace: &Path,
     definitions: &[ToolDefinition],
     resources: &ResourceSet,
     plan: &PlanModeState,
     trust_project: bool,
+    config_dir: &Path,
 ) -> SystemPrompt {
-    build_system_prompt_sections_inner(workspace, definitions, resources, Some(plan), trust_project)
+    build_system_prompt_sections_inner(
+        workspace,
+        definitions,
+        resources,
+        Some(plan),
+        trust_project,
+        config_dir,
+    )
 }

@@ -15,13 +15,12 @@ use loom_resources::ResourceSet;
 use loom_session::{EntryKind, SessionStore, record_prompt_snapshot};
 use loom_subagent::RolloutBudget;
 
-use crate::artifacts::FileBlobStore;
 use crate::budget::BudgetMiddleware;
 use crate::config::{self, Config, ResolvedModel};
 use crate::extensions::ExtensionToolSet;
 use crate::media::MediaMiddleware;
 use crate::permission::{CodingPermissionPolicy, PlanModeState};
-use crate::prompt::system_prompt_for_with_trust;
+use crate::prompt::system_prompt_for_with_trust_and_config_dir;
 use crate::prompt_capture::{
     ModelRequestCaptureMiddleware, PromptCapture, SystemPromptCaptureMiddleware,
 };
@@ -66,14 +65,18 @@ fn collect_extension_files(dir: &Path, files: &mut Vec<PathBuf>) {
 /// user and trusted workspace script directories plus the active package
 /// directories. Used to decide whether a reload must be previewed before the
 /// live extension host is mutated.
-pub(crate) fn extension_source_fingerprint(workspace: &Path, config: &Config) -> u64 {
+pub(crate) fn extension_source_fingerprint(
+    workspace: &Path,
+    config: &Config,
+    config_dir: &Path,
+) -> u64 {
     let mut hasher = DefaultHasher::new();
-    let config_dir = config_dir(workspace);
     let mut roots = vec![config_dir.join("extensions")];
     if config.trust_project {
         roots.push(workspace.join(".loom").join("extensions"));
     }
-    let layer = crate::packages::discover_package_layer(workspace, config);
+    let layer =
+        crate::packages::discover_package_layer_with_config_dir(workspace, config, config_dir);
     roots.extend(layer.dirs.iter().cloned());
     roots.hash(&mut hasher);
     for root in roots {
@@ -180,12 +183,14 @@ pub(crate) fn builtin_groups(settings: &config::ToolsSettings) -> Vec<ToolGroup>
 pub(crate) fn resolve_session_settings(
     config: &Config,
     workspace: &Path,
+    services: &crate::session::SessionServices,
 ) -> Result<(Vec<PermissionRule>, PathBuf, UserInputSlot), LoomError> {
+    let _ = workspace;
     let permission_rules = config::permission_rules(config)?;
     config::validate_tool_groups(config)?;
+    config::resource_filters(config)?;
     crate::builtin_policy::validate_builtin_policy(config)?;
-    let user_config_path =
-        Config::user_config_path().unwrap_or_else(|| config_dir(workspace).join("config.toml"));
+    let user_config_path = services.user_config_path();
     Ok((
         permission_rules,
         user_config_path,
@@ -310,6 +315,8 @@ pub(crate) struct AgentBuild<'a> {
     /// via `tool_search`) that must be re-applied on every rebuild.
     pub(crate) activated_groups: &'a [String],
     pub(crate) budget: Option<&'a Arc<RolloutBudget>>,
+    pub(crate) blob_store: &'a Arc<dyn BlobStore>,
+    pub(crate) config_dir: &'a Path,
 }
 
 pub(crate) fn rebuild_agent(
@@ -353,15 +360,15 @@ pub(crate) fn rebuild_agent(
     }
     let definitions = toolkit.active_definitions();
     crate::context_files::record_workspace_trust(build.workspace, build.config.trust_project);
-    let system_prompt = system_prompt_for_with_trust(
+    let system_prompt = system_prompt_for_with_trust_and_config_dir(
         build.workspace,
         &definitions,
         build.resources,
         build.plan,
         build.config.trust_project,
+        build.config_dir,
     );
-    let blob_store: Arc<dyn BlobStore> = Arc::new(FileBlobStore::for_workspace(build.workspace));
-    let middlewares = runtime_middlewares(&build, &blob_store);
+    let middlewares = runtime_middlewares(&build, build.blob_store);
     let agent = build_agent(&build, toolkit.clone(), system_prompt.clone(), &middlewares);
     (agent, toolkit, system_prompt, middlewares)
 }

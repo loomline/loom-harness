@@ -64,6 +64,7 @@ fn test_config(trust_project: bool) -> Config {
             provider: Some("openai".to_string()),
             context_window: None,
             max_output_tokens: None,
+            ..Default::default()
         },
     );
     config

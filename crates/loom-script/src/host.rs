@@ -135,6 +135,8 @@ pub struct ExtensionOptions {
     pub scope: Option<ExecutionScope>,
     /// Session id carried by lifecycle events.
     pub session_id: Option<String>,
+    /// Serialized model catalog snapshot exposed to scripts as `loom.models`.
+    pub model_catalog: Option<JsonValue>,
 }
 
 impl Default for ExtensionOptions {
@@ -157,6 +159,7 @@ impl Default for ExtensionOptions {
             nested_tool_executor: None,
             scope: None,
             session_id: None,
+            model_catalog: None,
         }
     }
 }
@@ -247,6 +250,14 @@ impl ExtensionOptions {
 
     pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
         self.session_id = Some(session_id.into());
+        self
+    }
+
+    /// Supplies model metadata for `loom.models` introspection. Each entry is
+    /// a serialized model info object with `id`, `provider`, `declared`, and
+    /// `effective` capability fields.
+    pub fn with_model_catalog(mut self, models: JsonValue) -> Self {
+        self.model_catalog = Some(models);
         self
     }
 }
@@ -380,6 +391,7 @@ pub struct ExtensionHost {
     workspace_trusted: bool,
     callback_timeout: Duration,
     extension_configs: BTreeMap<String, JsonValue>,
+    model_catalog: Option<JsonValue>,
     loom_host: LoomExtensionHost,
     state: RwLock<HostState>,
 }
@@ -457,6 +469,7 @@ impl ExtensionHost {
             plan,
             options.callback_timeout,
             options.scope.clone(),
+            options.model_catalog.clone(),
         );
         let snapshot = Arc::clone(&built.snapshot);
         let set = Arc::new(ExtensionSet {
@@ -483,6 +496,7 @@ impl ExtensionHost {
             workspace_trusted,
             callback_timeout: options.callback_timeout,
             extension_configs: options.extension_configs,
+            model_catalog: options.model_catalog,
             loom_host,
             state: RwLock::new(HostState {
                 current: set,
@@ -677,6 +691,7 @@ impl ExtensionHost {
             plan,
             self.callback_timeout,
             state.scope.clone(),
+            self.model_catalog.clone(),
         );
         let snapshot = Arc::clone(&built.snapshot);
         let set = Arc::new(ExtensionSet {

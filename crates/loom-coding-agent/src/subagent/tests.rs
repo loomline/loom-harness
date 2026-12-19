@@ -1,0 +1,565 @@
+use super::*;
+use std::path::Path;
+use std::process::Command;
+
+use loom_core::{CancellationToken, Message, ModelEvent, PermissionMode};
+use loom_resources::ResourceSet;
+use loom_session::{EntryKind, FileSessionStore};
+use loom_subagent::{
+    ChildFinalizeContext, ChildRunEndKind, ChildRunResult, ChildRunSpec, ChildSessionMode,
+    ChildSessionSpec, SubagentDefinition,
+};
+use loom_testing::ScriptedProvider;
+use serde_json::json;
+
+use crate::config::{Config, ModelOverride};
+use crate::permission::PlanModeState;
+use crate::session_build::sessions_dir;
+
+fn test_config() -> Config {
+    let mut config = Config {
+        model: Some("test-model".to_string()),
+        provider: Some("openai".to_string()),
+        ..Config::default()
+    };
+    config.models.insert(
+        "test-model".to_string(),
+        ModelOverride {
+            provider: Some("openai".to_string()),
+            context_window: None,
+            max_output_tokens: None,
+            ..Default::default()
+        },
+    );
+    config
+}
+
+fn host_for(
+    workspace: &Path,
+    provider: Arc<dyn ModelProvider>,
+) -> (SubagentHost, String, Arc<dyn SessionStore>) {
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(sessions_dir(workspace)));
+    let root = store.create().unwrap();
+    let context = SubagentContext {
+        workspace: workspace.to_path_buf(),
+        store: store.clone(),
+        services: None,
+        provider,
+        provider_name: "openai".to_string(),
+        model: "test-model".to_string(),
+        params: ModelParams::default(),
+        model_info: None,
+        config: test_config(),
+        session_id: root.id.clone(),
+        permission_snapshot: CodingPermissionSnapshot::new(
+            PermissionMode::new("bypass"),
+            Vec::new(),
+            PlanModeState::new(workspace, &root.id),
+        ),
+        resources: Arc::new(ResourceSet::default()),
+        toolkit: Toolkit::new(Vec::new(), Vec::new()),
+        hooks: HookRegistry::new(),
+        middlewares: Vec::new(),
+        context_hook: None,
+        provider_resolver: None,
+        notifications: None,
+        budget: None,
+        extension_definitions: Vec::new(),
+        builtin_tool_names: Default::default(),
+        #[cfg(feature = "scripting")]
+        extension_hooks: loom_core::HookRegistry::new(),
+        #[cfg(feature = "scripting")]
+        extension_set: None,
+    };
+    let host = SubagentHost::new(context).unwrap();
+    (host, root.id, store)
+}
+
+fn derived_len(host: &SubagentHost) -> usize {
+    host.inner
+        .contexts
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .derived
+        .len()
+}
+
+fn custom_entry(data: serde_json::Value) -> EntryKind {
+    EntryKind::Custom {
+        namespace: Some("subagent".to_string()),
+        data,
+    }
+}
+
+#[test]
+fn context_registry_guard_and_root_session_change_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
+    let (host, root_id, _store) = host_for(&workspace, provider);
+    assert_eq!(derived_len(&host), 0);
+
+    let root = host.context().unwrap();
+    let mut child = root.clone();
+    child.session_id = "child-x".to_string();
+    let guard = host.register_child_context("child-x", child);
+    assert_eq!(derived_len(&host), 1);
+    assert_eq!(host.context_for("child-x").unwrap().session_id, "child-x");
+    drop(guard);
+    assert_eq!(derived_len(&host), 0);
+
+    assert_eq!(host.context_for(&root_id).unwrap().session_id, root_id);
+    let mut child = root.clone();
+    child.session_id = "child-y".to_string();
+    let guard = host.register_child_context("child-y", child);
+    assert_eq!(derived_len(&host), 1);
+    let mut new_root = root.clone();
+    new_root.session_id = "new-root".to_string();
+    host.update_context(new_root).unwrap();
+    assert_eq!(derived_len(&host), 0);
+    assert_eq!(host.snapshot().unwrap().session_id, "new-root");
+    drop(guard);
+    assert_eq!(host.snapshot().unwrap().session_id, "new-root");
+}
+
+#[test]
+fn context_for_reports_missing_metadata_definition_and_cycle_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
+    let (host, root_id, store) = host_for(&workspace, provider);
+
+    let orphan = store.create().unwrap();
+    let error = host.context_for(&orphan.id).err().expect("orphan error");
+    assert!(
+        error.message.contains("has no subagent metadata"),
+        "{error}"
+    );
+
+    let child = store.create().unwrap();
+    store
+        .append(
+            &child.id,
+            custom_entry(json!({
+                "record": "child_metadata",
+                "parent_session_id": root_id,
+                "depth": 1,
+                "worktree": false,
+            })),
+        )
+        .unwrap();
+    let error = host.context_for(&child.id).err().expect("definition error");
+    assert!(
+        error.message.contains("missing pinned definition"),
+        "{error}"
+    );
+
+    let a = store.create().unwrap();
+    let b = store.create().unwrap();
+    store
+        .append(
+            &a.id,
+            custom_entry(json!({
+                "parent_session_id": b.id,
+                "depth": 1,
+                "worktree": false,
+            })),
+        )
+        .unwrap();
+    store
+        .append(
+            &b.id,
+            custom_entry(json!({
+                "parent_session_id": a.id,
+                "depth": 1,
+                "worktree": false,
+            })),
+        )
+        .unwrap();
+    let error = host.context_for(&a.id).err().expect("cycle error");
+    assert!(error.message.contains("cycle"), "{error}");
+}
+
+fn run_spec(child_session_id: &str, definition: &SubagentDefinition) -> ChildRunSpec {
+    ChildRunSpec {
+        child_session_id: child_session_id.to_string(),
+        definition: definition.clone(),
+        depth: 1,
+        prompt: "task".to_string(),
+        max_turns: 3,
+        timeout_ms: None,
+    }
+}
+
+#[tokio::test]
+async fn failed_spawn_and_child_run_exits_leave_no_derived_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    // Worktree creation fails in a non-git workspace before any run starts.
+    let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
+    let (host, root_id, store) = host_for(&workspace, provider);
+    let definition = host.resolve_definition("default").unwrap();
+    let spawn_spec = ChildSessionSpec::new(root_id, ChildSessionMode::Fresh)
+        .with_definition(definition.clone())
+        .with_depth(1);
+    let error = host
+        .spawn_child_with_worktree(spawn_spec, true)
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("failed"), "{error}");
+    assert_eq!(derived_len(&host), 0);
+    assert_eq!(store.list().unwrap().len(), 1);
+
+    for events in [
+        vec![vec![ModelEvent::Message(Message::assistant_text(
+            "child ok",
+        ))]],
+        vec![vec![ModelEvent::Error(LoomError::new(
+            ErrorKind::InvalidRequest,
+            "provider exploded",
+        ))]],
+    ] {
+        let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(events));
+        let (host, root_id, _store) = host_for(&workspace, provider);
+        let definition = host.resolve_definition("default").unwrap();
+        let handle = host
+            .spawn_child_with_worktree(
+                ChildSessionSpec::new(root_id, ChildSessionMode::Fresh)
+                    .with_definition(definition.clone())
+                    .with_depth(1),
+                false,
+            )
+            .await
+            .unwrap();
+        let spec = run_spec(&handle.child_session_id, &definition);
+        let _ = host
+            .run_child_with_worktree(&spec, false, CancellationToken::new(), None)
+            .await;
+        assert_eq!(
+            derived_len(&host),
+            0,
+            "success or error exit must unregister child context"
+        );
+    }
+
+    let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
+    let (host, root_id, _store) = host_for(&workspace, provider);
+    let definition = host.resolve_definition("default").unwrap();
+    let handle = host
+        .spawn_child_with_worktree(
+            ChildSessionSpec::new(root_id, ChildSessionMode::Fresh)
+                .with_definition(definition.clone())
+                .with_depth(1),
+            false,
+        )
+        .await
+        .unwrap();
+    let spec = run_spec(&handle.child_session_id, &definition);
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let _ = host
+        .run_child_with_worktree(&spec, false, cancel, None)
+        .await;
+    assert_eq!(
+        derived_len(&host),
+        0,
+        "cancelled exit must unregister child context"
+    );
+}
+
+fn git_command(workspace: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(args)
+        .output()
+        .expect("git runs");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn git_repo_workspace() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("repo");
+    std::fs::create_dir_all(&workspace).unwrap();
+    git_command(&workspace, &["init", "-q"]);
+    git_command(&workspace, &["config", "user.email", "test@example.com"]);
+    git_command(&workspace, &["config", "user.name", "Test User"]);
+    std::fs::write(workspace.join("README.txt"), "seed").unwrap();
+    git_command(&workspace, &["add", "README.txt"]);
+    git_command(&workspace, &["commit", "-q", "-m", "init"]);
+    (dir, workspace)
+}
+
+#[tokio::test]
+async fn background_launcher_abort_removes_worktree_and_child_session() {
+    let (_dir, workspace) = git_repo_workspace();
+    let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
+    let (host, root_id, store) = host_for(&workspace, provider);
+    let definition = host.resolve_definition("default").unwrap();
+    let spec = ChildSessionSpec::new(root_id.clone(), ChildSessionMode::Fresh)
+        .with_definition(definition)
+        .with_depth(1);
+    let launcher = host.background_launcher(true);
+    let handle = launcher.spawn_child(spec).await.unwrap();
+    let child_id = handle.child_session_id;
+    let worktree = workspace.join(".loom").join("worktrees").join(&child_id);
+    assert!(worktree.is_dir(), "{}", worktree.display());
+    assert!(git_command(&workspace, &["worktree", "list", "--porcelain"]).contains(&child_id));
+    assert!(store.load(&child_id).is_ok());
+
+    launcher.abort_child(&child_id).await.unwrap();
+    assert!(!worktree.exists(), "{}", worktree.display());
+    assert!(!git_command(&workspace, &["worktree", "list", "--porcelain"]).contains(&child_id));
+    assert!(store.load(&child_id).is_err());
+    assert_eq!(store.list().unwrap().len(), 1);
+    assert!(
+        store.load(&root_id).unwrap().entries.is_empty(),
+        "aborted background spawn must not leave a parent-child link"
+    );
+
+    // Aborting an already-cleaned child is a no-op.
+    launcher.abort_child(&child_id).await.unwrap();
+}
+
+#[tokio::test]
+async fn background_launcher_abort_nested_worktree_uses_parent_workspace() {
+    let (_dir, workspace) = git_repo_workspace();
+    let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
+    let (host, root_id, store) = host_for(&workspace, provider);
+    let mut root_context = host.context().unwrap();
+    root_context.toolkit = Toolkit::new(
+        vec![Arc::new(crate::tools::ReadTool::new(workspace.clone())) as Arc<dyn loom_core::Tool>],
+        Vec::new(),
+    );
+    host.update_context(root_context).unwrap();
+    let definition = host.resolve_definition("default").unwrap();
+    let launcher = host.background_launcher(true);
+    let parent_handle = launcher
+        .spawn_child(
+            ChildSessionSpec::new(root_id.clone(), ChildSessionMode::Fresh)
+                .with_definition(definition.clone())
+                .with_depth(1),
+        )
+        .await
+        .unwrap();
+    let parent_id = parent_handle.child_session_id;
+    let parent_worktree = workspace.join(".loom").join("worktrees").join(&parent_id);
+    assert!(parent_worktree.is_dir(), "{}", parent_worktree.display());
+
+    let grandchild_handle = launcher
+        .spawn_child(
+            ChildSessionSpec::new(parent_id.clone(), ChildSessionMode::Fresh)
+                .with_definition(definition)
+                .with_depth(2),
+        )
+        .await
+        .unwrap();
+    let grandchild_id = grandchild_handle.child_session_id;
+    let grandchild_worktree = parent_worktree
+        .join(".loom")
+        .join("worktrees")
+        .join(&grandchild_id);
+    assert!(
+        grandchild_worktree.is_dir(),
+        "{}",
+        grandchild_worktree.display()
+    );
+    assert!(
+        !workspace
+            .join(".loom")
+            .join("worktrees")
+            .join(&grandchild_id)
+            .exists(),
+        "nested child worktree must live under the parent worktree"
+    );
+
+    launcher.abort_child(&grandchild_id).await.unwrap();
+    assert!(
+        !grandchild_worktree.exists(),
+        "nested worktree must be removed using the parent workspace"
+    );
+    assert!(parent_worktree.is_dir(), "parent worktree must remain");
+    assert!(store.load(&grandchild_id).is_err());
+    let parent_entries: Vec<_> = store
+        .load(&parent_id)
+        .unwrap()
+        .entries
+        .into_iter()
+        .map(|entry| entry.kind)
+        .collect();
+    assert_eq!(parent_entries.len(), 1, "{parent_entries:?}");
+    assert!(store.load(&root_id).unwrap().entries.is_empty());
+}
+
+fn set_subagent_config(host: &SubagentHost, toml_text: &str) {
+    let parsed: Config = toml::from_str(toml_text).unwrap();
+    let mut context = host.context().unwrap();
+    context.config.subagent = parsed.subagent;
+    host.update_context(context).unwrap();
+}
+
+async fn spawn_worktree_child(
+    host: &SubagentHost,
+    root_id: &str,
+    definition: &SubagentDefinition,
+) -> (String, std::path::PathBuf) {
+    let handle = host
+        .spawn_child_with_worktree(
+            ChildSessionSpec::new(root_id.to_string(), ChildSessionMode::Fresh)
+                .with_definition(definition.clone())
+                .with_depth(1),
+            true,
+        )
+        .await
+        .unwrap();
+    let child_id = handle.child_session_id;
+    let workspace = host.context().unwrap().workspace;
+    let worktree = workspace.join(".loom").join("worktrees").join(&child_id);
+    std::fs::write(worktree.join("new.txt"), "changed").unwrap();
+    (child_id, worktree)
+}
+
+#[tokio::test]
+async fn host_finalizer_reports_diff_cleans_up_and_deletes_failed_or_timed_out_children() {
+    let (_dir, workspace) = git_repo_workspace();
+    let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
+    let (host, root_id, store) = host_for(&workspace, provider);
+    set_subagent_config(
+        &host,
+        "[subagent]\nworktree_cleanup = \"clean\"\nchild_session_cleanup = \"delete_on_failure\"\n",
+    );
+    let definition = host.resolve_definition("default").unwrap();
+    let runner = host.background_runner(true);
+
+    for (kind, deleted) in [
+        (ChildRunEndKind::Failed, true),
+        (ChildRunEndKind::TimedOut, true),
+        (ChildRunEndKind::Completed, false),
+        (ChildRunEndKind::Cancelled, false),
+        (ChildRunEndKind::Abandoned, false),
+    ] {
+        let (child_id, worktree) = spawn_worktree_child(&host, &root_id, &definition).await;
+        let result = ChildRunResult::default();
+        let summary = runner.finalize_child(ChildFinalizeContext {
+            child_session_id: &child_id,
+            definition: &definition,
+            depth: 1,
+            kind,
+            result: (kind == ChildRunEndKind::Completed).then_some(&result),
+        });
+        let summary = summary.expect("worktree diff summary");
+        assert!(summary.contains("worktree:"), "{kind:?}: {summary}");
+        assert!(summary.contains("new.txt"), "{kind:?}: {summary}");
+        assert!(!worktree.exists(), "{kind:?}: worktree not cleaned");
+        assert_eq!(
+            store.load(&child_id).is_err(),
+            deleted,
+            "{kind:?}: child session deletion mismatch"
+        );
+    }
+}
+
+#[tokio::test]
+async fn host_finalizer_second_call_has_no_double_cleanup_warning() {
+    let (_dir, workspace) = git_repo_workspace();
+    let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
+    let (host, root_id, store) = host_for(&workspace, provider);
+    set_subagent_config(&host, "[subagent]\nworktree_cleanup = \"clean\"\n");
+    let definition = host.resolve_definition("default").unwrap();
+    let (child_id, worktree) = spawn_worktree_child(&host, &root_id, &definition).await;
+    let runner = host.background_runner(true);
+    let result = ChildRunResult::default();
+    let context = ChildFinalizeContext {
+        child_session_id: &child_id,
+        definition: &definition,
+        depth: 1,
+        kind: ChildRunEndKind::Completed,
+        result: Some(&result),
+    };
+    let first = runner.finalize_child(context);
+    assert!(first.is_some_and(|summary| summary.contains("new.txt")));
+    assert!(!worktree.exists());
+    assert!(
+        store.load(&child_id).is_ok(),
+        "completed child stays inspectable"
+    );
+    assert_eq!(
+        runner.finalize_child(context),
+        None,
+        "repeated finalization must not emit a cleanup warning"
+    );
+}
+
+struct PendingProvider;
+
+impl ModelProvider for PendingProvider {
+    fn name(&self) -> &str {
+        "pending"
+    }
+
+    fn stream(&self, _request: loom_core::ModelRequest) -> loom_core::ModelStream {
+        Box::pin(futures::stream::pending())
+    }
+}
+
+#[tokio::test]
+async fn dropped_foreground_future_finalizes_as_abandoned_and_cleans_worktree() {
+    let (_dir, workspace) = git_repo_workspace();
+    let provider: Arc<dyn ModelProvider> = Arc::new(PendingProvider);
+    let (host, root_id, store) = host_for(&workspace, provider);
+    let mut context = host.context().unwrap();
+    context.toolkit = Toolkit::new(
+        vec![Arc::new(crate::tools::ReadTool::new(workspace.clone())) as Arc<dyn loom_core::Tool>],
+        Vec::new(),
+    );
+    host.update_context(context).unwrap();
+    set_subagent_config(
+        &host,
+        "[subagent]\nworktree_cleanup = \"clean\"\nchild_session_cleanup = \"delete_on_failure\"\n",
+    );
+    let definition = host.resolve_definition("default").unwrap();
+    let runtime = host.runtime();
+    let launcher = host.background_launcher(true);
+    let runner = host.background_runner(true);
+    let spec = ChildSessionSpec::new(root_id.clone(), ChildSessionMode::Fresh)
+        .with_definition(definition.clone())
+        .with_depth(1);
+    let mut fut = Box::pin(runtime.delegate_with_definition(
+        launcher.as_ref(),
+        runner.as_ref(),
+        spec,
+        "task",
+        &definition,
+        1,
+        CancellationToken::new(),
+        None,
+        None,
+    ));
+    let timed_out = tokio::time::timeout(std::time::Duration::from_millis(50), &mut fut).await;
+    assert!(
+        timed_out.is_err(),
+        "delegation did not stay pending: {timed_out:?}"
+    );
+    let sessions = store.list().unwrap();
+    let child = sessions
+        .iter()
+        .find(|summary| summary.id != root_id)
+        .unwrap_or_else(|| panic!("child session spawned: {sessions:?}"));
+    let worktree = workspace.join(".loom").join("worktrees").join(&child.id);
+    assert!(worktree.is_dir(), "{}", worktree.display());
+    drop(fut);
+    assert!(!worktree.exists(), "abandoned future must clean worktree");
+    assert!(
+        store.load(&child.id).is_ok(),
+        "abandoned/cancelled child session must not be deleted"
+    );
+}

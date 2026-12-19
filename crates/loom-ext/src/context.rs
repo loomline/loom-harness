@@ -3,7 +3,9 @@
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use loom_core::{ErrorKind, LoomError, Message, ToolResult};
+use std::collections::BTreeMap;
+
+use loom_core::{ContentBlock, ErrorKind, LoomError, Message, MessageProvenance, ToolResult};
 use serde_json::Value;
 
 use crate::api::ExtensionId;
@@ -19,8 +21,8 @@ use crate::nested_tool::{
     ActiveToolCall, NestedToolExecutor, NestedToolOptions, NestedToolRequest,
 };
 use crate::runtime::{
-    ExecutionScope, ExtensionReadEntry, ExtensionStateStatus, ModelCompleteRequest, ModelJobSink,
-    RuntimeInputRequest, RuntimeInputSink,
+    ExecutionScope, ExtensionContentVisibility, ExtensionReadEntry, ExtensionStateStatus,
+    ModelCompleteRequest, ModelJobSink, RuntimeInputRequest, RuntimeInputSink, SessionBookmarkInfo,
 };
 use crate::ui::{
     ExtensionUiBroker, ExtensionUiHandle, ExtensionUiRequest, ExtensionUiResponse, UiDocument,
@@ -80,6 +82,99 @@ pub trait EntrySink: Send + Sync {
             "session message reads are not supported by this entry sink",
         ))
     }
+
+    fn append_extension_content(
+        &self,
+        _extension: &str,
+        _custom_type: &str,
+        _visibility: ExtensionContentVisibility,
+        _provenance: MessageProvenance,
+        _content: Vec<ContentBlock>,
+    ) -> Result<String, LoomError> {
+        Err(unsupported_sink("extension content entries"))
+    }
+
+    fn set_session_name(&self, _extension: &str, _name: &str) -> Result<String, LoomError> {
+        Err(unsupported_sink("session name updates"))
+    }
+
+    fn clear_session_name(&self, _extension: &str) -> Result<String, LoomError> {
+        Err(unsupported_sink("session name updates"))
+    }
+
+    fn add_session_label(&self, _extension: &str, _label: &str) -> Result<String, LoomError> {
+        Err(unsupported_sink("session label updates"))
+    }
+
+    fn remove_session_label(&self, _extension: &str, _label: &str) -> Result<String, LoomError> {
+        Err(unsupported_sink("session label updates"))
+    }
+
+    fn set_session_bookmark(
+        &self,
+        _extension: &str,
+        _entry_id: &str,
+        _label: Option<&str>,
+    ) -> Result<String, LoomError> {
+        Err(unsupported_sink("session bookmark updates"))
+    }
+
+    fn remove_session_bookmark(
+        &self,
+        _extension: &str,
+        _entry_id: &str,
+    ) -> Result<String, LoomError> {
+        Err(unsupported_sink("session bookmark updates"))
+    }
+
+    fn append_session_metadata(
+        &self,
+        _extension: &str,
+        _namespace: &str,
+        _key: &str,
+        _value: Value,
+    ) -> Result<String, LoomError> {
+        Err(unsupported_sink("session metadata updates"))
+    }
+
+    fn remove_session_metadata(
+        &self,
+        _extension: &str,
+        _namespace: &str,
+        _key: &str,
+    ) -> Result<String, LoomError> {
+        Err(unsupported_sink("session metadata updates"))
+    }
+
+    fn read_session_name(&self, _extension: &str) -> Result<Option<String>, LoomError> {
+        Err(unsupported_sink("session name reads"))
+    }
+
+    fn read_session_labels(&self, _extension: &str) -> Result<Vec<String>, LoomError> {
+        Err(unsupported_sink("session label reads"))
+    }
+
+    fn read_session_bookmarks(
+        &self,
+        _extension: &str,
+    ) -> Result<Vec<SessionBookmarkInfo>, LoomError> {
+        Err(unsupported_sink("session bookmark reads"))
+    }
+
+    fn read_session_metadata(
+        &self,
+        _extension: &str,
+        _namespace: &str,
+    ) -> Result<BTreeMap<String, Value>, LoomError> {
+        Err(unsupported_sink("session metadata reads"))
+    }
+}
+
+fn unsupported_sink(what: &str) -> LoomError {
+    LoomError::new(
+        ErrorKind::Config,
+        format!("{what} are not supported by this entry sink"),
+    )
 }
 
 /// Builds the stale write error; the message contains the required
@@ -730,6 +825,145 @@ impl ExtensionContext {
         self.ensure_current()?;
         let sink = self.entry_sink_required()?;
         sink.session_messages(self.extension_id.as_str())
+    }
+
+    /// Copies `session:write` and `ensure_current` for metadata/content writes.
+    fn write_guard(&self) -> Result<Arc<dyn EntrySink>, LoomError> {
+        self.capabilities.require(SESSION_WRITE)?;
+        self.ensure_current()?;
+        self.entry_sink_required()
+    }
+
+    /// Copies `session:read` and `ensure_current` for metadata/content reads.
+    fn read_guard(&self) -> Result<Arc<dyn EntrySink>, LoomError> {
+        self.capabilities.require(SESSION_READ)?;
+        self.ensure_current()?;
+        self.entry_sink_required()
+    }
+
+    /// Appends an extension content entry visible according to `visibility`.
+    /// Empty provenance source/kind default to `extension:<id>`/`custom_type`;
+    /// whitespace-only values are rejected so attribution cannot be blank.
+    pub fn append_extension_content(
+        &self,
+        custom_type: &str,
+        visibility: ExtensionContentVisibility,
+        mut provenance: MessageProvenance,
+        content: Vec<ContentBlock>,
+    ) -> Result<String, LoomError> {
+        let sink = self.write_guard()?;
+        if custom_type.trim().is_empty() {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                "extension content custom_type must not be empty",
+            ));
+        }
+        if content.is_empty() {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                "extension content must not be empty",
+            ));
+        }
+        if provenance.source.trim().is_empty() {
+            provenance.source = format!("extension:{}", self.extension_id);
+        }
+        if provenance.kind.trim().is_empty() {
+            provenance.kind = custom_type.to_string();
+        }
+        sink.append_extension_content(
+            self.extension_id.as_str(),
+            custom_type,
+            visibility,
+            provenance,
+            content,
+        )
+    }
+
+    pub fn set_session_name(&self, name: &str) -> Result<String, LoomError> {
+        let sink = self.write_guard()?;
+        sink.set_session_name(self.extension_id.as_str(), name)
+    }
+
+    pub fn clear_session_name(&self) -> Result<String, LoomError> {
+        let sink = self.write_guard()?;
+        sink.clear_session_name(self.extension_id.as_str())
+    }
+
+    pub fn add_session_label(&self, label: &str) -> Result<String, LoomError> {
+        let sink = self.write_guard()?;
+        sink.add_session_label(self.extension_id.as_str(), label)
+    }
+
+    pub fn remove_session_label(&self, label: &str) -> Result<String, LoomError> {
+        let sink = self.write_guard()?;
+        sink.remove_session_label(self.extension_id.as_str(), label)
+    }
+
+    pub fn set_session_bookmark(
+        &self,
+        entry_id: &str,
+        label: Option<&str>,
+    ) -> Result<String, LoomError> {
+        let sink = self.write_guard()?;
+        sink.set_session_bookmark(self.extension_id.as_str(), entry_id, label)
+    }
+
+    pub fn remove_session_bookmark(&self, entry_id: &str) -> Result<String, LoomError> {
+        let sink = self.write_guard()?;
+        sink.remove_session_bookmark(self.extension_id.as_str(), entry_id)
+    }
+
+    pub fn append_session_metadata(
+        &self,
+        namespace: &str,
+        key: &str,
+        value: Value,
+    ) -> Result<String, LoomError> {
+        let sink = self.write_guard()?;
+        if namespace.is_empty() || key.is_empty() {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                "metadata namespace and key must not be empty",
+            ));
+        }
+        sink.append_session_metadata(self.extension_id.as_str(), namespace, key, value)
+    }
+
+    pub fn remove_session_metadata(&self, namespace: &str, key: &str) -> Result<String, LoomError> {
+        let sink = self.write_guard()?;
+        if namespace.is_empty() || key.is_empty() {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                "metadata namespace and key must not be empty",
+            ));
+        }
+        sink.remove_session_metadata(self.extension_id.as_str(), namespace, key)
+    }
+
+    pub fn session_name(&self) -> Result<Option<String>, LoomError> {
+        let sink = self.read_guard()?;
+        sink.read_session_name(self.extension_id.as_str())
+    }
+
+    pub fn session_labels(&self) -> Result<Vec<String>, LoomError> {
+        let sink = self.read_guard()?;
+        sink.read_session_labels(self.extension_id.as_str())
+    }
+
+    pub fn session_bookmarks(&self) -> Result<Vec<SessionBookmarkInfo>, LoomError> {
+        let sink = self.read_guard()?;
+        sink.read_session_bookmarks(self.extension_id.as_str())
+    }
+
+    pub fn session_metadata(&self, namespace: &str) -> Result<BTreeMap<String, Value>, LoomError> {
+        let sink = self.read_guard()?;
+        if namespace.is_empty() {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                "metadata namespace must not be empty",
+            ));
+        }
+        sink.read_session_metadata(self.extension_id.as_str(), namespace)
     }
 
     /// Submits a host-admitted runtime input request. The host stamps the

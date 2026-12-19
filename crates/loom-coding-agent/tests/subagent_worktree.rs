@@ -40,6 +40,7 @@ fn test_config() -> Config {
             provider: Some("openai".to_string()),
             context_window: None,
             max_output_tokens: None,
+            ..Default::default()
         },
     );
     config
@@ -653,6 +654,7 @@ fn host_context(
     SubagentContext {
         workspace: workspace.to_path_buf(),
         store,
+        services: None,
         provider,
         provider_name: "openai".to_string(),
         model: "test-model".to_string(),

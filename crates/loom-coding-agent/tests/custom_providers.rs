@@ -123,13 +123,17 @@ fn resolve_model_selects_configured_provider_and_config_model_override_wins() {
             provider: None,
             context_window: Some(1000),
             max_output_tokens: None,
+            ..Default::default()
         },
     );
     let catalog = build_catalog(&config);
     let overridden = catalog.get("custom-llama").expect("custom-llama");
     assert_eq!(overridden.provider, "local");
     assert_eq!(overridden.effective.context_window, 1000);
-    assert_eq!(overridden.effective.max_output_tokens, 2048);
+    assert_eq!(
+        overridden.effective.max_output_tokens, 1000,
+        "lowering context without an explicit max keeps max_output_tokens <= context_window"
+    );
 }
 
 #[test]

@@ -44,6 +44,10 @@ pub(crate) enum HookEvent {
     OnSystemPrompt,
     RequestContext,
     ToolLoadout,
+    ModelSelect,
+    ThinkingSelect,
+    ProviderHeaders,
+    ResourceDiscovery,
     SessionMutation(SessionMutationHook),
     /// Notification/lifecycle event delivered through `loom_ext` handlers.
     Notification(EventKind),
@@ -63,6 +67,10 @@ impl HookEvent {
             "on_system_prompt" => Self::OnSystemPrompt,
             "request_context" => Self::RequestContext,
             "tool_loadout" => Self::ToolLoadout,
+            "model_select" => Self::ModelSelect,
+            "thinking_select" => Self::ThinkingSelect,
+            "provider_headers" => Self::ProviderHeaders,
+            "resource_discovery" => Self::ResourceDiscovery,
             "session_before_switch" => Self::SessionMutation(SessionMutationHook::Switch),
             "session_before_fork" => Self::SessionMutation(SessionMutationHook::Fork),
             "session_before_tree" => Self::SessionMutation(SessionMutationHook::Tree),
@@ -179,16 +187,21 @@ pub(crate) struct SetupState {
     pub(crate) next_seq: u64,
     pub(crate) registrations: Vec<RegistrationDescriptor>,
     pub(crate) reentrant: crate::reentrant::ReentrantStack,
+    pub(crate) model_catalog: Option<JsonValue>,
 }
 
 impl SetupState {
-    pub(crate) fn new(reentrant: crate::reentrant::ReentrantStack) -> Self {
+    pub(crate) fn new(
+        reentrant: crate::reentrant::ReentrantStack,
+        model_catalog: Option<JsonValue>,
+    ) -> Self {
         Self {
             active_context: None,
             accepting: false,
             next_seq: 0,
             registrations: Vec::new(),
             reentrant,
+            model_catalog,
         }
     }
 
