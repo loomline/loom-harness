@@ -1,6 +1,6 @@
 # Agent Note: Goal-capable extension host
 
-Status: proposed
+Status: implemented
 
 ## Problem
 
@@ -8,8 +8,8 @@ Status: proposed
 loop and provider-agnostic contracts, focused crates own extensions, packages,
 sessions, providers, subagents, protocol, and UI, and `loom-coding-agent` is
 the reference application. Runtime extensions exist in
-[the scripting extension layer](../../implemented/architecture/2026-12-16-scripting-extension-layer.md)
-and [Lua extension v2](../../implemented/architecture/2026-12-16-lua-extension-v2.md),
+[the scripting extension layer](2026-12-16-scripting-extension-layer.md)
+and [Lua extension v2](2026-12-16-lua-extension-v2.md),
 but the contract is too narrow to implement a long-running goal feature as an
 extension.
 
@@ -45,9 +45,9 @@ goal state, strict user/runtime/model authority, idle-triggered continuation,
 an independent verifier, budget accounting, cancellation/resume semantics, and
 observable status. Broader plugin ecosystem and secondary-development surfaces
 are proposed separately in
-[Plugin ecosystem and secondary development](2026-12-19-plugin-ecosystem-and-secondary-development.md).
+[Plugin ecosystem and secondary development](../../proposed/architecture/2026-12-19-plugin-ecosystem-and-secondary-development.md).
 
-## Proposal
+## Decision
 
 ### Layering invariants
 
@@ -233,7 +233,7 @@ Extension read surfaces:
   `session:read`.
 
 These reads are branch-aware and fork-aware through the existing
-[session v2 schema](../../implemented/architecture/2026-12-16-session-v2-schema.md)
+[session v2 schema](2026-12-16-session-v2-schema.md)
 and branch helpers. `CURRENT_SCHEMA_VERSION` remains `2`: new entry kinds and
 the optional `Message.provenance` field are additive and require no migration.
 `revision` in state snapshots and events is a monotonic `u64` in active-branch
@@ -425,32 +425,11 @@ and not copying in-flight run fields; resume restores only `active` goals.
 The plugin emits generic extension state/status events and never defines
 goal-specific protocol methods.
 
-### Implementation order
-
-The shared contracts are landed once, then the goal path is completed
-end-to-end before the broader ecosystem surfaces:
-
-1. `loom-core`/`loom-session`/`loom-ext`/`loom-protocol` contracts and types:
-   entries, provenance, scope, tool scope/origin, events, capability tokens,
-   manifest config schema, wire types.
-2. `loom-ext`/`loom-script` host APIs and Lua bridge: settled handler,
-   input requests, state/read APIs, request context, model jobs, config
-   injection, scoped adapters.
-3. `loom-coding-agent` runtime: admission queue and gates, state hydrate,
-   tool scope/identity, accounting, async model jobs, subagent rebinding.
-4. `loom-goal` package, templates, config schema, and integration tests.
-5. `loom-app-server`/`loom-app-client`/`loom-tui` state events, snapshots,
-   footer status, history filtering, and end-to-end tests.
-
-Each work package keeps the workspace compiling and tested; no temporary
-flags or parallel legacy paths are introduced. The ecosystem proposal's
-surfaces follow after this foundation in their own dependency order.
-
 ## Alternatives considered
 
 **Put goal behavior in `loom-core` or the coding-agent loop.** Rejected.
 Goal policy is opinionated and long-running; keeping it in the minimal loop
-would violate the [minimal core redesign](../../implemented/architecture/2026-12-16-minimal-core-redesign.md)
+would violate the [minimal core redesign](2026-12-16-minimal-core-redesign.md)
 and make other harness consumers inherit goal semantics. Goal state, commands,
 and continuation policy belong in the extension package; only generic
 lifecycle, admission, state, accounting, and protocol primitives go in the
@@ -493,73 +472,65 @@ are part of the user-visible Codex-like contract; giving the model
 `get_goal`/`create_goal`/`update_goal` with verifier gating preserves that
 experience without granting unilateral completion authority.
 
-## Acceptance criteria
+## Verification
 
-The goal-capable extension harness and `loom-goal` are complete when all of
-the following observable behavior holds with deterministic offline tests
-(`ScriptedProvider`, temporary session/workspace directories, no live auth):
+The shipped behavior is covered by deterministic offline tests:
 
-- `loom-session` tests cover `ExtensionInput` and `ExtensionState` branch
-  projection, compaction-boundary reads, fork semantics, model-only history
-  filtering, snapshots/revisions, and idempotent duplicate inputs.
-- `loom-ext`/`loom-script` tests cover new capability grants and fail-closed
-  denials, extension config schema validation and injection (including
-  host-owned `enabled` and unknown-key fail-closed behavior), new Lua tool
-  fields (`execution_mode`, `timeout_ms`, `read_only`, `scope`),
-  `ctx.request_input` receipts (including `invalid_input` for missing
-  continuation idempotency keys), `ctx.read_entries`, `ctx.session.messages`,
-  `loom.set_state`, provenance trust stamping, `loom.model.complete` async
-  completion statuses and cancellation, scoped event/context identity, and
-  stale-generation behavior.
-- `loom-coding-agent` tests cover atomic admission, every refusal code,
-  idempotency, user interrupt gating, background subagent deferral, plan-mode
-  behavior, goal state-machine transitions, verifier pass/fail/malformed/
-  cancelled paths, budget crossing and verifier charging, subagent usage
-  attribution and main-only tool hiding, resume/fork/reload hydrate, bundled
-  default enable/disable, and config trust.
-- `loom-protocol`/`loom-app-client`/`loom-tui` tests cover the
-  `SessionEvent::ExtensionState` wire contract and snapshot replay,
-  `model_only` history filtering, footer/status slots, `/goal` command and
-  modal UI, and no goal-specific protocol methods.
-- A PTY/TUI end-to-end scenario sets a goal, performs automatic continuation,
-  completes through the verifier, pauses on cancel/interrupt, stops at budget
-  limit, and recovers on resume.
-- Every behavior fix ships a regression test that fails without it; changes
-  pass `python tools/check_changes.py` (or the matching CI gates), rustfmt,
-  clippy with `-D warnings`, workspace tests, the 1000-line Rust file-size
-  ratchet, and `python tools/verify_agent_notes.py`.
+- `extensions/loom-goal/main.lua`, `manifest.toml`, and `config.schema.json`
+  live in the repository-level `extensions/loom-goal/` package; the coding-agent
+  embeds them through `include_str!` and materializes them into a deterministic
+  temp cache for bundled loading. `extensions/loom-goal-tests/` (a workspace
+  test package) covers bundled loading/config/disable, goal tools and commands,
+  plan mode, blocker/empty/failure/budget/usage/cancel state transitions,
+  verifier pass/fail/malformed/cancel paths and retries, request-context
+  provenance, subagent scope and usage attribution, background deferral,
+  fork/branch/resume hydration, and app-server `/goal` flows.
+- `loom-session` tests cover `ExtensionInput`/`ExtensionState` serde, branch
+  projection, model-only client filtering, compaction-boundary state reads,
+  revisions/snapshots, fork semantics, and idempotency lookup.
+- `loom-ext` tests cover the new capability tokens, manifest `config_schema`
+  validation/injection (including host-owned `enabled` and unknown-key
+  fail-closed behavior), runtime/event contracts, scoped dispatch, settled
+  handlers, and model/input sinks.
+- `loom-script` tests cover Lua tool metadata, `set_state`/`read_entries`/
+  `ctx.session.messages`, `ctx.request_input` + flush receipts, `model.complete`
+  and `jobs.cancel`, config injection, `agent_settled` continuations,
+  `request_context` untrusted provenance, scoped adapters/events, and
+  protocol/existing suites.
+- `loom-coding-agent` tests cover extension admission gates and every refusal
+  code, idempotency, interrupt gating, background deferral, plan mode, model
+  jobs/cancellation/usage/budget accounting, scoped main/child adapters and
+  tool hiding, settled dispatch, and TUI PTY end-to-end goal flows
+  (`tests/tui_goal_e2e.rs`).
+- `loom-protocol`, `loom-app-server`, `loom-app-client`, and `loom-tui` tests
+  cover the `SessionEvent::ExtensionState` wire contract, snapshot replay,
+  model-only history filtering, footer status slots, and extension UI modal
+  behavior, with no goal-specific protocol methods.
 
-## Risks
+## Consequences
 
-- **API surface growth.** Adding settled-idle hooks, input admission, state
-  entries, async jobs, config schemas, tool metadata, and UI descriptors
-  expands the extension contract substantially. Each addition must stay
-  generic and capability-gated; goal-specific fields are forbidden outside
-  the extension package.
+- **API surface growth.** Settled-idle hooks, input admission, state entries,
+  async jobs, config schemas, tool metadata, and UI slots expand the extension
+  contract; each addition stays generic and capability-gated, and goal-specific
+  fields live only in the `loom-goal` package.
 - **Async/session concurrency.** Model jobs, cancellation, user interrupts,
-  background children, reload, and resume can interleave. Admission and
-  generation binding need explicit lock/ordering tests; a synchronous
-  callback must never be allowed to hold session locks across provider or
-  background work.
-- **State log growth and fork semantics.** Extension entries live in the
-  JSONL log and accumulate verification records. Compaction must not hide
-  state from branch reads; fork copies must align ids and drop in-flight run
-  fields. Large event histories may need bounded retention or fold
-  checkpoints later.
-- **Verifier cost and loops.** Independent verification adds tokens and
-  latency; budgets must charge it, malformed output must not pass, and
-  bounded retries/no-tool-call suppression/auto-continuation caps must stop
-  runaway loops.
-- **Trust and security assumptions.** Extensions remain unsandboxed trusted
-  code. Capability tokens provide consent and attribution, not isolation;
-  documentation and package consent must not imply a security sandbox.
-  Workspace config and package installs stay fail-closed behind
-  `trust_project` and exact capability consent.
-- **Frontend/protocol coupling.** Extending UI via protocol descriptors
-  instead of in-process renderers adds protocol complexity and may not give
-  every frontend pi-level custom components. Keep descriptors bounded and
-  optional so headless and third-party clients degrade gracefully.
-- **Lua actor limitations.** Lua callbacks are synchronous actor invocations
-  with timeouts; long-running extension work must use host jobs, and async
-  completion callbacks must respect generation staleness. This limits what a
-  naive plugin can do without the job API.
+  background children, reload, and resume can interleave; admission and
+  generation binding rely on explicit lock/ordering tests, and synchronous
+  callbacks never hold session locks across provider or background work.
+- **State log growth and fork semantics.** Extension entries live in the JSONL
+  log and accumulate verification records; compaction does not hide state from
+  branch reads, fork copies keep ids aligned and drop in-flight run fields, and
+  bounded retention/fold checkpoints remain a possible future refinement.
+- **Verifier cost and loops.** Independent verification adds tokens and latency;
+  budgets charge it, malformed output never passes, and bounded
+  retries/no-tool-call suppression/auto-continuation caps stop runaway loops.
+- **Trust assumptions.** Extensions remain unsandboxed trusted code;
+  capability tokens provide consent and attribution, not isolation. Workspace
+  config and package installs stay fail-closed behind `trust_project` and exact
+  capability consent.
+- **Frontend/protocol coupling.** UI uses bounded protocol descriptors and modal
+  documents rather than in-process renderers; headless and third-party clients
+  degrade gracefully while rich custom components are intentionally limited.
+- **Lua actor limits.** Lua callbacks remain synchronous actor invocations with
+  timeouts; long-running extension work must use host jobs, and async completion
+  callbacks observe generation staleness.

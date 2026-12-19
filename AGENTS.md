@@ -76,6 +76,7 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
   loom-mcp/            MCP client (stdio + streamable HTTP, OAuth token-store trait, timeouts, progress)
   loom-evals/          Offline eval scenario runner (`loom-eval` binary) with scripted responses, TOML expectations
 evals/                 Shipped eval scenarios (*.toml)
+extensions/            Bundled extension packages (loom-goal) and extension test packages (loom-goal-tests)
 docs/                  protocol.md (user-facing), architecture.md (reference), agents/ (skill-facing workflows)
 .agents/notes/         Durable design records (see Agent Notes below)
 tools/                 new_agent_note.py, verify_agent_notes.py, check_file_size.py, tests/

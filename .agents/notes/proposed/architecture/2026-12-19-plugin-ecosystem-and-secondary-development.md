@@ -5,7 +5,7 @@ Status: proposed
 ## Problem
 
 The goal plugin proposal
-([Goal-capable extension host](2026-12-19-goal-capable-extension-host.md)) fixes
+([Goal-capable extension host](../../implemented/architecture/2026-12-19-goal-capable-extension-host.md)) fixes
 the first slice of generic host primitives: settled idle, host-mediated input
 admission, durable extension state, provenance context, tool metadata, async
 model jobs, config, and protocol state events. A flexible plugin ecosystem
@@ -56,7 +56,7 @@ embed loom as a library or build alternate frontends without forking
 ## Proposal
 
 This proposal extends the host primitives defined by
-[Goal-capable extension host](2026-12-19-goal-capable-extension-host.md) into a
+[Goal-capable extension host](../../implemented/architecture/2026-12-19-goal-capable-extension-host.md) into a
 complete plugin ecosystem and secondary-development contract. It does not
 change the harness boundary: `loom-core` stays pure contracts and the minimal
 loop; `loom-ext` owns generic extension contracts; `loom-protocol` stays

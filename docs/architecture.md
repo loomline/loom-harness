@@ -73,6 +73,8 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
   loom-mcp/            MCP client (stdio + streamable HTTP, OAuth token-store trait, request timeouts, progress, tool adapters)
   loom-evals/          Offline eval scenario runner (`loom-eval` binary) with scripted responses, echo/fail test tools, TOML expectations
 evals/                 Shipped eval scenarios (*.toml)
+extensions/            Bundled extension packages (loom-goal: manifest/main.lua/config schema) and test package
+                       loom-goal-tests; embedded by loom-coding-agent and materialized into a temp cache at runtime
 docs/protocol.md       User-facing app-server protocol reference
 .agents/notes/         Durable design records (see Agent Notes in AGENTS.md)
 docs/agents/           Skill-facing workflow docs (issue tracker, triage, domain)
@@ -312,8 +314,10 @@ frontends.
   foreground child reports reach a busy parent only at its next turn boundary.
 - Runtime extensions are defined by `loom-ext`: `manifest.toml` with `name`,
   `version`, optional `api_version` range, `entry` (default `main.lua`),
-  `requires`, `sha256`, `description`, `skills`, `prompts`;
+  `requires`, `sha256`, `description`, `skills`, `prompts`, and optional
+  `config_schema` (JSON Schema draft 2020-12);
   `EXTENSION_API_VERSION = 1`. Capability tokens are `session:write`,
+  `session:read`, `state:write`, `turn:request`, `model:call`,
   `event:subscribe`, `tool:register`, `command:register`, `provider:register`,
   `hook:register`, `middleware:register`, `resource:register`, `skill:register`,
   `template:register`, `subagent:register`, `ui:request`; host compatibility kinds are added as
@@ -321,6 +325,31 @@ frontends.
   closed at load; unauthorized API calls return `Permission` errors. The host
   publishes immutable generations (`ExtensionHost::current/generation`), and
   callbacks carrying a stale generation fail with `stale extension generation`.
+  Extension config comes from layered `[extensions.<name>]` (project layer only
+  with `trust_project`), reserves host-owned `enabled` (default true), and is
+  validated fail-closed against the manifest's `config_schema` before injecting
+  `ctx.config`; invalid config records a load error and disables the extension.
+  Host-wide `[extensions]` scalars set `max_consecutive_turns`,
+  `max_pending_inputs`, and `model_job_timeout_ms`.
+- Goal-capable extension runtime: extensions register actionable `agent_settled`
+  handlers (dispatched only at true session idle via app-server `notify_settled`
+  or directly) and submit host-admitted inputs with `ctx.request_input`
+  (`start_if_idle`/`steer`/`queue`, `user`/`model_only` visibility, idempotency
+  keys scoped per branch, stable refusal codes). Admitted inputs persist as
+  `ExtensionInput` log entries (model_only entries are filtered from client
+  history/snapshots) before delivery; `ExtensionState` entries fold per
+  `(extension, key)` with monotonic active-path revision, replay through
+  `SessionEvent::ExtensionState`/`Snapshot.extension_states`, and render as TUI
+  footer status. Extension contexts expose scope/config/read APIs
+  (`ctx.read_entries`, `ctx.session.messages`), untrusted request-only
+  `request_context` provenance, typed tool metadata (`execution_mode`,
+  `timeout_ms`, `read_only`, `scope`), and tool-less auxiliary `loom.model.complete`
+  jobs with cancellation, generation/session/branch binding, session usage and
+  rollout-budget accounting, and `model_complete` events. Main/child agents get
+  scoped extension adapters (main-scope tools hidden from children; child usage
+  attributable). `extensions/loom-goal/` is the bundled default-enabled goal
+  plugin (state machine, verifier, continuation, budget, blocker audit, `/goal`
+  commands/modal UI).
 - Lua scripts run in `loom-script` (`mlua`) behind the `scripting` cargo
   feature: each generation owns one actor OS thread with a `!Send` Lua state
   and local task set, communicating over JSON actor messages; scripts are
