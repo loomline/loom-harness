@@ -383,3 +383,83 @@ async fn project_scope_requires_trust_in_repl_commands() {
         assert!(error.message.contains("trusted project"), "{line}: {error}");
     }
 }
+
+#[tokio::test]
+async fn repl_ext_authoring_inspect_link_unlink_and_rollback() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    fs::create_dir_all(&workspace).unwrap();
+    let scaffold = dir.path().join("scaffold/repl-dev");
+    let scaffold_arg = scaffold.display().to_string();
+
+    let (session, _provider) = session_with(&workspace, test_config(true, None), vec![]);
+    let create = format!("/ext create repl-dev --dir {scaffold_arg}");
+    let test = format!("/ext test {scaffold_arg}");
+    let inspect = format!("/ext inspect {scaffold_arg}");
+    let link = format!("/ext link {scaffold_arg} --developer-mode --project");
+    let output = run_repl(
+        session,
+        &[
+            create.as_str(),
+            test.as_str(),
+            inspect.as_str(),
+            link.as_str(),
+            "/ext list --project",
+            "/ext inspect repl-dev --project",
+            "/ext rollback repl-dev --project",
+            "/ext unlink repl-dev --project",
+            "/ext list --project",
+            "/quit",
+        ],
+    )
+    .await;
+    assert!(
+        output.contains(&format!("created repl-dev at {}", scaffold.display())),
+        "{output}"
+    );
+    assert!(output.contains("valid package repl-dev 0.1.0"), "{output}");
+    assert!(output.contains("package: repl-dev 0.1.0"), "{output}");
+    assert!(
+        output.contains("linked repl-dev 0.1.0 (project) from"),
+        "{output}"
+    );
+    assert!(
+        output.contains("project repl-dev 0.1.0 capabilities=none path="),
+        "{output}"
+    );
+    assert!(output.contains("linked: true"), "{output}");
+    assert!(output.contains("unlinked repl-dev (project)"), "{output}");
+    assert!(output.contains("no packages installed"), "{output}");
+    assert!(scaffold.join("manifest.toml").is_file());
+
+    // Install, update, and rollback through slash commands on one session.
+    let source = dir.path().join("source/rollpkg");
+    write_package_source(&source, "rollpkg", "1.0.0", &[], &[], "-- v1\n");
+    let (mut session, _provider) = session_with(&workspace, test_config(true, None), vec![]);
+    let install = format!("/ext install local:{} --project", source.display());
+    let CommandAction::Output(text) = handle_command(&mut session, &install).await.unwrap() else {
+        panic!("expected install output");
+    };
+    assert!(text.contains("installed rollpkg 1.0.0 (project)"), "{text}");
+    write_package_source(&source, "rollpkg", "1.1.0", &[], &[], "-- v2\n");
+    let CommandAction::Output(text) = handle_command(&mut session, "/ext update rollpkg --project")
+        .await
+        .unwrap()
+    else {
+        panic!("expected update output");
+    };
+    assert!(text.contains("updated rollpkg 1.1.0 (project)"), "{text}");
+    let CommandAction::Output(text) =
+        handle_command(&mut session, "/ext rollback rollpkg --project")
+            .await
+            .unwrap()
+    else {
+        panic!("expected rollback output");
+    };
+    assert!(
+        text.contains("rolled back rollpkg to 1.0.0 (project) at"),
+        "{text}"
+    );
+    let lock = fs::read_to_string(workspace.join(".loom/packages.lock")).unwrap();
+    assert!(lock.contains("\"1.0.0\""), "{lock}");
+}

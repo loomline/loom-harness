@@ -81,6 +81,10 @@ pub struct Config {
     pub permissions: PermissionsSettings,
     #[serde(default)]
     pub packages: PackagesSettings,
+    /// Disabled built-in resources, selectors such as `tool:bash`; both config
+    /// layers contribute restrictions and validation rejects unknown names.
+    #[serde(default)]
+    pub builtins: BuiltinsSettings,
     #[serde(default)]
     pub retry: RetrySettings,
     #[serde(default)]
@@ -135,6 +139,27 @@ pub struct UiSettings {
 pub struct PackagesSettings {
     #[serde(default)]
     pub registry: Option<String>,
+}
+
+/// `[builtins]`: built-in resources disabled by selector (`<kind>:<name>`).
+/// Disabled ids from user and project layers accumulate so a project config
+/// cannot re-enable a built-in the user disabled.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BuiltinsSettings {
+    #[serde(default)]
+    pub disabled: Vec<String>,
+}
+
+impl BuiltinsSettings {
+    fn merged_with(&self, overlay: &BuiltinsSettings) -> BuiltinsSettings {
+        let mut disabled = self.disabled.clone();
+        for id in &overlay.disabled {
+            if !disabled.contains(id) {
+                disabled.push(id.clone());
+            }
+        }
+        BuiltinsSettings { disabled }
+    }
 }
 
 /// `[permissions]`: ordered permission rules from the user config layer only.
@@ -378,6 +403,7 @@ impl Config {
         }
         validate_providers(&config)?;
         subagent::validate_loaded_config(&config)?;
+        crate::builtin_policy::validate_builtin_policy(&config)?;
         Ok(config)
     }
 
@@ -468,6 +494,7 @@ impl Config {
             // Package registry choice is user-controlled; project config must
             // not redirect package installs to a different source.
             packages: self.packages.clone(),
+            builtins: self.builtins.merged_with(&overlay.builtins),
             retry: self.retry.merged_with(&overlay.retry),
             tools: self.tools.merged_with(&overlay.tools),
             media: self.media.merged_with(&overlay.media),

@@ -3,6 +3,7 @@ pub mod approval;
 pub mod artifacts;
 pub mod attachments;
 mod budget;
+pub mod builtin_policy;
 pub mod builtins;
 pub mod compaction;
 pub mod config;
@@ -27,6 +28,10 @@ pub mod tools;
 pub use app_server::app_server_factory;
 pub use approval::{
     ApprovalRequest, ChannelPermissionBroker, ChannelUserInputBroker, UserInputRequest,
+};
+pub use builtin_policy::{
+    BUILTIN_POLICY, BuiltinDisableSet, BuiltinKind, BuiltinPolicyEntry, is_builtin, is_disableable,
+    is_replaceable, policy_entry, validate_builtin_policy,
 };
 pub use config::Config;
 pub use frontend::{ext_cli, ext_commands, headless, render, repl};

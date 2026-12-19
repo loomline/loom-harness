@@ -431,7 +431,10 @@ fn ext_cli_search_update_and_project_trust_gating() {
         )),
         "{updated}"
     );
-    assert!(!env.workspace.join(".loom/packages/regpkg/1.0.0").exists());
+    assert!(
+        env.workspace.join(".loom/packages/regpkg/1.0.0").is_dir(),
+        "previous generation is retained for rollback"
+    );
 
     let removed = assert_success(&env.run(&["remove", "regpkg", "--project"]));
     assert!(removed.contains("removed regpkg (project)"), "{removed}");
@@ -459,4 +462,387 @@ fn ext_cli_approve_added_capabilities_equals_form_rejects_flag_like_value() {
     );
     assert!(!env.config_dir.join("packages").exists());
     assert!(!env.workspace.join(".loom/packages").exists());
+}
+
+fn write_static_package(dir: &Path, transform: impl FnOnce(String) -> String) {
+    let manifest = r#"name = "demo-pkg"
+version = "0.1.0"
+description = "Static package"
+entry = "main.lua"
+requires = ["tool:register"]
+skills = ["skills/guide/SKILL.md"]
+prompts = ["prompts/review.md"]
+themes = ["themes/dark.json"]
+subagents = ["agents/reviewer.json"]
+resource_filters = ["!skills/private*"]
+config_schema = "config.schema.json"
+depends_on = ["base-pkg"]
+
+[metadata]
+homepage = "https://example.test/demo"
+repository = "https://example.test/repo"
+license = "MIT"
+changelog = "CHANGELOG.md"
+
+[host_compat]
+min_host_version = "0.1.0"
+max_host_version = "1.0.0"
+max_api_version = "1"
+"#
+    .to_string();
+    write_file(&dir.join("manifest.toml"), &transform(manifest));
+    write_file(
+        &dir.join("main.lua"),
+        "error(\"static validation must never execute package code\")\n",
+    );
+    write_file(
+        &dir.join("skills/guide/SKILL.md"),
+        "---\nname: guide\ndescription: Guide\n---\nGuide body.\n",
+    );
+    write_file(
+        &dir.join("prompts/review.md"),
+        "---\ndescription: Review\n---\nReview $1.\n",
+    );
+    write_file(&dir.join("themes/dark.json"), "{\"name\":\"dark\"}\n");
+    write_file(
+        &dir.join("agents/reviewer.json"),
+        "{\"name\":\"reviewer\",\"description\":\"Review code\",\"prompt\":\"Review carefully.\"}\n",
+    );
+    write_file(
+        &dir.join("config.schema.json"),
+        "{\"type\":\"object\",\"properties\":{\"enabled_flag\":{\"type\":\"boolean\"}},\"additionalProperties\":false}\n",
+    );
+}
+
+#[test]
+fn ext_cli_create_test_and_inspect_validate_statically() {
+    let env = TestEnv::new();
+    let dest = env.workspace.join("scaffold/demo-pkg");
+    let dest_arg = dest.display().to_string();
+
+    let created = assert_success(&env.run(&["create", "demo-pkg", "--dir", &dest_arg]));
+    assert!(
+        created.contains(&format!("created demo-pkg at {}", dest.display())),
+        "{created}"
+    );
+    let scaffold_manifest = fs::read_to_string(dest.join("manifest.toml")).unwrap();
+    assert!(
+        scaffold_manifest.contains("name = \"demo-pkg\""),
+        "{scaffold_manifest}"
+    );
+    assert!(
+        scaffold_manifest.contains("config_schema = \"config.schema.json\""),
+        "{scaffold_manifest}"
+    );
+    assert!(dest.join("main.lua").is_file());
+    assert!(dest.join("config.schema.json").is_file());
+
+    let duplicate = env.run(&["create", "demo-pkg", "--dir", &dest_arg]);
+    let duplicate_text = assert_exit(&duplicate, 1);
+    assert!(
+        duplicate_text.contains("already exists"),
+        "{duplicate_text}"
+    );
+
+    write_static_package(&dest, |manifest| manifest);
+    let tested = assert_success(&env.run(&["test", &dest_arg]));
+    assert!(tested.contains("valid package demo-pkg 0.1.0"), "{tested}");
+    for expected in [
+        "package: demo-pkg 0.1.0",
+        "capabilities: tool:register",
+        "skills: skills/guide/SKILL.md",
+        "prompts: prompts/review.md",
+        "themes: themes/dark.json",
+        "subagents: agents/reviewer.json",
+        "resource_filters: !skills/private*",
+        "metadata: homepage=https://example.test/demo repository=https://example.test/repo license=MIT changelog=CHANGELOG.md",
+        "host_compat: min=0.1.0 max=1.0.0 max_api=1",
+        "depends_on: base-pkg",
+        "config_schema: config.schema.json",
+        "digest: ",
+        "source: none",
+        "provenance: none",
+    ] {
+        assert!(tested.contains(expected), "missing {expected:?}:\n{tested}");
+    }
+    assert!(
+        !tested.contains("linked:"),
+        "path inspection has no lock state: {tested}"
+    );
+
+    let inspected = assert_success(&env.run(&["inspect", &dest_arg]));
+    assert_eq!(
+        inspected.trim_end(),
+        expected_inspect_body(&tested).trim_end(),
+        "inspect and test agree"
+    );
+
+    // Invalid Lua syntax fails statically without executing anything.
+    write_file(&dest.join("main.lua"), "function broken(\n");
+    let bad_lua = assert_exit(&env.run(&["test", &dest_arg]), 1);
+    assert!(bad_lua.contains("invalid Lua syntax"), "{bad_lua}");
+
+    // Invalid JSON config schema.
+    write_static_package(&dest, |manifest| manifest);
+    write_file(&dest.join("config.schema.json"), "{ not json");
+    let bad_json = assert_exit(&env.run(&["test", &dest_arg]), 1);
+    assert!(
+        bad_json.contains("config schema") && bad_json.contains("not valid JSON"),
+        "{bad_json}"
+    );
+
+    // Schema that compiles as JSON but is not an object schema.
+    write_file(&dest.join("config.schema.json"), "{\"type\":\"string\"}");
+    let bad_schema = assert_exit(&env.run(&["test", &dest_arg]), 1);
+    assert!(
+        bad_schema.contains("config schema") && bad_schema.contains("invalid"),
+        "{bad_schema}"
+    );
+    write_file(
+        &dest.join("config.schema.json"),
+        "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}\n",
+    );
+
+    // Missing declared skill path.
+    write_static_package(&dest, |manifest| {
+        manifest.replace(
+            "skills = [\"skills/guide/SKILL.md\"]",
+            "skills = [\"skills/missing.md\"]",
+        )
+    });
+    let missing_skill = assert_exit(&env.run(&["test", &dest_arg]), 1);
+    assert!(
+        missing_skill.contains("skills/missing.md") && missing_skill.contains("not found"),
+        "{missing_skill}"
+    );
+
+    // Subagent definition must parse as a JSON/TOML table without executing.
+    write_static_package(&dest, |manifest| manifest);
+    write_file(&dest.join("agents/reviewer.json"), "[]\n");
+    let bad_subagent = assert_exit(&env.run(&["test", &dest_arg]), 1);
+    assert!(
+        bad_subagent.contains("must be a JSON object"),
+        "{bad_subagent}"
+    );
+    write_file(
+        &dest.join("agents/reviewer.json"),
+        "{\"name\":\"reviewer\",\"description\":\"Review code\"}\n",
+    );
+
+    // Entry checksum mismatch.
+    write_static_package(&dest, |manifest| {
+        format!("sha256 = \"{}\"\n{manifest}", "0".repeat(64))
+    });
+    let bad_sha = assert_exit(&env.run(&["test", &dest_arg]), 1);
+    assert!(bad_sha.contains("sha256 mismatch"), "{bad_sha}");
+
+    // Resource filters use the loom-resources filter grammar.
+    write_static_package(&dest, |manifest| {
+        manifest.replace(
+            "resource_filters = [\"!skills/private*\"]",
+            "resource_filters = [\"bad-rule\"]",
+        )
+    });
+    let bad_filter = assert_exit(&env.run(&["test", &dest_arg]), 1);
+    assert!(
+        bad_filter.contains("resource_filters") && bad_filter.contains("must start with"),
+        "{bad_filter}"
+    );
+
+    // Host compatibility outside the host bounds fails closed at parse.
+    write_static_package(&dest, |manifest| {
+        manifest
+            .replace(
+                "min_host_version = \"0.1.0\"",
+                "min_host_version = \"0.0.0\"",
+            )
+            .replace(
+                "max_host_version = \"1.0.0\"",
+                "max_host_version = \"0.0.1\"",
+            )
+    });
+    let bad_host = assert_exit(&env.run(&["test", &dest_arg]), 1);
+    assert!(
+        bad_host.contains("requires host version <= 0.0.1"),
+        "{bad_host}"
+    );
+
+    write_static_package(&dest, |manifest| {
+        manifest
+            .replace(
+                "min_host_version = \"0.1.0\"",
+                "min_host_version = \"99.0.0\"",
+            )
+            .replace(
+                "max_host_version = \"1.0.0\"",
+                "max_host_version = \"100.0.0\"",
+            )
+    });
+    let too_old = assert_exit(&env.run(&["test", &dest_arg]), 1);
+    assert!(
+        too_old.contains("requires host version >= 99.0.0"),
+        "{too_old}"
+    );
+
+    write_static_package(&dest, |manifest| {
+        manifest.replace("max_api_version = \"1\"", "max_api_version = \"0\"")
+    });
+    let bad_api = assert_exit(&env.run(&["test", &dest_arg]), 1);
+    assert!(bad_api.contains("supports extension API <= 0"), "{bad_api}");
+
+    // Symlinks anywhere in the tree are rejected.
+    #[cfg(unix)]
+    {
+        write_static_package(&dest, |manifest| manifest);
+        let outside = env.workspace.join("outside.txt");
+        write_file(&outside, "secret");
+        std::os::unix::fs::symlink(&outside, dest.join("extra-link.txt")).unwrap();
+        let symlinked = assert_exit(&env.run(&["test", &dest_arg]), 1);
+        assert!(
+            symlinked.contains("symbolic link") || symlinked.contains("symlink"),
+            "{symlinked}"
+        );
+    }
+}
+
+fn expected_inspect_body(test_output: &str) -> String {
+    test_output.lines().skip(1).collect::<Vec<_>>().join("\n")
+}
+
+#[test]
+fn ext_cli_link_unlink_and_rollback_workflow() {
+    let env = TestEnv::new();
+    let source = env.workspace.join("source/devpkg");
+    write_package_source(&source, "devpkg", "1.0.0", &[], "-- devpkg\n");
+    let source_arg = source.display().to_string();
+    let canonical = source.canonicalize().unwrap();
+
+    // Linking requires explicit developer mode and never mutates state on denial.
+    let no_dev = env.run(&["link", &source_arg]);
+    let no_dev_text = assert_exit(&no_dev, 1);
+    assert!(no_dev_text.contains("developer mode"), "{no_dev_text}");
+    assert!(!env.config_dir.join("packages.lock").exists());
+    assert!(!env.workspace.join(".loom").exists());
+
+    // Project scope linking requires project trust even in developer mode.
+    let untrusted = env.run(&["link", &source_arg, "--developer-mode", "--project"]);
+    let untrusted_text = assert_exit(&untrusted, 1);
+    assert!(
+        untrusted_text.contains("trusted project"),
+        "{untrusted_text}"
+    );
+    assert!(!env.workspace.join(".loom").exists());
+
+    let linked = assert_success(&env.run(&["link", &source_arg, "--developer-mode", "--user"]));
+    assert!(
+        linked.contains(&format!(
+            "linked devpkg 1.0.0 (user) from {}",
+            canonical.display()
+        )),
+        "{linked}"
+    );
+    let listed = assert_success(&env.run(&["list"]));
+    assert!(
+        listed.contains(&format!(
+            "user devpkg 1.0.0 capabilities=none path={}",
+            canonical.display()
+        )),
+        "{listed}"
+    );
+
+    let inspected = assert_success(&env.run(&["inspect", "devpkg"]));
+    for expected in [
+        "package: devpkg 1.0.0",
+        "linked: true",
+        &format!("source: local:{}", canonical.display()),
+        "provenance: none",
+        "digest: ",
+    ] {
+        assert!(
+            inspected.contains(expected),
+            "missing {expected:?}:\n{inspected}"
+        );
+    }
+
+    // Static path inspection has no linked/source lock metadata.
+    let by_path = assert_success(&env.run(&["inspect", &source_arg]));
+    assert!(by_path.contains("package: devpkg 1.0.0"), "{by_path}");
+    assert!(by_path.contains("source: none"), "{by_path}");
+    assert!(!by_path.contains("linked:"), "{by_path}");
+
+    // Linked packages cannot be rolled back; unlink is the removal path.
+    let linked_rollback = env.run(&["rollback", "devpkg"]);
+    let linked_rollback_text = assert_exit(&linked_rollback, 1);
+    assert!(
+        linked_rollback_text.contains("cannot be rolled back"),
+        "{linked_rollback_text}"
+    );
+
+    let unlinked = assert_success(&env.run(&["unlink", "devpkg", "--user"]));
+    assert!(unlinked.contains("unlinked devpkg (user)"), "{unlinked}");
+    assert!(source.join("manifest.toml").is_file());
+    assert!(assert_success(&env.run(&["list"])).contains("no packages installed"));
+    let unlink_again = env.run(&["unlink", "devpkg"]);
+    let unlink_again_text = assert_exit(&unlink_again, 1);
+    assert!(
+        unlink_again_text.contains("is not linked"),
+        "{unlink_again_text}"
+    );
+
+    // Install, update, and toggle rollback between retained generations.
+    let roll_source = env.workspace.join("source/rollpkg");
+    write_package_source(&roll_source, "rollpkg", "1.0.0", &[], "-- v1\n");
+    let installed =
+        assert_success(&env.run(&["install", &format!("local:{}", roll_source.display())]));
+    assert!(
+        installed.contains("installed rollpkg 1.0.0 (user)"),
+        "{installed}"
+    );
+    write_package_source(&roll_source, "rollpkg", "1.1.0", &[], "-- v2\n");
+    let updated = assert_success(&env.run(&["update", "rollpkg"]));
+    assert!(
+        updated.contains("updated rollpkg 1.1.0 (user)"),
+        "{updated}"
+    );
+
+    let rolled = assert_success(&env.run(&["rollback", "rollpkg"]));
+    let v1_dir = env.config_dir.join("packages/rollpkg/1.0.0");
+    assert!(
+        rolled.contains(&format!(
+            "rolled back rollpkg to 1.0.0 (user) at {}",
+            v1_dir.display()
+        )),
+        "{rolled}"
+    );
+    let lock = fs::read_to_string(env.config_dir.join("packages.lock")).unwrap();
+    assert!(lock.contains("\"1.0.0\""), "{lock}");
+
+    let toggled = assert_success(&env.run(&["rollback", "rollpkg"]));
+    let v2_dir = env.config_dir.join("packages/rollpkg/1.1.0");
+    assert!(
+        toggled.contains(&format!(
+            "rolled back rollpkg to 1.1.0 (user) at {}",
+            v2_dir.display()
+        )),
+        "{toggled}"
+    );
+    assert!(
+        fs::read_to_string(env.config_dir.join("packages.lock"))
+            .unwrap()
+            .contains("\"1.1.0\"")
+    );
+
+    let missing = env.run(&["rollback", "unknown-pkg"]);
+    let missing_text = assert_exit(&missing, 1);
+    assert!(missing_text.contains("is not installed"), "{missing_text}");
+
+    let fresh_source = env.workspace.join("source/freshpkg");
+    write_package_source(&fresh_source, "freshpkg", "1.0.0", &[], "-- fresh\n");
+    assert_success(&env.run(&["install", &format!("local:{}", fresh_source.display())]));
+    let no_previous = env.run(&["rollback", "freshpkg"]);
+    let no_previous_text = assert_exit(&no_previous, 1);
+    assert!(
+        no_previous_text.contains("no previous generation"),
+        "{no_previous_text}"
+    );
 }

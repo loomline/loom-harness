@@ -459,12 +459,15 @@ pub(crate) fn build_subagent_registry(
             .map_err(|error| definition_config_error(&definition.name, error))?;
     }
     let default_timeout = config.subagent.resolved_timeout_ms();
+    let disabled = config.disabled_builtins();
     let mut registry = SubagentRegistry::new();
-    let mut default = SubagentDefinition::default();
-    default.timeout_ms = default.timeout_ms.or(default_timeout);
-    registry
-        .insert(default)
-        .map_err(|error| definition_config_error("default", error))?;
+    if !disabled.is_subagent("default") {
+        let mut default = SubagentDefinition::default();
+        default.timeout_ms = default.timeout_ms.or(default_timeout);
+        registry
+            .insert(default)
+            .map_err(|error| definition_config_error("default", error))?;
+    }
     // Extension definitions sit between built-ins and config so a same-named
     // config definition still wins while scripts can replace `default`.
     for definition in extension_definitions {

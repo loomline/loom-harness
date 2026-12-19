@@ -84,7 +84,7 @@ pub(crate) struct BuiltinSet {
     extra_groups: Vec<ToolGroup>,
     mcp_tool_names: HashSet<String>,
     mcp_tool_origins: HashMap<String, ToolOrigin>,
-    context_hook: Arc<ContextPromptHook>,
+    context_hook: Option<Arc<ContextPromptHook>>,
 }
 
 impl BuiltinSet {
@@ -134,8 +134,8 @@ impl BuiltinSet {
     }
 
     /// Workspace-bound context hook template children rebind per child
-    /// workspace instead of inheriting.
-    pub(crate) fn context_hook(&self) -> Arc<ContextPromptHook> {
+    /// workspace instead of inheriting. Absent when `hook:context` is disabled.
+    pub(crate) fn context_hook(&self) -> Option<Arc<ContextPromptHook>> {
         self.context_hook.clone()
     }
 }
@@ -169,64 +169,89 @@ pub(crate) fn capability_tool_names(resources: &ResourceSet) -> Vec<String> {
 
 struct ContextFilesExtension {
     hook: Arc<ContextPromptHook>,
+    enabled: bool,
 }
 
 #[async_trait]
 impl Extension for ContextFilesExtension {
     async fn setup(&mut self, api: &mut ExtensionApi<'_>) -> Result<(), LoomError> {
-        api.register_hook(self.hook.clone())?;
+        if self.enabled {
+            api.register_hook(self.hook.clone())?;
+        }
         Ok(())
     }
 }
 
 struct PlanExtension {
     plan: PlanModeState,
+    enter: bool,
+    exit: bool,
+    hook: bool,
 }
 
 #[async_trait]
 impl Extension for PlanExtension {
     async fn setup(&mut self, api: &mut ExtensionApi<'_>) -> Result<(), LoomError> {
-        api.register_tool(Arc::new(EnterPlanModeTool::new(self.plan.clone())))?;
-        api.register_tool(Arc::new(ExitPlanModeTool::new(self.plan.clone())))?;
-        api.register_hook(Arc::new(PlanPromptHook::new(self.plan.clone())))?;
+        if self.enter {
+            api.register_tool(Arc::new(EnterPlanModeTool::new(self.plan.clone())))?;
+        }
+        if self.exit {
+            api.register_tool(Arc::new(ExitPlanModeTool::new(self.plan.clone())))?;
+        }
+        if self.hook {
+            api.register_hook(Arc::new(PlanPromptHook::new(self.plan.clone())))?;
+        }
         Ok(())
     }
 }
 
 struct AskUserExtension {
     slot: UserInputSlot,
+    enabled: bool,
 }
 
 #[async_trait]
 impl Extension for AskUserExtension {
     async fn setup(&mut self, api: &mut ExtensionApi<'_>) -> Result<(), LoomError> {
-        api.register_tool(Arc::new(AskUserTool::new(self.slot.clone())))?;
+        if self.enabled {
+            api.register_tool(Arc::new(AskUserTool::new(self.slot.clone())))?;
+        }
         Ok(())
     }
 }
 
 struct DelegateExtension {
     host: SubagentHost,
+    delegate: bool,
+    send: bool,
+    stop: bool,
 }
 
 #[async_trait]
 impl Extension for DelegateExtension {
     async fn setup(&mut self, api: &mut ExtensionApi<'_>) -> Result<(), LoomError> {
-        api.register_tool(Arc::new(DelegateTool::new(self.host.clone())))?;
-        api.register_tool(Arc::new(SendMessageTool::new(self.host.clone())))?;
-        api.register_tool(Arc::new(StopSubagentTool::new(self.host.clone())))?;
+        if self.delegate {
+            api.register_tool(Arc::new(DelegateTool::new(self.host.clone())))?;
+        }
+        if self.send {
+            api.register_tool(Arc::new(SendMessageTool::new(self.host.clone())))?;
+        }
+        if self.stop {
+            api.register_tool(Arc::new(StopSubagentTool::new(self.host.clone())))?;
+        }
         Ok(())
     }
 }
 
 struct SkillExtension {
     resources: Arc<ResourceSet>,
+    enabled: bool,
 }
 
 #[async_trait]
 impl Extension for SkillExtension {
     async fn setup(&mut self, api: &mut ExtensionApi<'_>) -> Result<(), LoomError> {
-        if !self.resources.skills.is_empty() {
+        if self.enabled && !self.resources.skills.is_empty() {
             api.register_tool(Arc::new(SkillTool::new(self.resources.clone())))?;
         }
         Ok(())
@@ -267,6 +292,7 @@ struct McpExtension {
     tools: Vec<Arc<dyn Tool>>,
     manager: Arc<AsyncMutex<McpManager>>,
     dirty: Arc<AtomicBool>,
+    register_command: bool,
 }
 
 #[async_trait]
@@ -275,26 +301,31 @@ impl Extension for McpExtension {
         for tool in &self.tools {
             api.register_tool(Arc::clone(tool))?;
         }
-        api.register_command(RegisteredCommand::new(
-            "mcp",
-            MCP_COMMAND_DESCRIPTION,
-            Arc::new(McpCommandHandler {
-                manager: Arc::clone(&self.manager),
-                dirty: Arc::clone(&self.dirty),
-            }),
-        ))?;
+        if self.register_command {
+            api.register_command(RegisteredCommand::new(
+                "mcp",
+                MCP_COMMAND_DESCRIPTION,
+                Arc::new(McpCommandHandler {
+                    manager: Arc::clone(&self.manager),
+                    dirty: Arc::clone(&self.dirty),
+                }),
+            ))?;
+        }
         Ok(())
     }
 }
 
 struct CompactionExtension {
     middleware: Arc<dyn Middleware>,
+    enabled: bool,
 }
 
 #[async_trait]
 impl Extension for CompactionExtension {
     async fn setup(&mut self, api: &mut ExtensionApi<'_>) -> Result<(), LoomError> {
-        api.register_middleware(Arc::clone(&self.middleware))?;
+        if self.enabled {
+            api.register_middleware(Arc::clone(&self.middleware))?;
+        }
         Ok(())
     }
 }
@@ -313,6 +344,11 @@ fn builtin_manifest(name: &str, capabilities: &[&str]) -> ExtensionManifest {
         description: Some(format!("loom coding-agent built-in `{name}` extension")),
         skills: Vec::new(),
         prompts: Vec::new(),
+        themes: Vec::new(),
+        subagents: Vec::new(),
+        resource_filters: Vec::new(),
+        metadata: Default::default(),
+        host_compat: None,
         config_schema: None,
         depends_on: Vec::new(),
         order: None,
@@ -373,10 +409,12 @@ pub(crate) fn build_builtins(input: BuiltinInputs) -> BuiltinSet {
         blob_store,
     ));
     let compaction_middleware: Arc<dyn Middleware> = Arc::new(CompactionMiddleware::new(handler));
+    let disabled = input.config.disabled_builtins();
     let context_hook = Arc::new(
         ContextPromptHook::new(input.workspace.clone(), input.config_dir.clone())
             .with_trust_project(input.config.trust_project),
     );
+    let context_hook_enabled = !disabled.is_hook("context");
 
     let host = ExtensionHost::new(HostCapabilities::standard());
     let (snapshot, infos) = block_on(async {
@@ -389,6 +427,7 @@ pub(crate) fn build_builtins(input: BuiltinInputs) -> BuiltinSet {
                 &[loom_ext::HOOK_REGISTER],
                 ContextFilesExtension {
                     hook: context_hook.clone(),
+                    enabled: context_hook_enabled,
                 },
             )
             .await,
@@ -400,6 +439,9 @@ pub(crate) fn build_builtins(input: BuiltinInputs) -> BuiltinSet {
                 &[loom_ext::TOOL_REGISTER, loom_ext::HOOK_REGISTER],
                 PlanExtension {
                     plan: input.plan.clone(),
+                    enter: !disabled.is_tool("enter_plan_mode"),
+                    exit: !disabled.is_tool("exit_plan_mode"),
+                    hook: !disabled.is_hook("plan"),
                 },
             )
             .await,
@@ -411,6 +453,7 @@ pub(crate) fn build_builtins(input: BuiltinInputs) -> BuiltinSet {
                 &[loom_ext::TOOL_REGISTER],
                 AskUserExtension {
                     slot: input.user_input.clone(),
+                    enabled: !disabled.is_tool("ask_user"),
                 },
             )
             .await,
@@ -422,6 +465,9 @@ pub(crate) fn build_builtins(input: BuiltinInputs) -> BuiltinSet {
                 &[loom_ext::TOOL_REGISTER],
                 DelegateExtension {
                     host: input.subagent.clone(),
+                    delegate: !disabled.is_tool("delegate"),
+                    send: !disabled.is_tool("send_message"),
+                    stop: !disabled.is_tool("stop_subagent"),
                 },
             )
             .await,
@@ -433,6 +479,7 @@ pub(crate) fn build_builtins(input: BuiltinInputs) -> BuiltinSet {
                 &[loom_ext::TOOL_REGISTER],
                 SkillExtension {
                     resources: input.resources.clone(),
+                    enabled: !disabled.is_tool("skill"),
                 },
             )
             .await,
@@ -455,6 +502,7 @@ pub(crate) fn build_builtins(input: BuiltinInputs) -> BuiltinSet {
                     tools: input.mcp.tools.clone(),
                     manager: input.mcp.manager.clone(),
                     dirty: input.mcp.dirty.clone(),
+                    register_command: !disabled.is_command("mcp"),
                 },
             )
             .await,
@@ -466,6 +514,7 @@ pub(crate) fn build_builtins(input: BuiltinInputs) -> BuiltinSet {
                 &[loom_ext::MIDDLEWARE_REGISTER],
                 CompactionExtension {
                     middleware: compaction_middleware,
+                    enabled: !disabled.is_middleware("compaction"),
                 },
             )
             .await,
@@ -478,6 +527,6 @@ pub(crate) fn build_builtins(input: BuiltinInputs) -> BuiltinSet {
         extra_groups: input.mcp.groups,
         mcp_tool_names,
         mcp_tool_origins: input.mcp.tool_origins,
-        context_hook,
+        context_hook: context_hook_enabled.then_some(context_hook),
     }
 }

@@ -38,6 +38,7 @@ pub use stop_subagent::{STOP_SUBAGENT_TOOL_NAME, StopSubagentTool};
 pub use timeout::TimeoutTool;
 pub use tool_search::{
     ToolSearchTool, toolkit_with_tool_search, toolkit_with_tool_search_with_origins,
+    toolkit_with_tool_search_with_origins_policy,
 };
 pub use write::WriteTool;
 

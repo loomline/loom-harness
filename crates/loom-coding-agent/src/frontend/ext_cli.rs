@@ -24,10 +24,19 @@ pub fn usage() -> String {
     text.push_str("    loom ext install <source|name[@version]> [--project] [--approve-added-capabilities <tok,tok,...>] [--workspace <dir>]\n");
     text.push_str("    loom ext remove <name> [--project] [--workspace <dir>]\n");
     text.push_str("    loom ext update [name] [--project] [--approve-added-capabilities <tok,tok,...>] [--workspace <dir>]\n");
+    text.push_str("    loom ext create <name> [--dir <dir>]\n");
+    text.push_str("    loom ext test <path>\n");
+    text.push_str("    loom ext inspect <path|name> [--project]\n");
+    text.push_str("    loom ext link <path> --developer-mode [--project|--user]\n");
+    text.push_str("    loom ext unlink <name> [--project|--user]\n");
+    text.push_str("    loom ext rollback <name> [--project|--user]\n");
     text.push_str("    loom ext -h | --help\n\n");
     text.push_str("OPTIONS:\n");
     text.push_str("    --project                     Use the project package scope (<workspace>/.loom/packages); requires trust_project\n");
-    text.push_str("    --approve-added-capabilities  Comma-separated capability tokens approved for an install/update that adds capabilities\n");
+    text.push_str("    --user                        Use the user package scope (default)\n");
+    text.push_str("    --developer-mode              Required explicit trust opt-in for `ext link` local packages\n");
+    text.push_str("    --dir <dir>                   Destination directory for `ext create`\n");
+    text.push_str("    --approve-added-capabilities  Comma-separated capability tokens approved for an install/update/link that adds capabilities\n");
     text.push_str(
         "    --workspace <dir>             Workspace root (defaults to the current directory)\n",
     );
@@ -66,12 +75,28 @@ fn parse_ext_args(args: &[String]) -> Result<Option<Parsed>, ExtCliError> {
     if command.starts_with('-') {
         return Err(ExtCliError::Usage(format!("unknown option `{command}`")));
     }
-    if !matches!(command, "list" | "search" | "install" | "remove" | "update") {
+    if !matches!(
+        command,
+        "list"
+            | "search"
+            | "install"
+            | "remove"
+            | "update"
+            | "create"
+            | "test"
+            | "inspect"
+            | "link"
+            | "unlink"
+            | "rollback"
+    ) {
         return Err(ExtCliError::Usage(format!(
             "unknown ext subcommand `{command}`"
         )));
     }
     let mut project = false;
+    let mut user = false;
+    let mut developer_mode = false;
+    let mut dir: Option<String> = None;
     let mut workspace: Option<PathBuf> = None;
     let mut workspace_seen = false;
     let mut approvals: Option<Vec<String>> = None;
@@ -81,6 +106,34 @@ fn parse_ext_args(args: &[String]) -> Result<Option<Parsed>, ExtCliError> {
         let arg = &args[index];
         match arg.as_str() {
             "--project" => project = true,
+            "--user" => user = true,
+            "--developer-mode" => {
+                if command != "link" {
+                    return Err(ExtCliError::Usage(
+                        "--developer-mode is only valid with `link`".to_string(),
+                    ));
+                }
+                developer_mode = true;
+            }
+            "--dir" | "--path" => {
+                if command != "create" {
+                    return Err(ExtCliError::Usage(
+                        "--dir is only valid with `create`".to_string(),
+                    ));
+                }
+                let Some(value) = args.get(index + 1) else {
+                    return Err(ExtCliError::Usage(format!(
+                        "{arg} requires a directory path"
+                    )));
+                };
+                if value.trim().is_empty() || value.starts_with('-') {
+                    return Err(ExtCliError::Usage(format!(
+                        "{arg} requires a directory path"
+                    )));
+                }
+                dir = Some(value.clone());
+                index += 1;
+            }
             "--workspace" => {
                 let Some(value) = args.get(index + 1) else {
                     return Err(ExtCliError::Usage(
@@ -100,7 +153,7 @@ fn parse_ext_args(args: &[String]) -> Result<Option<Parsed>, ExtCliError> {
                 index += 1;
             }
             "--approve-added-capabilities" => {
-                if !matches!(command, "install" | "update") {
+                if !matches!(command, "install" | "update" | "link") {
                     return Err(ExtCliError::Usage(format!(
                         "--approve-added-capabilities is not valid with `{command}`"
                     )));
@@ -139,8 +192,22 @@ fn parse_ext_args(args: &[String]) -> Result<Option<Parsed>, ExtCliError> {
                 workspace_seen = true;
                 workspace = Some(PathBuf::from(value));
             }
+            other if other.starts_with("--dir=") || other.starts_with("--path=") => {
+                if command != "create" {
+                    return Err(ExtCliError::Usage(
+                        "--dir is only valid with `create`".to_string(),
+                    ));
+                }
+                let value = other.split_once('=').map(|(_, value)| value).unwrap_or("");
+                if value.trim().is_empty() {
+                    return Err(ExtCliError::Usage(
+                        "--dir requires a directory path".to_string(),
+                    ));
+                }
+                dir = Some(value.to_string());
+            }
             other if other.starts_with("--approve-added-capabilities=") => {
-                if !matches!(command, "install" | "update") {
+                if !matches!(command, "install" | "update" | "link") {
                     return Err(ExtCliError::Usage(format!(
                         "--approve-added-capabilities is not valid with `{command}`"
                     )));
@@ -160,6 +227,11 @@ fn parse_ext_args(args: &[String]) -> Result<Option<Parsed>, ExtCliError> {
             other => positional.push(other.to_string()),
         }
         index += 1;
+    }
+    if project && user {
+        return Err(ExtCliError::Usage(
+            "--project and --user are mutually exclusive".to_string(),
+        ));
     }
 
     let request = match command {
@@ -212,6 +284,77 @@ fn parse_ext_args(args: &[String]) -> Result<Option<Parsed>, ExtCliError> {
             }
             ExtRequest::Update {
                 name: positional.first().cloned(),
+                project,
+            }
+        }
+        "create" => {
+            if positional.is_empty() || positional.len() > 2 {
+                return Err(ExtCliError::Usage(
+                    "`ext create` requires a package name and optional destination".to_string(),
+                ));
+            }
+            if dir.is_some() && positional.len() == 2 {
+                return Err(ExtCliError::Usage(
+                    "`ext create` destination given twice".to_string(),
+                ));
+            }
+            ExtRequest::Create {
+                name: positional[0].clone(),
+                dir: dir.or_else(|| positional.get(1).cloned()),
+            }
+        }
+        "test" => {
+            if positional.len() != 1 {
+                return Err(ExtCliError::Usage(
+                    "`ext test` requires one package directory".to_string(),
+                ));
+            }
+            ExtRequest::Test {
+                path: positional[0].clone(),
+            }
+        }
+        "inspect" => {
+            if positional.len() != 1 {
+                return Err(ExtCliError::Usage(
+                    "`ext inspect` requires one package path or name".to_string(),
+                ));
+            }
+            ExtRequest::Inspect {
+                target: positional[0].clone(),
+                project,
+            }
+        }
+        "link" => {
+            if positional.len() != 1 {
+                return Err(ExtCliError::Usage(
+                    "`ext link` requires one package directory".to_string(),
+                ));
+            }
+            ExtRequest::Link {
+                path: positional[0].clone(),
+                project,
+                developer_mode,
+            }
+        }
+        "unlink" => {
+            if positional.len() != 1 {
+                return Err(ExtCliError::Usage(
+                    "`ext unlink` requires one package name".to_string(),
+                ));
+            }
+            ExtRequest::Unlink {
+                name: positional[0].clone(),
+                project,
+            }
+        }
+        "rollback" => {
+            if positional.len() != 1 {
+                return Err(ExtCliError::Usage(
+                    "`ext rollback` requires one package name".to_string(),
+                ));
+            }
+            ExtRequest::Rollback {
+                name: positional[0].clone(),
                 project,
             }
         }

@@ -241,6 +241,7 @@ mod session_api;
 mod session_mutation;
 mod set;
 mod settled;
+mod syntax;
 mod thread_bridge;
 mod tool;
 mod tool_meta;
@@ -259,6 +260,7 @@ pub use loom_ext::{
 };
 pub use loom_subagent::SubagentDefinition;
 pub use set::{ExtensionSet, ScopedExtensionSet};
+pub use syntax::{validate_lua_file, validate_lua_syntax};
 
 /// Extension API version implemented by this runtime (matches
 /// `loom_ext::EXTENSION_API_VERSION`).

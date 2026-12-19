@@ -21,6 +21,45 @@ pub const EXTENSION_API_VERSION: u32 = 1;
 /// Default entry script path when the manifest omits `entry`.
 pub const DEFAULT_ENTRY: &str = "main.lua";
 
+/// Host version reported by this crate for manifest compatibility checks.
+pub const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Publisher-supplied package metadata. Every field is optional and bounded so
+/// manifests cannot smuggle unbounded or control-character data into hosts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub homepage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changelog: Option<String>,
+}
+
+impl PackageMetadata {
+    pub fn is_empty(&self) -> bool {
+        self.homepage.is_none()
+            && self.repository.is_none()
+            && self.license.is_none()
+            && self.changelog.is_none()
+    }
+}
+
+/// Optional host-version and API compatibility constraints declared by a
+/// package. Missing version bounds are unconstrained; `max_api_version` caps
+/// the extension API version the package accepts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostCompatibility {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_host_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_host_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_api_version: Option<String>,
+}
+
 /// Declarative metadata for one extension package.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtensionManifest {
@@ -40,6 +79,16 @@ pub struct ExtensionManifest {
     pub skills: Vec<String>,
     #[serde(default)]
     pub prompts: Vec<String>,
+    #[serde(default)]
+    pub themes: Vec<String>,
+    #[serde(default)]
+    pub subagents: Vec<String>,
+    #[serde(default)]
+    pub resource_filters: Vec<String>,
+    #[serde(default, skip_serializing_if = "PackageMetadata::is_empty")]
+    pub metadata: PackageMetadata,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_compat: Option<HostCompatibility>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_schema: Option<String>,
     #[serde(default)]
@@ -66,6 +115,15 @@ struct RawManifest {
     skills: Vec<String>,
     #[serde(default)]
     prompts: Vec<String>,
+    #[serde(default)]
+    themes: Vec<String>,
+    #[serde(default)]
+    subagents: Vec<String>,
+    #[serde(default)]
+    resource_filters: Vec<String>,
+    #[serde(default)]
+    metadata: PackageMetadata,
+    host_compat: Option<HostCompatibility>,
     config_schema: Option<String>,
     #[serde(default)]
     depends_on: Vec<String>,
@@ -96,6 +154,11 @@ pub fn parse_manifest_toml(source: &str) -> Result<ExtensionManifest, LoomError>
         description: raw.description,
         skills: raw.skills,
         prompts: raw.prompts,
+        themes: raw.themes,
+        subagents: raw.subagents,
+        resource_filters: raw.resource_filters,
+        metadata: raw.metadata,
+        host_compat: raw.host_compat,
         config_schema: raw.config_schema,
         depends_on: raw.depends_on,
         order: raw.order,
@@ -138,14 +201,84 @@ impl ExtensionManifest {
         if let Some(sha256) = &self.sha256 {
             validate_sha256(sha256)?;
         }
-        for skill in &self.skills {
-            validate_relative_path("skills", skill)?;
+        validate_relative_path_entries("skills", &self.skills, None)?;
+        validate_relative_path_entries("prompts", &self.prompts, None)?;
+        validate_relative_path_entries("themes", &self.themes, None)?;
+        validate_relative_path_entries(
+            "subagents",
+            &self.subagents,
+            Some(("`.json` or `.toml`", &["json", "toml"])),
+        )?;
+        let mut seen_filters = HashSet::new();
+        for filter in &self.resource_filters {
+            validate_resource_filter(filter)?;
+            let normalized = filter.trim();
+            if !seen_filters.insert(normalized) {
+                return Err(manifest_error(format!(
+                    "field `resource_filters` contains duplicate rule `{normalized}`"
+                )));
+            }
         }
-        for prompt in &self.prompts {
-            validate_relative_path("prompts", prompt)?;
+        validate_metadata(&self.metadata)?;
+        if let Some(host_compat) = &self.host_compat {
+            validate_host_compatibility(host_compat)?;
+            self.check_host_compatibility(HOST_VERSION)?;
         }
         if let Some(config_schema) = &self.config_schema {
             validate_relative_path("config_schema", config_schema)?;
+        }
+        Ok(())
+    }
+
+    /// Fails closed when this manifest declares host/API compatibility bounds
+    /// that exclude `host_version` or the compiled host extension API.
+    pub fn check_host_compatibility(&self, host_version: &str) -> Result<(), LoomError> {
+        let Some(compat) = &self.host_compat else {
+            return Ok(());
+        };
+        let host = parse_numeric_version(host_version).ok_or_else(|| {
+            manifest_error(format!(
+                "invalid host version `{host_version}` for compatibility check"
+            ))
+        })?;
+        if let Some(min) = &compat.min_host_version {
+            let min_version = parse_numeric_version(min).ok_or_else(|| {
+                manifest_error(format!(
+                    "field `host_compat.min_host_version` must be MAJOR.MINOR.PATCH, got `{min}`"
+                ))
+            })?;
+            if host < min_version {
+                return Err(LoomError::config(format!(
+                    "extension `{}` requires host version >= {min}, got {host_version}",
+                    self.name
+                )));
+            }
+        }
+        if let Some(max) = &compat.max_host_version {
+            let max_version = parse_numeric_version(max).ok_or_else(|| {
+                manifest_error(format!(
+                    "field `host_compat.max_host_version` must be MAJOR.MINOR.PATCH, got `{max}`"
+                ))
+            })?;
+            if host > max_version {
+                return Err(LoomError::config(format!(
+                    "extension `{}` requires host version <= {max}, got {host_version}",
+                    self.name
+                )));
+            }
+        }
+        if let Some(max_api) = &compat.max_api_version {
+            let max_api = parse_api_number(max_api).ok_or_else(|| {
+                manifest_error(format!(
+                    "field `host_compat.max_api_version` must be a non-negative integer, got `{max_api}`"
+                ))
+            })?;
+            if EXTENSION_API_VERSION > max_api {
+                return Err(LoomError::config(format!(
+                    "extension `{}` supports extension API <= {max_api}, host provides {EXTENSION_API_VERSION}",
+                    self.name
+                )));
+            }
         }
         Ok(())
     }
@@ -171,6 +304,34 @@ impl ExtensionManifest {
             )))
         }
     }
+}
+
+fn validate_relative_path_entries(
+    field: &str,
+    paths: &[String],
+    extension: Option<(&str, &[&str])>,
+) -> Result<(), LoomError> {
+    let mut seen = HashSet::new();
+    for path in paths {
+        validate_relative_path(field, path)?;
+        if let Some((expected, allowed)) = extension {
+            let actual = std::path::Path::new(path)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(|ext| ext.to_ascii_lowercase());
+            if !actual.as_deref().is_some_and(|ext| allowed.contains(&ext)) {
+                return Err(manifest_error(format!(
+                    "field `{field}` path `{path}` must end with {expected}"
+                )));
+            }
+        }
+        if !seen.insert(path.as_str()) {
+            return Err(manifest_error(format!(
+                "field `{field}` contains duplicate path `{path}`"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn validate_name(name: &str) -> Result<(), LoomError> {
@@ -280,6 +441,161 @@ pub fn topological_extension_order(
     Ok(order)
 }
 
+fn validate_metadata(metadata: &PackageMetadata) -> Result<(), LoomError> {
+    for (field, value) in [
+        ("homepage", &metadata.homepage),
+        ("repository", &metadata.repository),
+        ("license", &metadata.license),
+        ("changelog", &metadata.changelog),
+    ] {
+        if let Some(value) = value {
+            if value.is_empty() {
+                return Err(manifest_error(format!(
+                    "field `metadata.{field}` must not be empty"
+                )));
+            }
+            if value.chars().count() > 4096 {
+                return Err(manifest_error(format!(
+                    "field `metadata.{field}` must be at most 4096 characters"
+                )));
+            }
+            if value.chars().any(char::is_control) {
+                return Err(manifest_error(format!(
+                    "field `metadata.{field}` must not contain control characters"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_numeric_version(version: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = version.split('.');
+    let (Some(major), Some(minor), Some(patch), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    let parse = |part: &str| {
+        let digits = !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+        digits.then(|| part.parse::<u64>().ok()).flatten()
+    };
+    Some((parse(major)?, parse(minor)?, parse(patch)?))
+}
+
+fn parse_api_number(value: &str) -> Option<u32> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<u32>().ok()
+}
+
+fn validate_host_compatibility(compat: &HostCompatibility) -> Result<(), LoomError> {
+    let mut min = None;
+    if let Some(value) = &compat.min_host_version {
+        min = Some(parse_numeric_version(value).ok_or_else(|| {
+            manifest_error(format!(
+                "field `host_compat.min_host_version` must be MAJOR.MINOR.PATCH, got `{value}`"
+            ))
+        })?);
+    }
+    let mut max = None;
+    if let Some(value) = &compat.max_host_version {
+        max = Some(parse_numeric_version(value).ok_or_else(|| {
+            manifest_error(format!(
+                "field `host_compat.max_host_version` must be MAJOR.MINOR.PATCH, got `{value}`"
+            ))
+        })?);
+    }
+    if let (Some(min), Some(max)) = (min, max)
+        && min > max
+    {
+        return Err(manifest_error(format!(
+            "field `host_compat` has min_host_version greater than max_host_version: {min:?} > {max:?}"
+        )));
+    }
+    if let Some(value) = &compat.max_api_version
+        && parse_api_number(value).is_none()
+    {
+        return Err(manifest_error(format!(
+            "field `host_compat.max_api_version` must be a non-negative integer, got `{value}`"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_resource_filter(rule: &str) -> Result<(), LoomError> {
+    let invalid = |reason: String| manifest_error(format!("field `resource_filters` {reason}"));
+    let line = rule.trim();
+    if line.is_empty() {
+        return Err(invalid("rule must not be empty".to_string()));
+    }
+    let mut chars = line.chars();
+    let leader = chars.next();
+    let rest = chars.as_str().trim();
+    match leader {
+        Some('!') => validate_filter_pattern(rest)?,
+        Some(leader @ ('+' | '-')) => {
+            let colon = rest.find(':');
+            let slash = rest.find('/');
+            let at = match (colon, slash) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(at), None) | (None, Some(at)) => Some(at),
+                (None, None) => None,
+            };
+            let Some(at) = at else {
+                return Err(invalid(format!(
+                    "rule `{line}` must be `{leader}<scope>:<pattern>` or `{leader}<scope>/<pattern>`"
+                )));
+            };
+            let scope = rest[..at].trim();
+            if !matches!(
+                scope,
+                "user" | "project" | "package" | "bundled" | "extension" | "all"
+            ) {
+                return Err(invalid(format!(
+                    "rule `{line}` has unknown scope `{scope}`: expected user, project, package, bundled, extension, or all"
+                )));
+            }
+            validate_filter_pattern(rest[at + 1..].trim())?;
+        }
+        _ => {
+            return Err(invalid(format!(
+                "rule `{line}` must start with `!`, `+`, or `-`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_filter_pattern(pattern: &str) -> Result<(), LoomError> {
+    let invalid = |reason: String| manifest_error(format!("field `resource_filters` {reason}"));
+    if pattern.is_empty() {
+        return Err(invalid("pattern must not be empty".to_string()));
+    }
+    if let Some((prefix, rest)) = pattern.split_once('/') {
+        if prefix.is_empty() {
+            return Err(invalid(format!(
+                "pattern `{pattern}` has an empty resource kind prefix"
+            )));
+        }
+        if !matches!(
+            prefix,
+            "skills" | "prompts" | "themes" | "skill" | "prompt" | "theme" | "*" | "**"
+        ) {
+            return Err(invalid(format!(
+                "pattern `{pattern}` has unknown resource kind `{prefix}`"
+            )));
+        }
+        if rest.is_empty() {
+            return Err(invalid(format!(
+                "pattern `{pattern}` has an empty resource name pattern"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn validate_version(version: &str) -> Result<(), LoomError> {
     let invalid = || {
         manifest_error(format!(
@@ -338,6 +654,33 @@ fn validate_sha256(value: &str) -> Result<(), LoomError> {
         )));
     }
     Ok(())
+}
+
+/// Compiles and structurally validates a JSON Schema for extension config
+/// without validating any config value. Used by static package inspection.
+pub fn validate_config_schema(schema: &Value) -> Result<(), LoomError> {
+    if !schema.is_object() {
+        return Err(LoomError::config(
+            "invalid extension config schema: schema must be a JSON object schema",
+        ));
+    }
+    if !schema_declares_object(schema) {
+        return Err(LoomError::config(
+            "invalid extension config schema: schema must describe a JSON object",
+        ));
+    }
+    let closed = close_object_schemas(schema);
+    let compiled =
+        std::panic::catch_unwind(AssertUnwindSafe(|| jsonschema::validator_for(&closed)));
+    match compiled {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(error)) => Err(LoomError::config(format!(
+            "invalid extension config schema: {error}"
+        ))),
+        Err(_) => Err(LoomError::config(
+            "invalid extension config schema: validator panicked",
+        )),
+    }
 }
 
 /// Validates a merged, non-`enabled` extension config object against an
@@ -637,5 +980,123 @@ impl fmt::Display for ApiVersionRange {
             write!(f, "{comparator}")?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loom_core::ErrorKind;
+
+    #[test]
+    fn parses_extended_manifest_fields_and_roundtrips() {
+        let source = r#"
+name = "ext"
+version = "1.2.3"
+description = "demo"
+skills = ["skills/a"]
+prompts = ["prompts/a.md"]
+themes = ["themes/dark.json"]
+subagents = ["agents/reviewer.json", "agents/planner.toml"]
+resource_filters = ["!skills/secret", "+package:themes/*", "-all:prompts/legacy*"]
+depends_on = ["base"]
+
+[metadata]
+homepage = "https://example.test/ext"
+repository = "https://example.test/repo"
+license = "MIT"
+changelog = "CHANGELOG.md"
+
+[host_compat]
+min_host_version = "0.1.0"
+max_host_version = "1.0.0"
+max_api_version = "1"
+"#;
+        let manifest = parse_manifest_toml(source).unwrap();
+        assert_eq!(manifest.themes, vec!["themes/dark.json"]);
+        assert_eq!(manifest.subagents.len(), 2);
+        assert_eq!(manifest.resource_filters.len(), 3);
+        assert_eq!(manifest.metadata.license.as_deref(), Some("MIT"));
+        let compat = manifest.host_compat.as_ref().unwrap();
+        assert_eq!(compat.min_host_version.as_deref(), Some("0.1.0"));
+        assert!(manifest.check_host_compatibility("0.5.0").is_ok());
+        manifest.check_host_compatibility("0.1.0").unwrap();
+        manifest.check_host_compatibility("1.0.0").unwrap();
+        assert_eq!(
+            manifest.check_host_compatibility("0.0.9").unwrap_err().kind,
+            ErrorKind::Config
+        );
+        assert_eq!(
+            manifest.check_host_compatibility("1.0.1").unwrap_err().kind,
+            ErrorKind::Config
+        );
+        assert!(manifest.check_host_compatibility("bogus").is_err());
+
+        let serialized = toml::to_string(&manifest).unwrap();
+        let again: ExtensionManifest = toml::from_str(&serialized).unwrap();
+        assert_eq!(again, manifest);
+    }
+
+    #[test]
+    fn host_compatibility_fails_closed_on_invalid_bounds_and_api() {
+        let invalid = parse_manifest_toml(
+            "name = \"ext\"\nversion = \"1.0.0\"\n[host_compat]\nmin_host_version = \"9.0.0\"",
+        )
+        .unwrap_err();
+        assert_eq!(invalid.kind, ErrorKind::Config);
+
+        let max_too_low = parse_manifest_toml(
+            "name = \"ext\"\nversion = \"1.0.0\"\n[host_compat]\nmax_host_version = \"0.0.1\"",
+        )
+        .unwrap_err();
+        assert_eq!(max_too_low.kind, ErrorKind::Config);
+
+        let bad_version = parse_manifest_toml(
+            "name = \"ext\"\nversion = \"1.0.0\"\n[host_compat]\nmin_host_version = \"v1\"",
+        )
+        .unwrap_err();
+        assert_eq!(bad_version.kind, ErrorKind::Config);
+
+        parse_manifest_toml(
+            "name = \"ext\"\nversion = \"1.0.0\"\n[host_compat]\nmin_host_version = \"0.1.0\"\nmax_host_version = \"0.1.0\"",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn extended_lists_reject_bad_paths_duplicates_and_invalid_rules() {
+        for source in [
+            "name = \"ext\"\nversion = \"1.0.0\"\nthemes = [\"../x\"]",
+            "name = \"ext\"\nversion = \"1.0.0\"\nthemes = [\"/abs.json\"]",
+            "name = \"ext\"\nversion = \"1.0.0\"\nthemes = [\"a.json\", \"a.json\"]",
+            "name = \"ext\"\nversion = \"1.0.0\"\nsubagents = [\"a.txt\"]",
+            "name = \"ext\"\nversion = \"1.0.0\"\nsubagents = [\"a.json\", \"a.json\"]",
+            "name = \"ext\"\nversion = \"1.0.0\"\nresource_filters = [\"skills/a\"]",
+            "name = \"ext\"\nversion = \"1.0.0\"\nresource_filters = [\"+weird:skills/*\"]",
+            "name = \"ext\"\nversion = \"1.0.0\"\nresource_filters = [\"!foo/bar\"]",
+            "name = \"ext\"\nversion = \"1.0.0\"\nresource_filters = [\"!\"]",
+            "name = \"ext\"\nversion = \"1.0.0\"\nresource_filters = [\"!skills/\"]",
+            "name = \"ext\"\nversion = \"1.0.0\"\nresource_filters = [\"!a\", \"!a\"]",
+        ] {
+            assert!(parse_manifest_toml(source).is_err(), "{source}");
+        }
+    }
+
+    #[test]
+    fn metadata_is_bounded_and_rejects_control_characters() {
+        let long = "a".repeat(4097);
+        let source =
+            format!("name = \"ext\"\nversion = \"1.0.0\"\n[metadata]\nhomepage = \"{long}\"");
+        assert!(parse_manifest_toml(&source).is_err());
+
+        let control = parse_manifest_toml(
+            "name = \"ext\"\nversion = \"1.0.0\"\n[metadata]\nlicense = \"MIT\\n\"",
+        );
+        assert!(control.is_err());
+
+        let empty = parse_manifest_toml(
+            "name = \"ext\"\nversion = \"1.0.0\"\n[metadata]\nrepository = \"\"",
+        );
+        assert!(empty.is_err());
     }
 }

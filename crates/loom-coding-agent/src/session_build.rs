@@ -183,6 +183,7 @@ pub(crate) fn resolve_session_settings(
 ) -> Result<(Vec<PermissionRule>, PathBuf, UserInputSlot), LoomError> {
     let permission_rules = config::permission_rules(config)?;
     config::validate_tool_groups(config)?;
+    crate::builtin_policy::validate_builtin_policy(config)?;
     let user_config_path =
         Config::user_config_path().unwrap_or_else(|| config_dir(workspace).join("config.toml"));
     Ok((
@@ -209,6 +210,7 @@ pub(crate) fn assemble_tools(
     extension_tools: ExtensionToolSet,
     config: &Config,
 ) -> AssembledTools {
+    let disabled = config.disabled_builtins();
     let base = tools::base_builtin_tools_with_image_limit(
         workspace.to_path_buf(),
         config.media.resolved_read_max_image_bytes(),
@@ -216,6 +218,9 @@ pub(crate) fn assemble_tools(
     let mut tools = Vec::new();
     let mut tool_origins: HashMap<String, ToolOrigin> = HashMap::new();
     for tool in base {
+        if disabled.is_tool(tool.name()) {
+            continue;
+        }
         tool_origins.insert(tool.name().to_string(), ToolOrigin::Builtin);
         tools.push(tool);
     }
@@ -235,6 +240,12 @@ pub(crate) fn assemble_tools(
         }
         tool_origins.insert(name, origin);
     }
+    // Disabled built-ins are removed only when the winning registration is
+    // still builtin-owned; a later extension/package/MCP replacement survives.
+    tools.retain(|tool| {
+        !(tool_origins.get(tool.name()) == Some(&ToolOrigin::Builtin)
+            && disabled.is_tool(tool.name()))
+    });
     let mut builtin_tool_names: HashSet<String> = tools
         .iter()
         .map(|tool| tool.name().to_string())
@@ -304,7 +315,21 @@ pub(crate) struct AgentBuild<'a> {
 pub(crate) fn rebuild_agent(
     build: AgentBuild<'_>,
 ) -> (Agent, Toolkit, SystemPrompt, Vec<Arc<dyn Middleware>>) {
+    let disabled = build.config.disabled_builtins();
     let mut groups = builtin_groups(&build.config.tools);
+    for group in &mut groups {
+        group.tools.retain(|name| {
+            // A disabled builtin drops out of its group only when no
+            // extension/package replaced it; replacements keep the grouped
+            // tool active and model-callable.
+            let replaced = build
+                .tool_origins
+                .get(name.as_str())
+                .is_some_and(|origin| origin != &ToolOrigin::Builtin);
+            replaced || !disabled.is_tool(name.as_str())
+        });
+    }
+    groups.retain(|group| !group.tools.is_empty());
     groups.extend(build.extra_groups.iter().cloned());
     let tools_with_origins = build
         .tools
@@ -318,7 +343,11 @@ pub(crate) fn rebuild_agent(
             (tool.clone(), origin)
         })
         .collect();
-    let toolkit = tools::toolkit_with_tool_search_with_origins(tools_with_origins, groups);
+    let toolkit = tools::toolkit_with_tool_search_with_origins_policy(
+        tools_with_origins,
+        groups,
+        !disabled.is_tool("tool_search"),
+    );
     for group in build.activated_groups {
         let _ = toolkit.activate_group(group);
     }
@@ -348,24 +377,34 @@ pub(crate) fn runtime_middlewares(
     // runs before retry so those errors are never retried, retry wraps
     // compaction so a compacted-and-retried call stays inside the retry budget,
     // and compaction sits closest to the provider.
-    middlewares.push(Arc::new(MediaMiddleware::new(
-        blob_store.clone(),
-        build.resolved.info.effective_capabilities().clone(),
-    )));
-    middlewares.push(Arc::new(RetryMiddleware::new(
-        build.config.retry.resolved(),
-    )));
-    for middleware in build.builtin_middlewares {
-        middlewares.push(Arc::clone(middleware));
+    let disabled = build.config.disabled_builtins();
+    if !disabled.is_middleware("media") {
+        middlewares.push(Arc::new(MediaMiddleware::new(
+            blob_store.clone(),
+            build.resolved.info.effective_capabilities().clone(),
+        )));
+    }
+    if !disabled.is_middleware("retry") {
+        middlewares.push(Arc::new(RetryMiddleware::new(
+            build.config.retry.resolved(),
+        )));
+    }
+    if !disabled.is_middleware("compaction") {
+        for middleware in build.builtin_middlewares {
+            middlewares.push(Arc::clone(middleware));
+        }
     }
     // Budget sits inside retry and after compaction: compaction replaces the
     // request messages before the request-only reminder is appended, and
     // budget errors are marked non-retryable.
-    if let Some(budget) = build.budget {
+    if let Some(budget) = build.budget
+        && !disabled.is_middleware("budget")
+    {
         middlewares.push(Arc::new(BudgetMiddleware::new(Arc::clone(budget))));
     }
     if let Some(max_output_chars) = build.config.output_budget_chars
         && max_output_chars > 0
+        && !disabled.is_middleware("output_budget")
     {
         middlewares.push(Arc::new(OutputBudgetMiddleware::new(
             OutputBudgetConfig::new(max_output_chars),

@@ -237,6 +237,7 @@ pub(crate) struct SessionExtensions {
     pub(crate) extensions: Extensions,
     pub(crate) resources: Arc<ResourceSet>,
     pub(crate) package_dirs: Vec<PathBuf>,
+    pub(crate) package_subagents: Vec<loom_subagent::SubagentDefinition>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -332,9 +333,21 @@ fn merge_bundled_resources(base: &ResourceSet, bundled: &ResourceSet) -> Resourc
             merged.templates.push(template.clone());
         }
     }
+    for theme in &bundled.themes {
+        if let Some(existing) = merged
+            .themes
+            .iter_mut()
+            .find(|existing| existing.name == theme.name)
+        {
+            *existing = theme.clone();
+        } else {
+            merged.themes.push(theme.clone());
+        }
+    }
     merged.errors.extend(bundled.errors.iter().cloned());
     merged.skills.sort_by(|a, b| a.name.cmp(&b.name));
     merged.templates.sort_by(|a, b| a.name.cmp(&b.name));
+    merged.themes.sort_by(|a, b| a.name.cmp(&b.name));
     merged
 }
 
@@ -346,6 +359,7 @@ pub(crate) fn merge_extension_resources(
     extensions: &Extensions,
     bundled: &ResourceSet,
     base: &ResourceSet,
+    config: &Config,
 ) -> Arc<ResourceSet> {
     #[cfg_attr(not(feature = "scripting"), allow(unused_mut))]
     let mut merged = merge_bundled_resources(base, bundled);
@@ -393,6 +407,7 @@ pub(crate) fn merge_extension_resources(
     }
     #[cfg(not(feature = "scripting"))]
     let _ = extensions;
+    crate::builtin_policy::apply_resource_policy(&mut merged, config);
     Arc::new(merged)
 }
 
@@ -410,7 +425,8 @@ pub(crate) fn load_session_extensions(
 ) -> SessionExtensions {
     crate::context_files::record_workspace_trust(workspace, config.trust_project);
     let layer = packages::discover_package_layer(workspace, config);
-    let capability_resources = merge_bundled_resources(base_resources, &layer.resources);
+    let mut capability_resources = merge_bundled_resources(base_resources, &layer.resources);
+    crate::builtin_policy::apply_resource_policy(&mut capability_resources, config);
     let extensions = load_extensions(
         workspace,
         config,
@@ -422,11 +438,13 @@ pub(crate) fn load_session_extensions(
         ui_slot,
         scope,
     );
-    let resources = merge_extension_resources(&extensions, &layer.resources, base_resources);
+    let resources =
+        merge_extension_resources(&extensions, &layer.resources, base_resources, config);
     SessionExtensions {
         extensions,
         resources,
         package_dirs: layer.dirs,
+        package_subagents: layer.subagents,
     }
 }
 
@@ -445,7 +463,7 @@ pub(crate) fn reload_session_extensions(
     package_dirs: &mut Vec<PathBuf>,
     ui_slot: crate::extension_ui::ExtensionUiSlot,
     scope: &ExecutionScope,
-) -> Option<Arc<ResourceSet>> {
+) -> Option<(Arc<ResourceSet>, Vec<loom_subagent::SubagentDefinition>)> {
     crate::context_files::record_workspace_trust(workspace, config.trust_project);
     #[cfg(not(feature = "scripting"))]
     let _ = scope;
@@ -455,8 +473,9 @@ pub(crate) fn reload_session_extensions(
         #[cfg(feature = "scripting")]
         {
             if dirs_changed {
-                let capability_resources =
+                let mut capability_resources =
                     merge_bundled_resources(base_resources, &layer.resources);
+                crate::builtin_policy::apply_resource_policy(&mut capability_resources, config);
                 let host_capabilities = packages::host_capabilities(&capability_resources);
                 if let Some(host) = extensions.as_ref() {
                     host.reload_with_package_dirs(layer.dirs.clone(), Some(host_capabilities));
@@ -492,11 +511,11 @@ pub(crate) fn reload_session_extensions(
             }
         }
     };
-    let refreshed = merge_extension_resources(extensions, &layer.resources, base_resources);
+    let refreshed = merge_extension_resources(extensions, &layer.resources, base_resources, config);
     if !reloaded && refreshed.as_ref() == current_resources {
         return None;
     }
-    Some(refreshed)
+    Some((refreshed, layer.subagents))
 }
 
 /// Build protocol command listings from built-in and extension commands and
@@ -617,6 +636,9 @@ pub(crate) fn select_provider_lua(
             return Ok(provider);
         }
     }
+    config
+        .disabled_builtins()
+        .ensure_provider_enabled(&resolved.provider)?;
     config::build_provider_with_config(config, resolved)
 }
 
@@ -638,6 +660,9 @@ pub(crate) fn select_provider(
     }
     #[cfg(not(feature = "scripting"))]
     let _ = extensions;
+    config
+        .disabled_builtins()
+        .ensure_provider_enabled(&resolved.provider)?;
     if let Some((_, provider)) = builtins
         .snapshot()
         .providers()
@@ -661,6 +686,19 @@ pub(crate) fn extension_subagents(
     #[cfg(not(feature = "scripting"))]
     let _ = extensions;
     Vec::new()
+}
+
+/// Subagent definitions contributed by linked/installed packages and loaded
+/// Lua extensions. Package definitions sit below Lua extension definitions so
+/// a same-named script registration can replace them; config definitions are
+/// layered later by [`crate::config::build_subagent_registry`].
+pub(crate) fn merged_subagent_definitions(
+    extensions: &Extensions,
+    package_subagents: &[loom_subagent::SubagentDefinition],
+) -> Vec<loom_subagent::SubagentDefinition> {
+    let mut definitions = package_subagents.to_vec();
+    definitions.extend(extension_subagents(extensions));
+    definitions
 }
 
 /// Merged built-in and external extension tools plus the names supplied by
@@ -733,9 +771,13 @@ pub(crate) fn extension_hooks(
 /// own workspace.
 pub(crate) fn builtin_shared_hooks(builtins: &BuiltinSet) -> HookRegistry {
     let mut hooks = HookRegistry::new();
-    let context_hook: Arc<dyn Hook> = builtins.context_hook();
+    let context_hook: Option<Arc<dyn Hook>> =
+        builtins.context_hook().map(|hook| hook as Arc<dyn Hook>);
     for hook in builtins.hooks() {
-        if Arc::ptr_eq(&hook, &context_hook) {
+        if context_hook
+            .as_ref()
+            .is_some_and(|context| Arc::ptr_eq(&hook, context))
+        {
             continue;
         }
         hooks.add(hook);

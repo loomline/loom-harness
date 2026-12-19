@@ -87,7 +87,21 @@ pub fn toolkit_with_tool_search_with_origins(
     tools: Vec<(Arc<dyn Tool>, ToolOrigin)>,
     groups: Vec<ToolGroup>,
 ) -> Toolkit {
+    toolkit_with_tool_search_with_origins_policy(tools, groups, true)
+}
+
+/// [`toolkit_with_tool_search_with_origins`] with an explicit switch for the
+/// host-injected `tool_search` tool so `[builtins] disabled` can remove it
+/// without removing the tool groups themselves.
+pub fn toolkit_with_tool_search_with_origins_policy(
+    tools: Vec<(Arc<dyn Tool>, ToolOrigin)>,
+    groups: Vec<ToolGroup>,
+    inject_search: bool,
+) -> Toolkit {
     let toolkit = Toolkit::new_with_origins(tools, groups);
+    if !inject_search {
+        return toolkit;
+    }
     let has_search = toolkit
         .all_tools()
         .iter()

@@ -8,9 +8,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use super::{
-    CompactionSettings, Config, MediaSettings, ModelOverride, ModelParams, PackagesSettings,
-    PermissionsSettings, ProviderSettings, RetrySettings, SubagentDefinitionConfig,
-    SubagentSettings, ToolsSettings, UiSettings,
+    BuiltinsSettings, CompactionSettings, Config, MediaSettings, ModelOverride, ModelParams,
+    PackagesSettings, PermissionsSettings, ProviderSettings, RetrySettings,
+    SubagentDefinitionConfig, SubagentSettings, ToolsSettings, UiSettings,
 };
 
 pub const DEFAULT_MAX_CONSECUTIVE_TURNS: u32 = 16;
@@ -143,6 +143,8 @@ struct RawConfig {
     permission_mode: Option<String>,
     permissions: PermissionsSettings,
     packages: PackagesSettings,
+    #[serde(default)]
+    builtins: BuiltinsSettings,
     retry: RetrySettings,
     tools: ToolsSettings,
     media: MediaSettings,
@@ -180,6 +182,7 @@ impl<'de> Deserialize<'de> for Config {
             permission_mode: raw.permission_mode,
             permissions: raw.permissions,
             packages: raw.packages,
+            builtins: raw.builtins,
             retry: raw.retry,
             tools: raw.tools,
             media: raw.media,

@@ -136,8 +136,18 @@ async fn reinstall_replaces_atomically_and_failed_install_leaves_old_state() {
 
     // Fix the source and reinstall; the same version directory is replaced.
     write_package(&source, "demo", "1.0.0", &["tool:register"]);
-    fs::write(installed.join("main.lua"), "stale").unwrap();
-    fs::write(source.join("main.lua"), "fresh").unwrap();
+    fs::write(
+        installed.join("main.lua"),
+        "-- stale
+",
+    )
+    .unwrap();
+    fs::write(
+        source.join("main.lua"),
+        "-- fresh
+",
+    )
+    .unwrap();
     manager
         .install(
             PackageScope::User,
@@ -148,7 +158,7 @@ async fn reinstall_replaces_atomically_and_failed_install_leaves_old_state() {
         .unwrap();
     assert_eq!(
         fs::read_to_string(installed.join("main.lua")).unwrap(),
-        "fresh"
+        "-- fresh\n"
     );
     assert_eq!(manager.list().unwrap().len(), 1);
     assert_eq!(

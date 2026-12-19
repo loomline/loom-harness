@@ -14,7 +14,7 @@ use loom_policy::PermissionRule;
 use loom_providers::ModelCatalog;
 use loom_resources::{ResourceSet, load_resources};
 use loom_session::{EntryKind, FileSessionStore, Session, SessionStore, SessionSummary};
-use loom_subagent::RolloutBudget;
+use loom_subagent::{RolloutBudget, SubagentDefinition};
 
 use crate::approval::{
     ApprovalRequest, ChannelPermissionBroker, ChannelUserInputBroker, UserInputRequest,
@@ -30,8 +30,8 @@ use crate::extension_ui::{ExtensionUiSlot, extension_ui_slot};
 #[cfg(feature = "scripting")]
 use crate::extensions::extension_only_hooks;
 use crate::extensions::{
-    Extensions, extension_hooks, extension_middlewares, extension_subagents, extension_tools,
-    initial_main_scope, load_session_extensions, select_provider_lua,
+    Extensions, extension_hooks, extension_middlewares, extension_tools, initial_main_scope,
+    load_session_extensions, merged_subagent_definitions, select_provider_lua,
 };
 use crate::mcp::{McpManager, McpServerStatus};
 use crate::permission::{CodingPermissionSnapshot, PlanModeState};
@@ -92,6 +92,7 @@ pub struct CodingSession {
     #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
     extension_generation_reported: u64,
     package_dirs: Vec<PathBuf>,
+    package_subagents: Vec<SubagentDefinition>,
     reported_resource_errors: Vec<String>,
     prompt_capture: PromptCapture,
     activated_groups: Vec<String>,
@@ -288,6 +289,7 @@ impl CodingSession {
         let extensions = loaded.extensions;
         let resources = loaded.resources;
         let package_dirs = loaded.package_dirs;
+        let package_subagents = loaded.package_subagents;
         let provider = match explicit_provider {
             Some(provider) => provider,
             None => match select_provider_lua(&extensions, &config, &resolved) {
@@ -322,7 +324,7 @@ impl CodingSession {
             provider_resolver: None,
             notifications: Some(notifications.clone()),
             budget: budget.clone(),
-            extension_definitions: extension_subagents(&extensions),
+            extension_definitions: merged_subagent_definitions(&extensions, &package_subagents),
             model_info: Some(resolved.info.clone()),
             builtin_tool_names: HashSet::new(),
             #[cfg(feature = "scripting")]
@@ -420,6 +422,7 @@ impl CodingSession {
             extensions,
             extension_generation_reported: 0,
             package_dirs,
+            package_subagents,
             reported_resource_errors: Vec::new(),
             prompt_capture,
             activated_groups: Vec::new(),
@@ -633,6 +636,7 @@ impl CodingSession {
         let extensions = loaded.extensions;
         let resources = loaded.resources;
         let package_dirs = loaded.package_dirs;
+        let package_subagents = loaded.package_subagents;
         let provider = match explicit_provider {
             Some(provider) => provider,
             None => select_provider_lua(&extensions, &config, &resolved)?,
@@ -659,7 +663,7 @@ impl CodingSession {
             provider_resolver: None,
             notifications: Some(notifications.clone()),
             budget: budget.clone(),
-            extension_definitions: extension_subagents(&extensions),
+            extension_definitions: merged_subagent_definitions(&extensions, &package_subagents),
             model_info: Some(resolved.info.clone()),
             builtin_tool_names: HashSet::new(),
             #[cfg(feature = "scripting")]
@@ -750,6 +754,7 @@ impl CodingSession {
             extensions,
             extension_generation_reported: 0,
             package_dirs,
+            package_subagents,
             reported_resource_errors: Vec::new(),
             prompt_capture,
             activated_groups: Vec::new(),

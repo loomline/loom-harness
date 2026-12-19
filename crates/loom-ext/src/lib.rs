@@ -96,8 +96,9 @@ pub use lifecycle::{
     check_session_mutation,
 };
 pub use manifest::{
-    ApiVersionRange, DEFAULT_ENTRY, EXTENSION_API_VERSION, ExtensionManifest, parse_manifest_toml,
-    topological_extension_order, validate_config,
+    ApiVersionRange, DEFAULT_ENTRY, EXTENSION_API_VERSION, ExtensionManifest, HOST_VERSION,
+    HostCompatibility, PackageMetadata, parse_manifest_toml, topological_extension_order,
+    validate_config, validate_config_schema,
 };
 pub use nested_tool::{ActiveToolCall, NestedToolExecutor, NestedToolOptions, NestedToolRequest};
 pub use registry::{

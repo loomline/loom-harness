@@ -15,7 +15,7 @@ use crate::config::{self, Config, ResolvedModel};
 use crate::extensions::extension_only_hooks;
 use crate::extensions::{
     builtin_shared_hooks, extension_command_infos, extension_hooks, extension_infos,
-    extension_middlewares, extension_subagents, extension_tools, reload_session_extensions,
+    extension_middlewares, extension_tools, merged_subagent_definitions, reload_session_extensions,
     select_provider, select_provider_lua,
 };
 #[cfg(feature = "scripting")]
@@ -72,7 +72,7 @@ impl CodingSession {
             let _ = &base_resources;
         }
         let main_scope = self.main_scope();
-        let Some(resources) = reload_session_extensions(
+        let Some((resources, package_subagents)) = reload_session_extensions(
             &self.workspace,
             &self.config,
             self.store.clone(),
@@ -108,6 +108,7 @@ impl CodingSession {
             }
         }
         self.resources = resources;
+        self.package_subagents = package_subagents;
         // An extension-provided provider may have changed with the reload;
         // only explicit overrides pin the provider across reloads.
         if self.provider_override.is_none()
@@ -149,7 +150,9 @@ impl CodingSession {
             Some(config_dir(&self.workspace)),
             options,
         );
-        preview.current().subagents()
+        let mut definitions = layer.subagents;
+        definitions.extend(preview.current().subagents());
+        definitions
     }
 
     /// Reload extensions if changed, then run a registered command through the
@@ -276,11 +279,14 @@ impl CodingSession {
             #[cfg(feature = "scripting")]
             extension_hooks: extension_only_hooks(&self.extensions, &self.main_scope()),
             middlewares: extension_middlewares(&self.extensions, &self.main_scope()),
-            context_hook: Some(self.builtins.context_hook()),
+            context_hook: self.builtins.context_hook(),
             provider_resolver: Some(self.provider_resolver()),
             notifications: Some(self.notifications.clone()),
             budget: self.budget.clone(),
-            extension_definitions: extension_subagents(&self.extensions),
+            extension_definitions: merged_subagent_definitions(
+                &self.extensions,
+                &self.package_subagents,
+            ),
             model_info: Some(self.resolved.info.clone()),
             builtin_tool_names,
             #[cfg(feature = "scripting")]

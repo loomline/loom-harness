@@ -6,9 +6,11 @@ use loom_coding_agent::config::{Config, ModelOverride};
 use loom_coding_agent::prompt::build_system_prompt;
 use loom_coding_agent::session::CodingSession;
 use loom_packages::{
-    InstallOptions, LockedPackage, Lockfile, PackageConfig, PackageManager, PackageScope,
+    Consent, InstallOptions, LinkOptions, LockedPackage, Lockfile, PackageConfig, PackageManager,
+    PackageScope,
 };
 use loom_protocol::results::CommandKind;
+use loom_resources::ResourceSource;
 use loom_testing::ScriptedProvider;
 use tempfile::tempdir;
 
@@ -796,4 +798,152 @@ async fn package_add_and_remove_run_reload_lifecycle_in_order() {
         !names.contains(&"pkg_lifecycle_tool".to_string()),
         "{names:?}"
     );
+}
+
+#[tokio::test]
+async fn package_manifest_themes_filters_and_subagent_definitions_load() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    fs::create_dir_all(&workspace).unwrap();
+    let source = dir.path().join("source/feature-pkg");
+    write_file(
+        &source.join("manifest.toml"),
+        r#"name = "feature-pkg"
+version = "1.0.0"
+description = "Feature package"
+skills = ["skills/visible.md", "skills/hidden.md"]
+prompts = ["prompts/shown.md", "prompts/dropped.md"]
+themes = ["themes/neon.json"]
+subagents = ["agents/reviewer.json", "agents/lint.toml", "agents/bad.json"]
+resource_filters = ["!skills/hidden*", "!prompts/dropped*"]
+"#,
+    );
+    write_file(&source.join("main.lua"), "-- feature package\n");
+    write_file(
+        &source.join("skills/visible.md"),
+        "---\nname: visible-skill\ndescription: Visible\n---\nVisible body.\n",
+    );
+    write_file(
+        &source.join("skills/hidden.md"),
+        "---\nname: hidden-skill\ndescription: Hidden\n---\nHidden body.\n",
+    );
+    write_file(
+        &source.join("prompts/shown.md"),
+        "---\ndescription: Shown prompt\n---\nShown $1.\n",
+    );
+    write_file(
+        &source.join("prompts/dropped.md"),
+        "---\ndescription: Dropped prompt\n---\nDropped $1.\n",
+    );
+    write_file(
+        &source.join("themes/neon.json"),
+        "{\"name\":\"neon\",\"description\":\"Neon theme\",\"colors\":{\"accent\":\"#ff00ff\"}}\n",
+    );
+    write_file(
+        &source.join("agents/reviewer.json"),
+        "{\"name\":\"reviewer\",\"description\":\"Reviews code from package\",\"prompt\":\"REVIEW PROMPT\",\"tools\":[\"read\"]}\n",
+    );
+    write_file(
+        &source.join("agents/lint.toml"),
+        "name = \"lint\"\ndescription = \"Lint from package\"\nprompt = \"LINT PROMPT\"\n",
+    );
+    write_file(&source.join("agents/bad.json"), "{}\n");
+
+    install_project(&workspace, &source).await;
+    let (mut session, _provider) = session_with(&workspace, test_config(true));
+    let resources = session.resources().clone();
+    assert!(resources.skill("visible-skill").is_some());
+    assert!(resources.skill("hidden-skill").is_none());
+    assert!(resources.template("shown").is_some());
+    assert!(resources.template("dropped").is_none());
+    let theme = resources.theme("neon").expect("package theme");
+    assert_eq!(theme.description.as_deref(), Some("Neon theme"));
+    assert_eq!(theme.source, ResourceSource::Project);
+    assert_eq!(theme.data["colors"]["accent"], "#ff00ff");
+
+    let delegate = session
+        .toolkit()
+        .all_tools()
+        .into_iter()
+        .find(|tool| tool.name() == "delegate")
+        .expect("delegate tool");
+    let description = delegate.description();
+    assert!(
+        description
+            .lines()
+            .any(|line| line == "reviewer: Reviews code from package"),
+        "{description}"
+    );
+    assert!(
+        description
+            .lines()
+            .any(|line| line == "lint: Lint from package"),
+        "{description}"
+    );
+    let errors = session.take_extension_errors();
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("invalid subagent definition")),
+        "{errors:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn linked_package_is_discovered_in_place_and_reloads_source_edits() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    fs::create_dir_all(&workspace).unwrap();
+    let source = dir.path().join("source/linked-dev");
+    write_file(
+        &source.join("manifest.toml"),
+        "name = \"linked-dev\"\nversion = \"1.0.0\"\nskills = [\"skills/linked.md\"]\nthemes = [\"themes/linked-theme.json\"]\n",
+    );
+    write_file(&source.join("main.lua"), "-- linked\n");
+    write_file(
+        &source.join("skills/linked.md"),
+        "---\nname: linked-skill\ndescription: Linked\n---\nLinked v1.\n",
+    );
+    write_file(
+        &source.join("themes/linked-theme.json"),
+        "{\"name\":\"linked-theme\"}\n",
+    );
+
+    project_manager(&workspace)
+        .link_local(
+            PackageScope::Project,
+            "linked-dev",
+            &source,
+            &LinkOptions::new().with_developer_mode(true),
+            &Consent::new(),
+        )
+        .unwrap();
+    assert!(!workspace.join(".loom/packages/linked-dev").exists());
+
+    let mut config = test_config(true);
+    config.trust_project = true;
+    let (mut session, _provider) = session_with(&workspace, config);
+    assert_eq!(
+        session.resources().skill("linked-skill").unwrap().body,
+        "Linked v1."
+    );
+    assert!(session.resources().theme("linked-theme").is_some());
+    assert!(session.take_extension_errors().is_empty());
+
+    write_file(
+        &source.join("skills/linked.md"),
+        "---\nname: linked-skill\ndescription: Linked\n---\nLinked v2.\n",
+    );
+    assert!(session.reload_extensions());
+    assert_eq!(
+        session.resources().skill("linked-skill").unwrap().body,
+        "Linked v2."
+    );
+
+    project_manager(&workspace)
+        .unlink_local(PackageScope::Project, "linked-dev")
+        .unwrap();
+    assert!(session.reload_extensions());
+    assert!(session.resources().skill("linked-skill").is_none());
 }

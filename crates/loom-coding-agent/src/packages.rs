@@ -11,8 +11,10 @@ use loom_ext::{
 };
 use loom_packages::{Lockfile, PackageConfig, PackageManager, RegistrySource};
 use loom_resources::{
-    ResourceError, ResourceSet, ResourceSource, load_package_resources, load_resources,
+    ResourceError, ResourceFilterSet, ResourceScope, ResourceSet, ResourceSource,
+    load_package_resources_with_themes, load_resources,
 };
+use loom_subagent::SubagentDefinition;
 
 use crate::config::Config;
 use crate::session::config_dir;
@@ -30,6 +32,7 @@ pub(crate) struct InstalledPackage {
 pub(crate) struct PackageLayer {
     pub(crate) dirs: Vec<PathBuf>,
     pub(crate) resources: ResourceSet,
+    pub(crate) subagents: Vec<SubagentDefinition>,
 }
 
 /// Host capabilities shared by package validation and extension loading.
@@ -113,6 +116,12 @@ pub(crate) fn discover_installed_packages(
             else {
                 continue;
             };
+            if lockfile
+                .get(&package_name)
+                .is_some_and(|entry| entry.linked)
+            {
+                continue;
+            }
             let version_dirs = sorted_dir_children(&package_dir);
             let locked_version = lockfile
                 .get(&package_name)
@@ -123,6 +132,21 @@ pub(crate) fn discover_installed_packages(
             if let Some(manifest) = read_installed_manifest(&version_dir) {
                 packages.push(InstalledPackage {
                     dir: version_dir,
+                    manifest,
+                    source,
+                });
+            }
+        }
+        // Linked developer packages have no installed version directory; their
+        // lockfile entry points at the local source tree.
+        for entry in lockfile.packages() {
+            if !entry.linked {
+                continue;
+            }
+            let dir = entry.effective_dir(&root);
+            if let Some(manifest) = read_installed_manifest(&dir) {
+                packages.push(InstalledPackage {
+                    dir,
                     manifest,
                     source,
                 });
@@ -291,6 +315,20 @@ fn merge_resources(target: &mut ResourceSet, source: &ResourceSet, include_error
             target.templates.push(template.clone());
         }
     }
+    for theme in &source.themes {
+        if let Some(existing) = target
+            .themes
+            .iter_mut()
+            .find(|existing| existing.name == theme.name)
+        {
+            *existing = theme.clone();
+        } else {
+            target.themes.push(theme.clone());
+        }
+    }
+    target.skills.sort_by(|a, b| a.name.cmp(&b.name));
+    target.templates.sort_by(|a, b| a.name.cmp(&b.name));
+    target.themes.sort_by(|a, b| a.name.cmp(&b.name));
     if include_errors {
         target.errors.extend(source.errors.iter().cloned());
     }
@@ -363,12 +401,123 @@ fn materialize_bundled_goal_files(dir: &Path) -> std::io::Result<()> {
 }
 
 fn load_bundled_resources(package: &InstalledPackage) -> ResourceSet {
-    load_package_resources(
+    let mut resources = load_package_resources_with_themes(
         &package.dir,
         &package.manifest.skills,
         &package.manifest.prompts,
+        &package.manifest.themes,
         package.source,
-    )
+    );
+    if !package.manifest.resource_filters.is_empty() {
+        match ResourceFilterSet::parse(package.manifest.resource_filters.iter().map(String::as_str))
+        {
+            Ok(filters) => filters.apply(&mut resources, ResourceScope::Package),
+            Err(error) => resources.errors.push(ResourceError::new(
+                &package.dir,
+                format!("package manifest resource_filters: {}", error.message),
+            )),
+        }
+    }
+    resources
+}
+
+fn resolve_package_file(package_dir: &Path, relative: &str) -> Result<PathBuf, String> {
+    if relative.is_empty() || relative.contains('\0') {
+        return Err("invalid subagent definition path".to_string());
+    }
+    let path = Path::new(relative);
+    if path.is_absolute() {
+        return Err("subagent definition path must be relative".to_string());
+    }
+    let mut current = package_dir.to_path_buf();
+    let components: Vec<_> = path
+        .components()
+        .filter(|component| !matches!(component, std::path::Component::CurDir))
+        .collect();
+    if components.is_empty() {
+        return Err("subagent definition path does not name a file".to_string());
+    }
+    for (index, component) in components.iter().enumerate() {
+        let std::path::Component::Normal(part) = component else {
+            return Err("subagent definition path escapes the package directory".to_string());
+        };
+        current.push(part);
+        let meta = std::fs::symlink_metadata(&current)
+            .map_err(|error| format!("failed to read subagent definition: {error}"))?;
+        if meta.file_type().is_symlink() {
+            return Err("subagent definitions must not be symbolic links".to_string());
+        }
+        let last = index + 1 == components.len();
+        if last && !meta.is_file() {
+            return Err("subagent definition is not a regular file".to_string());
+        }
+        if !last && !meta.is_dir() {
+            return Err("subagent definition path component is not a directory".to_string());
+        }
+    }
+    let canonical_root = std::fs::canonicalize(package_dir)
+        .map_err(|error| format!("failed to resolve package directory: {error}"))?;
+    let canonical = std::fs::canonicalize(&current)
+        .map_err(|error| format!("failed to resolve subagent definition: {error}"))?;
+    if !canonical.starts_with(&canonical_root) {
+        return Err("subagent definition escapes the package directory".to_string());
+    }
+    Ok(current)
+}
+
+fn load_package_subagents(
+    package: &InstalledPackage,
+) -> (Vec<SubagentDefinition>, Vec<ResourceError>) {
+    let mut definitions = Vec::new();
+    let mut errors = Vec::new();
+    for relative in &package.manifest.subagents {
+        let path = match resolve_package_file(&package.dir, relative) {
+            Ok(path) => path,
+            Err(message) => {
+                errors.push(ResourceError::new(
+                    package.dir.join(relative),
+                    format!("subagent definition: {message}"),
+                ));
+                continue;
+            }
+        };
+        let source = match std::fs::read_to_string(&path) {
+            Ok(source) => source,
+            Err(error) => {
+                errors.push(ResourceError::new(
+                    &path,
+                    format!("failed to read subagent definition: {error}"),
+                ));
+                continue;
+            }
+        };
+        let extension = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.to_ascii_lowercase());
+        let parsed = match extension.as_deref() {
+            Some("json") => serde_json::from_str::<SubagentDefinition>(&source)
+                .map_err(|error| error.to_string()),
+            Some("toml") => {
+                toml::from_str::<SubagentDefinition>(&source).map_err(|error| error.to_string())
+            }
+            _ => Err("subagent definition must be a .json or .toml file".to_string()),
+        };
+        match parsed {
+            Ok(definition) => match definition.validate() {
+                Ok(()) => definitions.push(definition),
+                Err(error) => errors.push(ResourceError::new(
+                    &path,
+                    format!("invalid subagent definition: {}", error.message),
+                )),
+            },
+            Err(message) => errors.push(ResourceError::new(
+                &path,
+                format!("invalid subagent definition: {message}"),
+            )),
+        }
+    }
+    (definitions, errors)
 }
 
 /// Loads bundled skills and prompt templates from semantically valid installed
@@ -387,8 +536,10 @@ pub(crate) fn discover_package_layer(workspace: &Path, config: &Config) -> Packa
     {
         match validate_package_static(&package) {
             Ok(()) => {
-                let resources = load_bundled_resources(&package);
-                candidates.push((index, package, resources));
+                let mut resources = load_bundled_resources(&package);
+                let (subagents, subagent_errors) = load_package_subagents(&package);
+                resources.errors.extend(subagent_errors);
+                candidates.push((index, package, resources, subagents));
             }
             Err(message) => errors.push(ResourceError::new(
                 &package.dir,
@@ -400,11 +551,16 @@ pub(crate) fn discover_package_layer(workspace: &Path, config: &Config) -> Packa
         }
     }
     let base = load_resources(workspace, &config_dir, config.trust_project);
-    let mut accepted: Vec<(usize, InstalledPackage, ResourceSet)> = Vec::new();
+    let mut accepted: Vec<(
+        usize,
+        InstalledPackage,
+        ResourceSet,
+        Vec<SubagentDefinition>,
+    )> = Vec::new();
     let mut pending = candidates;
     loop {
         let mut pool = base.clone();
-        for (_, _, resources) in &accepted {
+        for (_, _, resources, _) in &accepted {
             merge_resources(&mut pool, resources, false);
         }
         let capabilities = host_capabilities(&pool);
@@ -427,11 +583,11 @@ pub(crate) fn discover_package_layer(workspace: &Path, config: &Config) -> Packa
     }
     if !pending.is_empty() {
         let mut pool = base;
-        for (_, _, resources) in &accepted {
+        for (_, _, resources, _) in &accepted {
             merge_resources(&mut pool, resources, false);
         }
         let capabilities = host_capabilities(&pool);
-        for (_, package, _) in &pending {
+        for (_, package, _, _) in &pending {
             if let Err(error) = CapabilityGrant::from_manifest(&package.manifest, &capabilities) {
                 errors.push(ResourceError::new(
                     &package.dir,
@@ -443,12 +599,12 @@ pub(crate) fn discover_package_layer(workspace: &Path, config: &Config) -> Packa
             }
         }
     }
-    accepted.sort_by_key(|(index, _, _)| *index);
+    accepted.sort_by_key(|(index, _, _, _)| *index);
     #[cfg(feature = "scripting")]
     let bundled_goal = {
         let installed_goal = accepted
             .iter()
-            .any(|(_, package, _)| package.manifest.name == BUNDLED_GOAL_NAME);
+            .any(|(_, package, _, _)| package.manifest.name == BUNDLED_GOAL_NAME);
         if installed_goal {
             None
         } else {
@@ -461,12 +617,18 @@ pub(crate) fn discover_package_layer(workspace: &Path, config: &Config) -> Packa
         dirs.push(dir);
     }
     let mut resources = ResourceSet::default();
-    for (_, package, package_resources) in accepted {
+    let mut subagents = Vec::new();
+    for (_, package, package_resources, package_subagents) in accepted {
         dirs.push(package.dir);
         merge_resources(&mut resources, &package_resources, true);
+        subagents.extend(package_subagents);
     }
     resources.errors.extend(errors);
-    PackageLayer { dirs, resources }
+    PackageLayer {
+        dirs,
+        resources,
+        subagents,
+    }
 }
 
 /// Parses `[packages].registry`: HTTP(S) URLs are fetched; `file://`, `local:`,

@@ -1,0 +1,558 @@
+//! Explicit replacement policy for coding-agent built-in resources.
+//!
+//! Built-in resources are the `builtin:*` extension layer plus the base
+//! workspace tools, runtime middleware chain, built-in provider names, and the
+//! built-in subagent definition. The policy states, per resource, whether a
+//! later registration may replace it and whether `[builtins] disabled` may
+//! remove the built-in contribution.
+//!
+//! Precedence is uniform across categories: built-ins load first, then package
+//! resources, then external extensions/config, so a later same-name resource
+//! replaces an earlier one. Disabling a built-in removes the built-in
+//! contribution; an extension or package that registers the same name still
+//! wins. Skills and templates are the exception: their wildcard policy hides
+//! the merged resource by name, because resource sets carry no built-in
+//! provenance to distinguish the layers.
+//!
+//! Documented limitations:
+//! - Terminal frontend slash commands (`/model`, `/new`, `/tree`, `/ext`, ...)
+//!   and TUI rendering/theme palettes are compiled into the frontend, not
+//!   registered extension resources. They are not replaceable or disableable
+//!   through this policy; extension/package commands add new commands, and the
+//!   extension command `mcp` is the built-in command covered here.
+//! - Provider entries cover the built-in provider names (`anthropic`, `openai`,
+//!   `openai-responses`). Custom `[providers.<name>]` entries are config data,
+//!   not built-ins, and cannot be disabled here.
+//! - Skill, template, and subagent names are dynamic. Skill and template
+//!   policies use a wildcard entry so any named resource can be hidden; only
+//!   the built-in `default` subagent definition is disableable.
+//! - `respond_to_coordinator` is mandatory in children and cannot be replaced
+//!   or disabled.
+
+use std::collections::BTreeSet;
+
+use loom_core::LoomError;
+use loom_resources::ResourceSet;
+
+use crate::config::Config;
+
+/// Category of a built-in resource selector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BuiltinKind {
+    Tool,
+    Command,
+    Provider,
+    Hook,
+    Middleware,
+    Skill,
+    Template,
+    Subagent,
+    Ui,
+}
+
+impl BuiltinKind {
+    pub const ALL: [BuiltinKind; 9] = [
+        BuiltinKind::Tool,
+        BuiltinKind::Command,
+        BuiltinKind::Provider,
+        BuiltinKind::Hook,
+        BuiltinKind::Middleware,
+        BuiltinKind::Skill,
+        BuiltinKind::Template,
+        BuiltinKind::Subagent,
+        BuiltinKind::Ui,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BuiltinKind::Tool => "tool",
+            BuiltinKind::Command => "command",
+            BuiltinKind::Provider => "provider",
+            BuiltinKind::Hook => "hook",
+            BuiltinKind::Middleware => "middleware",
+            BuiltinKind::Skill => "skill",
+            BuiltinKind::Template => "template",
+            BuiltinKind::Subagent => "subagent",
+            BuiltinKind::Ui => "ui",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "tool" | "tools" => Some(BuiltinKind::Tool),
+            "command" | "commands" => Some(BuiltinKind::Command),
+            "provider" | "providers" => Some(BuiltinKind::Provider),
+            "hook" | "hooks" => Some(BuiltinKind::Hook),
+            "middleware" => Some(BuiltinKind::Middleware),
+            "skill" | "skills" => Some(BuiltinKind::Skill),
+            "template" | "templates" => Some(BuiltinKind::Template),
+            "subagent" | "subagents" => Some(BuiltinKind::Subagent),
+            "ui" => Some(BuiltinKind::Ui),
+            _ => None,
+        }
+    }
+}
+
+/// One built-in resource policy entry. `name = "*"` is a dynamic wildcard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuiltinPolicyEntry {
+    pub kind: BuiltinKind,
+    pub name: &'static str,
+    pub replaceable: bool,
+    pub disableable: bool,
+    pub note: &'static str,
+}
+
+const fn entry(
+    kind: BuiltinKind,
+    name: &'static str,
+    replaceable: bool,
+    disableable: bool,
+    note: &'static str,
+) -> BuiltinPolicyEntry {
+    BuiltinPolicyEntry {
+        kind,
+        name,
+        replaceable,
+        disableable,
+        note,
+    }
+}
+
+const WILDCARD: &str = "*";
+
+/// The complete built-in replacement policy.
+pub const BUILTIN_POLICY: &[BuiltinPolicyEntry] = &[
+    entry(BuiltinKind::Tool, "read", true, true, "base workspace tool"),
+    entry(
+        BuiltinKind::Tool,
+        "write",
+        true,
+        true,
+        "base workspace tool",
+    ),
+    entry(BuiltinKind::Tool, "edit", true, true, "base workspace tool"),
+    entry(BuiltinKind::Tool, "bash", true, true, "base workspace tool"),
+    entry(BuiltinKind::Tool, "glob", true, true, "base workspace tool"),
+    entry(BuiltinKind::Tool, "grep", true, true, "base workspace tool"),
+    entry(
+        BuiltinKind::Tool,
+        "enter_plan_mode",
+        true,
+        true,
+        "builtin plan extension tool",
+    ),
+    entry(
+        BuiltinKind::Tool,
+        "exit_plan_mode",
+        true,
+        true,
+        "builtin plan extension tool",
+    ),
+    entry(
+        BuiltinKind::Tool,
+        "ask_user",
+        true,
+        true,
+        "builtin ask_user extension tool",
+    ),
+    entry(
+        BuiltinKind::Tool,
+        "delegate",
+        true,
+        true,
+        "builtin delegate extension tool",
+    ),
+    entry(
+        BuiltinKind::Tool,
+        "send_message",
+        true,
+        true,
+        "builtin delegate extension tool",
+    ),
+    entry(
+        BuiltinKind::Tool,
+        "stop_subagent",
+        true,
+        true,
+        "builtin delegate extension tool",
+    ),
+    entry(
+        BuiltinKind::Tool,
+        "skill",
+        true,
+        true,
+        "builtin skill extension tool",
+    ),
+    entry(
+        BuiltinKind::Tool,
+        "tool_search",
+        true,
+        true,
+        "host-injected deferred tool search",
+    ),
+    entry(
+        BuiltinKind::Tool,
+        "respond_to_coordinator",
+        false,
+        false,
+        "mandatory child-agent tool",
+    ),
+    entry(
+        BuiltinKind::Command,
+        "mcp",
+        true,
+        true,
+        "builtin mcp extension command",
+    ),
+    entry(
+        BuiltinKind::Provider,
+        "anthropic",
+        true,
+        true,
+        "builtin provider name unless an extension registers it",
+    ),
+    entry(
+        BuiltinKind::Provider,
+        "openai",
+        true,
+        true,
+        "builtin provider name unless an extension registers it",
+    ),
+    entry(
+        BuiltinKind::Provider,
+        "openai-responses",
+        true,
+        true,
+        "builtin provider name unless an extension registers it",
+    ),
+    entry(
+        BuiltinKind::Hook,
+        "context",
+        true,
+        true,
+        "builtin instruction-file prompt hook",
+    ),
+    entry(
+        BuiltinKind::Hook,
+        "plan",
+        true,
+        true,
+        "builtin plan prompt hook",
+    ),
+    entry(
+        BuiltinKind::Middleware,
+        "media",
+        true,
+        true,
+        "runtime media resolution middleware",
+    ),
+    entry(
+        BuiltinKind::Middleware,
+        "retry",
+        true,
+        true,
+        "runtime retry middleware",
+    ),
+    entry(
+        BuiltinKind::Middleware,
+        "compaction",
+        true,
+        true,
+        "builtin compaction extension middleware",
+    ),
+    entry(
+        BuiltinKind::Middleware,
+        "budget",
+        true,
+        true,
+        "runtime rollout budget middleware",
+    ),
+    entry(
+        BuiltinKind::Middleware,
+        "output_budget",
+        true,
+        true,
+        "runtime output budget middleware",
+    ),
+    entry(
+        BuiltinKind::Skill,
+        WILDCARD,
+        true,
+        true,
+        "dynamic skill resource; later layers replace earlier and disabled hides the name",
+    ),
+    entry(
+        BuiltinKind::Template,
+        WILDCARD,
+        true,
+        true,
+        "dynamic prompt template resource; later layers replace earlier and disabled hides the name",
+    ),
+    entry(
+        BuiltinKind::Subagent,
+        "default",
+        true,
+        true,
+        "builtin default subagent definition; extensions and config may replace it",
+    ),
+    entry(
+        BuiltinKind::Ui,
+        "theme",
+        false,
+        false,
+        "dark/light palettes are compile-time TUI code; package theme resources are consumer data",
+    ),
+    entry(
+        BuiltinKind::Ui,
+        "slash-palette",
+        false,
+        false,
+        "frontend slash commands are compiled-in and matched before extension dispatch",
+    ),
+    entry(
+        BuiltinKind::Ui,
+        "transcript",
+        false,
+        false,
+        "terminal transcript renderer is compiled-in TUI code",
+    ),
+];
+
+/// Look up the policy entry for a built-in resource, including wildcard rules.
+pub fn policy_entry(kind: BuiltinKind, name: &str) -> Option<&'static BuiltinPolicyEntry> {
+    BUILTIN_POLICY
+        .iter()
+        .find(|entry| entry.kind == kind && entry.name == name)
+        .or_else(|| {
+            BUILTIN_POLICY
+                .iter()
+                .find(|entry| entry.kind == kind && entry.name == WILDCARD)
+        })
+}
+
+/// Whether a built-in resource name is known to the policy.
+pub fn is_builtin(kind: BuiltinKind, name: &str) -> bool {
+    policy_entry(kind, name).is_some()
+}
+
+/// Whether a later registration may replace this built-in resource.
+pub fn is_replaceable(kind: BuiltinKind, name: &str) -> bool {
+    policy_entry(kind, name).is_some_and(|entry| entry.replaceable)
+}
+
+/// Whether `[builtins] disabled` may remove this built-in resource.
+pub fn is_disableable(kind: BuiltinKind, name: &str) -> bool {
+    policy_entry(kind, name).is_some_and(|entry| entry.disableable)
+}
+
+/// Split a canonical selector such as `tool:bash` or `middleware:retry`.
+pub fn parse_selector(selector: &str) -> Result<(BuiltinKind, &str), LoomError> {
+    let trimmed = selector.trim();
+    let Some((kind, name)) = trimmed.split_once(':') else {
+        return Err(LoomError::config(format!(
+            "invalid builtin selector `{trimmed}`: expected `<kind>:<name>`"
+        )));
+    };
+    let Some(kind) = BuiltinKind::parse(kind) else {
+        return Err(LoomError::config(format!(
+            "unknown builtin kind in selector `{trimmed}`"
+        )));
+    };
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(LoomError::config(format!(
+            "builtin selector `{trimmed}` has an empty name"
+        )));
+    }
+    Ok((kind, name))
+}
+
+/// Disabled built-in resources parsed from config selectors.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BuiltinDisableSet {
+    entries: BTreeSet<(BuiltinKind, String)>,
+}
+
+impl BuiltinDisableSet {
+    /// Parse and validate selectors against the explicit policy.
+    pub fn from_ids<I, S>(ids: I) -> Result<Self, LoomError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut entries = BTreeSet::new();
+        for id in ids {
+            let id = id.as_ref();
+            let (kind, name) = parse_selector(id)?;
+            let Some(entry) = policy_entry(kind, name) else {
+                return Err(LoomError::config(format!(
+                    "unknown builtin resource `{}:{name}`",
+                    kind.as_str()
+                )));
+            };
+            if !entry.disableable {
+                return Err(LoomError::config(format!(
+                    "builtin resource `{}:{name}` is not disableable: {}",
+                    kind.as_str(),
+                    entry.note
+                )));
+            }
+            entries.insert((kind, name.to_string()));
+        }
+        Ok(Self { entries })
+    }
+
+    pub fn contains(&self, kind: BuiltinKind, name: &str) -> bool {
+        self.entries.contains(&(kind, name.to_string()))
+    }
+
+    pub fn is_tool(&self, name: &str) -> bool {
+        self.contains(BuiltinKind::Tool, name)
+    }
+
+    pub fn is_command(&self, name: &str) -> bool {
+        self.contains(BuiltinKind::Command, name)
+    }
+
+    pub fn is_provider(&self, name: &str) -> bool {
+        self.contains(BuiltinKind::Provider, name)
+    }
+
+    pub fn is_hook(&self, name: &str) -> bool {
+        self.contains(BuiltinKind::Hook, name)
+    }
+
+    pub fn is_middleware(&self, name: &str) -> bool {
+        self.contains(BuiltinKind::Middleware, name)
+    }
+
+    pub fn is_subagent(&self, name: &str) -> bool {
+        self.contains(BuiltinKind::Subagent, name)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn selectors(&self) -> impl Iterator<Item = String> + '_ {
+        self.entries
+            .iter()
+            .map(|(kind, name)| format!("{}:{name}", kind.as_str()))
+    }
+}
+
+impl Config {
+    /// Disabled built-in resource set; config validation rejects invalid ids
+    /// before a session starts.
+    pub fn disabled_builtins(&self) -> BuiltinDisableSet {
+        BuiltinDisableSet::from_ids(self.builtins.disabled.iter().map(String::as_str))
+            .unwrap_or_default()
+    }
+}
+
+/// Validate `[builtins] disabled` against the explicit policy.
+pub fn validate_builtin_policy(config: &Config) -> Result<(), LoomError> {
+    BuiltinDisableSet::from_ids(config.builtins.disabled.iter().map(String::as_str))?;
+    Ok(())
+}
+
+/// Remove disabled skills and templates from a merged resource set.
+pub(crate) fn apply_resource_policy(resources: &mut ResourceSet, config: &Config) {
+    let disabled = config.disabled_builtins();
+    if disabled.is_empty() {
+        return;
+    }
+    resources
+        .skills
+        .retain(|skill| !disabled.contains(BuiltinKind::Skill, &skill.name));
+    resources
+        .templates
+        .retain(|template| !disabled.contains(BuiltinKind::Template, &template.name));
+}
+
+impl BuiltinDisableSet {
+    /// Whether a built-in provider selection must be rejected. An extension
+    /// provider with the same name is checked before this gate by the caller.
+    pub(crate) fn ensure_provider_enabled(&self, provider: &str) -> Result<(), LoomError> {
+        if self.is_provider(provider) {
+            return Err(LoomError::config(format!(
+                "builtin provider `{provider}` is disabled by [builtins] disabled"
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn policy_covers_every_category_and_marks_limits() {
+        for kind in BuiltinKind::ALL {
+            assert!(
+                BUILTIN_POLICY.iter().any(|entry| entry.kind == kind),
+                "policy must map {kind:?}"
+            );
+        }
+        assert!(is_replaceable(BuiltinKind::Tool, "bash"));
+        assert!(is_disableable(BuiltinKind::Tool, "bash"));
+        assert!(!is_replaceable(BuiltinKind::Tool, "respond_to_coordinator"));
+        assert!(!is_disableable(BuiltinKind::Tool, "respond_to_coordinator"));
+        assert!(is_disableable(BuiltinKind::Skill, "anything"));
+        assert!(is_disableable(BuiltinKind::Template, "anything"));
+        assert!(!is_disableable(BuiltinKind::Ui, "theme"));
+        assert!(!is_builtin(BuiltinKind::Tool, "not_a_tool"));
+    }
+
+    #[test]
+    fn disabled_ids_parse_and_validate() {
+        let set = BuiltinDisableSet::from_ids([
+            "tool:bash",
+            "tools:read",
+            "command:mcp",
+            "provider:anthropic",
+            "hook:context",
+            "middleware:retry",
+            "skill:custom-skill",
+            "template:custom-template",
+            "subagent:default",
+        ])
+        .unwrap();
+        assert!(set.is_tool("bash"));
+        assert!(set.is_tool("read"));
+        assert!(set.is_command("mcp"));
+        assert!(set.is_provider("anthropic"));
+        assert!(set.is_hook("context"));
+        assert!(set.is_middleware("retry"));
+        assert!(set.contains(BuiltinKind::Skill, "custom-skill"));
+        assert!(set.is_subagent("default"));
+
+        for invalid in [
+            "tool",
+            "tool:",
+            "wat:bash",
+            "tool:unknown",
+            "ui:theme",
+            "tool:respond_to_coordinator",
+            "subagent:other",
+        ] {
+            assert!(
+                BuiltinDisableSet::from_ids([invalid]).is_err(),
+                "selector {invalid:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn config_merge_keeps_disabled_builtins_from_both_layers() {
+        let base: Config = toml::from_str("[builtins]\ndisabled = [\"tool:bash\"]\n").unwrap();
+        let overlay: Config = toml::from_str("[builtins]\ndisabled = [\"tool:grep\"]\n").unwrap();
+        let merged = base.merged_with(&overlay);
+        let disabled = merged.disabled_builtins();
+        assert!(disabled.is_tool("bash"));
+        assert!(disabled.is_tool("grep"));
+        validate_builtin_policy(&merged).unwrap();
+    }
+}

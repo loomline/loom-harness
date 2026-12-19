@@ -1,21 +1,24 @@
-//! Manifest validation for materialized package trees.
+//! Static validation for package trees.
 //!
-//! Validates `manifest.toml`, the API version range, the entry file path and
-//! checksum, absence of symlinks in the package tree, and host capability
-//! support. All checks fail closed.
+//! Validates `manifest.toml`, host/API compatibility, the entry file path,
+//! checksum, Lua syntax, config schema, bundled resource paths, and
+//! subagent definition files without executing package code. All checks fail
+//! closed.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use loom_ext::{
-    CapabilityGrant, EXTENSION_API_VERSION, ExtensionManifest, HostCapabilities,
-    parse_manifest_toml,
+    CapabilityGrant, EXTENSION_API_VERSION, ExtensionManifest, HOST_VERSION, HostCapabilities,
+    parse_manifest_toml, validate_config_schema,
 };
+use serde_json::Value;
 
 use crate::error::{PackageResult, config_error, invalid_request, io_error, not_found};
 use crate::fsutil::sha256_file_hex;
 
-/// A package tree that passed manifest, entry, and capability validation.
+/// A package tree that passed manifest, entry, checksum, static resource, and
+/// capability validation.
 #[derive(Debug, Clone)]
 pub struct ValidatedPackage {
     pub manifest: ExtensionManifest,
@@ -56,23 +59,23 @@ pub(crate) fn validate_package(
         .map_err(|error| io_error("read manifest.toml", &manifest_path, error))?;
     let manifest = parse_manifest_toml(&source)?;
     manifest.check_api_version(EXTENSION_API_VERSION)?;
+    manifest.check_host_compatibility(HOST_VERSION)?;
     let entry_path = root.join(&manifest.entry);
-    let entry_meta = match fs::symlink_metadata(&entry_path) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(not_found(format!(
-                "package `{}` entry file `{}` not found",
-                manifest.name, manifest.entry
-            )));
-        }
-        Err(error) => return Err(io_error("inspect entry file", &entry_path, error)),
-    };
-    if entry_meta.file_type().is_symlink() || !entry_meta.is_file() {
-        return Err(invalid_request(format!(
-            "package `{}` entry `{}` must be a regular file",
-            manifest.name, manifest.entry
-        )));
-    }
+    require_regular_file(
+        root,
+        &entry_path,
+        "entry file",
+        &manifest.name,
+        &manifest.entry,
+    )?;
+    let entry_source = fs::read_to_string(&entry_path)
+        .map_err(|error| io_error("read entry file", &entry_path, error))?;
+    validate_lua_syntax(&entry_source).map_err(|error| {
+        config_error(format!(
+            "package `{}` entry `{}` has invalid Lua syntax: {}",
+            manifest.name, manifest.entry, error.message
+        ))
+    })?;
     if let Some(expected) = &manifest.sha256 {
         let expected = expected.to_ascii_lowercase();
         let actual = sha256_file_hex(&entry_path)?;
@@ -83,8 +86,199 @@ pub(crate) fn validate_package(
             )));
         }
     }
+    validate_config_schema_file(root, &manifest)?;
+    validate_declared_resources(root, &manifest)?;
     let grant = CapabilityGrant::from_manifest(&manifest, host)?;
     Ok(ValidatedPackage { manifest, grant })
+}
+
+fn validate_lua_syntax(source: &str) -> Result<(), loom_core::LoomError> {
+    let lua = mlua::Lua::new();
+    lua.load(source)
+        .set_name("package.lua")
+        .into_function()
+        .map(|_| ())
+        .map_err(|error| loom_core::LoomError::config(format!("invalid Lua syntax: {error}")))
+}
+
+fn validate_config_schema_file(root: &Path, manifest: &ExtensionManifest) -> PackageResult<()> {
+    let Some(relative) = &manifest.config_schema else {
+        return Ok(());
+    };
+    let path = root.join(relative);
+    require_regular_file(root, &path, "config schema", &manifest.name, relative)?;
+    let source =
+        fs::read_to_string(&path).map_err(|error| io_error("read config schema", &path, error))?;
+    let schema: Value = serde_json::from_str(&source).map_err(|error| {
+        config_error(format!(
+            "package `{}` config schema `{relative}` is not valid JSON: {error}",
+            manifest.name
+        ))
+    })?;
+    validate_config_schema(&schema).map_err(|error| {
+        config_error(format!(
+            "package `{}` config schema `{relative}` is invalid: {}",
+            manifest.name, error.message
+        ))
+    })
+}
+
+fn validate_declared_resources(root: &Path, manifest: &ExtensionManifest) -> PackageResult<()> {
+    for relative in &manifest.skills {
+        let path = root.join(relative);
+        let meta = symlink_metadata_checked(root, &path, "skill", &manifest.name, relative)?;
+        if meta.is_dir() {
+            let skill_file = path.join("SKILL.md");
+            require_regular_file(
+                root,
+                &skill_file,
+                "skill",
+                &manifest.name,
+                &format!("{relative}/SKILL.md"),
+            )?;
+        } else if meta.is_file() {
+            require_markdown(&path, "skill", &manifest.name, relative)?;
+        } else {
+            return Err(invalid_request(format!(
+                "package `{}` skill `{relative}` must be a directory or markdown file",
+                manifest.name
+            )));
+        }
+    }
+    for relative in &manifest.prompts {
+        let path = root.join(relative);
+        require_regular_file(root, &path, "prompt", &manifest.name, relative)?;
+        require_markdown(&path, "prompt", &manifest.name, relative)?;
+    }
+    for relative in &manifest.themes {
+        let path = root.join(relative);
+        require_regular_file(root, &path, "theme", &manifest.name, relative)?;
+        require_extension(&path, "theme", &manifest.name, relative, &["json", "toml"])?;
+    }
+    for relative in &manifest.subagents {
+        let path = root.join(relative);
+        require_regular_file(root, &path, "subagent definition", &manifest.name, relative)?;
+        validate_subagent_definition(&path, &manifest.name, relative)?;
+    }
+    Ok(())
+}
+
+fn validate_subagent_definition(path: &Path, package: &str, relative: &str) -> PackageResult<()> {
+    let source = fs::read_to_string(path)
+        .map_err(|error| io_error("read subagent definition", path, error))?;
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase());
+    match extension.as_deref() {
+        Some("json") => {
+            let value: Value = serde_json::from_str(&source).map_err(|error| {
+                config_error(format!(
+                    "package `{package}` subagent definition `{relative}` is not valid JSON: {error}"
+                ))
+            })?;
+            if !value.is_object() {
+                return Err(config_error(format!(
+                    "package `{package}` subagent definition `{relative}` must be a JSON object"
+                )));
+            }
+        }
+        Some("toml") => {
+            let value: toml::Value = toml::from_str(&source).map_err(|error| {
+                config_error(format!(
+                    "package `{package}` subagent definition `{relative}` is not valid TOML: {error}"
+                ))
+            })?;
+            if !value.is_table() {
+                return Err(config_error(format!(
+                    "package `{package}` subagent definition `{relative}` must be a TOML table"
+                )));
+            }
+        }
+        _ => {
+            return Err(config_error(format!(
+                "package `{package}` subagent definition `{relative}` must be a .json or .toml file"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn symlink_metadata_checked(
+    root: &Path,
+    path: &PathBuf,
+    kind: &str,
+    package: &str,
+    relative: &str,
+) -> PackageResult<fs::Metadata> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(not_found(format!(
+                "package `{package}` {kind} `{relative}` not found"
+            )));
+        }
+        Err(error) => return Err(io_error("inspect declared resource", path, error)),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(invalid_request(format!(
+            "package `{package}` {kind} `{relative}` must not be a symbolic link"
+        )));
+    }
+    let _ = root;
+    Ok(meta)
+}
+
+fn require_regular_file(
+    root: &Path,
+    path: &Path,
+    kind: &str,
+    package: &str,
+    relative: &str,
+) -> PackageResult<()> {
+    let meta = symlink_metadata_checked(root, &path.to_path_buf(), kind, package, relative)?;
+    if !meta.is_file() {
+        return Err(invalid_request(format!(
+            "package `{package}` {kind} `{relative}` must be a regular file"
+        )));
+    }
+    let canonical_root =
+        fs::canonicalize(root).map_err(|error| io_error("resolve package root", root, error))?;
+    let canonical = fs::canonicalize(path)
+        .map_err(|error| io_error("resolve declared resource", path, error))?;
+    if !canonical.starts_with(&canonical_root) {
+        return Err(invalid_request(format!(
+            "package `{package}` {kind} `{relative}` escapes the package directory"
+        )));
+    }
+    Ok(())
+}
+
+fn require_markdown(path: &Path, kind: &str, package: &str, relative: &str) -> PackageResult<()> {
+    require_extension(path, kind, package, relative, &["md"])
+}
+
+fn require_extension(
+    path: &Path,
+    kind: &str,
+    package: &str,
+    relative: &str,
+    allowed: &[&str],
+) -> PackageResult<()> {
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase());
+    if !extension
+        .as_deref()
+        .is_some_and(|extension| allowed.contains(&extension))
+    {
+        let expected = allowed.join(" or .");
+        return Err(invalid_request(format!(
+            "package `{package}` {kind} `{relative}` must be a .{expected} file"
+        )));
+    }
+    Ok(())
 }
 
 fn walk_package(root: &Path, directory: &Path) -> PackageResult<()> {
