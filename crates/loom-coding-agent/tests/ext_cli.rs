@@ -577,10 +577,22 @@ fn ext_cli_create_test_and_inspect_validate_statically() {
         "inspect and test agree"
     );
 
-    // Invalid Lua syntax fails statically without executing anything.
-    write_file(&dest.join("main.lua"), "function broken(\n");
-    let bad_lua = assert_exit(&env.run(&["test", &dest_arg]), 1);
-    assert!(bad_lua.contains("invalid Lua syntax"), "{bad_lua}");
+    // Invalid Lua syntax fails statically without executing anything when the
+    // Lua runtime validator is compiled in.
+    #[cfg(feature = "scripting")]
+    {
+        write_file(&dest.join("main.lua"), "function broken(\n");
+        let bad_lua = assert_exit(&env.run(&["test", &dest_arg]), 1);
+        assert!(bad_lua.contains("invalid Lua syntax"), "{bad_lua}");
+        let bad_inspect = assert_exit(&env.run(&["inspect", &dest_arg]), 1);
+        assert!(bad_inspect.contains("invalid Lua syntax"), "{bad_inspect}");
+        let bad_install = assert_exit(
+            &env.run(&["install", &format!("local:{}", dest.display())]),
+            1,
+        );
+        assert!(bad_install.contains("invalid Lua syntax"), "{bad_install}");
+        assert!(!env.config_dir.join("packages/demo-pkg").exists());
+    }
 
     // Invalid JSON config schema.
     write_static_package(&dest, |manifest| manifest);

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use loom_core::{ErrorKind, LoomError};
 use loom_packages::{
     Consent, InstallOptions, LinkOptions, LockedPackage, PackageError, PackageInspection,
-    PackageManager, PackageResult, PackageScope, inspect_package,
+    PackageManager, PackageResult, PackageScope, inspect_package_with_validator,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -540,7 +540,11 @@ fn format_inspection(inspection: &PackageInspection) -> String {
 }
 
 fn inspect_path(path: &Path, manager: &PackageManager) -> PackageResult<PackageInspection> {
-    inspect_package(path, &manager.config().host_capabilities)
+    inspect_package_with_validator(
+        path,
+        &manager.config().host_capabilities,
+        manager.validator(),
+    )
 }
 
 fn inspect_installed(

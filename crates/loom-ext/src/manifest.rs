@@ -69,6 +69,10 @@ pub struct ExtensionManifest {
     pub api_version: Option<String>,
     #[serde(default = "default_entry")]
     pub entry: String,
+    /// Entry runtime identifier (for example `lua`). Package management stays
+    /// language-agnostic and only forwards this to injected validators.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
     #[serde(default)]
     pub requires: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -107,6 +111,7 @@ struct RawManifest {
     version: Option<String>,
     api_version: Option<String>,
     entry: Option<String>,
+    runtime: Option<String>,
     #[serde(default)]
     requires: Vec<String>,
     sha256: Option<String>,
@@ -149,6 +154,7 @@ pub fn parse_manifest_toml(source: &str) -> Result<ExtensionManifest, LoomError>
         version,
         api_version: raw.api_version,
         entry: raw.entry.unwrap_or_else(default_entry),
+        runtime: raw.runtime,
         requires: raw.requires,
         sha256: raw.sha256,
         description: raw.description,
@@ -182,6 +188,9 @@ impl ExtensionManifest {
             return Err(manifest_error("field `entry` must not be empty"));
         }
         validate_relative_path("entry", &self.entry)?;
+        if let Some(runtime) = &self.runtime {
+            validate_identifier("runtime", runtime)?;
+        }
         CapabilitySet::from_tokens(self.requires.iter().map(String::as_str))
             .map_err(|error| manifest_error(format!("field `requires`: {}", error.message)))?;
         let mut seen_dependencies = HashSet::new();

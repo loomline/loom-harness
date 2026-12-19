@@ -1,12 +1,14 @@
 //! Static validation for package trees.
 //!
-//! Validates `manifest.toml`, host/API compatibility, the entry file path,
-//! checksum, Lua syntax, config schema, bundled resource paths, and
-//! subagent definition files without executing package code. All checks fail
-//! closed.
+//! Validates manifest shape, host/API compatibility, the entry file path,
+//! checksum, config schema, bundled resource paths, and subagent definition
+//! files without executing package code. Language-specific entry validation
+//! is delegated to an optionally injected [`PackageValidator`]. All checks
+//! fail closed.
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use loom_ext::{
     CapabilityGrant, EXTENSION_API_VERSION, ExtensionManifest, HOST_VERSION, HostCapabilities,
@@ -16,6 +18,22 @@ use serde_json::Value;
 
 use crate::error::{PackageResult, config_error, invalid_request, io_error, not_found};
 use crate::fsutil::sha256_file_hex;
+
+/// Optional host-supplied validation run after structural package checks.
+///
+/// `loom-packages` owns manifest shape, path, digest, capability, and consent
+/// policy and never interprets the entry runtime. Hosts that load a specific
+/// runtime (for example Lua in `loom-script`) inject a validator to reject
+/// invalid entry files; without one, only structural checks run.
+pub trait PackageValidator: Send + Sync {
+    fn validate(&self, manifest: &ExtensionManifest, package_dir: &Path) -> PackageResult<()>;
+}
+
+impl<T: PackageValidator + ?Sized> PackageValidator for Arc<T> {
+    fn validate(&self, manifest: &ExtensionManifest, package_dir: &Path) -> PackageResult<()> {
+        (**self).validate(manifest, package_dir)
+    }
+}
 
 /// A package tree that passed manifest, entry, checksum, static resource, and
 /// capability validation.
@@ -28,6 +46,7 @@ pub struct ValidatedPackage {
 pub(crate) fn validate_package(
     root: &Path,
     host: &HostCapabilities,
+    validator: Option<&dyn PackageValidator>,
 ) -> PackageResult<ValidatedPackage> {
     let root_meta = fs::symlink_metadata(root)
         .map_err(|error| io_error("inspect package root", root, error))?;
@@ -68,14 +87,9 @@ pub(crate) fn validate_package(
         &manifest.name,
         &manifest.entry,
     )?;
-    let entry_source = fs::read_to_string(&entry_path)
-        .map_err(|error| io_error("read entry file", &entry_path, error))?;
-    validate_lua_syntax(&entry_source).map_err(|error| {
-        config_error(format!(
-            "package `{}` entry `{}` has invalid Lua syntax: {}",
-            manifest.name, manifest.entry, error.message
-        ))
-    })?;
+    if let Some(validator) = validator {
+        validator.validate(&manifest, root)?;
+    }
     if let Some(expected) = &manifest.sha256 {
         let expected = expected.to_ascii_lowercase();
         let actual = sha256_file_hex(&entry_path)?;
@@ -90,15 +104,6 @@ pub(crate) fn validate_package(
     validate_declared_resources(root, &manifest)?;
     let grant = CapabilityGrant::from_manifest(&manifest, host)?;
     Ok(ValidatedPackage { manifest, grant })
-}
-
-fn validate_lua_syntax(source: &str) -> Result<(), loom_core::LoomError> {
-    let lua = mlua::Lua::new();
-    lua.load(source)
-        .set_name("package.lua")
-        .into_function()
-        .map(|_| ())
-        .map_err(|error| loom_core::LoomError::config(format!("invalid Lua syntax: {error}")))
 }
 
 fn validate_config_schema_file(root: &Path, manifest: &ExtensionManifest) -> PackageResult<()> {

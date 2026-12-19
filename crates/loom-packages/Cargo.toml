@@ -15,7 +15,6 @@ tar = "0.4"
 ring = "0.17"
 semver = "1"
 toml = "0.8"
-mlua = { version = "0.10", features = ["lua54", "vendored", "async", "serialize"] }
 
 [dev-dependencies]
 tempfile = "3"

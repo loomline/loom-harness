@@ -450,6 +450,7 @@ fn loose_script(
         version: "0.0.0".to_string(),
         api_version: Some(EXTENSION_API_VERSION.to_string()),
         entry: file_name.to_string(),
+        runtime: Some("lua".to_string()),
         requires: host_capabilities.tokens().as_slice().to_vec(),
         sha256: None,
         description: None,

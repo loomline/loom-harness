@@ -20,6 +20,7 @@ pub fn manifest_with_requires(name: &str, requires: &[&str]) -> ExtensionManifes
         version: "1.0.0".to_string(),
         api_version: None,
         entry: DEFAULT_ENTRY.to_string(),
+        runtime: None,
         requires: requires.iter().map(|token| token.to_string()).collect(),
         sha256: None,
         description: None,

@@ -260,7 +260,7 @@ pub use loom_ext::{
 };
 pub use loom_subagent::SubagentDefinition;
 pub use set::{ExtensionSet, ScopedExtensionSet};
-pub use syntax::{validate_lua_file, validate_lua_syntax};
+pub use syntax::{LuaPackageValidator, validate_lua_file, validate_lua_syntax};
 
 /// Extension API version implemented by this runtime (matches
 /// `loom_ext::EXTENSION_API_VERSION`).

@@ -672,7 +672,10 @@ pub(crate) fn build_package_manager(
     if let Some(locator) = &config.packages.registry {
         package_config = package_config.with_registry(parse_registry_locator(locator)?);
     }
-    Ok(PackageManager::new(package_config))
+    let manager = PackageManager::new(package_config);
+    #[cfg(feature = "scripting")]
+    let manager = manager.with_validator(loom_script::LuaPackageValidator::new());
+    Ok(manager)
 }
 
 /// Host-capability resources matching extension loading: disk resources plus

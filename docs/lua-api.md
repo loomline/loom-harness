@@ -16,9 +16,10 @@ exact field shapes.
   extension directories (or `ExtensionOptions::package_dirs`). Loose top-level
   `*.lua` files are user-trusted single-file extensions.
 - `manifest.toml` declares `name`, `version`, optional `api_version` (host API
-  version is `1`), `entry` (default `main.lua`), and `requires` capability
-  tokens. Any unsupported requirement fails closed and records a load error
-  instead of loading the package.
+  version is `1`), `entry` (default `main.lua`), optional `runtime` (defaults
+  to `lua`; other runtimes skip Lua entry syntax validation), and `requires`
+  capability tokens. Any unsupported requirement fails closed and records a
+  load error instead of loading the package.
 - Reload builds a complete new generation. Calls and registrations made by an
   older generation fail with `stale extension generation`; old handles stay
   usable only for their generation's in-flight work.

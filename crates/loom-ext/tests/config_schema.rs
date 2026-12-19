@@ -40,6 +40,7 @@ config_schema = "config.schema.json"
         version: "1.0.0".to_string(),
         api_version: None,
         entry: "main.lua".to_string(),
+        runtime: None,
         requires: Vec::new(),
         sha256: None,
         description: None,

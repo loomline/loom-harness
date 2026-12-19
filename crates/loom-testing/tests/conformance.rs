@@ -43,6 +43,7 @@ fn manifest(name: &str) -> ExtensionManifest {
         version: "1.0.0".to_string(),
         api_version: None,
         entry: loom_ext::DEFAULT_ENTRY.to_string(),
+        runtime: None,
         requires: STANDARD_CAPABILITIES
             .iter()
             .map(|token| token.to_string())

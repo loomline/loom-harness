@@ -19,7 +19,7 @@ use crate::error::{
 };
 use crate::fsutil::{StagingDir, remove_path, remove_path_best_effort, unique_sibling};
 use crate::lockfile::{LockedPackage, Lockfile, PackageGeneration, order_dependency_graph};
-use crate::package::validate_package;
+use crate::package::{PackageValidator, validate_package};
 use crate::policy::{
     Consent, added_capabilities, check_consent, ensure_scope_trusted, granted_capabilities,
 };
@@ -171,6 +171,7 @@ fn installed_previous_package(
     root: &Path,
     name: &str,
     host: &HostCapabilities,
+    validator: Option<&dyn PackageValidator>,
 ) -> Option<LockedPackage> {
     let name_dir = root.join(name);
     let meta = fs::symlink_metadata(&name_dir).ok()?;
@@ -197,7 +198,7 @@ fn installed_previous_package(
     }
     let version = best.map(|(_, version)| version).or(fallback)?;
     let installed_dir = name_dir.join(&version);
-    let capabilities = validate_package(&installed_dir, host)
+    let capabilities = validate_package(&installed_dir, host, validator)
         .map(|existing| granted_capabilities(&existing.grant))
         .unwrap_or_default();
     let digest = package_tree_digest(&installed_dir).ok();
@@ -227,16 +228,17 @@ pub(crate) fn installed_consent_baseline(
     name: &str,
     locked_entry: &Option<LockedPackage>,
     host: &HostCapabilities,
+    validator: Option<&dyn PackageValidator>,
 ) -> Option<Vec<String>> {
     match locked_entry {
         Some(entry) => {
             let installed_dir = entry.effective_dir(root);
-            let capabilities = validate_package(&installed_dir, host)
+            let capabilities = validate_package(&installed_dir, host, validator)
                 .map(|existing| granted_capabilities(&existing.grant))
                 .unwrap_or_default();
             Some(capabilities)
         }
-        None => installed_previous_package(root, name, host).map(|pkg| pkg.capabilities),
+        None => installed_previous_package(root, name, host, validator).map(|pkg| pkg.capabilities),
     }
 }
 
@@ -267,6 +269,7 @@ struct RegistryReference {
 pub struct PackageManager {
     pub(crate) config: PackageConfig,
     cached_registry: Mutex<Option<RegistryIndex>>,
+    validator: Option<Arc<dyn PackageValidator>>,
 }
 
 impl PackageManager {
@@ -274,7 +277,19 @@ impl PackageManager {
         Self {
             config,
             cached_registry: Mutex::new(None),
+            validator: None,
         }
+    }
+
+    /// Installs an optional runtime package validator used on install, update,
+    /// inspect, and link validation. Without one, only structural checks run.
+    pub fn with_validator<V: PackageValidator + 'static>(mut self, validator: V) -> Self {
+        self.validator = Some(Arc::new(validator));
+        self
+    }
+
+    pub fn validator(&self) -> Option<&dyn PackageValidator> {
+        self.validator.as_deref()
     }
 
     pub fn config(&self) -> &PackageConfig {
@@ -640,7 +655,11 @@ impl PackageManager {
             target.archive_sha256.as_deref(),
         )
         .await?;
-        let validated = validate_package(staging.path(), &self.config.host_capabilities)?;
+        let validated = validate_package(
+            staging.path(),
+            &self.config.host_capabilities,
+            self.validator(),
+        )?;
         let manifest = validated.manifest;
         if let Some(expected_name) = &target.expected_name
             && expected_name != &manifest.name
@@ -677,6 +696,7 @@ impl PackageManager {
             &manifest.name,
             &locked_entry,
             &self.config.host_capabilities,
+            self.validator(),
         );
         Ok(PreparedInstall {
             name: manifest.name,
@@ -721,6 +741,7 @@ impl PackageManager {
                     &item.name,
                     &locked_entry,
                     &self.config.host_capabilities,
+                    self.validator(),
                 );
                 check_consent(baseline.as_deref(), &item.capabilities, consent)?;
             }
@@ -741,7 +762,12 @@ impl PackageManager {
                         staging,
                     } = item;
                     let fresh_previous = lockfile.get(&name).cloned().or_else(|| {
-                        installed_previous_package(&root, &name, &self.config.host_capabilities)
+                        installed_previous_package(
+                            &root,
+                            &name,
+                            &self.config.host_capabilities,
+                            self.validator(),
+                        )
                     });
                     let previous_generation = match &fresh_previous {
                         Some(previous) if previous.version != version => {

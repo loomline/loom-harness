@@ -6,6 +6,8 @@
 use std::path::Path;
 
 use loom_core::LoomError;
+use loom_ext::ExtensionManifest;
+use loom_packages::{PackageError, PackageResult, PackageValidator};
 
 /// Compiles `source` as a Lua chunk and discards the compiled function.
 /// Runtime errors and side effects never execute; only syntax errors fail.
@@ -28,6 +30,46 @@ pub fn validate_lua_file(path: &Path) -> Result<(), LoomError> {
     })?;
     validate_lua_syntax(&source)
         .map_err(|error| LoomError::config(format!("{} in `{}`", error.message, path.display())))
+}
+
+/// Package-tree validator for Lua packages.
+///
+/// `loom-packages` stays runtime-agnostic and calls this injected validator on
+/// install, update, inspect, and link. Packages declaring another `runtime`
+/// are skipped; packages with no `runtime` field are treated as Lua to keep
+/// existing manifests validating.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LuaPackageValidator;
+
+impl LuaPackageValidator {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl PackageValidator for LuaPackageValidator {
+    fn validate(&self, manifest: &ExtensionManifest, package_dir: &Path) -> PackageResult<()> {
+        if manifest
+            .runtime
+            .as_deref()
+            .is_some_and(|runtime| runtime != "lua")
+        {
+            return Ok(());
+        }
+        let entry_path = package_dir.join(&manifest.entry);
+        let source = std::fs::read_to_string(&entry_path).map_err(|error| {
+            PackageError::Loom(LoomError::config(format!(
+                "package `{}` entry `{}` could not be read: {error}",
+                manifest.name, manifest.entry
+            )))
+        })?;
+        validate_lua_syntax(&source).map_err(|error| {
+            PackageError::Loom(LoomError::config(format!(
+                "package `{}` entry `{}` has invalid Lua syntax: {}",
+                manifest.name, manifest.entry, error.message
+            )))
+        })
+    }
 }
 
 #[cfg(test)]

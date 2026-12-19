@@ -337,6 +337,7 @@ fn builtin_manifest(name: &str, capabilities: &[&str]) -> ExtensionManifest {
         version: env!("CARGO_PKG_VERSION").to_string(),
         api_version: Some(loom_ext::EXTENSION_API_VERSION.to_string()),
         entry: loom_ext::DEFAULT_ENTRY.to_string(),
+        runtime: None,
         requires: capabilities
             .iter()
             .map(|token| (*token).to_string())

@@ -328,7 +328,8 @@ frontends.
   foreground child reports reach a busy parent only at its next turn boundary.
 - Runtime extensions are defined by `loom-ext`: `manifest.toml` with `name`,
   `version`, optional `api_version` range, `entry` (default `main.lua`),
-  `requires`, `sha256`, `description`, `skills`, `prompts`, and optional
+  optional `runtime` (for example `lua`), `requires`, `sha256`, `description`,
+  `skills`, `prompts`, and optional
   `config_schema` (JSON Schema draft 2020-12);
   `EXTENSION_API_VERSION = 1`. Capability tokens are `session:write`,
   `session:read`, `state:write`, `turn:request`, `model:call`,
@@ -1015,7 +1016,10 @@ frontends.
   summarizer, auth stores, config dir, clock, model catalog, resource loader,
   and event sink.
 - Packaging and embedding: package manifests validate statically (including
-  config schema, resources, subagent files, Lua syntax without execution);
+  config schema, resources, and subagent files) and `loom-packages` stays
+  language-agnostic by delegating entry validation to an optional injected
+  `PackageValidator` (`loom-script::LuaPackageValidator` checks Lua entry syntax
+  without execution when `runtime` is absent or `lua`);
   lockfiles pin deterministic tree digests and declarative dependencies, retain
   previous generations for rollback, support developer-mode local links, and
   treat provenance/attestations as digest-bound metadata only (never granting

@@ -55,7 +55,7 @@ impl PackageManager {
                 "linked local packages require developer mode (`LinkOptions { developer_mode: true }`)",
             ));
         }
-        let validated = validate_package(path, &self.config.host_capabilities)?;
+        let validated = validate_package(path, &self.config.host_capabilities, self.validator())?;
         let canonical = fs::canonicalize(path)
             .map_err(|error| io_error("resolve local package path", path, error))?;
         let canonical_str = canonical
@@ -97,6 +97,7 @@ impl PackageManager {
                 &entry.name,
                 &existing,
                 &self.config.host_capabilities,
+                self.validator(),
             );
             check_consent(baseline.as_deref(), &entry.capabilities, consent)?;
             let mut projected = lockfile.clone();

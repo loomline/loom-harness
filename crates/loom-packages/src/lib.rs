@@ -48,11 +48,11 @@ mod source;
 
 pub use digest::package_tree_digest;
 pub use error::{PackageError, PackageResult};
-pub use inspect::{PackageInspection, inspect_package};
+pub use inspect::{PackageInspection, inspect_package, inspect_package_with_validator};
 pub use link::LinkOptions;
 pub use lockfile::{LOCKFILE_VERSION, LockedPackage, Lockfile, PackageGeneration};
 pub use manager::{InstallOptions, PackageConfig, PackageManager};
-pub use package::ValidatedPackage;
+pub use package::{PackageValidator, ValidatedPackage};
 pub use policy::{Consent, check_consent, ensure_scope_trusted, granted_capabilities};
 pub use provenance::{
     Attestation, DetachedSignature, MAX_ATTESTATION_STATEMENT_BYTES, MAX_SIGNATURE_BYTES,

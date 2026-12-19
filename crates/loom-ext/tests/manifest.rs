@@ -274,6 +274,7 @@ fn check_api_version_defaults_and_failures() {
         version: "1.0.0".to_string(),
         api_version: None,
         entry: DEFAULT_ENTRY.to_string(),
+        runtime: None,
         requires: Vec::new(),
         sha256: None,
         description: None,
