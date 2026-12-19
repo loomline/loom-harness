@@ -74,6 +74,27 @@ pub fn write_package_with(
     fs::write(&entry_path, entry_content).unwrap();
 }
 
+/// Writes a valid package tree with declarative package dependencies.
+pub fn write_package_with_dependencies(
+    dir: &Path,
+    name: &str,
+    version: &str,
+    requires: &[&str],
+    depends_on: &[&str],
+) {
+    write_package(dir, name, version, requires);
+    if !depends_on.is_empty() {
+        let manifest_path = dir.join("manifest.toml");
+        let mut manifest = fs::read_to_string(&manifest_path).unwrap();
+        let items: Vec<String> = depends_on
+            .iter()
+            .map(|name| format!("\"{name}\""))
+            .collect();
+        manifest.push_str(&format!("depends_on = [{}]\n", items.join(", ")));
+        fs::write(manifest_path, manifest).unwrap();
+    }
+}
+
 pub fn local_spec(dir: &Path) -> String {
     format!("local:{}", dir.display())
 }

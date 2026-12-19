@@ -98,7 +98,7 @@ async fn update_adding_capability_requires_consent_and_succeeds_with_it() {
         vec!["session:write", "tool:register"]
     );
     assert!(package_dir(&temp, "demo", "1.1.0").is_dir());
-    assert!(!package_dir(&temp, "demo", "1.0.0").exists());
+    assert!(package_dir(&temp, "demo", "1.0.0").is_dir());
     let lock = fs::read_to_string(temp.path().join("config/packages.lock")).unwrap();
     assert!(lock.contains("\"1.1.0\""));
     assert!(lock.contains("session:write"));
@@ -137,7 +137,7 @@ async fn update_without_new_capabilities_succeeds_without_consent() {
     assert_eq!(updated.len(), 1);
     assert_eq!(updated[0].version, "1.1.0");
     assert!(package_dir(&temp, "demo", "1.1.0").is_dir());
-    assert!(!package_dir(&temp, "demo", "1.0.0").exists());
+    assert!(package_dir(&temp, "demo", "1.0.0").is_dir());
 
     // Removing a capability also needs no consent and shrinks the grant.
     write_package(&source, "demo", "1.2.0", &["tool:register"]);
@@ -147,7 +147,8 @@ async fn update_without_new_capabilities_succeeds_without_consent() {
         .unwrap();
     assert_eq!(updated[0].capabilities, vec!["tool:register"]);
     assert!(package_dir(&temp, "demo", "1.2.0").is_dir());
-    assert!(!package_dir(&temp, "demo", "1.1.0").exists());
+    assert!(package_dir(&temp, "demo", "1.1.0").is_dir());
+    assert!(!package_dir(&temp, "demo", "1.0.0").exists());
 }
 
 #[tokio::test]
@@ -217,7 +218,7 @@ async fn install_over_existing_lock_entry_requires_consent_for_added_caps() {
         vec!["command:register", "session:write", "tool:register"]
     );
     assert!(package_dir(&temp, "demo", "2.0.0").is_dir());
-    assert!(!package_dir(&temp, "demo", "1.0.0").exists());
+    assert!(package_dir(&temp, "demo", "1.0.0").is_dir());
     assert_eq!(manager.list().unwrap().len(), 1);
 }
 
@@ -457,7 +458,7 @@ async fn multi_package_update_is_atomic_and_consents_to_the_union() {
     assert_eq!(updated[1].version, "1.1.0");
     for name in ["alpha", "beta"] {
         assert!(package_dir(&temp, name, "1.1.0").is_dir());
-        assert!(!package_dir(&temp, name, "1.0.0").exists());
+        assert!(package_dir(&temp, name, "1.0.0").is_dir());
     }
 }
 
@@ -620,7 +621,7 @@ async fn install_over_older_directory_without_lockfile_requires_consent() {
     assert_eq!(locked.version, "2.0.0");
     assert!(package_dir(&temp, "demo", "2.0.0").is_dir());
     assert!(
-        !older.exists(),
-        "the superseded version directory must be removed"
+        older.exists(),
+        "the superseded version directory is kept for rollback"
     );
 }

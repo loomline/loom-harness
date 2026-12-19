@@ -149,7 +149,7 @@ async fn registry_http_search_resolve_install_and_update() {
             .join("config/packages/remote/1.1.0/manifest.toml")
             .is_file()
     );
-    assert!(!temp.path().join("config/packages/remote/1.0.0").exists());
+    assert!(temp.path().join("config/packages/remote/1.0.0").is_dir());
 
     // Bare name without a version resolves the highest version on a fresh
     // install.

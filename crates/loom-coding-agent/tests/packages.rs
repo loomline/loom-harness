@@ -655,6 +655,12 @@ fn lockfile_pins_active_installed_package_version() {
         resolved: Default::default(),
         capabilities: Vec::new(),
         installed_path: None,
+        digest: None,
+        dependencies: Vec::new(),
+        linked: false,
+        local_path: None,
+        provenance: None,
+        previous: None,
     });
     lockfile
         .save(&workspace.join(".loom/packages.lock"))

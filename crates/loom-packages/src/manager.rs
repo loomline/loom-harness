@@ -5,7 +5,7 @@
 //! into `<root>/<name>/<version>` atomically after validation, trust checks,
 //! host capability checks, and update-consent checks have all passed.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -13,11 +13,12 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use loom_ext::HostCapabilities;
 use semver::Version;
 
+use crate::digest::package_tree_digest;
 use crate::error::{
     PackageError, PackageResult, config_error, invalid_request, io_error, not_found,
 };
 use crate::fsutil::{StagingDir, remove_path, remove_path_best_effort, unique_sibling};
-use crate::lockfile::{LockedPackage, Lockfile};
+use crate::lockfile::{LockedPackage, Lockfile, PackageGeneration, order_dependency_graph};
 use crate::package::validate_package;
 use crate::policy::{
     Consent, added_capabilities, check_consent, ensure_scope_trusted, granted_capabilities,
@@ -155,6 +156,8 @@ struct PreparedInstall {
     version: String,
     materialized: MaterializedSource,
     capabilities: Vec<String>,
+    dependencies: Vec<String>,
+    digest: String,
     /// Previously granted capabilities used for consent, derived from the
     /// installed package manifest rather than the editable lockfile.
     consent_baseline: Option<Vec<String>>,
@@ -197,13 +200,20 @@ fn installed_previous_package(
     let capabilities = validate_package(&installed_dir, host)
         .map(|existing| granted_capabilities(&existing.grant))
         .unwrap_or_default();
+    let digest = package_tree_digest(&installed_dir).ok();
     Some(LockedPackage {
         name: name.to_string(),
-        version,
-        source: String::new(),
+        version: version.clone(),
+        source: format!("local:{}", installed_dir.display()),
         resolved: crate::source::ResolvedSource::default(),
         capabilities,
-        installed_path: None,
+        installed_path: Some(format!("{name}/{version}")),
+        digest,
+        dependencies: Vec::new(),
+        linked: false,
+        local_path: None,
+        provenance: None,
+        previous: None,
     })
 }
 
@@ -212,7 +222,7 @@ fn installed_previous_package(
 /// when an entry exists, re-validate the installed package at its recorded
 /// version (unreadable or missing installs fail closed to an empty grant).
 /// Without a lockfile entry, fall back to the previously installed directory.
-fn installed_consent_baseline(
+pub(crate) fn installed_consent_baseline(
     root: &Path,
     name: &str,
     locked_entry: &Option<LockedPackage>,
@@ -220,7 +230,7 @@ fn installed_consent_baseline(
 ) -> Option<Vec<String>> {
     match locked_entry {
         Some(entry) => {
-            let installed_dir = entry.installed_dir(root);
+            let installed_dir = entry.effective_dir(root);
             let capabilities = validate_package(&installed_dir, host)
                 .map(|existing| granted_capabilities(&existing.grant))
                 .unwrap_or_default();
@@ -235,7 +245,7 @@ fn installed_consent_baseline(
 /// must not interleave with another operation on the same lockfile.
 static SCOPE_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
 
-fn with_scope_lock<T>(lockfile_path: &Path, f: impl FnOnce() -> T) -> T {
+pub(crate) fn with_scope_lock<T>(lockfile_path: &Path, f: impl FnOnce() -> T) -> T {
     let key = crate::fsutil::absolute_path(lockfile_path);
     let lock = SCOPE_LOCKS
         .get_or_init(|| Mutex::new(HashMap::new()))
@@ -255,7 +265,7 @@ struct RegistryReference {
 
 /// Library entry point for managing extension packages.
 pub struct PackageManager {
-    config: PackageConfig,
+    pub(crate) config: PackageConfig,
     cached_registry: Mutex<Option<RegistryIndex>>,
 }
 
@@ -298,7 +308,7 @@ impl PackageManager {
         Ok(lockfile
             .packages()
             .iter()
-            .map(|package| package.installed_dir(&root))
+            .map(|package| package.effective_dir(&root))
             .collect())
     }
 
@@ -363,24 +373,28 @@ impl PackageManager {
         let lockfile_path = self.lockfile_path(scope).to_path_buf();
         with_scope_lock(&lockfile_path, || {
             let mut lockfile = Lockfile::load(&lockfile_path)?;
-            if lockfile.get(name).is_none() {
-                return Err(not_found(format!(
+            let entry = lockfile.get(name).cloned().ok_or_else(|| {
+                not_found(format!(
                     "package `{name}` is not installed in the {} scope",
                     scope.as_str()
-                )));
-            }
+                ))
+            })?;
             let name_dir = root.join(name);
-            let backup = match fs::symlink_metadata(&name_dir) {
-                Ok(_) => {
-                    let backup_path = unique_sibling(&root, "backup")?;
-                    fs::rename(&name_dir, &backup_path).map_err(|error| {
-                        io_error("move package directory aside", &name_dir, error)
-                    })?;
-                    Some(backup_path)
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => {
-                    return Err(io_error("inspect package directory", &name_dir, error));
+            let backup = if entry.linked {
+                None
+            } else {
+                match fs::symlink_metadata(&name_dir) {
+                    Ok(_) => {
+                        let backup_path = unique_sibling(&root, "backup")?;
+                        fs::rename(&name_dir, &backup_path).map_err(|error| {
+                            io_error("move package directory aside", &name_dir, error)
+                        })?;
+                        Some(backup_path)
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => {
+                        return Err(io_error("inspect package directory", &name_dir, error));
+                    }
                 }
             };
             let removed = lockfile.remove(name).expect("lockfile entry checked above");
@@ -422,6 +436,15 @@ impl PackageManager {
             })?],
             None => lockfile.packages().to_vec(),
         };
+        for entry in &targets {
+            if entry.linked {
+                return Err(config_error(format!(
+                    "package `{}` is linked from `{}`; unlink it before updating",
+                    entry.name,
+                    entry.local_path.as_deref().unwrap_or("")
+                )));
+            }
+        }
         let mut prepared = Vec::with_capacity(targets.len());
         for entry in targets {
             let target = self.update_target(&entry).await?;
@@ -442,18 +465,18 @@ impl PackageManager {
         self.commit_prepared(scope, prepared, consent)
     }
 
-    fn ensure_scope(&self, scope: PackageScope) -> PackageResult<()> {
+    pub(crate) fn ensure_scope(&self, scope: PackageScope) -> PackageResult<()> {
         ensure_scope_trusted(scope, self.config.project_trusted)
     }
 
-    fn root_path(&self, scope: PackageScope) -> &Path {
+    pub(crate) fn root_path(&self, scope: PackageScope) -> &Path {
         match scope {
             PackageScope::User => &self.config.user_root,
             PackageScope::Project => &self.config.project_root,
         }
     }
 
-    fn lockfile_path(&self, scope: PackageScope) -> &Path {
+    pub(crate) fn lockfile_path(&self, scope: PackageScope) -> &Path {
         match scope {
             PackageScope::User => &self.config.user_lockfile,
             PackageScope::Project => &self.config.project_lockfile,
@@ -637,6 +660,18 @@ impl PackageManager {
         }
         let capabilities = granted_capabilities(&validated.grant);
         let locked_entry = lockfile.get(&manifest.name).cloned();
+        if let Some(existing) = &locked_entry
+            && existing.linked
+        {
+            return Err(config_error(format!(
+                "package `{}` is linked from `{}`; unlink it before installing or updating",
+                existing.name,
+                existing.local_path.as_deref().unwrap_or("")
+            )));
+        }
+        let dependencies = normalized_dependencies(&manifest.depends_on);
+        self.validate_pending_dependencies(scope, &manifest.name, &dependencies)?;
+        let digest = package_tree_digest(staging.path())?;
         let consent_baseline = installed_consent_baseline(
             &root,
             &manifest.name,
@@ -648,6 +683,8 @@ impl PackageManager {
             version: manifest.version,
             materialized,
             capabilities,
+            dependencies,
+            digest,
             consent_baseline,
             staging,
         })
@@ -670,6 +707,15 @@ impl PackageManager {
             let mut lockfile = Lockfile::load(&lockfile_path)?;
             for item in &prepared {
                 let locked_entry = lockfile.get(&item.name).cloned();
+                if let Some(existing) = &locked_entry
+                    && existing.linked
+                {
+                    return Err(config_error(format!(
+                        "package `{}` is linked from `{}`; unlink it before installing or updating",
+                        existing.name,
+                        existing.local_path.as_deref().unwrap_or("")
+                    )));
+                }
                 let baseline = installed_consent_baseline(
                     &root,
                     &item.name,
@@ -680,7 +726,7 @@ impl PackageManager {
             }
             let mut undo: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
             let mut created_dirs: Vec<PathBuf> = Vec::new();
-            let mut old_versions: Vec<PathBuf> = Vec::new();
+            let mut stale_dirs: Vec<PathBuf> = Vec::new();
             let result = (|| -> PackageResult<Vec<LockedPackage>> {
                 let mut committed = Vec::with_capacity(prepared.len());
                 for item in prepared {
@@ -689,12 +735,21 @@ impl PackageManager {
                         version,
                         materialized,
                         capabilities,
+                        dependencies,
+                        digest,
                         consent_baseline: _,
                         staging,
                     } = item;
                     let fresh_previous = lockfile.get(&name).cloned().or_else(|| {
                         installed_previous_package(&root, &name, &self.config.host_capabilities)
                     });
+                    let previous_generation = match &fresh_previous {
+                        Some(previous) if previous.version != version => {
+                            Some(Box::new(PackageGeneration::from_locked(previous)))
+                        }
+                        Some(previous) => previous.previous.clone(),
+                        None => None,
+                    };
                     let name_dir = root.join(&name);
                     match fs::symlink_metadata(&name_dir) {
                         Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
@@ -734,6 +789,12 @@ impl PackageManager {
                         return Err(io_error("install package version", &target_dir, error));
                     }
                     undo.push((target_dir.clone(), backup));
+                    let installed_digest = package_tree_digest(&target_dir)?;
+                    if installed_digest != digest {
+                        return Err(config_error(format!(
+                            "installed digest mismatch for package `{name}`: expected {digest}, got {installed_digest}"
+                        )));
+                    }
                     let locked = LockedPackage {
                         name: name.clone(),
                         version: version.clone(),
@@ -741,18 +802,28 @@ impl PackageManager {
                         resolved: materialized.resolved,
                         capabilities,
                         installed_path: Some(format!("{name}/{version}")),
+                        digest: Some(digest),
+                        dependencies,
+                        linked: false,
+                        local_path: None,
+                        provenance: None,
+                        previous: previous_generation,
                     };
                     lockfile.upsert(locked.clone());
                     committed.push(locked);
-                    if let Some(previous) = fresh_previous
+                    if let Some(previous) = &fresh_previous
                         && previous.version != version
+                        && let Some(old_previous) = &previous.previous
                     {
-                        let old_dir = root.join(&previous.name).join(&previous.version);
-                        if old_dir != target_dir {
-                            old_versions.push(old_dir);
+                        let stale = old_previous.installed_dir(&root, &previous.name);
+                        if stale != target_dir
+                            && stale != root.join(&previous.name).join(&previous.version)
+                        {
+                            stale_dirs.push(stale);
                         }
                     }
                 }
+                self.validate_dependencies_across_scopes(scope, &lockfile)?;
                 lockfile.save(&lockfile_path)?;
                 Ok(committed)
             })();
@@ -763,8 +834,8 @@ impl PackageManager {
                             remove_path_best_effort(backup_path);
                         }
                     }
-                    for old_dir in old_versions {
-                        remove_path_best_effort(&old_dir);
+                    for stale_dir in stale_dirs {
+                        remove_path_best_effort(&stale_dir);
                     }
                     Ok(committed)
                 }
@@ -783,6 +854,70 @@ impl PackageManager {
             }
         })
     }
+
+    /// Checks that `dependencies` are available in the combined user/project
+    /// lockfiles and keep the combined dependency graph acyclic, overlaying
+    /// the package being prepared.
+    pub(crate) fn validate_pending_dependencies(
+        &self,
+        scope: PackageScope,
+        package: &str,
+        dependencies: &[String],
+    ) -> PackageResult<()> {
+        let mut edges = self.combined_dependency_edges(scope, None)?;
+        edges.insert(package.to_string(), dependencies.to_vec());
+        order_dependency_graph(&edges, true).map(|_| ())
+    }
+
+    /// Checks all entries in `scope_lockfile` against the combined
+    /// user/project lockfiles: declared dependencies must exist and the
+    /// combined dependency graph must be acyclic.
+    pub(crate) fn validate_dependencies_across_scopes(
+        &self,
+        scope: PackageScope,
+        scope_lockfile: &Lockfile,
+    ) -> PackageResult<()> {
+        let edges = self.combined_dependency_edges(scope, Some(scope_lockfile))?;
+        order_dependency_graph(&edges, true).map(|_| ())
+    }
+
+    fn combined_dependency_edges(
+        &self,
+        scope: PackageScope,
+        scope_lockfile: Option<&Lockfile>,
+    ) -> PackageResult<BTreeMap<String, Vec<String>>> {
+        let mut edges = BTreeMap::new();
+        match scope {
+            PackageScope::Project => {
+                for package in Lockfile::load(&self.config.user_lockfile)?.packages() {
+                    edges.insert(package.name.clone(), package.dependencies.clone());
+                }
+            }
+            PackageScope::User if self.config.project_trusted => {
+                for package in Lockfile::load(&self.config.project_lockfile)?.packages() {
+                    edges.insert(package.name.clone(), package.dependencies.clone());
+                }
+            }
+            PackageScope::User => {}
+        }
+        if let Some(lockfile) = scope_lockfile {
+            for package in lockfile.packages() {
+                edges.insert(package.name.clone(), package.dependencies.clone());
+            }
+        } else {
+            for package in Lockfile::load(self.lockfile_path(scope))?.packages() {
+                edges.insert(package.name.clone(), package.dependencies.clone());
+            }
+        }
+        Ok(edges)
+    }
+}
+
+fn normalized_dependencies(dependencies: &[String]) -> Vec<String> {
+    let mut normalized: Vec<String> = dependencies.to_vec();
+    normalized.sort();
+    normalized.dedup();
+    normalized
 }
 
 /// Bare names are registry references even when a directory with that name

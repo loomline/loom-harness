@@ -1,18 +1,21 @@
 //! Per-scope package lockfile.
 //!
 //! Format: pretty-printed JSON with a fixed schema version, packages sorted by
-//! name, and capability lists sorted so the file is deterministic regardless
-//! of install order. Writes go through a sibling temp file plus rename so a
-//! failed write never corrupts an existing lockfile.
+//! name, and capability/dependency lists sorted so the file is deterministic
+//! regardless of install order. Writes go through a sibling temp file plus
+//! rename so a failed write never corrupts an existing lockfile.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use loom_ext::validate_capability_token;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{PackageResult, config_error, io_error, prefix_error};
+use crate::digest::{package_tree_digest, validate_digest_format};
+use crate::error::{PackageError, PackageResult, config_error, io_error, prefix_error};
 use crate::fsutil::write_atomic;
+use crate::provenance::{PackageProvenance, validate_provenance};
 use crate::source::ResolvedSource;
 
 /// Schema version written by this crate.
@@ -34,6 +37,68 @@ pub struct LockedPackage {
     /// Install path relative to the scope root (`<name>/<version>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_path: Option<String>,
+    /// Content digest of the installed package tree (`sha256:<64 hex>`).
+    /// Required for non-linked installed packages; absent for linked entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    /// Declarative package names this package depends on (sorted).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<String>,
+    /// Developer-mode local package linked in place without copying files.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub linked: bool,
+    /// Canonical absolute path of a linked local package.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_path: Option<String>,
+    /// Publisher signatures/attestations bound to `digest` (provenance only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<PackageProvenance>,
+    /// Metadata for the replaced generation, kept for rollback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<Box<PackageGeneration>>,
+}
+
+/// Bounded metadata for one replaced package generation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageGeneration {
+    pub version: String,
+    pub source: String,
+    #[serde(default)]
+    pub resolved: ResolvedSource,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_path: Option<String>,
+}
+
+impl PackageGeneration {
+    pub(crate) fn from_locked(package: &LockedPackage) -> Self {
+        Self {
+            version: package.version.clone(),
+            source: package.source.clone(),
+            resolved: package.resolved.clone(),
+            capabilities: package.capabilities.clone(),
+            digest: package.digest.clone(),
+            installed_path: package
+                .installed_path
+                .clone()
+                .or_else(|| Some(package.relative_install_path())),
+        }
+    }
+
+    /// Installed directory for this generation under `scope_root`.
+    pub fn installed_dir(&self, scope_root: &Path, name: &str) -> PathBuf {
+        match &self.installed_path {
+            Some(path) => scope_root.join(path),
+            None => scope_root.join(name).join(&self.version),
+        }
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl LockedPackage {
@@ -45,6 +110,17 @@ impl LockedPackage {
     /// Absolute install directory under `scope_root`.
     pub fn installed_dir(&self, scope_root: &Path) -> PathBuf {
         scope_root.join(&self.name).join(&self.version)
+    }
+
+    /// Directory whose files are loaded for this entry: the linked local path
+    /// for linked packages, otherwise the installed version directory.
+    pub fn effective_dir(&self, scope_root: &Path) -> PathBuf {
+        if self.linked
+            && let Some(local_path) = &self.local_path
+        {
+            return PathBuf::from(local_path);
+        }
+        self.installed_dir(scope_root)
     }
 }
 
@@ -149,7 +225,8 @@ impl Lockfile {
         Some(self.packages.remove(index))
     }
 
-    /// Stable ordering: packages by name, capabilities sorted and deduped.
+    /// Stable ordering: packages by name, capabilities and dependencies sorted
+    /// and deduped.
     pub fn sort(&mut self) {
         self.packages.sort_by(|left, right| {
             left.name
@@ -159,11 +236,134 @@ impl Lockfile {
         for package in &mut self.packages {
             package.capabilities.sort();
             package.capabilities.dedup();
+            package.dependencies.sort();
+            package.dependencies.dedup();
+            if let Some(previous) = &mut package.previous {
+                previous.capabilities.sort();
+                previous.capabilities.dedup();
+            }
         }
     }
 
+    /// Validates that every declared dependency exists in this lockfile and
+    /// that the dependency graph is acyclic.
+    pub fn validate_dependencies(&self) -> PackageResult<()> {
+        self.validate_dependency_fields()?;
+        order_dependency_graph(&self.dependency_edges(), true).map(|_| ())
+    }
+
+    /// Deterministic topological order: every dependency appears before its
+    /// dependents, with independent packages ordered by name. Missing
+    /// dependencies and cycles fail closed.
+    pub fn resolve_dependency_order(&self) -> PackageResult<Vec<String>> {
+        self.validate_dependency_fields()?;
+        order_dependency_graph(&self.dependency_edges(), true)
+    }
+
+    /// Verifies installed package directories against lockfile entries and
+    /// digests. Linked packages must point at an existing plain directory;
+    /// non-linked packages must have an installed directory whose tree digest
+    /// matches the recorded digest. Any mismatch fails closed.
+    pub fn verify_installed(&self, scope_root: &Path) -> PackageResult<()> {
+        self.validate()?;
+        for package in &self.packages {
+            if package.linked {
+                let local_path = package.local_path.as_deref().ok_or_else(|| {
+                    config_error(format!(
+                        "linked package `{}` is missing local_path in lockfile",
+                        package.name
+                    ))
+                })?;
+                let path = Path::new(local_path);
+                let meta = fs::symlink_metadata(path).map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::NotFound {
+                        config_error(format!(
+                            "linked package `{}` local path `{local_path}` does not exist",
+                            package.name
+                        ))
+                    } else {
+                        io_error("inspect linked package path", path, error)
+                    }
+                })?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(config_error(format!(
+                        "linked package `{}` local path `{local_path}` is not a plain directory",
+                        package.name
+                    )));
+                }
+            } else {
+                if package.installed_path.is_none() {
+                    return Err(config_error(format!(
+                        "package `{}` is missing installed_path in lockfile",
+                        package.name
+                    )));
+                }
+                let expected = package.digest.as_deref().ok_or_else(|| {
+                    config_error(format!(
+                        "package `{}` is missing a digest in lockfile",
+                        package.name
+                    ))
+                })?;
+                let dir = package.installed_dir(scope_root);
+                let meta = fs::symlink_metadata(&dir).map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::NotFound {
+                        config_error(format!(
+                            "installed directory `{}` for package `{}` does not exist",
+                            dir.display(),
+                            package.name
+                        ))
+                    } else {
+                        io_error("inspect installed package directory", &dir, error)
+                    }
+                })?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(config_error(format!(
+                        "installed path `{}` for package `{}` is not a plain directory",
+                        dir.display(),
+                        package.name
+                    )));
+                }
+                let actual = package_tree_digest(&dir)?;
+                if actual != expected {
+                    return Err(config_error(format!(
+                        "digest mismatch for package `{}`: lockfile records {expected}, installed tree is {actual}",
+                        package.name
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn dependency_edges(&self) -> BTreeMap<String, Vec<String>> {
+        self.packages
+            .iter()
+            .map(|package| (package.name.clone(), package.dependencies.clone()))
+            .collect()
+    }
+
+    fn validate_dependency_fields(&self) -> PackageResult<()> {
+        for package in &self.packages {
+            for dependency in &package.dependencies {
+                if !valid_package_name(dependency) {
+                    return Err(config_error(format!(
+                        "invalid dependency name `{dependency}` for package `{}` in lockfile",
+                        package.name
+                    )));
+                }
+                if dependency == &package.name {
+                    return Err(config_error(format!(
+                        "package `{}` must not depend on itself in lockfile",
+                        package.name
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> PackageResult<()> {
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = BTreeSet::new();
         for package in &self.packages {
             if !valid_package_name(&package.name) {
                 return Err(config_error(format!(
@@ -197,12 +397,136 @@ impl Lockfile {
                     ))
                 })?;
             }
+            if package.linked {
+                validate_linked_package(package)?;
+            } else {
+                validate_installed_package(package)?;
+            }
             if let Some(installed_path) = &package.installed_path {
                 validate_installed_path(installed_path, &package.name, &package.version)?;
             }
+            for dependency in &package.dependencies {
+                if !valid_package_name(dependency) {
+                    return Err(config_error(format!(
+                        "invalid dependency name `{dependency}` for package `{}` in lockfile",
+                        package.name
+                    )));
+                }
+            }
+            if let Some(provenance) = &package.provenance
+                && let Some(digest) = &package.digest
+            {
+                validate_provenance(provenance, digest).map_err(|error| {
+                    prefix_error(error, &format!("package `{}` provenance", package.name))
+                })?;
+            }
+            if let Some(previous) = &package.previous {
+                validate_generation(previous, &package.name)?;
+            }
         }
-        Ok(())
+        self.validate_dependency_fields()?;
+        order_dependency_graph(&self.dependency_edges(), false).map(|_| ())
     }
+}
+
+fn validate_linked_package(package: &LockedPackage) -> PackageResult<()> {
+    let local_path = package.local_path.as_deref().ok_or_else(|| {
+        config_error(format!(
+            "linked package `{}` requires local_path in lockfile",
+            package.name
+        ))
+    })?;
+    validate_local_path(local_path, &package.name)?;
+    if package.installed_path.is_some() {
+        return Err(config_error(format!(
+            "linked package `{}` must not have installed_path in lockfile",
+            package.name
+        )));
+    }
+    if package.digest.is_some() {
+        return Err(config_error(format!(
+            "linked package `{}` must not have a digest in lockfile",
+            package.name
+        )));
+    }
+    let expected_source = format!("local:{local_path}");
+    if package.source != expected_source {
+        return Err(config_error(format!(
+            "linked package `{}` source must be `{expected_source}` in lockfile",
+            package.name
+        )));
+    }
+    Ok(())
+}
+
+fn validate_installed_package(package: &LockedPackage) -> PackageResult<()> {
+    if package.local_path.is_some() {
+        return Err(config_error(format!(
+            "non-linked package `{}` must not have local_path in lockfile",
+            package.name
+        )));
+    }
+    if let Some(digest) = &package.digest {
+        validate_digest_format(digest)
+            .map_err(|error| prefix_error(error, &format!("package `{}` digest", package.name)))?;
+    }
+    if package.installed_path.is_some() && package.digest.is_none() {
+        return Err(config_error(format!(
+            "missing digest for installed package `{}` in lockfile",
+            package.name
+        )));
+    }
+    Ok(())
+}
+
+fn validate_generation(generation: &PackageGeneration, package_name: &str) -> PackageResult<()> {
+    if !valid_version_segment(&generation.version) {
+        return Err(config_error(format!(
+            "invalid previous version `{}` for package `{package_name}` in lockfile",
+            generation.version
+        )));
+    }
+    if generation.source.trim().is_empty() {
+        return Err(config_error(format!(
+            "empty previous source for package `{package_name}` in lockfile"
+        )));
+    }
+    for capability in &generation.capabilities {
+        validate_capability_token(capability).map_err(|error| {
+            config_error(format!(
+                "invalid previous capability for package `{package_name}` in lockfile: {}",
+                error.message
+            ))
+        })?;
+    }
+    if let Some(digest) = &generation.digest {
+        validate_digest_format(digest).map_err(|error| {
+            prefix_error(
+                error,
+                &format!("previous generation of `{package_name}` digest"),
+            )
+        })?;
+    }
+    if let Some(installed_path) = &generation.installed_path {
+        validate_installed_path(installed_path, package_name, &generation.version)?;
+    }
+    Ok(())
+}
+
+fn validate_local_path(path: &str, name: &str) -> PackageResult<()> {
+    let local = Path::new(path);
+    let invalid = path.is_empty()
+        || path.contains('\0')
+        || !local.is_absolute()
+        || local
+            .components()
+            .any(|component| matches!(component, Component::CurDir | Component::ParentDir));
+    if invalid {
+        return Err(config_error(format!(
+            "invalid local_path `{path}` for linked package `{name}` in lockfile"
+        )));
+    }
+    Ok(())
 }
 
 fn valid_package_name(name: &str) -> bool {
@@ -233,4 +557,67 @@ fn validate_installed_path(path: &str, name: &str, version: &str) -> PackageResu
         )));
     }
     Ok(())
+}
+
+/// Deterministic topological ordering over a package dependency graph.
+///
+/// When `require_all` is true every dependency must name a node in `edges`;
+/// when false, unknown targets are ignored (used during lockfile validation so
+/// cross-scope dependencies can be resolved by the manager).
+pub(crate) fn order_dependency_graph(
+    edges: &BTreeMap<String, Vec<String>>,
+    require_all: bool,
+) -> PackageResult<Vec<String>> {
+    let names: Vec<String> = edges.keys().cloned().collect();
+    let index: BTreeMap<&str, usize> = names
+        .iter()
+        .enumerate()
+        .map(|(position, name)| (name.as_str(), position))
+        .collect();
+    let mut indegree = vec![0usize; names.len()];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); names.len()];
+    for (position, name) in names.iter().enumerate() {
+        let Some(dependencies) = edges.get(name) else {
+            continue;
+        };
+        let mut seen = BTreeSet::new();
+        for dependency in dependencies {
+            match index.get(dependency.as_str()) {
+                Some(&target) => {
+                    if seen.insert(target) {
+                        indegree[position] += 1;
+                        dependents[target].push(position);
+                    }
+                }
+                None if require_all => {
+                    return Err(PackageError::MissingDependency {
+                        package: name.clone(),
+                        dependency: dependency.clone(),
+                    });
+                }
+                None => {}
+            }
+        }
+    }
+    let mut ready: BTreeSet<usize> = (0..names.len())
+        .filter(|position| indegree[*position] == 0)
+        .collect();
+    let mut order = Vec::with_capacity(names.len());
+    while let Some(current) = ready.pop_first() {
+        order.push(names[current].clone());
+        for &dependent in &dependents[current] {
+            indegree[dependent] -= 1;
+            if indegree[dependent] == 0 {
+                ready.insert(dependent);
+            }
+        }
+    }
+    if order.len() != names.len() {
+        let packages: Vec<String> = (0..names.len())
+            .filter(|position| indegree[*position] > 0)
+            .map(|position| names[position].clone())
+            .collect();
+        return Err(PackageError::DependencyCycle { packages });
+    }
+    Ok(order)
 }

@@ -4,7 +4,7 @@
 //! SHA-256-verified `.tar.gz` archives (directly or through a static JSON
 //! registry index), validated against `loom-ext` manifests and host
 //! capabilities, installed into a scope (`<root>/<name>/<version>/`), and
-//! recorded in a deterministic lockfile.
+//! recorded in a deterministic lockfile with a content-addressed tree digest.
 //!
 //! # Scopes and trust
 //!
@@ -20,28 +20,41 @@
 //! updating a package fails closed with [`PackageError::ConsentRequired`]
 //! when the new manifest adds capability tokens beyond the previously
 //! granted set, unless the caller supplies an explicit [`Consent`].
+//! Provenance records never alter consent.
 //!
 //! # Lockfile
 //!
 //! Each scope has a JSON lockfile (`packages.lock`) with a fixed schema
-//! version and packages kept in sorted, deterministic order. Writes are
-//! atomic (sibling temp file plus rename).
+//! version and packages kept in sorted, deterministic order. Entries record
+//! content digests, declarative dependencies, optional publisher provenance,
+//! one previous rollback generation, and developer-mode local links. Writes
+//! are atomic (sibling temp file plus rename).
 
+mod digest;
 mod error;
 mod fsutil;
 mod http;
+mod link;
 mod lockfile;
 mod manager;
 mod package;
 mod policy;
+mod provenance;
 mod registry;
+mod rollback;
 mod scope;
 mod source;
 
+pub use digest::package_tree_digest;
 pub use error::{PackageError, PackageResult};
-pub use lockfile::{LOCKFILE_VERSION, LockedPackage, Lockfile};
+pub use link::LinkOptions;
+pub use lockfile::{LOCKFILE_VERSION, LockedPackage, Lockfile, PackageGeneration};
 pub use manager::{InstallOptions, PackageConfig, PackageManager};
 pub use policy::{Consent, check_consent, ensure_scope_trusted, granted_capabilities};
+pub use provenance::{
+    Attestation, DetachedSignature, MAX_ATTESTATION_STATEMENT_BYTES, MAX_SIGNATURE_BYTES,
+    PackageProvenance, SUPPORTED_SIGNATURE_ALGORITHMS, validate_provenance,
+};
 pub use registry::{RegistryIndex, RegistryPackage, RegistrySource, RegistryVersion};
 pub use scope::PackageScope;
 pub use source::{MaterializedSource, ResolvedSource, SourceSpec, materialize};

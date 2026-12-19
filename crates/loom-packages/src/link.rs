@@ -1,0 +1,162 @@
+//! Developer-mode local linked packages.
+//!
+//! Linking records a local package directory in the lockfile without copying
+//! files. It is a visible developer-mode trust state: callers must set
+//! [`LinkOptions::developer_mode`], project scope still requires project trust,
+//! and capability changes over an existing entry still go through the exact
+//! capability-diff consent check.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::error::{PackageResult, invalid_request, io_error, permission_error};
+use crate::fsutil::remove_path_best_effort;
+use crate::lockfile::{LockedPackage, Lockfile};
+use crate::manager::{PackageManager, installed_consent_baseline, with_scope_lock};
+use crate::package::validate_package;
+use crate::policy::{Consent, check_consent, granted_capabilities};
+use crate::scope::PackageScope;
+
+/// Options for [`PackageManager::link_local`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LinkOptions {
+    /// Explicit opt-in to the developer-mode linked package trust state.
+    pub developer_mode: bool,
+}
+
+impl LinkOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_developer_mode(mut self, developer_mode: bool) -> Self {
+        self.developer_mode = developer_mode;
+        self
+    }
+}
+
+impl PackageManager {
+    /// Links a local package directory in place (no file copy). Requires
+    /// developer mode and scope trust; validates the package tree and
+    /// manifest, records `linked = true` with a canonical `local_path` and
+    /// `local:<canonical>` source, and checks capability-diff consent against
+    /// an existing lock entry (fresh links auto-grant after validation).
+    pub fn link_local(
+        &self,
+        scope: PackageScope,
+        name_or_path: &str,
+        path: &Path,
+        options: &LinkOptions,
+        consent: &Consent,
+    ) -> PackageResult<LockedPackage> {
+        self.ensure_scope(scope)?;
+        if !options.developer_mode {
+            return Err(permission_error(
+                "linked local packages require developer mode (`LinkOptions { developer_mode: true }`)",
+            ));
+        }
+        let validated = validate_package(path, &self.config.host_capabilities)?;
+        let canonical = fs::canonicalize(path)
+            .map_err(|error| io_error("resolve local package path", path, error))?;
+        let canonical_str = canonical
+            .to_str()
+            .ok_or_else(|| {
+                invalid_request(format!(
+                    "local package path `{}` is not valid UTF-8",
+                    canonical.display()
+                ))
+            })?
+            .to_string();
+        let manifest = validated.manifest;
+        check_expected_name(name_or_path, &manifest.name, path, &canonical)?;
+        let capabilities = granted_capabilities(&validated.grant);
+        let mut dependencies = manifest.depends_on.clone();
+        dependencies.sort();
+        dependencies.dedup();
+        let entry = LockedPackage {
+            name: manifest.name.clone(),
+            version: manifest.version,
+            source: format!("local:{canonical_str}"),
+            resolved: Default::default(),
+            capabilities,
+            installed_path: None,
+            digest: None,
+            dependencies,
+            linked: true,
+            local_path: Some(canonical_str),
+            provenance: None,
+            previous: None,
+        };
+        let root = self.root_path(scope).to_path_buf();
+        let lockfile_path = self.lockfile_path(scope).to_path_buf();
+        with_scope_lock(&lockfile_path, || {
+            let mut lockfile = Lockfile::load(&lockfile_path)?;
+            let existing = lockfile.get(&entry.name).cloned();
+            let baseline = installed_consent_baseline(
+                &root,
+                &entry.name,
+                &existing,
+                &self.config.host_capabilities,
+            );
+            check_consent(baseline.as_deref(), &entry.capabilities, consent)?;
+            let mut projected = lockfile.clone();
+            projected.upsert(entry.clone());
+            self.validate_dependencies_across_scopes(scope, &projected)?;
+            lockfile.upsert(entry.clone());
+            lockfile.save(&lockfile_path)?;
+            if let Some(old) = &existing
+                && !old.linked
+            {
+                remove_path_best_effort(&root.join(&entry.name));
+            }
+            Ok(entry.clone())
+        })
+    }
+
+    /// Removes a linked lockfile entry without deleting the user's local
+    /// package directory. Returns `true` when a linked entry was removed.
+    pub fn unlink_local(&self, scope: PackageScope, name: &str) -> PackageResult<bool> {
+        self.ensure_scope(scope)?;
+        let lockfile_path = self.lockfile_path(scope).to_path_buf();
+        with_scope_lock(&lockfile_path, || {
+            let mut lockfile = Lockfile::load(&lockfile_path)?;
+            let Some(entry) = lockfile.get(name) else {
+                return Ok(false);
+            };
+            if !entry.linked {
+                return Ok(false);
+            }
+            lockfile.remove(name);
+            lockfile.save(&lockfile_path)?;
+            Ok(true)
+        })
+    }
+
+    /// Directory to load for `entry`: its linked `local_path` for linked
+    /// entries, otherwise the installed `<scope_root>/<name>/<version>` path.
+    pub fn installed_dir_for(&self, entry: &LockedPackage, scope_root: &Path) -> PathBuf {
+        entry.effective_dir(scope_root)
+    }
+}
+
+fn check_expected_name(
+    name_or_path: &str,
+    manifest_name: &str,
+    path: &Path,
+    canonical: &Path,
+) -> PackageResult<()> {
+    let expected = name_or_path.trim();
+    if expected.is_empty() || expected == manifest_name {
+        return Ok(());
+    }
+    let candidate = expected.strip_prefix("local:").unwrap_or(expected);
+    let expected_path = Path::new(candidate);
+    let same_path =
+        expected_path == path || fs::canonicalize(expected_path).ok().as_deref() == Some(canonical);
+    if same_path {
+        return Ok(());
+    }
+    Err(invalid_request(format!(
+        "expected package `{expected}`, local directory contains `{manifest_name}`"
+    )))
+}

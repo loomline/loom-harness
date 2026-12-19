@@ -243,7 +243,10 @@ async fn repl_ext_consent_decline_and_accept_on_install() {
     assert!(lock.contains("session:write"), "{lock}");
     let installed = workspace.join(".loom/packages/consent-pkg");
     assert!(installed.join("1.1.0").is_dir());
-    assert!(!installed.join("1.0.0").exists());
+    assert!(
+        installed.join("1.0.0").is_dir(),
+        "previous generation is retained for rollback"
+    );
 }
 
 #[tokio::test]

@@ -22,6 +22,13 @@ pub enum PackageError {
     /// capabilities that were not previously granted.
     #[error("new capabilities require consent: {}", added.join(", "))]
     ConsentRequired { added: Vec<String> },
+    /// A package declares a dependency that is not present in the lockfile
+    /// or in the other package scope.
+    #[error("package `{package}` requires missing dependency `{dependency}`")]
+    MissingDependency { package: String, dependency: String },
+    /// Declared package-to-package dependencies contain a cycle.
+    #[error("package dependency cycle detected: {}", packages.join(", "))]
+    DependencyCycle { packages: Vec<String> },
 }
 
 impl PackageError {
@@ -30,6 +37,7 @@ impl PackageError {
         match self {
             Self::Loom(error) => error.kind,
             Self::ConsentRequired { .. } => ErrorKind::Permission,
+            Self::MissingDependency { .. } | Self::DependencyCycle { .. } => ErrorKind::Config,
         }
     }
 
@@ -43,6 +51,16 @@ impl PackageError {
                 format!("new capabilities require consent: {}", added.join(", ")),
             )
             .with_details(json!({ "added_capabilities": added })),
+            Self::MissingDependency {
+                package,
+                dependency,
+            } => LoomError::config(format!(
+                "package `{package}` requires missing dependency `{dependency}`"
+            )),
+            Self::DependencyCycle { packages } => LoomError::config(format!(
+                "package dependency cycle detected: {}",
+                packages.join(", ")
+            )),
         }
     }
 }

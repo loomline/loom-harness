@@ -48,7 +48,7 @@ async fn git_install_pins_commit_and_update_moves_to_new_commit() {
     assert!(lock.contains(&first_commit));
 
     // Advance the repository and update: the lockfile records the new commit
-    // and the old version directory is removed.
+    // and keeps the old version directory as the previous rollback generation.
     write_package(&repo, "gitsample", "1.1.0", &["tool:register"]);
     let second_commit = commit_all(&repo, "bump version");
     assert_ne!(first_commit, second_commit);
@@ -65,10 +65,10 @@ async fn git_install_pins_commit_and_update_moves_to_new_commit() {
     );
     let new_installed = temp.path().join("config/packages/gitsample/1.1.0");
     assert!(new_installed.join("manifest.toml").is_file());
-    assert!(!temp.path().join("config/packages/gitsample/1.0.0").exists());
+    assert!(temp.path().join("config/packages/gitsample/1.0.0").is_dir());
     let lock = fs::read_to_string(temp.path().join("config/packages.lock")).unwrap();
     assert!(lock.contains(&second_commit));
-    assert!(!lock.contains(&first_commit));
+    assert!(lock.contains(&first_commit));
 }
 
 #[tokio::test]

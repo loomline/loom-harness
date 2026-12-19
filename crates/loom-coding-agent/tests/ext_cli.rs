@@ -301,7 +301,10 @@ fn ext_cli_consent_is_fail_closed_and_requires_exact_approval() {
         "{approved}"
     );
     assert!(root.join("1.1.0").is_dir());
-    assert!(!root.join("1.0.0").exists());
+    assert!(
+        root.join("1.0.0").is_dir(),
+        "previous generation is retained for rollback"
+    );
     let lock = fs::read_to_string(env.config_dir.join("packages.lock")).unwrap();
     assert!(lock.contains("\"1.1.0\""), "{lock}");
     assert!(lock.contains("session:write"), "{lock}");
@@ -334,7 +337,10 @@ fn ext_cli_consent_is_fail_closed_and_requires_exact_approval() {
         "{updated}"
     );
     assert!(root.join("1.2.0").is_dir());
-    assert!(!root.join("1.1.0").exists());
+    assert!(
+        root.join("1.1.0").is_dir(),
+        "previous generation is retained for rollback"
+    );
 }
 
 #[test]

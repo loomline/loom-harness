@@ -44,7 +44,7 @@ pub(crate) fn sha256_file_hex(path: &Path) -> PackageResult<String> {
     Ok(hex_encode(context.finish().as_ref()))
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {

@@ -19,6 +19,12 @@ fn entry(name: &str, version: &str, capabilities: &[&str]) -> LockedPackage {
         resolved: ResolvedSource::default(),
         capabilities: capabilities.iter().map(|cap| cap.to_string()).collect(),
         installed_path: Some(format!("{name}/{version}")),
+        digest: Some(format!("sha256:{}", "a".repeat(64))),
+        dependencies: Vec::new(),
+        linked: false,
+        local_path: None,
+        provenance: None,
+        previous: None,
     }
 }
 
