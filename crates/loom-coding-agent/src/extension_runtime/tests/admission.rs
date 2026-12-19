@@ -421,7 +421,13 @@ fn refuses_plan_mode_and_interrupted_until_user_prompt_resets() {
         fixture.generation,
         request(InputDelivery::StartIfIdle, "plan", "text"),
     );
-    assert_eq!(planned.reason, Some(InputRefusal::PlanMode));
+    assert_eq!(
+        planned.reason,
+        Some(InputRefusal::Host {
+            code: "plan_mode".to_string(),
+            message: "plan mode blocks extension input".to_string(),
+        })
+    );
     runtime.set_plan_mode(false);
 
     let cancel = CancellationToken::new();
@@ -751,7 +757,13 @@ fn admit_request_wakes_but_refusal_does_not() {
         fixture.generation,
         request(InputDelivery::StartIfIdle, "refused", "text"),
     );
-    assert_eq!(refused.reason, Some(InputRefusal::PlanMode));
+    assert_eq!(
+        refused.reason,
+        Some(InputRefusal::Host {
+            code: "plan_mode".to_string(),
+            message: "plan mode blocks extension input".to_string(),
+        })
+    );
     assert_eq!(waker.load(Ordering::SeqCst), 0);
     runtime.set_plan_mode(false);
     runtime.admit_request(

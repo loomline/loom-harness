@@ -349,7 +349,9 @@ pub(crate) fn build_generation(
                             }
                         }
                         RegistrationDescriptor::Subagent { definition } => {
-                            if let Err(error) = api.register_subagent(definition) {
+                            if let Err(error) =
+                                loom_subagent::register_subagent(&mut api, definition)
+                            {
                                 registration_errors.push(ExtensionError {
                                     source: source.clone(),
                                     message: error.message,

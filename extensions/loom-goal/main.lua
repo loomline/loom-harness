@@ -949,30 +949,27 @@ local function event_trigger(ev)
   return ""
 end
 
-local function event_plan_mode(ev)
-  if type(ev) == "table" then
-    if ev.plan_mode == true then
-      return true
-    end
-    local scope = event_scope(ev)
-    if scope.plan_mode == true then
-      return true
-    end
+local function host_metadata(value)
+  if type(value) ~= "table" then
+    return nil
   end
-  return false
+  if type(value.host) == "table" then
+    return value.host
+  end
+  if type(value.scope) == "table" and type(value.scope.host) == "table" then
+    return value.scope.host
+  end
+  return nil
+end
+
+local function event_plan_mode(ev)
+  local host = host_metadata(ev)
+  return host ~= nil and host.plan_mode == true
 end
 
 local function ctx_plan_mode(ctx)
-  if type(ctx) ~= "table" then
-    return false
-  end
-  if ctx.plan_mode == true then
-    return true
-  end
-  if type(ctx.scope) == "table" and ctx.scope.plan_mode == true then
-    return true
-  end
-  return false
+  local host = host_metadata(ctx)
+  return host ~= nil and host.plan_mode == true
 end
 
 local function has_background_work(ev)

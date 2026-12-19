@@ -70,10 +70,12 @@ fn scope(session: &str, agent: &str) -> ExecutionScope {
         parent_session_id: Some("parent-session".to_string()),
         agent_kind: AgentKind::Main,
         model: Some("model-main".to_string()),
-        permission_mode: Some("ask".to_string()),
-        plan_mode: false,
         trigger: Some("user".to_string()),
         background_work: BackgroundWorkSummary::default(),
+        host: BTreeMap::from([
+            ("permission_mode".to_string(), json!("ask")),
+            ("plan_mode".to_string(), json!(false)),
+        ]),
     }
 }
 
@@ -84,13 +86,15 @@ fn child_scope() -> ExecutionScope {
         parent_session_id: Some("root-session".to_string()),
         agent_kind: AgentKind::Subagent,
         model: Some("model-child".to_string()),
-        permission_mode: Some("ask".to_string()),
-        plan_mode: true,
         trigger: Some("subagent".to_string()),
         background_work: BackgroundWorkSummary {
             active: 2,
             queued: 1,
         },
+        host: BTreeMap::from([
+            ("permission_mode".to_string(), json!("ask")),
+            ("plan_mode".to_string(), json!(true)),
+        ]),
     }
 }
 
@@ -108,8 +112,8 @@ fn describe_scope(scope: Option<&ExecutionScope>) -> String {
             AgentKind::Subagent => "subagent",
         },
         scope.model.as_deref().unwrap_or("none"),
-        scope.permission_mode.as_deref().unwrap_or("none"),
-        scope.plan_mode,
+        scope.host_str("permission_mode").unwrap_or("none"),
+        scope.host_bool("plan_mode").unwrap_or(false),
         scope.trigger.as_deref().unwrap_or("none"),
         scope.background_work.active,
         scope.background_work.queued,

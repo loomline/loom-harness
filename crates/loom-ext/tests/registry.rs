@@ -3,14 +3,17 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use loom_core::{ErrorKind, HookEvent, LoomError};
 use loom_ext::*;
-use loom_subagent::SubagentDefinition;
 use serde_json::json;
 
 mod support;
 use support::*;
 
-fn subagent(name: &str) -> SubagentDefinition {
-    SubagentDefinition::named(name).with_description(format!("definition {name}"))
+fn extension_value(name: &str) -> ExtensionValue {
+    ExtensionValue::new(
+        "demo",
+        name,
+        json!({ "name": name, "description": format!("definition {name}") }),
+    )
 }
 
 fn requires_without(token: &str) -> Vec<&'static str> {
@@ -39,7 +42,7 @@ impl Extension for FullExtension {
         api.register_middleware(recording_middleware("mw"))?;
         api.register_skill(RegisteredSkill::new("skill", "a skill", "do it"))?;
         api.register_template(RegisteredTemplate::new("tpl", "a template", "hello $1"))?;
-        api.register_subagent(subagent("worker"))?;
+        api.register_extension_value(SUBAGENT_REGISTER, extension_value("worker"))?;
         api.on(
             EventKind::AgentStart,
             recording_handler("handler", &Arc::new(Mutex::new(Vec::new())), false),
@@ -97,9 +100,11 @@ fn extension_setup_registers_all_surfaces() {
         assert_eq!(snapshot.skills()[0].name, "skill");
         assert_eq!(snapshot.templates().len(), 1);
         assert_eq!(snapshot.templates()[0].template, "hello $1");
-        assert_eq!(snapshot.subagents().len(), 1);
-        assert_eq!(snapshot.subagents()[0].name, "worker");
-        assert_eq!(snapshot.subagents()[0].description, "definition worker");
+        let values = snapshot.extension_values();
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0].kind, "demo");
+        assert_eq!(values[0].name, "worker");
+        assert_eq!(values[0].value["description"], "definition worker");
         assert_eq!(snapshot.event_handlers(EventKind::AgentStart).len(), 1);
         assert!(snapshot.errors().is_empty());
     });
@@ -230,7 +235,7 @@ fn missing_operation_capabilities_reject_without_registering() {
     }
     assert!(builder.finish().templates().is_empty());
 
-    // register_subagent
+    // register_extension_value
     let host = ExtensionHost::default();
     let mut builder = host.begin_generation();
     {
@@ -240,11 +245,13 @@ fn missing_operation_capabilities_reject_without_registering() {
                 manifest_with_requires("ext", &requires_without(SUBAGENT_REGISTER)),
             )
             .unwrap();
-        let error = api.register_subagent(subagent("worker")).unwrap_err();
+        let error = api
+            .register_extension_value(SUBAGENT_REGISTER, extension_value("worker"))
+            .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Permission);
         assert!(error.message.contains(SUBAGENT_REGISTER));
     }
-    assert!(builder.finish().subagents().is_empty());
+    assert!(builder.finish().extension_values().is_empty());
 
     // on (event subscribe)
     let host = ExtensionHost::default();
@@ -509,8 +516,9 @@ impl Extension for NamedExtension {
                 marker.clone(),
                 marker.clone(),
             ))?;
-            api.register_subagent(
-                SubagentDefinition::named(name).with_description(marker.clone()),
+            api.register_extension_value(
+                SUBAGENT_REGISTER,
+                ExtensionValue::new("demo", name, json!({ "name": name, "description": marker })),
             )?;
         }
         Ok(())
@@ -580,13 +588,10 @@ fn later_named_registrations_override_earlier_ones() {
         let template_names: Vec<_> = snapshot.templates().into_iter().map(|t| t.name).collect();
         assert_eq!(template_names, ["y", "x"]);
         assert_eq!(snapshot.templates()[1].template, "b1");
-        let subagent_names: Vec<_> = snapshot
-            .subagents()
-            .into_iter()
-            .map(|definition| definition.name)
-            .collect();
-        assert_eq!(subagent_names, ["y", "x"]);
-        assert_eq!(snapshot.subagents()[1].description, "b1");
+        let values = snapshot.extension_values_of_kind("demo");
+        let value_names: Vec<_> = values.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(value_names, ["y", "x"]);
+        assert_eq!(values[1].value["description"], "b1");
     });
 }
 
@@ -886,9 +891,13 @@ fn empty_registration_names_are_rejected() {
             .register_template(RegisteredTemplate::new("", "d", "t"))
             .unwrap_err();
         assert_eq!(error.kind, ErrorKind::InvalidRequest);
-        let error = api.register_subagent(subagent("  ")).unwrap_err();
+        let error = api
+            .register_extension_value(SUBAGENT_REGISTER, extension_value("  "))
+            .unwrap_err();
         assert_eq!(error.kind, ErrorKind::InvalidRequest);
-        let error = api.register_subagent(subagent(" padded ")).unwrap_err();
+        let error = api
+            .register_extension_value(SUBAGENT_REGISTER, extension_value(""))
+            .unwrap_err();
         assert_eq!(error.kind, ErrorKind::InvalidRequest);
     }
     let snapshot = builder.finish();
@@ -897,11 +906,11 @@ fn empty_registration_names_are_rejected() {
     assert!(snapshot.providers().is_empty());
     assert!(snapshot.skills().is_empty());
     assert!(snapshot.templates().is_empty());
-    assert!(snapshot.subagents().is_empty());
+    assert!(snapshot.extension_values().is_empty());
 }
 
 #[test]
-fn register_subagent_rejects_stale_generation_and_unregisters_active_handles() {
+fn register_extension_value_rejects_stale_generation_and_unregisters_active_handles() {
     let host = ExtensionHost::default();
     let mut builder1 = host.begin_generation();
     let mut stale_api = builder1
@@ -911,7 +920,9 @@ fn register_subagent_rejects_stale_generation_and_unregisters_active_handles() {
         )
         .unwrap();
     let builder2 = host.begin_generation();
-    let error = stale_api.register_subagent(subagent("late")).unwrap_err();
+    let error = stale_api
+        .register_extension_value(SUBAGENT_REGISTER, extension_value("late"))
+        .unwrap_err();
     assert_eq!(error.kind, ErrorKind::InvalidRequest);
     assert!(
         error.message.contains("stale extension generation"),
@@ -921,7 +932,7 @@ fn register_subagent_rejects_stale_generation_and_unregisters_active_handles() {
     drop(stale_api);
     drop(builder2);
     let snapshot = builder1.finish();
-    assert!(snapshot.subagents().is_empty());
+    assert!(snapshot.extension_values().is_empty());
 
     let host = ExtensionHost::default();
     let mut builder = host.begin_generation();
@@ -930,8 +941,45 @@ fn register_subagent_rejects_stale_generation_and_unregisters_active_handles() {
         let mut api = builder
             .begin_extension("ext", manifest_with_requires("ext", &[SUBAGENT_REGISTER]))
             .unwrap();
-        handle = api.register_subagent(subagent("worker")).unwrap();
+        handle = api
+            .register_extension_value(SUBAGENT_REGISTER, extension_value("worker"))
+            .unwrap();
     }
     builder.unregister(handle).unwrap();
-    assert!(builder.finish().subagents().is_empty());
+    assert!(builder.finish().extension_values().is_empty());
+}
+
+#[test]
+fn extension_values_override_per_kind_and_name() {
+    let host = ExtensionHost::default();
+    let mut builder = host.begin_generation();
+    {
+        let mut api = builder
+            .begin_extension("ext", manifest_with_requires("ext", &[SUBAGENT_REGISTER]))
+            .unwrap();
+        api.register_extension_value(
+            SUBAGENT_REGISTER,
+            ExtensionValue::new("alpha", "shared", json!(1)),
+        )
+        .unwrap();
+        api.register_extension_value(
+            SUBAGENT_REGISTER,
+            ExtensionValue::new("beta", "shared", json!(2)),
+        )
+        .unwrap();
+        api.register_extension_value(
+            SUBAGENT_REGISTER,
+            ExtensionValue::new("alpha", "shared", json!(3)),
+        )
+        .unwrap();
+    }
+    let snapshot = builder.finish();
+    assert_eq!(
+        snapshot.extension_values_of_kind("alpha"),
+        vec![ExtensionValue::new("alpha", "shared", json!(3))]
+    );
+    assert_eq!(
+        snapshot.extension_values_of_kind("beta"),
+        vec![ExtensionValue::new("beta", "shared", json!(2))]
+    );
 }

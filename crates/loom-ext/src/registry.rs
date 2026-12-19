@@ -14,12 +14,11 @@ use std::sync::Arc;
 use loom_core::{
     Hook, HookRegistry, LoomError, Middleware, MiddlewareRegistry, ModelProvider, Tool, ToolOrigin,
 };
-use loom_subagent::SubagentDefinition;
 use serde::{Deserialize, Serialize};
 
 use crate::api::{
-    CommandInfo, Extension, ExtensionId, RegisteredCommand, RegisteredSkill, RegisteredTemplate,
-    RegistrationHandle, RegistrationId,
+    CommandInfo, Extension, ExtensionId, ExtensionValue, RegisteredCommand, RegisteredSkill,
+    RegisteredTemplate, RegistrationHandle, RegistrationId,
 };
 use crate::bus::{BusHandler, RegisteredBusEntry};
 use crate::context::{ExtensionContext, GenerationClock, stale_generation_error};
@@ -92,7 +91,7 @@ pub(crate) struct RegistrationState {
     middlewares: Vec<Registration<Arc<dyn Middleware>>>,
     skills: Vec<Registration<RegisteredSkill>>,
     templates: Vec<Registration<RegisteredTemplate>>,
-    subagents: Vec<Registration<SubagentDefinition>>,
+    extension_values: Vec<Registration<ExtensionValue>>,
     handlers: Vec<Registration<RegisteredHandlerEntry>>,
     settled: Vec<Registration<RegisteredSettledEntry>>,
     session_mutations: Vec<Registration<RegisteredSessionMutationEntry>>,
@@ -219,7 +218,7 @@ impl ExtensionRegistry {
             || remove_by_id(&mut state.middlewares, &handle)
             || remove_by_id(&mut state.skills, &handle)
             || remove_by_id(&mut state.templates, &handle)
-            || remove_by_id(&mut state.subagents, &handle)
+            || remove_by_id(&mut state.extension_values, &handle)
             || remove_by_id(&mut state.handlers, &handle)
             || remove_by_id(&mut state.settled, &handle)
             || remove_by_id(&mut state.session_mutations, &handle)
@@ -269,7 +268,7 @@ impl ExtensionRegistry {
             middlewares: active_values(state.middlewares),
             skills: active_values(state.skills),
             templates: active_values(state.templates),
-            subagents: active_values(state.subagents),
+            extension_values: active_values(state.extension_values),
             handlers: active_values(state.handlers),
             settled: active_values(state.settled),
             session_mutations: active_values(state.session_mutations),
@@ -511,22 +510,25 @@ impl ExtensionRegistry {
         Ok(handle)
     }
 
-    pub(crate) fn add_subagent(
+    pub(crate) fn add_extension_value(
         &mut self,
         context: &ExtensionContext,
-        definition: SubagentDefinition,
+        value: ExtensionValue,
     ) -> Result<RegistrationHandle, LoomError> {
-        require_name("subagent", &definition.name)?;
-        definition.validate()?;
-        let name = definition.name.clone();
+        require_name("extension value kind", &value.kind)?;
+        require_name("extension value", &value.name)?;
         let handle = allocate(&mut self.registrations, context);
-        push_named(
-            &mut self.registrations.subagents,
-            &handle,
-            &name,
-            definition,
-            |definition| definition.name.clone(),
-        );
+        for entry in self.registrations.extension_values.iter_mut() {
+            if entry.active && entry.value.kind == value.kind && entry.value.name == value.name {
+                entry.active = false;
+            }
+        }
+        self.registrations.extension_values.push(Registration {
+            id: handle.id,
+            extension_id: handle.extension_id.clone(),
+            active: true,
+            value,
+        });
         Ok(handle)
     }
 }
@@ -550,7 +552,7 @@ pub struct ExtensionSnapshot {
     pub(crate) middlewares: Vec<Arc<dyn Middleware>>,
     pub(crate) skills: Vec<RegisteredSkill>,
     pub(crate) templates: Vec<RegisteredTemplate>,
-    pub(crate) subagents: Vec<SubagentDefinition>,
+    pub(crate) extension_values: Vec<ExtensionValue>,
     pub(crate) handlers: Vec<RegisteredHandlerEntry>,
     pub(crate) settled: Vec<RegisteredSettledEntry>,
     pub(crate) session_mutations: Vec<RegisteredSessionMutationEntry>,
@@ -583,7 +585,7 @@ impl ExtensionSnapshot {
             middlewares: Vec::new(),
             skills: Vec::new(),
             templates: Vec::new(),
-            subagents: Vec::new(),
+            extension_values: Vec::new(),
             handlers: Vec::new(),
             settled: Vec::new(),
             session_mutations: Vec::new(),
@@ -717,8 +719,18 @@ impl ExtensionSnapshot {
         self.templates.clone()
     }
 
-    pub fn subagents(&self) -> Vec<SubagentDefinition> {
-        self.subagents.clone()
+    /// All active extension-defined values in registration order.
+    pub fn extension_values(&self) -> Vec<ExtensionValue> {
+        self.extension_values.clone()
+    }
+
+    /// Active extension-defined values of one kind in registration order.
+    pub fn extension_values_of_kind(&self, kind: &str) -> Vec<ExtensionValue> {
+        self.extension_values
+            .iter()
+            .filter(|value| value.kind == kind)
+            .cloned()
+            .collect()
     }
 
     /// Load errors recorded while building this generation.
@@ -798,7 +810,7 @@ impl fmt::Debug for ExtensionSnapshot {
             .field("middlewares", &self.middlewares.len())
             .field("skills", &self.skills.len())
             .field("templates", &self.templates.len())
-            .field("subagents", &self.subagents.len())
+            .field("extension_values", &self.extension_values.len())
             .field("handlers", &self.handlers.len())
             .field("settled", &self.settled.len())
             .field("session_mutations", &self.session_mutations.len())

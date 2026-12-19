@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,6 +13,7 @@ use loom_ext::{
     InputVisibility, RuntimeInputRequest, RuntimeInputSink,
 };
 use loom_script::{ExtensionHost, ExtensionOptions};
+use serde_json::json;
 
 fn write_script(workspace: &Path, name: &str, source: &str) {
     let dir = workspace.join(".loom").join("extensions");
@@ -44,13 +46,15 @@ fn scope(agent: &str) -> ExecutionScope {
         parent_session_id: Some("parent".to_string()),
         agent_kind: AgentKind::Subagent,
         model: Some("m".to_string()),
-        permission_mode: Some("ask".to_string()),
-        plan_mode: true,
         trigger: Some("user".to_string()),
         background_work: BackgroundWorkSummary {
             active: 2,
             queued: 3,
         },
+        host: BTreeMap::from([
+            ("permission_mode".to_string(), json!("ask")),
+            ("plan_mode".to_string(), json!(true)),
+        ]),
     }
 }
 

@@ -334,13 +334,15 @@ fn scope(session: &str, agent: &str) -> ExecutionScope {
         parent_session_id: Some("parent-1".to_string()),
         agent_kind: AgentKind::Subagent,
         model: Some("model-a".to_string()),
-        permission_mode: Some("ask".to_string()),
-        plan_mode: true,
         trigger: Some("user".to_string()),
         background_work: BackgroundWorkSummary {
             active: 1,
             queued: 2,
         },
+        host: BTreeMap::from([
+            ("permission_mode".to_string(), json!("ask")),
+            ("plan_mode".to_string(), json!(true)),
+        ]),
     }
 }
 

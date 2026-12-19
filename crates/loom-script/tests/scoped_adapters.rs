@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -30,13 +31,15 @@ fn scope(session: &str, agent: &str) -> ExecutionScope {
         parent_session_id: Some("parent-scoped".to_string()),
         agent_kind: AgentKind::Subagent,
         model: Some("model-s".to_string()),
-        permission_mode: Some("ask".to_string()),
-        plan_mode: true,
         trigger: Some("user".to_string()),
         background_work: BackgroundWorkSummary {
             active: 4,
             queued: 5,
         },
+        host: BTreeMap::from([
+            ("permission_mode".to_string(), json!("ask")),
+            ("plan_mode".to_string(), json!(true)),
+        ]),
     }
 }
 
@@ -106,6 +109,8 @@ loom.register_tool{
       tostring(ctx.background_work.queued),
       tostring(ctx.scope.session_id),
       tostring(ctx.scope.agent_id),
+      tostring(ctx.scope and ctx.scope.host and ctx.scope.host.permission_mode),
+      tostring(ctx.scope and ctx.scope.host and ctx.scope.host.plan_mode),
     }, "|")
   end,
 }
@@ -208,7 +213,7 @@ async fn scoped_views_rebuild_tools_hooks_and_middlewares_with_scope() {
     );
     assert_eq!(
         call_tool(&scoped_tools, "describe").await,
-        "sess-scoped|scoped-agent|parent-scoped|subagent|model-s|ask|true|user|4|5|sess-scoped|scoped-agent"
+        "sess-scoped|scoped-agent|parent-scoped|subagent|model-s|nil|nil|user|4|5|sess-scoped|scoped-agent|ask|true"
     );
     let scoped_hooks = scoped.hooks();
     assert_eq!(scoped_hooks.len(), 2);
@@ -357,7 +362,7 @@ loom.register_command{
       tostring(ctx.session_id),
       tostring(ctx.agent_id),
       tostring(ctx.plan_mode),
-      tostring(ctx.scope and ctx.scope.plan_mode),
+      tostring(ctx.scope and ctx.scope.host and ctx.scope.host.plan_mode),
     }, "|")
   end,
 }
@@ -378,5 +383,5 @@ async fn scoped_command_execution_uses_current_scope() {
         .await
         .unwrap()
         .expect("command output");
-    assert_eq!(output, "sess-cmd|agent-cmd|true|true");
+    assert_eq!(output, "sess-cmd|agent-cmd|nil|true");
 }

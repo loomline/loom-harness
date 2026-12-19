@@ -1,6 +1,7 @@
 //! CodingSession integration with the shared extension runtime: execution
 //! scope, admission, state updates, settled dispatch, and background summary.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -25,10 +26,18 @@ impl CodingSession {
             parent_session_id: None,
             agent_kind: AgentKind::Main,
             model: Some(self.resolved.model.clone()),
-            permission_mode: Some(self.permission_mode.as_str().to_string()),
-            plan_mode: self.plan.is_active(),
             trigger: Some(self.extension_runtime.last_trigger()),
             background_work: self.background_work_summary(),
+            host: BTreeMap::from([
+                (
+                    "permission_mode".to_string(),
+                    serde_json::Value::String(self.permission_mode.as_str().to_string()),
+                ),
+                (
+                    "plan_mode".to_string(),
+                    serde_json::Value::Bool(self.plan.is_active()),
+                ),
+            ]),
         }
     }
 

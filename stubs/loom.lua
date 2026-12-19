@@ -116,10 +116,9 @@
 ---@field parent_session_id? string
 ---@field agent_kind "main"|"subagent"
 ---@field model? string
----@field permission_mode? string
----@field plan_mode boolean
 ---@field trigger? string
 ---@field background_work LoomBackgroundWork
+---@field host table<string, any> Generic host metadata (for example plan_mode, permission_mode)
 
 ---@class LoomBackgroundWork
 ---@field active integer
@@ -205,10 +204,9 @@
 ---@field parent_session_id? string Flattened from scope
 ---@field agent_kind? "main"|"subagent" Flattened from scope
 ---@field model? string Flattened from scope
----@field permission_mode? string Flattened from scope
----@field plan_mode? boolean Flattened from scope
 ---@field trigger? string Flattened from scope
 ---@field background_work? LoomBackgroundWork Flattened from scope
+---@field host? table<string, any> Generic host metadata flattened from scope
 ---@field tool_call_id? string Tool callbacks only
 ---@field tool_name? string Tool callbacks only
 ---@field is_cancelled? fun(): boolean Tool callbacks only
@@ -324,8 +322,8 @@ function loom.ui.withdraw_resource(uri) end
 --   ctx.close_ui(handle, reason), ctx.wait_ui(handle), ctx.request_ui(document)
 --   ctx.execute_tool(name, args, options)
 --   ctx.scope and flattened scope fields: session_id, agent_id,
---   parent_session_id, agent_kind, model, permission_mode, plan_mode, trigger,
---   background_work
+--   parent_session_id, agent_kind, model, trigger, background_work, and
+--   host (generic host metadata such as plan_mode and permission_mode)
 --   ctx.is_idle(), ctx.wait_for_idle(timeout_ms), ctx.abort(),
 --   ctx.compact(instructions), ctx.fork(entry_id),
 --   ctx.switch_session(session_id), ctx.navigate_tree(entry_id), ctx.reload(),

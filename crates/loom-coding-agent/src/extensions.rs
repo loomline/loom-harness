@@ -1,7 +1,7 @@
 //! Extension host loading bound to the session store so Lua scripts can
 //! persist custom entries and see the coding agent's capabilities.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -40,10 +40,15 @@ pub(crate) fn initial_main_scope(
         parent_session_id: None,
         agent_kind: AgentKind::Main,
         model: Some(model.to_string()),
-        permission_mode: Some(permission_mode.as_str().to_string()),
-        plan_mode,
         trigger: Some(trigger.to_string()),
         background_work: BackgroundWorkSummary::default(),
+        host: BTreeMap::from([
+            (
+                "permission_mode".to_string(),
+                serde_json::Value::String(permission_mode.as_str().to_string()),
+            ),
+            ("plan_mode".to_string(), serde_json::Value::Bool(plan_mode)),
+        ]),
     }
 }
 

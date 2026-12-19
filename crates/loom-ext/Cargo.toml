@@ -5,7 +5,6 @@ edition.workspace = true
 
 [dependencies]
 loom-core = { path = "../loom-core" }
-loom-subagent = { path = "../loom-subagent" }
 async-trait = "0.1"
 jsonschema = { version = "0.66", default-features = false }
 serde = { version = "1", features = ["derive"] }

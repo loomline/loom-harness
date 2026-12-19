@@ -3,6 +3,7 @@
 mod budget;
 mod contracts;
 mod definition;
+mod extension;
 mod runner;
 mod runtime;
 mod semaphore;
@@ -15,6 +16,10 @@ pub use contracts::{
     ParentChildRecord, SubAgentEvent, TaskSpawner,
 };
 pub use definition::{SubagentDefinition, SubagentRegistry, validate_definition};
+pub use extension::{
+    SUBAGENT_DEFINITION_KIND, decode_subagent_definition, encode_subagent_definition,
+    register_subagent, subagent_definitions,
+};
 pub use runner::{
     ChildAgentRunner, ChildFinalizeContext, ChildRunEndKind, ChildRunResult, ChildRunSpec,
     SubagentProgress,

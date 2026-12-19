@@ -95,8 +95,10 @@ Callback contexts are host tables, not globals:
   `fork(entry_id?)`, `switch_session(session_id)`, `navigate_tree(entry_id)`,
   `reload()`, `shutdown()`.
 - Execution scope: `ctx.scope` and flattened fields `session_id`, `agent_id`,
-  `parent_session_id`, `agent_kind` (`main`/`subagent`), `model`,
-  `permission_mode`, `plan_mode`, `trigger`, `background_work{active, queued}`.
+  `parent_session_id`, `agent_kind` (`main`/`subagent`), `model`, `trigger`,
+  `background_work{active, queued}`, and generic host metadata
+  `ctx.scope.host` (also flattened as `ctx.host`). Hosts define their own keys;
+  the coding agent currently provides `permission_mode` and `plan_mode` there.
 - Tool-callback fields: `tool_call_id`, `tool_name`, `is_cancelled()`,
   `emit_update(value)` (returns `false` without a progress receiver).
 - Job observation (`model:call`): `job_status(job_id)`,

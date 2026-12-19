@@ -260,7 +260,7 @@ async fn runtime_registrations_require_operation_capability_tokens() {
     assert!(set.middlewares().is_empty());
     assert!(set.skills().is_empty());
     assert!(set.templates().is_empty());
-    assert!(set.snapshot().subagents().is_empty());
+    assert!(set.subagents().is_empty());
 
     let errors = set.load_errors();
     for (dir_name, token, _) in ops {

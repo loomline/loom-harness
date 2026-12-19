@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -659,13 +660,15 @@ loom.register_tool{
         parent_session_id: Some("parent".to_string()),
         agent_kind: AgentKind::Subagent,
         model: Some("model-s".to_string()),
-        permission_mode: Some("ask".to_string()),
-        plan_mode: true,
         trigger: Some("user".to_string()),
         background_work: BackgroundWorkSummary {
             active: 0,
             queued: 0,
         },
+        host: BTreeMap::from([
+            ("permission_mode".to_string(), json!("ask")),
+            ("plan_mode".to_string(), json!(true)),
+        ]),
     };
     let tools = set.scoped(scope).tools();
     let tool = tools

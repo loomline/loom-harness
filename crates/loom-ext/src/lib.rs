@@ -29,12 +29,11 @@
 //! [`ExtensionHost::begin_generation`] activates the next generation and yields
 //! an [`ExtensionBuilder`]; [`ExtensionHost::publish`] swaps a finished
 //! snapshot atomically. Registration order is load order then registration
-//! order within each extension. Tools, commands, providers, skills,
-//! templates, and subagent definitions override earlier registrations by name
-//! (last wins, ordered by the winning registration); hooks, middleware, and
-//! event handlers append in
-//! registration order. Unregistering a winner removes it without re-revealing
-//! overridden entries.
+//! order within each extension. Tools, commands, providers, skills, templates,
+//! and extension-defined values override earlier registrations by name (last
+//! wins, ordered by the winning registration); hooks, middleware, and event
+//! handlers append in registration order. Unregistering a winner removes it
+//! without re-revealing overridden entries.
 //!
 //! Contexts and registration handles carry their generation. Once a newer
 //! generation is active, `append_entry`, registration calls, and `unregister`
@@ -71,8 +70,8 @@ mod ui;
 mod ui_descriptors;
 
 pub use api::{
-    CommandHandler, CommandInfo, Extension, ExtensionApi, ExtensionId, RegisteredCommand,
-    RegisteredSkill, RegisteredTemplate, RegistrationHandle, RegistrationId,
+    CommandHandler, CommandInfo, Extension, ExtensionApi, ExtensionId, ExtensionValue,
+    RegisteredCommand, RegisteredSkill, RegisteredTemplate, RegistrationHandle, RegistrationId,
 };
 pub use bus::{BusHandler, BusSink, publish_bus_event, validate_bus_topic};
 pub use cache::{CacheSink, EphemeralStore};

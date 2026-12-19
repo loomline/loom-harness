@@ -1,6 +1,6 @@
 mod common;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use futures::executor::block_on;
@@ -35,10 +35,9 @@ fn initialize_params_and_capabilities_are_forwarded_to_child() {
         parent_session_id: None,
         agent_kind: AgentKind::Main,
         model: Some("model-x".to_string()),
-        permission_mode: Some("ask".to_string()),
-        plan_mode: false,
         trigger: Some("session_start".to_string()),
         background_work: Default::default(),
+        host: BTreeMap::from([("permission_mode".to_string(), json!("ask"))]),
     };
     let schema = json!({
         "type": "object",

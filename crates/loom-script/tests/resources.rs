@@ -105,7 +105,7 @@ loom.register_command{
             "Summarize $1 in ${2:-one sentence}.",
         )]
     );
-    let subagents = set.snapshot().subagents();
+    let subagents = set.subagents();
     assert_eq!(subagents.len(), 1);
     let worker = &subagents[0];
     assert_eq!(worker.name, "worker");
@@ -175,7 +175,7 @@ loom.register_subagent{ name = "shared", description = "second", max_turns = 2 }
         set.templates(),
         vec![RegisteredTemplate::new("shared", "second", "two")]
     );
-    let subagents = set.snapshot().subagents();
+    let subagents = set.subagents();
     assert_eq!(subagents.len(), 1);
     assert_eq!(subagents[0].name, "shared");
     assert_eq!(subagents[0].description, "second");
@@ -216,7 +216,7 @@ fn register_subagent_validates_definition_fields() {
         ExtensionOptions::default().with_workspace_trusted(true),
     );
     let set = host.current();
-    assert!(set.snapshot().subagents().is_empty());
+    assert!(set.subagents().is_empty());
     let errors = set.load_errors();
     for (_, _, expected) in cases {
         assert!(

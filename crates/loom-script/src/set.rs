@@ -163,7 +163,7 @@ impl ExtensionSet {
     }
 
     pub fn subagents(&self) -> Vec<SubagentDefinition> {
-        self.snapshot.subagents()
+        loom_subagent::subagent_definitions(&self.snapshot)
     }
 
     /// Metadata for every planned extension, including load errors.
@@ -190,7 +190,7 @@ impl ExtensionSet {
             && self.snapshot.providers().is_empty()
             && self.snapshot.skills().is_empty()
             && self.snapshot.templates().is_empty()
-            && self.snapshot.subagents().is_empty()
+            && self.snapshot.extension_values().is_empty()
             && self.snapshot.settled_handlers().is_empty()
             && self.snapshot.session_mutation_handlers().is_empty()
             && !self.has_event_handlers()

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -29,13 +30,12 @@ fn scope() -> ExecutionScope {
         parent_session_id: None,
         agent_kind: AgentKind::Main,
         model: None,
-        permission_mode: None,
-        plan_mode: false,
         trigger: None,
         background_work: BackgroundWorkSummary {
             active: 2,
             queued: 3,
         },
+        host: BTreeMap::new(),
     }
 }
 

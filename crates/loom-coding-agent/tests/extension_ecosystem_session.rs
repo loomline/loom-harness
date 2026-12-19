@@ -1,5 +1,6 @@
 mod extension_ecosystem_common;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use extension_ecosystem_common::{
@@ -659,10 +660,9 @@ loom.register_command{
         parent_session_id: None,
         agent_kind: AgentKind::Main,
         model: None,
-        permission_mode: None,
-        plan_mode: false,
         trigger: None,
         background_work: BackgroundWorkSummary::default(),
+        host: BTreeMap::new(),
     };
     let output = set
         .run_command_scoped("probe", "", scope)

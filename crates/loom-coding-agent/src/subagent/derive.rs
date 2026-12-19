@@ -1,6 +1,6 @@
 //! Child context derivation from the immediate parent's effective state.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -159,10 +159,18 @@ pub(crate) fn derive_child_context(
         parent_session_id: Some(parent.session_id.clone()),
         agent_kind: AgentKind::Subagent,
         model: Some(model.clone()),
-        permission_mode: Some(permission_snapshot.mode().as_str().to_string()),
-        plan_mode: parent.permission_snapshot.is_plan_mode(),
         trigger: Some("subagent".to_string()),
         background_work: BackgroundWorkSummary::default(),
+        host: BTreeMap::from([
+            (
+                "permission_mode".to_string(),
+                serde_json::Value::String(permission_snapshot.mode().as_str().to_string()),
+            ),
+            (
+                "plan_mode".to_string(),
+                serde_json::Value::Bool(parent.permission_snapshot.is_plan_mode()),
+            ),
+        ]),
     };
     #[cfg(feature = "scripting")]
     let child_scoped = parent.extension_set.as_ref().map(|set| {

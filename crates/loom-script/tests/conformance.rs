@@ -70,13 +70,15 @@ fn child_scope() -> ExecutionScope {
         parent_session_id: Some("parent-child".to_string()),
         agent_kind: AgentKind::Subagent,
         model: Some("child-model".to_string()),
-        permission_mode: Some("ask".to_string()),
-        plan_mode: true,
         trigger: Some("subagent".to_string()),
         background_work: BackgroundWorkSummary {
             active: 2,
             queued: 1,
         },
+        host: BTreeMap::from([
+            ("permission_mode".to_string(), json!("ask")),
+            ("plan_mode".to_string(), json!(true)),
+        ]),
     }
 }
 
@@ -176,8 +178,8 @@ loom.register_tool{
       tostring(ctx.parent_session_id),
       tostring(ctx.agent_kind),
       tostring(ctx.model),
-      tostring(ctx.permission_mode),
-      tostring(ctx.plan_mode),
+      tostring(ctx.scope and ctx.scope.host and ctx.scope.host.permission_mode),
+      tostring(ctx.scope and ctx.scope.host and ctx.scope.host.plan_mode),
       tostring(ctx.trigger),
       tostring(ctx.background_work.active),
       tostring(ctx.background_work.queued),
@@ -206,7 +208,7 @@ loom.on("before_tool_call", function(ev, ctx)
     tostring(ctx.agent_id),
     tostring(ctx.parent_session_id),
     tostring(ctx.agent_kind),
-    tostring(ctx.plan_mode),
+    tostring(ctx.scope and ctx.scope.host and ctx.scope.host.plan_mode),
     tostring(ctx.scope and ctx.scope.agent_id),
   }, ":")
 end)

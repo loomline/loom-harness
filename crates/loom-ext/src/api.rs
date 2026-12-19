@@ -6,14 +6,13 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use loom_core::{Hook, LoomError, Middleware, ModelProvider, Tool};
-use loom_subagent::SubagentDefinition;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::bus::{BusHandler, validate_bus_topic};
 use crate::capability::{
     COMMAND_REGISTER, CapabilityGrant, EVENT_SUBSCRIBE, HOOK_REGISTER, MIDDLEWARE_REGISTER,
-    PROVIDER_REGISTER, SKILL_REGISTER, SUBAGENT_REGISTER, TEMPLATE_REGISTER, TOOL_REGISTER,
+    PROVIDER_REGISTER, SKILL_REGISTER, TEMPLATE_REGISTER, TOOL_REGISTER,
 };
 use crate::context::{CommandContext, ExtensionContext};
 use crate::event::{EventHandler, EventKind, Generation, SessionShutdownReason};
@@ -190,6 +189,28 @@ impl RegisteredTemplate {
     }
 }
 
+/// Opaque extension-defined value registered under a kind and name.
+///
+/// Capability crates own the `kind` and the schema of `value`; this crate only
+/// enforces capability checks, stale-generation protection, and last-wins
+/// replacement per `(kind, name)` pair.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExtensionValue {
+    pub kind: String,
+    pub name: String,
+    pub value: Value,
+}
+
+impl ExtensionValue {
+    pub fn new(kind: impl Into<String>, name: impl Into<String>, value: Value) -> Self {
+        Self {
+            kind: kind.into(),
+            name: name.into(),
+            value,
+        }
+    }
+}
+
 /// Lifetime hooks for a Rust or Lua-backed extension implementation.
 /// Defaults are no-ops so extensions only implement what they need.
 #[async_trait]
@@ -346,12 +367,15 @@ impl<'a> ExtensionApi<'a> {
         self.registry.add_template(&self.context, template)
     }
 
-    pub fn register_subagent(
+    /// Registers an opaque kind/name/value entry. Requires `capability` and
+    /// an active generation; later same-kind, same-name registrations win.
+    pub fn register_extension_value(
         &mut self,
-        definition: SubagentDefinition,
+        capability: &str,
+        value: ExtensionValue,
     ) -> Result<RegistrationHandle, LoomError> {
-        self.authorize(SUBAGENT_REGISTER)?;
-        self.registry.add_subagent(&self.context, definition)
+        self.authorize(capability)?;
+        self.registry.add_extension_value(&self.context, value)
     }
 
     pub fn append_entry(&self, namespace: &str, data: Value) -> Result<String, LoomError> {

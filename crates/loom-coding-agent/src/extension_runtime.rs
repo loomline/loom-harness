@@ -56,7 +56,7 @@ pub(crate) struct Receipt {
 }
 
 /// Stable admission result returned to the caller/emitter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AdmissionResult {
     pub outcome: InputOutcome,
     pub reason: Option<InputRefusal>,
@@ -706,7 +706,14 @@ impl ExtensionRuntime {
             (state.plan_mode, state.interrupted)
         };
         if plan_mode {
-            return self.refuse(receipt_key, extension_id, InputRefusal::PlanMode);
+            return self.refuse(
+                receipt_key,
+                extension_id,
+                InputRefusal::Host {
+                    code: "plan_mode".to_string(),
+                    message: "plan mode blocks extension input".to_string(),
+                },
+            );
         }
         if interrupted {
             return self.refuse(receipt_key, extension_id, InputRefusal::Interrupted);
@@ -871,7 +878,7 @@ impl ExtensionRuntime {
             key,
             Receipt {
                 outcome: InputOutcome::Refused,
-                reason: Some(refusal),
+                reason: Some(refusal.clone()),
                 branch_leaf,
             },
         );
@@ -1103,7 +1110,7 @@ impl ExtensionRuntime {
 
 fn duplicate_from_receipt(receipt: &Receipt) -> AdmissionResult {
     let reason = match receipt.outcome {
-        InputOutcome::Refused => receipt.reason,
+        InputOutcome::Refused => receipt.reason.clone(),
         InputOutcome::Started | InputOutcome::Queued => Some(InputRefusal::Duplicate),
     };
     AdmissionResult {

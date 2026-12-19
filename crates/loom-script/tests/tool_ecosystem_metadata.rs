@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use loom_core::{
@@ -313,13 +314,12 @@ loom.register_tool{
         parent_session_id: None,
         agent_kind: AgentKind::Main,
         model: None,
-        permission_mode: None,
-        plan_mode: false,
         trigger: None,
         background_work: BackgroundWorkSummary {
             active: 0,
             queued: 0,
         },
+        host: BTreeMap::new(),
     };
     let scoped = set.scoped(scope);
     let scoped_listed: Vec<(String, ToolOrigin)> = scoped

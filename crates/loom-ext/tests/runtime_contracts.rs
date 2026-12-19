@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -15,13 +16,15 @@ fn scope(session: &str, agent: &str) -> ExecutionScope {
         parent_session_id: None,
         agent_kind: AgentKind::Main,
         model: Some("model-x".to_string()),
-        permission_mode: Some("ask".to_string()),
-        plan_mode: false,
         trigger: Some("user".to_string()),
         background_work: BackgroundWorkSummary {
             active: 1,
             queued: 2,
         },
+        host: BTreeMap::from([
+            ("permission_mode".to_string(), json!("ask")),
+            ("plan_mode".to_string(), json!(false)),
+        ]),
     }
 }
 
@@ -548,10 +551,21 @@ fn runtime_input_request_builders_and_serde() {
         serde_json::to_value(InputOutcome::Refused).unwrap(),
         "refused"
     );
+    assert_eq!(serde_json::to_value(InputRefusal::Busy).unwrap(), "busy");
+    let host_refusal = InputRefusal::Host {
+        code: "plan_mode".to_string(),
+        message: "plan mode is active".to_string(),
+    };
+    let host_value = serde_json::to_value(&host_refusal).unwrap();
     assert_eq!(
-        serde_json::to_value(InputRefusal::PlanMode).unwrap(),
-        "plan_mode"
+        host_value,
+        json!({ "host": { "code": "plan_mode", "message": "plan mode is active" } })
     );
+    assert_eq!(
+        serde_json::from_value::<InputRefusal>(host_value).unwrap(),
+        host_refusal
+    );
+    assert_ne!(host_refusal, InputRefusal::InvalidInput);
     assert_eq!(
         serde_json::to_value(AgentKind::Subagent).unwrap(),
         "subagent"
@@ -571,18 +585,35 @@ fn runtime_input_request_builders_and_serde() {
         parent_session_id: None,
         agent_kind: AgentKind::Main,
         model: None,
-        permission_mode: None,
-        plan_mode: false,
         trigger: None,
         background_work: BackgroundWorkSummary::default(),
+        host: BTreeMap::new(),
     };
     let default_value = serde_json::to_value(&default_scope).unwrap();
     assert!(default_value.get("parent_session_id").is_none());
     assert!(default_value.get("model").is_none());
+    assert!(default_value.get("host").is_none());
     assert_eq!(default_value["agent_kind"], "main");
     assert_eq!(
         serde_json::from_value::<ExecutionScope>(default_value).unwrap(),
         default_scope
+    );
+
+    let with_host = scope("s", "a").with_host("custom", json!({ "n": 1 }));
+    assert_eq!(with_host.host_str("permission_mode"), Some("ask"));
+    assert_eq!(with_host.host_bool("plan_mode"), Some(false));
+    assert_eq!(with_host.host_value("custom"), Some(&json!({ "n": 1 })));
+    let mut inserted = default_scope.clone();
+    inserted.insert_host("flag", true);
+    assert_eq!(inserted.host_bool("flag"), Some(true));
+    assert_eq!(inserted.host_value("missing"), None);
+    let host_value = serde_json::to_value(&with_host).unwrap();
+    assert_eq!(host_value["host"]["permission_mode"], "ask");
+    assert!(host_value.get("permission_mode").is_none());
+    assert!(host_value.get("plan_mode").is_none());
+    assert_eq!(
+        serde_json::from_value::<ExecutionScope>(host_value).unwrap(),
+        with_host
     );
 
     let roundtrip: RuntimeInputRequest =
@@ -630,4 +661,13 @@ fn context_scoped_clone_replaces_only_scope() {
     assert_eq!(sink.log.lock().unwrap().len(), 1);
     assert_eq!(input.requests.lock().unwrap().len(), 1);
     let _ = model;
+}
+
+#[test]
+fn loom_ext_does_not_depend_on_loom_subagent() {
+    let cargo = include_str!("../Cargo.toml");
+    assert!(
+        !cargo.contains("loom-subagent"),
+        "loom-ext must stay independent of loom-subagent"
+    );
 }

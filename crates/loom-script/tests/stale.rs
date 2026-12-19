@@ -155,7 +155,7 @@ loom.register_tool{
     assert!(set_v2.middlewares().is_empty());
     assert!(set_v2.skills().is_empty());
     assert!(set_v2.templates().is_empty());
-    assert!(set_v2.snapshot().subagents().is_empty());
+    assert!(set_v2.subagents().is_empty());
     assert!(set_v2.hooks().is_empty());
     assert!(sink.entries.lock().unwrap().is_empty());
 

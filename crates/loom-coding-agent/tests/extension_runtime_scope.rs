@@ -28,7 +28,7 @@ loom.register_tool{
       tostring(ctx.parent_session_id),
       tostring(ctx.agent_kind),
       tostring(ctx.model),
-      tostring(ctx.plan_mode),
+      tostring(ctx.host.plan_mode),
       tostring(ctx.trigger),
       tostring(ctx.background_work.active) .. ":" .. tostring(ctx.background_work.queued),
       tostring(ctx.scope and ctx.scope.agent_id),
@@ -48,7 +48,7 @@ loom.register_tool{
       tostring(ctx.parent_session_id),
       tostring(ctx.agent_kind),
       tostring(ctx.model),
-      tostring(ctx.plan_mode),
+      tostring(ctx.host.plan_mode),
       tostring(ctx.trigger),
       tostring(ctx.background_work.active) .. ":" .. tostring(ctx.background_work.queued),
     }, "|")

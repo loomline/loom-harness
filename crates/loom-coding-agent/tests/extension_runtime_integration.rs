@@ -44,23 +44,23 @@ fn main_scope_reflects_session_state() {
     assert_eq!(scope.parent_session_id, None);
     assert_eq!(scope.agent_kind, AgentKind::Main);
     assert_eq!(scope.model.as_deref(), Some("test-model"));
-    assert_eq!(scope.permission_mode.as_deref(), Some("dont-ask"));
-    assert!(!scope.plan_mode);
+    assert_eq!(scope.host_str("permission_mode"), Some("dont-ask"));
+    assert!(!scope.host_bool("plan_mode").unwrap_or(false));
     assert_eq!(scope.trigger.as_deref(), Some("user"));
     assert_eq!(scope.background_work, BackgroundWorkSummary::default());
 
     session.set_plan_mode(true);
     let scope = session.main_scope();
-    assert!(scope.plan_mode);
-    assert_eq!(scope.permission_mode.as_deref(), Some("dont-ask"));
+    assert!(scope.host_bool("plan_mode").unwrap_or(false));
+    assert_eq!(scope.host_str("permission_mode"), Some("dont-ask"));
     session.set_plan_mode(false);
-    assert!(!session.main_scope().plan_mode);
+    assert!(!session.main_scope().host_bool("plan_mode").unwrap_or(false));
 
     session
         .set_permission_mode(PermissionMode::new("default"))
         .unwrap();
     assert_eq!(
-        session.main_scope().permission_mode.as_deref(),
+        session.main_scope().host_str("permission_mode"),
         Some("default")
     );
     assert!(
@@ -69,7 +69,7 @@ fn main_scope_reflects_session_state() {
             .is_err()
     );
     assert_eq!(
-        session.main_scope().permission_mode.as_deref(),
+        session.main_scope().host_str("permission_mode"),
         Some("default")
     );
 

@@ -2,6 +2,8 @@
 //! mediated input requests, auxiliary model jobs, and durable extension state
 //! reads.
 
+use std::collections::BTreeMap;
+
 use loom_core::{AgentInput, ErrorKind, LoomError, Message};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -30,7 +32,10 @@ pub struct BackgroundWorkSummary {
 
 /// Identity and runtime context for an extension callback or event. Hosts
 /// build one per session/agent and attach it to extension contexts.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Generic identity fields live here; host- or application-specific state
+/// belongs in [`ExecutionScope::host`] under host-chosen keys.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExecutionScope {
     pub session_id: String,
     pub agent_id: String,
@@ -41,13 +46,40 @@ pub struct ExecutionScope {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub permission_mode: Option<String>,
-    #[serde(default)]
-    pub plan_mode: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger: Option<String>,
     #[serde(default)]
     pub background_work: BackgroundWorkSummary,
+    /// Host-defined metadata exposed to extensions as generic key/value data.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub host: BTreeMap<String, Value>,
+}
+
+impl ExecutionScope {
+    /// Looks up one host metadata value.
+    pub fn host_value(&self, key: &str) -> Option<&Value> {
+        self.host.get(key)
+    }
+
+    /// Looks up one string-valued host metadata entry.
+    pub fn host_str(&self, key: &str) -> Option<&str> {
+        self.host_value(key).and_then(Value::as_str)
+    }
+
+    /// Looks up one boolean-valued host metadata entry.
+    pub fn host_bool(&self, key: &str) -> Option<bool> {
+        self.host_value(key).and_then(Value::as_bool)
+    }
+
+    /// Inserts one host metadata entry.
+    pub fn insert_host(&mut self, key: impl Into<String>, value: impl Into<Value>) {
+        self.host.insert(key.into(), value.into());
+    }
+
+    /// Builder variant of [`Self::insert_host`].
+    pub fn with_host(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
+        self.insert_host(key, value);
+        self
+    }
 }
 
 /// Scope carried by extension lifecycle events.
@@ -117,7 +149,7 @@ pub enum InputOutcome {
 }
 
 /// Stable structured refusal codes for runtime input admission.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputRefusal {
     Busy,
@@ -131,9 +163,13 @@ pub enum InputRefusal {
     AdmissionLimit,
     Duplicate,
     Cancelled,
-    PlanMode,
     CapabilityDenied,
     InvalidInput,
+    /// Host-defined refusal carrying a stable code and human-readable message.
+    Host {
+        code: String,
+        message: String,
+    },
 }
 
 /// Request for a host-owned, tool-less auxiliary model completion.
