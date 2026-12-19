@@ -345,3 +345,325 @@ fn extension_context_declares_and_withdraws_owned_resources() {
         assert!(error.message.contains("stale extension generation"));
     });
 }
+
+struct RecordingDescriptorSink {
+    descriptors: Mutex<Vec<(String, Generation, UiDescriptor)>>,
+    removed: Mutex<Vec<(String, Generation, String)>>,
+    render: Mutex<Vec<(String, Generation, UiRenderDescriptor)>>,
+    render_removed: Mutex<Vec<(String, Generation, UiRenderKind, String)>>,
+    cleared: Mutex<Vec<(String, Generation)>>,
+    fail: Mutex<Option<LoomError>>,
+}
+
+impl RecordingDescriptorSink {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            descriptors: Mutex::new(Vec::new()),
+            removed: Mutex::new(Vec::new()),
+            render: Mutex::new(Vec::new()),
+            render_removed: Mutex::new(Vec::new()),
+            cleared: Mutex::new(Vec::new()),
+            fail: Mutex::new(None),
+        })
+    }
+
+    fn check(&self) -> Result<(), LoomError> {
+        if let Some(error) = self.fail.lock().unwrap().clone() {
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+impl UiDescriptorSink for RecordingDescriptorSink {
+    fn set_descriptor(
+        &self,
+        extension: &str,
+        generation: Generation,
+        descriptor: UiDescriptor,
+    ) -> Result<(), LoomError> {
+        self.check()?;
+        self.descriptors
+            .lock()
+            .unwrap()
+            .push((extension.to_string(), generation, descriptor));
+        Ok(())
+    }
+
+    fn remove_descriptor(
+        &self,
+        extension: &str,
+        generation: Generation,
+        id: &str,
+    ) -> Result<bool, LoomError> {
+        self.check()?;
+        self.removed
+            .lock()
+            .unwrap()
+            .push((extension.to_string(), generation, id.to_string()));
+        Ok(true)
+    }
+
+    fn set_render_descriptor(
+        &self,
+        extension: &str,
+        generation: Generation,
+        descriptor: UiRenderDescriptor,
+    ) -> Result<(), LoomError> {
+        self.check()?;
+        self.render
+            .lock()
+            .unwrap()
+            .push((extension.to_string(), generation, descriptor));
+        Ok(())
+    }
+
+    fn remove_render_descriptor(
+        &self,
+        extension: &str,
+        generation: Generation,
+        kind: UiRenderKind,
+        custom_type: &str,
+    ) -> Result<bool, LoomError> {
+        self.check()?;
+        self.render_removed.lock().unwrap().push((
+            extension.to_string(),
+            generation,
+            kind,
+            custom_type.to_string(),
+        ));
+        Ok(false)
+    }
+
+    fn clear(&self, extension: &str, generation: Generation) -> Result<(), LoomError> {
+        self.check()?;
+        self.cleared
+            .lock()
+            .unwrap()
+            .push((extension.to_string(), generation));
+        Ok(())
+    }
+}
+
+fn sink_context(
+    requires: &[&str],
+    sink: Option<Arc<dyn UiDescriptorSink>>,
+) -> (Arc<GenerationClock>, ExtensionContext) {
+    let clock = Arc::new(GenerationClock::new(Generation::new(1)));
+    let manifest = manifest_with_requires("ext", requires);
+    let grant = CapabilityGrant::from_manifest(&manifest, &HostCapabilities::standard()).unwrap();
+    let context = ExtensionContext::new(
+        ExtensionId::new("ext"),
+        Generation::new(1),
+        grant,
+        Arc::clone(&clock),
+    );
+    let context = match sink {
+        Some(sink) => context.with_ui_descriptor_sink(sink),
+        None => context,
+    };
+    (clock, context)
+}
+
+#[test]
+fn context_stamps_validates_and_delegates_descriptor_operations() {
+    let sink = RecordingDescriptorSink::new();
+    let sink_dyn: Arc<dyn UiDescriptorSink> = sink.clone();
+    let (_, context) = sink_context(&[UI_REQUEST], Some(sink_dyn));
+
+    let mut spoofed = descriptor();
+    spoofed.extension = "other".to_string();
+    context.set_ui_descriptor(spoofed).unwrap();
+    let recorded = sink.descriptors.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].0, "ext");
+    assert_eq!(recorded[0].1, Generation::new(1));
+    assert_eq!(recorded[0].2.extension, "ext");
+
+    let mut invalid = descriptor();
+    invalid.progress = Some(UiDescriptorProgress {
+        current: 3,
+        total: Some(2),
+    });
+    let error = context.set_ui_descriptor(invalid).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::InvalidRequest);
+    assert_eq!(
+        error.details.unwrap()["reason"],
+        REASON_INVALID_UI_DESCRIPTOR
+    );
+    assert_eq!(sink.descriptors.lock().unwrap().len(), 1);
+
+    assert!(context.remove_ui_descriptor("goal").unwrap());
+    assert_eq!(
+        sink.removed.lock().unwrap().as_slice(),
+        &[("ext".to_string(), Generation::new(1), "goal".to_string())]
+    );
+    let error = context.remove_ui_descriptor("").unwrap_err();
+    assert_eq!(error.kind, ErrorKind::InvalidRequest);
+    assert_eq!(sink.removed.lock().unwrap().len(), 1);
+
+    let mut render = render_descriptor();
+    render.extension = "spoofed".to_string();
+    context.set_ui_render_descriptor(render).unwrap();
+    let render_recorded = sink.render.lock().unwrap().clone();
+    assert_eq!(render_recorded.len(), 1);
+    assert_eq!(render_recorded[0].0, "ext");
+    assert_eq!(render_recorded[0].2.extension, "ext");
+
+    let mut invalid_render = render_descriptor();
+    invalid_render.fallback_text = String::new();
+    let error = context
+        .set_ui_render_descriptor(invalid_render)
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::InvalidRequest);
+    assert_eq!(sink.render.lock().unwrap().len(), 1);
+
+    assert!(
+        !context
+            .remove_ui_render_descriptor(UiRenderKind::Message, "card")
+            .unwrap()
+    );
+    assert_eq!(
+        sink.render_removed.lock().unwrap().as_slice(),
+        &[(
+            "ext".to_string(),
+            Generation::new(1),
+            UiRenderKind::Message,
+            "card".to_string()
+        )]
+    );
+    assert!(
+        context
+            .remove_ui_render_descriptor(UiRenderKind::Message, "bad type")
+            .is_err()
+    );
+
+    context.clear_ui_descriptors().unwrap();
+    assert_eq!(
+        sink.cleared.lock().unwrap().as_slice(),
+        &[("ext".to_string(), Generation::new(1))]
+    );
+}
+
+#[test]
+fn context_descriptor_operations_fail_closed_on_capability_staleness_and_sink() {
+    let sink = RecordingDescriptorSink::new();
+    let sink_dyn: Arc<dyn UiDescriptorSink> = sink.clone();
+    let (_, no_capability) = sink_context(&[], Some(sink_dyn));
+    for error in [
+        no_capability.set_ui_descriptor(descriptor()).unwrap_err(),
+        no_capability.remove_ui_descriptor("goal").unwrap_err(),
+        no_capability
+            .set_ui_render_descriptor(render_descriptor())
+            .unwrap_err(),
+        no_capability
+            .remove_ui_render_descriptor(UiRenderKind::Message, "card")
+            .unwrap_err(),
+        no_capability.clear_ui_descriptors().unwrap_err(),
+    ] {
+        assert_eq!(error.kind, ErrorKind::Permission);
+        assert!(error.message.contains("ui:request"), "{}", error.message);
+    }
+    assert!(sink.descriptors.lock().unwrap().is_empty());
+    assert!(sink.cleared.lock().unwrap().is_empty());
+
+    let (clock, stale_context) = sink_context(&[UI_REQUEST], Some(sink.clone()));
+    let _next = clock.begin_generation();
+    for error in [
+        stale_context.set_ui_descriptor(descriptor()).unwrap_err(),
+        stale_context.remove_ui_descriptor("goal").unwrap_err(),
+        stale_context
+            .set_ui_render_descriptor(render_descriptor())
+            .unwrap_err(),
+        stale_context
+            .remove_ui_render_descriptor(UiRenderKind::Message, "card")
+            .unwrap_err(),
+        stale_context.clear_ui_descriptors().unwrap_err(),
+    ] {
+        assert_eq!(error.kind, ErrorKind::InvalidRequest);
+        assert!(
+            error.message.contains("stale extension generation"),
+            "{}",
+            error.message
+        );
+    }
+    assert!(sink.descriptors.lock().unwrap().is_empty());
+
+    let (_, no_sink) = sink_context(&[UI_REQUEST], None);
+    for error in [
+        no_sink.set_ui_descriptor(descriptor()).unwrap_err(),
+        no_sink.remove_ui_descriptor("goal").unwrap_err(),
+        no_sink
+            .set_ui_render_descriptor(render_descriptor())
+            .unwrap_err(),
+        no_sink
+            .remove_ui_render_descriptor(UiRenderKind::Message, "card")
+            .unwrap_err(),
+        no_sink.clear_ui_descriptors().unwrap_err(),
+    ] {
+        assert_eq!(error.kind, ErrorKind::Config);
+        assert!(
+            error.message.contains("no UI descriptor sink"),
+            "{}",
+            error.message
+        );
+    }
+
+    let failing_sink = RecordingDescriptorSink::new();
+    *failing_sink.fail.lock().unwrap() = Some(LoomError::new(ErrorKind::Internal, "sink down"));
+    let failing_dyn: Arc<dyn UiDescriptorSink> = failing_sink;
+    let (_, failing) = sink_context(&[UI_REQUEST], Some(failing_dyn));
+    let error = failing.set_ui_descriptor(descriptor()).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Internal);
+    assert!(error.message.contains("sink down"));
+}
+
+#[test]
+fn scoped_context_keeps_owner_and_sink_identity() {
+    let sink = RecordingDescriptorSink::new();
+    let sink_dyn: Arc<dyn UiDescriptorSink> = sink.clone();
+    let (_, context) = sink_context(&[UI_REQUEST], Some(sink_dyn));
+    let scope = ExecutionScope {
+        session_id: "sess".to_string(),
+        agent_id: "agent".to_string(),
+        parent_session_id: None,
+        agent_kind: AgentKind::Main,
+        model: None,
+        permission_mode: None,
+        plan_mode: false,
+        trigger: None,
+        background_work: BackgroundWorkSummary::default(),
+    };
+    let scoped = context.scoped(scope);
+    assert_eq!(scoped.extension_id(), context.extension_id());
+    assert_eq!(scoped.generation(), context.generation());
+    assert!(scoped.ui_descriptor_sink().is_some());
+    scoped.set_ui_descriptor(descriptor()).unwrap();
+    let recorded = sink.descriptors.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].0, "ext");
+    assert_eq!(recorded[0].2.extension, "ext");
+    assert!(format!("{scoped:?}").contains("has_ui_descriptor_sink: true"));
+}
+
+#[test]
+fn extension_host_attaches_descriptor_sink_to_builder_contexts() {
+    let sink = RecordingDescriptorSink::new();
+    let sink_dyn: Arc<dyn UiDescriptorSink> = sink.clone();
+    let host = ExtensionHost::new(HostCapabilities::standard()).with_ui_descriptor_sink(sink_dyn);
+    assert!(host.ui_descriptor_sink().is_some());
+    assert!(format!("{host:?}").contains("has_ui_descriptor_sink: true"));
+    let mut builder = host.begin_generation();
+    let api = builder
+        .begin_extension("ext", manifest_with_requires("ext", &[UI_REQUEST]))
+        .unwrap();
+    assert!(api.context().ui_descriptor_sink().is_some());
+    api.context().set_ui_descriptor(descriptor()).unwrap();
+    api.context().clear_ui_descriptors().unwrap();
+    let snapshot = builder.finish();
+    host.publish(snapshot).unwrap();
+    let recorded = sink.descriptors.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].0, "ext");
+    assert_eq!(sink.cleared.lock().unwrap().len(), 1);
+}

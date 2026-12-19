@@ -694,6 +694,7 @@ pub(crate) fn setup_lua(lua: &Lua, state: &Rc<RefCell<SetupState>>) -> LuaResult
     install_lifetimes(lua, &loom, state)?;
     install_bus(lua, &loom, state)?;
     install_jobs(lua, &loom, state)?;
+    crate::ui::install_ui(lua, &loom, state)?;
 
     lua.globals().set("loom", loom)?;
     Ok(())

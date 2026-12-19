@@ -25,6 +25,10 @@ use crate::runtime::{
 use crate::ui::{
     ExtensionUiBroker, ExtensionUiHandle, ExtensionUiRequest, ExtensionUiResponse, UiDocument,
 };
+use crate::ui_descriptors::{
+    UiDescriptor, UiDescriptorSink, UiRenderDescriptor, UiRenderKind, validate_render_custom_type,
+    validate_ui_descriptor, validate_ui_descriptor_id, validate_ui_render_descriptor,
+};
 
 /// Host sink for entries appended by extensions. Persistence lives outside
 /// this crate; implementations attach a namespace to the session log.
@@ -180,6 +184,7 @@ pub struct ExtensionContext {
     clock: Arc<GenerationClock>,
     entry_sink: Option<Arc<dyn EntrySink>>,
     ui_broker: Option<Arc<dyn ExtensionUiBroker>>,
+    ui_descriptor_sink: Option<Arc<dyn UiDescriptorSink>>,
     input_sink: Option<Arc<dyn RuntimeInputSink>>,
     model_job_sink: Option<Arc<dyn ModelJobSink>>,
     session_control_sink: Option<Arc<dyn SessionControlSink>>,
@@ -206,6 +211,7 @@ impl ExtensionContext {
             clock,
             entry_sink: None,
             ui_broker: None,
+            ui_descriptor_sink: None,
             input_sink: None,
             model_job_sink: None,
             session_control_sink: None,
@@ -226,6 +232,11 @@ impl ExtensionContext {
 
     pub fn with_ui_broker(mut self, broker: Arc<dyn ExtensionUiBroker>) -> Self {
         self.ui_broker = Some(broker);
+        self
+    }
+
+    pub fn with_ui_descriptor_sink(mut self, sink: Arc<dyn UiDescriptorSink>) -> Self {
+        self.ui_descriptor_sink = Some(sink);
         self
     }
 
@@ -336,6 +347,10 @@ impl ExtensionContext {
 
     pub fn ui_broker(&self) -> Option<Arc<dyn ExtensionUiBroker>> {
         self.ui_broker.clone()
+    }
+
+    pub fn ui_descriptor_sink(&self) -> Option<Arc<dyn UiDescriptorSink>> {
+        self.ui_descriptor_sink.clone()
     }
 
     pub fn input_sink(&self) -> Option<Arc<dyn RuntimeInputSink>> {
@@ -476,6 +491,75 @@ impl ExtensionContext {
                 format!("extension `{}` has no UI broker", self.extension_id),
             )
         })
+    }
+
+    fn ui_descriptor_sink_required(&self) -> Result<Arc<dyn UiDescriptorSink>, LoomError> {
+        self.ui_descriptor_sink.clone().ok_or_else(|| {
+            LoomError::new(
+                ErrorKind::Config,
+                format!(
+                    "extension `{}` has no UI descriptor sink",
+                    self.extension_id
+                ),
+            )
+        })
+    }
+
+    /// Publishes or replaces a declarative UI descriptor. The host stamps the
+    /// owning extension before validating bounds so scripts cannot claim
+    /// another extension; fails closed on missing `ui:request`, stale
+    /// generation, invalid bounds, or a missing sink.
+    pub fn set_ui_descriptor(&self, mut descriptor: UiDescriptor) -> Result<(), LoomError> {
+        self.authorize_ui()?;
+        descriptor.extension = self.extension_id.as_str().to_string();
+        validate_ui_descriptor(&descriptor)?;
+        let sink = self.ui_descriptor_sink_required()?;
+        sink.set_descriptor(self.extension_id.as_str(), self.generation, descriptor)
+    }
+
+    /// Removes one declarative descriptor owned by this extension.
+    pub fn remove_ui_descriptor(&self, id: &str) -> Result<bool, LoomError> {
+        self.authorize_ui()?;
+        validate_ui_descriptor_id(id)?;
+        let sink = self.ui_descriptor_sink_required()?;
+        sink.remove_descriptor(self.extension_id.as_str(), self.generation, id)
+    }
+
+    /// Publishes or replaces a structured render descriptor. The host stamps
+    /// the owning extension before validating bounds.
+    pub fn set_ui_render_descriptor(
+        &self,
+        mut descriptor: UiRenderDescriptor,
+    ) -> Result<(), LoomError> {
+        self.authorize_ui()?;
+        descriptor.extension = self.extension_id.as_str().to_string();
+        validate_ui_render_descriptor(&descriptor)?;
+        let sink = self.ui_descriptor_sink_required()?;
+        sink.set_render_descriptor(self.extension_id.as_str(), self.generation, descriptor)
+    }
+
+    /// Removes one structured render descriptor owned by this extension.
+    pub fn remove_ui_render_descriptor(
+        &self,
+        kind: UiRenderKind,
+        custom_type: &str,
+    ) -> Result<bool, LoomError> {
+        self.authorize_ui()?;
+        validate_render_custom_type(custom_type)?;
+        let sink = self.ui_descriptor_sink_required()?;
+        sink.remove_render_descriptor(
+            self.extension_id.as_str(),
+            self.generation,
+            kind,
+            custom_type,
+        )
+    }
+
+    /// Clears every descriptor and render descriptor owned by this extension.
+    pub fn clear_ui_descriptors(&self) -> Result<(), LoomError> {
+        self.authorize_ui()?;
+        let sink = self.ui_descriptor_sink_required()?;
+        sink.clear(self.extension_id.as_str(), self.generation)
     }
 
     fn validate_ui_handle(&self, handle: &ExtensionUiHandle) -> Result<(), LoomError> {
@@ -700,6 +784,7 @@ impl fmt::Debug for ExtensionContext {
             .field("capabilities", &self.capabilities)
             .field("has_entry_sink", &self.entry_sink.is_some())
             .field("has_ui_broker", &self.ui_broker.is_some())
+            .field("has_ui_descriptor_sink", &self.ui_descriptor_sink.is_some())
             .field("has_input_sink", &self.input_sink.is_some())
             .field("has_model_job_sink", &self.model_job_sink.is_some())
             .field(

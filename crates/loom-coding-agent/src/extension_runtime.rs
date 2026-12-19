@@ -8,6 +8,7 @@ mod nested;
 mod sinks;
 #[cfg(test)]
 mod tests;
+mod ui_descriptors;
 
 pub(crate) use control::SessionControlRequest;
 pub(crate) use guard::{TurnActiveGuard, spawn_detached};
@@ -150,6 +151,7 @@ struct RuntimeInner {
     shutdown: AtomicBool,
     nested_tracker: Mutex<NestedToolTracker>,
     nested_agent: NestedAgentSlot,
+    ui_descriptors: ui_descriptors::UiDescriptorState,
     /// Host runtime captured when the session was constructed. Extension
     /// callbacks run on the Lua actor thread, whose own runtime has no timer
     /// reactor, so detached work must use the host runtime when one exists.
@@ -275,6 +277,7 @@ impl ExtensionRuntime {
                 shutdown: AtomicBool::new(false),
                 nested_tracker: Mutex::new(NestedToolTracker::new()),
                 nested_agent: Arc::new(Mutex::new(None)),
+                ui_descriptors: ui_descriptors::UiDescriptorState::new(),
                 host_handle: tokio::runtime::Handle::try_current().ok(),
             }),
         };
@@ -483,6 +486,7 @@ impl ExtensionRuntime {
     }
 
     pub(crate) fn begin_turn(&self) {
+        self.clear_ephemeral_ui_descriptors();
         let mut state = lock(&self.inner.state);
         state.turn_active = true;
         state.steerable = false;
@@ -539,6 +543,7 @@ impl ExtensionRuntime {
         state.steered_messages.clear();
         drop(state);
         let _ = lock(&self.inner.active_cancel).take();
+        self.clear_ui_descriptors();
         lock(&self.inner.pending_requests).clear();
         lock(&self.inner.state_updates).clear();
         self.inner.local_user_pending.store(false, Ordering::SeqCst);

@@ -26,6 +26,7 @@ use crate::nested_tool::NestedToolExecutor;
 use crate::registry::{ExtensionError, ExtensionInfo, ExtensionRegistry, ExtensionSnapshot};
 use crate::runtime::{ExecutionScope, ModelJobSink, RuntimeInputSink};
 use crate::ui::ExtensionUiBroker;
+use crate::ui_descriptors::UiDescriptorSink;
 
 /// Owns the current published [`ExtensionSnapshot`] and its generation clock.
 /// Pure in-memory state; loading files and scripting runtimes belong to the
@@ -36,6 +37,7 @@ pub struct ExtensionHost {
     host_capabilities: RwLock<HostCapabilities>,
     entry_sink: Option<Arc<dyn EntrySink>>,
     ui_broker: Option<Arc<dyn ExtensionUiBroker>>,
+    ui_descriptor_sink: Option<Arc<dyn UiDescriptorSink>>,
     input_sink: Option<Arc<dyn RuntimeInputSink>>,
     model_job_sink: Option<Arc<dyn ModelJobSink>>,
     session_control_sink: Option<Arc<dyn SessionControlSink>>,
@@ -63,6 +65,7 @@ impl ExtensionHost {
             host_capabilities: RwLock::new(host_capabilities),
             entry_sink: None,
             ui_broker: None,
+            ui_descriptor_sink: None,
             input_sink: None,
             model_job_sink: None,
             session_control_sink: None,
@@ -81,6 +84,11 @@ impl ExtensionHost {
 
     pub fn with_ui_broker(mut self, broker: Arc<dyn ExtensionUiBroker>) -> Self {
         self.ui_broker = Some(broker);
+        self
+    }
+
+    pub fn with_ui_descriptor_sink(mut self, sink: Arc<dyn UiDescriptorSink>) -> Self {
+        self.ui_descriptor_sink = Some(sink);
         self
     }
 
@@ -145,6 +153,10 @@ impl ExtensionHost {
 
     pub fn ui_broker(&self) -> Option<Arc<dyn ExtensionUiBroker>> {
         self.ui_broker.clone()
+    }
+
+    pub fn ui_descriptor_sink(&self) -> Option<Arc<dyn UiDescriptorSink>> {
+        self.ui_descriptor_sink.clone()
     }
 
     pub fn input_sink(&self) -> Option<Arc<dyn RuntimeInputSink>> {
@@ -244,6 +256,7 @@ impl fmt::Debug for ExtensionHost {
             .field("host_capabilities", &self.host_capabilities())
             .field("has_entry_sink", &self.entry_sink.is_some())
             .field("has_ui_broker", &self.ui_broker.is_some())
+            .field("has_ui_descriptor_sink", &self.ui_descriptor_sink.is_some())
             .field("has_input_sink", &self.input_sink.is_some())
             .field("has_model_job_sink", &self.model_job_sink.is_some())
             .field(
@@ -337,6 +350,10 @@ impl<'a> ExtensionBuilder<'a> {
         };
         let context = match &self.host.ui_broker {
             Some(broker) => context.with_ui_broker(Arc::clone(broker)),
+            None => context,
+        };
+        let context = match &self.host.ui_descriptor_sink {
+            Some(sink) => context.with_ui_descriptor_sink(Arc::clone(sink)),
             None => context,
         };
         let context = match &self.host.input_sink {

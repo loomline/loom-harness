@@ -12,6 +12,7 @@ use loom_core::{ErrorKind, LoomError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
+use crate::event::Generation;
 use crate::ui::{MAX_UI_DOCUMENT_BYTES, MAX_UI_ID_BYTES, MAX_UI_TEXT_BYTES};
 
 /// Maximum number of UI descriptors in one snapshot or event.
@@ -185,6 +186,44 @@ pub struct UiDescriptorProgress {
     pub total: Option<u64>,
 }
 
+/// Host sink for extension UI descriptors and structured render descriptors.
+///
+/// Implementations own per-session presentation state and enforce collection
+/// limits and generation liveness; contexts stamp and validate descriptors
+/// before calling the sink so scripts cannot spoof another extension.
+pub trait UiDescriptorSink: Send + Sync {
+    fn set_descriptor(
+        &self,
+        extension: &str,
+        generation: Generation,
+        descriptor: UiDescriptor,
+    ) -> Result<(), LoomError>;
+
+    fn remove_descriptor(
+        &self,
+        extension: &str,
+        generation: Generation,
+        id: &str,
+    ) -> Result<bool, LoomError>;
+
+    fn set_render_descriptor(
+        &self,
+        extension: &str,
+        generation: Generation,
+        descriptor: UiRenderDescriptor,
+    ) -> Result<(), LoomError>;
+
+    fn remove_render_descriptor(
+        &self,
+        extension: &str,
+        generation: Generation,
+        kind: UiRenderKind,
+        custom_type: &str,
+    ) -> Result<bool, LoomError>;
+
+    fn clear(&self, extension: &str, generation: Generation) -> Result<(), LoomError>;
+}
+
 /// One declarative UI descriptor keyed by `(extension, id)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -252,6 +291,16 @@ pub struct UiRenderDescriptor {
     pub accent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structured_content: Option<JsonValue>,
+}
+
+/// Validates a descriptor identifier for removal and lookup paths.
+pub(crate) fn validate_ui_descriptor_id(id: &str) -> Result<(), LoomError> {
+    check_id(id, "id", REASON_INVALID_UI_DESCRIPTOR)
+}
+
+/// Validates a render descriptor custom type for removal and lookup paths.
+pub(crate) fn validate_render_custom_type(custom_type: &str) -> Result<(), LoomError> {
+    check_identifier(custom_type, "custom_type", REASON_INVALID_UI_DESCRIPTOR)
 }
 
 /// Validates one descriptor against protocol bounds.

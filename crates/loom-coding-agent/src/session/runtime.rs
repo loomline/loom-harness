@@ -57,6 +57,44 @@ impl CodingSession {
         self.extension_runtime.take_state_updates()
     }
 
+    /// Current declarative UI descriptors and render descriptors for this
+    /// session, sorted deterministically by their state keys.
+    pub fn ui_descriptor_state(
+        &self,
+    ) -> (
+        Vec<loom_ext::UiDescriptor>,
+        Vec<loom_ext::UiRenderDescriptor>,
+    ) {
+        self.extension_runtime.ui_descriptor_state()
+    }
+
+    /// Alias returning the same descriptor state pair as
+    /// [`CodingSession::ui_descriptor_state`].
+    pub fn ui_descriptors(
+        &self,
+    ) -> (
+        Vec<loom_ext::UiDescriptor>,
+        Vec<loom_ext::UiRenderDescriptor>,
+    ) {
+        self.ui_descriptor_state()
+    }
+
+    /// Drains a full descriptor replacement when state changed since the last
+    /// call.
+    pub fn take_ui_descriptor_updates(
+        &self,
+    ) -> Option<(
+        Vec<loom_ext::UiDescriptor>,
+        Vec<loom_ext::UiRenderDescriptor>,
+    )> {
+        self.extension_runtime.take_ui_descriptor_updates()
+    }
+
+    /// Clears every descriptor and render descriptor owned by extensions.
+    pub fn clear_ui_descriptors(&self) {
+        self.extension_runtime.clear_ui_descriptors();
+    }
+
     /// Drain extension wake inputs in delivery order.
     pub fn take_extension_wake_inputs(&self) -> Vec<WakeInput> {
         self.extension_runtime.take_wake_inputs()

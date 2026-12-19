@@ -185,6 +185,23 @@
 //! broker, stale generation, invalid document/handle, and broker errors raise
 //! Lua runtime errors.
 //!
+//! The global `loom.ui` table exposes descriptor and resource contracts:
+//!
+//! - `loom.ui.descriptor(table)` sets a slot descriptor (the host stamps the
+//!   owning extension) and `loom.ui.remove_descriptor(id)` removes one
+//! - `loom.ui.render_descriptor(table)` sets a structured render descriptor and
+//!   `loom.ui.remove_render_descriptor(kind, custom_type)` removes one
+//! - `loom.ui.clear_descriptors()` clears all descriptors and render
+//!   descriptors owned by the extension
+//! - `loom.ui.declare_resource(table)` and `loom.ui.withdraw_resource(uri)`
+//!   manage sandboxed `ui://` resources
+//!
+//! Descriptor calls require `ui:request` and a sink supplied through
+//! [`ExtensionOptions::with_ui_descriptor_sink`]; resource calls require
+//! `ui:resource` and a broker supporting resource declarations. Missing
+//! capability, missing sink or broker, stale generation, invalid payloads, and
+//! sink/broker errors raise Lua runtime errors.
+//!
 //! Lua callbacks run synchronously on the generation actor's current-thread
 //! Tokio runtime, so blocking on that runtime from a callback would deadlock.
 //! Each UI call instead runs the async context method on a scoped helper OS

@@ -98,6 +98,13 @@ impl CodingSession {
                 .map(|host| host.current().generation());
             if next_generation != previous_generation {
                 self.extension_runtime.cancel_all_jobs();
+                match next_generation {
+                    Some(generation) => {
+                        self.extension_runtime
+                            .clear_stale_ui_descriptors(generation.into());
+                    }
+                    None => self.extension_runtime.clear_ui_descriptors(),
+                }
             }
         }
         self.resources = resources;

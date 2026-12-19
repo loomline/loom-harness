@@ -130,3 +130,13 @@ required-features = ["scripting"]
 name = "extension_ecosystem_jobs"
 path = "tests/extension_ecosystem_jobs.rs"
 required-features = ["scripting"]
+
+[[test]]
+name = "extension_ui_descriptors"
+path = "tests/extension_ui_descriptors.rs"
+required-features = ["scripting"]
+
+[[test]]
+name = "extension_ui_descriptors_app_server"
+path = "tests/extension_ui_descriptors_app_server.rs"
+required-features = ["scripting"]

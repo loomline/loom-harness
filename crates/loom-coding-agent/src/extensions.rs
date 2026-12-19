@@ -245,6 +245,7 @@ pub(crate) fn load_extensions(
         let input_sink: Arc<dyn loom_ext::RuntimeInputSink> = Arc::new(runtime.clone());
         let job_sink: Arc<dyn loom_ext::ModelJobSink> = Arc::new(runtime.clone());
         let nested_executor: Arc<dyn loom_ext::NestedToolExecutor> = Arc::new(runtime.clone());
+        let ui_descriptor_sink: Arc<dyn loom_ext::UiDescriptorSink> = Arc::new(runtime.clone());
         let session_control_sink: Arc<dyn loom_ext::SessionControlSink> = Arc::new(runtime);
         let bus_sink = Arc::new(crate::extension_ecosystem::ExtensionBusSink::new());
         let cache_sink: Arc<dyn loom_ext::CacheSink> = Arc::new(
@@ -256,6 +257,7 @@ pub(crate) fn load_extensions(
             .with_input_sink(input_sink)
             .with_model_job_sink(job_sink)
             .with_nested_tool_executor(nested_executor)
+            .with_ui_descriptor_sink(ui_descriptor_sink)
             .with_session_control_sink(session_control_sink)
             .with_bus_sink(bus_sink.clone())
             .with_cache_sink(cache_sink)

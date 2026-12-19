@@ -78,6 +78,87 @@ impl ApprovalRecorder for CodingApprovalRecorder {
     }
 }
 
+fn protocol_ui_slot(slot: loom_ext::UiSlot) -> loom_protocol::ui_descriptors::UiSlot {
+    use loom_protocol::ui_descriptors::UiSlot as Wire;
+    match slot {
+        loom_ext::UiSlot::Status => Wire::Status,
+        loom_ext::UiSlot::Widget => Wire::Widget,
+        loom_ext::UiSlot::Header => Wire::Header,
+        loom_ext::UiSlot::Footer => Wire::Footer,
+        loom_ext::UiSlot::Toast => Wire::Toast,
+    }
+}
+
+fn protocol_ui_descriptor(
+    descriptor: loom_ext::UiDescriptor,
+) -> loom_protocol::ui_descriptors::UiDescriptor {
+    use loom_protocol::ui_descriptors::UiDescriptorLevel as WireLevel;
+    loom_protocol::ui_descriptors::UiDescriptor {
+        extension: descriptor.extension,
+        id: descriptor.id,
+        slot: protocol_ui_slot(descriptor.slot),
+        text: descriptor.text,
+        title: descriptor.title,
+        detail: descriptor.detail,
+        level: descriptor.level.map(|level| match level {
+            loom_ext::UiDescriptorLevel::Info => WireLevel::Info,
+            loom_ext::UiDescriptorLevel::Warning => WireLevel::Warning,
+            loom_ext::UiDescriptorLevel::Error => WireLevel::Error,
+            loom_ext::UiDescriptorLevel::Success => WireLevel::Success,
+        }),
+        progress: descriptor.progress.map(|progress| {
+            loom_protocol::ui_descriptors::UiDescriptorProgress {
+                current: progress.current,
+                total: progress.total,
+            }
+        }),
+        custom_type: descriptor.custom_type,
+        ephemeral: descriptor.ephemeral,
+    }
+}
+
+fn protocol_ui_render_descriptor(
+    descriptor: loom_ext::UiRenderDescriptor,
+) -> loom_protocol::ui_descriptors::UiRenderDescriptor {
+    use loom_protocol::ui_descriptors::UiRenderKind as Wire;
+    let kind = match descriptor.kind {
+        loom_ext::UiRenderKind::Message => Wire::Message,
+        loom_ext::UiRenderKind::Entry => Wire::Entry,
+        loom_ext::UiRenderKind::Tool => Wire::Tool,
+    };
+    loom_protocol::ui_descriptors::UiRenderDescriptor {
+        extension: descriptor.extension,
+        kind,
+        custom_type: descriptor.custom_type,
+        fallback_text: descriptor.fallback_text,
+        title: descriptor.title,
+        label: descriptor.label,
+        accent: descriptor.accent,
+        structured_content: descriptor.structured_content,
+    }
+}
+
+fn protocol_ui_state(
+    (descriptors, render_descriptors): (
+        Vec<loom_ext::UiDescriptor>,
+        Vec<loom_ext::UiRenderDescriptor>,
+    ),
+) -> (
+    Vec<loom_protocol::ui_descriptors::UiDescriptor>,
+    Vec<loom_protocol::ui_descriptors::UiRenderDescriptor>,
+) {
+    (
+        descriptors
+            .into_iter()
+            .map(protocol_ui_descriptor)
+            .collect(),
+        render_descriptors
+            .into_iter()
+            .map(protocol_ui_render_descriptor)
+            .collect(),
+    )
+}
+
 /// Adapts [`CodingSession`] to the app-server's [`SessionBackend`] contract.
 struct CodingSessionBackend {
     session: CodingSession,
@@ -131,6 +212,26 @@ impl SessionBackend for CodingSessionBackend {
 
     fn take_extension_state_updates(&mut self) -> Vec<ExtensionStateSnapshot> {
         self.session.take_extension_state_updates()
+    }
+
+    fn client_ui_state(
+        &self,
+    ) -> (
+        Vec<loom_protocol::ui_descriptors::UiDescriptor>,
+        Vec<loom_protocol::ui_descriptors::UiRenderDescriptor>,
+    ) {
+        protocol_ui_state(self.session.ui_descriptor_state())
+    }
+
+    fn take_ui_descriptor_updates(
+        &mut self,
+    ) -> Option<(
+        Vec<loom_protocol::ui_descriptors::UiDescriptor>,
+        Vec<loom_protocol::ui_descriptors::UiRenderDescriptor>,
+    )> {
+        self.session
+            .take_ui_descriptor_updates()
+            .map(protocol_ui_state)
     }
 
     async fn notify_settled(&mut self, reason: Option<AgentEndReason>, error: Option<LoomError>) {

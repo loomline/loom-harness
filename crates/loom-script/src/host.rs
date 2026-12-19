@@ -21,7 +21,7 @@ use loom_ext::{
     BusSink, CacheSink, EntrySink, ExecutionScope, ExtensionEvent,
     ExtensionHost as LoomExtensionHost, ExtensionSnapshot, ExtensionUiBroker, HostCapabilities,
     ModelJobSink, NestedToolExecutor, RuntimeInputSink, SessionControlSink, SessionShutdownReason,
-    SessionStartReason,
+    SessionStartReason, UiDescriptorSink,
 };
 use serde_json::Value as JsonValue;
 
@@ -127,6 +127,8 @@ pub struct ExtensionOptions {
     pub bus_sink: Option<Arc<dyn BusSink>>,
     /// Host sink for the persistent extension package cache.
     pub cache_sink: Option<Arc<dyn CacheSink>>,
+    /// Host sink for extension UI descriptors and render descriptors.
+    pub ui_descriptor_sink: Option<Arc<dyn UiDescriptorSink>>,
     /// Host sink for capability-gated nested tool execution.
     pub nested_tool_executor: Option<Arc<dyn NestedToolExecutor>>,
     /// Execution scope attached to generation contexts and lifecycle events.
@@ -151,6 +153,7 @@ impl Default for ExtensionOptions {
             session_control_sink: None,
             bus_sink: None,
             cache_sink: None,
+            ui_descriptor_sink: None,
             nested_tool_executor: None,
             scope: None,
             session_id: None,
@@ -224,6 +227,11 @@ impl ExtensionOptions {
 
     pub fn with_cache_sink(mut self, sink: Arc<dyn CacheSink>) -> Self {
         self.cache_sink = Some(sink);
+        self
+    }
+
+    pub fn with_ui_descriptor_sink(mut self, sink: Arc<dyn UiDescriptorSink>) -> Self {
+        self.ui_descriptor_sink = Some(sink);
         self
     }
 
@@ -418,6 +426,9 @@ impl ExtensionHost {
         }
         if let Some(sink) = &options.cache_sink {
             loom_host = loom_host.with_cache_sink(Arc::clone(sink));
+        }
+        if let Some(sink) = &options.ui_descriptor_sink {
+            loom_host = loom_host.with_ui_descriptor_sink(Arc::clone(sink));
         }
         if let Some(executor) = &options.nested_tool_executor {
             loom_host = loom_host.with_nested_tool_executor(Arc::clone(executor));
