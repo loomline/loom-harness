@@ -39,6 +39,7 @@ use crate::term::{
     CapabilityProfile, ControlOutcome, EmittedControl, RejectReason, TerminalMode, TerminalSession,
 };
 use crate::theme::{ThemeMode, resolve_theme};
+use crate::tool::ToolRendererRegistry;
 use crate::vim::VimSettings;
 
 pub use effects::mime_for_path;
@@ -55,8 +56,8 @@ const WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(250);
 /// Options for one interactive TUI run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunOptions {
-    /// Workspace root shown by the UI.
-    pub workspace: String,
+    /// Optional workspace root shown by the UI.
+    pub workspace: Option<String>,
     /// Theme selection resolved before entering the terminal.
     pub theme_mode: ThemeMode,
     /// Session to create or resume on startup.
@@ -75,13 +76,16 @@ pub struct RunOptions {
     pub vim: VimSettings,
     /// Mouse capture and copy-on-select settings (`[ui] mouse` / `copy_on_select`).
     pub mouse: MouseSettings,
+    /// Host tool renderer registry applied to every tab.
+    pub tool_renderers: ToolRendererRegistry,
 }
 
 impl RunOptions {
-    /// Create options with automatic theme detection and no model override.
-    pub fn new(workspace: impl Into<String>, start: SessionTarget) -> Self {
+    /// Create options with automatic theme detection, no workspace label, and
+    /// no model override.
+    pub fn new(start: SessionTarget) -> Self {
         Self {
-            workspace: workspace.into(),
+            workspace: None,
             theme_mode: ThemeMode::Auto,
             start,
             model_override: None,
@@ -90,7 +94,14 @@ impl RunOptions {
             keymap: default_keymap(),
             vim: VimSettings::default(),
             mouse: MouseSettings::default(),
+            tool_renderers: ToolRendererRegistry::new(),
         }
+    }
+
+    /// Set the workspace label shown by tabs on the initial connection.
+    pub fn with_workspace(mut self, workspace: impl Into<String>) -> Self {
+        self.workspace = Some(workspace.into());
+        self
     }
 
     /// Set the theme mode.
@@ -134,6 +145,12 @@ impl RunOptions {
         self.mouse = mouse;
         self
     }
+
+    /// Set the host tool renderer registry.
+    pub fn with_tool_renderers(mut self, renderers: ToolRendererRegistry) -> Self {
+        self.tool_renderers = renderers;
+        self
+    }
 }
 
 /// One app-server connection owned by the TUI shell.
@@ -146,8 +163,8 @@ pub struct Connection {
     /// Display label shown in the tab bar, such as a workspace name or remote
     /// address label.
     pub label: String,
-    /// Workspace root shown by tabs on this connection.
-    pub workspace: String,
+    /// Optional workspace root shown by tabs on this connection.
+    pub workspace: Option<String>,
     /// App-server protocol client for this connection.
     pub client: AppClient,
     /// Event stream paired with `client`.
@@ -165,11 +182,11 @@ pub struct Connection {
 }
 
 impl Connection {
-    /// Create a connection description for [`run_tui_shell`].
+    /// Create a connection description for [`run_tui_shell`] without a
+    /// workspace label; `initialize` workspace metadata supplies the default.
     pub fn new(
         id: impl Into<String>,
         label: impl Into<String>,
-        workspace: impl Into<String>,
         client: AppClient,
         events: ClientEventStream,
         start: SessionTarget,
@@ -178,7 +195,7 @@ impl Connection {
         Self {
             id: id.into(),
             label: label.into(),
-            workspace: workspace.into(),
+            workspace: None,
             client,
             events,
             start,
@@ -186,6 +203,12 @@ impl Connection {
             reconnect: None,
             reconnect_backoff: ReconnectBackoff::default(),
         }
+    }
+
+    /// Set the workspace label shown by tabs on this connection.
+    pub fn with_workspace(mut self, workspace: impl Into<String>) -> Self {
+        self.workspace = Some(workspace.into());
+        self
     }
 
     /// Attach a reconnect factory so disconnects are retried instead of fatal.
@@ -206,29 +229,19 @@ impl Connection {
 pub(crate) fn resolve_connection_identity(
     id: &str,
     label: String,
-    workspace: String,
+    workspace: Option<String>,
     initialized: &loom_app_client::InitializeResult,
-) -> (String, String) {
+) -> (String, Option<String>) {
     let info = initialized.workspace.as_ref();
     let root = info
         .map(|info| info.root.clone())
         .filter(|root| !root.is_empty());
-    let workspace = if workspace.is_empty() {
-        root.clone().unwrap_or_else(|| {
-            if label.is_empty() {
-                id.to_string()
-            } else {
-                label.clone()
-            }
-        })
-    } else {
-        workspace
-    };
+    let workspace = workspace.filter(|workspace| !workspace.is_empty()).or(root);
     let label = if label.is_empty() {
         info.and_then(|info| info.name.clone())
             .filter(|name| !name.is_empty())
-            .or(root)
-            .unwrap_or_else(|| workspace.clone())
+            .or_else(|| workspace.clone())
+            .unwrap_or_else(|| id.to_string())
     } else {
         label
     };
@@ -240,6 +253,7 @@ pub(crate) fn apply_run_options(state: &mut AppState, options: &RunOptions) {
     state.set_keymap(options.keymap.clone());
     state.set_vim_settings(options.vim.clone());
     state.set_mouse_settings(options.mouse);
+    state.set_tool_renderers(options.tool_renderers.clone());
 }
 
 /// Whether an initial model override request should be sent.
@@ -265,15 +279,17 @@ pub async fn run_tui(
     events: ClientEventStream,
     options: RunOptions,
 ) -> Result<(), TuiError> {
-    let connection = Connection::new(
+    let mut connection = Connection::new(
         "default",
-        options.workspace.clone(),
-        options.workspace.clone(),
+        options.workspace.clone().unwrap_or_default(),
         client,
         events,
         options.start.clone(),
         options.model_override.clone(),
     );
+    if let Some(workspace) = options.workspace.clone() {
+        connection = connection.with_workspace(workspace);
+    }
     run_tui_shell(vec![connection], options).await
 }
 

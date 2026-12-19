@@ -109,12 +109,16 @@ pub async fn run_tui_frontend_with(launch: TuiLaunch) -> Result<(), LoomError> {
     let settings = launch.settings.clone();
     let mut opened = open_connections(&launch).await?;
     let connections = opened.take_connections();
-    let mut options = RunOptions::new(initial_workspace, SessionTarget::New { model: None })
+    let mut options = RunOptions::new(SessionTarget::New { model: None })
         .with_theme_mode(settings.theme_mode)
         .with_notifications(settings.notifications)
         .with_keymap(settings.keymap)
         .with_vim(settings.vim)
-        .with_mouse(settings.mouse);
+        .with_mouse(settings.mouse)
+        .with_tool_renderers(crate::frontend::tool_renderers::coding_tool_renderers());
+    if !initial_workspace.is_empty() {
+        options = options.with_workspace(initial_workspace);
+    }
     if let Some(mode) = settings.terminal_mode {
         options = options.with_terminal_mode(mode);
     }

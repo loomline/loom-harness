@@ -9,9 +9,11 @@ pub mod cli;
 pub mod cli_args;
 pub mod connections;
 pub mod ext_cli;
-pub mod ext_commands;
+pub use crate::ext_commands;
 pub mod headless;
 pub mod render;
 pub mod repl;
 pub(crate) mod repl_ui;
 pub mod tui;
+
+pub mod tool_renderers;

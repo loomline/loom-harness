@@ -397,6 +397,10 @@ impl AppState {
                             output.output
                         };
                         self.transcript.push_notice(text, NoticeLevel::Dim);
+                        // Server commands may mutate session metadata (permission
+                        // mode, plan state, extensions); refresh the snapshot so
+                        // the header and future command visibility stay current.
+                        return vec![Effect::RefreshSnapshot];
                     }
                     Err(error) => {
                         self.report_error(&format!("/{name}"), &error);
@@ -489,10 +493,12 @@ impl AppState {
         let effects = self.cancel_pending_extension_ui(&outgoing_session);
         self.session_id = opened.session_id;
         self.hydrate_ui_descriptor_maps(snapshot);
+        let renderers = self.transcript.tool_renderers().clone();
         self.transcript = crate::transcript::Transcript::from_snapshot_with_render_descriptors(
             snapshot,
             self.ui_render_descriptors.clone(),
-        );
+        )
+        .with_tool_renderers(renderers);
         self.side_panel = None;
         self.info = snapshot.info.clone();
         self.usage = snapshot.usage.clone();
@@ -533,10 +539,12 @@ impl AppState {
         let effects = self.cancel_pending_extension_ui(&outgoing_session);
         self.session_id = snapshot.session_id.clone();
         self.hydrate_ui_descriptor_maps(snapshot);
+        let renderers = self.transcript.tool_renderers().clone();
         self.transcript = crate::transcript::Transcript::from_snapshot_with_render_descriptors(
             snapshot,
             self.ui_render_descriptors.clone(),
-        );
+        )
+        .with_tool_renderers(renderers);
         self.side_panel = None;
         self.info = snapshot.info.clone();
         self.usage = snapshot.usage.clone();

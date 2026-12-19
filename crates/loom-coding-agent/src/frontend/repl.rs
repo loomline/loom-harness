@@ -4,14 +4,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use futures::StreamExt;
-use loom_core::{CancellationToken, ErrorKind, LoomError, PermissionDecision, PermissionMode};
+use loom_core::{CancellationToken, ErrorKind, LoomError, PermissionDecision};
 use loom_packages::Consent;
 use loom_policy::PermissionRule;
 use loom_session::EntryKind;
 
 use crate::approval::{ApprovalRequest, UserInputRequest};
 use crate::attachments::try_build_input;
-use crate::frontend::ext_commands::{self, OpOutcome};
+use crate::ext_commands::{self, OpOutcome};
 use crate::frontend::render::Renderer;
 use crate::frontend::repl_ui::{self, ReplUiPump, UiCommand};
 use crate::permission::always_allow_rule;
@@ -28,11 +28,7 @@ pub enum CommandAction {
     Input(String),
 }
 
-/// Prompt used by `/init` to seed a workspace `AGENTS.md`.
-pub const INIT_PROMPT: &str = "Inspect this workspace with the available tools and create or update \
-AGENTS.md at the workspace root. Describe the build, test, and lint commands, the architecture and \
-layout, coding conventions, and known gotchas. Keep it concise and only document what you verified \
-from the repository.";
+pub use crate::commands::INIT_PROMPT;
 
 fn format_cost_report(report: &crate::cost::CostReport) -> String {
     if report.models.is_empty() {
@@ -64,34 +60,6 @@ fn format_cost_report(report: &crate::cost::CostReport) -> String {
 /// A trimmed line starts with `/`.
 pub fn is_command(line: &str) -> bool {
     line.trim().starts_with('/')
-}
-
-pub(crate) async fn run_ext_direct(
-    session: &mut CodingSession,
-    arg: &str,
-) -> Result<String, LoomError> {
-    let request = ext_commands::parse_repl_request(arg)
-        .map_err(|message| LoomError::new(ErrorKind::InvalidRequest, message))?;
-    let Some(request) = request else {
-        return Ok(ext_commands::repl_usage());
-    };
-    let manager = session.package_manager()?;
-    let is_mutation = request.is_mutation();
-    match ext_commands::execute_request(&manager, request, Consent::new()).await? {
-        OpOutcome::Done(text) => {
-            if is_mutation {
-                session.reload_extensions();
-            }
-            Ok(text)
-        }
-        OpOutcome::ConsentRequired { added, .. } => Err(LoomError::new(
-            ErrorKind::Permission,
-            format!(
-                "new capabilities require consent: {}; run /ext interactively to approve",
-                added.join(", ")
-            ),
-        )),
-    }
 }
 
 async fn run_ext_interactive<W: Write, S: futures::Stream<Item = String> + Unpin>(
@@ -233,31 +201,8 @@ pub async fn handle_command(
             }
             None => CommandAction::Output("nothing to compact".to_string()),
         },
-        "mode" => {
-            if arg.is_empty() {
-                let suffix = if session.is_plan_mode() {
-                    " (plan mode active)"
-                } else {
-                    ""
-                };
-                CommandAction::Output(format!(
-                    "permission mode: {}{suffix}",
-                    session.permission_mode()
-                ))
-            } else {
-                session.set_permission_mode(PermissionMode::new(arg))?;
-                CommandAction::Output(format!("permission mode set to {arg}"))
-            }
-        }
-        "plan" => match session.plan_contents() {
-            Some(contents) => CommandAction::Output(format!(
-                "plan ({}):\n{contents}",
-                session.plan_path().display()
-            )),
-            None => {
-                CommandAction::Output(format!("no plan yet ({})", session.plan_path().display()))
-            }
-        },
+        "mode" => CommandAction::Output(session.run_command("mode", arg).await?),
+        "plan" => CommandAction::Output(session.run_command("plan", arg).await?),
         "thinking" => {
             if arg.is_empty() {
                 let level = session.thinking_level().unwrap_or("unset");
@@ -280,7 +225,7 @@ pub async fn handle_command(
         }
         "init" => CommandAction::Input(INIT_PROMPT.to_string()),
         "mcp" => CommandAction::Output(session.run_command("mcp", arg).await?),
-        "ext" => CommandAction::Output(run_ext_direct(session, arg).await?),
+        "ext" => CommandAction::Output(session.run_command("ext", arg).await?),
         other => {
             if let Some(output) = session.run_extension_command(other, arg).await? {
                 CommandAction::Output(output)
@@ -488,6 +433,7 @@ pub async fn run_repl_with_lines_mode<W: Write>(
         }
         if let Some(rest) = trimmed.strip_prefix("/ext")
             && (rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace()))
+            && !rest.trim().eq_ignore_ascii_case("reload")
         {
             if let Err(error) =
                 run_ext_interactive(&mut session, rest.trim(), &mut lines, &out).await

@@ -50,26 +50,21 @@ fn connection_identity_resolves_workspace_and_label_from_initialize() {
     };
 
     assert_eq!(
-        super::resolve_connection_identity(
-            "remote-1",
-            "ssh host".to_string(),
-            String::new(),
-            &initialized,
-        ),
-        ("ssh host".to_string(), "/remote/project".to_string())
+        super::resolve_connection_identity("remote-1", "ssh host".to_string(), None, &initialized,),
+        ("ssh host".to_string(), Some("/remote/project".to_string()))
     );
     assert_eq!(
-        super::resolve_connection_identity("remote-1", String::new(), String::new(), &initialized,),
-        ("project".to_string(), "/remote/project".to_string())
+        super::resolve_connection_identity("remote-1", String::new(), None, &initialized,),
+        ("project".to_string(), Some("/remote/project".to_string()))
     );
     assert_eq!(
         super::resolve_connection_identity(
             "local-1",
             "local".to_string(),
-            "/local".to_string(),
+            Some("/local".to_string()),
             &initialized,
         ),
-        ("local".to_string(), "/local".to_string())
+        ("local".to_string(), Some("/local".to_string()))
     );
 
     let root_only = InitializeResult {
@@ -80,8 +75,8 @@ fn connection_identity_resolves_workspace_and_label_from_initialize() {
         ..initialized
     };
     assert_eq!(
-        super::resolve_connection_identity("remote-1", String::new(), String::new(), &root_only,),
-        ("/remote/root".to_string(), "/remote/root".to_string())
+        super::resolve_connection_identity("remote-1", String::new(), None, &root_only,),
+        ("/remote/root".to_string(), Some("/remote/root".to_string()))
     );
 
     let no_workspace = InitializeResult {
@@ -89,17 +84,12 @@ fn connection_identity_resolves_workspace_and_label_from_initialize() {
         ..root_only
     };
     assert_eq!(
-        super::resolve_connection_identity("remote-2", String::new(), String::new(), &no_workspace,),
-        ("remote-2".to_string(), "remote-2".to_string())
+        super::resolve_connection_identity("remote-2", String::new(), None, &no_workspace,),
+        ("remote-2".to_string(), None)
     );
     assert_eq!(
-        super::resolve_connection_identity(
-            "remote-2",
-            "fallback".to_string(),
-            String::new(),
-            &no_workspace,
-        ),
-        ("fallback".to_string(), "fallback".to_string())
+        super::resolve_connection_identity("remote-2", "fallback".to_string(), None, &no_workspace,),
+        ("fallback".to_string(), None)
     );
 }
 
@@ -116,8 +106,8 @@ fn model_override_is_needed_only_when_snapshot_model_differs() {
 
 #[test]
 fn run_options_defaults_and_builders() {
-    let options = RunOptions::new("/work", SessionTarget::New { model: None });
-    assert_eq!(options.workspace, "/work");
+    let options = RunOptions::new(SessionTarget::New { model: None }).with_workspace("/work");
+    assert_eq!(options.workspace.as_deref(), Some("/work"));
     assert_eq!(options.theme_mode, ThemeMode::Auto);
     assert_eq!(options.model_override, None);
     assert_eq!(options.terminal_mode, None);
@@ -167,8 +157,10 @@ fn apply_run_options_applies_mouse_settings() {
     let mouse = MouseSettings::default()
         .with_mode(MouseMode::Off)
         .with_copy_on_select(true);
-    let options = RunOptions::new("/work", SessionTarget::New { model: None }).with_mouse(mouse);
-    let mut state = AppState::from_snapshot(&minimal_snapshot(), "/work".to_string());
+    let options = RunOptions::new(SessionTarget::New { model: None })
+        .with_workspace("/work")
+        .with_mouse(mouse);
+    let mut state = AppState::from_snapshot(&minimal_snapshot()).with_workspace("/work");
     apply_run_options(&mut state, &options);
     assert_eq!(state.mouse_settings, mouse);
 }
@@ -200,8 +192,10 @@ fn run_options_keymap_applies_before_event_loop_dispatch() {
     }))
     .expect("settings");
     let keymap = settings.resolve().expect("resolves");
-    let options = RunOptions::new("/work", SessionTarget::New { model: None }).with_keymap(keymap);
-    let mut state = AppState::from_snapshot(&minimal_snapshot(), "/work".to_string());
+    let options = RunOptions::new(SessionTarget::New { model: None })
+        .with_workspace("/work")
+        .with_keymap(keymap);
+    let mut state = AppState::from_snapshot(&minimal_snapshot()).with_workspace("/work");
     apply_run_options(&mut state, &options);
 
     assert!(
@@ -242,9 +236,10 @@ fn run_options_keymap_applies_before_event_loop_dispatch() {
 #[test]
 fn run_options_vim_applies_before_event_loop_dispatch() {
     let vim = crate::vim::VimSettings::enabled(true).with_escape_sequence(Some("jj".to_string()));
-    let options =
-        RunOptions::new("/work", SessionTarget::New { model: None }).with_vim(vim.clone());
-    let mut state = AppState::from_snapshot(&minimal_snapshot(), "/work".to_string());
+    let options = RunOptions::new(SessionTarget::New { model: None })
+        .with_workspace("/work")
+        .with_vim(vim.clone());
+    let mut state = AppState::from_snapshot(&minimal_snapshot()).with_workspace("/work");
     apply_run_options(&mut state, &options);
     assert!(state.vim.enabled());
     assert_eq!(state.vim.mode(), crate::vim::VimMode::Normal);
@@ -723,7 +718,7 @@ fn copy_status_hint_maps_control_outcomes() {
 
 #[test]
 fn drain_copy_requests_emits_between_frames_sets_hint_and_drains_queue() {
-    let mut state = AppState::from_snapshot(&minimal_snapshot(), "/work".to_string());
+    let mut state = AppState::from_snapshot(&minimal_snapshot()).with_workspace("/work");
     let initial_cells = state.transcript.cells().len();
     let mut requests: VecDeque<String> = ["first", "second", "third"]
         .into_iter()
@@ -766,7 +761,7 @@ fn drain_copy_requests_uses_serialized_output_arbiter_for_osc52() {
         ..CapabilityProfile::default()
     };
     let mut output = TerminalOutput::new(Vec::new(), profile);
-    let mut state = AppState::from_snapshot(&minimal_snapshot(), "/work".to_string());
+    let mut state = AppState::from_snapshot(&minimal_snapshot()).with_workspace("/work");
     let mut requests = VecDeque::from(["hello".to_string()]);
     let mut coalescer = FrameCoalescer::new(Duration::from_millis(100));
 

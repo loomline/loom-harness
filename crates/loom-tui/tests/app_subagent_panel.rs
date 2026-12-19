@@ -25,7 +25,7 @@ fn delegate_state() -> AppState {
             "a1",
             Message::assistant(vec![ContentBlock::tool_call(
                 "d1",
-                "delegate",
+                "delegating",
                 json!({"goal": "inspect"}),
             )]),
         ),
@@ -33,13 +33,66 @@ fn delegate_state() -> AppState {
             "r1",
             Message::tool_results(vec![ContentBlock::tool_result(
                 "d1",
-                Some("delegate".to_string()),
+                Some("delegating".to_string()),
                 vec![ContentBlock::text("subagent session: child-1\nstatus ok")],
                 false,
             )]),
         ),
     ]);
-    state_with(&snap)
+    state_with_subagent_renderers(&snap)
+}
+
+#[test]
+fn subagent_panel_requires_registered_renderer_metadata() {
+    let snap = snapshot_with(vec![
+        entry(
+            "a1",
+            Message::assistant(vec![ContentBlock::tool_call(
+                "d1",
+                "delegating",
+                json!({"goal": "inspect"}),
+            )]),
+        ),
+        entry(
+            "r1",
+            Message::tool_results(vec![ContentBlock::tool_result(
+                "d1",
+                Some("delegating".to_string()),
+                vec![ContentBlock::text("subagent session: child-1")],
+                false,
+            )]),
+        ),
+    ]);
+    // Without a renderer exposing subagent metadata the tool output is not a
+    // side-panel session, even when it contains a session-like line.
+    let mut unregistered = state_with(&snap);
+    let effects = press(&mut unregistered, alt_o());
+    assert!(effects.is_empty());
+    assert!(unregistered.side_panel.is_none());
+
+    // A renderer registered for another name or namespace does not opt this
+    // tool in either.
+    let mut other_renderer = state_with(&snap);
+    let mut registry = loom_tui::ToolRendererRegistry::new();
+    registry.register(
+        "unrelated",
+        std::sync::Arc::new(app_support::TestSubagentRenderer),
+    );
+    other_renderer.set_tool_renderers(registry);
+    let effects = press(&mut other_renderer, alt_o());
+    assert!(effects.is_empty());
+    assert!(other_renderer.side_panel.is_none());
+
+    // Registering the renderer for the tool name exposes the session.
+    let mut registered = state_with_subagent_renderers(&snap);
+    let effects = press(&mut registered, alt_o());
+    assert_eq!(
+        effects,
+        vec![Effect::LoadSubagentHistory {
+            session_id: "child-1".to_string()
+        }]
+    );
+    assert!(registered.side_panel.is_some());
 }
 
 fn child_params(session_id: &str, seq: u64, event: SessionEvent) -> SessionEventParams {
@@ -272,14 +325,14 @@ fn side_panel_events_append_live_messages_and_tools_only_when_ready_and_matching
     assert!(state.handle_side_panel_event(&child_params(
         "child-1",
         12,
-        transcript_support::tool_start("t1", "bash", json!({"command": "echo hi"})),
+        transcript_support::tool_start("t1", "plain_tool", json!({"query": "echo hi"})),
     )));
     assert!(state.handle_side_panel_event(&child_params(
         "child-1",
         13,
         transcript_support::tool_end(
             "t1",
-            "bash",
+            "plain_tool",
             ToolResult::text("hi"),
             false,
             None,
@@ -290,7 +343,10 @@ fn side_panel_events_append_live_messages_and_tools_only_when_ready_and_matching
 
     let text = panel_text(&mut state);
     assert!(text.contains("live child reply"), "{text}");
-    assert!(text.contains("✓ $ echo hi"), "{text}");
+    assert!(
+        text.contains("✓ plain_tool {\"query\":\"echo hi\"}"),
+        "{text}"
+    );
     assert!(text.contains("hi"), "{text}");
     assert_eq!(state.transcript.cells().len(), parent_cells);
     assert!(!state.transcript.has_unseen_output());
@@ -390,7 +446,7 @@ fn scroll_actions_move_open_side_panel_and_resume_parent_after_close() {
         "a-delegate",
         Message::assistant(vec![ContentBlock::tool_call(
             "d1",
-            "delegate",
+            "delegating",
             json!({"goal": "inspect"}),
         )]),
     ));
@@ -398,12 +454,12 @@ fn scroll_actions_move_open_side_panel_and_resume_parent_after_close() {
         "r-delegate",
         Message::tool_results(vec![ContentBlock::tool_result(
             "d1",
-            Some("delegate".to_string()),
+            Some("delegating".to_string()),
             vec![ContentBlock::text("subagent session: child-1")],
             false,
         )]),
     ));
-    let mut state = state_with(&snap);
+    let mut state = state_with_subagent_renderers(&snap);
     state.handle_term(loom_tui::TermInput::Resize {
         width: 100,
         height: 10,

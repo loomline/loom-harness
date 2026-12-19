@@ -14,15 +14,6 @@ use super::effects::{Effect, ForkChoice, SessionTarget};
 use super::modals::{Modal, PickerMode, THINKING_LEVELS};
 use super::state::AppState;
 
-/// Prompt used by `/init` to seed or refresh workspace `AGENTS.md`.
-///
-/// Mirrors `loom_coding_agent::frontend::repl::INIT_PROMPT`; duplicated because
-/// the terminal library does not depend on the coding agent crate.
-pub const INIT_PROMPT: &str = "Inspect this workspace with the available tools and create or update \
-AGENTS.md at the workspace root. Describe the build, test, and lint commands, the architecture and \
-layout, coding conventions, and known gotchas. Keep it concise and only document what you verified \
-from the repository.";
-
 impl AppState {
     /// Submit the composer contents (or run a slash command).
     ///
@@ -85,6 +76,19 @@ impl AppState {
 
     fn dispatch_slash(&mut self, original_name: &str, arguments: &str) -> Vec<Effect> {
         let name = original_name.to_ascii_lowercase();
+        // Server-provided commands take precedence over local UI commands so a
+        // host can override a local name without the command being hidden.
+        if let Some(server_name) = self
+            .server_commands
+            .iter()
+            .find(|command| command.name.eq_ignore_ascii_case(&name))
+            .map(|command| command.name.clone())
+        {
+            return vec![Effect::RunCommand {
+                name: server_name,
+                arguments: arguments.to_string(),
+            }];
+        }
         match name.as_str() {
             "quit" => {
                 self.quit = true;
@@ -128,26 +132,6 @@ impl AppState {
                     .push(Modal::ThinkingPicker { current, selected });
                 Vec::new()
             }
-            "mode" => {
-                if !arguments.is_empty() {
-                    return vec![Effect::SetPermissionMode(arguments.to_string())];
-                }
-                let modes: Vec<String> = loom_core::PermissionMode::BUILTIN_MODES
-                    .iter()
-                    .map(|mode| (*mode).to_string())
-                    .collect();
-                let current = self.info.permission_mode.clone();
-                let selected = current
-                    .as_deref()
-                    .and_then(|mode| modes.iter().position(|candidate| candidate == mode))
-                    .unwrap_or(0);
-                self.modals.push(Modal::PermissionModePicker {
-                    modes,
-                    current,
-                    selected,
-                });
-                Vec::new()
-            }
             "display" => {
                 let trimmed = arguments.trim();
                 let requested = if trimmed.is_empty() {
@@ -167,26 +151,6 @@ impl AppState {
                     }
                 }
             }
-            "plan" => match arguments.to_ascii_lowercase().as_str() {
-                "" => {
-                    self.modals.push(Modal::PlanView {
-                        contents: self
-                            .info
-                            .plan
-                            .as_ref()
-                            .and_then(|plan| plan.contents.clone()),
-                        scroll: 0,
-                    });
-                    Vec::new()
-                }
-                "on" => vec![Effect::SetPlan(Some(true))],
-                "off" => vec![Effect::SetPlan(Some(false))],
-                _ => {
-                    self.transcript
-                        .push_error("usage: /plan [on|off]".to_string());
-                    Vec::new()
-                }
-            },
             "sessions" => {
                 self.modals.push(Modal::SessionPicker {
                     entries: Vec::new(),
@@ -242,27 +206,6 @@ impl AppState {
                 self.open_info("Cost".to_string(), self.cost_report_text());
                 Vec::new()
             }
-            "init" => vec![Effect::Prompt {
-                content: vec![PromptContent::Text {
-                    text: INIT_PROMPT.to_string(),
-                }],
-                behavior: StreamingBehavior::FollowUp,
-            }],
-            "mcp" => vec![Effect::RunCommand {
-                name: "mcp".to_string(),
-                arguments: arguments.to_string(),
-            }],
-            "ext" => match arguments.trim().to_ascii_lowercase().as_str() {
-                "" => vec![Effect::ListExtensions],
-                "reload" => vec![Effect::ReloadExtensions],
-                _ => {
-                    self.transcript.push_error(
-                        "usage: /ext [reload] (install, update, or remove packages with `loom ext`)"
-                            .to_string(),
-                    );
-                    Vec::new()
-                }
-            },
             "attach" => {
                 let trimmed = arguments.trim();
                 if trimmed.is_empty() {
@@ -301,21 +244,9 @@ impl AppState {
                 Vec::new()
             }
             _ => {
-                let server_name = self
-                    .commands
-                    .iter()
-                    .find(|command| command.name.eq_ignore_ascii_case(&name))
-                    .map(|command| command.name.clone());
-                if let Some(server_name) = server_name {
-                    vec![Effect::RunCommand {
-                        name: server_name,
-                        arguments: arguments.to_string(),
-                    }]
-                } else {
-                    self.transcript
-                        .push_error(format!("unknown command: /{original_name}"));
-                    Vec::new()
-                }
+                self.transcript
+                    .push_error(format!("unknown command: /{original_name}"));
+                Vec::new()
             }
         }
     }

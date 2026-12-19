@@ -5,10 +5,12 @@ pub mod attachments;
 mod budget;
 pub mod builtin_policy;
 pub mod builtins;
+pub mod commands;
 pub mod compaction;
 pub mod config;
 pub mod context_files;
 pub mod cost;
+pub mod ext_commands;
 mod extension_ecosystem;
 mod extension_runtime;
 mod extension_ui;
@@ -37,7 +39,7 @@ pub use builtin_policy::{
     is_replaceable, policy_entry, validate_builtin_policy,
 };
 pub use config::Config;
-pub use frontend::{ext_cli, ext_commands, headless, render, repl};
+pub use frontend::{ext_cli, headless, render, repl};
 pub use permission::{CodingPermissionPolicy, CodingPermissionSnapshot, PlanModeState};
 pub use session::{
     Clock, CodingSession, SessionEventSink, SessionOptions, SessionServices, SteerHandle,

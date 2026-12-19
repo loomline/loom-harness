@@ -52,7 +52,6 @@ mod tree;
 mod ui_descriptors;
 mod update;
 
-pub use commands::INIT_PROMPT;
 pub use effects::{
     Activity, AttachmentChip, Effect, ForkChoice, OpenedSession, RpcOutcome, SessionTarget,
 };

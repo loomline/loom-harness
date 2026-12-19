@@ -462,7 +462,7 @@ fn tool_lifecycle_updates_output_and_finalizes() {
 fn progress_event(id: &str, data: serde_json::Value) -> SessionEvent {
     SessionEvent::ToolUpdate {
         tool_call_id: id.to_string(),
-        tool_name: "bash".to_string(),
+        tool_name: "run".to_string(),
         update: ToolUpdate::Progress { data },
     }
 }
@@ -470,23 +470,23 @@ fn progress_event(id: &str, data: serde_json::Value) -> SessionEvent {
 #[test]
 fn tool_progress_renders_latest_payload_and_replaces_repeated_updates() {
     let mut transcript = Transcript::new();
-    assert!(transcript.apply_event(&tool_start("c1", "bash", bash_args("ls"))));
+    assert!(transcript.apply_event(&tool_start("c1", "run", json!({"a": 1}))));
     assert!(transcript.apply_event(&progress_event("c1", json!("waiting for output"))));
 
     let rendered = lines_to_text(&render_all(&mut transcript, 200));
-    assert_eq!(rendered, "… $ ls\n  progress: waiting for output");
+    assert_eq!(rendered, "… run {\"a\":1}\n  progress: waiting for output");
 
     // Structured payloads render compactly and replace the previous line.
     let structured = json!({
         "kind": "subagent_tool_update",
-        "tool": "bash",
+        "tool": "run",
         "update": {"kind": "stdout_delta", "delta": "ls"},
     });
     assert!(transcript.apply_event(&progress_event("c1", structured)));
     let rendered = lines_to_text(&render_all(&mut transcript, 200));
     assert_eq!(
         rendered,
-        "… $ ls\n  progress: {\"kind\":\"subagent_tool_update\",\"tool\":\"bash\",\"update\":{\"delta\":\"ls\",\"kind\":\"stdout_delta\"}}"
+        "… run {\"a\":1}\n  progress: {\"kind\":\"subagent_tool_update\",\"tool\":\"run\",\"update\":{\"delta\":\"ls\",\"kind\":\"stdout_delta\"}}"
     );
     assert!(!rendered.contains("waiting for output"));
 
@@ -498,20 +498,20 @@ fn tool_progress_renders_latest_payload_and_replaces_repeated_updates() {
         transcript.apply_event(&event);
     }
     let repeated = lines_to_text(&render_all(&mut transcript, 200));
-    assert_eq!(repeated, "… $ ls\n  progress: {\"step\":2}");
+    assert_eq!(repeated, "… run {\"a\":1}\n  progress: {\"step\":2}");
     assert_eq!(once, repeated);
 
     // A newer update replaces the line rather than appending.
     assert!(transcript.apply_event(&progress_event("c1", json!({"step": 3}))));
     assert_eq!(
         lines_to_text(&render_all(&mut transcript, 200)),
-        "… $ ls\n  progress: {\"step\":3}"
+        "… run {\"a\":1}\n  progress: {\"step\":3}"
     );
 
     // Progress is transient and disappears when the final result lands.
     assert!(transcript.apply_event(&tool_end(
         "c1",
-        "bash",
+        "run",
         ToolResult::text("done"),
         false,
         None,
@@ -519,13 +519,13 @@ fn tool_progress_renders_latest_payload_and_replaces_repeated_updates() {
         None,
     )));
     let finished = lines_to_text(&render_all(&mut transcript, 200));
-    assert_eq!(finished, "✓ $ ls\n  done");
+    assert_eq!(finished, "✓ run {\"a\":1}\n  done");
 }
 
 #[test]
 fn tool_progress_handles_arbitrary_json_and_bounds_rendered_lines() {
     let mut transcript = Transcript::new();
-    assert!(transcript.apply_event(&tool_start("c1", "bash", bash_args("sleep 1"))));
+    assert!(transcript.apply_event(&tool_start("c1", "run", json!({"a": 1}))));
 
     for data in [
         json!(["a", 1, true, null]),
@@ -541,7 +541,10 @@ fn tool_progress_handles_arbitrary_json_and_bounds_rendered_lines() {
             "progress must stay bounded: {lines:?}"
         );
         let text = lines_to_text(&lines);
-        assert!(text.starts_with("… $ sleep 1\n  progress:"), "got: {text}");
+        assert!(
+            text.starts_with("… run {\"a\":1}\n  progress:"),
+            "got: {text}"
+        );
     }
 
     // Long wrapped payloads are truncated to the line cap, never overflowing.

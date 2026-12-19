@@ -1,8 +1,10 @@
 //! Slash-command registry, palette filtering, and invocation parsing.
 //!
-//! Built-in commands mirror the coding-agent REPL command set. Server commands
-//! from `command/list` are merged by name, replacing built-ins in place like
-//! extension registrations replace built-ins. The palette only opens while the
+//! Built-in commands are only local terminal UI controls (session/model
+//! navigation, display, input editing, help, and quit). Domain commands come
+//! from the server's `command/list`, which is authoritative and merged by name:
+//! a server command replaces a local entry in place and is appended otherwise,
+//! so server commands are never hidden. The palette only opens while the
 //! composer text is a bare `/name` prefix without whitespace.
 
 use loom_app_client::{CommandInfo, CommandKind};
@@ -48,7 +50,10 @@ impl SlashCommand {
     }
 }
 
-/// Built-in slash commands in display order, matching the REPL command set.
+/// Local terminal UI slash commands in display order.
+///
+/// Domain commands are supplied by the server through `command/list` and
+/// merged by [`merge_commands`].
 pub fn builtin_commands() -> Vec<SlashCommand> {
     vec![
         SlashCommand::builtin("model", "Show or switch the model"),
@@ -58,15 +63,10 @@ pub fn builtin_commands() -> Vec<SlashCommand> {
         SlashCommand::builtin("fork", "Fork the session at an entry"),
         SlashCommand::builtin("tree", "Browse the session tree and switch branches"),
         SlashCommand::builtin("compact", "Compact the conversation context"),
-        SlashCommand::builtin("mode", "Show or set the permission mode"),
         SlashCommand::builtin("display", "Show or switch the terminal display mode"),
-        SlashCommand::builtin("plan", "Show the current plan"),
         SlashCommand::builtin("thinking", "Show or set the thinking level"),
         SlashCommand::builtin("cost", "Show token usage and estimated cost"),
-        SlashCommand::builtin("init", "Create or update AGENTS.md project instructions"),
         SlashCommand::builtin("attach", "Attach a file path to the next prompt"),
-        SlashCommand::builtin("mcp", "Show or manage MCP servers"),
-        SlashCommand::builtin("ext", "Show or manage extension packages"),
         SlashCommand::builtin("keymap", "Show effective keybindings"),
         SlashCommand::builtin("vim", "Toggle Vim modal editing or set on/off"),
         SlashCommand::builtin("help", "Show keybindings and help"),
@@ -74,11 +74,11 @@ pub fn builtin_commands() -> Vec<SlashCommand> {
     ]
 }
 
-/// Merge server commands into built-ins.
+/// Merge server commands into the local UI commands.
 ///
-/// A server command whose name equals an existing command replaces it in place
-/// (matching the extension-overrides-builtin rule); other server commands are
-/// appended in input order.
+/// A server command whose name equals an existing local command replaces it in
+/// place; other server commands are appended in input order and never
+/// dropped.
 pub fn merge_commands(
     builtins: Vec<SlashCommand>,
     server: impl IntoIterator<Item = SlashCommand>,

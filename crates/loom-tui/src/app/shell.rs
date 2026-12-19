@@ -144,12 +144,12 @@ impl AppState {
     pub(crate) fn tab_notification_context(&self) -> NotificationContext {
         if self.background {
             NotificationContext::background(
-                self.workspace.clone(),
+                self.workspace_label(),
                 self.info.name.clone(),
                 self.focus,
             )
         } else {
-            NotificationContext::active(self.workspace.clone(), self.info.name.clone(), self.focus)
+            NotificationContext::active(self.workspace_label(), self.info.name.clone(), self.focus)
         }
     }
 }

@@ -369,7 +369,7 @@ mod tests {
     }
 
     fn state_from(messages: Vec<Message>) -> AppState {
-        AppState::from_snapshot(&snapshot(messages), "/work".to_string())
+        AppState::from_snapshot(&snapshot(messages)).with_workspace("/work")
     }
 
     fn frame(renderer: &mut InlineRenderer, state: &mut AppState, w: u16, h: u16) -> String {
@@ -490,8 +490,8 @@ mod tests {
             Message::user("COMMITTED_USER"),
             Message::assistant(vec![ContentBlock::tool_call(
                 "call-1",
-                "bash",
-                json!({"command": "echo hi"}),
+                "demo_tool",
+                json!({"action": "run"}),
             )]),
         ]));
         let theme = Theme::dark();
@@ -500,7 +500,7 @@ mod tests {
             transcript.commit_finalized_lines(0, false, 80, &theme, options);
         let text: Vec<String> = rows.iter().map(line_text).collect();
         assert!(text.iter().any(|line| line.contains("COMMITTED_USER")));
-        assert!(!text.iter().any(|line| line.contains("bash")));
+        assert!(!text.iter().any(|line| line.contains("demo_tool")));
         // The finalized user cell and empty finalized assistant cell are
         // consumed; the running tool cell stops the commit.
         assert_eq!(next, 2);
@@ -513,7 +513,7 @@ mod tests {
 
         transcript.apply_event(&SessionEvent::ToolEnd {
             tool_call_id: "call-1".to_string(),
-            tool_name: "bash".to_string(),
+            tool_name: "demo_tool".to_string(),
             result: ToolResult::text("DONE_OUTPUT"),
             is_error: false,
             error: None,

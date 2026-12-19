@@ -140,15 +140,15 @@ fn approval(id: &str) -> PendingInteraction {
         id,
         InteractionKind::ToolApproval {
             call_id: "call-1".to_string(),
-            tool_name: "bash".to_string(),
-            arguments: json!({"command": "ls"}),
+            tool_name: "demo_tool".to_string(),
+            arguments: json!({"action": "run"}),
             reason: None,
         },
     )
 }
 
 fn tab_with_snapshot(id: u64, connection_id: &str, snapshot: Snapshot) -> Tab {
-    let state = AppState::from_snapshot(&snapshot, format!("/work/{connection_id}"));
+    let state = AppState::from_snapshot(&snapshot).with_workspace(format!("/work/{connection_id}"));
     Tab {
         id,
         connection_id: connection_id.to_string(),
@@ -174,7 +174,7 @@ fn runtime(
     ConnectionRuntime {
         id: id.to_string(),
         label: id.to_string(),
-        workspace: format!("/work/{id}"),
+        workspace: Some(format!("/work/{id}")),
         client,
         connected: true,
         reconnect: reconnector,

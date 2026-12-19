@@ -216,7 +216,12 @@ impl CodingSession {
 
     /// Protocol command listing for extension commands, skills, and templates.
     pub fn command_infos(&self) -> Vec<loom_protocol::results::CommandInfo> {
-        extension_command_infos(&self.builtins, &self.extensions, &self.resources)
+        extension_command_infos(
+            &self.builtins,
+            &self.extensions,
+            &self.resources,
+            &self.config,
+        )
     }
 
     /// Loaded extension metadata and generation for `extension/list`.
@@ -236,6 +241,9 @@ impl CodingSession {
 
     async fn resolve_command(&mut self, name: &str, args: &str) -> Result<String, LoomError> {
         if let Some(output) = self.run_extension_command(name, args).await? {
+            return Ok(output);
+        }
+        if let Some(output) = crate::commands::run_builtin_command(self, name, args).await? {
             return Ok(output);
         }
         if let Some(skill) = self.resources.skill(name) {

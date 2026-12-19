@@ -66,9 +66,10 @@ fn modal_context_swallows_unbound_keys_without_mutation() {
 #[test]
 fn palette_decline_falls_through_without_mutating_palette() {
     let mut state = new_state();
-    type_text(&mut state, "/mo");
+    type_text(&mut state, "/");
     assert!(state.palette.is_active());
-    assert_eq!(state.palette.matches().len(), 2);
+    let total = state.palette.matches().len();
+    assert_eq!(total, 15);
     press(&mut state, key(KeyCode::Down));
     assert_eq!(state.palette.selected_index(), 1);
 
@@ -78,14 +79,14 @@ fn palette_decline_falls_through_without_mutating_palette() {
     assert!(effects.is_empty());
     assert!(state.options.tools_expanded);
     assert!(state.palette.is_active());
-    assert_eq!(state.palette.matches().len(), 2);
+    assert_eq!(state.palette.matches().len(), total);
     assert_eq!(state.palette.selected_index(), 1);
-    assert_eq!(state.composer.expanded_text(), "/mo");
+    assert_eq!(state.composer.expanded_text(), "/");
 
     // A palette binding is still consumed by the palette context.
     assert!(press(&mut state, key(KeyCode::Esc)).is_empty());
     assert!(!state.palette.is_active());
-    assert_eq!(state.composer.expanded_text(), "/mo");
+    assert_eq!(state.composer.expanded_text(), "/");
     assert!(state.options.tools_expanded);
 }
 

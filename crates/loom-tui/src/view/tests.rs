@@ -42,7 +42,7 @@ fn test_state() -> AppState {
         ui_render_descriptors: Vec::new(),
         ui_resources: Vec::new(),
     };
-    AppState::from_snapshot(&snapshot, "/work".to_string())
+    AppState::from_snapshot(&snapshot).with_workspace("/work")
 }
 
 #[test]

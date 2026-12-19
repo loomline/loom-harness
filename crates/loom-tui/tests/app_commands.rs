@@ -6,7 +6,7 @@ use app_support::*;
 use crossterm::event::KeyCode;
 use loom_app_client::{CommandKind, PromptContent, StreamingBehavior};
 use loom_tui::{
-    AttachmentChip, Effect, INIT_PROMPT, KeymapSettings, Modal, PickerMode, THINKING_LEVELS,
+    AttachmentChip, Effect, KeymapSettings, Modal, PickerMode, THINKING_LEVELS, builtin_commands,
 };
 
 #[test]
@@ -111,33 +111,91 @@ fn thinking_with_and_without_argument() {
 }
 
 #[test]
-fn mode_with_and_without_argument() {
+fn local_commands_exclude_coding_domain_commands() {
+    let names: Vec<_> = builtin_commands()
+        .into_iter()
+        .map(|command| command.name)
+        .collect();
+    for domain in ["init", "mode", "plan", "mcp", "ext"] {
+        assert!(!names.iter().any(|name| name == domain), "{domain}");
+    }
+}
+
+#[test]
+fn coding_domain_commands_require_server_listing() {
+    for line in [
+        "/init",
+        "/mode bypass",
+        "/mode",
+        "/plan",
+        "/plan on",
+        "/mcp list",
+        "/mcp",
+        "/ext",
+        "/ext list",
+        "/ext reload",
+    ] {
+        let mut state = new_state();
+        assert!(run_slash(&mut state, line).is_empty(), "{line}");
+        let text = render(&mut state);
+        assert!(text.contains("unknown command:"), "{line}: {text}");
+        assert!(state.modals.is_empty(), "{line}");
+    }
+}
+
+#[test]
+fn server_commands_are_executed_through_command_run() {
     let mut state = new_state();
+    state.set_commands(vec![
+        command("init", "Create AGENTS.md", CommandKind::Template),
+        command("mode", "Show or set mode", CommandKind::Extension),
+        command("plan", "Show or toggle plan", CommandKind::Extension),
+        command("mcp", "Manage MCP", CommandKind::Extension),
+        command("ext", "Manage extensions", CommandKind::Extension),
+    ]);
+    assert_eq!(
+        run_slash(&mut state, "/init"),
+        vec![Effect::RunCommand {
+            name: "init".to_string(),
+            arguments: String::new(),
+        }]
+    );
     assert_eq!(
         run_slash(&mut state, "/mode bypass"),
-        vec![Effect::SetPermissionMode("bypass".to_string())]
+        vec![Effect::RunCommand {
+            name: "mode".to_string(),
+            arguments: "bypass".to_string(),
+        }]
     );
-
-    let mut state = new_state();
-    assert!(run_slash(&mut state, "/mode").is_empty());
-    match state.modals.top() {
-        Some(Modal::PermissionModePicker {
-            modes,
-            current,
-            selected,
-        }) => {
-            assert_eq!(
-                modes,
-                &loom_core::PermissionMode::BUILTIN_MODES
-                    .iter()
-                    .map(|m| m.to_string())
-                    .collect::<Vec<_>>()
-            );
-            assert_eq!(current.as_deref(), Some("default"));
-            assert_eq!(*selected, 0);
-        }
-        other => panic!("expected permission mode picker, got {other:?}"),
-    }
+    assert_eq!(
+        run_slash(&mut state, "/plan on"),
+        vec![Effect::RunCommand {
+            name: "plan".to_string(),
+            arguments: "on".to_string(),
+        }]
+    );
+    assert_eq!(
+        run_slash(&mut state, "/mcp list"),
+        vec![Effect::RunCommand {
+            name: "mcp".to_string(),
+            arguments: "list".to_string(),
+        }]
+    );
+    assert_eq!(
+        run_slash(&mut state, "/ext"),
+        vec![Effect::RunCommand {
+            name: "ext".to_string(),
+            arguments: String::new(),
+        }]
+    );
+    assert_eq!(
+        run_slash(&mut state, "/EXT reload"),
+        vec![Effect::RunCommand {
+            name: "ext".to_string(),
+            arguments: "reload".to_string(),
+        }]
+    );
+    assert!(state.modals.is_empty());
 }
 
 #[test]
@@ -167,39 +225,6 @@ fn display_switches_and_validates_mode() {
         "{}",
         render(&mut state)
     );
-}
-
-#[test]
-fn plan_view_and_toggle() {
-    let mut state = new_state();
-    state
-        .info
-        .plan
-        .get_or_insert_with(Default::default)
-        .contents = Some("1. do the thing".to_string());
-    assert!(run_slash(&mut state, "/plan").is_empty());
-    match state.modals.top() {
-        Some(Modal::PlanView { contents, scroll }) => {
-            assert_eq!(contents.as_deref(), Some("1. do the thing"));
-            assert_eq!(*scroll, 0);
-        }
-        other => panic!("expected plan view, got {other:?}"),
-    }
-
-    let mut state = new_state();
-    assert_eq!(
-        run_slash(&mut state, "/plan on"),
-        vec![Effect::SetPlan(Some(true))]
-    );
-    assert_eq!(
-        run_slash(&mut state, "/plan OFF"),
-        vec![Effect::SetPlan(Some(false))]
-    );
-
-    let mut state = new_state();
-    let effects = run_slash(&mut state, "/plan maybe");
-    assert!(effects.is_empty());
-    assert!(render(&mut state).contains("usage: /plan [on|off]"));
 }
 
 #[test]
@@ -354,44 +379,6 @@ fn cost_with_unpriced_usage() {
 }
 
 #[test]
-fn init_emits_init_prompt() {
-    let mut state = new_state();
-    let effects = run_slash(&mut state, "/init");
-    assert_eq!(
-        effects,
-        vec![Effect::Prompt {
-            content: vec![PromptContent::Text {
-                text: INIT_PROMPT.to_string()
-            }],
-            behavior: StreamingBehavior::FollowUp,
-        }]
-    );
-    assert!(INIT_PROMPT.starts_with("Inspect this workspace"));
-    assert!(INIT_PROMPT.contains("AGENTS.md"));
-    assert!(state.composer.history().is_empty());
-}
-
-#[test]
-fn mcp_and_ext_run_server_commands() {
-    let mut state = new_state();
-    assert_eq!(
-        run_slash(&mut state, "/mcp list"),
-        vec![Effect::RunCommand {
-            name: "mcp".to_string(),
-            arguments: "list".to_string(),
-        }]
-    );
-    assert_eq!(run_slash(&mut state, "/ext"), vec![Effect::ListExtensions]);
-    assert_eq!(
-        run_slash(&mut state, "/ext reload"),
-        vec![Effect::ReloadExtensions]
-    );
-    let mut state = new_state();
-    assert!(run_slash(&mut state, "/ext status --all").is_empty());
-    assert!(render(&mut state).contains("usage: /ext"));
-}
-
-#[test]
 fn attach_parses_path_and_rejects_missing_argument() {
     let mut state = new_state();
     assert_eq!(
@@ -440,16 +427,19 @@ fn unknown_command_reports_error() {
 }
 
 #[test]
-fn server_commands_are_dispatched_case_insensitively() {
+fn server_commands_are_dispatched_case_insensitively_and_override_local_names() {
     let mut state = new_state();
     state.set_commands(vec![
         command("deploy", "Deploy the app", CommandKind::Extension),
         command("model", "Server model override", CommandKind::Extension),
     ]);
-    // Built-ins win over same-name server commands during dispatch.
+    // Server commands take precedence over same-name local commands.
     assert_eq!(
         run_slash(&mut state, "/MODEL gpt-4o"),
-        vec![Effect::SetModel("gpt-4o".to_string())]
+        vec![Effect::RunCommand {
+            name: "model".to_string(),
+            arguments: "gpt-4o".to_string(),
+        }]
     );
     assert_eq!(
         run_slash(&mut state, "/DEPLOY prod"),
@@ -458,8 +448,8 @@ fn server_commands_are_dispatched_case_insensitively() {
             arguments: "prod".to_string(),
         }]
     );
-    // Server overrides merge in place, keeping the builtin count plus deploy.
-    assert_eq!(state.commands.len(), 21);
+    // Server overrides merge in place, keeping the local count plus deploy.
+    assert_eq!(state.commands.len(), builtin_commands().len() + 1);
     assert_eq!(
         state
             .commands
@@ -468,13 +458,20 @@ fn server_commands_are_dispatched_case_insensitively() {
             .map(|c| c.description.as_str()),
         Some("Server model override")
     );
+    // Clearing the server list restores local behavior.
+    state.set_commands(Vec::new());
+    assert_eq!(state.commands.len(), builtin_commands().len());
+    assert_eq!(
+        run_slash(&mut state, "/model gpt-4o"),
+        vec![Effect::SetModel("gpt-4o".to_string())]
+    );
 }
 
 #[test]
 fn slash_commands_are_not_added_to_history() {
     let mut state = new_state();
     run_slash(&mut state, "/compact");
-    run_slash(&mut state, "/mode bypass");
+    run_slash(&mut state, "/display inline");
     assert!(state.composer.history().is_empty());
     assert!(state.attachments.is_empty());
 }
@@ -639,7 +636,7 @@ fn keymap_command_reflects_remapped_submit_behavior() {
 #[test]
 fn composer_is_cleared_after_each_command() {
     let mut state = new_state();
-    assert!(run_slash(&mut state, "/mode").is_empty());
+    assert_eq!(run_slash(&mut state, "/model"), vec![Effect::LoadModels]);
     assert!(state.composer.is_empty());
     assert!(!state.palette.is_active());
     assert_eq!(state.modals.len(), 1);

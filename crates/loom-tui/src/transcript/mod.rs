@@ -28,7 +28,7 @@ use loom_protocol::{MessageDelta, SessionEvent, Snapshot, ToolUpdate};
 use serde_json::Value;
 
 use crate::markdown::MarkdownCache;
-use crate::tool::ToolStatus;
+use crate::tool::{ToolRendererRegistry, ToolStatus};
 use crate::width::sanitize_text;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +89,7 @@ pub struct Transcript {
     pub(super) pending_scroll: Option<ScrollTarget>,
     top_anchor: Option<(CellId, usize, bool)>,
     render_descriptors: BTreeMap<(String, UiRenderKind, String), UiRenderDescriptor>,
+    tool_renderers: ToolRendererRegistry,
 }
 
 impl Transcript {
@@ -107,6 +108,7 @@ impl Transcript {
             pending_scroll: None,
             top_anchor: None,
             render_descriptors: BTreeMap::new(),
+            tool_renderers: ToolRendererRegistry::new(),
         }
     }
 
@@ -124,6 +126,28 @@ impl Transcript {
         transcript.render_descriptors = render_descriptors;
         transcript.replace_snapshot(snapshot);
         transcript
+    }
+
+    /// Access the host tool renderer registry.
+    pub fn tool_renderers(&self) -> &ToolRendererRegistry {
+        &self.tool_renderers
+    }
+
+    /// Replace the host tool renderer registry and invalidate cached cells.
+    pub fn set_tool_renderers(&mut self, renderers: ToolRendererRegistry) {
+        if self.tool_renderers == renderers {
+            return;
+        }
+        self.tool_renderers = renderers;
+        for cell in &mut self.cells {
+            cell.invalidate();
+        }
+    }
+
+    /// Builder form of [`Self::set_tool_renderers`].
+    pub fn with_tool_renderers(mut self, renderers: ToolRendererRegistry) -> Self {
+        self.set_tool_renderers(renderers);
+        self
     }
 
     /// Replace render descriptors and refresh matching transcript cells.

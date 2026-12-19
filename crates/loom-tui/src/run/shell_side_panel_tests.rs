@@ -46,7 +46,7 @@ fn runtime(id: &str, client: AppClient) -> ConnectionRuntime {
     ConnectionRuntime {
         id: id.to_string(),
         label: id.to_string(),
-        workspace: format!("/work/{id}"),
+        workspace: Some(format!("/work/{id}")),
         client,
         connected: true,
         reconnect: None,
@@ -62,7 +62,8 @@ fn tab(id: u64, connection_id: &str, session_id: &str) -> Tab {
     Tab {
         id,
         connection_id: connection_id.to_string(),
-        state: AppState::from_snapshot(&snapshot(session_id), format!("/work/{connection_id}")),
+        state: AppState::from_snapshot(&snapshot(session_id))
+            .with_workspace(format!("/work/{connection_id}")),
         unread: false,
         disconnected: false,
         resubscribing: false,

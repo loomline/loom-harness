@@ -32,7 +32,8 @@ impl Transcript {
             if !self.cells[next].is_finalized() {
                 break;
             }
-            self.cells[next].ensure_lines(width, theme, options);
+            let renderers = &self.tool_renderers;
+            self.cells[next].ensure_lines(width, theme, options, renderers);
             let lines = self.cells[next].cached_lines();
             if !lines.is_empty() {
                 if content {
@@ -63,8 +64,9 @@ impl Transcript {
         let start = from_cell.min(len);
         let mut total = 0usize;
         let mut any = has_previous_content;
+        let renderers = &self.tool_renderers;
         for cell in &mut self.cells[start..] {
-            cell.ensure_lines(width, theme, options);
+            cell.ensure_lines(width, theme, options, renderers);
             let len = cell.cached_lines().len();
             if len == 0 {
                 continue;
@@ -96,8 +98,9 @@ impl Transcript {
         let width = width.max(1);
         let len = self.cells.len();
         let start = from_cell.min(len);
+        let renderers = &self.tool_renderers;
         for cell in &mut self.cells[start..] {
-            cell.ensure_lines(width, theme, options);
+            cell.ensure_lines(width, theme, options, renderers);
         }
 
         let mut total = 0usize;

@@ -15,9 +15,8 @@ fn builtin_commands_are_unique_ordered_and_described() {
     assert_eq!(
         names(&commands),
         [
-            "model", "new", "sessions", "rename", "fork", "tree", "compact", "mode", "display",
-            "plan", "thinking", "cost", "init", "attach", "mcp", "ext", "keymap", "vim", "help",
-            "quit",
+            "model", "new", "sessions", "rename", "fork", "tree", "compact", "display", "thinking",
+            "cost", "attach", "keymap", "vim", "help", "quit",
         ]
     );
     let mut sorted = names(&commands);
@@ -170,6 +169,13 @@ fn palette_selection_wraps_and_resets_on_query_change() {
     assert_eq!(palette.selected_index(), 2);
     assert_eq!(palette.selected().unwrap().name, "sessions");
 
+    // The local command list no longer includes coding-agent domain commands.
+    assert!(
+        builtin_commands()
+            .iter()
+            .all(|command| !["init", "mode", "plan", "mcp", "ext"].contains(&command.name.as_str()))
+    );
+
     // Moving selection without changing the query keeps it.
     palette.update_from_input("/");
     assert_eq!(palette.selected_index(), 2);
@@ -197,9 +203,6 @@ fn palette_complete_reset_and_set_commands() {
     palette.update_from_input("/mo");
     assert_eq!(palette.selected().unwrap().name, "model");
     assert_eq!(palette.complete().as_deref(), Some("/model "));
-    palette.move_selection(1);
-    assert_eq!(palette.selected().unwrap().name, "mode");
-    assert_eq!(palette.complete().as_deref(), Some("/mode "));
 
     // Replacing commands while active re-filters the open query.
     palette.set_commands(vec![SlashCommand::server(

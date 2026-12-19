@@ -81,10 +81,8 @@ fn snapshot(session_id: &str, name: Option<&str>) -> Snapshot {
 }
 
 fn tab(id: u64, connection_id: &str, session_id: &str, name: Option<&str>) -> Tab {
-    let state = AppState::from_snapshot(
-        &snapshot(session_id, name),
-        format!("/work/{connection_id}"),
-    );
+    let state = AppState::from_snapshot(&snapshot(session_id, name))
+        .with_workspace(format!("/work/{connection_id}"));
     Tab {
         id,
         connection_id: connection_id.to_string(),
@@ -102,7 +100,7 @@ fn runtime(id: &str, label: &str, client: AppClient) -> ConnectionRuntime {
     ConnectionRuntime {
         id: id.to_string(),
         label: label.to_string(),
-        workspace: format!("/work/{id}"),
+        workspace: Some(format!("/work/{id}")),
         client,
         connected: true,
         reconnect: None,
@@ -133,8 +131,8 @@ fn approval_pending(session_id: &str, seq: u64, interaction_id: &str) -> ClientE
         interaction_id,
         InteractionKind::ToolApproval {
             call_id: "call-1".to_string(),
-            tool_name: "bash".to_string(),
-            arguments: json!({"command": "ls"}),
+            tool_name: "demo_tool".to_string(),
+            arguments: json!({"action": "run"}),
             reason: None,
         },
     );
@@ -649,7 +647,7 @@ async fn run_tui_shell_rejects_empty_and_duplicate_connections() {
     use super::{Connection, RunOptions, run_tui_shell};
     use crate::app::SessionTarget;
 
-    let options = RunOptions::new("/work", SessionTarget::New { model: None });
+    let options = RunOptions::new(SessionTarget::New { model: None }).with_workspace("/work");
     let error = run_tui_shell(Vec::new(), options.clone())
         .await
         .expect_err("empty connections must fail");
@@ -661,21 +659,21 @@ async fn run_tui_shell_rejects_empty_and_duplicate_connections() {
         Connection::new(
             "dup",
             "local",
-            "/work",
             client_a,
             events_a,
             SessionTarget::New { model: None },
             None,
-        ),
+        )
+        .with_workspace("/work"),
         Connection::new(
             "dup",
             "remote",
-            "/other",
             client_b,
             events_b,
             SessionTarget::New { model: None },
             None,
-        ),
+        )
+        .with_workspace("/other"),
     ];
     let error = run_tui_shell(connections, options)
         .await

@@ -80,7 +80,11 @@ impl AppState {
                 .push_notice("no subagent session in this transcript", NoticeLevel::Dim);
             return Vec::new();
         };
-        self.side_panel = Some(SubagentSidePanel::loading(session_id.clone()));
+        let mut panel = SubagentSidePanel::loading(session_id.clone());
+        panel
+            .transcript
+            .set_tool_renderers(self.transcript.tool_renderers().clone());
+        self.side_panel = Some(panel);
         vec![Effect::LoadSubagentHistory { session_id }]
     }
 
@@ -127,7 +131,9 @@ impl AppState {
         }
         match result {
             Ok(page) if page.session_id == session_id => {
-                panel.transcript = Transcript::from_snapshot_messages(&page.messages);
+                let renderers = panel.transcript.tool_renderers().clone();
+                panel.transcript = Transcript::from_snapshot_messages(&page.messages)
+                    .with_tool_renderers(renderers);
                 // Events at or below the history cursor are already reflected
                 // in the loaded messages; seed the cursor gate before replaying
                 // buffered events so replays cannot duplicate history cells.

@@ -102,6 +102,17 @@ fn conversation_state() -> AppState {
 }
 
 #[test]
+fn absent_workspace_renders_without_error() {
+    let snapshot = snapshot_with(vec![entry("u1", user_message("hello"))]);
+    let mut state = AppState::from_snapshot(&snapshot);
+    assert!(state.workspace.is_none());
+    let text = render_snapshot(&mut state, 80, 12);
+    assert!(text.contains("› hello"), "{text}");
+    assert!(text.contains('┌'), "{text}");
+    assert!(!text.contains("/work"), "{text}");
+}
+
+#[test]
 fn conversation_snapshot() {
     let mut state = conversation_state();
     let default_text = render_snapshot(&mut state, 80, 28);
@@ -109,8 +120,8 @@ fn conversation_snapshot() {
     assert!(default_text.contains("Summary"));
     assert!(default_text.contains("• bold plan"));
     assert!(default_text.contains("code step"));
-    assert!(default_text.contains("✓ $ echo hi"));
-    assert!(default_text.contains("✓ read src/lib.rs"));
+    assert!(default_text.contains("✓ bash {\"command\":\"echo hi\"}"));
+    assert!(default_text.contains("✓ read {\"path\":\"src/lib.rs\"}"));
     assert!(default_text.contains("more lines (Ctrl+O to expand)"));
     assert!(!default_text.contains("check the parser first"));
     assert!(default_text.contains("demo · claude-sonnet · default · thinking: off"));

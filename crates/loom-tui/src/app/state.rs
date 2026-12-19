@@ -23,6 +23,7 @@ use ratatui::layout::Rect;
 
 use crate::slash::{SlashCommand, SlashPalette, builtin_commands, merge_commands};
 use crate::term::TerminalMode;
+use crate::tool::ToolRendererRegistry;
 use crate::transcript::{
     RenderOptions, Transcript, TranscriptRow, is_subagent_notification_message,
 };
@@ -68,8 +69,8 @@ pub struct AppState {
     pub ui_descriptors: BTreeMap<(String, String), UiDescriptor>,
     /// Render descriptors keyed by `(extension, kind, custom_type)`.
     pub ui_render_descriptors: BTreeMap<(String, UiRenderKind, String), UiRenderDescriptor>,
-    /// Workspace root shown in the header.
-    pub workspace: String,
+    /// Optional workspace root shown in the header.
+    pub workspace: Option<String>,
     /// Scrollable transcript document.
     pub transcript: Transcript,
     /// Optional read-only subagent child-session side panel (per tab).
@@ -102,8 +103,10 @@ pub struct AppState {
     pub(crate) pending_extension_ui: BTreeMap<String, PendingExtensionUi>,
     /// Models available from `model/list`.
     pub models: Vec<ModelSummary>,
-    /// Slash commands: built-ins merged with server commands.
+    /// Slash commands: local UI commands merged with server commands.
     pub commands: Vec<SlashCommand>,
+    /// Commands supplied by the server through `command/list`.
+    pub(super) server_commands: Vec<SlashCommand>,
     /// Context-aware keymap used for key dispatch; starts from the defaults.
     pub keymap: KeyMap,
     /// Composer-local Vim modal state; disabled by default.
@@ -158,13 +161,16 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Build initial state from a session snapshot.
+    /// Build initial state from a session snapshot without requiring a
+    /// workspace label.
     ///
-    /// Commands start as the built-in list and models start empty; server
+    /// Commands start as the local UI list and models start empty; server
     /// commands and models arrive through [`AppState::set_commands`],
     /// [`AppState::set_models`], or [`super::RpcOutcome::Opened`]. Pending
-    /// interactions from the snapshot open their modals immediately.
-    pub fn from_snapshot(snapshot: &Snapshot, workspace: String) -> Self {
+    /// interactions from the snapshot open their modals immediately. Use
+    /// [`AppState::with_workspace`] or [`AppState::set_workspace`] to attach a
+    /// workspace label when the host has one.
+    pub fn from_snapshot(snapshot: &Snapshot) -> Self {
         let commands = builtin_commands();
         let mut palette = SlashPalette::new();
         palette.set_commands(commands.clone());
@@ -180,11 +186,12 @@ impl AppState {
             extension_states: normalize_extension_states(&snapshot.extension_states),
             ui_descriptors,
             ui_render_descriptors: ui_render_descriptors.clone(),
-            workspace,
+            workspace: None,
             transcript: Transcript::from_snapshot_with_render_descriptors(
                 snapshot,
                 ui_render_descriptors,
-            ),
+            )
+            .with_tool_renderers(ToolRendererRegistry::new()),
             side_panel: None,
             composer: Composer::new(),
             palette,
@@ -201,6 +208,7 @@ impl AppState {
             pending_extension_ui: BTreeMap::new(),
             models: Vec::new(),
             commands,
+            server_commands: Vec::new(),
             keymap: KeyMap::default_keymap(),
             vim: VimState::default(),
             attachments: Vec::new(),
@@ -236,6 +244,27 @@ impl AppState {
         state
     }
 
+    /// Set the workspace label shown in the header.
+    pub fn set_workspace(&mut self, workspace: impl Into<String>) {
+        self.workspace = Some(workspace.into());
+    }
+
+    /// Builder form of [`AppState::set_workspace`].
+    pub fn with_workspace(mut self, workspace: impl Into<String>) -> Self {
+        self.set_workspace(workspace);
+        self
+    }
+
+    /// Replace the host tool renderer registry and invalidate transcript caches.
+    pub fn set_tool_renderers(&mut self, renderers: ToolRendererRegistry) {
+        self.transcript.set_tool_renderers(renderers);
+    }
+
+    /// Access the host tool renderer registry.
+    pub fn tool_renderers(&self) -> &ToolRendererRegistry {
+        self.transcript.tool_renderers()
+    }
+
     /// Whether an older history page is in flight.
     pub fn is_history_loading(&self) -> bool {
         self.history_loading
@@ -246,9 +275,15 @@ impl AppState {
         self.history_cursor.is_none() && !self.history_loading
     }
 
-    /// Merge server commands with built-ins and refresh the palette registry.
+    /// Replace server commands, merge them with local UI commands, and refresh
+    /// the palette registry.
+    ///
+    /// Every server command is retained: it either replaces a same-name local
+    /// command in place or is appended. Dispatch checks server commands before
+    /// local ones, so a server command with a local name runs server-side.
     pub fn set_commands(&mut self, commands: Vec<CommandInfo>) {
-        let server = commands.iter().map(SlashCommand::from_info);
+        let server: Vec<SlashCommand> = commands.iter().map(SlashCommand::from_info).collect();
+        self.server_commands = server.clone();
         self.commands = merge_commands(builtin_commands(), server);
         self.palette.set_commands(self.commands.clone());
     }
@@ -470,6 +505,10 @@ impl AppState {
         self.tab_notification_context()
     }
 
+    pub(crate) fn workspace_label(&self) -> String {
+        self.workspace.clone().unwrap_or_default()
+    }
+
     /// Evaluate a trigger against the active-tab context and queue any
     /// resulting notification.
     pub fn queue_notification_trigger(
@@ -614,7 +653,7 @@ mod tests {
             ui_render_descriptors: Vec::new(),
             ui_resources: Vec::new(),
         };
-        let mut state = AppState::from_snapshot(&snapshot, "/work".to_string());
+        let mut state = AppState::from_snapshot(&snapshot).with_workspace("/work");
         state.set_vim_settings(VimSettings::enabled(true));
         state
     }

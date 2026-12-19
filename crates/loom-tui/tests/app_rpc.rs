@@ -65,7 +65,7 @@ fn opened_replaces_state_and_opens_pending_modals() {
     let effects = state.apply_rpc(opened_ok("session-9", snap));
     assert!(effects.is_empty());
     assert_eq!(state.session_id, "session-9");
-    assert_eq!(state.workspace, "/work");
+    assert_eq!(state.workspace.as_deref(), Some("/work"));
     assert_eq!(state.info.model.as_deref(), Some("new-model"));
     assert!(render(&mut state).contains("new transcript"));
     assert!(state.running);
@@ -545,16 +545,17 @@ fn command_run_success_pushes_notice_or_fallback() {
             output: "deployed ok".to_string(),
         }),
     });
-    assert!(effects.is_empty());
+    assert_eq!(effects, vec![Effect::RefreshSnapshot]);
     assert!(render(&mut state).contains("deployed ok"));
 
     let mut state = new_state();
-    state.apply_rpc(RpcOutcome::CommandRun {
+    let effects = state.apply_rpc(RpcOutcome::CommandRun {
         name: "deploy".to_string(),
         result: Ok(CommandRunResult {
             output: String::new(),
         }),
     });
+    assert_eq!(effects, vec![Effect::RefreshSnapshot]);
     assert!(render(&mut state).contains("command completed"));
 }
 
@@ -615,7 +616,7 @@ fn command_run_skill_and_template_submit_prompt_while_extension_shows_notice() {
             output: "deployed ok".to_string(),
         }),
     });
-    assert!(effects.is_empty());
+    assert_eq!(effects, vec![Effect::RefreshSnapshot]);
     assert!(render(&mut state).contains("deployed ok"));
 }
 

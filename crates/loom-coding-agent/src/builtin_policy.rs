@@ -15,11 +15,11 @@
 //! provenance to distinguish the layers.
 //!
 //! Documented limitations:
-//! - Terminal frontend slash commands (`/model`, `/new`, `/tree`, `/ext`, ...)
-//!   and TUI rendering/theme palettes are compiled into the frontend, not
-//!   registered extension resources. They are not replaceable or disableable
-//!   through this policy; extension/package commands add new commands, and the
-//!   extension command `mcp` is the built-in command covered here.
+//! - Local terminal UI slash commands (`/model`, `/new`, `/tree`, `/keymap`,
+//!   ...) and TUI rendering/theme palettes are compiled into the frontend and
+//!   are not replaceable or disableable through this policy. Server-provided
+//!   coding commands (`mcp`, `init`, `mode`, `plan`, `ext`) are covered by the
+//!   command entries here; extension/package commands add new commands.
 //! - Provider entries cover the built-in provider names (`anthropic`, `openai`,
 //!   `openai-responses`). Custom `[providers.<name>]` entries are config data,
 //!   not built-ins, and cannot be disabled here.
@@ -206,6 +206,34 @@ pub const BUILTIN_POLICY: &[BuiltinPolicyEntry] = &[
         "builtin mcp extension command",
     ),
     entry(
+        BuiltinKind::Command,
+        "init",
+        true,
+        true,
+        "builtin AGENTS.md prompt command",
+    ),
+    entry(
+        BuiltinKind::Command,
+        "mode",
+        true,
+        true,
+        "builtin permission mode command",
+    ),
+    entry(
+        BuiltinKind::Command,
+        "plan",
+        true,
+        true,
+        "builtin plan command",
+    ),
+    entry(
+        BuiltinKind::Command,
+        "ext",
+        true,
+        true,
+        "builtin extension package command",
+    ),
+    entry(
         BuiltinKind::Provider,
         "anthropic",
         true,
@@ -308,7 +336,7 @@ pub const BUILTIN_POLICY: &[BuiltinPolicyEntry] = &[
         "slash-palette",
         false,
         false,
-        "frontend slash commands are compiled-in and matched before extension dispatch",
+        "local UI slash commands are compiled-in; server commands take precedence",
     ),
     entry(
         BuiltinKind::Ui,

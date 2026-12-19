@@ -20,7 +20,7 @@ use super::{RunOptions, apply_run_options};
 pub(crate) struct ConnectionRuntime {
     pub id: String,
     pub label: String,
-    pub workspace: String,
+    pub workspace: Option<String>,
     pub client: AppClient,
     pub connected: bool,
     pub reconnect: Option<Arc<dyn Reconnector>>,
@@ -621,7 +621,7 @@ pub(crate) fn is_invalid_state(result: &Result<SessionUnsubscribeResult, ClientE
 /// geometry from an existing tab.
 pub(crate) fn build_state_from_opened(
     opened: OpenedSession,
-    workspace: String,
+    workspace: Option<String>,
     options: &RunOptions,
     mouse_settings: MouseSettings,
     notification_settings: NotificationSettings,
@@ -633,7 +633,10 @@ pub(crate) fn build_state_from_opened(
         commands,
         models,
     } = opened;
-    let mut state = AppState::from_snapshot(&snapshot, workspace);
+    let mut state = AppState::from_snapshot(&snapshot);
+    if let Some(workspace) = workspace {
+        state.set_workspace(workspace);
+    }
     state.set_commands(commands);
     state.set_models(models);
     apply_run_options(&mut state, options);

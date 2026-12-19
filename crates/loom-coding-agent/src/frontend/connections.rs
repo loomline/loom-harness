@@ -136,15 +136,17 @@ async fn open_into(
         servers.push(server);
         let workspace = local.workspace.display().to_string();
         let start = start_target(connections.len(), launch.resume.as_deref());
-        connections.push(Connection::new(
-            format!("local-{}", local_index + 1),
-            workspace.clone(),
-            workspace,
-            client,
-            events,
-            start,
-            launch.model_override.clone(),
-        ));
+        connections.push(
+            Connection::new(
+                format!("local-{}", local_index + 1),
+                workspace.clone(),
+                client,
+                events,
+                start,
+                launch.model_override.clone(),
+            )
+            .with_workspace(workspace),
+        );
     }
     for (remote_index, command) in launch.connects.iter().enumerate() {
         let slot = Arc::new(ChildSlot::new());
@@ -163,7 +165,6 @@ async fn open_into(
             Connection::new(
                 format!("remote-{}", remote_index + 1),
                 remote_label(command),
-                "",
                 client,
                 events,
                 start,

@@ -45,7 +45,7 @@ fn delegate_state() -> AppState {
             "a1",
             Message::assistant(vec![ContentBlock::tool_call(
                 "d1",
-                "delegate",
+                "delegating",
                 json!({"goal": "inspect"}),
             )]),
         ),
@@ -53,7 +53,7 @@ fn delegate_state() -> AppState {
             "r1",
             Message::tool_results(vec![ContentBlock::tool_result(
                 "d1",
-                Some("delegate".to_string()),
+                Some("delegating".to_string()),
                 vec![ContentBlock::text(
                     "subagent session: child-panel\nstatus ok",
                 )],
@@ -61,7 +61,7 @@ fn delegate_state() -> AppState {
             )]),
         ),
     ]);
-    state_with(&snap)
+    state_with_subagent_renderers(&snap)
 }
 
 fn open_ready(state: &mut AppState, child_messages: Vec<Message>) {

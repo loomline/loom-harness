@@ -104,11 +104,7 @@ pub async fn run_headless(
 ) -> Result<HeadlessOutcome, LoomError> {
     let session_id = session.session_id().to_string();
     if let Some((name, args)) = parse_slash_command(prompt) {
-        let output = if name == "ext" {
-            super::repl::run_ext_direct(session, args).await?
-        } else {
-            session.run_command(name, args).await?
-        };
+        let output = session.run_command(name, args).await?;
         match format {
             OutputFormat::Text => {
                 out.write_all(output.as_bytes()).map_err(write_error)?;

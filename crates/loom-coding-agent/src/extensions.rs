@@ -753,11 +753,14 @@ pub(crate) fn extension_command_infos(
     builtins: &BuiltinSet,
     extensions: &Extensions,
     resources: &ResourceSet,
+    config: &Config,
 ) -> Vec<CommandInfo> {
+    let disabled = config.disabled_builtins();
     let mut commands: Vec<CommandInfo> = builtins
         .snapshot()
         .commands()
         .into_iter()
+        .filter(|command| !disabled.is_command(&command.name))
         .map(|command| CommandInfo {
             name: command.name,
             description: command.description,
@@ -766,6 +769,7 @@ pub(crate) fn extension_command_infos(
             argument_hint: None,
         })
         .collect();
+    commands.extend(crate::commands::coding_command_infos(&disabled));
     #[cfg(feature = "scripting")]
     if let Some(host) = extensions.as_ref() {
         for command in host.current().commands() {

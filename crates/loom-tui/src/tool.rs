@@ -1,28 +1,27 @@
-//! Rendering for tool call headers, outputs, and write/edit diffs.
+//! Pluggable tool-call rendering.
 //!
-//! Tool argument shapes mirror the built-in coding-agent tools: `bash`
-//! (`command`), `read` (`path`, `offset`, `limit`), `write` (`path`,
-//! `content`), `edit` (`path`, `old_string`, `new_string`, `replace_all`),
-//! `grep` (`pattern`, `path`, `glob`), `glob` (`pattern`, `path`), and `ls`
-//! (`path`). No dependency on the coding agent crate is required; callers
-//! pass raw JSON arguments from the protocol.
+//! The frontend knows no concrete tool names. Hosts register renderers by
+//! exact tool name or namespace in a [`ToolRendererRegistry`]; tools without a
+//! registered renderer use [`GenericToolRenderer`], which shows the call name
+//! with a compact JSON argument preview and a generic output summary.
 
-use ratatui::style::Style;
-use ratatui::text::{Line, Span};
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::Arc;
+
+pub use ratatui::style::Style;
+pub use ratatui::text::{Line, Span};
 use serde_json::Value;
 
-use crate::diff::render_file_diff;
 use crate::theme::Theme;
 use crate::width::{sanitize_text, wrap_line};
 
-/// Collapsed line count for shell output.
-const BASH_COLLAPSED_LINES: usize = 6;
-/// Collapsed line count for non-shell tool output.
-const TOOL_COLLAPSED_LINES: usize = 4;
 /// Maximum lines emitted in expanded mode.
 const EXPANDED_LINE_CAP: usize = 400;
 /// Truncation notice for outputs cut by [`EXPANDED_LINE_CAP`].
 const EXPANDED_TRUNCATED_NOTICE: &str = "more lines (truncated)";
+/// Collapsed line count for the generic renderer.
+pub const GENERIC_COLLAPSED_LINES: usize = 4;
 
 /// Execution status of a tool call in the transcript.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,11 +51,48 @@ pub struct ToolView<'a> {
     pub truncated: bool,
 }
 
-fn single_line(text: &str) -> String {
+/// Host-supplied rendering for one tool name or namespace.
+pub trait ToolRenderer: Send + Sync {
+    /// Render the call header, including any argument summary, wrapped to `width`.
+    fn render_header(
+        &self,
+        name: &str,
+        arguments: &Value,
+        theme: &Theme,
+        width: usize,
+    ) -> Vec<Line<'static>>;
+
+    /// Render tool output with collapsed/expanded limits and error styling.
+    fn render_output(
+        &self,
+        view: &ToolView<'_>,
+        expanded: bool,
+        theme: &Theme,
+        width: usize,
+    ) -> Vec<Line<'static>>;
+
+    /// Collapsed output line count used by the renderer's own view. This is
+    /// informational for generic text output helpers.
+    fn collapsed_lines(&self, _name: &str) -> usize {
+        GENERIC_COLLAPSED_LINES
+    }
+
+    /// Optional child session id extracted from a finished tool's output.
+    ///
+    /// The transcript uses this hook to let a domain renderer expose subagent
+    /// output without hardcoding tool names in the frontend.
+    fn subagent_session_id(&self, _tool_name: &str, _output: &str) -> Option<String> {
+        None
+    }
+}
+
+/// Convert arbitrary text to a single sanitized line.
+pub fn single_line(text: &str) -> String {
     sanitize_text(text).replace('\n', " ")
 }
 
-fn str_arg<'a>(args: &'a Value, keys: &[&str]) -> Option<&'a str> {
+/// Return the first string argument matching one of `keys`.
+pub fn string_arg<'a>(args: &'a Value, keys: &[&str]) -> Option<&'a str> {
     for key in keys {
         if let Some(value) = args.get(*key).and_then(Value::as_str) {
             return Some(value);
@@ -65,134 +101,34 @@ fn str_arg<'a>(args: &'a Value, keys: &[&str]) -> Option<&'a str> {
     None
 }
 
-fn u64_arg(args: &Value, key: &str) -> Option<u64> {
+/// Return an unsigned integer argument by key.
+pub fn u64_arg(args: &Value, key: &str) -> Option<u64> {
     args.get(key).and_then(Value::as_u64)
 }
 
-fn tool_span(text: impl Into<String>, theme: &Theme) -> Span<'static> {
+/// Style a span with the theme's tool style.
+pub fn tool_span(text: impl Into<String>, theme: &Theme) -> Span<'static> {
     Span::styled(text.into(), theme.tool)
 }
 
-fn base_span(text: impl Into<String>, theme: &Theme) -> Span<'static> {
+/// Style a span with the theme's base style.
+pub fn base_span(text: impl Into<String>, theme: &Theme) -> Span<'static> {
     Span::styled(text.into(), theme.base)
 }
 
-fn dim_span(text: impl Into<String>, theme: &Theme) -> Span<'static> {
+/// Style a span with the theme's dim style.
+pub fn dim_span(text: impl Into<String>, theme: &Theme) -> Span<'static> {
     Span::styled(text.into(), theme.dim)
 }
 
-fn header_spans(name: &str, arguments: &Value, theme: &Theme) -> Vec<Span<'static>> {
-    match name {
-        "bash" => {
-            let command = str_arg(arguments, &["command"]).unwrap_or("");
-            vec![
-                Span::styled("$ ", theme.tool),
-                base_span(single_line(command), theme),
-            ]
-        }
-        "read" => {
-            let path = str_arg(arguments, &["path"]).unwrap_or("");
-            let mut spans = vec![
-                tool_span("read ", theme),
-                base_span(single_line(path), theme),
-            ];
-            let offset = u64_arg(arguments, "offset");
-            let limit = u64_arg(arguments, "limit");
-            if offset.is_some() || limit.is_some() {
-                let mut parts = Vec::new();
-                if let Some(offset) = offset {
-                    parts.push(format!("offset {offset}"));
-                }
-                if let Some(limit) = limit {
-                    parts.push(format!("limit {limit}"));
-                }
-                spans.push(dim_span(format!(" ({})", parts.join(", ")), theme));
-            }
-            spans
-        }
-        "write" => {
-            let path = str_arg(arguments, &["path"]).unwrap_or("");
-            vec![
-                tool_span("write ", theme),
-                base_span(single_line(path), theme),
-            ]
-        }
-        "edit" => {
-            let path = str_arg(arguments, &["path"]).unwrap_or("");
-            vec![
-                tool_span("edit ", theme),
-                base_span(single_line(path), theme),
-            ]
-        }
-        "grep" => {
-            let pattern = str_arg(arguments, &["pattern"]).unwrap_or("");
-            let mut spans = vec![
-                tool_span("grep ", theme),
-                base_span(single_line(pattern), theme),
-            ];
-            if let Some(path) = str_arg(arguments, &["path"]) {
-                spans.push(base_span(format!(" {}", single_line(path)), theme));
-            }
-            if let Some(glob) = str_arg(arguments, &["glob"]) {
-                spans.push(dim_span(format!(" (glob: {})", single_line(glob)), theme));
-            }
-            spans
-        }
-        "glob" => {
-            let pattern = str_arg(arguments, &["pattern"]).unwrap_or("");
-            let mut spans = vec![
-                tool_span("glob ", theme),
-                base_span(single_line(pattern), theme),
-            ];
-            if let Some(path) = str_arg(arguments, &["path"]) {
-                spans.push(dim_span(format!(" in {}", single_line(path)), theme));
-            }
-            spans
-        }
-        "ls" => {
-            let mut spans = vec![tool_span("ls", theme)];
-            if let Some(path) = str_arg(arguments, &["path"]) {
-                spans.push(base_span(format!(" {}", single_line(path)), theme));
-            }
-            spans
-        }
-        _ => {
-            let empty = arguments.is_null()
-                || arguments
-                    .as_object()
-                    .is_some_and(|object| object.is_empty());
-            let mut spans = vec![tool_span(single_line(name), theme)];
-            if !empty {
-                let preview = serde_json::to_string(arguments).unwrap_or_default();
-                spans.push(Span::raw(" "));
-                spans.push(dim_span(single_line(&preview), theme));
-            }
-            spans
-        }
-    }
-}
-
-/// Render a one-line tool call header wrapped to `width`.
-///
-/// Recognized tools use compact forms (`$ cmd`, `read path`, `write path`,
-/// `edit path`, `grep pattern`, `glob pattern`, `ls path`); unknown tools
-/// show `name {json}` with a compact JSON preview in the dim style.
-pub fn render_tool_call(
-    name: &str,
-    arguments: &Value,
-    theme: &Theme,
-    width: usize,
-) -> Vec<Line<'static>> {
-    let spans = header_spans(name, arguments, theme);
-    wrap_line(Line::from(spans), width)
-}
-
-fn push_styled_wrapped(out: &mut Vec<Line<'static>>, text: &str, style: Style, width: usize) {
+/// Push a styled, wrapped line into `out`.
+pub fn push_styled_wrapped(out: &mut Vec<Line<'static>>, text: &str, style: Style, width: usize) {
     let line = Line::from(vec![Span::styled(text.to_string(), style)]).style(style);
     out.extend(wrap_line(line, width));
 }
 
-fn metadata_line(
+/// Build the dim `error` / duration metadata line when either applies.
+pub fn metadata_lines(
     is_error: bool,
     duration_ms: Option<u64>,
     theme: &Theme,
@@ -214,54 +150,26 @@ fn metadata_line(
     Some(wrap_line(Line::from(spans), width))
 }
 
-fn edit_diff(
-    name: &str,
-    arguments: &Value,
-    theme: &Theme,
-    width: usize,
-) -> Option<Vec<Line<'static>>> {
-    let path = str_arg(arguments, &["path"]);
-    let lines = if name == "write" {
-        let content = str_arg(arguments, &["content"])?;
-        render_file_diff("", &sanitize_text(content), path, theme, width)
-    } else {
-        let old = str_arg(arguments, &["old_string", "old_text"])?;
-        let new = str_arg(arguments, &["new_string", "new_text"])?;
-        render_file_diff(&sanitize_text(old), &sanitize_text(new), path, theme, width)
-    };
-    (!lines.is_empty()).then_some(lines)
-}
-
-/// Render tool output with collapsed/expanded line limits and error styling.
+/// Render plain output text with `collapsed_lines` as the collapsed limit.
 ///
-/// `write` and `edit` render a diff when arguments carry content and the call
-/// succeeded; otherwise output text is shown. Shell output collapses to six
-/// lines, other tools to four; expanded output caps at 400 lines. Errors are
-/// styled with `theme.error` and the first line carries an `error: ` marker.
-/// Empty output from a successful call adds nothing; `duration_ms` and error
-/// status add a dim metadata line.
-// Public API mirrors `ToolView` fields and config; each argument is distinct.
-#[allow(clippy::too_many_arguments)]
-pub fn render_tool_output(
-    name: &str,
-    arguments: &Value,
-    output: &str,
-    is_error: bool,
-    duration_ms: Option<u64>,
+/// Errors are styled with `theme.error` and the first line carries an
+/// `error: ` marker. Expanded output caps at 400 lines. Empty output from a
+/// successful call adds nothing; error status and duration add a dim metadata
+/// line.
+pub fn render_output_text(
+    view: &ToolView<'_>,
     expanded: bool,
+    collapsed_lines: usize,
     theme: &Theme,
     width: usize,
 ) -> Vec<Line<'static>> {
-    if !is_error && let Some(diff) = edit_diff(name, arguments, theme, width) {
-        let mut lines = diff;
-        if let Some(meta) = metadata_line(false, duration_ms, theme, width) {
-            lines.extend(meta);
-        }
-        return lines;
-    }
-
+    let output = view.output.unwrap_or("");
     let mut lines = Vec::new();
-    let line_style = if is_error { theme.error } else { theme.base };
+    let line_style = if view.is_error {
+        theme.error
+    } else {
+        theme.base
+    };
     let cleaned = sanitize_text(output);
     let body = cleaned.trim_end_matches('\n');
     let raw_lines: Vec<&str> = if body.is_empty() {
@@ -269,19 +177,14 @@ pub fn render_tool_output(
     } else {
         body.split('\n').collect()
     };
-    let collapsed_limit = if name == "bash" {
-        BASH_COLLAPSED_LINES
-    } else {
-        TOOL_COLLAPSED_LINES
-    };
     let limit = if expanded {
         EXPANDED_LINE_CAP
     } else {
-        collapsed_limit
+        collapsed_lines.max(1)
     };
     let shown = raw_lines.len().min(limit);
     for (index, line) in raw_lines.iter().take(shown).enumerate() {
-        let spans = if is_error && index == 0 {
+        let spans = if view.is_error && index == 0 {
             vec![
                 Span::styled("error: ", theme.error),
                 Span::styled((*line).to_string(), theme.error),
@@ -301,13 +204,248 @@ pub fn render_tool_output(
         };
         push_styled_wrapped(&mut lines, &notice, theme.dim, width);
     }
-    if let Some(meta) = metadata_line(is_error, duration_ms, theme, width) {
+    if let Some(meta) = metadata_lines(view.is_error, view.duration_ms, theme, width) {
         lines.extend(meta);
     }
     lines
 }
 
-/// Render a complete tool entry: call header, then output when present.
+/// Render a complete tool entry with a registered renderer.
+pub fn render_tool_with(
+    renderer: &dyn ToolRenderer,
+    view: &ToolView<'_>,
+    expanded: bool,
+    theme: &Theme,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let mut lines = renderer.render_header(view.name, view.arguments, theme, width);
+    if view.output.is_some() {
+        lines.extend(renderer.render_output(view, expanded, theme, width));
+    }
+    if view.truncated {
+        push_styled_wrapped(&mut lines, "… output truncated", theme.dim, width);
+    }
+    lines
+}
+
+/// Default renderer for tools without a registered renderer.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GenericToolRenderer;
+
+impl ToolRenderer for GenericToolRenderer {
+    fn render_header(
+        &self,
+        name: &str,
+        arguments: &Value,
+        theme: &Theme,
+        width: usize,
+    ) -> Vec<Line<'static>> {
+        let empty = arguments.is_null()
+            || arguments
+                .as_object()
+                .is_some_and(|object| object.is_empty());
+        let mut spans = vec![tool_span(single_line(name), theme)];
+        if !empty {
+            let preview = serde_json::to_string(arguments).unwrap_or_default();
+            spans.push(Span::raw(" "));
+            spans.push(dim_span(single_line(&preview), theme));
+        }
+        wrap_line(Line::from(spans), width)
+    }
+
+    fn render_output(
+        &self,
+        view: &ToolView<'_>,
+        expanded: bool,
+        theme: &Theme,
+        width: usize,
+    ) -> Vec<Line<'static>> {
+        render_output_text(view, expanded, GENERIC_COLLAPSED_LINES, theme, width)
+    }
+}
+
+/// Registry of tool renderers keyed by exact tool name or namespace.
+///
+/// Exact-name registrations win over namespace registrations. A namespace
+/// matches `<namespace>:<tool>` or `<namespace>/<tool>`; the longest matching
+/// namespace wins. Unregistered tools use the generic renderer.
+#[derive(Clone)]
+pub struct ToolRendererRegistry {
+    exact: HashMap<String, Arc<dyn ToolRenderer>>,
+    namespaces: HashMap<String, Arc<dyn ToolRenderer>>,
+    generic: Arc<dyn ToolRenderer>,
+}
+
+impl Default for ToolRendererRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for ToolRendererRegistry {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut exact: Vec<_> = self.exact.keys().collect();
+        exact.sort();
+        let mut namespaces: Vec<_> = self.namespaces.keys().collect();
+        namespaces.sort();
+        formatter
+            .debug_struct("ToolRendererRegistry")
+            .field("exact", &exact)
+            .field("namespaces", &namespaces)
+            .finish()
+    }
+}
+
+impl PartialEq for ToolRendererRegistry {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.generic, &other.generic)
+            && self.exact.len() == other.exact.len()
+            && self.exact.iter().all(|(name, renderer)| {
+                other
+                    .exact
+                    .get(name)
+                    .is_some_and(|other| Arc::ptr_eq(renderer, other))
+            })
+            && self.namespaces.len() == other.namespaces.len()
+            && self.namespaces.iter().all(|(namespace, renderer)| {
+                other
+                    .namespaces
+                    .get(namespace)
+                    .is_some_and(|other| Arc::ptr_eq(renderer, other))
+            })
+    }
+}
+
+impl Eq for ToolRendererRegistry {}
+
+impl ToolRendererRegistry {
+    /// Create an empty registry using [`GenericToolRenderer`] as fallback.
+    pub fn new() -> Self {
+        Self {
+            exact: HashMap::new(),
+            namespaces: HashMap::new(),
+            generic: Arc::new(GenericToolRenderer),
+        }
+    }
+
+    /// Register a renderer for an exact tool name.
+    pub fn register(
+        &mut self,
+        name: impl Into<String>,
+        renderer: Arc<dyn ToolRenderer>,
+    ) -> &mut Self {
+        self.exact.insert(name.into(), renderer);
+        self
+    }
+
+    /// Register a renderer for a namespace prefix (`name` or `name/tool`).
+    pub fn register_namespace(
+        &mut self,
+        namespace: impl Into<String>,
+        renderer: Arc<dyn ToolRenderer>,
+    ) -> &mut Self {
+        self.namespaces.insert(namespace.into(), renderer);
+        self
+    }
+
+    /// Builder form of [`Self::register`].
+    pub fn with_renderer(
+        mut self,
+        name: impl Into<String>,
+        renderer: Arc<dyn ToolRenderer>,
+    ) -> Self {
+        self.register(name, renderer);
+        self
+    }
+
+    /// Builder form of [`Self::register_namespace`].
+    pub fn with_namespace(
+        mut self,
+        namespace: impl Into<String>,
+        renderer: Arc<dyn ToolRenderer>,
+    ) -> Self {
+        self.register_namespace(namespace, renderer);
+        self
+    }
+
+    /// Replace the fallback renderer used for unregistered tools.
+    pub fn set_generic(&mut self, renderer: Arc<dyn ToolRenderer>) {
+        self.generic = renderer;
+    }
+
+    /// Resolve the renderer for a tool name.
+    pub fn resolve(&self, name: &str) -> &dyn ToolRenderer {
+        if let Some(renderer) = self.exact.get(name) {
+            return renderer.as_ref();
+        }
+        let mut best: Option<(&str, &Arc<dyn ToolRenderer>)> = None;
+        for (namespace, renderer) in &self.namespaces {
+            let Some(rest) = name.strip_prefix(namespace.as_str()) else {
+                continue;
+            };
+            if !(rest.starts_with(':') || rest.starts_with('/')) || rest.len() < 2 {
+                continue;
+            }
+            if best.is_none_or(|(current, _)| namespace.len() > current.len()) {
+                best = Some((namespace.as_str(), renderer));
+            }
+        }
+        match best {
+            Some((_, renderer)) => renderer.as_ref(),
+            None => self.generic.as_ref(),
+        }
+    }
+
+    /// Extract a subagent session id from a tool output using the resolved
+    /// renderer's metadata hook.
+    pub fn subagent_session_id(&self, tool_name: &str, output: &str) -> Option<String> {
+        self.resolve(tool_name)
+            .subagent_session_id(tool_name, output)
+    }
+}
+
+/// Render a generic tool call header wrapped to `width`.
+///
+/// Unknown tools show `name {json}` with a compact JSON preview in the dim
+/// style. Hosts register domain renderers in [`ToolRendererRegistry`].
+pub fn render_tool_call(
+    name: &str,
+    arguments: &Value,
+    theme: &Theme,
+    width: usize,
+) -> Vec<Line<'static>> {
+    GenericToolRenderer.render_header(name, arguments, theme, width)
+}
+
+/// Render generic tool output with collapsed/expanded line limits and error
+/// styling. The generic renderer collapses to four lines; expanded output caps
+/// at 400 lines.
+// Public API mirrors `ToolView` fields and config; each argument is distinct.
+#[allow(clippy::too_many_arguments)]
+pub fn render_tool_output(
+    name: &str,
+    arguments: &Value,
+    output: &str,
+    is_error: bool,
+    duration_ms: Option<u64>,
+    expanded: bool,
+    theme: &Theme,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let view = ToolView {
+        name,
+        arguments,
+        status: ToolStatus::Done,
+        output: Some(output),
+        is_error,
+        duration_ms,
+        truncated: false,
+    };
+    GenericToolRenderer.render_output(&view, expanded, theme, width)
+}
+
+/// Render a complete tool entry with the generic renderer: call header, then
+/// output when present.
 ///
 /// A `None` output renders only the call header. `Some("")` adds no output
 /// lines beyond any metadata. `view.truncated` appends a dim truncation
@@ -318,21 +456,5 @@ pub fn render_tool(
     theme: &Theme,
     width: usize,
 ) -> Vec<Line<'static>> {
-    let mut lines = render_tool_call(view.name, view.arguments, theme, width);
-    if let Some(output) = view.output {
-        lines.extend(render_tool_output(
-            view.name,
-            view.arguments,
-            output,
-            view.is_error,
-            view.duration_ms,
-            expanded,
-            theme,
-            width,
-        ));
-    }
-    if view.truncated {
-        push_styled_wrapped(&mut lines, "… output truncated", theme.dim, width);
-    }
-    lines
+    render_tool_with(&GenericToolRenderer, view, expanded, theme, width)
 }

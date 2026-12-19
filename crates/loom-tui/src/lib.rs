@@ -40,10 +40,10 @@ pub mod width;
 pub use action::Action;
 pub use app::{
     Activity, AppState, ApprovalChoice, AttachmentChip, CloseTabChoice, Effect,
-    ExtensionUiControlState, ForkChoice, INIT_PROMPT, Modal, ModalStack, OpenedSession, PickerMode,
-    RpcOutcome, SUBAGENT_HISTORY_LIMIT, SessionTarget, SidePanelStatus, SubagentSidePanel,
-    THINKING_LEVELS, TabBarState, TabSummary, controls_from_document, extension_ui_prompt,
-    extension_ui_values, filter_models, filter_sessions,
+    ExtensionUiControlState, ForkChoice, Modal, ModalStack, OpenedSession, PickerMode, RpcOutcome,
+    SUBAGENT_HISTORY_LIMIT, SessionTarget, SidePanelStatus, SubagentSidePanel, THINKING_LEVELS,
+    TabBarState, TabSummary, controls_from_document, extension_ui_prompt, extension_ui_values,
+    filter_models, filter_sessions,
 };
 pub use diff::{render_file_diff, render_unified_diff};
 pub use editor::{
@@ -96,7 +96,10 @@ pub use theme::{
     Background, OSC11_PROBE_TIMEOUT, Theme, ThemeMode, detect_background_from_env,
     parse_osc11_background, query_background_from_terminal, resolve_theme,
 };
-pub use tool::{ToolStatus, ToolView, render_tool, render_tool_call, render_tool_output};
+pub use tool::{
+    GenericToolRenderer, ToolRenderer, ToolRendererRegistry, ToolStatus, ToolView, render_tool,
+    render_tool_call, render_tool_output, render_tool_with,
+};
 pub use transcript::{
     AssistantPart, Cell, CellId, CellKind, NoticeLevel, RenderOptions, Transcript, TranscriptRow,
 };

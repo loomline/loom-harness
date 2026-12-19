@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use app_server_support::{create_session, spawn_server, test_config};
+use loom_coding_agent::commands::INIT_PROMPT;
 use loom_coding_agent::config::Config;
 use loom_testing::ScriptedProvider;
 use serde_json::json;
@@ -136,6 +137,176 @@ async fn command_methods_match_repl_resolution_over_app_server() {
     assert_eq!(mcp["kind"], "extension");
     assert_eq!(mcp["source"], "builtin");
 
+    let init = entry("init");
+    assert_eq!(init["kind"], "template");
+    assert_eq!(init["source"], "builtin");
+    assert!(init["argument_hint"].is_null());
+    assert!(
+        init["description"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty())
+    );
+    let mode = entry("mode");
+    assert_eq!(mode["kind"], "extension");
+    assert_eq!(mode["source"], "builtin");
+    assert_eq!(mode["argument_hint"], "[name]");
+    let plan = entry("plan");
+    assert_eq!(plan["kind"], "extension");
+    assert_eq!(plan["source"], "builtin");
+    assert_eq!(plan["argument_hint"], "[on|off]");
+    let ext = entry("ext");
+    assert_eq!(ext["kind"], "extension");
+    assert_eq!(ext["source"], "builtin");
+    assert_eq!(
+        ext["argument_hint"],
+        "list|search|install|remove|update ..."
+    );
+
+    let init_result = client
+        .call(
+            "command/run",
+            json!({"session_id": session_id, "name": "init", "arguments": ""}),
+        )
+        .await;
+    assert_eq!(init_result["output"], INIT_PROMPT);
+    assert!(INIT_PROMPT.contains("AGENTS.md"), "{INIT_PROMPT}");
+
+    let mode_result = client
+        .call(
+            "command/run",
+            json!({"session_id": session_id, "name": "mode", "arguments": ""}),
+        )
+        .await;
+    assert_eq!(mode_result["output"], "permission mode: bypass");
+    let mode_result = client
+        .call(
+            "command/run",
+            json!({"session_id": session_id, "name": "mode", "arguments": "accept-edits"}),
+        )
+        .await;
+    assert_eq!(mode_result["output"], "permission mode set to accept-edits");
+    let mode_result = client
+        .call(
+            "command/run",
+            json!({"session_id": session_id, "name": "mode", "arguments": "  "}),
+        )
+        .await;
+    assert_eq!(mode_result["output"], "permission mode: accept-edits");
+    let invalid_mode = client
+        .call_err(
+            "command/run",
+            json!({"session_id": session_id, "name": "mode", "arguments": "bogus"}),
+        )
+        .await;
+    assert_eq!(invalid_mode["code"], -32602);
+    assert_eq!(invalid_mode["data"]["kind"], "invalid_request");
+    assert!(
+        invalid_mode["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("unknown permission mode: bogus")),
+        "{invalid_mode}"
+    );
+
+    let plan_path = ws.join(".loom/plans").join(format!("{session_id}.md"));
+    let plan_result = client
+        .call(
+            "command/run",
+            json!({"session_id": session_id, "name": "plan", "arguments": ""}),
+        )
+        .await;
+    assert_eq!(
+        plan_result["output"],
+        format!("no plan yet ({})", plan_path.display())
+    );
+    let plan_result = client
+        .call(
+            "command/run",
+            json!({"session_id": session_id, "name": "plan", "arguments": "on"}),
+        )
+        .await;
+    assert_eq!(plan_result["output"], "plan mode enabled");
+    let mode_result = client
+        .call(
+            "command/run",
+            json!({"session_id": session_id, "name": "mode", "arguments": ""}),
+        )
+        .await;
+    assert_eq!(
+        mode_result["output"],
+        "permission mode: accept-edits (plan mode active)"
+    );
+    std::fs::create_dir_all(plan_path.parent().unwrap()).unwrap();
+    std::fs::write(&plan_path, "# Plan\n- step\n").unwrap();
+    let plan_result = client
+        .call(
+            "command/run",
+            json!({"session_id": session_id, "name": "plan", "arguments": ""}),
+        )
+        .await;
+    assert_eq!(
+        plan_result["output"],
+        format!("plan ({}):\n# Plan\n- step\n", plan_path.display())
+    );
+    let plan_result = client
+        .call(
+            "command/run",
+            json!({"session_id": session_id, "name": "plan", "arguments": "OFF"}),
+        )
+        .await;
+    assert_eq!(plan_result["output"], "plan mode disabled");
+    let invalid_plan = client
+        .call_err(
+            "command/run",
+            json!({"session_id": session_id, "name": "plan", "arguments": "sideways"}),
+        )
+        .await;
+    assert_eq!(invalid_plan["code"], -32602);
+    assert_eq!(invalid_plan["message"], "usage: /plan [on|off]");
+
+    let ext_result = client
+        .call(
+            "command/run",
+            json!({"session_id": session_id, "name": "ext", "arguments": ""}),
+        )
+        .await;
+    let ext_output = ext_result["output"].as_str().expect("ext output");
+    assert!(ext_output.contains("generation:"), "{ext_output}");
+    assert!(ext_output.contains("/ext install"), "{ext_output}");
+    assert!(ext_output.contains("loom ext"), "{ext_output}");
+    let ext_result = client
+        .call(
+            "command/run",
+            json!({"session_id": session_id, "name": "ext", "arguments": "reload"}),
+        )
+        .await;
+    assert!(
+        matches!(
+            ext_result["output"].as_str(),
+            Some("extensions unchanged" | "extensions reloaded")
+        ),
+        "{ext_result}"
+    );
+    let ext_result = client
+        .call(
+            "command/run",
+            json!({"session_id": session_id, "name": "ext", "arguments": "list --project"}),
+        )
+        .await;
+    assert_eq!(ext_result["output"], "no packages installed");
+    let invalid_ext = client
+        .call_err(
+            "command/run",
+            json!({"session_id": session_id, "name": "ext", "arguments": "bogus"}),
+        )
+        .await;
+    assert_eq!(invalid_ext["code"], -32602);
+    assert!(
+        invalid_ext["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("unknown /ext command `bogus`")),
+        "{invalid_ext}"
+    );
+
     // Built-in command registered in the builtins snapshot runs normally
     // through command/run and reports MCP status.
     let mcp_result = client
@@ -189,5 +360,42 @@ async fn command_methods_match_repl_resolution_over_app_server() {
             )
             .await;
         assert_eq!(extension_result["output"], "hi bob");
+    }
+}
+
+#[tokio::test]
+async fn disabled_coding_commands_are_hidden_and_rejected_over_app_server() {
+    let (_env_dir, _env) = isolated_env();
+    let (_dir, ws) = workspace();
+    let mut config = test_config();
+    config.builtins.disabled = vec![
+        "command:init".to_string(),
+        "command:mode".to_string(),
+        "command:plan".to_string(),
+        "command:ext".to_string(),
+    ];
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
+    let (mut client, _handle) = spawn_server(&ws, config, Some(provider));
+    client.initialize().await;
+    let session_id = create_session(&mut client).await;
+
+    let listed = client
+        .call("command/list", json!({"session_id": session_id}))
+        .await;
+    let commands = listed["commands"].as_array().expect("commands array");
+    for name in ["init", "mode", "plan", "ext"] {
+        assert!(
+            !commands.iter().any(|command| command["name"] == name),
+            "disabled command {name} still listed: {commands:?}"
+        );
+        let error = client
+            .call_err(
+                "command/run",
+                json!({"session_id": session_id, "name": name, "arguments": ""}),
+            )
+            .await;
+        assert_eq!(error["code"], -32002, "{error}");
+        assert_eq!(error["data"]["kind"], "not_found", "{error}");
+        assert_eq!(error["message"], format!("unknown command: {name}"));
     }
 }

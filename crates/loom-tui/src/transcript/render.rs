@@ -5,7 +5,7 @@ use ratatui::text::{Line, Span};
 
 use crate::markdown::MarkdownCache;
 use crate::theme::Theme;
-use crate::tool::{ToolStatus, ToolView, render_tool};
+use crate::tool::{ToolRenderer, ToolRendererRegistry, ToolStatus, ToolView, render_tool_with};
 use crate::width::{display_width, sanitize_text, truncate_to_width, wrap_line, wrap_text};
 
 use super::{AssistantPart, CellKind, NoticeLevel, RenderOptions, Transcript, TranscriptRow};
@@ -31,6 +31,7 @@ pub(crate) fn render_cell(
     width: usize,
     theme: &Theme,
     options: RenderOptions,
+    renderers: &ToolRendererRegistry,
 ) -> Vec<Line<'static>> {
     match kind {
         CellKind::User { text, attachments } => render_user(text, attachments, width, theme),
@@ -62,7 +63,8 @@ pub(crate) fn render_cell(
                 duration_ms: *duration_ms,
                 truncated: *truncated,
             };
-            render_tool_lines(&fields, options.tools_expanded, theme, width)
+            let renderer = renderers.resolve(name);
+            render_tool_lines(&fields, options.tools_expanded, theme, width, renderer)
         }
         CellKind::CompactionSummary { text, markdown } => {
             render_summary(COMPACTION_HEADER, text, markdown, width, theme)
@@ -275,6 +277,7 @@ fn render_tool_lines(
     expanded: bool,
     theme: &Theme,
     width: usize,
+    renderer: &dyn ToolRenderer,
 ) -> Vec<Line<'static>> {
     let (marker, marker_style) = match (fields.status, fields.is_error) {
         (ToolStatus::Running, _) => ("… ", theme.dim),
@@ -301,13 +304,13 @@ fn render_tool_lines(
     if inner <= 1 {
         let marker_text = truncate_to_width(marker, width).to_string();
         let mut out = vec![Line::from(Span::styled(marker_text, marker_style))];
-        out.extend(render_tool(&view, expanded, theme, width));
+        out.extend(render_tool_with(renderer, &view, expanded, theme, width));
         if let Some(progress) = fields.progress {
             out.extend(render_progress(progress, width, theme));
         }
         return out;
     }
-    let mut rendered = render_tool(&view, expanded, theme, inner);
+    let mut rendered = render_tool_with(renderer, &view, expanded, theme, inner);
     if let Some(progress) = fields.progress {
         rendered.extend(render_progress(progress, inner, theme));
     }
@@ -453,8 +456,9 @@ impl Transcript {
         options: RenderOptions,
     ) -> Vec<TranscriptRow> {
         let width = width.max(1);
+        let renderers = &self.tool_renderers;
         for cell in &mut self.cells {
-            cell.ensure_lines(width, theme, options);
+            cell.ensure_lines(width, theme, options, renderers);
         }
 
         let mut total = 0usize;

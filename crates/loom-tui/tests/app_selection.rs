@@ -491,7 +491,7 @@ fn state_with_ready_panel() -> AppState {
         "delegate-call",
         loom_core::Message::assistant(vec![ContentBlock::tool_call(
             "d1",
-            "delegate",
+            "delegating",
             serde_json::json!({"goal": "inspect"}),
         )]),
     ));
@@ -499,12 +499,12 @@ fn state_with_ready_panel() -> AppState {
         "delegate-result",
         loom_core::Message::tool_results(vec![ContentBlock::tool_result(
             "d1",
-            Some("delegate".to_string()),
+            Some("delegating".to_string()),
             vec![ContentBlock::text("subagent session: child-1")],
             false,
         )]),
     ));
-    let mut state = state_with(&snapshot_with(messages));
+    let mut state = state_with_subagent_renderers(&snapshot_with(messages));
     let alt_o = KeyStroke::new(KeyCode::Char('o'), KeyModifiers::ALT);
     let effects = press(&mut state, alt_o);
     assert!(matches!(

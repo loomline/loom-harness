@@ -1,0 +1,296 @@
+use loom_coding_agent::frontend::tool_renderers::coding_tool_renderers;
+use loom_tui::tool::{GENERIC_COLLAPSED_LINES, render_output_text};
+use loom_tui::{Theme, ToolStatus, ToolView, render_tool_with};
+use serde_json::json;
+
+fn lines_to_text(lines: &[loom_tui::tool::Line<'_>]) -> String {
+    lines
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn header(
+    registry: &loom_tui::ToolRendererRegistry,
+    name: &str,
+    arguments: serde_json::Value,
+) -> String {
+    let theme = Theme::dark();
+    lines_to_text(
+        &registry
+            .resolve(name)
+            .render_header(name, &arguments, &theme, 80),
+    )
+}
+
+fn done_view<'a>(name: &'a str, arguments: &'a serde_json::Value, output: &'a str) -> ToolView<'a> {
+    ToolView {
+        name,
+        arguments,
+        status: ToolStatus::Done,
+        output: Some(output),
+        is_error: false,
+        duration_ms: None,
+        truncated: false,
+    }
+}
+
+#[test]
+fn coding_headers_render_known_tool_argument_shapes() {
+    let registry = coding_tool_renderers();
+    let theme = Theme::dark();
+
+    assert_eq!(
+        header(&registry, "bash", json!({"command": "echo hi"})),
+        "$ echo hi"
+    );
+    assert_eq!(
+        header(
+            &registry,
+            "bash",
+            json!({"command": "echo\thi\nnext\u{1b}[31m!"})
+        ),
+        "$ echo    hi next!"
+    );
+    let bash =
+        registry
+            .resolve("bash")
+            .render_header("bash", &json!({"command": "echo hi"}), &theme, 80);
+    assert_eq!(bash[0].spans[0].content, "$ ");
+    assert_eq!(bash[0].spans[0].style, theme.tool);
+    assert_eq!(bash[0].spans[1].style, theme.base);
+
+    assert_eq!(
+        header(&registry, "read", json!({"path": "src/lib.rs"})),
+        "read src/lib.rs"
+    );
+    assert_eq!(
+        header(
+            &registry,
+            "read",
+            json!({"path": "src/lib.rs", "offset": 10})
+        ),
+        "read src/lib.rs (offset 10)"
+    );
+    assert_eq!(
+        header(
+            &registry,
+            "read",
+            json!({"path": "src/lib.rs", "offset": 10, "limit": 25})
+        ),
+        "read src/lib.rs (offset 10, limit 25)"
+    );
+    let read = registry.resolve("read").render_header(
+        "read",
+        &json!({"path": "src/lib.rs", "limit": 5}),
+        &theme,
+        80,
+    );
+    assert_eq!(read[0].spans[2].content, " (limit 5)");
+    assert_eq!(read[0].spans[2].style, theme.dim);
+
+    assert_eq!(
+        header(
+            &registry,
+            "write",
+            json!({"path": "notes.md", "content": "x"})
+        ),
+        "write notes.md"
+    );
+    assert_eq!(
+        header(
+            &registry,
+            "edit",
+            json!({"path": "a.rs", "old_string": "a", "new_string": "b"})
+        ),
+        "edit a.rs"
+    );
+    assert_eq!(
+        header(&registry, "grep", json!({"pattern": "needle"})),
+        "grep needle"
+    );
+    assert_eq!(
+        header(
+            &registry,
+            "grep",
+            json!({"pattern": "needle", "path": "src", "glob": "*.rs"})
+        ),
+        "grep needle src (glob: *.rs)"
+    );
+    assert_eq!(
+        header(&registry, "glob", json!({"pattern": "**/*.rs"})),
+        "glob **/*.rs"
+    );
+    assert_eq!(
+        header(
+            &registry,
+            "glob",
+            json!({"pattern": "**/*.rs", "path": "src"})
+        ),
+        "glob **/*.rs in src"
+    );
+    assert_eq!(header(&registry, "ls", json!({})), "ls");
+    assert_eq!(header(&registry, "ls", json!({"path": "src"})), "ls src");
+
+    // Registered non-coding names (delegate, subagent namespace) and
+    // unregistered tools use the generic header shape.
+    assert_eq!(
+        header(&registry, "delegate", json!({"task": "check"})),
+        "delegate {\"task\":\"check\"}"
+    );
+    assert_eq!(
+        header(&registry, "subagent:run", json!({"task": "check"})),
+        "subagent:run {\"task\":\"check\"}"
+    );
+    assert_eq!(
+        header(&registry, "unknown_tool", json!({"query": "x"})),
+        "unknown_tool {\"query\":\"x\"}"
+    );
+}
+
+#[test]
+fn write_and_edit_render_diffs_and_fall_back_to_output_on_error() {
+    let registry = coding_tool_renderers();
+    let theme = Theme::dark();
+
+    let write_args = json!({"path": "notes.md", "content": "hello\n"});
+    let mut write_view = done_view("write", &write_args, "wrote notes.md");
+    write_view.duration_ms = Some(12);
+    let lines = render_tool_with(registry.resolve("write"), &write_view, false, &theme, 80);
+    let text = lines_to_text(&lines);
+    assert!(text.starts_with("write notes.md\nnotes.md\n"), "{text}");
+    assert!(text.contains("+hello"), "{text}");
+    assert!(!text.contains("wrote notes.md"), "{text}");
+    assert!(text.ends_with("\n12 ms"), "{text}");
+    let added = lines
+        .iter()
+        .find(|line| line.spans.iter().any(|span| span.content == "+hello"))
+        .expect("added diff line");
+    assert_eq!(added.style.fg, theme.tool_diff_add.fg);
+
+    let edit_args = json!({
+        "path": "src/a.rs",
+        "old_string": "old\nsame\n",
+        "new_string": "new\nsame\n",
+    });
+    let edit_view = done_view("edit", &edit_args, "edited src/a.rs");
+    let lines = render_tool_with(registry.resolve("edit"), &edit_view, false, &theme, 80);
+    let text = lines_to_text(&lines);
+    assert!(text.starts_with("edit src/a.rs\nsrc/a.rs\n"), "{text}");
+    assert!(text.contains("-old"), "{text}");
+    assert!(text.contains("+new"), "{text}");
+    assert!(!text.contains("edited src/a.rs"), "{text}");
+
+    // A failed write shows the error output instead of a diff.
+    let mut failed = done_view("write", &write_args, "permission denied");
+    failed.is_error = true;
+    let lines = render_tool_with(registry.resolve("write"), &failed, false, &theme, 80);
+    let text = lines_to_text(&lines);
+    assert_eq!(text, "write notes.md\nerror: permission denied\nerror");
+    assert!(!text.contains("+hello"), "{text}");
+}
+
+#[test]
+fn bash_output_collapses_to_six_lines_and_other_tools_to_four() {
+    let registry = coding_tool_renderers();
+    let theme = Theme::dark();
+    assert_eq!(registry.resolve("bash").collapsed_lines("bash"), 6);
+    assert_eq!(
+        registry.resolve("read").collapsed_lines("read"),
+        GENERIC_COLLAPSED_LINES
+    );
+
+    let args = json!({"command": "seq 10"});
+    let output = (0..10)
+        .map(|index| format!("line {index}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let view = done_view("bash", &args, &output);
+    let collapsed = render_tool_with(registry.resolve("bash"), &view, false, &theme, 80);
+    assert_eq!(
+        lines_to_text(&collapsed),
+        "$ seq 10\nline 0\nline 1\nline 2\nline 3\nline 4\nline 5\n… 4 more lines (Ctrl+O to expand)"
+    );
+    let expanded = render_tool_with(registry.resolve("bash"), &view, true, &theme, 80);
+    assert_eq!(expanded.len(), 11);
+    assert!(lines_to_text(&expanded).ends_with("line 9"));
+
+    let read_args = json!({"path": "src/lib.rs"});
+    let read_view = done_view("read", &read_args, &output);
+    let lines = render_tool_with(registry.resolve("read"), &read_view, false, &theme, 80);
+    assert_eq!(
+        lines_to_text(&lines),
+        "read src/lib.rs\nline 0\nline 1\nline 2\nline 3\n… 6 more lines (Ctrl+O to expand)"
+    );
+    assert_eq!(
+        lines_to_text(&render_output_text(
+            &read_view,
+            false,
+            GENERIC_COLLAPSED_LINES,
+            &theme,
+            80
+        )),
+        "line 0\nline 1\nline 2\nline 3\n… 6 more lines (Ctrl+O to expand)"
+    );
+}
+
+#[test]
+fn delegate_and_subagent_namespace_expose_latest_child_session() {
+    let registry = coding_tool_renderers();
+    let output = "working\nsubagent session: child-1\nsubagent session: child-2\n";
+    assert_eq!(
+        registry.subagent_session_id("delegate", output).as_deref(),
+        Some("child-2")
+    );
+    for name in ["subagent:run", "subagent/spawn"] {
+        assert_eq!(
+            registry
+                .subagent_session_id(name, "subagent session: child-ns\n")
+                .as_deref(),
+            Some("child-ns"),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        registry.subagent_session_id("delegate", "no session line"),
+        None
+    );
+    assert_eq!(
+        registry.subagent_session_id("delegate", "subagent session:   "),
+        None
+    );
+    // Unregistered tools expose no session metadata even when the text matches.
+    assert_eq!(
+        registry.subagent_session_id("plain_tool", "subagent session: hidden"),
+        None
+    );
+    assert_eq!(
+        registry.subagent_session_id("worker", "subagent session: hidden"),
+        None
+    );
+}
+
+#[test]
+fn unregistered_tools_fall_back_to_generic_renderer() {
+    let registry = coding_tool_renderers();
+    let theme = Theme::dark();
+    let args = json!({"query": "missing"});
+    let output = (0..8)
+        .map(|index| format!("row {index}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let view = done_view("mystery", &args, &output);
+    let lines = render_tool_with(registry.resolve("mystery"), &view, false, &theme, 80);
+    assert_eq!(
+        lines_to_text(&lines),
+        "mystery {\"query\":\"missing\"}\nrow 0\nrow 1\nrow 2\nrow 3\n… 4 more lines (Ctrl+O to expand)"
+    );
+    let expanded = render_tool_with(registry.resolve("mystery"), &view, true, &theme, 80);
+    assert_eq!(expanded.len(), 9);
+}

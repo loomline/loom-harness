@@ -1,120 +1,180 @@
 mod common;
 
 use common::{assert_fits, assert_no_control, line_text, lines_to_text};
-use loom_tui::{Theme, ToolStatus, ToolView, render_tool, render_tool_call, render_tool_output};
-use serde_json::json;
+use loom_tui::tool::{render_output_text, tool_span};
+use loom_tui::{
+    GenericToolRenderer, Theme, ToolRenderer, ToolRendererRegistry, ToolStatus, ToolView,
+    render_tool, render_tool_call, render_tool_output, render_tool_with,
+};
+use ratatui::text::Line;
+use serde_json::{Value, json};
+use std::sync::Arc;
 
-fn bash_args(command: &str) -> serde_json::Value {
-    json!({ "command": command })
+struct TestRenderer {
+    tag: &'static str,
+    collapsed: usize,
+    marker: Option<&'static str>,
+}
+
+impl TestRenderer {
+    fn new(tag: &'static str) -> Self {
+        Self {
+            tag,
+            collapsed: 4,
+            marker: None,
+        }
+    }
+
+    fn with_collapsed(mut self, collapsed: usize) -> Self {
+        self.collapsed = collapsed;
+        self
+    }
+
+    fn with_marker(mut self, marker: &'static str) -> Self {
+        self.marker = Some(marker);
+        self
+    }
+}
+
+impl ToolRenderer for TestRenderer {
+    fn render_header(
+        &self,
+        name: &str,
+        arguments: &Value,
+        theme: &Theme,
+        _width: usize,
+    ) -> Vec<Line<'static>> {
+        let mut spans = vec![tool_span(format!("{}:{name}", self.tag), theme)];
+        if let Some(label) = arguments.get("label").and_then(Value::as_str) {
+            spans.push(loom_tui::tool::dim_span(format!(" {label}"), theme));
+        }
+        vec![Line::from(spans)]
+    }
+
+    fn render_output(
+        &self,
+        view: &ToolView<'_>,
+        expanded: bool,
+        theme: &Theme,
+        width: usize,
+    ) -> Vec<Line<'static>> {
+        let mut lines = vec![Line::from(vec![tool_span(
+            format!("[{}]", self.tag),
+            theme,
+        )])];
+        lines.extend(render_output_text(
+            view,
+            expanded,
+            self.collapsed,
+            theme,
+            width,
+        ));
+        lines
+    }
+
+    fn collapsed_lines(&self, _name: &str) -> usize {
+        self.collapsed
+    }
+
+    fn subagent_session_id(&self, _tool_name: &str, output: &str) -> Option<String> {
+        let marker = self.marker?;
+        output.lines().rev().find_map(|line| {
+            line.strip_prefix(marker)
+                .map(|rest| rest.trim().to_string())
+                .filter(|id| !id.is_empty())
+        })
+    }
+}
+
+fn registry() -> ToolRendererRegistry {
+    let mut registry = ToolRendererRegistry::new();
+    registry.register("exact", Arc::new(TestRenderer::new("exact")));
+    registry.register(
+        "alpha:tool",
+        Arc::new(TestRenderer::new("exact-namespaced")),
+    );
+    registry.register_namespace("alpha", Arc::new(TestRenderer::new("alpha")));
+    registry.register_namespace("alpha/sub", Arc::new(TestRenderer::new("alpha-sub")));
+    registry.register_namespace("beta", Arc::new(TestRenderer::new("beta")));
+    registry
 }
 
 #[test]
-fn call_headers_match_builtin_tool_argument_shapes() {
+fn generic_call_headers_show_name_and_compact_json() {
     let theme = Theme::dark();
 
-    let bash = render_tool_call("bash", &bash_args("ls -la"), &theme, 80);
-    assert_eq!(lines_to_text(&bash), "$ ls -la");
-    assert_eq!(bash[0].spans[0].style, theme.tool);
+    let custom = render_tool_call("custom_tool", &json!({"query": "files"}), &theme, 80);
+    assert_eq!(lines_to_text(&custom), "custom_tool {\"query\":\"files\"}");
+    assert_eq!(custom[0].spans[0].style, theme.tool);
+    assert_eq!(custom[0].spans[1].content, " ");
 
-    let read = render_tool_call(
-        "read",
-        &json!({"path": "src/lib.rs", "offset": 10, "limit": 20}),
-        &theme,
-        80,
-    );
+    let empty = render_tool_call("empty_tool", &json!({}), &theme, 80);
+    assert_eq!(lines_to_text(&empty), "empty_tool");
+    let null = render_tool_call("null_tool", &Value::Null, &theme, 80);
+    assert_eq!(lines_to_text(&null), "null_tool");
+
+    let generic = render_tool_call("nested_tool", &json!({"a": [1, 2], "b": true}), &theme, 80);
     assert_eq!(
-        lines_to_text(&read),
-        "read src/lib.rs (offset 10, limit 20)"
+        lines_to_text(&generic),
+        "nested_tool {\"a\":[1,2],\"b\":true}"
     );
-
-    let read_plain = render_tool_call("read", &json!({"path": "README.md"}), &theme, 80);
-    assert_eq!(lines_to_text(&read_plain), "read README.md");
-
-    let write = render_tool_call(
-        "write",
-        &json!({"path": "notes.txt", "content": "hello"}),
-        &theme,
-        80,
-    );
-    assert_eq!(lines_to_text(&write), "write notes.txt");
-
-    let edit = render_tool_call(
-        "edit",
-        &json!({"path": "src/main.rs", "old_string": "a", "new_string": "b"}),
-        &theme,
-        80,
-    );
-    assert_eq!(lines_to_text(&edit), "edit src/main.rs");
-
-    let grep = render_tool_call(
-        "grep",
-        &json!({"pattern": "fn main", "path": "src", "glob": "*.rs"}),
-        &theme,
-        80,
-    );
-    assert_eq!(lines_to_text(&grep), "grep fn main src (glob: *.rs)");
-
-    let glob = render_tool_call(
-        "glob",
-        &json!({"pattern": "**/*.rs", "path": "crates"}),
-        &theme,
-        80,
-    );
-    assert_eq!(lines_to_text(&glob), "glob **/*.rs in crates");
-
-    let ls = render_tool_call("ls", &json!({"path": "src"}), &theme, 80);
-    assert_eq!(lines_to_text(&ls), "ls src");
-    let ls_default = render_tool_call("ls", &json!({}), &theme, 80);
-    assert_eq!(lines_to_text(&ls_default), "ls");
-
-    let generic = render_tool_call("custom_tool", &json!({"query": "files"}), &theme, 80);
-    assert_eq!(lines_to_text(&generic), "custom_tool {\"query\":\"files\"}");
-    let generic_empty = render_tool_call("empty_tool", &json!({}), &theme, 80);
-    assert_eq!(lines_to_text(&generic_empty), "empty_tool");
 }
 
 #[test]
 fn call_header_wraps_to_width_and_sanitizes() {
     let theme = Theme::dark();
     let lines = render_tool_call(
-        "bash",
-        &bash_args("echo this is a long command line that must wrap across rows"),
+        "echo_tool",
+        &json!({"text": "echo this is a long argument that must wrap across rows"}),
         &theme,
         20,
     );
     assert_fits(&lines, 20);
     assert!(lines.len() > 1);
-    assert_eq!(lines[0].spans[0].content, "$ ");
+    let wrapped = lines_to_text(&lines);
+    assert!(wrapped.starts_with("echo_tool"), "{wrapped}");
+    assert!(wrapped.contains("\"text\""), "{wrapped}");
 
     let dirty = render_tool_call(
-        "bash",
-        &bash_args("echo \x1b[31mred\x1b[0m\x1b]0;title\x07"),
+        "noisy\u{1b}[31mname\u{1b}[0m",
+        &json!({"text": "value \u{1b}[31mred\u{1b}[0m\u{1b}]0;title\u{07}"}),
         &theme,
         80,
     );
     assert_no_control(&dirty);
-    assert_eq!(lines_to_text(&dirty), "$ echo red");
+    let text = lines_to_text(&dirty);
+    assert!(text.starts_with("noisyname"), "{text}");
+    assert!(text.contains("value "), "{text}");
 }
 
 #[test]
-fn bash_output_collapses_and_expands() {
+fn generic_output_collapses_after_four_lines_and_expands() {
     let theme = Theme::dark();
-    let args = bash_args("seq");
+    let args = json!({"query": "demo"});
     let output = (0..10)
         .map(|index| format!("line {index}"))
         .collect::<Vec<_>>()
         .join("\n");
 
-    let collapsed = render_tool_output("bash", &args, &output, false, None, false, &theme, 80);
+    let collapsed = render_tool_output(
+        "custom_tool",
+        &args,
+        &output,
+        false,
+        None,
+        false,
+        &theme,
+        80,
+    );
     assert_eq!(
         lines_to_text(&collapsed),
-        "line 0\nline 1\nline 2\nline 3\nline 4\nline 5\n… 4 more lines (Ctrl+O to expand)"
+        "line 0\nline 1\nline 2\nline 3\n… 6 more lines (Ctrl+O to expand)"
     );
     let summary = collapsed.last().expect("summary");
     assert_eq!(summary.style.fg, theme.dim.fg);
     assert!(summary.spans.iter().all(|span| span.style == theme.dim));
 
-    let expanded = render_tool_output("bash", &args, &output, false, None, true, &theme, 80);
+    let expanded = render_tool_output("custom_tool", &args, &output, false, None, true, &theme, 80);
     assert_eq!(expanded.len(), 10);
     assert!(lines_to_text(&expanded).ends_with("line 9"));
 }
@@ -122,12 +182,12 @@ fn bash_output_collapses_and_expands() {
 #[test]
 fn expanded_output_has_line_cap() {
     let theme = Theme::dark();
-    let args = bash_args("many");
+    let args = json!({"query": "many"});
     let output = (0..450)
         .map(|index| format!("row {index}"))
         .collect::<Vec<_>>()
         .join("\n");
-    let lines = render_tool_output("bash", &args, &output, false, None, true, &theme, 80);
+    let lines = render_tool_output("custom_tool", &args, &output, false, None, true, &theme, 80);
     assert_eq!(lines.len(), 401);
     assert_eq!(line_text(&lines[399]), "row 399");
     assert_eq!(line_text(&lines[400]), "… 50 more lines (truncated)");
@@ -135,152 +195,11 @@ fn expanded_output_has_line_cap() {
 }
 
 #[test]
-fn other_tools_collapse_after_four_lines() {
-    let theme = Theme::dark();
-    let args = json!({"path": "src"});
-    let output = "a\nb\nc\nd\ne\nf";
-    let collapsed = render_tool_output("read", &args, output, false, None, false, &theme, 80);
-    assert_eq!(
-        lines_to_text(&collapsed),
-        "a\nb\nc\nd\n… 2 more lines (Ctrl+O to expand)"
-    );
-    let expanded = render_tool_output("read", &args, output, false, None, true, &theme, 80);
-    assert_eq!(lines_to_text(&expanded), output);
-}
-
-#[test]
-fn write_renders_content_as_additions() {
-    let theme = Theme::dark();
-    let args = json!({"path": "notes.txt", "content": "alpha\nbeta\n"});
-    let lines = render_tool_output(
-        "write",
-        &args,
-        "wrote 12 bytes",
-        false,
-        None,
-        false,
-        &theme,
-        80,
-    );
-    let text = lines_to_text(&lines);
-    assert!(text.starts_with("notes.txt\n"));
-    assert!(text.contains("+alpha"));
-    assert!(text.contains("+beta"));
-    assert!(!text.contains("wrote 12 bytes"));
-    let added: Vec<_> = lines
-        .iter()
-        .filter(|line| line_text(line).starts_with('+'))
-        .collect();
-    assert_eq!(added.len(), 2);
-    assert!(added.iter().all(|line| line.style == theme.tool_diff_add));
-}
-
-#[test]
-fn edit_renders_old_and_new_strings_as_diff() {
-    let theme = Theme::dark();
-    let args = json!({
-        "path": "src/main.rs",
-        "old_string": "let x = 1;\n",
-        "new_string": "let x = 2;\n"
-    });
-    let lines = render_tool_output("edit", &args, "edited", false, None, false, &theme, 80);
-    let text = lines_to_text(&lines);
-    assert!(text.starts_with("src/main.rs\n"));
-    assert!(text.contains("-let x = 1;"));
-    assert!(text.contains("+let x = 2;"));
-    assert!(
-        lines
-            .iter()
-            .any(|line| line_text(line) == "-let x = 1;" && line.style == theme.tool_diff_del)
-    );
-    assert!(
-        lines
-            .iter()
-            .any(|line| line_text(line) == "+let x = 2;" && line.style == theme.tool_diff_add)
-    );
-}
-
-#[test]
-fn edit_accepts_old_text_and_new_text_aliases() {
-    let theme = Theme::dark();
-    let args = json!({
-        "path": "a.txt",
-        "old_text": "one",
-        "new_text": "two"
-    });
-    let lines = render_tool_output("edit", &args, "", false, None, false, &theme, 80);
-    let text = lines_to_text(&lines);
-    assert!(text.contains("-one"));
-    assert!(text.contains("+two"));
-}
-
-#[test]
-fn failed_write_falls_back_to_error_output() {
-    let theme = Theme::dark();
-    let args = json!({"path": "denied.txt", "content": "secret"});
-    let lines = render_tool_output(
-        "write",
-        &args,
-        "permission denied",
-        true,
-        Some(12),
-        false,
-        &theme,
-        80,
-    );
-    let text = lines_to_text(&lines);
-    assert!(text.starts_with("error: permission denied"));
-    assert!(!text.contains("+secret"));
-    assert!(lines.iter().any(|line| line_text(line) == "error · 12 ms"));
-    let output_line = lines
-        .iter()
-        .find(|line| line_text(line) == "error: permission denied")
-        .expect("error line");
-    assert_eq!(output_line.style, theme.error);
-    assert!(
-        output_line
-            .spans
-            .iter()
-            .all(|span| span.style == theme.error)
-    );
-}
-
-#[test]
-fn write_without_content_or_unchanged_diff_falls_back_to_output() {
-    let theme = Theme::dark();
-    let args = json!({"path": "empty.txt", "content": ""});
-    let lines = render_tool_output(
-        "write",
-        &args,
-        "wrote 0 bytes",
-        false,
-        None,
-        false,
-        &theme,
-        80,
-    );
-    assert_eq!(lines_to_text(&lines), "wrote 0 bytes");
-
-    let edit_args = json!({"path": "a", "old_string": "same", "new_string": "same"});
-    let lines = render_tool_output(
-        "edit",
-        &edit_args,
-        "no change",
-        false,
-        None,
-        false,
-        &theme,
-        80,
-    );
-    assert_eq!(lines_to_text(&lines), "no change");
-}
-
-#[test]
 fn error_output_is_styled_and_metadata_reports_error_and_duration() {
     let theme = Theme::dark();
-    let args = bash_args("false");
+    let args = json!({"query": "boom"});
     let lines = render_tool_output(
-        "bash",
+        "custom_tool",
         &args,
         "boom\nsecond",
         true,
@@ -308,8 +227,17 @@ fn error_output_is_styled_and_metadata_reports_error_and_duration() {
 #[test]
 fn duration_without_error_renders_dim_metadata() {
     let theme = Theme::dark();
-    let args = json!({"path": "src"});
-    let lines = render_tool_output("read", &args, "ok", false, Some(7), false, &theme, 80);
+    let args = json!({"query": "ok"});
+    let lines = render_tool_output(
+        "custom_tool",
+        &args,
+        "ok",
+        false,
+        Some(7),
+        false,
+        &theme,
+        80,
+    );
     assert_eq!(lines_to_text(&lines), "ok\n7 ms");
     let meta = lines.last().unwrap();
     assert!(meta.spans.iter().all(|span| span.style.fg == theme.dim.fg));
@@ -318,27 +246,31 @@ fn duration_without_error_renders_dim_metadata() {
 #[test]
 fn empty_output_adds_nothing() {
     let theme = Theme::dark();
-    let args = json!({"path": "src"});
-    assert!(render_tool_output("read", &args, "", false, None, false, &theme, 80).is_empty());
-    assert!(render_tool_output("bash", &args, "\n\n", false, None, false, &theme, 80).is_empty());
+    let args = json!({"query": "src"});
+    assert!(
+        render_tool_output("custom_tool", &args, "", false, None, false, &theme, 80).is_empty()
+    );
+    assert!(
+        render_tool_output("custom_tool", &args, "\n\n", false, None, false, &theme, 80).is_empty()
+    );
     // Error with empty output still reports the error metadata line.
-    let error = render_tool_output("bash", &args, "", true, None, false, &theme, 80);
+    let error = render_tool_output("custom_tool", &args, "", true, None, false, &theme, 80);
     assert_eq!(lines_to_text(&error), "error");
 }
 
 #[test]
 fn output_lines_wrap_and_keep_style() {
     let theme = Theme::dark();
-    let args = bash_args("long");
+    let args = json!({"query": "long"});
     let long = "x".repeat(95);
-    let lines = render_tool_output("bash", &args, &long, false, None, true, &theme, 20);
+    let lines = render_tool_output("custom_tool", &args, &long, false, None, true, &theme, 20);
     assert_eq!(lines.len(), 5);
     assert_fits(&lines, 20);
     assert!(lines.iter().all(|line| line.style == theme.base));
     let rejoined: String = lines.iter().map(line_text).collect();
     assert_eq!(rejoined, long);
 
-    let err_lines = render_tool_output("bash", &args, &long, true, None, true, &theme, 20);
+    let err_lines = render_tool_output("custom_tool", &args, &long, true, None, true, &theme, 20);
     let first = &err_lines[0];
     assert!(first.style == theme.error);
     assert!(first.spans.iter().all(|span| span.style == theme.error));
@@ -348,9 +280,9 @@ fn output_lines_wrap_and_keep_style() {
 #[test]
 fn output_sanitizes_escapes_and_tabs() {
     let theme = Theme::dark();
-    let args = bash_args("dirty");
+    let args = json!({"query": "dirty"});
     let lines = render_tool_output(
-        "bash",
+        "custom_tool",
         &args,
         "a\tb \x1b[31mred\x1b[0m\x1b]0;title\x07",
         false,
@@ -364,12 +296,12 @@ fn output_sanitizes_escapes_and_tabs() {
 }
 
 #[test]
-fn render_tool_combines_header_and_output() {
+fn render_tool_combines_generic_header_and_output() {
     let theme = Theme::dark();
-    let args = bash_args("echo hi");
+    let args = json!({"message": "hi"});
     let output = "hi\n";
     let view = ToolView {
-        name: "bash",
+        name: "echo_tool",
         arguments: &args,
         status: ToolStatus::Done,
         output: Some(output),
@@ -378,7 +310,10 @@ fn render_tool_combines_header_and_output() {
         truncated: false,
     };
     let lines = render_tool(&view, false, &theme, 80);
-    assert_eq!(lines_to_text(&lines), "$ echo hi\nhi\n5 ms");
+    assert_eq!(
+        lines_to_text(&lines),
+        "echo_tool {\"message\":\"hi\"}\nhi\n5 ms"
+    );
 
     let running = ToolView {
         status: ToolStatus::Running,
@@ -387,7 +322,7 @@ fn render_tool_combines_header_and_output() {
         ..view
     };
     let lines = render_tool(&running, false, &theme, 80);
-    assert_eq!(lines_to_text(&lines), "$ echo hi");
+    assert_eq!(lines_to_text(&lines), "echo_tool {\"message\":\"hi\"}");
 
     let empty = ToolView {
         output: Some(""),
@@ -397,7 +332,7 @@ fn render_tool_combines_header_and_output() {
     };
     assert_eq!(
         lines_to_text(&render_tool(&empty, false, &theme, 80)),
-        "$ echo hi"
+        "echo_tool {\"message\":\"hi\"}"
     );
 
     let truncated = ToolView {
@@ -406,7 +341,10 @@ fn render_tool_combines_header_and_output() {
         ..view
     };
     let lines = render_tool(&truncated, false, &theme, 80);
-    assert_eq!(lines_to_text(&lines), "$ echo hi\nhi\n… output truncated");
+    assert_eq!(
+        lines_to_text(&lines),
+        "echo_tool {\"message\":\"hi\"}\nhi\n… output truncated"
+    );
     assert_eq!(lines.last().unwrap().style.fg, theme.dim.fg);
 }
 
@@ -419,7 +357,7 @@ fn render_tool_collapses_by_default_and_expands_on_request() {
         .collect::<Vec<_>>()
         .join("\n");
     let view = ToolView {
-        name: "read",
+        name: "custom_tool",
         arguments: &args,
         status: ToolStatus::Done,
         output: Some(&output),
@@ -429,10 +367,149 @@ fn render_tool_collapses_by_default_and_expands_on_request() {
     };
     assert_eq!(
         lines_to_text(&render_tool(&view, false, &theme, 80)),
-        "read a\n0\n1\n2\n3\n… 4 more lines (Ctrl+O to expand)"
+        "custom_tool {\"path\":\"a\"}\n0\n1\n2\n3\n… 4 more lines (Ctrl+O to expand)"
     );
     assert_eq!(
         lines_to_text(&render_tool(&view, true, &theme, 80)),
-        "read a\n0\n1\n2\n3\n4\n5\n6\n7"
+        "custom_tool {\"path\":\"a\"}\n0\n1\n2\n3\n4\n5\n6\n7"
+    );
+}
+
+#[test]
+fn registry_resolves_exact_then_longest_namespace_then_generic() {
+    let registry = registry();
+    assert_eq!(registry.resolve("exact").collapsed_lines("exact"), 4);
+    let header = |name: &str| {
+        let args = json!({"label": "row"});
+        lines_to_text(
+            &registry
+                .resolve(name)
+                .render_header(name, &args, &Theme::dark(), 80),
+        )
+    };
+    assert_eq!(header("exact"), "exact:exact row");
+    // Exact registration wins over a matching namespace.
+    assert_eq!(header("alpha:tool"), "exact-namespaced:alpha:tool row");
+    assert_eq!(header("alpha:other"), "alpha:alpha:other row");
+    assert_eq!(header("alpha/sub:tool"), "alpha-sub:alpha/sub:tool row");
+    assert_eq!(header("alpha/sub/tool"), "alpha-sub:alpha/sub/tool row");
+    assert_eq!(header("beta:tool"), "beta:beta:tool row");
+    // Namespace prefixes must end at a separator and carry a tool name.
+    assert_eq!(header("alphabet:tool"), "alphabet:tool {\"label\":\"row\"}");
+    assert_eq!(header("alpha:"), "alpha: {\"label\":\"row\"}");
+    assert_eq!(header("alpha:tool:extra"), "alpha:alpha:tool:extra row");
+    assert_eq!(header("unknown"), "unknown {\"label\":\"row\"}");
+}
+
+#[test]
+fn registry_uses_custom_renderers_for_header_output_and_collapse_limit() {
+    let theme = Theme::dark();
+    let mut registry = ToolRendererRegistry::new();
+    registry.register(
+        "custom",
+        Arc::new(TestRenderer::new("custom").with_collapsed(2)),
+    );
+    let args = json!({"label": "Paris"});
+    let output = "one\ntwo\nthree\nfour";
+    let view = ToolView {
+        name: "custom",
+        arguments: &args,
+        status: ToolStatus::Done,
+        output: Some(output),
+        is_error: false,
+        duration_ms: None,
+        truncated: true,
+    };
+    let renderer = registry.resolve("custom");
+    assert_eq!(renderer.collapsed_lines("custom"), 2);
+    let lines = render_tool_with(renderer, &view, false, &theme, 80);
+    assert_eq!(
+        lines_to_text(&lines),
+        "custom:custom Paris\n[custom]\none\ntwo\n… 2 more lines (Ctrl+O to expand)\n… output truncated"
+    );
+    let expanded = render_tool_with(renderer, &view, true, &theme, 80);
+    assert_eq!(
+        lines_to_text(&expanded),
+        "custom:custom Paris\n[custom]\none\ntwo\nthree\nfour\n… output truncated"
+    );
+
+    // Unregistered tools still use the generic renderer and header shape.
+    let unknown = registry.resolve("mystery");
+    let unknown_view = ToolView {
+        name: "mystery",
+        ..view
+    };
+    let lines = render_tool_with(unknown, &unknown_view, false, &theme, 80);
+    assert_eq!(
+        lines_to_text(&lines),
+        "mystery {\"label\":\"Paris\"}\none\ntwo\nthree\nfour\n… output truncated"
+    );
+}
+
+#[test]
+fn registry_generic_fallback_can_be_replaced() {
+    let theme = Theme::dark();
+    let mut registry = registry();
+    registry.set_generic(Arc::new(TestRenderer::new("fallback")));
+    let args = json!({"label": "x"});
+    let header = lines_to_text(
+        &registry
+            .resolve("unknown")
+            .render_header("unknown", &args, &theme, 80),
+    );
+    assert_eq!(header, "fallback:unknown x");
+    assert_eq!(
+        lines_to_text(
+            &registry
+                .resolve("exact")
+                .render_header("exact", &args, &theme, 80,)
+        ),
+        "exact:exact x"
+    );
+
+    // The default registry falls back to the generic renderer.
+    let generic = GenericToolRenderer;
+    assert_eq!(
+        lines_to_text(&generic.render_header("unknown", &args, &theme, 80)),
+        "unknown {\"label\":\"x\"}"
+    );
+}
+
+#[test]
+fn subagent_session_id_comes_only_from_registered_renderer_hook() {
+    let mut registry = ToolRendererRegistry::new();
+    registry.register(
+        "delegating",
+        Arc::new(TestRenderer::new("worker").with_marker("child: ")),
+    );
+    registry.register_namespace(
+        "team",
+        Arc::new(TestRenderer::new("team").with_marker("worker session: ")),
+    );
+    let output = "started\nchild: child-one\nchild: child-two\n";
+    assert_eq!(
+        registry
+            .subagent_session_id("delegating", output)
+            .as_deref(),
+        Some("child-two")
+    );
+    assert_eq!(
+        registry
+            .subagent_session_id("team:run", "worker session: child-team")
+            .as_deref(),
+        Some("child-team")
+    );
+    // Non-matching markers, empty ids, and unregistered tools expose nothing.
+    assert_eq!(
+        registry.subagent_session_id("delegating", "worker session: nope"),
+        None
+    );
+    assert_eq!(
+        registry.subagent_session_id("delegating", "child:   "),
+        None
+    );
+    assert_eq!(
+        registry.subagent_session_id("plain_tool", "child: hidden"),
+        None
     );
 }

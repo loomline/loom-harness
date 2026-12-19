@@ -272,10 +272,9 @@ fn history_and_palette_precedence_work_when_vim_enabled() {
     press(&mut state, ch('i'));
     type_text(&mut state, "/mo");
     assert!(state.palette.is_active());
-    press(&mut state, key(KeyCode::Down));
     press(&mut state, key(KeyCode::Tab));
     assert!(!state.palette.is_active());
-    assert_eq!(state.composer.expanded_text(), "/mode ");
+    assert_eq!(state.composer.expanded_text(), "/model ");
     assert_eq!(state.vim.mode(), VimMode::Insert);
 }
 

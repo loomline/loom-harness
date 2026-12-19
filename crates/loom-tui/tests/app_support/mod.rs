@@ -9,8 +9,12 @@ use loom_app_client::{
 };
 use loom_core::{ArtifactRef, Message};
 pub use loom_tui::Effect;
-use loom_tui::{AppState, KeyStroke, TermInput, Theme};
+use loom_tui::{
+    AppState, GenericToolRenderer, KeyStroke, TermInput, Theme, ToolRenderer, ToolRendererRegistry,
+    ToolView,
+};
 use ratatui::text::Line;
+use std::sync::Arc;
 
 pub const SESSION: &str = "session-1";
 
@@ -74,11 +78,58 @@ pub fn entry(id: &str, message: Message) -> SnapshotMessage {
 }
 
 pub fn new_state() -> AppState {
-    AppState::from_snapshot(&snapshot(), "/work".to_string())
+    AppState::from_snapshot(&snapshot()).with_workspace("/work")
 }
 
 pub fn state_with(snapshot: &Snapshot) -> AppState {
-    AppState::from_snapshot(snapshot, "/work".to_string())
+    AppState::from_snapshot(snapshot).with_workspace("/work")
+}
+
+pub struct TestSubagentRenderer;
+
+impl ToolRenderer for TestSubagentRenderer {
+    fn render_header(
+        &self,
+        name: &str,
+        arguments: &serde_json::Value,
+        theme: &Theme,
+        width: usize,
+    ) -> Vec<Line<'static>> {
+        GenericToolRenderer.render_header(name, arguments, theme, width)
+    }
+
+    fn render_output(
+        &self,
+        view: &ToolView<'_>,
+        expanded: bool,
+        theme: &Theme,
+        width: usize,
+    ) -> Vec<Line<'static>> {
+        GenericToolRenderer.render_output(view, expanded, theme, width)
+    }
+
+    fn subagent_session_id(&self, _tool_name: &str, output: &str) -> Option<String> {
+        output.lines().rev().find_map(|line| {
+            line.trim()
+                .strip_prefix("subagent session:")
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+        })
+    }
+}
+
+pub fn subagent_renderers() -> ToolRendererRegistry {
+    let mut registry = ToolRendererRegistry::new();
+    registry.register("delegating", Arc::new(TestSubagentRenderer));
+    registry.register_namespace("worker", Arc::new(TestSubagentRenderer));
+    registry
+}
+
+pub fn state_with_subagent_renderers(snapshot: &Snapshot) -> AppState {
+    let mut state = state_with(snapshot);
+    state.set_tool_renderers(subagent_renderers());
+    state
 }
 
 pub fn key(code: KeyCode) -> KeyStroke {

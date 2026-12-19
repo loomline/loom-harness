@@ -4,9 +4,55 @@ mod transcript_support;
 use common::{assert_fits, assert_no_control, lines_to_text};
 use loom_core::{Message, Role};
 use loom_protocol::SnapshotMessage;
-use loom_tui::{CellKind, RenderOptions, Theme, Transcript};
+use loom_tui::{
+    CellKind, GenericToolRenderer, RenderOptions, Theme, ToolRenderer, ToolRendererRegistry,
+    Transcript,
+};
+use ratatui::text::Line;
 use serde_json::json;
+use std::sync::Arc;
 use transcript_support::*;
+
+struct SessionMarkerRenderer;
+
+impl ToolRenderer for SessionMarkerRenderer {
+    fn render_header(
+        &self,
+        name: &str,
+        arguments: &serde_json::Value,
+        theme: &Theme,
+        width: usize,
+    ) -> Vec<Line<'static>> {
+        GenericToolRenderer.render_header(name, arguments, theme, width)
+    }
+
+    fn render_output(
+        &self,
+        view: &loom_tui::ToolView<'_>,
+        expanded: bool,
+        theme: &Theme,
+        width: usize,
+    ) -> Vec<Line<'static>> {
+        GenericToolRenderer.render_output(view, expanded, theme, width)
+    }
+
+    fn subagent_session_id(&self, _tool_name: &str, output: &str) -> Option<String> {
+        output.lines().rev().find_map(|line| {
+            line.trim()
+                .strip_prefix("subagent session:")
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+        })
+    }
+}
+
+fn session_marker_renderers() -> ToolRendererRegistry {
+    let mut registry = ToolRendererRegistry::new();
+    registry.register("delegating", Arc::new(SessionMarkerRenderer));
+    registry.register_namespace("team", Arc::new(SessionMarkerRenderer));
+    registry
+}
 
 fn notification_message(
     kind: &str,
@@ -231,27 +277,29 @@ fn notification_detection_requires_user_role_and_first_text_block_prefix() {
 }
 
 #[test]
-fn latest_child_session_id_prefers_newest_delegate_output_or_notification() {
+fn latest_child_session_id_prefers_newest_registered_output_or_notification() {
     let mut transcript = Transcript::from_snapshot(&snapshot(vec![
-        Message::assistant(vec![tool_call("d1", "delegate", json!({"goal": "one"}))]),
+        Message::assistant(vec![tool_call("d1", "delegating", json!({"goal": "one"}))]),
         Message::tool_results(vec![tool_result(
             "d1",
-            Some("delegate"),
+            Some("delegating"),
             vec![text_block(
-                "started\nsubagent session: child-delegate\nmore output",
+                "started\nsubagent session: child-delegating\nmore output",
             )],
             false,
         )]),
     ]));
+    transcript.set_tool_renderers(session_marker_renderers());
     assert_eq!(
         transcript.latest_subagent_session_id().as_deref(),
-        Some("child-delegate")
+        Some("child-delegating")
     );
 
-    // A newer delegate result with multiple session lines uses the last line.
+    // A newer namespace-registered result with multiple session lines uses the
+    // last line.
     assert!(transcript.apply_event(&tool_end(
         "d2",
-        "delegate",
+        "team:run",
         loom_core::ToolResult::text(
             "subagent session: child-first\nsubagent session: child-second"
         ),
@@ -471,13 +519,13 @@ fn malformed_header_without_bracket_preserves_body() {
 }
 
 #[test]
-fn latest_child_session_id_ignores_non_delegate_tool_output() {
+fn latest_child_session_id_ignores_non_registered_tool_output() {
     let transcript = Transcript::from_snapshot(&snapshot(vec![
-        Message::assistant(vec![tool_call("b1", "bash", json!({"command": "echo hi"}))]),
+        Message::assistant(vec![tool_call("b1", "plain_tool", json!({"query": "hi"}))]),
         Message::tool_results(vec![tool_result(
             "b1",
-            Some("bash"),
-            vec![text_block("subagent session: child-from-bash")],
+            Some("plain_tool"),
+            vec![text_block("subagent session: child-from-plain")],
             false,
         )]),
     ]));
@@ -486,8 +534,8 @@ fn latest_child_session_id_ignores_non_delegate_tool_output() {
     let mut transcript = Transcript::new();
     assert!(transcript.apply_event(&tool_end(
         "b2",
-        "read",
-        loom_core::ToolResult::text("subagent session: child-from-read"),
+        "worker",
+        loom_core::ToolResult::text("subagent session: child-from-worker"),
         false,
         None,
         None,
@@ -495,11 +543,15 @@ fn latest_child_session_id_ignores_non_delegate_tool_output() {
     )));
     assert_eq!(transcript.latest_subagent_session_id(), None);
 
-    // A delegate line after unrelated tool output still wins.
+    // Even with renderers installed, an unregistered tool's output is ignored.
+    transcript.set_tool_renderers(session_marker_renderers());
+    assert_eq!(transcript.latest_subagent_session_id(), None);
+
+    // A registered renderer's session line after unrelated output still wins.
     assert!(transcript.apply_event(&tool_end(
         "d1",
-        "delegate",
-        loom_core::ToolResult::text("subagent session: child-from-delegate"),
+        "delegating",
+        loom_core::ToolResult::text("subagent session: child-from-renderer"),
         false,
         None,
         None,
@@ -507,6 +559,6 @@ fn latest_child_session_id_ignores_non_delegate_tool_output() {
     )));
     assert_eq!(
         transcript.latest_subagent_session_id().as_deref(),
-        Some("child-from-delegate")
+        Some("child-from-renderer")
     );
 }

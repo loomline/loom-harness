@@ -9,7 +9,7 @@ use loom_tui::{Activity, AttachmentChip, KeyStroke, Modal, TermInput};
 fn from_snapshot_initializes_fields() {
     let state = new_state();
     assert_eq!(state.session_id, SESSION);
-    assert_eq!(state.workspace, "/work");
+    assert_eq!(state.workspace.as_deref(), Some("/work"));
     assert_eq!(state.info.model.as_deref(), Some("claude-sonnet"));
     assert_eq!(state.viewport_width, 80);
     assert_eq!(state.viewport_height, 24);
@@ -310,16 +310,16 @@ fn palette_navigates_completes_and_resets() {
     assert!(state.palette.is_active());
     press(&mut state, ch('m'));
     press(&mut state, ch('o'));
-    assert_eq!(state.palette.matches().len(), 2);
+    assert_eq!(state.palette.matches().len(), 1);
     assert_eq!(state.palette.selected_index(), 0);
     press(&mut state, key(KeyCode::Down));
-    assert_eq!(state.palette.selected_index(), 1);
+    assert_eq!(state.palette.selected_index(), 0);
     press(&mut state, key(KeyCode::Down));
     assert_eq!(state.palette.selected_index(), 0);
     press(&mut state, key(KeyCode::Up));
-    assert_eq!(state.palette.selected_index(), 1);
+    assert_eq!(state.palette.selected_index(), 0);
     press(&mut state, key(KeyCode::Tab));
-    assert_eq!(state.composer.expanded_text(), "/mode ");
+    assert_eq!(state.composer.expanded_text(), "/model ");
     assert!(!state.palette.is_active());
 }
 
@@ -366,7 +366,7 @@ fn paste_inserts_text_and_syncs_palette() {
     assert_eq!(state.composer.display_text(), "/mo");
     assert_eq!(state.composer.expanded_text(), "/mo");
     assert!(state.palette.is_active());
-    assert_eq!(state.palette.matches().len(), 2);
+    assert_eq!(state.palette.matches().len(), 1);
 }
 
 #[test]

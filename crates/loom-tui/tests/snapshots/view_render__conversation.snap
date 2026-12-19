@@ -9,11 +9,11 @@ Summary
 • bold plan
 • code step
 
-✓ $ echo hi
+✓ bash {"command":"echo hi"}
   hi
   there
 
-✓ read src/lib.rs
+✓ read {"path":"src/lib.rs"}
   line 1
   line 2
   line 3

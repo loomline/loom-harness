@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::markdown::MarkdownCache;
 use crate::theme::Theme;
-use crate::tool::ToolStatus;
+use crate::tool::{ToolRendererRegistry, ToolStatus};
 
 /// One ordered piece of an assistant message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -237,14 +237,20 @@ impl Cell {
         self.revision = self.revision.wrapping_add(1);
     }
 
-    pub(crate) fn ensure_lines(&mut self, width: usize, theme: &Theme, options: RenderOptions) {
+    pub(crate) fn ensure_lines(
+        &mut self,
+        width: usize,
+        theme: &Theme,
+        options: RenderOptions,
+        renderers: &ToolRendererRegistry,
+    ) {
         let fresh = self.cache.as_ref().is_some_and(|cached| {
             cached.width == width && cached.theme == *theme && cached.options == options
         });
         if fresh {
             return;
         }
-        let lines = super::render::render_cell(&mut self.kind, width, theme, options);
+        let lines = super::render::render_cell(&mut self.kind, width, theme, options, renderers);
         self.cache = Some(CachedLines {
             width,
             theme: *theme,

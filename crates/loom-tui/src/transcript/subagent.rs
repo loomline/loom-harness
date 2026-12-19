@@ -14,7 +14,6 @@ use super::{CellKind, Transcript};
 pub(super) const NOTIFICATION_PREFIX: &str = "[subagent notification: ";
 const CHILD_PREFIX: &str = "child: ";
 const DEFINITION_PREFIX: &str = "definition: ";
-const DELEGATE_SESSION_PREFIX: &str = "subagent session:";
 
 /// Whether `message` is a user message whose first text block carries the
 /// subagent notification framing.
@@ -151,11 +150,12 @@ impl<'a> HeaderCursor<'a> {
     }
 }
 
-/// Latest child session referenced by a delegate tool output or a notification.
+/// Latest child session referenced by a registered tool renderer or a
+/// notification.
 ///
 /// The scan walks cells in reverse so the most recently appended notification
-/// or completed delegate call wins, and lines within a tool output in reverse
-/// for the same reason.
+/// or tool output wins. Tool outputs are offered to the renderer registered for
+/// the tool name; unregistered tools contribute no child session id.
 pub(super) fn latest_child_session_id(transcript: &Transcript) -> Option<String> {
     for cell in transcript.cells().iter().rev() {
         match cell.kind() {
@@ -170,26 +170,15 @@ pub(super) fn latest_child_session_id(transcript: &Transcript) -> Option<String>
                     return Some(id.to_string());
                 }
             }
-            CellKind::Tool { name, output, .. } if name == "delegate" => {
-                if let Some(id) = latest_delegate_session(output) {
+            CellKind::Tool { name, output, .. } => {
+                if let Some(id) = transcript
+                    .tool_renderers()
+                    .subagent_session_id(name, output)
+                {
                     return Some(id);
                 }
             }
             _ => {}
-        }
-    }
-    None
-}
-
-fn latest_delegate_session(output: &str) -> Option<String> {
-    for line in output.lines().rev() {
-        let trimmed = line.trim();
-        let Some(rest) = trimmed.strip_prefix(DELEGATE_SESSION_PREFIX) else {
-            continue;
-        };
-        let id = rest.trim();
-        if !id.is_empty() {
-            return Some(id.to_string());
         }
     }
     None
@@ -211,9 +200,9 @@ impl Transcript {
 
     /// Most recent child session id referenced in this transcript.
     ///
-    /// Notification cells contribute their `child:` field; delegate tool cells
-    /// contribute `subagent session: <id>` lines from output. Returns `None`
-    /// when no reference appears.
+    /// Notification cells contribute their `child:` field; tool cells query
+    /// the renderer registered for their tool name. Returns `None` when no
+    /// reference appears.
     pub fn latest_subagent_session_id(&self) -> Option<String> {
         latest_child_session_id(self)
     }

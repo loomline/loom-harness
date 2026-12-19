@@ -170,7 +170,7 @@ async fn remote_connect_spawns_app_server_and_reconnects() {
     assert_eq!(connections.len(), 1);
     let connection = connections.into_iter().next().unwrap();
     assert_eq!(connection.id, "remote-1");
-    assert_eq!(connection.workspace, "");
+    assert_eq!(connection.workspace, None);
     assert_eq!(connection.start, SessionTarget::New { model: None });
     assert_eq!(connection.model_override.as_deref(), Some("alt-model"));
     assert!(connection.reconnect.is_some());
@@ -275,9 +275,9 @@ async fn multi_local_connections_have_distinct_identities_and_start_targets() {
     assert_eq!(connections[0].id, "local-1");
     assert_eq!(connections[1].id, "local-2");
     assert_eq!(connections[0].label, first.display().to_string());
-    assert_eq!(connections[0].workspace, first.display().to_string());
+    assert_eq!(connections[0].workspace, Some(first.display().to_string()));
     assert_eq!(connections[1].label, second.display().to_string());
-    assert_eq!(connections[1].workspace, second.display().to_string());
+    assert_eq!(connections[1].workspace, Some(second.display().to_string()));
     assert_eq!(
         connections[0].start,
         SessionTarget::Resume("session-1".to_string())
