@@ -18,9 +18,8 @@ tokio = { version = "1", features = ["io-std", "io-util", "macros", "process", "
 
 [dev-dependencies]
 futures = "0.3"
-loom-layout = { path = "../loom-layout" }
 loom-app-server = { path = "../loom-app-server" }
-loom-coding-agent = { path = "../loom-coding-agent" }
+loom-session = { path = "../loom-session" }
 loom-testing = { path = "../loom-testing" }
 tempfile = "3"
 tokio = { version = "1", features = ["io-std", "io-util", "macros", "process", "rt", "rt-multi-thread", "sync", "time"] }

@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub mod test_backend;
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

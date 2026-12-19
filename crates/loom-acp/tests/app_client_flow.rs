@@ -1,115 +1,42 @@
 mod support;
 
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 use std::time::Duration;
 
 use loom_acp::{AppClientBackend, Incoming, RequestId, Response, RpcError, error_codes};
 use loom_app_server::{ServerConfig, serve};
-use loom_coding_agent::app_server::app_server_factory;
-use loom_coding_agent::artifacts::FileBlobStore;
-use loom_coding_agent::config::{Config, ModelOverride};
 use loom_core::{
     ContentBlock, ErrorKind, LoomError, Message, ModelEvent, ModelProvider, ModelRequest,
     ModelStream, Role, StopReason,
 };
-use loom_layout::WorkspaceLayout;
-use loom_testing::ScriptedProvider;
+use loom_testing::{MemoryBlobStore, ScriptedProvider};
 use serde_json::{Value, json};
+use support::test_backend::backend_factory;
 use support::{AcpTestClient, initialize_params, spawn_acp};
 use tempfile::TempDir;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
 struct TestEnv {
-    _lock: MutexGuard<'static, ()>,
     _home: TempDir,
     workspace: PathBuf,
-    saved: Vec<(&'static str, Option<OsString>)>,
 }
 
 impl TestEnv {
     fn new() -> Self {
-        let lock = ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let home = tempfile::tempdir().unwrap();
-        let config_dir = home.path().join(".config/loom");
-        std::fs::create_dir_all(&config_dir).unwrap();
         let workspace = home.path().join("ws");
         std::fs::create_dir_all(&workspace).unwrap();
-        let mut saved = Vec::new();
-        for (key, value) in [
-            ("HOME", home.path().to_path_buf()),
-            ("LOOM_CONFIG_DIR", config_dir),
-        ] {
-            let previous = std::env::var_os(key);
-            saved.push((key, previous));
-            // SAFETY: every test in this binary serializes environment access
-            // through ENV_LOCK.
-            unsafe { std::env::set_var(key, value) };
-        }
         Self {
-            _lock: lock,
             _home: home,
             workspace,
-            saved,
         }
     }
 
     fn workspace(&self) -> &Path {
         &self.workspace
     }
-}
-
-impl Drop for TestEnv {
-    fn drop(&mut self) {
-        for (key, previous) in self.saved.drain(..).rev() {
-            // SAFETY: ENV_LOCK is still held until after this loop.
-            unsafe {
-                match previous {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
-                }
-            }
-        }
-    }
-}
-
-fn test_config() -> Config {
-    let mut config = Config {
-        model: Some("test-model".to_string()),
-        provider: Some("openai".to_string()),
-        ..Config::default()
-    };
-    config.models.insert(
-        "test-model".to_string(),
-        ModelOverride {
-            provider: Some("openai".to_string()),
-            context_window: None,
-            max_output_tokens: None,
-            ..ModelOverride::default()
-        },
-    );
-    config
-}
-
-fn approval_config() -> Config {
-    let mut config = test_config();
-    config.permission_mode = Some("default".to_string());
-    config.models.insert(
-        "test-model".to_string(),
-        ModelOverride {
-            provider: Some("openai".to_string()),
-            context_window: Some(64_000),
-            max_output_tokens: None,
-            ..ModelOverride::default()
-        },
-    );
-    config
 }
 
 fn text_response(text: &str) -> Vec<ModelEvent> {
@@ -141,17 +68,19 @@ struct Stack {
     proxy_handle: JoinHandle<()>,
 }
 
-async fn spawn_stack(workspace: &Path, config: Config, provider: Arc<dyn ModelProvider>) -> Stack {
+async fn spawn_stack(
+    workspace: &Path,
+    require_approval: bool,
+    provider: Arc<dyn ModelProvider>,
+) -> Stack {
     let (backend_io, mut proxy_client) = tokio::io::duplex(512 * 1024);
     let (mut proxy_server, server_io) = tokio::io::duplex(512 * 1024);
     let proxy_handle = tokio::spawn(async move {
         let _ = tokio::io::copy_bidirectional(&mut proxy_client, &mut proxy_server).await;
     });
     let (read, write) = tokio::io::split(server_io);
-    let server_config = ServerConfig::new(Arc::new(FileBlobStore::for_layout(
-        &WorkspaceLayout::new(workspace, ".loom"),
-    )));
-    let factory = app_server_factory(workspace.to_path_buf(), config, Some(provider));
+    let server_config = ServerConfig::new(Arc::new(MemoryBlobStore::default()));
+    let factory = backend_factory(workspace.to_path_buf(), provider, require_approval);
     let app_handle = tokio::spawn(async move { serve(read, write, server_config, factory).await });
     let backend = AppClientBackend::connect_stream(backend_io)
         .await
@@ -244,7 +173,7 @@ async fn text_prompt_streams_updates_and_loads_existing_session() {
         text_response("after load"),
     ]));
     let provider: Arc<dyn ModelProvider> = scripted.clone();
-    let mut stack = spawn_stack(env.workspace(), test_config(), provider).await;
+    let mut stack = spawn_stack(env.workspace(), false, provider).await;
 
     let init = initialize_acp(&mut stack.client).await;
     assert_eq!(init["protocolVersion"], 1);
@@ -329,7 +258,7 @@ async fn tool_calls_and_permission_requests_map_over_acp() {
         text_response("could not write"),
     ]));
     let provider: Arc<dyn ModelProvider> = scripted.clone();
-    let mut stack = spawn_stack(env.workspace(), approval_config(), provider).await;
+    let mut stack = spawn_stack(env.workspace(), true, provider).await;
     initialize_acp(&mut stack.client).await;
     let session_id = new_session(&mut stack.client, env.workspace()).await;
 
@@ -451,7 +380,7 @@ async fn max_tokens_stop_reason_maps_from_turn_end() {
         },
         ModelEvent::Message(final_message),
     ]]));
-    let mut stack = spawn_stack(env.workspace(), test_config(), provider).await;
+    let mut stack = spawn_stack(env.workspace(), false, provider).await;
     initialize_acp(&mut stack.client).await;
     let session_id = new_session(&mut stack.client, env.workspace()).await;
     let prompt_id = send_prompt(&mut stack.client, &session_id, "long answer").await;
@@ -499,7 +428,7 @@ async fn cancellation_and_backend_disconnect_map_to_acp_results() {
         started: started_tx,
         cancelled: cancelled_tx,
     });
-    let mut stack = spawn_stack(env.workspace(), test_config(), provider).await;
+    let mut stack = spawn_stack(env.workspace(), false, provider).await;
     initialize_acp(&mut stack.client).await;
     let session_id = new_session(&mut stack.client, env.workspace()).await;
     let prompt_id = send_prompt(&mut stack.client, &session_id, "wait forever").await;
@@ -538,7 +467,7 @@ async fn cancellation_and_backend_disconnect_map_to_acp_results() {
         started: started_tx,
         cancelled: cancelled_tx,
     });
-    let mut stack = spawn_stack(env.workspace(), test_config(), provider).await;
+    let mut stack = spawn_stack(env.workspace(), false, provider).await;
     initialize_acp(&mut stack.client).await;
     let session_id = new_session(&mut stack.client, env.workspace()).await;
     let prompt_id = send_prompt(&mut stack.client, &session_id, "wait again").await;
@@ -571,7 +500,7 @@ async fn client_disconnect_cancels_active_app_server_turn_and_cleans_up() {
         started: started_tx,
         cancelled: cancelled_tx,
     });
-    let mut stack = spawn_stack(env.workspace(), test_config(), provider).await;
+    let mut stack = spawn_stack(env.workspace(), false, provider).await;
     initialize_acp(&mut stack.client).await;
     let session_id = new_session(&mut stack.client, env.workspace()).await;
     let _prompt_id = send_prompt(&mut stack.client, &session_id, "wait for cleanup").await;
