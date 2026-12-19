@@ -1,0 +1,513 @@
+use loom_core::{ErrorKind, LoomError, Message};
+use loom_protocol::{
+    ActiveTurn, ClientInfo, ContextUsage, EXTENSION_API_VERSION, ExtensionStateLevel,
+    ExtensionStateSnapshot, ExtensionStateStatus, InitializeParams, InitializeResult, MessageDelta,
+    PROTOCOL_VERSION, Request, SNAPSHOT_MESSAGE_LIMIT, ServerCapabilities, ServerInfo,
+    SessionEvent, SessionEventParams, SessionInfo, SessionPlanState, SessionStatus,
+    SessionUsageSummary, Snapshot, SnapshotMessage, StreamingCapabilities, UiCspPolicy,
+    UiDescriptor, UiDescriptorLevel, UiDescriptorProgress, UiRenderDescriptor, UiRenderKind,
+    UiResourceDeclaration, UiResourcePermission, UiSlot, WorkspaceInfo, methods, protocol_schema,
+    protocol_schema_json,
+};
+use serde_json::{Value, json};
+
+fn resolve<'a>(root: &'a Value, schema: &'a Value) -> &'a Value {
+    if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+        let name = reference
+            .strip_prefix("#/definitions/")
+            .unwrap_or_else(|| panic!("unsupported ref {reference}"));
+        return &root["definitions"][name];
+    }
+    schema
+}
+
+fn matches(root: &Value, schema: &Value, value: &Value) -> bool {
+    let schema = resolve(root, schema);
+    let Some(object) = schema.as_object() else {
+        return false;
+    };
+    if object.is_empty() {
+        return true;
+    }
+    if let Some(expected) = object.get("const")
+        && value != expected
+    {
+        return false;
+    }
+    if let Some(choices) = object.get("enum").and_then(Value::as_array)
+        && !choices.iter().any(|choice| choice == value)
+    {
+        return false;
+    }
+    if let Some(branches) = object.get("oneOf").and_then(Value::as_array) {
+        let count = branches
+            .iter()
+            .filter(|branch| matches(root, branch, value))
+            .count();
+        if count != 1 {
+            return false;
+        }
+    }
+    match object.get("type").and_then(Value::as_str) {
+        Some("object") => {
+            let Some(map) = value.as_object() else {
+                return false;
+            };
+            if let Some(required) = object.get("required").and_then(Value::as_array) {
+                for key in required {
+                    let key = key.as_str().unwrap();
+                    if !map.contains_key(key) {
+                        return false;
+                    }
+                }
+            }
+            if let Some(properties) = object.get("properties").and_then(Value::as_object) {
+                for (key, property) in properties {
+                    if let Some(item) = map.get(key)
+                        && !matches(root, property, item)
+                    {
+                        return false;
+                    }
+                }
+            }
+            if let Some(minimum) = object.get("minimum").and_then(Value::as_i64)
+                && let Some(number) = value.as_i64()
+                && number < minimum
+            {
+                return false;
+            }
+            true
+        }
+        Some("array") => {
+            let Some(items) = value.as_array() else {
+                return false;
+            };
+            match object.get("items") {
+                Some(item_schema) => items.iter().all(|item| matches(root, item_schema, item)),
+                None => true,
+            }
+        }
+        Some("string") => value.is_string(),
+        Some("integer") => value.is_i64() || value.is_u64(),
+        Some("number") => value.is_number(),
+        Some("boolean") => value.is_boolean(),
+        Some("null") => value.is_null(),
+        Some(other) => panic!("unsupported schema type {other}"),
+        None => true,
+    }
+}
+
+fn validate_definition(schema: &Value, name: &str, value: &Value) {
+    assert!(
+        matches(schema, &schema["definitions"][name], value),
+        "serialized value does not match definition {name}: {value}"
+    );
+}
+
+fn event_params(event: SessionEvent) -> Value {
+    let params = SessionEventParams {
+        session_id: "session-1".to_string(),
+        seq: 3,
+        event_id: "event-3".to_string(),
+        timestamp: 1_700_000_000_000,
+        event,
+    };
+    serde_json::to_value(params).unwrap()
+}
+
+fn sample_descriptor() -> UiDescriptor {
+    UiDescriptor {
+        extension: "ext".to_string(),
+        id: "status".to_string(),
+        slot: UiSlot::Status,
+        text: "all good".to_string(),
+        title: Some("Title".to_string()),
+        detail: Some("Detail".to_string()),
+        level: Some(UiDescriptorLevel::Info),
+        progress: Some(UiDescriptorProgress {
+            current: 1,
+            total: Some(2),
+        }),
+        custom_type: Some("custom".to_string()),
+        ephemeral: true,
+    }
+}
+
+fn sample_render_descriptor() -> UiRenderDescriptor {
+    UiRenderDescriptor {
+        extension: "ext".to_string(),
+        kind: UiRenderKind::Entry,
+        custom_type: "entry_card".to_string(),
+        fallback_text: "fallback".to_string(),
+        title: Some("Card".to_string()),
+        label: Some("Label".to_string()),
+        accent: Some("blue".to_string()),
+        structured_content: Some(json!({ "a": 1 })),
+    }
+}
+
+fn sample_resource() -> UiResourceDeclaration {
+    UiResourceDeclaration {
+        uri: "ui://ext/dashboard".to_string(),
+        extension: "ext".to_string(),
+        title: Some("Dashboard".to_string()),
+        fallback_text: "dashboard fallback".to_string(),
+        structured_content: Some(json!({ "x": 1 })),
+        csp: UiCspPolicy {
+            script_src: vec!["https://cdn.example.com".to_string()],
+            ..Default::default()
+        },
+        permissions: vec![UiResourcePermission::ReadSession],
+    }
+}
+
+#[test]
+fn schema_document_metadata_and_methods_are_complete() {
+    let schema = protocol_schema();
+    assert_eq!(schema, protocol_schema());
+    assert_eq!(
+        schema["$schema"],
+        "https://json-schema.org/draft/2020-12/schema"
+    );
+    assert!(
+        schema["$id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("https://"))
+    );
+    assert!(!schema["title"].as_str().unwrap_or_default().is_empty());
+    assert!(schema["definitions"].as_object().unwrap().len() > 20);
+    assert_eq!(schema["protocol_version"], json!(PROTOCOL_VERSION));
+    assert_eq!(schema["protocol_version"], json!(1));
+    assert_eq!(
+        schema["extension_api_version"],
+        json!(EXTENSION_API_VERSION)
+    );
+    assert_eq!(
+        schema["snapshot_message_limit"],
+        json!(SNAPSHOT_MESSAGE_LIMIT)
+    );
+
+    let listed: Vec<&str> = schema["methods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|method| method.as_str().unwrap())
+        .collect();
+    assert_eq!(listed, methods::ALL);
+    for method in methods::ALL {
+        assert!(listed.contains(method), "missing method {method}");
+    }
+    let request_enum: Vec<&str> = schema["definitions"]["RequestMethod"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|method| method.as_str().unwrap())
+        .collect();
+    assert_eq!(request_enum, methods::ALL);
+    let notifications: Vec<&str> = schema["notifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|method| method.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        notifications,
+        vec![
+            methods::SESSION_EVENT,
+            methods::EXTENSION_UI_SHOW,
+            methods::EXTENSION_UI_UPDATE,
+            methods::EXTENSION_UI_CLOSE,
+        ]
+    );
+    let notification_enum: Vec<&str> = schema["definitions"]["NotificationMethod"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|method| method.as_str().unwrap())
+        .collect();
+    assert_eq!(notification_enum, notifications);
+}
+
+#[test]
+fn schema_matches_committed_document() {
+    let schema = protocol_schema();
+    let expected = format!("{}\n", serde_json::to_string_pretty(&schema).unwrap());
+    assert_eq!(protocol_schema_json(), expected);
+    assert_eq!(
+        include_str!("../../../docs/protocol/schema.json"),
+        protocol_schema_json()
+    );
+    let committed: Value =
+        serde_json::from_str(include_str!("../../../docs/protocol/schema.json")).unwrap();
+    assert_eq!(committed, schema);
+}
+
+#[test]
+fn initialize_and_envelope_samples_match_definitions() {
+    let schema = protocol_schema();
+    let params = InitializeParams {
+        client_info: ClientInfo {
+            name: "schema-client".to_string(),
+            version: "1.0".to_string(),
+        },
+        protocol_version: PROTOCOL_VERSION,
+        capabilities: Some(json!({
+            "extension_ui": {
+                "slots": ["status", "render"],
+                "rich_ui": true,
+                "ui_resources": true
+            }
+        })),
+    };
+    validate_definition(
+        &schema,
+        "InitializeParams",
+        &serde_json::to_value(&params).unwrap(),
+    );
+
+    let result = InitializeResult {
+        server_info: ServerInfo {
+            name: "loom-app-server".to_string(),
+            version: "0.1.0".to_string(),
+        },
+        protocol_version: PROTOCOL_VERSION,
+        api_version: EXTENSION_API_VERSION,
+        capabilities: ServerCapabilities {
+            attachments: true,
+            streaming: StreamingCapabilities {
+                text: true,
+                thinking: true,
+                tool_input: true,
+                tool_output: true,
+            },
+            media: vec![loom_core::MediaKind::Image, loom_core::MediaKind::File],
+            steering: vec!["steer".to_string(), "follow_up".to_string()],
+            compaction_events: true,
+            retry_events: true,
+            methods: methods::ALL
+                .iter()
+                .map(|method| method.to_string())
+                .collect(),
+            durable_journal: true,
+            ui_descriptors: vec!["status".to_string(), "render".to_string()],
+            ui_rich_documents: true,
+            ui_resources: true,
+        },
+        workspace: Some(WorkspaceInfo {
+            root: "/workspace".to_string(),
+            name: Some("workspace".to_string()),
+        }),
+    };
+    validate_definition(
+        &schema,
+        "InitializeResult",
+        &serde_json::to_value(&result).unwrap(),
+    );
+
+    let request = Request::new(1, methods::SESSION_PROMPT).with_params(json!({
+        "session_id": "session-1",
+        "content": [{ "type": "text", "text": "hi" }],
+        "streaming_behavior": "follow_up"
+    }));
+    validate_definition(
+        &schema,
+        "JsonRpcRequest",
+        &serde_json::to_value(&request).unwrap(),
+    );
+
+    let error = LoomError::new(ErrorKind::Session, "session not found")
+        .with_details(json!({ "session_id": "missing" }));
+    validate_definition(&schema, "LoomError", &serde_json::to_value(&error).unwrap());
+    let rpc_error = loom_protocol::RpcError::with_error_info(-32002, error);
+    validate_definition(
+        &schema,
+        "RpcError",
+        &serde_json::to_value(&rpc_error).unwrap(),
+    );
+}
+
+#[test]
+fn snapshot_sample_matches_definition() {
+    let schema = protocol_schema();
+    let snapshot = Snapshot {
+        session_id: "session-1".to_string(),
+        log_epoch: 2,
+        seq: 9,
+        status: SessionStatus::Running,
+        active_turn: Some(ActiveTurn {
+            turn_id: "turn-1".to_string(),
+            index: 1,
+        }),
+        info: SessionInfo {
+            name: Some("Demo".to_string()),
+            model: Some("model-a".to_string()),
+            permission_mode: Some("ask".to_string()),
+            thinking_level: Some("high".to_string()),
+            plan: SessionPlanState {
+                active: true,
+                contents: Some("plan".to_string()),
+            },
+            context: Some(ContextUsage {
+                prompt_tokens: 10,
+                context_window: 100,
+            }),
+        },
+        messages: vec![SnapshotMessage {
+            entry_id: Some("entry-1".to_string()),
+            message: Message::user("hi"),
+        }],
+        history_cursor: Some("entry-1".to_string()),
+        pending_interactions: Vec::new(),
+        usage: Some(SessionUsageSummary {
+            input_tokens: 1,
+            output_tokens: 2,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+            cost_usd: Some(0.1),
+        }),
+        extension_states: vec![ExtensionStateSnapshot {
+            extension: "ext".to_string(),
+            key: "goal".to_string(),
+            revision: 1,
+            value: json!({ "step": 2 }),
+            status: Some(ExtensionStateStatus {
+                text: "running".to_string(),
+                level: ExtensionStateLevel::Warning,
+            }),
+        }],
+        ui_descriptors: vec![sample_descriptor()],
+        ui_render_descriptors: vec![sample_render_descriptor()],
+        ui_resources: vec![sample_resource()],
+    };
+    let value = serde_json::to_value(&snapshot).unwrap();
+    validate_definition(&schema, "Snapshot", &value);
+    for field in [
+        "extension_states",
+        "ui_descriptors",
+        "ui_render_descriptors",
+        "ui_resources",
+        "history_cursor",
+    ] {
+        assert!(value.get(field).is_some(), "sample missing {field}");
+    }
+    validate_definition(&schema, "SessionLoadResult", &json!({ "snapshot": value }));
+    validate_definition(
+        &schema,
+        "SessionSubscribeResult",
+        &json!({ "snapshot": value, "replayed": true }),
+    );
+}
+
+#[test]
+fn session_event_variants_and_samples_match_definitions() {
+    let schema = protocol_schema();
+    let expected_variants: Vec<(&str, Vec<&str>)> = vec![
+        ("agent_start", vec![]),
+        ("agent_end", vec!["reason"]),
+        ("state_changed", vec!["info"]),
+        ("turn_start", vec!["turn_id", "index"]),
+        ("turn_end", vec!["turn_id", "index"]),
+        ("message_start", vec!["message_id", "role", "turn_id"]),
+        ("message_delta", vec!["message_id", "delta"]),
+        ("message_end", vec!["message_id", "message"]),
+        ("tool_start", vec!["tool_call_id", "tool_name", "arguments"]),
+        ("tool_update", vec!["tool_call_id", "tool_name", "update"]),
+        (
+            "tool_end",
+            vec!["tool_call_id", "tool_name", "result", "is_error"],
+        ),
+        ("interaction_pending", vec!["interaction"]),
+        ("interaction_resolved", vec!["interaction_id", "resolution"]),
+        ("retry_start", vec!["attempt", "delay_ms", "reason"]),
+        ("retry_end", vec!["attempt", "outcome"]),
+        ("compaction_start", vec!["trigger"]),
+        ("compaction_end", vec!["trigger", "outcome"]),
+        ("error", vec!["error"]),
+        (
+            "extension_state",
+            vec!["extension", "key", "revision", "value"],
+        ),
+        ("ui_descriptors", vec![]),
+    ];
+    let variants = schema["definitions"]["SessionEvent"]["oneOf"]
+        .as_array()
+        .unwrap();
+    assert_eq!(variants.len(), expected_variants.len());
+    for (variant, (name, required)) in variants.iter().zip(&expected_variants) {
+        assert_eq!(variant["properties"]["type"]["const"], json!(name));
+        let actual: Vec<&str> = variant["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item.as_str().unwrap())
+            .collect();
+        assert_eq!(actual[0], "type");
+        assert_eq!(&actual[1..], required.as_slice(), "variant {name}");
+    }
+
+    let delta_variants: Vec<&str> = schema["definitions"]["MessageDelta"]["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|variant| variant["properties"]["type"]["const"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        delta_variants,
+        vec![
+            "text_delta",
+            "thinking_delta",
+            "thinking_signature_delta",
+            "tool_call_start",
+            "tool_call_args_delta",
+            "block_end"
+        ]
+    );
+    let update_variants: Vec<&str> = schema["definitions"]["ToolUpdate"]["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|variant| variant["properties"]["kind"]["const"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        update_variants,
+        vec!["stdout_delta", "stderr_delta", "progress"]
+    );
+
+    let samples = vec![
+        event_params(SessionEvent::AgentStart),
+        event_params(SessionEvent::MessageDelta {
+            message_id: "message-1".to_string(),
+            delta: MessageDelta::TextDelta {
+                index: 0,
+                delta: "hi".to_string(),
+            },
+        }),
+        event_params(SessionEvent::ExtensionState {
+            extension: "ext".to_string(),
+            key: "goal".to_string(),
+            revision: 2,
+            value: json!({ "step": 3 }),
+            status: Some(ExtensionStateStatus {
+                text: "running".to_string(),
+                level: ExtensionStateLevel::Success,
+            }),
+        }),
+        event_params(SessionEvent::UiDescriptors {
+            descriptors: vec![sample_descriptor()],
+            render_descriptors: vec![sample_render_descriptor()],
+        }),
+    ];
+    for sample in &samples {
+        validate_definition(&schema, "SessionEventParams", sample);
+    }
+    let descriptor_event = samples.last().unwrap();
+    assert_eq!(descriptor_event["event"]["type"], "ui_descriptors");
+    assert_eq!(
+        descriptor_event["event"]["descriptors"][0]["slot"],
+        "status"
+    );
+    assert_eq!(
+        descriptor_event["event"]["render_descriptors"][0]["kind"],
+        "entry"
+    );
+}

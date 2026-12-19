@@ -17,6 +17,8 @@ ring = "0.17"
 tokio = { version = "1", features = ["rt", "sync", "time"] }
 
 [dev-dependencies]
+loom-protocol = { path = "../loom-protocol" }
+loom-session = { path = "../loom-session" }
 loom-testing = { path = "../loom-testing" }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }

@@ -1,0 +1,10 @@
+name = "loom-codemode"
+version = "0.1.0"
+api_version = "1"
+entry = "main.lua"
+description = "Example composite workflow extension using nested host tools through ctx.execute_tool"
+requires = [
+  "tool:register",
+  "command:register",
+  "tool:execute",
+]

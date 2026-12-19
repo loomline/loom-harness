@@ -9,6 +9,7 @@ pub mod jsonrpc;
 pub mod methods;
 pub mod params;
 pub mod results;
+pub mod schema;
 pub mod ui;
 pub mod ui_descriptors;
 
@@ -55,6 +56,7 @@ pub use results::{
     SessionSubscribeResult, SessionSwitchLeafResult, SessionTreeNode, SessionTreeResult,
     SessionUnsubscribeResult, Snapshot, SnapshotMessage,
 };
+pub use schema::{protocol_schema, protocol_schema_json};
 pub use ui::{
     ExtensionUiAction, ExtensionUiCloseParams, ExtensionUiResolveParams, ExtensionUiResolveResult,
     ExtensionUiResponse, ExtensionUiShowParams, ExtensionUiUpdateParams, MAX_UI_DEPTH,

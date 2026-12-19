@@ -1570,6 +1570,7 @@ dependencies = [
  "flate2",
  "loom-core",
  "loom-ext",
+ "mlua",
  "reqwest",
  "ring",
  "semver",
@@ -1579,6 +1580,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "toml",
  "wiremock",
 ]
 
@@ -1630,6 +1632,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "toml",
 ]
 
 [[package]]
@@ -1640,6 +1643,8 @@ dependencies = [
  "futures",
  "loom-core",
  "loom-ext",
+ "loom-protocol",
+ "loom-session",
  "loom-subagent",
  "loom-testing",
  "mlua",
@@ -1695,8 +1700,15 @@ dependencies = [
 name = "loom-testing"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "futures",
+ "loom-artifacts",
  "loom-core",
+ "loom-ext",
+ "loom-protocol",
+ "loom-session",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

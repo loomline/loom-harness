@@ -1,0 +1,1815 @@
+{
+  "$id": "https://loom.dev/protocol/schema/1.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "definitions": {
+    "ActiveTurn": {
+      "properties": {
+        "index": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "turn_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "turn_id",
+        "index"
+      ],
+      "type": "object"
+    },
+    "AgentEndReason": {
+      "enum": [
+        "completed",
+        "cancelled",
+        "error",
+        "max_turns"
+      ],
+      "type": "string"
+    },
+    "ClientInfo": {
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "version"
+      ],
+      "type": "object"
+    },
+    "ClientUiCapabilities": {
+      "properties": {
+        "rich_ui": {
+          "type": "boolean"
+        },
+        "slots": {
+          "items": {
+            "enum": [
+              "status",
+              "widget",
+              "header",
+              "footer",
+              "toast",
+              "render"
+            ],
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "ui_resources": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "CompactionOutcome": {
+      "enum": [
+        "compacted",
+        "skipped",
+        "failed"
+      ],
+      "type": "string"
+    },
+    "CompactionTrigger": {
+      "oneOf": [
+        {
+          "properties": {
+            "estimated_tokens": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "threshold"
+            }
+          },
+          "required": [
+            "type",
+            "estimated_tokens"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "attempt": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "overflow"
+            }
+          },
+          "required": [
+            "type",
+            "attempt"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "manual"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ContextUsage": {
+      "properties": {
+        "context_window": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "prompt_tokens": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "prompt_tokens",
+        "context_window"
+      ],
+      "type": "object"
+    },
+    "ExtensionStateSnapshot": {
+      "properties": {
+        "extension": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "revision": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "status": {
+          "$ref": "#/definitions/ExtensionStateStatus"
+        },
+        "value": {}
+      },
+      "required": [
+        "extension",
+        "key",
+        "revision",
+        "value"
+      ],
+      "type": "object"
+    },
+    "ExtensionStateStatus": {
+      "properties": {
+        "level": {
+          "enum": [
+            "info",
+            "warning",
+            "error",
+            "success"
+          ],
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text",
+        "level"
+      ],
+      "type": "object"
+    },
+    "InitializeCapabilities": {
+      "properties": {
+        "extension_ui": {
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "$ref": "#/definitions/ClientUiCapabilities"
+            }
+          ]
+        },
+        "rich_ui": {
+          "type": "boolean"
+        },
+        "slots": {
+          "items": {
+            "enum": [
+              "status",
+              "widget",
+              "header",
+              "footer",
+              "toast",
+              "render"
+            ],
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "ui": {
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "$ref": "#/definitions/ClientUiCapabilities"
+            }
+          ]
+        },
+        "ui_resources": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "InitializeParams": {
+      "properties": {
+        "capabilities": {
+          "$ref": "#/definitions/InitializeCapabilities"
+        },
+        "client_info": {
+          "$ref": "#/definitions/ClientInfo"
+        },
+        "protocol_version": {
+          "$ref": "#/definitions/ProtocolVersion"
+        }
+      },
+      "required": [
+        "client_info"
+      ],
+      "type": "object"
+    },
+    "InitializeResult": {
+      "properties": {
+        "api_version": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "capabilities": {
+          "$ref": "#/definitions/ServerCapabilities"
+        },
+        "protocol_version": {
+          "$ref": "#/definitions/ProtocolVersion"
+        },
+        "server_info": {
+          "$ref": "#/definitions/ServerInfo"
+        },
+        "workspace": {
+          "$ref": "#/definitions/WorkspaceInfo"
+        }
+      },
+      "required": [
+        "server_info",
+        "protocol_version",
+        "capabilities"
+      ],
+      "type": "object"
+    },
+    "InteractionResolution": {
+      "oneOf": [
+        {
+          "properties": {
+            "type": {
+              "const": "approved"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "approved_always"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "reason": {
+              "type": "string"
+            },
+            "type": {
+              "const": "denied"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "answer": {
+              "type": "string"
+            },
+            "type": {
+              "const": "answered"
+            }
+          },
+          "required": [
+            "type",
+            "answer"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "JsonRpcErrorResponse": {
+      "properties": {
+        "error": {
+          "$ref": "#/definitions/RpcError"
+        },
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "jsonrpc": {
+          "const": "2.0"
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "id",
+        "error"
+      ],
+      "type": "object"
+    },
+    "JsonRpcNotification": {
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "method": {
+          "$ref": "#/definitions/NotificationMethod"
+        },
+        "params": {}
+      },
+      "required": [
+        "jsonrpc",
+        "method"
+      ],
+      "type": "object"
+    },
+    "JsonRpcRequest": {
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "method": {
+          "$ref": "#/definitions/RequestMethod"
+        },
+        "params": {}
+      },
+      "required": [
+        "jsonrpc",
+        "id",
+        "method"
+      ],
+      "type": "object"
+    },
+    "JsonRpcResponse": {
+      "oneOf": [
+        {
+          "$ref": "#/definitions/JsonRpcSuccessResponse"
+        },
+        {
+          "$ref": "#/definitions/JsonRpcErrorResponse"
+        }
+      ]
+    },
+    "JsonRpcSuccessResponse": {
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "result": {}
+      },
+      "required": [
+        "jsonrpc",
+        "id",
+        "result"
+      ],
+      "type": "object"
+    },
+    "LoomError": {
+      "properties": {
+        "details": {},
+        "kind": {
+          "enum": [
+            "auth",
+            "permission",
+            "invalid_request",
+            "not_found",
+            "rate_limit",
+            "upstream",
+            "network",
+            "timeout",
+            "context_overflow",
+            "unsupported_media",
+            "tool_error",
+            "tool_timeout",
+            "cancelled",
+            "config",
+            "session",
+            "internal"
+          ],
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "phase": {
+          "enum": [
+            "setup",
+            "transport",
+            "stream",
+            "tool",
+            "hook",
+            "middleware",
+            "compaction",
+            "session",
+            "protocol",
+            "unknown"
+          ],
+          "type": "string"
+        },
+        "provider_code": {
+          "type": "string"
+        },
+        "retry_after_ms": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "retryable": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "message"
+      ],
+      "type": "object"
+    },
+    "Message": {
+      "properties": {
+        "content": {
+          "items": {},
+          "type": "array"
+        },
+        "model": {
+          "type": "string"
+        },
+        "provenance": {},
+        "provider": {
+          "type": "string"
+        },
+        "role": {
+          "$ref": "#/definitions/Role"
+        },
+        "stop_reason": {
+          "$ref": "#/definitions/StopReason"
+        },
+        "usage": {
+          "$ref": "#/definitions/Usage"
+        }
+      },
+      "required": [
+        "role",
+        "content"
+      ],
+      "type": "object"
+    },
+    "MessageDelta": {
+      "oneOf": [
+        {
+          "properties": {
+            "delta": {
+              "type": "string"
+            },
+            "index": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "text_delta"
+            }
+          },
+          "required": [
+            "type",
+            "index",
+            "delta"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "delta": {
+              "type": "string"
+            },
+            "index": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "thinking_delta"
+            }
+          },
+          "required": [
+            "type",
+            "index",
+            "delta"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "delta": {
+              "type": "string"
+            },
+            "index": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "thinking_signature_delta"
+            }
+          },
+          "required": [
+            "type",
+            "index",
+            "delta"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "index": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "name": {
+              "type": "string"
+            },
+            "type": {
+              "const": "tool_call_start"
+            }
+          },
+          "required": [
+            "type",
+            "index",
+            "id",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "delta": {
+              "type": "string"
+            },
+            "index": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "tool_call_args_delta"
+            }
+          },
+          "required": [
+            "type",
+            "index",
+            "delta"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "index": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "block_end"
+            }
+          },
+          "required": [
+            "type",
+            "index"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "NotificationMethod": {
+      "enum": [
+        "session/event",
+        "extension/ui/show",
+        "extension/ui/update",
+        "extension/ui/close"
+      ],
+      "type": "string"
+    },
+    "ProtocolVersion": {
+      "const": 1
+    },
+    "RequestId": {
+      "oneOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "RequestMethod": {
+      "enum": [
+        "initialize",
+        "model/list",
+        "session/create",
+        "session/load",
+        "session/subscribe",
+        "session/unsubscribe",
+        "session/resume",
+        "session/prompt",
+        "session/cancel",
+        "session/compact",
+        "session/list",
+        "session/set_model",
+        "session/set_permission_mode",
+        "session/set_thinking",
+        "session/fork",
+        "session/tree",
+        "session/history",
+        "session/switch_leaf",
+        "session/plan",
+        "session/set_name",
+        "session/delete",
+        "interaction/resolve",
+        "attachment/begin",
+        "attachment/chunk",
+        "attachment/commit",
+        "attachment/abort",
+        "artifact/read",
+        "command/list",
+        "command/run",
+        "extension/list",
+        "extension/reload",
+        "extension/ui/resolve",
+        "files/search",
+        "files/search/cancel"
+      ],
+      "type": "string"
+    },
+    "RetryOutcome": {
+      "enum": [
+        "succeeded",
+        "exhausted",
+        "cancelled"
+      ],
+      "type": "string"
+    },
+    "Role": {
+      "enum": [
+        "system",
+        "user",
+        "assistant",
+        "tool"
+      ],
+      "type": "string"
+    },
+    "RpcError": {
+      "properties": {
+        "code": {
+          "type": "integer"
+        },
+        "data": {
+          "$ref": "#/definitions/LoomError"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "type": "object"
+    },
+    "ServerCapabilities": {
+      "properties": {
+        "attachments": {
+          "type": "boolean"
+        },
+        "compaction_events": {
+          "type": "boolean"
+        },
+        "durable_journal": {
+          "type": "boolean"
+        },
+        "media": {
+          "items": {
+            "enum": [
+              "image",
+              "audio",
+              "video",
+              "file"
+            ],
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "methods": {
+          "items": {
+            "$ref": "#/definitions/RequestMethod"
+          },
+          "type": "array"
+        },
+        "retry_events": {
+          "type": "boolean"
+        },
+        "steering": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "streaming": {
+          "$ref": "#/definitions/StreamingCapabilities"
+        },
+        "ui_descriptors": {
+          "items": {
+            "enum": [
+              "status",
+              "widget",
+              "header",
+              "footer",
+              "toast",
+              "render"
+            ],
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "ui_resources": {
+          "type": "boolean"
+        },
+        "ui_rich_documents": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "attachments",
+        "streaming",
+        "media",
+        "steering",
+        "compaction_events",
+        "retry_events",
+        "methods",
+        "durable_journal"
+      ],
+      "type": "object"
+    },
+    "ServerInfo": {
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "version"
+      ],
+      "type": "object"
+    },
+    "SessionEvent": {
+      "oneOf": [
+        {
+          "properties": {
+            "type": {
+              "const": "agent_start"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "reason": {
+              "$ref": "#/definitions/AgentEndReason"
+            },
+            "type": {
+              "const": "agent_end"
+            }
+          },
+          "required": [
+            "type",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "info": {
+              "$ref": "#/definitions/SessionInfo"
+            },
+            "type": {
+              "const": "state_changed"
+            }
+          },
+          "required": [
+            "type",
+            "info"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "index": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "turn_id": {
+              "type": "string"
+            },
+            "type": {
+              "const": "turn_start"
+            }
+          },
+          "required": [
+            "type",
+            "turn_id",
+            "index"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "context": {
+              "$ref": "#/definitions/ContextUsage"
+            },
+            "index": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "reason": {
+              "$ref": "#/definitions/AgentEndReason"
+            },
+            "stop_reason": {
+              "$ref": "#/definitions/StopReason"
+            },
+            "turn_id": {
+              "type": "string"
+            },
+            "type": {
+              "const": "turn_end"
+            },
+            "usage": {
+              "$ref": "#/definitions/Usage"
+            }
+          },
+          "required": [
+            "type",
+            "turn_id",
+            "index"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "message_id": {
+              "type": "string"
+            },
+            "role": {
+              "$ref": "#/definitions/Role"
+            },
+            "turn_id": {
+              "type": "string"
+            },
+            "type": {
+              "const": "message_start"
+            }
+          },
+          "required": [
+            "type",
+            "message_id",
+            "role",
+            "turn_id"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "delta": {
+              "$ref": "#/definitions/MessageDelta"
+            },
+            "message_id": {
+              "type": "string"
+            },
+            "type": {
+              "const": "message_delta"
+            }
+          },
+          "required": [
+            "type",
+            "message_id",
+            "delta"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "context": {
+              "$ref": "#/definitions/ContextUsage"
+            },
+            "message": {
+              "$ref": "#/definitions/Message"
+            },
+            "message_id": {
+              "type": "string"
+            },
+            "type": {
+              "const": "message_end"
+            }
+          },
+          "required": [
+            "type",
+            "message_id",
+            "message"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "arguments": {},
+            "tool_call_id": {
+              "type": "string"
+            },
+            "tool_name": {
+              "type": "string"
+            },
+            "type": {
+              "const": "tool_start"
+            }
+          },
+          "required": [
+            "type",
+            "tool_call_id",
+            "tool_name",
+            "arguments"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "tool_call_id": {
+              "type": "string"
+            },
+            "tool_name": {
+              "type": "string"
+            },
+            "type": {
+              "const": "tool_update"
+            },
+            "update": {
+              "$ref": "#/definitions/ToolUpdate"
+            }
+          },
+          "required": [
+            "type",
+            "tool_call_id",
+            "tool_name",
+            "update"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "duration_ms": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "error": {
+              "$ref": "#/definitions/LoomError"
+            },
+            "is_error": {
+              "type": "boolean"
+            },
+            "result": {},
+            "tool_call_id": {
+              "type": "string"
+            },
+            "tool_name": {
+              "type": "string"
+            },
+            "truncated": {
+              "$ref": "#/definitions/TruncatedOutput"
+            },
+            "type": {
+              "const": "tool_end"
+            }
+          },
+          "required": [
+            "type",
+            "tool_call_id",
+            "tool_name",
+            "result",
+            "is_error"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "interaction": {},
+            "type": {
+              "const": "interaction_pending"
+            }
+          },
+          "required": [
+            "type",
+            "interaction"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "interaction_id": {
+              "type": "string"
+            },
+            "resolution": {
+              "$ref": "#/definitions/InteractionResolution"
+            },
+            "type": {
+              "const": "interaction_resolved"
+            }
+          },
+          "required": [
+            "type",
+            "interaction_id",
+            "resolution"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "attempt": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "delay_ms": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "provider_code": {
+              "type": "string"
+            },
+            "reason": {
+              "$ref": "#/definitions/LoomError"
+            },
+            "status_code": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "retry_start"
+            }
+          },
+          "required": [
+            "type",
+            "attempt",
+            "delay_ms",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "attempt": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "outcome": {
+              "$ref": "#/definitions/RetryOutcome"
+            },
+            "type": {
+              "const": "retry_end"
+            }
+          },
+          "required": [
+            "type",
+            "attempt",
+            "outcome"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "trigger": {
+              "$ref": "#/definitions/CompactionTrigger"
+            },
+            "type": {
+              "const": "compaction_start"
+            }
+          },
+          "required": [
+            "type",
+            "trigger"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "context": {
+              "$ref": "#/definitions/ContextUsage"
+            },
+            "error": {
+              "$ref": "#/definitions/LoomError"
+            },
+            "outcome": {
+              "$ref": "#/definitions/CompactionOutcome"
+            },
+            "trigger": {
+              "$ref": "#/definitions/CompactionTrigger"
+            },
+            "type": {
+              "const": "compaction_end"
+            }
+          },
+          "required": [
+            "type",
+            "trigger",
+            "outcome"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "error": {
+              "$ref": "#/definitions/LoomError"
+            },
+            "turn_id": {
+              "type": "string"
+            },
+            "type": {
+              "const": "error"
+            }
+          },
+          "required": [
+            "type",
+            "error"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "extension": {
+              "type": "string"
+            },
+            "key": {
+              "type": "string"
+            },
+            "revision": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "status": {
+              "$ref": "#/definitions/ExtensionStateStatus"
+            },
+            "type": {
+              "const": "extension_state"
+            },
+            "value": {}
+          },
+          "required": [
+            "type",
+            "extension",
+            "key",
+            "revision",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "descriptors": {
+              "items": {
+                "$ref": "#/definitions/UiDescriptor"
+              },
+              "type": "array"
+            },
+            "render_descriptors": {
+              "items": {
+                "$ref": "#/definitions/UiRenderDescriptor"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "ui_descriptors"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SessionEventParams": {
+      "properties": {
+        "event": {
+          "$ref": "#/definitions/SessionEvent"
+        },
+        "event_id": {
+          "type": "string"
+        },
+        "seq": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "timestamp": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "session_id",
+        "seq",
+        "event_id",
+        "timestamp",
+        "event"
+      ],
+      "type": "object"
+    },
+    "SessionInfo": {
+      "properties": {
+        "context": {
+          "$ref": "#/definitions/ContextUsage"
+        },
+        "model": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "permission_mode": {
+          "type": "string"
+        },
+        "plan": {
+          "$ref": "#/definitions/SessionPlanState"
+        },
+        "thinking_level": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "plan"
+      ],
+      "type": "object"
+    },
+    "SessionLoadResult": {
+      "properties": {
+        "snapshot": {
+          "$ref": "#/definitions/Snapshot"
+        }
+      },
+      "required": [
+        "snapshot"
+      ],
+      "type": "object"
+    },
+    "SessionPlanState": {
+      "properties": {
+        "active": {
+          "type": "boolean"
+        },
+        "contents": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "active"
+      ],
+      "type": "object"
+    },
+    "SessionSubscribeResult": {
+      "properties": {
+        "replayed": {
+          "type": "boolean"
+        },
+        "snapshot": {
+          "$ref": "#/definitions/Snapshot"
+        }
+      },
+      "required": [
+        "snapshot",
+        "replayed"
+      ],
+      "type": "object"
+    },
+    "SessionUsageSummary": {
+      "properties": {
+        "cache_creation_input_tokens": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cache_read_input_tokens": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cost_usd": {
+          "type": "number"
+        },
+        "input_tokens": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "output_tokens": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "input_tokens",
+        "output_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens"
+      ],
+      "type": "object"
+    },
+    "Snapshot": {
+      "properties": {
+        "active_turn": {
+          "$ref": "#/definitions/ActiveTurn"
+        },
+        "extension_states": {
+          "items": {
+            "$ref": "#/definitions/ExtensionStateSnapshot"
+          },
+          "type": "array"
+        },
+        "history_cursor": {
+          "type": "string"
+        },
+        "info": {
+          "$ref": "#/definitions/SessionInfo"
+        },
+        "log_epoch": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "messages": {
+          "items": {
+            "$ref": "#/definitions/SnapshotMessage"
+          },
+          "type": "array"
+        },
+        "pending_interactions": {
+          "items": {},
+          "type": "array"
+        },
+        "seq": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "idle",
+            "running"
+          ],
+          "type": "string"
+        },
+        "ui_descriptors": {
+          "items": {
+            "$ref": "#/definitions/UiDescriptor"
+          },
+          "type": "array"
+        },
+        "ui_render_descriptors": {
+          "items": {
+            "$ref": "#/definitions/UiRenderDescriptor"
+          },
+          "type": "array"
+        },
+        "ui_resources": {
+          "items": {
+            "$ref": "#/definitions/UiResourceDeclaration"
+          },
+          "type": "array"
+        },
+        "usage": {
+          "$ref": "#/definitions/SessionUsageSummary"
+        }
+      },
+      "required": [
+        "session_id",
+        "log_epoch",
+        "seq",
+        "status",
+        "info",
+        "messages",
+        "pending_interactions"
+      ],
+      "type": "object"
+    },
+    "SnapshotMessage": {
+      "properties": {
+        "entry_id": {
+          "type": "string"
+        },
+        "message": {
+          "$ref": "#/definitions/Message"
+        }
+      },
+      "required": [
+        "message"
+      ],
+      "type": "object"
+    },
+    "StopReason": {
+      "enum": [
+        "end_turn",
+        "tool_use",
+        "max_tokens",
+        "stop_sequence",
+        "cancelled",
+        "error"
+      ],
+      "type": "string"
+    },
+    "StreamingCapabilities": {
+      "properties": {
+        "text": {
+          "type": "boolean"
+        },
+        "thinking": {
+          "type": "boolean"
+        },
+        "tool_input": {
+          "type": "boolean"
+        },
+        "tool_output": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "ToolUpdate": {
+      "oneOf": [
+        {
+          "properties": {
+            "delta": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "stdout_delta"
+            }
+          },
+          "required": [
+            "kind",
+            "delta"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "delta": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "stderr_delta"
+            }
+          },
+          "required": [
+            "kind",
+            "delta"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {},
+            "kind": {
+              "const": "progress"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "TruncatedOutput": {
+      "properties": {
+        "ref": {},
+        "total_bytes": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "total_bytes",
+        "ref"
+      ],
+      "type": "object"
+    },
+    "UiCspPolicy": {
+      "properties": {
+        "connect_src": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "img_src": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "script_src": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "style_src": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "UiDescriptor": {
+      "properties": {
+        "custom_type": {
+          "type": "string"
+        },
+        "detail": {
+          "type": "string"
+        },
+        "ephemeral": {
+          "type": "boolean"
+        },
+        "extension": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "level": {
+          "enum": [
+            "info",
+            "warning",
+            "error",
+            "success"
+          ],
+          "type": "string"
+        },
+        "progress": {
+          "$ref": "#/definitions/UiDescriptorProgress"
+        },
+        "slot": {
+          "enum": [
+            "status",
+            "widget",
+            "header",
+            "footer",
+            "toast"
+          ],
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "extension",
+        "id",
+        "slot",
+        "text"
+      ],
+      "type": "object"
+    },
+    "UiDescriptorProgress": {
+      "properties": {
+        "current": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "current"
+      ],
+      "type": "object"
+    },
+    "UiRenderDescriptor": {
+      "properties": {
+        "accent": {
+          "type": "string"
+        },
+        "custom_type": {
+          "type": "string"
+        },
+        "extension": {
+          "type": "string"
+        },
+        "fallback_text": {
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "message",
+            "entry",
+            "tool"
+          ],
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "structured_content": {},
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "extension",
+        "kind",
+        "custom_type",
+        "fallback_text"
+      ],
+      "type": "object"
+    },
+    "UiResourceDeclaration": {
+      "properties": {
+        "csp": {
+          "$ref": "#/definitions/UiCspPolicy"
+        },
+        "extension": {
+          "type": "string"
+        },
+        "fallback_text": {
+          "type": "string"
+        },
+        "permissions": {
+          "items": {
+            "enum": [
+              "read_session",
+              "write_session",
+              "clipboard_read",
+              "clipboard_write",
+              "network"
+            ],
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "structured_content": {},
+        "title": {
+          "type": "string"
+        },
+        "uri": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "uri",
+        "extension",
+        "fallback_text"
+      ],
+      "type": "object"
+    },
+    "Usage": {
+      "properties": {
+        "budget_units": {
+          "type": "number"
+        },
+        "cache_creation_input_tokens": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cache_read_input_tokens": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "input_tokens": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "output_tokens": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "WorkspaceInfo": {
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "root"
+      ],
+      "type": "object"
+    }
+  },
+  "description": "Wire envelope, handshake, snapshot, session event, extension UI descriptor, and error schemas for the loom app-server protocol version 1.",
+  "extension_api_version": 1,
+  "methods": [
+    "initialize",
+    "model/list",
+    "session/create",
+    "session/load",
+    "session/subscribe",
+    "session/unsubscribe",
+    "session/resume",
+    "session/prompt",
+    "session/cancel",
+    "session/compact",
+    "session/list",
+    "session/set_model",
+    "session/set_permission_mode",
+    "session/set_thinking",
+    "session/fork",
+    "session/tree",
+    "session/history",
+    "session/switch_leaf",
+    "session/plan",
+    "session/set_name",
+    "session/delete",
+    "interaction/resolve",
+    "attachment/begin",
+    "attachment/chunk",
+    "attachment/commit",
+    "attachment/abort",
+    "artifact/read",
+    "command/list",
+    "command/run",
+    "extension/list",
+    "extension/reload",
+    "extension/ui/resolve",
+    "files/search",
+    "files/search/cancel"
+  ],
+  "notifications": [
+    "session/event",
+    "extension/ui/show",
+    "extension/ui/update",
+    "extension/ui/close"
+  ],
+  "protocol_version": 1,
+  "snapshot_message_limit": 200,
+  "title": "loom app-server protocol"
+}

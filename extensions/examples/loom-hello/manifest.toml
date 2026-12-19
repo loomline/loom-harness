@@ -1,0 +1,13 @@
+name = "loom-hello"
+version = "0.1.0"
+api_version = "1"
+entry = "main.lua"
+description = "Example Lua extension: commands, tool metadata, extension state, UI descriptor, and event bus"
+requires = [
+  "tool:register",
+  "command:register",
+  "state:write",
+  "event:subscribe",
+  "event:publish",
+  "ui:request",
+]

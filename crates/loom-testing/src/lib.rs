@@ -1,4 +1,16 @@
 //! Offline test doubles shared by workspace crates.
+//!
+//! - [`ScriptedProvider`] scripts model event batches and records requests.
+//! - [`MemorySessionStore`] implements `loom_session::SessionStore` in memory
+//!   with deterministic ids matching `FileSessionStore` semantics.
+//! - [`MemoryBlobStore`] implements `loom_artifacts::BlobStore` in memory with
+//!   SHA-256 content keys matching `FileBlobStore` semantics.
+//! - [`MockUiBroker`] implements `loom_ext::ExtensionUiBroker` with recorded
+//!   calls, deterministic request ids, and scripted responses or errors.
+
+mod memory_blob;
+mod memory_session;
+mod mock_ui;
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -6,6 +18,10 @@ use std::sync::Mutex;
 use loom_core::error::LoomError;
 use loom_core::event::ModelEvent;
 use loom_core::provider::{ModelProvider, ModelRequest, ModelStream};
+
+pub use memory_blob::MemoryBlobStore;
+pub use memory_session::MemorySessionStore;
+pub use mock_ui::{MockUiBroker, MockUiCall};
 
 /// Scripted [`ModelProvider`] returning queued event batches in order and
 /// recording every received request for assertions.

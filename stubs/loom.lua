@@ -1,0 +1,332 @@
+---@meta
+-- LuaLS stub for the loom Lua extension API (Lua 5.4).
+--
+-- This file only declares types and empty functions for editor completion.
+-- Loading it registers nothing and performs no host calls. The runtime
+-- installation lives in crates/loom-script/src/lua_api.rs; see docs/lua-api.md.
+--
+-- Callbacks receive `(args, ctx)` or `(event, ctx)` depending on the hook or
+-- registration point. `ctx.log(message)` / `ctx.log(level, message)` writes to
+-- stderr prefixed `[extension]`; there is no global `loom.log`.
+
+---@class LoomStateStatus
+---@field text string
+---@field level "info"|"warning"|"error"|"success"
+
+---@class LoomToolAnnotations
+---@field read_only_hint? boolean
+---@field destructive_hint? boolean
+---@field idempotent_hint? boolean
+---@field open_world_hint? boolean
+
+---@class LoomToolSpec
+---@field name string
+---@field description? string
+---@field schema? table JSON Schema for the arguments object (alias: `parameters`)
+---@field parameters? table
+---@field execute fun(args: table, ctx: LoomContext): any
+---@field execution_mode? "parallel"|"sequential" Defaults to "parallel"; mutating tools must declare "sequential"
+---@field timeout_ms? integer Positive timeout in milliseconds
+---@field read_only? boolean
+---@field scope? "all"|"main" Defaults to "all"
+---@field exposure? "direct"|"deferred"|"hidden"|"model_only" Defaults to "direct"
+---@field namespace? string Optional ASCII namespace (<=64 chars)
+---@field default_active? boolean Defaults to true unless exposure is "deferred" or "hidden"
+---@field annotations? LoomToolAnnotations
+
+---@class LoomCommandSpec
+---@field name string Command name without a leading `/`
+---@field description? string
+---@field execute fun(args: string, ctx: LoomContext): any
+
+---@class LoomProviderSpec
+---@field name string
+---@field stream fun(request: table, emit: fun(event: table)): table[]|nil
+
+---@class LoomMiddlewareSpec
+---@field name? string
+---@field model_call? fun(event: table, ctx: LoomContext): any
+---@field tool_call? fun(event: table, ctx: LoomContext): any
+---@field compaction? fun(event: table, ctx: LoomContext): any
+---@field system_prompt? fun(event: table, ctx: LoomContext): any
+
+---@class LoomSkillSpec
+---@field name string
+---@field description? string
+---@field instructions string
+
+---@class LoomTemplateSpec
+---@field name string
+---@field description? string
+---@field template string
+
+---@class LoomSubagentSpec
+---@field name string
+---@field description? string
+---@field prompt? string
+---@field model? string
+---@field tools? string[]
+---@field disallowed_tools? string[]
+---@field permission_mode? string
+---@field max_turns? integer
+---@field timeout_ms? integer
+
+---@class LoomAppendEntrySpec
+---@field namespace? string Defaults to "extension"
+---@field data any Required JSON-serializable value
+
+---@class LoomSetStateSpec
+---@field key string Non-empty state key
+---@field value any Required JSON-serializable value
+---@field status? LoomStateStatus Optional display status
+
+---@class LoomModelCompleteSpec
+---@field purpose string Non-empty job purpose
+---@field system? string
+---@field messages table[] Non-empty message array
+---@field max_tokens? integer Positive integer
+---@field idempotency_key? string Non-empty deduplication key
+---@field kind? "model_complete" Accepted by `loom.jobs.submit`
+---@field type? "model_complete" Accepted by `loom.jobs.submit`
+
+---@class LoomJobInfo
+---@field job_id string
+---@field extension_id string
+---@field generation integer
+---@field session_id string
+---@field branch? string
+---@field purpose string
+---@field idempotency_key? string
+---@field status "started"|"completed"|"failed"|"cancelled"
+---@field result? table Terminal assistant message
+---@field error? table Loom error object
+
+---@class LoomRequestInputSpec
+---@field trigger? string Defaults to ""
+---@field delivery "start_if_idle"|"steer"|"queue"
+---@field visibility? "user"|"model_only" Defaults to "user"
+---@field idempotency_key? string Defaults to ""
+---@field input string|table Content blocks or plain text
+
+---@class LoomScope
+---@field session_id string
+---@field agent_id string
+---@field parent_session_id? string
+---@field agent_kind "main"|"subagent"
+---@field model? string
+---@field permission_mode? string
+---@field plan_mode boolean
+---@field trigger? string
+---@field background_work LoomBackgroundWork
+
+---@class LoomBackgroundWork
+---@field active integer
+---@field queued integer
+
+---@class LoomUiDocument
+---@field title? string
+---@field body table[] UiNode tables (`text`, `confirm`, `input`, `select`, `list`, ...)
+
+---@class LoomUiHandle
+---@field request_id string
+---@field extension string
+---@field generation integer
+
+---@class LoomUiResponse
+---@field action "submitted"|"cancelled"
+---@field values table<string, any>
+
+---@class LoomUiDescriptorSpec
+---@field id string
+---@field slot "status"|"widget"|"header"|"footer"|"toast"
+---@field text string Plain-text fallback (required)
+---@field title? string
+---@field detail? string
+---@field level? "info"|"warning"|"error"|"success"
+---@field progress? {current: integer, total?: integer}
+---@field custom_type? string
+---@field ephemeral? boolean
+
+---@class LoomUiRenderDescriptorSpec
+---@field kind "message"|"entry"|"tool"
+---@field custom_type string
+---@field fallback_text string Plain-text fallback (required)
+---@field title? string
+---@field label? string
+---@field accent? string
+---@field structured_content? any
+
+---@class LoomUiResourceSpec
+---@field uri string Must use `ui://<extension>/<path>`
+---@field extension? string Defaults to the active extension; must match the URI authority
+---@field title? string
+---@field fallback_text string Plain-text fallback (required)
+---@field structured_content? any
+---@field csp? {script_src?: string[], connect_src?: string[], style_src?: string[], img_src?: string[]}
+---@field permissions? ("read_session"|"write_session"|"clipboard_read"|"clipboard_write"|"network")[]
+
+---@class LoomToolResult
+---@field content table[] Content blocks
+---@field is_error boolean
+---@field error? string
+---@field structured_output? any
+
+---@class LoomContext
+---@field workspace string
+---@field config_dir? string
+---@field config any Extension config value, or an empty table when unset
+---@field log fun(...: any): nil Writes `[extension] ...` to stderr
+---@field append_entry? fun(spec: LoomAppendEntrySpec): string Requires `session:write` and an EntrySink
+---@field read_entries fun(options?: {namespace?: string, after?: string}): table[] Requires `session:read` and an EntrySink
+---@field session {messages: fun(): table[]} Requires `session:read` and an EntrySink
+---@field request_input fun(spec: LoomRequestInputSpec): string Requires `turn:request` and an input sink; stamps source `extension:<id>`
+---@field show_ui fun(document: LoomUiDocument): LoomUiHandle Requires `ui:request` and a UI broker
+---@field update_ui fun(handle: LoomUiHandle, document: LoomUiDocument): nil
+---@field close_ui fun(handle: LoomUiHandle, reason?: string): nil
+---@field wait_ui fun(handle: LoomUiHandle): LoomUiResponse
+---@field request_ui fun(document: LoomUiDocument): LoomUiResponse
+---@field execute_tool fun(name: string, args?: table, options?: {parent?: string}): LoomToolResult Requires `tool:execute` and a nested tool executor
+---@field is_idle fun(): boolean Requires `session:control`
+---@field wait_for_idle fun(timeout_ms?: integer): boolean
+---@field abort fun(): boolean
+---@field compact fun(instructions?: string): boolean
+---@field fork fun(entry_id?: string): boolean
+---@field switch_session fun(session_id: string): boolean
+---@field navigate_tree fun(entry_id: string): boolean
+---@field reload fun(): boolean
+---@field shutdown fun(): boolean
+---@field job_status fun(job_id: string): LoomJobInfo|nil Requires `model:call`
+---@field list_jobs fun(): LoomJobInfo[]
+---@field scope? LoomScope Flattened scope fields also appear directly on ctx when scoped
+---@field session_id? string Flattened from scope
+---@field agent_id? string Flattened from scope
+---@field parent_session_id? string Flattened from scope
+---@field agent_kind? "main"|"subagent" Flattened from scope
+---@field model? string Flattened from scope
+---@field permission_mode? string Flattened from scope
+---@field plan_mode? boolean Flattened from scope
+---@field trigger? string Flattened from scope
+---@field background_work? LoomBackgroundWork Flattened from scope
+---@field tool_call_id? string Tool callbacks only
+---@field tool_name? string Tool callbacks only
+---@field is_cancelled? fun(): boolean Tool callbacks only
+---@field emit_update? fun(value: any): boolean Tool callbacks only; false when no progress receiver is attached
+
+---@alias LoomEventName
+---| "session_start"
+---| "session_shutdown"
+---| "agent_start"
+---| "agent_end"
+---| "agent_settled"
+---| "turn_start"
+---| "turn_end"
+---| "model_call_start"
+---| "model_call_end"
+---| "tool_call_start"
+---| "tool_call_end"
+---| "system_prompt"
+---| "system_prompt_assembled"
+---| "custom"
+---| "extension_input_result"
+---| "model_complete"
+---| "transform_input"
+---| "context"
+---| "transform_context"
+---| "convert_to_llm"
+---| "before_provider_request"
+---| "before_model_call"
+---| "after_provider_response"
+---| "after_model_call"
+---| "before_tool_call"
+---| "after_tool_call"
+---| "on_system_prompt"
+---| "request_context"
+---| "tool_loadout"
+---| "session_before_switch"
+---| "session_before_fork"
+---| "session_before_tree"
+
+---@class Loom
+---@field register_tool fun(spec: LoomToolSpec): nil Requires `tool:register`
+---@field register_command fun(spec: LoomCommandSpec): nil Requires `command:register`
+---@field register_provider fun(spec: LoomProviderSpec): nil Requires `provider:register`
+---@field register_middleware fun(spec: LoomMiddlewareSpec): nil Requires `middleware:register`
+---@field register_skill fun(spec: LoomSkillSpec): nil Requires `skill:register`
+---@field register_template fun(spec: LoomTemplateSpec): nil Requires `template:register`
+---@field register_subagent fun(spec: LoomSubagentSpec): nil Requires `subagent:register`
+---@field on fun(event: LoomEventName, callback: fun(event: table, ctx: LoomContext): any): nil Transform events require `hook:register`; notifications require `event:subscribe`
+---@field append_entry fun(spec: LoomAppendEntrySpec): string
+---@field set_state fun(spec: LoomSetStateSpec): string Requires `state:write` and an EntrySink
+---@field model {complete: fun(spec: LoomModelCompleteSpec): string} Requires `model:call` and a model job sink
+---@field jobs {submit: fun(spec: LoomModelCompleteSpec): string, status: fun(job_id: string): LoomJobInfo|nil, list: fun(): LoomJobInfo[], cancel: fun(job_id: string): boolean}
+---@field bus {subscribe: fun(topic: string, callback: fun(event: table, ctx: LoomContext): nil): nil, publish: fun(topic: string, payload: any): boolean} Requires `event:subscribe` / `event:publish`; topics need >= 2 `/` segments
+---@field ephemeral {set: fun(key: string, value: any): boolean, get: fun(key: string): any, delete: fun(key: string): boolean, clear: fun(): boolean} Generation-scoped, cleared on reload
+---@field cache {set: fun(key: string, value: any): boolean, get: fun(key: string): any, delete: fun(key: string): boolean, list: fun(): string[]} Requires `cache:write` / `cache:read`
+---@field ui {descriptor: fun(spec: LoomUiDescriptorSpec): boolean, remove_descriptor: fun(id: string): boolean, render_descriptor: fun(spec: LoomUiRenderDescriptorSpec): boolean, remove_render_descriptor: fun(kind: string, custom_type: string): boolean, clear_descriptors: fun(): boolean, declare_resource: fun(spec: LoomUiResourceSpec): boolean, withdraw_resource: fun(uri: string): boolean} Requires `ui:request` (or `ui:resource` for resources)
+
+---@type Loom
+loom = {}
+
+function loom.register_tool(spec) end
+function loom.register_command(spec) end
+function loom.register_provider(spec) end
+function loom.register_middleware(spec) end
+function loom.register_skill(spec) end
+function loom.register_template(spec) end
+function loom.register_subagent(spec) end
+function loom.on(event, callback) end
+function loom.append_entry(spec) end
+function loom.set_state(spec) end
+
+loom.model = {}
+function loom.model.complete(spec) end
+
+loom.jobs = {}
+function loom.jobs.submit(spec) end
+function loom.jobs.status(job_id) end
+function loom.jobs.list() end
+function loom.jobs.cancel(job_id) end
+
+loom.bus = {}
+function loom.bus.subscribe(topic, callback) end
+function loom.bus.publish(topic, payload) end
+
+loom.ephemeral = {}
+function loom.ephemeral.set(key, value) end
+function loom.ephemeral.get(key) end
+function loom.ephemeral.delete(key) end
+function loom.ephemeral.clear() end
+
+loom.cache = {}
+function loom.cache.set(key, value) end
+function loom.cache.get(key) end
+function loom.cache.delete(key) end
+function loom.cache.list() end
+
+loom.ui = {}
+function loom.ui.descriptor(spec) end
+function loom.ui.remove_descriptor(id) end
+function loom.ui.render_descriptor(spec) end
+function loom.ui.remove_render_descriptor(kind, custom_type) end
+function loom.ui.clear_descriptors() end
+function loom.ui.declare_resource(spec) end
+function loom.ui.withdraw_resource(uri) end
+
+-- Context methods and fields documented on LoomContext above. Callback contexts
+-- are host tables passed to tools, commands, hooks, middleware, providers, and
+-- lifecycle handlers; they are not global values:
+--   ctx.workspace, ctx.config_dir, ctx.config, ctx.log(...)
+--   ctx.append_entry(spec), ctx.read_entries(options), ctx.session.messages()
+--   ctx.request_input(spec)
+--   ctx.show_ui(document), ctx.update_ui(handle, document),
+--   ctx.close_ui(handle, reason), ctx.wait_ui(handle), ctx.request_ui(document)
+--   ctx.execute_tool(name, args, options)
+--   ctx.scope and flattened scope fields: session_id, agent_id,
+--   parent_session_id, agent_kind, model, permission_mode, plan_mode, trigger,
+--   background_work
+--   ctx.is_idle(), ctx.wait_for_idle(timeout_ms), ctx.abort(),
+--   ctx.compact(instructions), ctx.fork(entry_id),
+--   ctx.switch_session(session_id), ctx.navigate_tree(entry_id), ctx.reload(),
+--   ctx.shutdown(), ctx.job_status(job_id), ctx.list_jobs()
+--   tool callbacks also receive tool_call_id, tool_name, is_cancelled(),
+--   emit_update(value)

@@ -11,6 +11,9 @@ typed client over any async stream; the reference host is
 `SessionEvent` gained fields in place, and clients feature-detect methods
 through `initialize` `capabilities.methods`.
 
+The generated JSON Schema for the wire contracts is [docs/protocol/schema.json](protocol/schema.json),
+documented in [Protocol schema](protocol-schema.md).
+
 In app-server mode stdout carries protocol frames only; diagnostics go to
 stderr. A malformed request is answered with a JSON-RPC error response, while
 anything that goes wrong *during a turn* (model failure, tool failure, retry,
