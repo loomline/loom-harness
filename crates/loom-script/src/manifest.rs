@@ -7,7 +7,8 @@
 //! checks, and fail-closed capability checks. Invalid entries and unsatisfied
 //! requirements become load errors instead of failing the whole load.
 
-use std::collections::{BTreeMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use loom_ext::{
@@ -455,6 +456,8 @@ fn loose_script(
         skills: Vec::new(),
         prompts: Vec::new(),
         config_schema: None,
+        depends_on: Vec::new(),
+        order: None,
     };
     manifest
         .validate()
@@ -561,7 +564,191 @@ pub(crate) fn discover(
             Err(error) => plan.push(LoadPlanItem::Error(error)),
         }
     }
-    plan
+    apply_dependency_order(plan)
+}
+
+struct OrderNode {
+    planned: PlannedExtension,
+    seq: usize,
+    order: i64,
+}
+
+/// Applies manifest `depends_on` and `order` metadata to a discovery plan while
+/// keeping the existing sequence as the tie-breaker for extensions with equal
+/// priority. Plans with no dependency or order metadata are returned untouched
+/// so precedence between loose scripts, packages, and explicit package dirs is
+/// preserved. Missing dependencies, ambiguous dependency names, and cycles fail
+/// closed by converting the affected extensions into load errors.
+fn apply_dependency_order(plan: Vec<LoadPlanItem>) -> Vec<LoadPlanItem> {
+    let has_metadata = plan.iter().any(|item| match item {
+        LoadPlanItem::Extension(planned) => {
+            !planned.manifest.depends_on.is_empty() || planned.manifest.order.is_some()
+        }
+        LoadPlanItem::Error(_) => false,
+    });
+    if !has_metadata {
+        return plan;
+    }
+
+    let mut errors = Vec::new();
+    let mut nodes: Vec<OrderNode> = Vec::new();
+    for item in plan {
+        match item {
+            LoadPlanItem::Error(error) => errors.push(LoadPlanItem::Error(error)),
+            LoadPlanItem::Extension(planned) => {
+                let order = planned.manifest.order.unwrap_or(0);
+                let seq = nodes.len();
+                nodes.push(OrderNode {
+                    planned,
+                    seq,
+                    order,
+                });
+            }
+        }
+    }
+
+    let mut name_map: HashMap<String, Vec<usize>> = HashMap::new();
+    for (index, node) in nodes.iter().enumerate() {
+        name_map
+            .entry(node.planned.manifest.name.clone())
+            .or_default()
+            .push(index);
+    }
+
+    let mut invalid: Vec<Option<ExtensionError>> = vec![None; nodes.len()];
+    for (index, node) in nodes.iter().enumerate() {
+        for dep in &node.planned.manifest.depends_on {
+            match name_map.get(dep).map(Vec::as_slice) {
+                None => {
+                    invalid[index] = Some(manifest_error(
+                        node.planned.config_source(),
+                        format!(
+                            "extension `{}` has missing dependency `{dep}`",
+                            node.planned.manifest.name
+                        ),
+                    ));
+                }
+                Some([_]) => {}
+                Some(many) => {
+                    invalid[index] = Some(manifest_error(
+                        node.planned.config_source(),
+                        format!(
+                            "extension `{}` has ambiguous dependency `{dep}`: {} extensions share that name",
+                            node.planned.manifest.name,
+                            many.len()
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    // Dependents of invalid or already-excluded extensions fail closed too.
+    loop {
+        let mut changed = false;
+        for index in 0..nodes.len() {
+            if invalid[index].is_some() {
+                continue;
+            }
+            for dep in &nodes[index].planned.manifest.depends_on {
+                let Some(targets) = name_map.get(dep) else {
+                    continue;
+                };
+                if targets.len() == 1 && invalid[targets[0]].is_some() {
+                    let node = &nodes[index];
+                    invalid[index] = Some(manifest_error(
+                        node.planned.config_source(),
+                        format!(
+                            "extension `{}` has missing dependency `{dep}`: dependency failed to load",
+                            node.planned.manifest.name
+                        ),
+                    ));
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut indegree = vec![0usize; nodes.len()];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    for index in 0..nodes.len() {
+        if invalid[index].is_some() {
+            continue;
+        }
+        let mut edges: Vec<usize> = Vec::new();
+        for dep in &nodes[index].planned.manifest.depends_on {
+            let Some(target) = name_map
+                .get(dep)
+                .and_then(|indices| indices.first().copied())
+            else {
+                continue;
+            };
+            if edges.contains(&target) {
+                continue;
+            }
+            edges.push(target);
+            indegree[index] += 1;
+            dependents[target].push(index);
+        }
+    }
+
+    let mut ready: BinaryHeap<Reverse<(i64, usize, usize)>> = BinaryHeap::new();
+    for index in 0..nodes.len() {
+        if invalid[index].is_none() && indegree[index] == 0 {
+            ready.push(Reverse((nodes[index].order, nodes[index].seq, index)));
+        }
+    }
+    let mut ordered = Vec::new();
+    while let Some(Reverse((_, _, index))) = ready.pop() {
+        ordered.push(index);
+        for &dependent in &dependents[index] {
+            if invalid[dependent].is_some() {
+                continue;
+            }
+            indegree[dependent] -= 1;
+            if indegree[dependent] == 0 {
+                ready.push(Reverse((
+                    nodes[dependent].order,
+                    nodes[dependent].seq,
+                    dependent,
+                )));
+            }
+        }
+    }
+
+    let mut in_order = vec![false; nodes.len()];
+    for &index in &ordered {
+        in_order[index] = true;
+    }
+    for index in 0..nodes.len() {
+        if invalid[index].is_some() || in_order[index] {
+            continue;
+        }
+        let node = &nodes[index];
+        invalid[index] = Some(manifest_error(
+            node.planned.config_source(),
+            format!(
+                "extension `{}` has a dependency cycle",
+                node.planned.manifest.name
+            ),
+        ));
+    }
+
+    for error in invalid.into_iter().flatten() {
+        errors.push(LoadPlanItem::Error(error));
+    }
+    let mut slots: Vec<Option<PlannedExtension>> =
+        nodes.into_iter().map(|node| Some(node.planned)).collect();
+    for index in ordered {
+        if let Some(planned) = slots[index].take() {
+            errors.push(LoadPlanItem::Extension(planned));
+        }
+    }
+    errors
 }
 
 fn collect_fingerprint_files(dir: &Path, out: &mut Vec<PathBuf>, visited: &mut HashSet<PathBuf>) {

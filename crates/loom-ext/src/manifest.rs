@@ -5,6 +5,7 @@
 //! newer host still parse on an older one, while malformed types, missing
 //! required fields, and invalid values are errors.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::panic::AssertUnwindSafe;
 
@@ -41,6 +42,10 @@ pub struct ExtensionManifest {
     pub prompts: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_schema: Option<String>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<i64>,
 }
 
 fn default_entry() -> String {
@@ -62,6 +67,9 @@ struct RawManifest {
     #[serde(default)]
     prompts: Vec<String>,
     config_schema: Option<String>,
+    #[serde(default)]
+    depends_on: Vec<String>,
+    order: Option<i64>,
 }
 
 fn manifest_error(message: impl Into<String>) -> LoomError {
@@ -89,6 +97,8 @@ pub fn parse_manifest_toml(source: &str) -> Result<ExtensionManifest, LoomError>
         skills: raw.skills,
         prompts: raw.prompts,
         config_schema: raw.config_schema,
+        depends_on: raw.depends_on,
+        order: raw.order,
     };
     manifest.validate()?;
     Ok(manifest)
@@ -111,6 +121,20 @@ impl ExtensionManifest {
         validate_relative_path("entry", &self.entry)?;
         CapabilitySet::from_tokens(self.requires.iter().map(String::as_str))
             .map_err(|error| manifest_error(format!("field `requires`: {}", error.message)))?;
+        let mut seen_dependencies = HashSet::new();
+        for dependency in &self.depends_on {
+            validate_identifier("depends_on", dependency)?;
+            if dependency == &self.name {
+                return Err(manifest_error(format!(
+                    "field `depends_on` must not contain the extension's own name `{dependency}`"
+                )));
+            }
+            if !seen_dependencies.insert(dependency.as_str()) {
+                return Err(manifest_error(format!(
+                    "field `depends_on` contains duplicate extension name `{dependency}`"
+                )));
+            }
+        }
         if let Some(sha256) = &self.sha256 {
             validate_sha256(sha256)?;
         }
@@ -150,18 +174,110 @@ impl ExtensionManifest {
 }
 
 fn validate_name(name: &str) -> Result<(), LoomError> {
-    if name.is_empty() {
-        return Err(manifest_error("field `name` must not be empty"));
+    validate_identifier("name", name)
+}
+
+fn validate_identifier(field: &str, value: &str) -> Result<(), LoomError> {
+    if value.is_empty() {
+        return Err(manifest_error(format!("field `{field}` must not be empty")));
     }
-    if !name
+    if !value
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
         return Err(manifest_error(format!(
-            "field `name` `{name}` contains unsupported characters; allowed characters are ASCII letters, digits, `-`, and `_`"
+            "field `{field}` `{value}` contains unsupported characters; allowed characters are ASCII letters, digits, `-`, and `_`"
         )));
     }
     Ok(())
+}
+
+/// Orders extensions so every `depends_on` target appears before its
+/// dependents. Independent extensions are chosen by `(order.unwrap_or(0),
+/// manifest name)` for deterministic output; ids are returned as given.
+/// Missing dependencies and cycles fail closed with a config error.
+pub fn topological_extension_order(
+    manifests: &[(String, ExtensionManifest)],
+) -> Result<Vec<String>, LoomError> {
+    let count = manifests.len();
+    let mut by_name: HashMap<&str, usize> = HashMap::new();
+    let mut by_id: HashMap<&str, usize> = HashMap::new();
+    for (index, (id, manifest)) in manifests.iter().enumerate() {
+        manifest.validate()?;
+        if by_name.insert(manifest.name.as_str(), index).is_some() {
+            return Err(LoomError::config(format!(
+                "duplicate extension name `{}` in dependency ordering",
+                manifest.name
+            )));
+        }
+        if by_id.insert(id.as_str(), index).is_some() {
+            return Err(LoomError::config(format!(
+                "duplicate extension id `{id}` in dependency ordering"
+            )));
+        }
+    }
+    let mut indegree = vec![0usize; count];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); count];
+    for (index, (id, manifest)) in manifests.iter().enumerate() {
+        let mut seen = HashSet::new();
+        for dependency in &manifest.depends_on {
+            let target = by_name
+                .get(dependency.as_str())
+                .or_else(|| by_id.get(dependency.as_str()))
+                .copied()
+                .ok_or_else(|| {
+                    LoomError::config(format!(
+                        "extension `{id}` has missing dependency `{dependency}`"
+                    ))
+                })?;
+            if target == index {
+                return Err(LoomError::config(format!(
+                    "extension `{id}` has a dependency cycle: depends on itself"
+                )));
+            }
+            if seen.insert(target) {
+                indegree[index] += 1;
+                dependents[target].push(index);
+            }
+        }
+    }
+    let sort_key = |index: usize| {
+        let (id, manifest) = &manifests[index];
+        (
+            manifest.order.unwrap_or(0),
+            manifest.name.clone(),
+            id.clone(),
+        )
+    };
+    let mut ready: Vec<usize> = (0..count).filter(|index| indegree[*index] == 0).collect();
+    let mut order = Vec::with_capacity(count);
+    while !ready.is_empty() {
+        let best = ready
+            .iter()
+            .enumerate()
+            .min_by(|(_, left), (_, right)| sort_key(**left).cmp(&sort_key(**right)))
+            .map(|(position, _)| position)
+            .expect("ready list is non-empty");
+        let current = ready.swap_remove(best);
+        order.push(manifests[current].0.clone());
+        for &dependent in &dependents[current] {
+            indegree[dependent] -= 1;
+            if indegree[dependent] == 0 {
+                ready.push(dependent);
+            }
+        }
+    }
+    if order.len() != count {
+        let remaining: Vec<String> = (0..count)
+            .filter(|index| indegree[*index] > 0)
+            .map(|index| manifests[index].0.clone())
+            .collect();
+        return Err(LoomError::config(format!(
+            "extension dependency cycle detected involving: {}",
+            remaining.join(", ")
+        )));
+    }
+    Ok(order)
 }
 
 fn validate_version(version: &str) -> Result<(), LoomError> {

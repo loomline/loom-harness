@@ -134,8 +134,20 @@ impl SessionBackend for CodingSessionBackend {
     }
 
     async fn notify_settled(&mut self, reason: Option<AgentEndReason>, error: Option<LoomError>) {
+        if let Err(control) = self.session.process_extension_control_requests().await {
+            tracing::warn!(
+                error = %control,
+                "extension session control request failed before settled dispatch"
+            );
+        }
         let trigger = self.session.extension_runtime().last_trigger();
         let _ = self.session.dispatch_settled(&trigger, reason, error).await;
+        if let Err(control) = self.session.process_extension_control_requests().await {
+            tracing::warn!(
+                error = %control,
+                "extension session control request failed after settled dispatch"
+            );
+        }
     }
 
     fn steering_handle(&self) -> Box<dyn SteerSink> {

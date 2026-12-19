@@ -1,6 +1,7 @@
 //! Unit tests for the shared extension runtime, admission, jobs, and sinks.
 
 mod admission;
+mod control;
 mod jobs;
 mod sink;
 
@@ -41,6 +42,8 @@ fn manifest(name: &str, requires: &[&str]) -> ExtensionManifest {
         skills: Vec::new(),
         prompts: Vec::new(),
         config_schema: None,
+        depends_on: Vec::new(),
+        order: None,
     }
 }
 

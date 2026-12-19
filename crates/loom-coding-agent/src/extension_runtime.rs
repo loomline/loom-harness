@@ -1,12 +1,14 @@
 //! Shared extension runtime state: input admission, state updates, wake
 //! queueing, auxiliary model jobs, and execution scope helpers.
 
+mod control;
 mod extension_jobs;
 mod guard;
 mod sinks;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use control::SessionControlRequest;
 pub(crate) use guard::{TurnActiveGuard, spawn_detached};
 
 use std::collections::{HashMap, VecDeque};
@@ -128,6 +130,8 @@ struct RuntimeInner {
     emitter: Mutex<Option<EventEmitter>>,
     state: Mutex<RuntimeState>,
     pending_requests: Mutex<VecDeque<PendingRequest>>,
+    session_control_requests: Mutex<VecDeque<SessionControlRequest>>,
+    active_cancel: Mutex<Option<CancellationToken>>,
     state_updates: Mutex<Vec<StateUpdate>>,
     local_user_pending: Arc<AtomicBool>,
     shared_user_pending: Mutex<Option<Arc<AtomicBool>>>,
@@ -248,6 +252,8 @@ impl ExtensionRuntime {
                 emitter: Mutex::new(None),
                 state: Mutex::new(RuntimeState::new()),
                 pending_requests: Mutex::new(VecDeque::new()),
+                session_control_requests: Mutex::new(VecDeque::new()),
+                active_cancel: Mutex::new(None),
                 state_updates: Mutex::new(Vec::new()),
                 local_user_pending: Arc::new(AtomicBool::new(false)),
                 shared_user_pending: Mutex::new(None),
@@ -452,6 +458,7 @@ impl ExtensionRuntime {
     }
 
     pub(crate) fn finish_turn(&self, interrupted: bool) {
+        let _ = lock(&self.inner.active_cancel).take();
         let mut state = lock(&self.inner.state);
         state.turn_active = false;
         state.steerable = false;
@@ -470,6 +477,7 @@ impl ExtensionRuntime {
 
     pub(crate) fn begin_turn_guard(&self, cancel: CancellationToken) -> TurnActiveGuard {
         self.begin_turn();
+        self.set_active_cancel(Some(cancel.clone()));
         TurnActiveGuard::new(self.clone(), cancel)
     }
 
@@ -495,6 +503,7 @@ impl ExtensionRuntime {
         state.taken_wakes.clear();
         state.steered_messages.clear();
         drop(state);
+        let _ = lock(&self.inner.active_cancel).take();
         lock(&self.inner.pending_requests).clear();
         lock(&self.inner.state_updates).clear();
         self.inner.local_user_pending.store(false, Ordering::SeqCst);

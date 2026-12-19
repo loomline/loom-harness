@@ -10,12 +10,14 @@ use loom_ext::{
 };
 
 use crate::actor::{ActorHandle, spawn_actor};
+use crate::bus::LuaBusHandler;
 use crate::command::LuaCommand;
 use crate::hook::{HookRegistration, LuaEventHandler, LuaHook};
 use crate::manifest::{LoadPlanItem, PlannedExtension};
 use crate::middleware::LuaMiddleware;
 use crate::provider::LuaProvider;
 use crate::registrations::{MiddlewareRegistration, RegistrationDescriptor, ToolRegistration};
+use crate::session_mutation::LuaSessionMutationHandler;
 use crate::set::ScopedExtensionSource;
 use crate::settled::LuaSettledHandler;
 use crate::tool::LuaTool;
@@ -342,6 +344,40 @@ pub(crate) fn build_generation(
                         }
                         RegistrationDescriptor::Subagent { definition } => {
                             if let Err(error) = api.register_subagent(definition) {
+                                registration_errors.push(ExtensionError {
+                                    source: source.clone(),
+                                    message: error.message,
+                                });
+                            }
+                        }
+                        RegistrationDescriptor::SessionMutation {
+                            hook,
+                            event_name,
+                            callback_key,
+                        } => {
+                            let handler = Arc::new(LuaSessionMutationHandler {
+                                actor: actor_ref.clone(),
+                                hook,
+                                event_name: event_name.clone(),
+                                callback_key,
+                            });
+                            if let Err(error) = api.on_session_mutation(handler) {
+                                registration_errors.push(ExtensionError {
+                                    source: source.clone(),
+                                    message: error.message,
+                                });
+                            }
+                        }
+                        RegistrationDescriptor::Bus {
+                            topic,
+                            callback_key,
+                        } => {
+                            let handler = Arc::new(LuaBusHandler {
+                                actor: actor_ref.clone(),
+                                topic: topic.clone(),
+                                callback_key,
+                            });
+                            if let Err(error) = api.subscribe_bus(topic, handler) {
                                 registration_errors.push(ExtensionError {
                                     source: source.clone(),
                                     message: error.message,

@@ -10,12 +10,14 @@ use loom_subagent::SubagentDefinition;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::bus::{BusHandler, validate_bus_topic};
 use crate::capability::{
     COMMAND_REGISTER, CapabilityGrant, EVENT_SUBSCRIBE, HOOK_REGISTER, MIDDLEWARE_REGISTER,
     PROVIDER_REGISTER, SKILL_REGISTER, SUBAGENT_REGISTER, TEMPLATE_REGISTER, TOOL_REGISTER,
 };
 use crate::context::{CommandContext, ExtensionContext};
 use crate::event::{EventHandler, EventKind, Generation, SessionShutdownReason};
+use crate::lifecycle::SessionMutationHandler;
 use crate::registry::ExtensionRegistry;
 use crate::settled::SettledHandler;
 
@@ -265,6 +267,33 @@ impl<'a> ExtensionApi<'a> {
     ) -> Result<RegistrationHandle, LoomError> {
         self.authorize(EVENT_SUBSCRIBE)?;
         Ok(self.registry.add_settled_handler(&self.context, handler))
+    }
+
+    /// Registers a session mutation hook consulted before switch, fork, and
+    /// tree mutations. Requires `hook:register` and an active generation.
+    pub fn on_session_mutation(
+        &mut self,
+        handler: Arc<dyn SessionMutationHandler>,
+    ) -> Result<RegistrationHandle, LoomError> {
+        self.authorize(HOOK_REGISTER)?;
+        Ok(self
+            .registry
+            .add_session_mutation_handler(&self.context, handler))
+    }
+
+    /// Subscribes to one exact bus topic. Requires `event:subscribe`, a valid
+    /// `namespace/name` topic, and an active generation.
+    pub fn subscribe_bus(
+        &mut self,
+        topic: impl Into<String>,
+        handler: Arc<dyn BusHandler>,
+    ) -> Result<RegistrationHandle, LoomError> {
+        self.authorize(EVENT_SUBSCRIBE)?;
+        let topic = topic.into();
+        validate_bus_topic(&topic)?;
+        Ok(self
+            .registry
+            .add_bus_subscription(&self.context, topic, handler))
     }
 
     pub fn register_hook(&mut self, hook: Arc<dyn Hook>) -> Result<RegistrationHandle, LoomError> {

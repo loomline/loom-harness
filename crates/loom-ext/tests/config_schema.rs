@@ -46,6 +46,8 @@ config_schema = "config.schema.json"
         skills: Vec::new(),
         prompts: Vec::new(),
         config_schema: Some("/absolute.json".to_string()),
+        depends_on: Vec::new(),
+        order: None,
     };
     assert_eq!(manifest.validate().unwrap_err().kind, ErrorKind::Config);
     manifest.config_schema = Some("config.schema.json".to_string());

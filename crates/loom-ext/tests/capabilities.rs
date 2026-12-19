@@ -1,9 +1,9 @@
 use loom_core::ErrorKind;
 use loom_ext::{
-    COMMAND_REGISTER, CapabilityGrant, CapabilitySet, EVENT_SUBSCRIBE, HOOK_REGISTER,
-    HostCapabilities, MIDDLEWARE_REGISTER, PROVIDER_REGISTER, RESOURCE_REGISTER, SESSION_WRITE,
-    SKILL_REGISTER, STANDARD_CAPABILITIES, SUBAGENT_REGISTER, TEMPLATE_REGISTER, TOOL_REGISTER,
-    UI_REQUEST, validate_capability_token,
+    CACHE_READ, CACHE_WRITE, COMMAND_REGISTER, CapabilityGrant, CapabilitySet, EVENT_PUBLISH,
+    EVENT_SUBSCRIBE, HOOK_REGISTER, HostCapabilities, MIDDLEWARE_REGISTER, PROVIDER_REGISTER,
+    RESOURCE_REGISTER, SESSION_CONTROL, SESSION_WRITE, SKILL_REGISTER, STANDARD_CAPABILITIES,
+    SUBAGENT_REGISTER, TEMPLATE_REGISTER, TOOL_REGISTER, UI_REQUEST, validate_capability_token,
 };
 
 mod support;
@@ -86,9 +86,17 @@ fn host_capabilities_standard_tokens_are_supported() {
         TEMPLATE_REGISTER,
         SUBAGENT_REGISTER,
         UI_REQUEST,
+        SESSION_CONTROL,
+        CACHE_READ,
+        CACHE_WRITE,
+        EVENT_PUBLISH,
     ] {
         assert!(STANDARD_CAPABILITIES.contains(&token));
     }
+    assert_eq!(SESSION_CONTROL, "session:control");
+    assert_eq!(CACHE_READ, "cache:read");
+    assert_eq!(CACHE_WRITE, "cache:write");
+    assert_eq!(EVENT_PUBLISH, "event:publish");
     assert!(!host.supports("feature:missing"));
     assert!(!host.supports("malformed"));
     assert!(!host.supports(""));

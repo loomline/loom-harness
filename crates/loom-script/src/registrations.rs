@@ -12,6 +12,25 @@ use loom_ext::EventKind;
 use loom_subagent::SubagentDefinition;
 use serde_json::Value as JsonValue;
 
+/// Session mutation events that may be vetoed by registered hooks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionMutationHook {
+    Switch,
+    Fork,
+    Tree,
+}
+
+impl SessionMutationHook {
+    pub(crate) fn matches(self, mutation: &loom_ext::SessionMutation) -> bool {
+        matches!(
+            (self, mutation),
+            (Self::Switch, loom_ext::SessionMutation::Switch { .. })
+                | (Self::Fork, loom_ext::SessionMutation::Fork { .. })
+                | (Self::Tree, loom_ext::SessionMutation::Tree { .. })
+        )
+    }
+}
+
 /// Callback points intercepted by [`loom_core::Hook`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HookEvent {
@@ -24,6 +43,7 @@ pub(crate) enum HookEvent {
     AfterToolCall,
     OnSystemPrompt,
     RequestContext,
+    SessionMutation(SessionMutationHook),
     /// Notification/lifecycle event delivered through `loom_ext` handlers.
     Notification(EventKind),
 }
@@ -41,6 +61,9 @@ impl HookEvent {
             "after_tool_call" => Self::AfterToolCall,
             "on_system_prompt" => Self::OnSystemPrompt,
             "request_context" => Self::RequestContext,
+            "session_before_switch" => Self::SessionMutation(SessionMutationHook::Switch),
+            "session_before_fork" => Self::SessionMutation(SessionMutationHook::Fork),
+            "session_before_tree" => Self::SessionMutation(SessionMutationHook::Tree),
             "system_prompt_assembled" => Self::Notification(EventKind::SystemPrompt),
             other => Self::Notification(EventKind::parse(other)?),
         };
@@ -131,6 +154,15 @@ pub(crate) enum RegistrationDescriptor {
     },
     Subagent {
         definition: SubagentDefinition,
+    },
+    SessionMutation {
+        hook: SessionMutationHook,
+        event_name: String,
+        callback_key: String,
+    },
+    Bus {
+        topic: String,
+        callback_key: String,
     },
 }
 

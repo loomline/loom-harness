@@ -299,6 +299,8 @@ fn builtin_manifest(name: &str, capabilities: &[&str]) -> ExtensionManifest {
         skills: Vec::new(),
         prompts: Vec::new(),
         config_schema: None,
+        depends_on: Vec::new(),
+        order: None,
     }
 }
 

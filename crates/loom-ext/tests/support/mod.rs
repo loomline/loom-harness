@@ -26,6 +26,8 @@ pub fn manifest_with_requires(name: &str, requires: &[&str]) -> ExtensionManifes
         skills: Vec::new(),
         prompts: Vec::new(),
         config_schema: None,
+        depends_on: Vec::new(),
+        order: None,
     }
 }
 

@@ -8,6 +8,7 @@ pub mod compaction;
 pub mod config;
 pub mod context_files;
 pub mod cost;
+mod extension_ecosystem;
 mod extension_runtime;
 mod extension_ui;
 pub mod extensions;

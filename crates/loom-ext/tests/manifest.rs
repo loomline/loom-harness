@@ -280,6 +280,8 @@ fn check_api_version_defaults_and_failures() {
         skills: Vec::new(),
         prompts: Vec::new(),
         config_schema: None,
+        depends_on: Vec::new(),
+        order: None,
     };
     manifest.check_api_version(EXTENSION_API_VERSION).unwrap();
     let error = manifest

@@ -318,6 +318,7 @@ fn capability_checks_fail_closed_before_writing() {
                 system: None,
                 messages: vec![Message::user("hi")],
                 max_tokens: None,
+                idempotency_key: None,
             })
             .unwrap_err(),
             "model:call",

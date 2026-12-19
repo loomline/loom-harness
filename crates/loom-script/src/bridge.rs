@@ -259,11 +259,25 @@ pub(crate) fn parse_model_complete_json(value: JsonValue) -> Result<ModelComplet
             Some(tokens as u32)
         }
     };
+    let idempotency_key = match map.get("idempotency_key") {
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::String(key)) if !key.is_empty() => Some(key.clone()),
+        Some(JsonValue::String(_)) => {
+            return Err("invalid `idempotency_key`: expected non-empty string".to_string());
+        }
+        Some(other) => {
+            return Err(format!(
+                "invalid `idempotency_key`: expected string, got {}",
+                json_type_name(other)
+            ));
+        }
+    };
     Ok(ModelCompleteRequest {
         purpose,
         system,
         messages,
         max_tokens,
+        idempotency_key,
     })
 }
 

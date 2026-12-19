@@ -18,9 +18,9 @@ use std::time::{Duration, SystemTime};
 
 use loom_core::LoomError;
 use loom_ext::{
-    EntrySink, ExecutionScope, ExtensionEvent, ExtensionHost as LoomExtensionHost,
-    ExtensionSnapshot, ExtensionUiBroker, HostCapabilities, ModelJobSink, RuntimeInputSink,
-    SessionShutdownReason, SessionStartReason,
+    BusSink, CacheSink, EntrySink, ExecutionScope, ExtensionEvent,
+    ExtensionHost as LoomExtensionHost, ExtensionSnapshot, ExtensionUiBroker, HostCapabilities,
+    ModelJobSink, RuntimeInputSink, SessionControlSink, SessionShutdownReason, SessionStartReason,
 };
 use serde_json::Value as JsonValue;
 
@@ -120,6 +120,12 @@ pub struct ExtensionOptions {
     pub input_sink: Option<Arc<dyn RuntimeInputSink>>,
     /// Host sink for extension auxiliary model completion jobs.
     pub model_job_sink: Option<Arc<dyn ModelJobSink>>,
+    /// Host sink for guarded session control operations.
+    pub session_control_sink: Option<Arc<dyn SessionControlSink>>,
+    /// Host sink for published inter-extension bus events.
+    pub bus_sink: Option<Arc<dyn BusSink>>,
+    /// Host sink for the persistent extension package cache.
+    pub cache_sink: Option<Arc<dyn CacheSink>>,
     /// Execution scope attached to generation contexts and lifecycle events.
     pub scope: Option<ExecutionScope>,
     /// Session id carried by lifecycle events.
@@ -139,6 +145,9 @@ impl Default for ExtensionOptions {
             extension_configs: BTreeMap::new(),
             input_sink: None,
             model_job_sink: None,
+            session_control_sink: None,
+            bus_sink: None,
+            cache_sink: None,
             scope: None,
             session_id: None,
         }
@@ -196,6 +205,21 @@ impl ExtensionOptions {
 
     pub fn with_model_job_sink(mut self, sink: Arc<dyn ModelJobSink>) -> Self {
         self.model_job_sink = Some(sink);
+        self
+    }
+
+    pub fn with_session_control_sink(mut self, sink: Arc<dyn SessionControlSink>) -> Self {
+        self.session_control_sink = Some(sink);
+        self
+    }
+
+    pub fn with_bus_sink(mut self, sink: Arc<dyn BusSink>) -> Self {
+        self.bus_sink = Some(sink);
+        self
+    }
+
+    pub fn with_cache_sink(mut self, sink: Arc<dyn CacheSink>) -> Self {
+        self.cache_sink = Some(sink);
         self
     }
 
@@ -377,6 +401,15 @@ impl ExtensionHost {
         if let Some(sink) = &options.model_job_sink {
             loom_host = loom_host.with_model_job_sink(Arc::clone(sink));
         }
+        if let Some(sink) = &options.session_control_sink {
+            loom_host = loom_host.with_session_control_sink(Arc::clone(sink));
+        }
+        if let Some(sink) = &options.bus_sink {
+            loom_host = loom_host.with_bus_sink(Arc::clone(sink));
+        }
+        if let Some(sink) = &options.cache_sink {
+            loom_host = loom_host.with_cache_sink(Arc::clone(sink));
+        }
         loom_host =
             loom_host.with_extension_configs(cleaned_extension_configs(&options.extension_configs));
         let workspace_trusted = options.workspace_trusted;
@@ -470,6 +503,15 @@ impl ExtensionHost {
             .clone()
             .or_else(|| state.scope.as_ref().map(|scope| scope.session_id.clone()));
         (session_id, state.scope.clone())
+    }
+
+    /// Clears all generation-scoped ephemeral extension state.
+    pub fn clear_ephemeral(&self) {
+        self.loom_host
+            .ephemeral_store()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
     }
 
     /// Dispatches `session_start` lifecycle events to the current generation.

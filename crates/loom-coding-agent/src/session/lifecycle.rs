@@ -158,6 +158,20 @@ impl CodingSession {
         // turn cap before the command runs.
         self.extension_runtime.note_user_prompt();
         self.reload_extensions();
+        let result = self.execute_extension_command(name, args).await;
+        if let Ok(Some(_)) = &result
+            && self.mcp_dirty.swap(false, Ordering::SeqCst)
+        {
+            let _ = self.rebuild_current();
+        }
+        self.process_controls_keep_result(result).await
+    }
+
+    async fn execute_extension_command(
+        &mut self,
+        name: &str,
+        args: &str,
+    ) -> Result<Option<String>, LoomError> {
         #[cfg(feature = "scripting")]
         let main_scope = self.main_scope();
         #[cfg(feature = "scripting")]
@@ -174,16 +188,12 @@ impl CodingSession {
             let _ = (name, args);
             None
         };
-        let output = if lua_output.is_some() {
-            lua_output
+        if lua_output.is_some() {
+            Ok(lua_output)
         } else {
             let snapshot = self.builtins.snapshot().clone();
-            snapshot.run_command(name, args).await?
-        };
-        if output.is_some() && self.mcp_dirty.swap(false, Ordering::SeqCst) {
-            let _ = self.rebuild_current();
+            snapshot.run_command(name, args).await
         }
-        Ok(output)
     }
 
     /// Protocol command listing for extension commands, skills, and templates.
@@ -202,6 +212,11 @@ impl CodingSession {
         // Refresh extensions and bundled package resources before resolving any
         // command so script edits and installed package changes take effect.
         self.reload_extensions();
+        let result = self.resolve_command(name, args).await;
+        self.process_controls_keep_result(result).await
+    }
+
+    async fn resolve_command(&mut self, name: &str, args: &str) -> Result<String, LoomError> {
         if let Some(output) = self.run_extension_command(name, args).await? {
             return Ok(output);
         }
@@ -278,7 +293,7 @@ impl CodingSession {
     /// then rebuild merged tools, hooks, middlewares, toolkit, and agent.
     /// Validation of the subagent context happens before any session state is
     /// replaced so an invalid definitions registry fails closed.
-    fn rebuild_state(
+    pub(super) fn rebuild_state(
         &mut self,
         session_id: &str,
         plan: &PlanModeState,
@@ -471,6 +486,7 @@ impl CodingSession {
         self.extension_runtime.reset_for_session();
         self.extension_runtime.set_last_trigger("user");
         self.sync_extension_runtime_context();
+        self.reset_session_extension_state();
         Ok(new_id)
     }
 }

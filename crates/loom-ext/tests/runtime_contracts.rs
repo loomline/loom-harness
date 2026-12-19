@@ -349,6 +349,7 @@ fn context_runtime_methods_require_capabilities_and_sinks() {
         system: None,
         messages: Vec::new(),
         max_tokens: None,
+        idempotency_key: None,
     };
 
     let bare = context("ext", Generation::new(1), clock.clone(), &[]).unwrap();
@@ -429,6 +430,7 @@ fn context_runtime_methods_reject_stale_generation() {
         system: None,
         messages: Vec::new(),
         max_tokens: None,
+        idempotency_key: None,
     };
     for error in [
         ctx.append_entry("ns", json!({})).unwrap_err(),
@@ -498,6 +500,7 @@ fn context_model_job_methods_validate_purpose_and_forward() {
             system: None,
             messages: Vec::new(),
             max_tokens: None,
+            idempotency_key: None,
         })
         .unwrap_err();
     assert_eq!(empty.kind, ErrorKind::InvalidRequest);
@@ -507,6 +510,7 @@ fn context_model_job_methods_validate_purpose_and_forward() {
         system: Some("verify".to_string()),
         messages: vec![Message::new(Role::User, vec![ContentBlock::text("check")])],
         max_tokens: Some(64),
+        idempotency_key: Some("verify-1".to_string()),
     };
     assert_eq!(ctx.model_complete(request.clone()).unwrap(), "job-1");
     assert!(ctx.cancel_model_job("job-1").unwrap());

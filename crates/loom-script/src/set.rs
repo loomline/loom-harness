@@ -157,6 +157,7 @@ impl ExtensionSet {
             && self.snapshot.templates().is_empty()
             && self.snapshot.subagents().is_empty()
             && self.snapshot.settled_handlers().is_empty()
+            && self.snapshot.session_mutation_handlers().is_empty()
             && !self.has_event_handlers()
     }
 }

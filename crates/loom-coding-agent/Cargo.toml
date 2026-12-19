@@ -38,6 +38,7 @@ serde_json = "1"
 schemars = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "signal", "process", "sync", "time"] }
+tracing = "0.1"
 toml = "0.8"
 regex = "1"
 ring = "0.17"
@@ -99,3 +100,23 @@ required-features = ["scripting"]
 
 
 
+
+[[test]]
+name = "extension_ecosystem_session"
+path = "tests/extension_ecosystem_session.rs"
+required-features = ["scripting"]
+
+[[test]]
+name = "extension_ecosystem_bus"
+path = "tests/extension_ecosystem_bus.rs"
+required-features = ["scripting"]
+
+[[test]]
+name = "extension_ecosystem_cache"
+path = "tests/extension_ecosystem_cache.rs"
+required-features = ["scripting"]
+
+[[test]]
+name = "extension_ecosystem_ephemeral"
+path = "tests/extension_ecosystem_ephemeral.rs"
+required-features = ["scripting"]

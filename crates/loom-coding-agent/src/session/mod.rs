@@ -49,6 +49,7 @@ pub use crate::prompt::{build_system_prompt, build_system_prompt_sections};
 
 pub use crate::session_build::{SESSIONS_SUBDIR, SteerHandle, config_dir, sessions_dir};
 
+mod control;
 mod lifecycle;
 mod runtime;
 mod turn;

@@ -21,8 +21,10 @@ use crate::api::{
     CommandInfo, Extension, ExtensionId, RegisteredCommand, RegisteredSkill, RegisteredTemplate,
     RegistrationHandle, RegistrationId,
 };
+use crate::bus::{BusHandler, RegisteredBusEntry};
 use crate::context::{ExtensionContext, GenerationClock, stale_generation_error};
 use crate::event::{EventHandler, EventKind, Generation};
+use crate::lifecycle::{RegisteredSessionMutationEntry, SessionMutationHandler};
 use crate::lock::AsyncMutex;
 use crate::runtime::ExecutionScope;
 use crate::settled::{RegisteredSettledEntry, SettledHandler};
@@ -93,6 +95,8 @@ pub(crate) struct RegistrationState {
     subagents: Vec<Registration<SubagentDefinition>>,
     handlers: Vec<Registration<RegisteredHandlerEntry>>,
     settled: Vec<Registration<RegisteredSettledEntry>>,
+    session_mutations: Vec<Registration<RegisteredSessionMutationEntry>>,
+    bus_subscriptions: Vec<Registration<RegisteredBusEntry>>,
 }
 
 #[derive(Clone)]
@@ -217,7 +221,9 @@ impl ExtensionRegistry {
             || remove_by_id(&mut state.templates, &handle)
             || remove_by_id(&mut state.subagents, &handle)
             || remove_by_id(&mut state.handlers, &handle)
-            || remove_by_id(&mut state.settled, &handle);
+            || remove_by_id(&mut state.settled, &handle)
+            || remove_by_id(&mut state.session_mutations, &handle)
+            || remove_by_id(&mut state.bus_subscriptions, &handle);
         if removed {
             Ok(())
         } else {
@@ -253,6 +259,8 @@ impl ExtensionRegistry {
             subagents: active_values(state.subagents),
             handlers: active_values(state.handlers),
             settled: active_values(state.settled),
+            session_mutations: active_values(state.session_mutations),
+            bus_subscriptions: active_values(state.bus_subscriptions),
             errors: self.errors,
         }
     }
@@ -314,6 +322,46 @@ impl ExtensionRegistry {
             context: context.clone(),
         };
         self.registrations.settled.push(Registration {
+            id: handle.id,
+            extension_id: handle.extension_id.clone(),
+            active: true,
+            value,
+        });
+        handle
+    }
+
+    pub(crate) fn add_session_mutation_handler(
+        &mut self,
+        context: &ExtensionContext,
+        handler: Arc<dyn SessionMutationHandler>,
+    ) -> RegistrationHandle {
+        let handle = allocate(&mut self.registrations, context);
+        let value = RegisteredSessionMutationEntry {
+            handler,
+            context: context.clone(),
+        };
+        self.registrations.session_mutations.push(Registration {
+            id: handle.id,
+            extension_id: handle.extension_id.clone(),
+            active: true,
+            value,
+        });
+        handle
+    }
+
+    pub(crate) fn add_bus_subscription(
+        &mut self,
+        context: &ExtensionContext,
+        topic: String,
+        handler: Arc<dyn BusHandler>,
+    ) -> RegistrationHandle {
+        let handle = allocate(&mut self.registrations, context);
+        let value = RegisteredBusEntry {
+            topic,
+            handler,
+            context: context.clone(),
+        };
+        self.registrations.bus_subscriptions.push(Registration {
             id: handle.id,
             extension_id: handle.extension_id.clone(),
             active: true,
@@ -490,6 +538,8 @@ pub struct ExtensionSnapshot {
     pub(crate) subagents: Vec<SubagentDefinition>,
     pub(crate) handlers: Vec<RegisteredHandlerEntry>,
     pub(crate) settled: Vec<RegisteredSettledEntry>,
+    pub(crate) session_mutations: Vec<RegisteredSessionMutationEntry>,
+    pub(crate) bus_subscriptions: Vec<RegisteredBusEntry>,
     pub(crate) errors: Vec<ExtensionError>,
 }
 
@@ -520,6 +570,8 @@ impl ExtensionSnapshot {
             subagents: Vec::new(),
             handlers: Vec::new(),
             settled: Vec::new(),
+            session_mutations: Vec::new(),
+            bus_subscriptions: Vec::new(),
             errors: Vec::new(),
         }
     }
@@ -658,6 +710,17 @@ impl ExtensionSnapshot {
             .collect()
     }
 
+    /// Session mutation handlers in registration order, paired with the
+    /// context of the extension that registered them.
+    pub fn session_mutation_handlers(
+        &self,
+    ) -> Vec<(Arc<dyn SessionMutationHandler>, ExtensionContext)> {
+        self.session_mutations
+            .iter()
+            .map(|entry| (Arc::clone(&entry.handler), entry.context.clone()))
+            .collect()
+    }
+
     /// Composes core's hook registry in registration order. First
     /// non-`Continue` decision wins there, matching core hook semantics.
     pub fn hook_registry(&self) -> HookRegistry {
@@ -705,6 +768,8 @@ impl fmt::Debug for ExtensionSnapshot {
             .field("subagents", &self.subagents.len())
             .field("handlers", &self.handlers.len())
             .field("settled", &self.settled.len())
+            .field("session_mutations", &self.session_mutations.len())
+            .field("bus_subscriptions", &self.bus_subscriptions.len())
             .field("errors", &self.errors.len())
             .finish()
     }

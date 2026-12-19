@@ -33,6 +33,7 @@ fn request(purpose: &str) -> ModelCompleteRequest {
         system: Some("system prompt".to_string()),
         messages: vec![Message::user("complete this")],
         max_tokens: None,
+        idempotency_key: None,
     }
 }
 

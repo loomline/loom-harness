@@ -7,17 +7,20 @@
 //! swaps it in. Contexts and registration handles from older generations fail
 //! writes with `stale extension generation`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use loom_core::{ErrorKind, LoomError};
 use serde_json::Value;
 
 use crate::api::{Extension, ExtensionApi, ExtensionId};
+use crate::bus::BusSink;
+use crate::cache::{CacheSink, EphemeralStore};
 use crate::capability::{CapabilityGrant, HostCapabilities};
 use crate::context::{EntrySink, ExtensionContext, GenerationClock};
 use crate::event::{ExtensionEvent, Generation, SessionShutdownReason, SessionStartReason};
+use crate::lifecycle::SessionControlSink;
 use crate::manifest::{EXTENSION_API_VERSION, ExtensionManifest};
 use crate::registry::{ExtensionError, ExtensionInfo, ExtensionRegistry, ExtensionSnapshot};
 use crate::runtime::{ExecutionScope, ModelJobSink, RuntimeInputSink};
@@ -34,6 +37,10 @@ pub struct ExtensionHost {
     ui_broker: Option<Arc<dyn ExtensionUiBroker>>,
     input_sink: Option<Arc<dyn RuntimeInputSink>>,
     model_job_sink: Option<Arc<dyn ModelJobSink>>,
+    session_control_sink: Option<Arc<dyn SessionControlSink>>,
+    bus_sink: Option<Arc<dyn BusSink>>,
+    cache_sink: Option<Arc<dyn CacheSink>>,
+    ephemeral_store: EphemeralStore,
     extension_configs: BTreeMap<String, Value>,
 }
 
@@ -56,6 +63,10 @@ impl ExtensionHost {
             ui_broker: None,
             input_sink: None,
             model_job_sink: None,
+            session_control_sink: None,
+            bus_sink: None,
+            cache_sink: None,
+            ephemeral_store: Arc::new(Mutex::new(HashMap::new())),
             extension_configs: BTreeMap::new(),
         }
     }
@@ -77,6 +88,21 @@ impl ExtensionHost {
 
     pub fn with_model_job_sink(mut self, sink: Arc<dyn ModelJobSink>) -> Self {
         self.model_job_sink = Some(sink);
+        self
+    }
+
+    pub fn with_session_control_sink(mut self, sink: Arc<dyn SessionControlSink>) -> Self {
+        self.session_control_sink = Some(sink);
+        self
+    }
+
+    pub fn with_bus_sink(mut self, sink: Arc<dyn BusSink>) -> Self {
+        self.bus_sink = Some(sink);
+        self
+    }
+
+    pub fn with_cache_sink(mut self, sink: Arc<dyn CacheSink>) -> Self {
+        self.cache_sink = Some(sink);
         self
     }
 
@@ -121,6 +147,23 @@ impl ExtensionHost {
         self.model_job_sink.clone()
     }
 
+    pub fn session_control_sink(&self) -> Option<Arc<dyn SessionControlSink>> {
+        self.session_control_sink.clone()
+    }
+
+    pub fn bus_sink(&self) -> Option<Arc<dyn BusSink>> {
+        self.bus_sink.clone()
+    }
+
+    pub fn cache_sink(&self) -> Option<Arc<dyn CacheSink>> {
+        self.cache_sink.clone()
+    }
+
+    /// Shared generation-scoped ephemeral store attached to every context.
+    pub fn ephemeral_store(&self) -> EphemeralStore {
+        Arc::clone(&self.ephemeral_store)
+    }
+
     pub fn extension_configs(&self) -> BTreeMap<String, Value> {
         self.extension_configs.clone()
     }
@@ -151,6 +194,10 @@ impl ExtensionHost {
     /// finishing or publishing restores the previous active generation.
     pub fn begin_generation(&self) -> ExtensionBuilder<'_> {
         let generation = self.clock.begin_generation();
+        self.ephemeral_store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|(entry_generation, _, _), _| *entry_generation >= generation.get());
         ExtensionBuilder {
             host: self,
             generation,
@@ -187,6 +234,12 @@ impl fmt::Debug for ExtensionHost {
             .field("has_ui_broker", &self.ui_broker.is_some())
             .field("has_input_sink", &self.input_sink.is_some())
             .field("has_model_job_sink", &self.model_job_sink.is_some())
+            .field(
+                "has_session_control_sink",
+                &self.session_control_sink.is_some(),
+            )
+            .field("has_bus_sink", &self.bus_sink.is_some())
+            .field("has_cache_sink", &self.cache_sink.is_some())
             .field("extension_configs", &self.extension_configs.len())
             .finish()
     }
@@ -278,6 +331,19 @@ impl<'a> ExtensionBuilder<'a> {
             Some(sink) => context.with_model_job_sink(Arc::clone(sink)),
             None => context,
         };
+        let context = match &self.host.session_control_sink {
+            Some(sink) => context.with_session_control_sink(Arc::clone(sink)),
+            None => context,
+        };
+        let context = match &self.host.bus_sink {
+            Some(sink) => context.with_bus_sink(Arc::clone(sink)),
+            None => context,
+        };
+        let context = match &self.host.cache_sink {
+            Some(sink) => context.with_cache_sink(Arc::clone(sink)),
+            None => context,
+        };
+        let context = context.with_ephemeral_store(Arc::clone(&self.host.ephemeral_store));
         let config = self
             .host
             .extension_configs

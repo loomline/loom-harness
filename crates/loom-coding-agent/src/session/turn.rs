@@ -40,8 +40,10 @@ impl CodingSession {
         self.extension_runtime.set_last_trigger("user");
         self.extension_runtime
             .set_root_scope(Some(self.main_scope()));
-        self.run_turn_inner(input, TurnMode::Prompt, cancel, on_event)
-            .await
+        let result = self
+            .run_turn_inner(input, TurnMode::Prompt, cancel, on_event)
+            .await;
+        self.process_controls_keep_result(result).await
     }
 
     /// Drive a wake turn for a background-child notification. The notification
@@ -67,8 +69,10 @@ impl CodingSession {
         self.extension_runtime.set_last_trigger(trigger);
         self.extension_runtime
             .set_root_scope(Some(self.main_scope()));
-        self.run_turn_inner(AgentInput::default(), TurnMode::Wake, cancel, on_event)
-            .await
+        let result = self
+            .run_turn_inner(AgentInput::default(), TurnMode::Wake, cancel, on_event)
+            .await;
+        self.process_controls_keep_result(result).await
     }
 
     async fn run_turn_inner<F: FnMut(&AgentEvent) + ?Sized>(
@@ -397,6 +401,16 @@ impl CodingSession {
         force: bool,
         cancel: CancellationToken,
     ) -> Result<Option<SessionEntry>, LoomError> {
+        self.compact_with_options_and_cancel(force, None, cancel)
+            .await
+    }
+
+    pub(crate) async fn compact_with_options_and_cancel(
+        &mut self,
+        force: bool,
+        instructions: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<Option<SessionEntry>, LoomError> {
         if cancel.is_cancelled() {
             return Err(LoomError::cancel());
         }
@@ -410,6 +424,7 @@ impl CodingSession {
         .with_budget(self.budget.clone());
         let options = CompactionOptions {
             force,
+            instructions,
             ..CompactionOptions::default()
         };
         compact_session_with_options_and_cancel(
@@ -450,6 +465,7 @@ impl CodingSession {
         if cancel.is_cancelled() {
             return Err(LoomError::cancel());
         }
+        self.check_session_mutation_before_tree(entry_id)?;
         self.extension_runtime.cancel_all_jobs();
         if !summarize {
             let outcome =
@@ -495,6 +511,7 @@ impl CodingSession {
         if cancel.is_cancelled() {
             return Err(LoomError::cancel());
         }
+        self.check_session_mutation_before_fork(entry_id)?;
         self.extension_runtime.cancel_all_jobs();
         let summarizer = ProviderSummarizer::new(
             self.provider.clone(),

@@ -202,6 +202,7 @@
 
 mod actor;
 mod bridge;
+mod bus;
 mod command;
 mod convert;
 mod decision;
@@ -209,14 +210,19 @@ mod event_payload;
 mod generation;
 mod hook;
 mod host;
+mod jobs_api;
+mod lifetimes;
 mod lua_api;
 mod manifest;
 mod middleware;
 mod provider;
 mod registrations;
 mod runtime;
+mod session_api;
+mod session_mutation;
 mod set;
 mod settled;
+mod thread_bridge;
 mod tool;
 mod ui;
 

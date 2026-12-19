@@ -7,10 +7,13 @@ use loom_core::{ErrorKind, LoomError, Message};
 use serde_json::Value;
 
 use crate::api::ExtensionId;
+use crate::bus::BusSink;
+use crate::cache::{CacheSink, EphemeralStore};
 use crate::capability::{
     CapabilityGrant, MODEL_CALL, SESSION_READ, SESSION_WRITE, STATE_WRITE, TURN_REQUEST, UI_REQUEST,
 };
 use crate::event::Generation;
+use crate::lifecycle::SessionControlSink;
 use crate::runtime::{
     ExecutionScope, ExtensionReadEntry, ExtensionStateStatus, ModelCompleteRequest, ModelJobSink,
     RuntimeInputRequest, RuntimeInputSink,
@@ -175,6 +178,10 @@ pub struct ExtensionContext {
     ui_broker: Option<Arc<dyn ExtensionUiBroker>>,
     input_sink: Option<Arc<dyn RuntimeInputSink>>,
     model_job_sink: Option<Arc<dyn ModelJobSink>>,
+    session_control_sink: Option<Arc<dyn SessionControlSink>>,
+    bus_sink: Option<Arc<dyn BusSink>>,
+    cache_sink: Option<Arc<dyn CacheSink>>,
+    ephemeral_store: Option<EphemeralStore>,
     config: Option<Value>,
     scope: Option<ExecutionScope>,
 }
@@ -195,6 +202,10 @@ impl ExtensionContext {
             ui_broker: None,
             input_sink: None,
             model_job_sink: None,
+            session_control_sink: None,
+            bus_sink: None,
+            cache_sink: None,
+            ephemeral_store: None,
             config: None,
             scope: None,
         }
@@ -217,6 +228,26 @@ impl ExtensionContext {
 
     pub fn with_model_job_sink(mut self, sink: Arc<dyn ModelJobSink>) -> Self {
         self.model_job_sink = Some(sink);
+        self
+    }
+
+    pub fn with_session_control_sink(mut self, sink: Arc<dyn SessionControlSink>) -> Self {
+        self.session_control_sink = Some(sink);
+        self
+    }
+
+    pub fn with_bus_sink(mut self, sink: Arc<dyn BusSink>) -> Self {
+        self.bus_sink = Some(sink);
+        self
+    }
+
+    pub fn with_cache_sink(mut self, sink: Arc<dyn CacheSink>) -> Self {
+        self.cache_sink = Some(sink);
+        self
+    }
+
+    pub fn with_ephemeral_store(mut self, store: EphemeralStore) -> Self {
+        self.ephemeral_store = Some(store);
         self
     }
 
@@ -286,6 +317,22 @@ impl ExtensionContext {
 
     pub fn model_job_sink(&self) -> Option<Arc<dyn ModelJobSink>> {
         self.model_job_sink.clone()
+    }
+
+    pub fn session_control_sink(&self) -> Option<Arc<dyn SessionControlSink>> {
+        self.session_control_sink.clone()
+    }
+
+    pub fn bus_sink(&self) -> Option<Arc<dyn BusSink>> {
+        self.bus_sink.clone()
+    }
+
+    pub fn cache_sink(&self) -> Option<Arc<dyn CacheSink>> {
+        self.cache_sink.clone()
+    }
+
+    pub fn ephemeral_store(&self) -> Option<EphemeralStore> {
+        self.ephemeral_store.clone()
     }
 
     pub fn config(&self) -> Option<&Value> {
@@ -532,6 +579,13 @@ impl fmt::Debug for ExtensionContext {
             .field("has_ui_broker", &self.ui_broker.is_some())
             .field("has_input_sink", &self.input_sink.is_some())
             .field("has_model_job_sink", &self.model_job_sink.is_some())
+            .field(
+                "has_session_control_sink",
+                &self.session_control_sink.is_some(),
+            )
+            .field("has_bus_sink", &self.bus_sink.is_some())
+            .field("has_cache_sink", &self.cache_sink.is_some())
+            .field("has_ephemeral_store", &self.ephemeral_store.is_some())
             .field("has_config", &self.config.is_some())
             .field("has_scope", &self.scope.is_some())
             .finish()

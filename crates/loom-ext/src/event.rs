@@ -16,6 +16,7 @@ use crate::runtime::{ExecutionScope, InputOutcome, InputRefusal, ModelJobStatus}
 pub enum SessionStartReason {
     Initial,
     Reload,
+    Switch,
 }
 
 /// Why a session lifecycle ended.

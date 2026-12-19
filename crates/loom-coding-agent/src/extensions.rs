@@ -241,23 +241,33 @@ pub(crate) fn load_extensions(
         ));
         let entry_sink = Arc::new(SessionEntrySink::new(store, session_id, runtime.clone()));
         let input_sink: Arc<dyn loom_ext::RuntimeInputSink> = Arc::new(runtime.clone());
-        let job_sink: Arc<dyn loom_ext::ModelJobSink> = Arc::new(runtime);
+        let job_sink: Arc<dyn loom_ext::ModelJobSink> = Arc::new(runtime.clone());
+        let session_control_sink: Arc<dyn loom_ext::SessionControlSink> = Arc::new(runtime);
+        let bus_sink = Arc::new(crate::extension_ecosystem::ExtensionBusSink::new());
+        let cache_sink: Arc<dyn loom_ext::CacheSink> = Arc::new(
+            crate::extension_ecosystem::ExtensionCacheSink::new(workspace),
+        );
         let options = loom_script::ExtensionOptions::default()
             .with_entry_sink(entry_sink)
             .with_ui_broker(ui_broker)
             .with_input_sink(input_sink)
             .with_model_job_sink(job_sink)
+            .with_session_control_sink(session_control_sink)
+            .with_bus_sink(bus_sink.clone())
+            .with_cache_sink(cache_sink)
             .with_extension_configs(config.extensions.clone())
             .with_host_capabilities(packages::host_capabilities(resources))
             .with_package_dirs(package_dirs.to_vec())
             .with_workspace_trusted(config.trust_project)
             .with_scope(scope.clone())
             .with_session_id(scope.session_id.clone());
-        Some(Arc::new(loom_script::ExtensionHost::load_with_options(
+        let host = Arc::new(loom_script::ExtensionHost::load_with_options(
             workspace.to_path_buf(),
             Some(crate::session_build::config_dir(workspace)),
             options,
-        )))
+        ));
+        bus_sink.set_host(host.clone());
+        Some(host)
     }
     #[cfg(not(feature = "scripting"))]
     {

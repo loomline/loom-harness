@@ -43,6 +43,14 @@ pub const SESSION_READ: &str = "session:read";
 pub const MODEL_CALL: &str = "model:call";
 /// Capability required to append durable extension state entries.
 pub const STATE_WRITE: &str = "state:write";
+/// Capability required to invoke guarded host session operations.
+pub const SESSION_CONTROL: &str = "session:control";
+/// Capability required to read package cache entries.
+pub const CACHE_READ: &str = "cache:read";
+/// Capability required to write or delete package cache entries.
+pub const CACHE_WRITE: &str = "cache:write";
+/// Capability required to publish inter-extension bus events.
+pub const EVENT_PUBLISH: &str = "event:publish";
 
 /// Operation tokens the host supports out of the box. They still must be
 /// listed in a manifest's `requires` to enter that extension's grant.
@@ -53,6 +61,10 @@ pub const STANDARD_CAPABILITIES: &[&str] = &[
     TURN_REQUEST,
     MODEL_CALL,
     EVENT_SUBSCRIBE,
+    EVENT_PUBLISH,
+    SESSION_CONTROL,
+    CACHE_READ,
+    CACHE_WRITE,
     TOOL_REGISTER,
     COMMAND_REGISTER,
     PROVIDER_REGISTER,

@@ -19,14 +19,17 @@ use mlua::{Function, Lua, Result as LuaResult, Table, Value};
 use serde_json::json;
 
 use crate::bridge::{parse_model_complete_json, parse_state_status_json};
+use crate::bus::install_bus;
 use crate::convert::{field, lua_to_json};
+use crate::jobs_api::install_jobs;
+use crate::lifetimes::install_lifetimes;
 use crate::registrations::{
     HookEvent, MiddlewarePoint, MiddlewareRegistration, RegistrationDescriptor, SetupState,
     ToolRegistration,
 };
 use crate::runtime::CALLBACKS_KEY;
 
-fn reg_err(message: impl Into<String>) -> mlua::Error {
+pub(crate) fn reg_err(message: impl Into<String>) -> mlua::Error {
     mlua::Error::RuntimeError(message.into())
 }
 
@@ -42,7 +45,7 @@ fn ensure_accepting(state: &Rc<RefCell<SetupState>>, what: &str) -> LuaResult<()
 
 /// Returns the active context, rejecting stale generations before any other
 /// validation so old callbacks cannot mutate host state.
-fn current_context(
+pub(crate) fn current_context(
     state: &Rc<RefCell<SetupState>>,
     what: &str,
 ) -> LuaResult<loom_ext::ExtensionContext> {
@@ -57,7 +60,7 @@ fn current_context(
     Ok(context)
 }
 
-fn begin_registration(
+pub(crate) fn begin_registration(
     state: &Rc<RefCell<SetupState>>,
     what: &str,
     token: &str,
@@ -173,11 +176,11 @@ fn callbacks_table(lua: &Lua) -> LuaResult<Table> {
     lua.named_registry_value(CALLBACKS_KEY)
 }
 
-fn store_callback(lua: &Lua, key: &str, callback: Function) -> LuaResult<()> {
+pub(crate) fn store_callback(lua: &Lua, key: &str, callback: Function) -> LuaResult<()> {
     callbacks_table(lua)?.set(key, callback)
 }
 
-fn next_key(state: &Rc<RefCell<SetupState>>, prefix: &str, name: &str) -> String {
+pub(crate) fn next_key(state: &Rc<RefCell<SetupState>>, prefix: &str, name: &str) -> String {
     state.borrow_mut().next_key(prefix, name)
 }
 
@@ -354,6 +357,18 @@ pub(crate) fn setup_lua(lua: &Lua, state: &Rc<RefCell<SetupState>>) -> LuaResult
                         .registrations
                         .push(RegistrationDescriptor::Event {
                             kind,
+                            event_name,
+                            callback_key,
+                        });
+                }
+                HookEvent::SessionMutation(hook) => {
+                    let callback_key = next_key(&state_ref, "session_mutation", &event_name);
+                    store_callback(lua, &callback_key, callback)?;
+                    state_ref
+                        .borrow_mut()
+                        .registrations
+                        .push(RegistrationDescriptor::SessionMutation {
+                            hook,
                             event_name,
                             callback_key,
                         });
@@ -667,32 +682,9 @@ pub(crate) fn setup_lua(lua: &Lua, state: &Rc<RefCell<SetupState>>) -> LuaResult
     model.set("complete", complete)?;
     loom.set("model", model)?;
 
-    let state_ref = Rc::clone(state);
-    let jobs = lua.create_table()?;
-    let cancel = lua.create_function(move |_, job_id: Value| -> LuaResult<bool> {
-        let context = current_context(&state_ref, "loom.jobs.cancel")?;
-        let job_id = match job_id {
-            Value::String(job_id) if !job_id.to_string_lossy().is_empty() => {
-                job_id.to_string_lossy()
-            }
-            Value::String(_) | Value::Nil => {
-                return Err(reg_err(
-                    "loom.jobs.cancel: `job_id` must be a non-empty job id string",
-                ));
-            }
-            other => {
-                return Err(reg_err(format!(
-                    "loom.jobs.cancel: `job_id` must be a job id string, got {}",
-                    other.type_name()
-                )));
-            }
-        };
-        context
-            .cancel_model_job(&job_id)
-            .map_err(|error| reg_err(format!("loom.jobs.cancel: {}", error.message)))
-    })?;
-    jobs.set("cancel", cancel)?;
-    loom.set("jobs", jobs)?;
+    install_lifetimes(lua, &loom, state)?;
+    install_bus(lua, &loom, state)?;
+    install_jobs(lua, &loom, state)?;
 
     lua.globals().set("loom", loom)?;
     Ok(())
