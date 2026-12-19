@@ -5,6 +5,7 @@ use futures::executor::block_on;
 use loom_core::cancellation::CancellationToken;
 use loom_core::message::{ContentBlock, ToolResult};
 use loom_core::tool::{Tool, ToolContext};
+use loom_layout::WorkspaceLayout;
 use loom_resources::{ResourceSet, ResourceSource, Skill, SkillTool, load_resources};
 use serde_json::{Value, json};
 
@@ -113,7 +114,10 @@ fn skill_directory_appears_in_metadata_and_tool_result_with_body() {
         "---\nname: review\ndescription: Review changes\n---\nInspect the diff.\n",
     )
     .unwrap();
-    let set = Arc::new(load_resources(&workspace, &config, false));
+    let set = Arc::new(load_resources(
+        &WorkspaceLayout::new(&workspace).with_config_dir(&config),
+        false,
+    ));
     assert!(set.errors.is_empty(), "{:?}", set.errors);
     let expected_dir = skill_dir.display().to_string();
     let metadata = set.skills_metadata_body().expect("skills metadata");

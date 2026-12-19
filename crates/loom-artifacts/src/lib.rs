@@ -234,4 +234,4 @@ impl Middleware for OutputBudgetMiddleware {
 }
 
 pub mod file;
-pub use file::{BLOBS_SUBDIR, FileBlobStore, sha256_hex};
+pub use file::{FileBlobStore, sha256_hex};

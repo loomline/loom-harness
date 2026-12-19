@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use loom_core::{LoomError, ModelParams, PermissionMode, RetryConfig};
+use loom_layout::WorkspaceLayout;
 use loom_providers::{Modality, ModelCapabilities, ModelInfo, ModelPricing};
 use loom_session::CompactionConfig;
 
@@ -586,8 +587,47 @@ impl Config {
     }
 
     pub fn project_config_path(cwd: &Path) -> PathBuf {
-        cwd.join(".loom").join("config.toml")
+        WorkspaceLayout::new(cwd).state_dir().join("config.toml")
     }
+}
+
+/// User-level config/resource directory from the environment: a trimmed
+/// non-empty `LOOM_CONFIG_DIR`, then `$HOME/.config/loom`, or `None` when
+/// neither is set.
+pub fn default_config_dir() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("LOOM_CONFIG_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join(".config").join("loom"));
+        }
+    }
+    None
+}
+
+/// User config directory with the per-process temp fallback so an unset
+/// environment never promotes workspace `.loom` to a trusted user layer.
+pub fn config_dir(workspace: &Path) -> PathBuf {
+    let _ = workspace;
+    default_config_dir()
+        .unwrap_or_else(|| std::env::temp_dir().join(format!("loom-config-{}", std::process::id())))
+}
+
+/// Default workspace layout: workspace root plus the environment-resolved
+/// user config directory.
+pub fn workspace_layout(workspace: &Path) -> WorkspaceLayout {
+    WorkspaceLayout::new(workspace).with_config_dir(config_dir(workspace))
+}
+
+/// Workspace layout with an explicit user config directory, avoiding
+/// environment lookups.
+pub fn workspace_layout_with_config_dir(workspace: &Path, config_dir: &Path) -> WorkspaceLayout {
+    WorkspaceLayout::new(workspace).with_config_dir(config_dir)
 }
 
 /// Effective permission mode for a config. An omitted mode stays `bypass` so

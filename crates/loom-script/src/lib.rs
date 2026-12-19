@@ -62,9 +62,9 @@
 //! # Loading, capabilities, and reload
 //!
 //! [`ExtensionHost`] discovers top-level `*.lua` files and packages (directories
-//! containing `manifest.toml`) in [`extension_dirs`]: user config
-//! `extensions/` first, then workspace `.loom/extensions`, sorted within each
-//! directory, skipping symbolic links. Manifest parsing, validation, API-version
+//! containing `manifest.toml`) in [`extension_dirs`]: the layout's user config
+//! extensions directory first, then its project state extensions directory,
+//! sorted within each directory, skipping symbolic links. Manifest parsing, validation, API-version
 //! range checks, and capability grants come from `loom-ext`; the host provides
 //! API version [`EXTENSION_API_VERSION`] (`1`). A package's declared `requires`
 //! entries must all be supported by the host or loading fails closed with
@@ -251,7 +251,7 @@ use serde::Serialize;
 
 pub use host::{
     DEFAULT_CALLBACK_TIMEOUT, ExtensionCapabilities, ExtensionHost, ExtensionOptions,
-    default_config_dir, extension_dirs,
+    extension_dirs,
 };
 pub use loom_ext::{
     CommandHandler, CommandInfo, EntrySink, EventKind, ExtensionManifest, Generation,

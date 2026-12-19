@@ -74,12 +74,15 @@ pub(crate) fn extension_source_fingerprint_with_base(
     base: &ResourceSet,
 ) -> u64 {
     let mut hasher = DefaultHasher::new();
-    let mut roots = vec![config_dir.join("extensions")];
-    if config.trust_project {
-        roots.push(workspace.join(".loom").join("extensions"));
+    let layout = config::workspace_layout_with_config_dir(workspace, config_dir);
+    let mut roots = Vec::new();
+    if let Some(dir) = layout.user_extensions_dir() {
+        roots.push(dir);
     }
-    let layer =
-        crate::packages::discover_package_layer_with_base(workspace, config, config_dir, base);
+    if config.trust_project {
+        roots.push(layout.extensions_dir());
+    }
+    let layer = crate::packages::discover_package_layer_with_base(&layout, config, base);
     roots.extend(layer.dirs.iter().cloned());
     roots.hash(&mut hasher);
     for root in roots {
@@ -110,20 +113,7 @@ pub(crate) fn extension_source_fingerprint_with_base(
 /// temp directory so workspace `.loom` can never be promoted to a trusted user
 /// layer when both environment variables are unset.
 pub fn config_dir(workspace: &Path) -> PathBuf {
-    let _ = workspace;
-    if let Ok(dir) = std::env::var("LOOM_CONFIG_DIR") {
-        let trimmed = dir.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let trimmed = home.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join(".config").join("loom");
-        }
-    }
-    std::env::temp_dir().join(format!("loom-config-{}", std::process::id()))
+    crate::config::config_dir(workspace)
 }
 
 #[derive(Clone)]

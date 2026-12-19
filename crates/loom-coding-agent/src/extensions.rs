@@ -433,6 +433,7 @@ pub(crate) fn load_extensions(
 ) -> Extensions {
     #[cfg(feature = "scripting")]
     {
+        let layout = config::workspace_layout_with_config_dir(workspace, config_dir);
         let ui_broker = Arc::new(crate::extension_ui::SessionExtensionUiBroker::new(
             ui_slot,
             session_id.clone(),
@@ -464,10 +465,8 @@ pub(crate) fn load_extensions(
             .with_scope(scope.clone())
             .with_session_id(scope.session_id.clone())
             .with_model_catalog(model_catalog_json(catalog));
-        let host = Arc::new(loom_script::ExtensionHost::load_with_options(
-            workspace.to_path_buf(),
-            Some(config_dir.to_path_buf()),
-            options,
+        let host = Arc::new(loom_script::ExtensionHost::load_with_layout(
+            layout, options,
         ));
         bus_sink.set_host(host.clone());
         Some(host)
@@ -626,8 +625,8 @@ pub(crate) fn load_session_extensions(
     catalog: &loom_providers::ModelCatalog,
 ) -> SessionExtensions {
     crate::context_files::record_workspace_trust(workspace, config.trust_project);
-    let layer =
-        packages::discover_package_layer_with_base(workspace, config, config_dir, base_resources);
+    let layout = config::workspace_layout_with_config_dir(workspace, config_dir);
+    let layer = packages::discover_package_layer_with_base(&layout, config, base_resources);
     let mut capability_resources = merge_bundled_resources(base_resources, &layer.resources);
     crate::builtin_policy::apply_resource_policy(&mut capability_resources, config);
     let extensions = load_extensions(
@@ -680,8 +679,8 @@ pub(crate) fn reload_session_extensions(
     crate::context_files::record_workspace_trust(workspace, config.trust_project);
     #[cfg(not(feature = "scripting"))]
     let _ = (scope, catalog);
-    let layer =
-        packages::discover_package_layer_with_base(workspace, config, config_dir, base_resources);
+    let layout = config::workspace_layout_with_config_dir(workspace, config_dir);
+    let layer = packages::discover_package_layer_with_base(&layout, config, base_resources);
     let dirs_changed = layer.dirs != *package_dirs;
     let reloaded = {
         #[cfg(feature = "scripting")]

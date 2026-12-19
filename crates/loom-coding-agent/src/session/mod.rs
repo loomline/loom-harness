@@ -173,7 +173,7 @@ impl CodingSession {
         self.store.clone()
     }
 
-    /// Content-addressed blob store rooted at the workspace `.loom/blobs`.
+    /// Content-addressed blob store rooted at the workspace layout blob directory.
     pub fn blob_store(&self) -> Arc<dyn BlobStore> {
         self.services.blob_store()
     }

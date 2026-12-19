@@ -14,6 +14,7 @@ use loom_core::{
     ContentBlock, ErrorKind, LoomError, Message, ModelEvent, ModelProvider, ModelRequest,
     ModelStream, Role, StopReason,
 };
+use loom_layout::WorkspaceLayout;
 use loom_testing::ScriptedProvider;
 use serde_json::{Value, json};
 use support::{AcpTestClient, initialize_params, spawn_acp};
@@ -147,7 +148,9 @@ async fn spawn_stack(workspace: &Path, config: Config, provider: Arc<dyn ModelPr
         let _ = tokio::io::copy_bidirectional(&mut proxy_client, &mut proxy_server).await;
     });
     let (read, write) = tokio::io::split(server_io);
-    let server_config = ServerConfig::new(Arc::new(FileBlobStore::for_workspace(workspace)));
+    let server_config = ServerConfig::new(Arc::new(FileBlobStore::for_layout(
+        &WorkspaceLayout::new(workspace),
+    )));
     let factory = app_server_factory(workspace.to_path_buf(), config, Some(provider));
     let app_handle = tokio::spawn(async move { serve(read, write, server_config, factory).await });
     let backend = AppClientBackend::connect_stream(backend_io)

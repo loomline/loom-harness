@@ -11,6 +11,7 @@ use loom_embed::{
     Theme, WorkspaceInfo,
 };
 use loom_ext::ExtensionUiBroker as ExtUiBroker;
+use loom_layout::WorkspaceLayout;
 use loom_mcp::MemoryOAuthTokenStore;
 use loom_protocol::ui::{ExtensionUiAction, UiDocument as WireDocument, UiNode as WireNode};
 use loom_protocol::ui_descriptors::UiResourceDeclaration as WireResourceDeclaration;
@@ -112,10 +113,15 @@ impl StaticLoader {
 }
 
 impl ResourceLoader for StaticLoader {
-    fn load(&self, workspace: &Path, config_dir: &Path, project_trusted: bool) -> ResourceSet {
+    fn load(&self, layout: &WorkspaceLayout, project_trusted: bool) -> ResourceSet {
+        let workspace = layout.workspace_root().to_path_buf();
+        let config_dir = layout
+            .config_dir()
+            .expect("embedding test layout has a config dir")
+            .to_path_buf();
         self.calls.lock().unwrap_or_else(|e| e.into_inner()).push((
-            workspace.to_path_buf(),
-            config_dir.to_path_buf(),
+            workspace,
+            config_dir.clone(),
             project_trusted,
         ));
         ResourceSet {

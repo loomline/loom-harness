@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::Path;
 
+use loom_layout::WorkspaceLayout;
 use loom_resources::{
     ResourceSet, ResourceSource, Theme, load_package_resources, load_package_resources_with_themes,
     load_resources,
@@ -39,7 +40,10 @@ fn loads_json_and_toml_themes_sorted_with_name_and_description_fallbacks() {
     write(&config, "themes/notes.txt", "ignored");
     fs::create_dir_all(config.join("themes/nested.json")).unwrap();
 
-    let set = load_resources(&root.join("ws"), &config, false);
+    let set = load_resources(
+        &WorkspaceLayout::new(root.join("ws")).with_config_dir(&config),
+        false,
+    );
     assert!(set.errors.is_empty(), "{:?}", set.errors);
     let names: Vec<&str> = set.themes.iter().map(|theme| theme.name.as_str()).collect();
     assert_eq!(names, vec!["beta", "gamma", "midnight"]);
@@ -95,7 +99,10 @@ fn invalid_themes_are_recorded_without_aborting_valid_ones() {
     );
     write(&config, "themes/empty-name.json", r#"{"name":"","x":1}"#);
 
-    let set = load_resources(&root.join("ws"), &config, false);
+    let set = load_resources(
+        &WorkspaceLayout::new(root.join("ws")).with_config_dir(&config),
+        false,
+    );
     assert_eq!(set.themes.len(), 1);
     assert_eq!(set.themes[0].name, "good");
     let messages: Vec<&str> = set.errors.iter().map(|e| e.message.as_str()).collect();
@@ -150,7 +157,10 @@ fn symlinked_theme_files_and_directories_are_rejected() {
     write(root, "outside.json", r#"{"name":"outside","x":1}"#);
     symlink(root.join("outside.json"), config.join("themes/link.json")).unwrap();
 
-    let set = load_resources(&root.join("ws"), &config, false);
+    let set = load_resources(
+        &WorkspaceLayout::new(root.join("ws")).with_config_dir(&config),
+        false,
+    );
     assert!(set.themes.is_empty());
     assert_eq!(set.errors.len(), 1);
     assert!(
@@ -166,7 +176,10 @@ fn symlinked_theme_files_and_directories_are_rejected() {
     fs::create_dir_all(&real_themes).unwrap();
     write(&real_themes, "ok.json", r#"{"x":1}"#);
     symlink(&real_themes, linked_root.join("themes")).unwrap();
-    let set = load_resources(&root.join("ws"), &linked_root, false);
+    let set = load_resources(
+        &WorkspaceLayout::new(root.join("ws")).with_config_dir(&linked_root),
+        false,
+    );
     assert!(set.themes.is_empty());
     assert_eq!(set.errors.len(), 1);
     assert!(
@@ -203,7 +216,10 @@ fn project_themes_require_trust_and_override_user_themes() {
         r#"{"from":"project"}"#,
     );
 
-    let untrusted = load_resources(&workspace, &config, false);
+    let untrusted = load_resources(
+        &WorkspaceLayout::new(&workspace).with_config_dir(&config),
+        false,
+    );
     assert!(untrusted.errors.is_empty(), "{:?}", untrusted.errors);
     let names: Vec<&str> = untrusted.themes.iter().map(|t| t.name.as_str()).collect();
     assert_eq!(names, vec!["shared", "user-only"]);
@@ -214,7 +230,10 @@ fn project_themes_require_trust_and_override_user_themes() {
     assert_eq!(untrusted.theme("shared").unwrap().data["from"], "user");
     assert!(untrusted.theme("project-only").is_none());
 
-    let trusted = load_resources(&workspace, &config, true);
+    let trusted = load_resources(
+        &WorkspaceLayout::new(&workspace).with_config_dir(&config),
+        true,
+    );
     assert!(trusted.errors.is_empty(), "{:?}", trusted.errors);
     let names: Vec<&str> = trusted.themes.iter().map(|t| t.name.as_str()).collect();
     assert_eq!(names, vec!["project-only", "shared", "user-only"]);

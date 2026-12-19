@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use loom_artifacts::BlobStore;
 use loom_core::{AgentEvent, CancellationToken, HookRegistry, ModelProvider};
+use loom_layout::WorkspaceLayout;
 use loom_mcp::OAuthTokenStore;
 use loom_providers::{ApiKeyStore, EnvApiKeyStore, ModelCatalog, RequestHeaderHook};
 use loom_resources::{DefaultResourceLoader, ResourceLoader, ResourceSet};
@@ -158,6 +159,7 @@ pub(crate) fn catalog_for_options(config: &Config, options: &SessionOptions) -> 
 pub struct SessionServices {
     workspace: PathBuf,
     config_dir: PathBuf,
+    layout: WorkspaceLayout,
     explicit_config_dir: bool,
     session_store: Arc<dyn SessionStore>,
     blob_store: Arc<dyn BlobStore>,
@@ -179,19 +181,21 @@ impl SessionServices {
         let config_dir = options
             .config_dir
             .unwrap_or_else(|| crate::session_build::config_dir(&workspace));
+        let layout = crate::config::workspace_layout_with_config_dir(&workspace, &config_dir);
         let session_store = options
             .session_store
             .unwrap_or_else(|| Arc::new(FileSessionStore::new(sessions_dir(&workspace))));
         let explicit_blob_store = options.blob_store.is_some();
         let blob_store = options
             .blob_store
-            .unwrap_or_else(|| Arc::new(FileBlobStore::for_workspace(&workspace)));
+            .unwrap_or_else(|| Arc::new(FileBlobStore::for_layout(&layout)));
         let api_key_store = options
             .api_key_store
             .unwrap_or_else(|| Arc::new(EnvApiKeyStore::new()));
         Self {
             workspace,
             config_dir,
+            layout,
             explicit_config_dir,
             session_store,
             blob_store,
@@ -221,6 +225,11 @@ impl SessionServices {
         &self.config_dir
     }
 
+    /// Resolved workspace layout for this session's workspace and config dir.
+    pub fn layout(&self) -> &WorkspaceLayout {
+        &self.layout
+    }
+
     pub fn session_store(&self) -> Arc<dyn SessionStore> {
         self.session_store.clone()
     }
@@ -236,7 +245,9 @@ impl SessionServices {
         if self.explicit_blob_store {
             self.blob_store.clone()
         } else {
-            Arc::new(FileBlobStore::for_workspace(workspace.as_ref()))
+            Arc::new(FileBlobStore::for_layout(&WorkspaceLayout::new(
+                workspace.as_ref(),
+            )))
         }
     }
 
@@ -269,8 +280,7 @@ impl SessionServices {
     }
 
     pub fn load_base_resources(&self, project_trusted: bool) -> ResourceSet {
-        self.resource_loader
-            .load(&self.workspace, &self.config_dir, project_trusted)
+        self.resource_loader.load(&self.layout, project_trusted)
     }
 
     pub fn event_sink(&self) -> Option<Arc<dyn SessionEventSink>> {

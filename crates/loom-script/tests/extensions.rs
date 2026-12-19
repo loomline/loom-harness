@@ -9,9 +9,9 @@ use loom_core::{
     ModelParams, ModelProvider, ModelRequest, Role, SystemPrompt, Tool, ToolCallContext,
     ToolContext, ToolDefinition, ToolResult,
 };
+use loom_layout::WorkspaceLayout;
 use loom_script::{
-    ExtensionCommandInfo, ExtensionHost, ExtensionOptions, ExtensionSet, default_config_dir,
-    extension_dirs,
+    ExtensionCommandInfo, ExtensionHost, ExtensionOptions, ExtensionSet, extension_dirs,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -88,31 +88,28 @@ fn hook_registry(set: &ExtensionSet) -> HookRegistry {
 fn config_dirs_and_extension_dirs() {
     let workspace = Path::new("/tmp/ws");
     let config = Path::new("/tmp/cfg");
+    let layout = WorkspaceLayout::new(workspace).with_config_dir(config);
     assert_eq!(
-        extension_dirs(workspace, Some(config)),
+        extension_dirs(&layout, true),
         vec![
             PathBuf::from("/tmp/cfg/extensions"),
             PathBuf::from("/tmp/ws/.loom/extensions"),
         ]
     );
     assert_eq!(
-        extension_dirs(workspace, None),
+        extension_dirs(&layout, false),
+        vec![PathBuf::from("/tmp/cfg/extensions")]
+    );
+    let no_config = WorkspaceLayout::new(workspace);
+    assert_eq!(
+        extension_dirs(&no_config, true),
         vec![PathBuf::from("/tmp/ws/.loom/extensions")]
     );
-    match std::env::var("LOOM_CONFIG_DIR") {
-        Ok(dir) if !dir.trim().is_empty() => {
-            assert_eq!(default_config_dir(), Some(PathBuf::from(dir.trim())))
-        }
-        _ => match std::env::var_os("HOME") {
-            Some(home) if !home.is_empty() => {
-                assert_eq!(
-                    default_config_dir(),
-                    Some(PathBuf::from(home).join(".config").join("loom"))
-                );
-            }
-            _ => assert!(default_config_dir().is_none()),
-        },
-    }
+    let custom = WorkspaceLayout::new(workspace).with_state_dir_name(".custom");
+    assert_eq!(
+        extension_dirs(&custom, true),
+        vec![PathBuf::from("/tmp/ws/.custom/extensions")]
+    );
 }
 
 #[tokio::test]
@@ -1005,4 +1002,77 @@ loom.register_tool{
     assert_eq!(text, "from-task");
     assert_eq!(gen1, 1);
     assert_eq!(gen2, 1);
+}
+
+#[test]
+fn custom_state_dir_layout_discovers_project_extensions() {
+    let dir = tempfile::tempdir().unwrap();
+    let ext = dir.path().join(".custom/extensions");
+    std::fs::create_dir_all(&ext).unwrap();
+    std::fs::write(
+        ext.join("ext.lua"),
+        r#"loom.register_tool{ name = "custom_tool", description = "custom", schema = { type = "object" }, execute = function(args, ctx) return "custom" end }"#,
+    )
+    .unwrap();
+    let layout = WorkspaceLayout::new(dir.path()).with_state_dir_name(".custom");
+    let host = ExtensionHost::load_with_layout(
+        layout,
+        ExtensionOptions::default().with_workspace_trusted(true),
+    );
+    let set = host.current();
+    assert!(set.load_errors().is_empty(), "{:?}", set.load_errors());
+    let names: Vec<String> = set
+        .tools()
+        .iter()
+        .map(|tool| tool.name().to_string())
+        .collect();
+    assert!(names.contains(&"custom_tool".to_string()), "{names:?}");
+    std::fs::create_dir_all(dir.path().join(".loom/extensions")).unwrap();
+    std::fs::write(
+        dir.path().join(".loom/extensions/ignored.lua"),
+        r#"loom.register_tool{ name = "ignored_tool", execute = function() return "" end }"#,
+    )
+    .unwrap();
+    assert!(!host.reload_if_changed());
+    assert!(
+        !host
+            .current()
+            .tools()
+            .iter()
+            .any(|tool| tool.name() == "ignored_tool")
+    );
+}
+
+#[test]
+fn explicit_script_dirs_replace_layout_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    let default_ext = dir.path().join(".loom/extensions");
+    let custom_ext = dir.path().join("custom-scripts");
+    std::fs::create_dir_all(&default_ext).unwrap();
+    std::fs::create_dir_all(&custom_ext).unwrap();
+    std::fs::write(
+        default_ext.join("default.lua"),
+        r#"loom.register_tool{ name = "default_tool", execute = function() return "" end }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        custom_ext.join("custom.lua"),
+        r#"loom.register_tool{ name = "explicit_tool", execute = function() return "" end }"#,
+    )
+    .unwrap();
+    let layout = WorkspaceLayout::new(dir.path());
+    let host = ExtensionHost::load_with_layout(
+        layout,
+        ExtensionOptions::default()
+            .with_workspace_trusted(true)
+            .with_script_dirs(vec![custom_ext]),
+    );
+    let set = host.current();
+    assert!(set.load_errors().is_empty(), "{:?}", set.load_errors());
+    let names: Vec<String> = set
+        .tools()
+        .iter()
+        .map(|tool| tool.name().to_string())
+        .collect();
+    assert_eq!(names, vec!["explicit_tool"]);
 }

@@ -356,7 +356,7 @@ async fn toolkit_exposes_builtin_groups_and_tool_search() {
 async fn file_blob_store_is_content_addressed_and_roundtrips() {
     let dir = tempdir().unwrap();
     let root = dir.path().join("nested/.loom/blobs");
-    let store = FileBlobStore::new(&root);
+    let store = FileBlobStore::for_dir(&root);
     assert_eq!(store.root(), root.as_path());
 
     let payload = b"artifact payload".to_vec();
@@ -393,7 +393,7 @@ async fn file_blob_store_is_content_addressed_and_roundtrips() {
 
     let blocker = dir.path().join("blocker");
     std::fs::write(&blocker, "not a directory").unwrap();
-    let failing = FileBlobStore::new(blocker.join("blobs"));
+    let failing = FileBlobStore::for_dir(blocker.join("blobs"));
     let error = failing.put(b"x".to_vec()).await.unwrap_err();
     assert_eq!(error.kind, loom_core::ErrorKind::Internal, "{error:?}");
 }
@@ -475,7 +475,7 @@ async fn compaction_handler_records_first_kept_and_propagates_summarizer_error()
         "test-model",
         ModelParams::default(),
     ));
-    let blob_store: Arc<dyn BlobStore> = Arc::new(FileBlobStore::new(dir.path().join("blobs")));
+    let blob_store: Arc<dyn BlobStore> = Arc::new(FileBlobStore::for_dir(dir.path().join("blobs")));
     let failing_handler = CodingCompactionHandler::new(
         store.clone(),
         id.clone(),

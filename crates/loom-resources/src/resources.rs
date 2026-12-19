@@ -3,6 +3,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use loom_layout::WorkspaceLayout;
 use serde::{Deserialize, Serialize};
 
 use crate::frontmatter::parse_markdown;
@@ -235,7 +236,7 @@ impl ResourceSet {
 /// while package bundles, extension contributions, discovery hooks, and config
 /// filters continue to layer on top.
 pub trait ResourceLoader: Send + Sync {
-    fn load(&self, workspace: &Path, config_dir: &Path, project_trusted: bool) -> ResourceSet;
+    fn load(&self, layout: &WorkspaceLayout, project_trusted: bool) -> ResourceSet;
 }
 
 /// Default loader backed by filesystem discovery in [`load_resources`].
@@ -249,54 +250,46 @@ impl DefaultResourceLoader {
 }
 
 impl ResourceLoader for DefaultResourceLoader {
-    fn load(&self, workspace: &Path, config_dir: &Path, project_trusted: bool) -> ResourceSet {
-        load_resources(workspace, config_dir, project_trusted)
+    fn load(&self, layout: &WorkspaceLayout, project_trusted: bool) -> ResourceSet {
+        load_resources(layout, project_trusted)
     }
 }
 
-/// Discover user resources from `config_dir` and, when trusted, project
-/// resources from `workspace/.loom`. User resources load first, then project
-/// resources overwrite same-named entries; all lists are emitted sorted by
-/// name so callers see deterministic output regardless of load order.
-pub fn load_resources(workspace: &Path, config_dir: &Path, project_trusted: bool) -> ResourceSet {
+/// Discover user resources from the layout's config directory and, when
+/// trusted, project resources from the layout's state directory. User
+/// resources load first, then project resources overwrite same-named entries;
+/// all lists are emitted sorted by name so callers see deterministic output
+/// regardless of load order.
+pub fn load_resources(layout: &WorkspaceLayout, project_trusted: bool) -> ResourceSet {
     let mut skills = BTreeMap::new();
     let mut templates = BTreeMap::new();
     let mut themes = BTreeMap::new();
     let mut errors = Vec::new();
 
-    load_skills(
-        &config_dir.join("skills"),
-        ResourceSource::User,
-        &mut skills,
-        &mut errors,
-    );
-    load_templates(
-        &config_dir.join("prompts"),
-        ResourceSource::User,
-        &mut templates,
-        &mut errors,
-    );
-    load_themes(
-        &config_dir.join("themes"),
-        ResourceSource::User,
-        &mut themes,
-        &mut errors,
-    );
+    if let Some(dir) = layout.user_skills_dir() {
+        load_skills(&dir, ResourceSource::User, &mut skills, &mut errors);
+    }
+    if let Some(dir) = layout.user_prompts_dir() {
+        load_templates(&dir, ResourceSource::User, &mut templates, &mut errors);
+    }
+    if let Some(dir) = layout.user_themes_dir() {
+        load_themes(&dir, ResourceSource::User, &mut themes, &mut errors);
+    }
     if project_trusted {
         load_skills(
-            &workspace.join(".loom").join("skills"),
+            &layout.skills_dir(),
             ResourceSource::Project,
             &mut skills,
             &mut errors,
         );
         load_templates(
-            &workspace.join(".loom").join("prompts"),
+            &layout.prompts_dir(),
             ResourceSource::Project,
             &mut templates,
             &mut errors,
         );
         load_themes(
-            &workspace.join(".loom").join("themes"),
+            &layout.themes_dir(),
             ResourceSource::Project,
             &mut themes,
             &mut errors,

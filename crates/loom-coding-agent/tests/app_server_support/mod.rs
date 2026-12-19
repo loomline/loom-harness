@@ -65,7 +65,9 @@ pub fn spawn_server_with(
 ) -> (Client, ServerHandle) {
     let (server_io, client_io) = tokio::io::duplex(duplex_bytes);
     let (read, write) = tokio::io::split(server_io);
-    let server_config = ServerConfig::new(Arc::new(FileBlobStore::for_workspace(workspace)));
+    let server_config = ServerConfig::new(Arc::new(FileBlobStore::for_layout(
+        &loom_coding_agent::config::workspace_layout(workspace),
+    )));
     let factory: BackendFactory = app_server_factory(workspace.to_path_buf(), config, provider);
     let handle = tokio::spawn(async move { serve(read, write, server_config, factory).await });
     (Client::new(client_io), handle)

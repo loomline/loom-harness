@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 loom-core = { path = "../loom-core" }
 loom-ext = { path = "../loom-ext" }
+loom-layout = { path = "../loom-layout" }
 loom-packages = { path = "../loom-packages" }
 loom-resources = { path = "../loom-resources" }
 loom-subagent = { path = "../loom-subagent" }

@@ -970,3 +970,29 @@ fn permission_mode_parse_merge_default_and_invalid() {
     assert!(error.kind == loom_core::ErrorKind::Config, "{error:?}");
     assert!(error.to_string().contains("unknown permission mode: yolo"));
 }
+
+#[test]
+fn default_config_dir_matches_environment() {
+    match std::env::var("LOOM_CONFIG_DIR") {
+        Ok(dir) if !dir.trim().is_empty() => {
+            assert_eq!(
+                loom_coding_agent::config::default_config_dir(),
+                Some(std::path::PathBuf::from(dir.trim()))
+            )
+        }
+        _ => match std::env::var("HOME") {
+            Ok(home) if !home.trim().is_empty() => {
+                let trimmed = home.trim();
+                assert_eq!(
+                    loom_coding_agent::config::default_config_dir(),
+                    Some(
+                        std::path::PathBuf::from(trimmed)
+                            .join(".config")
+                            .join("loom")
+                    )
+                );
+            }
+            _ => assert!(loom_coding_agent::config::default_config_dir().is_none()),
+        },
+    }
+}

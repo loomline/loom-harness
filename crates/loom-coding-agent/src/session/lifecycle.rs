@@ -147,12 +147,9 @@ impl CodingSession {
             }
         }
         let config_dir = self.services.config_dir();
-        let layer = packages::discover_package_layer_with_base(
-            &self.workspace,
-            &self.config,
-            config_dir,
-            base_resources,
-        );
+        let layout = config::workspace_layout_with_config_dir(&self.workspace, config_dir);
+        let layer =
+            packages::discover_package_layer_with_base(&layout, &self.config, base_resources);
         let capability_resources = merge_preview_resources(base_resources, &layer.resources);
         let options = loom_script::ExtensionOptions::default()
             .with_entry_sink(Arc::new(DiscardEntrySink))
@@ -160,11 +157,7 @@ impl CodingSession {
             .with_host_capabilities(packages::host_capabilities(&capability_resources))
             .with_package_dirs(layer.dirs)
             .with_workspace_trusted(self.config.trust_project);
-        let preview = loom_script::ExtensionHost::load_with_options(
-            self.workspace.clone(),
-            Some(config_dir.to_path_buf()),
-            options,
-        );
+        let preview = loom_script::ExtensionHost::load_with_layout(layout, options);
         let mut definitions = layer.subagents;
         definitions.extend(preview.current().subagents());
         definitions

@@ -12,6 +12,7 @@ use loom_core::{
     AgentEndReason, CancellationToken, ContentBlock, ErrorPhase, MediaKind, MediaSource, Message,
     Middleware, ModelEvent, ModelRequest, ModelStream, Role,
 };
+use loom_layout::WorkspaceLayout;
 use loom_providers::{Modality, ModelCapabilities};
 use loom_session::{EntryKind, FileSessionStore, SessionStore};
 use loom_testing::ScriptedProvider;
@@ -74,7 +75,7 @@ fn artifact_media(artifact: loom_core::ArtifactRef) -> ContentBlock {
 #[tokio::test]
 async fn media_middleware_resolves_top_level_and_nested_artifacts() {
     let dir = tempdir().unwrap();
-    let store = FileBlobStore::for_workspace(dir.path());
+    let store = FileBlobStore::for_layout(&WorkspaceLayout::new(dir.path()));
     let artifact = store.put(b"png-bytes".to_vec()).await.unwrap();
     let middleware = MediaMiddleware::new(
         Arc::new(store),
@@ -124,7 +125,7 @@ async fn media_middleware_resolves_top_level_and_nested_artifacts() {
 #[tokio::test]
 async fn media_middleware_rejects_unsupported_modality_with_single_error() {
     let dir = tempdir().unwrap();
-    let store = FileBlobStore::for_workspace(dir.path());
+    let store = FileBlobStore::for_layout(&WorkspaceLayout::new(dir.path()));
     let artifact = store.put(b"png-bytes".to_vec()).await.unwrap();
     let middleware = MediaMiddleware::new(Arc::new(store), capabilities(vec![Modality::Text]));
     let messages = vec![Message::new(Role::User, vec![artifact_media(artifact)])];
@@ -143,7 +144,7 @@ async fn media_middleware_rejects_unsupported_modality_with_single_error() {
 #[tokio::test]
 async fn media_middleware_reports_missing_blob_as_single_error() {
     let dir = tempdir().unwrap();
-    let store = FileBlobStore::for_workspace(dir.path());
+    let store = FileBlobStore::for_layout(&WorkspaceLayout::new(dir.path()));
     let missing = loom_core::ArtifactRef {
         id: "a".repeat(64),
         location: dir.path().display().to_string(),
@@ -282,7 +283,7 @@ async fn overflow_compaction_materializes_artifact_media_in_retried_request() {
     let dir = tempdir().unwrap();
     let workspace = dir.path().join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
-    let blob_store = FileBlobStore::for_workspace(&workspace);
+    let blob_store = FileBlobStore::for_layout(&WorkspaceLayout::new(&workspace));
     let artifact = blob_store.put(b"kept-image".to_vec()).await.unwrap();
     let media_message = Message::new(Role::User, vec![artifact_media(artifact)]);
 

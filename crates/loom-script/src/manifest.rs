@@ -18,7 +18,6 @@ use loom_ext::{
 use serde_json::{Map, Value};
 
 use crate::ExtensionError;
-use crate::host::extension_dirs_with_trust;
 
 pub(crate) struct PlannedExtension {
     pub(crate) id: String,
@@ -487,16 +486,14 @@ fn loose_script(
 /// Explicit package directories load last in the order given, so installed
 /// packages override loose scripts and project packages override user packages.
 pub(crate) fn discover(
-    workspace: &Path,
-    config_dir: Option<&Path>,
+    script_dirs: &[PathBuf],
     package_dirs: &[PathBuf],
     host_capabilities: &HostCapabilities,
-    workspace_trusted: bool,
     extension_configs: &BTreeMap<String, Value>,
 ) -> Vec<LoadPlanItem> {
     let mut plan = Vec::new();
     let mut used_ids = HashSet::new();
-    for dir in extension_dirs_with_trust(workspace, config_dir, workspace_trusted) {
+    for dir in script_dirs {
         // Discovery and fingerprinting must agree: a symlinked root is never
         // followed, so edits behind it cannot silently reload code.
         let Ok(root_meta) = std::fs::symlink_metadata(&dir) else {
@@ -788,15 +785,11 @@ fn collect_fingerprint_files(dir: &Path, out: &mut Vec<PathBuf>, visited: &mut H
 /// Every regular file under the script and explicit package directories,
 /// sorted by path per directory, so script, manifest, and resource edits
 /// trigger reloads. Symbolic links are never followed, including roots.
-pub(crate) fn fingerprint_files(
-    workspace: &Path,
-    config_dir: Option<&Path>,
-    package_dirs: &[PathBuf],
-    workspace_trusted: bool,
-) -> Vec<PathBuf> {
+pub(crate) fn fingerprint_files(script_dirs: &[PathBuf], package_dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    let roots = extension_dirs_with_trust(workspace, config_dir, workspace_trusted)
-        .into_iter()
+    let roots = script_dirs
+        .iter()
+        .cloned()
         .chain(package_dirs.iter().cloned());
     for dir in roots {
         if let Ok(meta) = std::fs::symlink_metadata(&dir)

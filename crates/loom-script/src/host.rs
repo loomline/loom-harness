@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
@@ -23,6 +23,7 @@ use loom_ext::{
     ModelJobSink, NestedToolExecutor, RuntimeInputSink, SessionControlSink, SessionShutdownReason,
     SessionStartReason, UiDescriptorSink,
 };
+use loom_layout::WorkspaceLayout;
 use serde_json::Value as JsonValue;
 
 use crate::ExtensionSet;
@@ -107,12 +108,19 @@ pub struct ExtensionOptions {
     pub capabilities: ExtensionCapabilities,
     pub host_capabilities: Option<HostCapabilities>,
     pub callback_timeout: Duration,
-    /// Explicit installed package directories loaded after the default script
+    /// Explicit installed package directories loaded after the script
     /// directories, in order. Later registrations override earlier ones.
     pub package_dirs: Vec<PathBuf>,
-    /// Whether `<workspace>/.loom/extensions` is a trusted extension source.
-    /// Embedders pass their project trust flag; defaults to untrusted so
-    /// workspace scripts only load after explicit opt-in.
+    /// Layout used for default script directories and context paths. When
+    /// `None`, `load_with_options` derives a default `.loom` layout from its
+    /// `workspace` and `config_dir` arguments.
+    pub layout: Option<WorkspaceLayout>,
+    /// Explicit script directories that replace layout-derived script roots
+    /// when set. Later directories override earlier registrations.
+    pub script_dirs: Option<Vec<PathBuf>>,
+    /// Whether the project layout extensions directory is a trusted extension
+    /// source. Embedders pass their project trust flag; defaults to untrusted
+    /// so workspace scripts only load after explicit opt-in.
     pub workspace_trusted: bool,
     /// Per-extension config objects keyed by extension name. The host-owned
     /// `enabled` flag is stripped before validation/injection.
@@ -148,6 +156,8 @@ impl Default for ExtensionOptions {
             host_capabilities: None,
             callback_timeout: DEFAULT_CALLBACK_TIMEOUT,
             package_dirs: Vec::new(),
+            layout: None,
+            script_dirs: None,
             workspace_trusted: false,
             extension_configs: BTreeMap::new(),
             input_sink: None,
@@ -195,9 +205,20 @@ impl ExtensionOptions {
         self
     }
 
-    /// Controls whether workspace `.loom/extensions` is scanned and watched.
-    /// Untrusted projects only load user-config extensions and explicit package
-    /// directories.
+    pub fn with_layout(mut self, layout: WorkspaceLayout) -> Self {
+        self.layout = Some(layout);
+        self
+    }
+
+    /// Replace layout-derived script roots with explicit directories.
+    pub fn with_script_dirs(mut self, script_dirs: Vec<PathBuf>) -> Self {
+        self.script_dirs = Some(script_dirs);
+        self
+    }
+
+    /// Controls whether the project layout extensions directory is scanned and
+    /// watched. Untrusted projects only load user-config extensions and
+    /// explicit package directories.
     pub fn with_workspace_trusted(mut self, workspace_trusted: bool) -> Self {
         self.workspace_trusted = workspace_trusted;
         self
@@ -262,41 +283,19 @@ impl ExtensionOptions {
     }
 }
 
-/// Returns a trimmed non-empty `LOOM_CONFIG_DIR`, then `$HOME/.config/loom`,
-/// or `None` when neither is set.
-pub fn default_config_dir() -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var("LOOM_CONFIG_DIR") {
-        let trimmed = dir.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
-    }
-    let home = std::env::var_os("HOME")?;
-    if home.is_empty() {
-        return None;
-    }
-    Some(PathBuf::from(home).join(".config").join("loom"))
-}
-
-pub(crate) fn extension_dirs_with_trust(
-    workspace: &Path,
-    config_dir: Option<&Path>,
-    workspace_trusted: bool,
-) -> Vec<PathBuf> {
+/// Script directories in load order: the layout's user config extensions
+/// directory (when configured), then the project state extensions directory
+/// when the workspace is trusted. Missing directories are skipped while
+/// loading.
+pub fn extension_dirs(layout: &WorkspaceLayout, workspace_trusted: bool) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(config_dir) = config_dir {
-        dirs.push(config_dir.join("extensions"));
+    if let Some(config_dir) = layout.user_extensions_dir() {
+        dirs.push(config_dir);
     }
     if workspace_trusted {
-        dirs.push(workspace.join(".loom").join("extensions"));
+        dirs.push(layout.extensions_dir());
     }
     dirs
-}
-
-/// Script directories in load order: user config extensions, then workspace
-/// `.loom/extensions`. Missing directories are skipped while loading.
-pub fn extension_dirs(workspace: &Path, config_dir: Option<&Path>) -> Vec<PathBuf> {
-    extension_dirs_with_trust(workspace, config_dir, true)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -386,9 +385,8 @@ fn notify_session_shutdown(
 
 /// Owns the current [`ExtensionSet`] and reloads scripts when files change.
 pub struct ExtensionHost {
-    workspace: PathBuf,
-    config_dir: Option<PathBuf>,
-    workspace_trusted: bool,
+    layout: WorkspaceLayout,
+    script_dirs: Vec<PathBuf>,
     callback_timeout: Duration,
     extension_configs: BTreeMap<String, JsonValue>,
     model_catalog: Option<JsonValue>,
@@ -397,18 +395,33 @@ pub struct ExtensionHost {
 }
 
 impl ExtensionHost {
-    /// Loads all `*.lua` scripts and packages now.
+    /// Loads all `*.lua` scripts and packages now using a default layout built
+    /// from `workspace` and optional `config_dir`.
     pub fn load(workspace: impl Into<PathBuf>, config_dir: Option<PathBuf>) -> Self {
         Self::load_with_options(workspace, config_dir, ExtensionOptions::default())
     }
 
     /// Loads scripts and extension packages using explicit host options.
+    /// `options.layout` takes precedence over `workspace` and `config_dir`.
     pub fn load_with_options(
         workspace: impl Into<PathBuf>,
         config_dir: Option<PathBuf>,
-        options: ExtensionOptions,
+        mut options: ExtensionOptions,
     ) -> Self {
-        let workspace = workspace.into();
+        if let Some(layout) = options.layout.take() {
+            return Self::load_with_layout(layout, options);
+        }
+        let mut layout = WorkspaceLayout::new(workspace);
+        if let Some(config_dir) = config_dir {
+            layout = layout.with_config_dir(config_dir);
+        }
+        Self::load_with_layout(layout, options)
+    }
+
+    /// Loads scripts and extension packages for an explicit layout. Script
+    /// roots come from [`extension_dirs`] unless `options.script_dirs` replaces
+    /// them.
+    pub fn load_with_layout(layout: WorkspaceLayout, options: ExtensionOptions) -> Self {
         let host_capabilities = options
             .host_capabilities
             .clone()
@@ -447,25 +460,21 @@ impl ExtensionHost {
         }
         loom_host =
             loom_host.with_extension_configs(cleaned_extension_configs(&options.extension_configs));
-        let workspace_trusted = options.workspace_trusted;
+        let script_dirs = options
+            .script_dirs
+            .clone()
+            .unwrap_or_else(|| extension_dirs(&layout, options.workspace_trusted));
         let plan = discover(
-            &workspace,
-            config_dir.as_deref(),
+            &script_dirs,
             &options.package_dirs,
             &host_capabilities,
-            workspace_trusted,
             &options.extension_configs,
         );
-        let fingerprint = fingerprint(&fingerprint_files(
-            &workspace,
-            config_dir.as_deref(),
-            &options.package_dirs,
-            workspace_trusted,
-        ));
+        let fingerprint = fingerprint(&fingerprint_files(&script_dirs, &options.package_dirs));
         let built = build_generation(
             &loom_host,
-            &workspace,
-            config_dir.as_deref(),
+            layout.workspace_root(),
+            layout.config_dir(),
             plan,
             options.callback_timeout,
             options.scope.clone(),
@@ -491,9 +500,8 @@ impl ExtensionHost {
             options.scope.as_ref(),
         );
         Self {
-            workspace,
-            config_dir,
-            workspace_trusted,
+            layout,
+            script_dirs,
             callback_timeout: options.callback_timeout,
             extension_configs: options.extension_configs,
             model_catalog: options.model_catalog,
@@ -574,19 +582,12 @@ impl ExtensionHost {
         let package_dirs = state.package_dirs.clone();
         let host_capabilities = state.host_capabilities.clone();
         let plan = discover(
-            &self.workspace,
-            self.config_dir.as_deref(),
+            &self.script_dirs,
             &package_dirs,
             &host_capabilities,
-            self.workspace_trusted,
             &self.extension_configs,
         );
-        let fingerprint = fingerprint(&fingerprint_files(
-            &self.workspace,
-            self.config_dir.as_deref(),
-            &package_dirs,
-            self.workspace_trusted,
-        ));
+        let fingerprint = fingerprint(&fingerprint_files(&self.script_dirs, &package_dirs));
         if state.fingerprint == fingerprint {
             return false;
         }
@@ -606,19 +607,12 @@ impl ExtensionHost {
         let package_dirs = state.package_dirs.clone();
         let host_capabilities = state.host_capabilities.clone();
         let plan = discover(
-            &self.workspace,
-            self.config_dir.as_deref(),
+            &self.script_dirs,
             &package_dirs,
             &host_capabilities,
-            self.workspace_trusted,
             &self.extension_configs,
         );
-        let fingerprint = fingerprint(&fingerprint_files(
-            &self.workspace,
-            self.config_dir.as_deref(),
-            &package_dirs,
-            self.workspace_trusted,
-        ));
+        let fingerprint = fingerprint(&fingerprint_files(&self.script_dirs, &package_dirs));
         self.swap_locked(
             &mut state,
             plan,
@@ -642,19 +636,12 @@ impl ExtensionHost {
         let host_capabilities =
             host_capabilities.unwrap_or_else(|| state.host_capabilities.clone());
         let plan = discover(
-            &self.workspace,
-            self.config_dir.as_deref(),
+            &self.script_dirs,
             &package_dirs,
             &host_capabilities,
-            self.workspace_trusted,
             &self.extension_configs,
         );
-        let fingerprint = fingerprint(&fingerprint_files(
-            &self.workspace,
-            self.config_dir.as_deref(),
-            &package_dirs,
-            self.workspace_trusted,
-        ));
+        let fingerprint = fingerprint(&fingerprint_files(&self.script_dirs, &package_dirs));
         self.swap_locked(
             &mut state,
             plan,
@@ -686,8 +673,8 @@ impl ExtensionHost {
             .set_host_capabilities(host_capabilities.clone());
         let built = build_generation(
             &self.loom_host,
-            &self.workspace,
-            self.config_dir.as_deref(),
+            self.layout.workspace_root(),
+            self.layout.config_dir(),
             plan,
             self.callback_timeout,
             state.scope.clone(),

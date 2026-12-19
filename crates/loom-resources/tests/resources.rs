@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use loom_layout::WorkspaceLayout;
 use loom_resources::{
     PromptTemplate, ResourceError, ResourceSet, ResourceSource, Skill, load_resources,
 };
@@ -47,6 +48,10 @@ impl TempDir {
     }
 }
 
+fn layout(temp: &TempDir) -> WorkspaceLayout {
+    WorkspaceLayout::new(temp.path().join("ws")).with_config_dir(temp.path().join("config"))
+}
+
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
@@ -65,7 +70,7 @@ fn loads_skill_with_quoted_frontmatter_and_trimmed_body() {
         "---\nname: \"alpha\"\ndescription: 'Alpha description'\n# comment\n\n---\nBody first line\nBody second line\n\n",
     );
 
-    let set = load_resources(&temp.path().join("ws"), &temp.path().join("config"), false);
+    let set = load_resources(&layout(&temp), false);
     assert!(set.errors.is_empty(), "unexpected errors: {:?}", set.errors);
     assert_eq!(set.skills.len(), 1);
     let skill = &set.skills[0];
@@ -128,7 +133,7 @@ fn malformed_skills_are_collected_while_valid_ones_load() {
         "# Just markdown\nbody",
     );
 
-    let set = load_resources(&temp.path().join("ws"), &temp.path().join("config"), false);
+    let set = load_resources(&layout(&temp), false);
     let names: Vec<&str> = set.skills.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, vec!["good"]);
     assert_eq!(set.errors.len(), 11, "errors: {:?}", set.errors);
@@ -209,7 +214,7 @@ fn user_and_project_resources_merge_with_project_precedence_and_sorting() {
     );
     temp.write("ws/.loom/prompts/common.md", "project common");
 
-    let set = load_resources(&temp.path().join("ws"), &temp.path().join("config"), true);
+    let set = load_resources(&layout(&temp), true);
     assert!(set.errors.is_empty(), "unexpected errors: {:?}", set.errors);
 
     let names: Vec<&str> = set.skills.iter().map(|s| s.name.as_str()).collect();
@@ -260,7 +265,7 @@ fn untrusted_project_resources_are_skipped_entirely() {
     temp.write("ws/.loom/skills/broken/SKILL.md", "---\nname: broken\n");
     temp.write("ws/.loom/prompts/project-prompt.md", "project prompt");
 
-    let set = load_resources(&temp.path().join("ws"), &temp.path().join("config"), false);
+    let set = load_resources(&layout(&temp), false);
     assert!(set.errors.is_empty(), "unexpected errors: {:?}", set.errors);
     let names: Vec<&str> = set.skills.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, vec!["user-skill"]);
@@ -272,7 +277,7 @@ fn untrusted_project_resources_are_skipped_entirely() {
 #[test]
 fn missing_directories_are_not_errors() {
     let temp = TempDir::new("missing");
-    let set = load_resources(&temp.path().join("ws"), &temp.path().join("config"), true);
+    let set = load_resources(&layout(&temp), true);
     assert_eq!(set, ResourceSet::default());
     assert!(set.errors.is_empty());
     assert!(set.is_empty());
@@ -296,7 +301,7 @@ fn templates_load_with_optional_frontmatter_and_render() {
     temp.write("config/prompts/notes.txt", "not a template");
     fs::create_dir_all(temp.path().join("config/prompts/dir.md")).unwrap();
 
-    let set = load_resources(&temp.path().join("ws"), &temp.path().join("config"), false);
+    let set = load_resources(&layout(&temp), false);
     let names: Vec<&str> = set.templates.iter().map(|t| t.name.as_str()).collect();
     assert_eq!(names, vec!["greet", "with-meta"]);
     assert_eq!(set.errors.len(), 1, "errors: {:?}", set.errors);
@@ -478,7 +483,7 @@ fn skills_metadata_body_is_deterministic() {
         "config/skills/b/SKILL.md",
         &skill_file("beta", "Beta desc", "beta"),
     );
-    let loaded = load_resources(&temp.path().join("ws"), &temp.path().join("config"), false);
+    let loaded = load_resources(&layout(&temp), false);
     assert_eq!(
         loaded.skills_metadata_body(),
         Some(format!(
@@ -551,7 +556,7 @@ fn symlinked_top_level_resource_directories_are_rejected() {
     )
     .unwrap();
 
-    let set = load_resources(&temp.path().join("ws"), &temp.path().join("config"), true);
+    let set = load_resources(&layout(&temp), true);
     assert!(set.skills.is_empty(), "skills: {:?}", set.skills);
     assert!(set.templates.is_empty(), "templates: {:?}", set.templates);
     for suffix in [
@@ -618,7 +623,7 @@ fn symlinks_in_resource_directories_are_rejected() {
     )
     .unwrap();
 
-    let set = load_resources(&temp.path().join("ws"), &temp.path().join("config"), false);
+    let set = load_resources(&layout(&temp), false);
     assert!(set.skills.is_empty(), "skills: {:?}", set.skills);
     assert!(set.templates.is_empty(), "templates: {:?}", set.templates);
     assert!(
@@ -635,4 +640,30 @@ fn symlinks_in_resource_directories_are_rejected() {
         "errors: {:?}",
         set.errors
     );
+}
+
+#[test]
+fn custom_state_dir_name_is_used_for_project_resources() {
+    let temp = TempDir::new("custom-state");
+    temp.write(
+        "ws/.custom/skills/project-skill/SKILL.md",
+        &skill_file("project-skill", "Project skill", "body"),
+    );
+    temp.write("ws/.custom/prompts/project-prompt.md", "project prompt");
+    temp.write("ws/.custom/themes/project.toml", "name = \"project\"\n");
+
+    let layout = WorkspaceLayout::new(temp.path().join("ws"))
+        .with_config_dir(temp.path().join("config"))
+        .with_state_dir_name(".custom");
+    let set = load_resources(&layout, true);
+    assert!(set.errors.is_empty(), "unexpected errors: {:?}", set.errors);
+    let names: Vec<&str> = set.skills.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, vec!["project-skill"]);
+    assert_eq!(set.skills[0].source, ResourceSource::Project);
+    assert_eq!(
+        set.skills[0].path,
+        temp.path().join("ws/.custom/skills/project-skill/SKILL.md")
+    );
+    assert!(set.template("project-prompt").is_some());
+    assert!(set.theme("project").is_some());
 }

@@ -636,7 +636,7 @@ fn media_only_result_is_free_under_budget() {
 #[test]
 fn file_blob_store_len_reports_stored_size_and_maps_missing_to_not_found() {
     let root = std::env::temp_dir().join(format!("loom-artifacts-len-{}", uuid::Uuid::new_v4()));
-    let store = loom_artifacts::FileBlobStore::new(root.clone());
+    let store = loom_artifacts::FileBlobStore::for_dir(root.clone());
     let reference = block_on(store.put(b"hello".to_vec())).unwrap();
     assert_eq!(block_on(store.len(&reference)).unwrap(), 5);
     // A client-spoofed ref.bytes does not change the reported size.
@@ -669,7 +669,7 @@ fn file_blob_store_len_reports_stored_size_and_maps_missing_to_not_found() {
 #[test]
 fn file_blob_store_normalizes_uppercase_artifact_ids() {
     let root = std::env::temp_dir().join(format!("loom-artifacts-upper-{}", uuid::Uuid::new_v4()));
-    let store = loom_artifacts::FileBlobStore::new(root.clone());
+    let store = loom_artifacts::FileBlobStore::for_dir(root.clone());
     let reference = block_on(store.put(b"hello".to_vec())).unwrap();
     assert_eq!(reference.id, reference.id.to_ascii_lowercase());
     let upper = ArtifactRef {
@@ -684,4 +684,27 @@ fn file_blob_store_normalizes_uppercase_artifact_ids() {
         b"hello".to_vec()
     );
     std::fs::remove_dir_all(root).ok();
+}
+
+#[test]
+fn file_blob_store_for_layout_honors_custom_state_dir() {
+    use loom_layout::WorkspaceLayout;
+
+    let workspace =
+        std::env::temp_dir().join(format!("loom-artifacts-layout-{}", uuid::Uuid::new_v4()));
+    let layout = WorkspaceLayout::new(&workspace).with_state_dir_name(".custom");
+    let store = loom_artifacts::FileBlobStore::for_layout(&layout);
+    let reference = block_on(store.put(b"hello".to_vec())).unwrap();
+    assert!(reference.location.contains(".custom"));
+    assert!(!reference.location.contains(".loom"));
+    assert_eq!(
+        reference.location,
+        workspace
+            .join(".custom")
+            .join("blobs")
+            .join(&reference.id)
+            .display()
+            .to_string()
+    );
+    std::fs::remove_dir_all(workspace).ok();
 }

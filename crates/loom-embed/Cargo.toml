@@ -23,6 +23,7 @@ serde_json = "1"
 tokio = { version = "1", features = ["io-util", "rt", "sync", "time"] }
 
 [dev-dependencies]
+loom-layout = { path = "../loom-layout" }
 loom-testing = { path = "../loom-testing" }
 loom-app-client = { path = "../loom-app-client" }
 tempfile = "3"

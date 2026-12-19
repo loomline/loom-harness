@@ -5,9 +5,8 @@ use std::path::{Path, PathBuf};
 use crate::BlobStore;
 use async_trait::async_trait;
 use loom_core::{ArtifactRef, ErrorKind, ErrorPhase, LoomError};
+use loom_layout::WorkspaceLayout;
 use uuid::Uuid;
-
-pub const BLOBS_SUBDIR: &str = ".loom/blobs";
 
 fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -57,20 +56,22 @@ fn write_file_atomically(
     Ok(())
 }
 
-/// Content-addressed blob store under `<workspace>/.loom/blobs/<sha256>`.
-/// Files are written lazily so sessions without attachments or truncation
-/// leave no blob directory.
+/// Content-addressed blob store under an explicit directory, by default
+/// `<workspace>/<state>/blobs/<sha256>`. Files are written lazily so sessions
+/// without attachments or truncation leave no blob directory.
 pub struct FileBlobStore {
     root: PathBuf,
 }
 
 impl FileBlobStore {
-    pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+    /// Root the store at an explicit blob directory.
+    pub fn for_dir(dir: impl Into<PathBuf>) -> Self {
+        Self { root: dir.into() }
     }
 
-    pub fn for_workspace(workspace: &Path) -> Self {
-        Self::new(workspace.join(BLOBS_SUBDIR))
+    /// Root the store at the workspace layout's blob directory.
+    pub fn for_layout(layout: &WorkspaceLayout) -> Self {
+        Self::for_dir(layout.blobs_dir())
     }
 
     pub fn root(&self) -> &Path {
@@ -166,7 +167,7 @@ mod tests {
 
     #[test]
     fn blob_path_normalizes_uppercase_ids_to_lowercase() {
-        let store = FileBlobStore::new("/tmp/blobs");
+        let store = FileBlobStore::for_dir("/tmp/blobs");
         let id = "AB".repeat(32);
         assert_eq!(
             store.blob_path(&id),

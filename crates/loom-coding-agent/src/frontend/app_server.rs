@@ -34,7 +34,8 @@ pub fn app_server_components(workspace: PathBuf, config: Config) -> (ServerConfi
     let sessions_dir = sessions_dir(&workspace);
     let journal_dir = sessions_dir.join("journal");
     let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(sessions_dir));
-    let server_config = ServerConfig::new(Arc::new(FileBlobStore::for_workspace(&workspace)))
+    let layout = config::workspace_layout(&workspace);
+    let server_config = ServerConfig::new(Arc::new(FileBlobStore::for_layout(&layout)))
         .with_journal_dir(journal_dir)
         .with_store(store)
         .with_models(models)

@@ -7,7 +7,9 @@ use std::time::Duration;
 use loom_app_server::{BackendFactory, ExtensionUiBroker as HostUiBroker, ServerConfig, serve};
 use loom_artifacts::BlobStore;
 use loom_coding_agent::artifacts::FileBlobStore;
-use loom_coding_agent::config::build_catalog_with_base;
+use loom_coding_agent::config::{
+    build_catalog_with_base, workspace_layout, workspace_layout_with_config_dir,
+};
 use loom_coding_agent::{
     Clock, CodingSession, Config, SessionEventSink, SessionOptions,
     app_server_factory_with_options, model_list_summaries, sessions_dir,
@@ -362,10 +364,14 @@ impl EmbeddingBuilder {
         &self,
         models: loom_app_server::server::ModelListSource,
     ) -> ServerConfig {
+        let layout = match &self.config_dir {
+            Some(dir) => workspace_layout_with_config_dir(&self.workspace, dir),
+            None => workspace_layout(&self.workspace),
+        };
         let blob_store = self
             .blob_store
             .clone()
-            .unwrap_or_else(|| Arc::new(FileBlobStore::for_workspace(&self.workspace)));
+            .unwrap_or_else(|| Arc::new(FileBlobStore::for_layout(&layout)));
         let mut config = ServerConfig::new(blob_store);
         let store = self
             .session_store

@@ -21,7 +21,7 @@ use loom_subagent::{
     RolloutBudget, SubagentDefinition, SubagentRegistry, SubagentRuntime, TaskSpawner,
 };
 
-use crate::config::{Config, ResolvedModel, build_catalog, build_subagent_registry};
+use crate::config::{self, Config, ResolvedModel, build_catalog, build_subagent_registry};
 use crate::context_files::ContextPromptHook;
 use crate::extension_runtime::{ExtensionRuntime, NestedAgentSlot};
 use crate::permission::CodingPermissionSnapshot;
@@ -219,11 +219,11 @@ impl SubagentHost {
             .unwrap_or_else(|| crate::session_build::config_dir(&context.workspace));
         let base_resources = match &context.services {
             Some(services) => services.load_base_resources(context.config.trust_project),
-            None => loom_resources::load_resources(
-                &context.workspace,
-                &config_dir,
-                context.config.trust_project,
-            ),
+            None => {
+                let layout =
+                    config::workspace_layout_with_config_dir(&context.workspace, &config_dir);
+                loom_resources::load_resources(&layout, context.config.trust_project)
+            }
         };
         let extension_source_fingerprint = Some(
             crate::session_build::extension_source_fingerprint_with_base(

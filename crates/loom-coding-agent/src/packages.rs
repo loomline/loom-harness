@@ -9,6 +9,7 @@ use loom_ext::{
     CapabilityGrant, EXTENSION_API_VERSION, ExtensionManifest, HostCapabilities,
     parse_manifest_toml,
 };
+use loom_layout::WorkspaceLayout;
 use loom_packages::{Lockfile, PackageConfig, PackageManager, RegistrySource};
 use loom_resources::{
     ResourceError, ResourceFilterSet, ResourceScope, ResourceSet, ResourceSource,
@@ -84,25 +85,26 @@ fn read_installed_manifest(dir: &Path) -> Option<ExtensionManifest> {
     parse_manifest_toml(&text).ok()
 }
 
-/// Scans `<config_dir>/packages` and, when trusted, `<workspace>/.loom/packages`
-/// for `<name>/<version>/manifest.toml` layouts. Symlinks and invalid manifests
-/// are skipped; each package contributes only its active version (the lockfile
-/// entry for the scope when present, otherwise the highest semantic version).
+/// Scans the layout's user packages directory and, when trusted, its project
+/// packages directory for `<name>/<version>/manifest.toml` layouts. Symlinks
+/// and invalid manifests are skipped; each package contributes only its active
+/// version (the lockfile entry for the scope when present, otherwise the
+/// highest semantic version).
 pub(crate) fn discover_installed_packages(
-    workspace: &Path,
-    config_dir: &Path,
+    layout: &WorkspaceLayout,
     project_trusted: bool,
 ) -> Vec<InstalledPackage> {
-    let mut roots = vec![(
-        config_dir.join("packages"),
-        ResourceSource::User,
-        config_dir.join("packages.lock"),
-    )];
+    let mut roots = Vec::new();
+    if let (Some(root), Some(lockfile)) =
+        (layout.user_packages_dir(), layout.user_packages_lockfile())
+    {
+        roots.push((root, ResourceSource::User, lockfile));
+    }
     if project_trusted {
         roots.push((
-            workspace.join(".loom").join("packages"),
+            layout.packages_dir(),
             ResourceSource::Project,
-            workspace.join(".loom").join("packages.lock"),
+            layout.packages_lockfile(),
         ));
     }
     let mut packages = Vec::new();
@@ -530,14 +532,13 @@ fn load_package_subagents(
 /// Discovers installed packages while validating required capabilities against
 /// a caller-supplied base resource set (from an injected resource loader).
 pub(crate) fn discover_package_layer_with_base(
-    workspace: &Path,
+    layout: &WorkspaceLayout,
     config: &Config,
-    config_dir: &Path,
     base: &ResourceSet,
 ) -> PackageLayer {
     let mut errors = Vec::new();
     let mut candidates = Vec::new();
-    for (index, package) in discover_installed_packages(workspace, config_dir, config.trust_project)
+    for (index, package) in discover_installed_packages(layout, config.trust_project)
         .into_iter()
         .enumerate()
     {
@@ -681,13 +682,12 @@ pub(crate) fn build_package_manager(
 /// Host-capability resources matching extension loading: disk resources plus
 /// bundled skills from installed packages.
 fn capability_resources_with_base(
-    workspace: &Path,
+    layout: &WorkspaceLayout,
     config: &Config,
-    config_dir: &Path,
     base: &ResourceSet,
 ) -> ResourceSet {
     let mut resources = base.clone();
-    let layer = discover_package_layer_with_base(workspace, config, config_dir, base);
+    let layer = discover_package_layer_with_base(layout, config, base);
     for skill in layer.resources.skills {
         if let Some(existing) = resources
             .skills
@@ -718,7 +718,8 @@ pub(crate) fn build_package_manager_for_workspace_with_config_dir(
     config: &Config,
     config_dir: &Path,
 ) -> Result<PackageManager, LoomError> {
-    let base = load_resources(workspace, config_dir, config.trust_project);
+    let layout = crate::config::workspace_layout_with_config_dir(workspace, config_dir);
+    let base = load_resources(&layout, config.trust_project);
     build_package_manager_for_workspace_with_base(workspace, config, config_dir, &base)
 }
 
@@ -730,6 +731,7 @@ pub(crate) fn build_package_manager_for_workspace_with_base(
     config_dir: &Path,
     base: &ResourceSet,
 ) -> Result<PackageManager, LoomError> {
-    let resources = capability_resources_with_base(workspace, config, config_dir, base);
+    let layout = crate::config::workspace_layout_with_config_dir(workspace, config_dir);
+    let resources = capability_resources_with_base(&layout, config, base);
     build_package_manager(workspace, config, &resources, config_dir)
 }

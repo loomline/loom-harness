@@ -18,6 +18,7 @@ tokio = { version = "1", features = ["io-std", "io-util", "macros", "process", "
 
 [dev-dependencies]
 futures = "0.3"
+loom-layout = { path = "../loom-layout" }
 loom-app-server = { path = "../loom-app-server" }
 loom-coding-agent = { path = "../loom-coding-agent" }
 loom-testing = { path = "../loom-testing" }
