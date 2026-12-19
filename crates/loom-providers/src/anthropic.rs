@@ -9,6 +9,7 @@ use tracing::Instrument;
 
 use crate::auth::{AuthStyle, ProviderAuth, apply_headers, request_headers};
 use crate::errors::{SendOutcome, classify_stream_read_error, send_once};
+use crate::hooks::apply_header_hooks;
 use crate::images::{ANTHROPIC_MEDIA_LIMITS, validate_request_media};
 use crate::params::{insert_anthropic_tool_choice, insert_stop, insert_top_p, merge_extra};
 use crate::shared::{
@@ -35,6 +36,7 @@ pub struct AnthropicProvider {
     pub(crate) auth: ProviderAuth,
     pub(crate) base_url: String,
     pub(crate) prompt_cache: bool,
+    pub(crate) header_hooks: Vec<std::sync::Arc<dyn crate::hooks::RequestHeaderHook>>,
 }
 
 impl AnthropicProvider {
@@ -48,6 +50,7 @@ impl AnthropicProvider {
             auth: ProviderAuth::api_key(api_key),
             base_url: DEFAULT_BASE_URL.to_string(),
             prompt_cache: false,
+            header_hooks: Vec::new(),
         }
     }
 
@@ -115,6 +118,7 @@ impl ModelProvider for AnthropicProvider {
         let auth = self.auth.clone();
         let base_url = self.base_url.clone();
         let prompt_cache = self.prompt_cache;
+        let header_hooks = self.header_hooks.clone();
 
         Box::pin(async_stream::stream! {
             // Debug-level span: libraries only emit spans; the host installs
@@ -137,7 +141,7 @@ impl ModelProvider for AnthropicProvider {
                 }
             };
             let cancel = request.cancel.clone();
-            let headers = match request_headers(
+            let mut headers = match request_headers(
                 &auth,
                 &client,
                 AuthStyle::XApiKey,
@@ -156,6 +160,12 @@ impl ModelProvider for AnthropicProvider {
                     return;
                 }
             };
+            if let Err(error) =
+                apply_header_hooks(&header_hooks, "anthropic", &request.model, &mut headers)
+            {
+                yield ModelEvent::Error(error);
+                return;
+            }
             let body_text = serde_json::to_string(&body).unwrap_or_else(|_| "{}".to_string());
             let url = format!("{}/v1/messages", base_url.trim_end_matches('/'));
 

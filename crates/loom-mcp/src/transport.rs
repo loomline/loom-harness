@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 pub use crate::http::{HttpConfig, HttpTransport, OAuthConfig, OAuthToken, OAuthTokenStore};
+pub use crate::oauth_store::{JsonFileOAuthTokenStore, MemoryOAuthTokenStore};
 pub use crate::stdio::{StdioConfig, StdioTransport};
 
 /// Default idle timeout for one MCP request, reset by progress notifications

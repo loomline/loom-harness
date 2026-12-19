@@ -132,6 +132,11 @@ impl HttpConfig {
         }
     }
 
+    /// Inject an [`OAuthTokenStore`] for `server`. The transport looks up
+    /// tokens with [`OAuthTokenStore::load_for_endpoint`] and sends the access
+    /// token as a bearer `Authorization` header on each request. Hosts can
+    /// supply their own store or use [`crate::MemoryOAuthTokenStore`] or
+    /// [`crate::JsonFileOAuthTokenStore`].
     pub fn with_oauth(
         mut self,
         store: Arc<dyn OAuthTokenStore>,

@@ -4,6 +4,7 @@ use loom_core::{ContentBlock, ErrorKind, ErrorPhase, LoomError, MediaKind, Model
 use serde::{Deserialize, Serialize};
 
 use crate::anthropic::AnthropicProvider;
+pub use crate::catalog_overlay::{ModelCatalogOverlay, ModelOverride, VirtualModelDefinition};
 use crate::openai::OpenAiProvider;
 use crate::openai_responses::OpenAiResponsesProvider;
 
@@ -249,10 +250,17 @@ impl ModelCatalog {
     }
 
     pub fn insert(&mut self, info: ModelInfo) {
+        let _ = self.upsert(info);
+    }
+
+    /// Insert a model, replacing any existing entry with the same id. Returns
+    /// the previous definition when one was replaced.
+    pub fn upsert(&mut self, info: ModelInfo) -> Option<ModelInfo> {
         if let Some(existing) = self.models.iter_mut().find(|model| model.id == info.id) {
-            *existing = info;
+            Some(std::mem::replace(existing, info))
         } else {
             self.models.push(info);
+            None
         }
     }
 
@@ -272,6 +280,59 @@ impl ModelCatalog {
 
     pub fn iter(&self) -> impl Iterator<Item = &ModelInfo> {
         self.models.iter()
+    }
+
+    /// All models in deterministic insertion order.
+    pub fn models(&self) -> &[ModelInfo] {
+        &self.models
+    }
+
+    /// Models sorted by id for deterministic display and discovery.
+    pub fn list(&self) -> Vec<ModelInfo> {
+        let mut models = self.models.clone();
+        models.sort_by(|left, right| left.id.cmp(&right.id));
+        models
+    }
+
+    /// Models for one provider sorted by id.
+    pub fn list_for_provider(&self, provider: &str) -> Vec<ModelInfo> {
+        let mut models = self
+            .models
+            .iter()
+            .filter(|model| model.provider == provider)
+            .cloned()
+            .collect::<Vec<_>>();
+        models.sort_by(|left, right| left.id.cmp(&right.id));
+        models
+    }
+
+    /// Case-insensitive substring search over model ids and providers.
+    pub fn search(&self, query: &str) -> Vec<ModelInfo> {
+        let needle = query.trim().to_ascii_lowercase();
+        let mut models = self
+            .models
+            .iter()
+            .filter(|model| {
+                needle.is_empty()
+                    || model.id.to_ascii_lowercase().contains(&needle)
+                    || model.provider.to_ascii_lowercase().contains(&needle)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        models.sort_by(|left, right| left.id.cmp(&right.id));
+        models
+    }
+
+    /// Sorted unique provider names known to the catalog.
+    pub fn providers(&self) -> Vec<String> {
+        let mut providers = self
+            .models
+            .iter()
+            .map(|model| model.provider.clone())
+            .collect::<Vec<_>>();
+        providers.sort();
+        providers.dedup();
+        providers
     }
 
     /// Merge a catalog document into this catalog. Entries replace existing
@@ -381,6 +442,49 @@ fn now_ms() -> u64 {
 
 fn duration_ms(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Validate capability invariants shared by provider catalogs and overlays.
+pub fn validate_model_capabilities(capabilities: &ModelCapabilities) -> Result<(), LoomError> {
+    let error = |message: String| {
+        LoomError::new(ErrorKind::Config, message)
+            .with_retryable(false)
+            .with_phase(ErrorPhase::Setup)
+    };
+    if capabilities.context_window == 0 {
+        return Err(error(
+            "model capabilities context_window must be greater than 0".to_string(),
+        ));
+    }
+    if capabilities.max_output_tokens == 0 {
+        return Err(error(
+            "model capabilities max_output_tokens must be greater than 0".to_string(),
+        ));
+    }
+    if capabilities.max_output_tokens > capabilities.context_window {
+        return Err(error(format!(
+            "model capabilities max_output_tokens ({}) exceeds context_window ({})",
+            capabilities.max_output_tokens, capabilities.context_window
+        )));
+    }
+    if let Some(pricing) = &capabilities.pricing {
+        let prices = [
+            ("input_per_million", pricing.input_per_million),
+            ("output_per_million", pricing.output_per_million),
+            ("cache_read_per_million", pricing.cache_read_per_million),
+            ("cache_write_per_million", pricing.cache_write_per_million),
+        ];
+        for (name, value) in prices {
+            if let Some(value) = value
+                && (!value.is_finite() || value < 0.0)
+            {
+                return Err(error(format!(
+                    "model capabilities pricing.{name} must be a finite non-negative number"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn anthropic_capabilities(

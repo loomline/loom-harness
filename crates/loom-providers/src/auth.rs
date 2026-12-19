@@ -24,6 +24,139 @@ const EXPIRY_SKEW_MS: u64 = 60_000;
 /// matches common provider access-token defaults.
 const DEFAULT_TOKEN_LIFETIME_SECONDS: u64 = 3600;
 
+/// Synchronous API-key backend injected into providers. References are opaque
+/// names chosen by the host (for example an env var name or secret-store key);
+/// missing or blank secrets resolve to `None`.
+pub trait ApiKeyStore: Send + Sync {
+    fn get(&self, key: &str) -> Option<String>;
+}
+
+/// Reads `key` as an environment variable name.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EnvApiKeyStore;
+
+impl EnvApiKeyStore {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl ApiKeyStore for EnvApiKeyStore {
+    fn get(&self, key: &str) -> Option<String> {
+        let key = key.trim();
+        if key.is_empty() {
+            return None;
+        }
+        std::env::var(key)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+    }
+}
+
+/// In-memory API key store for tests and embedded hosts.
+#[derive(Default)]
+pub struct MemoryApiKeyStore {
+    keys: Mutex<HashMap<String, String>>,
+}
+
+impl MemoryApiKeyStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&self, key: impl Into<String>, value: impl Into<String>) {
+        lock_keys(&self.keys).insert(key.into(), value.into());
+    }
+
+    pub fn remove(&self, key: &str) -> Option<String> {
+        lock_keys(&self.keys).remove(key)
+    }
+
+    pub fn snapshot(&self, key: &str) -> Option<String> {
+        lock_keys(&self.keys).get(key).cloned()
+    }
+}
+
+impl ApiKeyStore for MemoryApiKeyStore {
+    fn get(&self, key: &str) -> Option<String> {
+        self.snapshot(key).filter(|value| !value.trim().is_empty())
+    }
+}
+
+/// Queries stores in order and returns the first non-empty secret.
+#[derive(Default)]
+pub struct ChainedApiKeyStore {
+    stores: Vec<Arc<dyn ApiKeyStore>>,
+}
+
+impl ChainedApiKeyStore {
+    pub fn new(stores: impl IntoIterator<Item = Arc<dyn ApiKeyStore>>) -> Self {
+        Self {
+            stores: stores.into_iter().collect(),
+        }
+    }
+
+    pub fn push(&mut self, store: Arc<dyn ApiKeyStore>) {
+        self.stores.push(store);
+    }
+}
+
+impl ApiKeyStore for ChainedApiKeyStore {
+    fn get(&self, key: &str) -> Option<String> {
+        self.stores
+            .iter()
+            .find_map(|store| store.get(key))
+            .filter(|value| !value.trim().is_empty())
+    }
+}
+
+fn lock_keys(
+    keys: &Mutex<HashMap<String, String>>,
+) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
+    keys.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Resolve `env_key` when present and non-blank, otherwise `default_env`, from
+/// the injected [`ApiKeyStore`].
+pub fn resolve_api_key(
+    store: &dyn ApiKeyStore,
+    env_key: Option<&str>,
+    default_env: &str,
+) -> Option<String> {
+    let reference = env_key
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(default_env.trim());
+    if reference.is_empty() {
+        return None;
+    }
+    store
+        .get(reference)
+        .filter(|value| !value.trim().is_empty())
+}
+
+/// Build API-key provider auth from a store reference, failing closed with a
+/// config error when the secret is missing or blank.
+pub fn build_api_key_auth(
+    store: &dyn ApiKeyStore,
+    key_ref: &str,
+) -> Result<ProviderAuth, LoomError> {
+    let key = resolve_api_key(store, Some(key_ref), "")
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| {
+            LoomError::new(
+                ErrorKind::Config,
+                format!(
+                    "API key reference `{}` is not available in the API key store",
+                    key_ref.trim()
+                ),
+            )
+            .with_retryable(false)
+            .with_phase(ErrorPhase::Setup)
+        })?;
+    Ok(ProviderAuth::api_key(key))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OAuthToken {
     pub access_token: String,

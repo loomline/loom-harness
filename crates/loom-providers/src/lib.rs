@@ -6,14 +6,17 @@
 pub mod anthropic;
 pub mod auth;
 pub mod catalog;
+pub mod hooks;
 pub mod images;
 pub mod openai;
 pub mod openai_responses;
 mod openai_responses_stream;
 pub mod retry_after;
+pub mod selection;
 pub mod sse;
 pub mod tokens;
 
+mod catalog_overlay;
 mod defaults;
 mod errors;
 mod params;
@@ -23,15 +26,18 @@ pub use anthropic::{
     AnthropicProvider, build_anthropic_request, build_anthropic_request_with_cache,
 };
 pub use auth::{
-    AuthMode, AuthStyle, CredentialStore, MemoryCredentialStore, OAuthConfig, OAuthToken,
-    ProviderAuth,
+    ApiKeyStore, AuthMode, AuthStyle, ChainedApiKeyStore, CredentialStore, EnvApiKeyStore,
+    MemoryApiKeyStore, MemoryCredentialStore, OAuthConfig, OAuthToken, ProviderAuth,
+    build_api_key_auth, resolve_api_key,
 };
 pub use catalog::{
     CatalogCacheState, CatalogDocument, CatalogMergeStats, CatalogRefreshOutcome, Modality,
-    ModelCapabilities, ModelCatalog, ModelInfo, ModelPricing, media_kind_to_modality,
+    ModelCapabilities, ModelCatalog, ModelCatalogOverlay, ModelInfo, ModelOverride, ModelPricing,
+    VirtualModelDefinition, media_kind_to_modality, validate_model_capabilities,
     validate_request_capabilities,
 };
 pub use errors::{HTTP_STATUS_DETAIL_KEY, attach_http_status, http_status_of};
+pub use hooks::{ProviderRequestContext, RequestHeaderHook, StaticHeaderHook};
 pub use images::{
     ANTHROPIC_MAX_IMAGE_BYTES, ANTHROPIC_MEDIA_LIMITS, MediaLimits, OPENAI_MAX_IMAGE_BYTES,
     OPENAI_MEDIA_LIMITS, validate_request_images, validate_request_media,
@@ -39,6 +45,10 @@ pub use images::{
 pub use openai::{OpenAiProvider, build_openai_request};
 pub use openai_responses::{OpenAiResponsesProvider, build_responses_request};
 pub use retry_after::{parse_http_date, parse_retry_after};
+pub use selection::{
+    ModelSelection, ModelSelectionDecision, ModelSelectionHook, ModelSelectionHookChain,
+    run_model_selection_hooks, validate_model_selection,
+};
 pub use sse::SseDecoder;
 pub use tokens::{
     AUDIO_TOKEN_ESTIMATE, CHARS_PER_TOKEN_ESTIMATE, FILE_TOKEN_ESTIMATE, HeuristicTokenCounter,

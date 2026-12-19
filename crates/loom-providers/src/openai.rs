@@ -9,6 +9,7 @@ use tracing::Instrument;
 
 use crate::auth::{AuthStyle, ProviderAuth, apply_headers, request_headers};
 use crate::errors::{SendOutcome, classify_stream_read_error, send_once};
+use crate::hooks::apply_header_hooks;
 use crate::images::{OPENAI_MEDIA_LIMITS, validate_request_media};
 use crate::params::{insert_openai_tool_choice, insert_stop_openai, insert_top_p, merge_extra};
 use crate::shared::{
@@ -31,6 +32,7 @@ pub struct OpenAiProvider {
     client: reqwest::Client,
     auth: ProviderAuth,
     base_url: String,
+    pub(crate) header_hooks: Vec<std::sync::Arc<dyn crate::hooks::RequestHeaderHook>>,
 }
 
 impl OpenAiProvider {
@@ -43,6 +45,7 @@ impl OpenAiProvider {
             client: reqwest::Client::new(),
             auth: ProviderAuth::api_key(api_key),
             base_url: DEFAULT_BASE_URL.to_string(),
+            header_hooks: Vec::new(),
         }
     }
 
@@ -99,6 +102,7 @@ impl ModelProvider for OpenAiProvider {
         let client = self.client.clone();
         let auth = self.auth.clone();
         let base_url = self.base_url.clone();
+        let header_hooks = self.header_hooks.clone();
 
         Box::pin(async_stream::stream! {
             // Debug-level span: libraries only emit spans; the host installs
@@ -124,7 +128,7 @@ impl ModelProvider for OpenAiProvider {
                 }
             };
             let cancel = request.cancel.clone();
-            let headers = match request_headers(
+            let mut headers = match request_headers(
                 &auth,
                 &client,
                 AuthStyle::Bearer,
@@ -140,6 +144,12 @@ impl ModelProvider for OpenAiProvider {
                     return;
                 }
             };
+            if let Err(error) =
+                apply_header_hooks(&header_hooks, "openai", &request.model, &mut headers)
+            {
+                yield ModelEvent::Error(error);
+                return;
+            }
             let body_text = serde_json::to_string(&body).unwrap_or_else(|_| "{}".to_string());
             let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
 

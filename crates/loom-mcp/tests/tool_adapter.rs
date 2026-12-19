@@ -59,6 +59,7 @@ fn ctx() -> ToolContext {
         tool_name: "adapter".into(),
         cancel: CancellationToken::new(),
         updates: None,
+        nested_depth: 0,
     }
 }
 
@@ -287,6 +288,7 @@ async fn execute_forwards_progress_notifications_as_updates() {
         tool_name: "adapter".into(),
         cancel: CancellationToken::new(),
         updates: Some(ToolUpdateSender::new(tx)),
+        nested_depth: 0,
     };
     let result = adapter.execute(json!({"q": "x"}), ctx).await;
     assert!(!result.is_error);
