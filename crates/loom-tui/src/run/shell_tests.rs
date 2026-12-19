@@ -64,9 +64,10 @@ fn snapshot(session_id: &str, name: Option<&str>) -> Snapshot {
         seq: 0,
         status: SessionStatus::Idle,
         active_turn: None,
-        info: SessionInfo {
-            name: name.map(str::to_string),
-            ..SessionInfo::default()
+        info: {
+            let mut info = SessionInfo::default();
+            info.name = name.map(str::to_string);
+            info
         },
         messages: Vec::new(),
         history_cursor: None,

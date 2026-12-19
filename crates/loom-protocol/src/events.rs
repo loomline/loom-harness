@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -22,6 +24,7 @@ pub struct SessionEventParams {
 /// wire names differ from the core enum (`signature_delta` is exposed as
 /// `thinking_signature_delta`), so the protocol owns its own copy.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MessageDelta {
     TextDelta {
@@ -76,6 +79,7 @@ impl From<CoreMessageDelta> for MessageDelta {
 /// Transient tool progress payload for `tool_update` events; never persisted or
 /// replayed on resume.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ToolUpdate {
     StdoutDelta { delta: String },
@@ -111,8 +115,11 @@ pub struct SessionPlanState {
 }
 
 /// Model-visible session metadata reported in snapshots and `state_changed`
-/// events.
+/// events. Every field is optional so hosts without coding-agent concepts can
+/// report only the metadata they support; `metadata` carries host-defined
+/// values.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SessionInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -122,10 +129,12 @@ pub struct SessionInfo {
     pub permission_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_level: Option<String>,
-    #[serde(default)]
-    pub plan: SessionPlanState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<SessionPlanState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<ContextUsage>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, Value>,
 }
 
 /// Aggregate token usage and optional estimated cost for a session snapshot.
@@ -145,6 +154,7 @@ pub struct SessionUsageSummary {
 
 /// Severity level of an extension-provided session status line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum ExtensionStateLevel {
     Info,
@@ -173,6 +183,7 @@ pub struct ExtensionStateSnapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 // Wire schema is fixed by the protocol; boxing the widest variants would
 // change the public shape for consumers constructing events directly.
 #[allow(clippy::large_enum_variant)]

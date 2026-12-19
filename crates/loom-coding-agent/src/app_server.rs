@@ -283,17 +283,15 @@ impl SessionBackend for CodingSessionBackend {
     }
 
     fn session_info(&self) -> SessionInfo {
-        SessionInfo {
-            name: None,
-            model: Some(self.session.model().to_string()),
-            permission_mode: Some(self.session.permission_mode().as_str().to_string()),
-            thinking_level: self.session.thinking_level().map(str::to_string),
-            plan: SessionPlanState {
-                active: self.session.is_plan_mode(),
-                contents: self.session.plan_contents(),
-            },
-            context: None,
-        }
+        let mut info = SessionInfo::default();
+        info.model = Some(self.session.model().to_string());
+        info.permission_mode = Some(self.session.permission_mode().as_str().to_string());
+        info.thinking_level = self.session.thinking_level().map(str::to_string);
+        info.plan = Some(SessionPlanState {
+            active: self.session.is_plan_mode(),
+            contents: self.session.plan_contents(),
+        });
+        info
     }
 
     fn context_window(&self) -> Option<u64> {

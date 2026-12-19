@@ -67,9 +67,10 @@ fn every_session_event_variant_roundtrips_with_wire_type_name() {
         ),
         (
             SessionEvent::StateChanged {
-                info: SessionInfo {
-                    model: Some("claude".into()),
-                    ..Default::default()
+                info: {
+                    let mut info = SessionInfo::default();
+                    info.model = Some("claude".into());
+                    info
                 },
             },
             "state_changed",

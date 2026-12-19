@@ -170,7 +170,11 @@ impl AppState {
             "plan" => match arguments.to_ascii_lowercase().as_str() {
                 "" => {
                     self.modals.push(Modal::PlanView {
-                        contents: self.info.plan.contents.clone(),
+                        contents: self
+                            .info
+                            .plan
+                            .as_ref()
+                            .and_then(|plan| plan.contents.clone()),
                         scroll: 0,
                     });
                     Vec::new()

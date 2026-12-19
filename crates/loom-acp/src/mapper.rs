@@ -159,6 +159,7 @@ impl EventMapper {
                     ToolUpdate::StdoutDelta { delta } => delta,
                     ToolUpdate::StderrDelta { delta } => delta,
                     ToolUpdate::Progress { data } => format!("progress: {data}"),
+                    _ => String::new(),
                 };
                 if !text.is_empty() {
                     emit(
@@ -259,10 +260,9 @@ impl EventMapper {
                 None
             }
             SessionEvent::StateChanged { info } => {
-                let current = if info.plan.active {
-                    info.plan.contents
-                } else {
-                    None
+                let current = match info.plan {
+                    Some(plan) if plan.active => plan.contents,
+                    _ => None,
                 };
                 if current != self.last_plan {
                     let entries = current.as_deref().map(plan_entries).unwrap_or_default();
@@ -280,6 +280,7 @@ impl EventMapper {
             | SessionEvent::Error { .. }
             | SessionEvent::ExtensionState { .. }
             | SessionEvent::UiDescriptors { .. } => None,
+            _ => None,
         }
     }
 

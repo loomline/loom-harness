@@ -330,6 +330,30 @@ fn session_params_roundtrip() {
 }
 
 #[test]
+fn session_info_without_plan_or_metadata_roundtrips() {
+    let minimal: SessionInfo = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(minimal, SessionInfo::default());
+    assert!(minimal.plan.is_none());
+    assert!(minimal.metadata.is_empty());
+    assert_eq!(serde_json::to_value(&minimal).unwrap(), json!({}));
+
+    let value = json!({
+        "plan": {"active": true, "contents": "steps"},
+        "metadata": {"app": "assistant", "count": 2}
+    });
+    let info: SessionInfo = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(
+        info.plan,
+        Some(SessionPlanState {
+            active: true,
+            contents: Some("steps".into()),
+        })
+    );
+    assert_eq!(info.metadata["app"], json!("assistant"));
+    assert_eq!(serde_json::to_value(&info).unwrap(), value);
+}
+
+#[test]
 fn results_roundtrip_and_wire_names() {
     let attachment = AttachmentRef {
         artifact_ref: artifact_ref(),
@@ -340,6 +364,20 @@ fn results_roundtrip_and_wire_names() {
         kind: MediaKind::Image,
     };
 
+    let mut info = SessionInfo::default();
+    info.name = Some("notes".into());
+    info.model = Some("claude".into());
+    info.permission_mode = Some("default".into());
+    info.thinking_level = Some("high".into());
+    info.plan = Some(SessionPlanState {
+        active: true,
+        contents: Some("plan body".into()),
+    });
+    info.context = Some(ContextUsage {
+        prompt_tokens: 1200,
+        context_window: 200_000,
+    });
+    info.metadata.insert("host".into(), json!("notes"));
     let snapshot = Snapshot {
         session_id: "s1".into(),
         log_epoch: 3,
@@ -349,20 +387,7 @@ fn results_roundtrip_and_wire_names() {
             turn_id: "t1".into(),
             index: 1,
         }),
-        info: SessionInfo {
-            name: Some("notes".into()),
-            model: Some("claude".into()),
-            permission_mode: Some("default".into()),
-            thinking_level: Some("high".into()),
-            plan: SessionPlanState {
-                active: true,
-                contents: Some("plan body".into()),
-            },
-            context: Some(ContextUsage {
-                prompt_tokens: 1200,
-                context_window: 200_000,
-            }),
-        },
+        info,
         messages: vec![SnapshotMessage {
             entry_id: Some("e1".into()),
             message: assistant_message_with_media(),
@@ -386,6 +411,7 @@ fn results_roundtrip_and_wire_names() {
     assert_eq!(value["active_turn"]["turn_id"], "t1");
     assert_eq!(value["info"]["model"], "claude");
     assert_eq!(value["info"]["plan"]["active"], true);
+    assert_eq!(value["info"]["metadata"]["host"], "notes");
     assert_eq!(value["info"]["context"]["prompt_tokens"], 1200);
     assert_eq!(value["messages"][0]["entry_id"], "e1");
     assert_eq!(value["history_cursor"], "e1");
@@ -421,13 +447,9 @@ fn results_roundtrip_and_wire_names() {
     assert!(value.get("history_cursor").is_none());
     assert!(value.get("usage").is_none());
     assert!(value["info"].get("model").is_none());
-    assert_eq!(value["info"]["plan"], json!({"active": false}));
-    assert!(
-        value["info"]
-            .get("plan")
-            .and_then(|plan| plan.get("contents"))
-            .is_none()
-    );
+    assert_eq!(value["info"], json!({}));
+    assert!(value["info"].get("plan").is_none());
+    assert!(value["info"].get("metadata").is_none());
     assert_eq!(serde_json::from_value::<Snapshot>(value).unwrap(), idle);
 
     let results = [

@@ -312,7 +312,7 @@ async fn backend_session_info_thinking_and_context_usage() {
     assert_eq!(info.model.as_deref(), Some("test-model"));
     assert_eq!(info.permission_mode.as_deref(), Some("default"));
     assert_eq!(info.thinking_level, None);
-    assert!(!info.plan.active);
+    assert!(!info.plan.as_ref().expect("plan state").active);
     assert_eq!(info.context, None);
 
     backend.set_thinking_level("high").await.unwrap();

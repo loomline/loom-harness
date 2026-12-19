@@ -444,6 +444,7 @@ impl Transcript {
             | SessionEvent::InteractionResolved { .. }
             | SessionEvent::ExtensionState { .. }
             | SessionEvent::UiDescriptors { .. } => false,
+            _ => false,
         }
     }
 
@@ -515,6 +516,7 @@ impl Transcript {
             | MessageDelta::ToolCallStart { .. }
             | MessageDelta::ToolCallArgsDelta { .. }
             | MessageDelta::BlockEnd { .. } => return false,
+            _ => return false,
         };
         if text.is_empty() {
             return false;
@@ -706,6 +708,7 @@ impl Transcript {
                     return false;
                 }
             }
+            _ => return false,
         }
         self.cells[index].invalidate();
         self.cells[index].set_finalized(false);

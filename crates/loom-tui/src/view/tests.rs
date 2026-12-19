@@ -168,17 +168,16 @@ fn compose_footer_aligns_truncates_and_never_exceeds_width() {
 fn footer_line_combines_hint_status_and_activity_within_width() {
     let theme = Theme::dark();
     let mut state = test_state();
-    state.info = SessionInfo {
-        name: Some("demo".to_string()),
-        model: Some("claude-sonnet".to_string()),
-        permission_mode: Some("default".to_string()),
-        thinking_level: Some("off".to_string()),
-        plan: SessionPlanState {
-            active: true,
-            contents: None,
-        },
-        context: None,
-    };
+    let mut info = SessionInfo::default();
+    info.name = Some("demo".to_string());
+    info.model = Some("claude-sonnet".to_string());
+    info.permission_mode = Some("default".to_string());
+    info.thinking_level = Some("off".to_string());
+    info.plan = Some(SessionPlanState {
+        active: true,
+        contents: None,
+    });
+    state.info = info;
     state.context = Some(ContextUsage {
         prompt_tokens: 40,
         context_window: 64_000,

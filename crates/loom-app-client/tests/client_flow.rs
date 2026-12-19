@@ -230,17 +230,15 @@ impl SessionBackend for MiniBackend {
     }
 
     fn session_info(&self) -> SessionInfo {
-        SessionInfo {
-            name: None,
-            model: self.model.clone(),
-            permission_mode: self.permission_mode.clone(),
-            thinking_level: self.thinking_level.clone(),
-            plan: SessionPlanState {
-                active: self.plan_active,
-                contents: None,
-            },
-            context: None,
-        }
+        let mut info = SessionInfo::default();
+        info.model = self.model.clone();
+        info.permission_mode = self.permission_mode.clone();
+        info.thinking_level = self.thinking_level.clone();
+        info.plan = Some(SessionPlanState {
+            active: self.plan_active,
+            contents: None,
+        });
+        info
     }
 
     async fn set_thinking_level(&mut self, level: &str) -> Result<(), LoomError> {

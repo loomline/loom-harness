@@ -15,6 +15,12 @@ fn context(prompt: u64, window: u64) -> ContextUsage {
     }
 }
 
+fn info_with_model(model: &str) -> SessionInfo {
+    let mut info = SessionInfo::default();
+    info.model = Some(model.to_string());
+    info
+}
+
 #[test]
 fn events_for_another_session_are_ignored() {
     let mut state = new_state();
@@ -32,24 +38,15 @@ fn events_for_another_session_are_ignored() {
 #[test]
 fn duplicate_and_old_sequences_are_ignored() {
     let mut state = new_state();
-    let info = SessionInfo {
-        model: Some("first".to_string()),
-        ..Default::default()
-    };
+    let info = info_with_model("first");
     state.handle_session_event(&event(11, SessionEvent::StateChanged { info }));
     assert_eq!(state.info.model.as_deref(), Some("first"));
 
-    let info = SessionInfo {
-        model: Some("second".to_string()),
-        ..Default::default()
-    };
+    let info = info_with_model("second");
     state.handle_session_event(&event(11, SessionEvent::StateChanged { info }));
     assert_eq!(state.info.model.as_deref(), Some("first"));
 
-    let info = SessionInfo {
-        model: Some("older".to_string()),
-        ..Default::default()
-    };
+    let info = info_with_model("older");
     state.handle_session_event(&event(5, SessionEvent::StateChanged { info }));
     assert_eq!(state.info.model.as_deref(), Some("first"));
 }
@@ -57,24 +54,15 @@ fn duplicate_and_old_sequences_are_ignored() {
 #[test]
 fn gap_is_accepted_and_advances_cursor() {
     let mut state = new_state();
-    let info = SessionInfo {
-        model: Some("after-gap".to_string()),
-        ..Default::default()
-    };
+    let info = info_with_model("after-gap");
     state.handle_session_event(&event(15, SessionEvent::StateChanged { info }));
     assert_eq!(state.info.model.as_deref(), Some("after-gap"));
 
-    let info = SessionInfo {
-        model: Some("next".to_string()),
-        ..Default::default()
-    };
+    let info = info_with_model("next");
     state.handle_session_event(&event(16, SessionEvent::StateChanged { info }));
     assert_eq!(state.info.model.as_deref(), Some("next"));
 
-    let info = SessionInfo {
-        model: Some("stale".to_string()),
-        ..Default::default()
-    };
+    let info = info_with_model("stale");
     state.handle_session_event(&event(14, SessionEvent::StateChanged { info }));
     assert_eq!(state.info.model.as_deref(), Some("next"));
 }
@@ -161,14 +149,13 @@ fn agent_start_and_end_toggle_running_and_request_refresh() {
 #[test]
 fn state_changed_replaces_info_and_context() {
     let mut state = new_state();
-    let info = SessionInfo {
-        name: Some("renamed".to_string()),
-        model: Some("claude-opus".to_string()),
-        permission_mode: Some("bypass".to_string()),
-        thinking_level: Some("high".to_string()),
-        plan: Default::default(),
-        context: Some(context(500, 2000)),
-    };
+    let mut info = SessionInfo::default();
+    info.name = Some("renamed".to_string());
+    info.model = Some("claude-opus".to_string());
+    info.permission_mode = Some("bypass".to_string());
+    info.thinking_level = Some("high".to_string());
+    info.plan = Some(Default::default());
+    info.context = Some(context(500, 2000));
     state.handle_session_event(&event(
         11,
         SessionEvent::StateChanged { info: info.clone() },

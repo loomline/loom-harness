@@ -327,8 +327,40 @@ fn initialize_and_envelope_samples_match_definitions() {
 }
 
 #[test]
+fn session_info_requires_no_fields_and_allows_metadata() {
+    let schema = protocol_schema();
+    let definition = &schema["definitions"]["SessionInfo"];
+    assert!(definition.get("required").is_none());
+    let minimal = serde_json::to_value(SessionInfo::default()).unwrap();
+    assert_eq!(minimal, json!({}));
+    validate_definition(&schema, "SessionInfo", &minimal);
+    let with_metadata = json!({
+        "metadata": { "app": "assistant", "step": 2 },
+        "plan": { "active": true, "contents": "steps" }
+    });
+    validate_definition(&schema, "SessionInfo", &with_metadata);
+    let decoded: SessionInfo = serde_json::from_value(with_metadata).unwrap();
+    assert_eq!(decoded.metadata["app"], "assistant");
+    assert!(decoded.plan.as_ref().is_some_and(|plan| plan.active));
+}
+
+#[test]
 fn snapshot_sample_matches_definition() {
     let schema = protocol_schema();
+    let mut info = SessionInfo::default();
+    info.name = Some("Demo".to_string());
+    info.model = Some("model-a".to_string());
+    info.permission_mode = Some("ask".to_string());
+    info.thinking_level = Some("high".to_string());
+    info.plan = Some(SessionPlanState {
+        active: true,
+        contents: Some("plan".to_string()),
+    });
+    info.context = Some(ContextUsage {
+        prompt_tokens: 10,
+        context_window: 100,
+    });
+    info.metadata.insert("app".to_string(), json!("demo"));
     let snapshot = Snapshot {
         session_id: "session-1".to_string(),
         log_epoch: 2,
@@ -338,20 +370,7 @@ fn snapshot_sample_matches_definition() {
             turn_id: "turn-1".to_string(),
             index: 1,
         }),
-        info: SessionInfo {
-            name: Some("Demo".to_string()),
-            model: Some("model-a".to_string()),
-            permission_mode: Some("ask".to_string()),
-            thinking_level: Some("high".to_string()),
-            plan: SessionPlanState {
-                active: true,
-                contents: Some("plan".to_string()),
-            },
-            context: Some(ContextUsage {
-                prompt_tokens: 10,
-                context_window: 100,
-            }),
-        },
+        info,
         messages: vec![SnapshotMessage {
             entry_id: Some("entry-1".to_string()),
             message: Message::user("hi"),

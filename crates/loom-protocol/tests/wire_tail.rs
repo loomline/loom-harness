@@ -14,19 +14,17 @@ fn event_params(event: SessionEvent) -> SessionEventParams {
 
 #[test]
 fn new_wire_shapes_roundtrip_and_omit_optional_fields() {
-    let state = SessionEvent::StateChanged {
-        info: SessionInfo {
-            name: Some("work".into()),
-            model: Some("claude".into()),
-            permission_mode: Some("default".into()),
-            thinking_level: Some("medium".into()),
-            plan: SessionPlanState::default(),
-            context: Some(ContextUsage {
-                prompt_tokens: 400,
-                context_window: 100_000,
-            }),
-        },
-    };
+    let mut info = SessionInfo::default();
+    info.name = Some("work".into());
+    info.model = Some("claude".into());
+    info.permission_mode = Some("default".into());
+    info.thinking_level = Some("medium".into());
+    info.plan = Some(SessionPlanState::default());
+    info.context = Some(ContextUsage {
+        prompt_tokens: 400,
+        context_window: 100_000,
+    });
+    let state = SessionEvent::StateChanged { info };
     let value = serde_json::to_value(event_params(state.clone())).unwrap();
     assert_eq!(value["event"]["type"], "state_changed");
     assert_eq!(value["event"]["info"]["name"], "work");

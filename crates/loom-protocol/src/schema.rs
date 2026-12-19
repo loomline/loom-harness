@@ -386,7 +386,7 @@ fn definitions() -> Value {
     add(
         "SessionInfo",
         object(
-            &["plan"],
+            &[],
             vec![
                 ("name", string()),
                 ("model", string()),
@@ -394,6 +394,7 @@ fn definitions() -> Value {
                 ("thinking_level", string()),
                 ("plan", reference("SessionPlanState")),
                 ("context", reference("ContextUsage")),
+                ("metadata", json!({ "type": "object" })),
             ],
         ),
     );

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use loom_app_client::{
     AppClient, ClientConfig, ClientError, EventStream, ExtensionUiAction, SessionInfo,
-    SessionPlanState, SessionStatus, Snapshot, connect_stream,
+    SessionStatus, Snapshot, connect_stream,
 };
 use loom_protocol::{PromptContent, StreamingBehavior, parse_frame_bytes, read_frame, write_frame};
 use serde_json::{Value, json};
@@ -180,17 +180,7 @@ fn minimal_snapshot() -> Snapshot {
         seq: 0,
         status: SessionStatus::Idle,
         active_turn: None,
-        info: SessionInfo {
-            name: None,
-            model: None,
-            permission_mode: None,
-            thinking_level: None,
-            plan: SessionPlanState {
-                active: false,
-                contents: None,
-            },
-            context: None,
-        },
+        info: SessionInfo::default(),
         messages: Vec::new(),
         history_cursor: None,
         pending_interactions: Vec::new(),

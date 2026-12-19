@@ -53,7 +53,7 @@ pub(crate) fn footer_left_spans(state: &AppState, theme: &Theme) -> Vec<Span<'st
     if let Some(mode) = trimmed_field(state.info.permission_mode.as_deref()) {
         push_segment(&mut spans, &mode, theme.footer, theme);
     }
-    if state.info.plan.active {
+    if state.info.plan.as_ref().is_some_and(|plan| plan.active) {
         push_segment(&mut spans, "plan", theme.accent, theme);
     }
     if let Some(level) = trimmed_field(state.info.thinking_level.as_deref()) {
@@ -85,6 +85,7 @@ pub(crate) fn footer_left_spans(state: &AppState, theme: &Theme) -> Vec<Span<'st
             ExtensionStateLevel::Warning => theme.warning,
             ExtensionStateLevel::Error => theme.error,
             ExtensionStateLevel::Success => theme.success,
+            _ => theme.footer,
         };
         push_segment(&mut spans, &label, style, theme);
     }

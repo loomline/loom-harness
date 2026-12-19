@@ -671,19 +671,21 @@ fn protocol_capability_negotiation_and_type_roundtrips() {
             turn_id: "turn-1".to_string(),
             index: 1,
         }),
-        info: SessionInfo {
-            name: Some("demo".to_string()),
-            model: Some("scripted".to_string()),
-            permission_mode: Some("ask".to_string()),
-            thinking_level: Some("medium".to_string()),
-            plan: SessionPlanState {
+        info: {
+            let mut info = SessionInfo::default();
+            info.name = Some("demo".to_string());
+            info.model = Some("scripted".to_string());
+            info.permission_mode = Some("ask".to_string());
+            info.thinking_level = Some("medium".to_string());
+            info.plan = Some(SessionPlanState {
                 active: true,
                 contents: Some("plan".to_string()),
-            },
-            context: Some(ContextUsage {
+            });
+            info.context = Some(ContextUsage {
                 prompt_tokens: 10,
                 context_window: 1000,
-            }),
+            });
+            info
         },
         messages: vec![SnapshotMessage {
             entry_id: Some("entry-1".to_string()),

@@ -172,7 +172,11 @@ fn display_switches_and_validates_mode() {
 #[test]
 fn plan_view_and_toggle() {
     let mut state = new_state();
-    state.info.plan.contents = Some("1. do the thing".to_string());
+    state
+        .info
+        .plan
+        .get_or_insert_with(Default::default)
+        .contents = Some("1. do the thing".to_string());
     assert!(run_slash(&mut state, "/plan").is_empty());
     match state.modals.top() {
         Some(Modal::PlanView { contents, scroll }) => {

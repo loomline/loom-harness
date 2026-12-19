@@ -24,6 +24,7 @@ pub struct ModelListResult {
 
 /// Source of an invocable command or trigger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum CommandKind {
     Extension,
@@ -217,6 +218,7 @@ pub struct SessionUnsubscribeResult {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum SessionStatus {
     Idle,
@@ -299,6 +301,7 @@ pub struct SessionPromptResult {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum CancelStatus {
     Cancelling,
@@ -311,6 +314,7 @@ pub struct SessionCancelResult {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum CompactStatus {
     Compacted,
@@ -323,6 +327,7 @@ pub struct SessionCompactResult {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum InteractionResolveStatus {
     Resolved,
@@ -350,6 +355,7 @@ pub struct AttachmentRef {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum AttachmentBeginState {
     Staging,

@@ -1278,6 +1278,9 @@
         "context": {
           "$ref": "#/definitions/ContextUsage"
         },
+        "metadata": {
+          "type": "object"
+        },
         "model": {
           "type": "string"
         },
@@ -1294,9 +1297,6 @@
           "type": "string"
         }
       },
-      "required": [
-        "plan"
-      ],
       "type": "object"
     },
     "SessionLoadResult": {
