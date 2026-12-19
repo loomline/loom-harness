@@ -174,6 +174,7 @@ fn renderer_shows_image_placeholder_for_media_tool_result() {
             }],
             is_error: false,
             error: None,
+            structured_output: None,
         },
         is_error: false,
     });

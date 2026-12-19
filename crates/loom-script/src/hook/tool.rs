@@ -190,6 +190,7 @@ fn apply_legacy_result_checked(
                     content: Vec::new(),
                     is_error,
                     error: is_error.then(|| LoomError::tool("tool returned an error")),
+                    structured_output: None,
                 })
             }
             JsonValue::Object(_) | JsonValue::Array(_) => {

@@ -195,6 +195,8 @@ fn search_and_activate_matches_and_reports_new_tools() {
         SearchOutcome {
             matched_groups: vec![],
             newly_active_tools: vec![],
+            matched_namespaces: vec![],
+            matched_tools: vec![],
         }
     );
 

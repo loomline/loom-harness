@@ -378,6 +378,7 @@ fn preview_result(result: &ToolResult) -> ToolResult {
         content: preview_blocks(&result.content, true),
         is_error: result.is_error,
         error: result.error.clone(),
+        structured_output: None,
     }
 }
 

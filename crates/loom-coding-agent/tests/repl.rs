@@ -524,6 +524,7 @@ fn renderer_tool_end_error_and_empty_output() {
             content: vec![],
             is_error: false,
             error: None,
+            structured_output: None,
         },
         is_error: false,
     }]);

@@ -1,10 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::LoomError;
-use crate::tool::{Tool, ToolDefinition, ToolOrigin};
+use crate::loadout::{ToolDescriptor, ToolLoadout};
+use crate::tool::{Tool, ToolDefinition, ToolExposure, ToolOrigin};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolGroup {
@@ -31,89 +32,33 @@ impl ToolGroup {
     }
 }
 
+/// Result of a host-owned tool search. `matched_groups` and
+/// `newly_active_tools` keep the original shape; `matched_namespaces` and
+/// `matched_tools` report the additional namespace/tool matches.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchOutcome {
     pub matched_groups: Vec<String>,
     pub newly_active_tools: Vec<String>,
-}
-
-#[derive(Debug, Clone)]
-struct GroupEntry {
-    group: ToolGroup,
-    /// (name, description) for declared tools that exist in the toolkit.
-    /// Missing tool names are kept in `group.tools` but never exposed.
-    tools: Vec<(String, String)>,
+    pub matched_namespaces: Vec<String>,
+    pub matched_tools: Vec<String>,
 }
 
 /// Shared activation state. Holds only names/groups, never tool or Toolkit
 /// handles, so tool search implementations can hold a `Toolkit` without
 /// forming an `Arc` cycle.
-struct GroupRuntime {
-    entries: Vec<GroupEntry>,
-    grouped_tools: HashSet<String>,
-    /// Shared with toolkits derived through [`Toolkit::with_tool`] so tool
-    /// search activation stays visible across both views.
-    active: Arc<Mutex<HashSet<String>>>,
+struct SharedActivation {
+    active_groups: HashSet<String>,
+    /// Tools activated individually through `activate_tool`, search, or a
+    /// loadout namespace activation.
+    extra_active: HashSet<String>,
 }
 
-impl GroupRuntime {
-    fn tool_active_with(&self, active: &HashSet<String>, name: &str) -> bool {
-        if !self.grouped_tools.contains(name) {
-            return true;
-        }
-        self.entries.iter().any(|entry| {
-            active.contains(&entry.group.name) && entry.group.tools.iter().any(|tool| tool == name)
-        })
-    }
-
-    fn search_and_activate(&self, query: &str) -> SearchOutcome {
-        let needle = query.trim().to_lowercase();
-        if needle.is_empty() {
-            return SearchOutcome {
-                matched_groups: Vec::new(),
-                newly_active_tools: Vec::new(),
-            };
-        }
-        let matched: Vec<usize> = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| {
-                entry.group.name.to_lowercase().contains(&needle)
-                    || entry.group.description.to_lowercase().contains(&needle)
-                    || entry.tools.iter().any(|(name, description)| {
-                        name.to_lowercase().contains(&needle)
-                            || description.to_lowercase().contains(&needle)
-                    })
-            })
-            .map(|(index, _)| index)
-            .collect();
-        let matched_groups: Vec<String> = matched
-            .iter()
-            .map(|&index| self.entries[index].group.name.clone())
-            .collect();
-
-        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        let mut newly_active_tools = Vec::new();
-        let mut seen = HashSet::new();
-        for &index in &matched {
-            for (name, _) in &self.entries[index].tools {
-                if !seen.insert(name.clone()) {
-                    continue;
-                }
-                if !self.tool_active_with(&active, name) {
-                    newly_active_tools.push(name.clone());
-                }
-            }
-        }
-        for &index in &matched {
-            active.insert(self.entries[index].group.name.clone());
-        }
-        SearchOutcome {
-            matched_groups,
-            newly_active_tools,
-        }
-    }
+/// Narrow-only policy overlay produced by applying a loadout.
+#[derive(Clone)]
+struct LoadoutOverlay {
+    ceiling: BTreeSet<String>,
+    denied: BTreeSet<String>,
+    enabled: BTreeSet<String>,
 }
 
 fn metadata_lines(groups: &[ToolGroup]) -> String {
@@ -137,13 +82,16 @@ struct ToolEntry {
     origin: ToolOrigin,
 }
 
-/// Tool registry with on-demand tool groups. Ungrouped tools are always active;
-/// grouped tools are visible only while at least one of their groups is active.
+/// Tool registry with exposure tiers, groups, namespaces, and loadout
+/// overlays. Ungrouped Direct tools are active by default; grouped tools need
+/// an active group or individual activation; Deferred tools also need
+/// `default_active` or individual activation; Hidden tools are never active.
 #[derive(Clone)]
 pub struct Toolkit {
     entries: Vec<ToolEntry>,
     groups: Vec<ToolGroup>,
-    runtime: Arc<GroupRuntime>,
+    shared: Arc<Mutex<SharedActivation>>,
+    overlay: Option<Arc<LoadoutOverlay>>,
 }
 
 impl Toolkit {
@@ -165,37 +113,30 @@ impl Toolkit {
             .into_iter()
             .map(|(tool, origin)| ToolEntry { tool, origin })
             .collect();
-        let (runtime_entries, grouped_tools) = runtime_parts(&entries, &groups);
-        let mut active = HashSet::new();
-        for group in &groups {
-            if group.default_active {
-                active.insert(group.name.clone());
-            }
-        }
-        let runtime = Arc::new(GroupRuntime {
-            entries: runtime_entries,
-            grouped_tools,
-            active: Arc::new(Mutex::new(active)),
-        });
+        let active_groups = groups
+            .iter()
+            .filter(|group| group.default_active)
+            .map(|group| group.name.clone())
+            .collect();
         Self {
             entries,
             groups,
-            runtime,
+            shared: Arc::new(Mutex::new(SharedActivation {
+                active_groups,
+                extra_active: HashSet::new(),
+            })),
+            overlay: None,
         }
     }
 
-    /// Derive a toolkit with new entries while sharing activation state.
+    /// Derive a toolkit with new entries while sharing activation state and
+    /// any loadout overlay.
     fn derived(&self, entries: Vec<ToolEntry>) -> Toolkit {
-        let (runtime_entries, grouped_tools) = runtime_parts(&entries, &self.groups);
-        let runtime = Arc::new(GroupRuntime {
-            entries: runtime_entries,
-            grouped_tools,
-            active: self.runtime.active.clone(),
-        });
         Self {
             entries,
             groups: self.groups.clone(),
-            runtime,
+            shared: self.shared.clone(),
+            overlay: self.overlay.clone(),
         }
     }
 
@@ -203,10 +144,7 @@ impl Toolkit {
         &self.groups
     }
 
-    /// Returns a derived toolkit with an extra ungrouped tool appended. The
-    /// derived runtime resolves group metadata from the combined tool list and
-    /// shares activation state with this toolkit, so dynamically activated
-    /// groups stay visible across both views.
+    /// Returns a derived toolkit with an extra ungrouped tool appended.
     pub fn with_tool(&self, tool: Arc<dyn Tool>) -> Toolkit {
         self.with_tool_origin(tool, ToolOrigin::Builtin)
     }
@@ -220,8 +158,7 @@ impl Toolkit {
     }
 
     /// Returns a derived toolkit with `tool` replacing any existing tools of
-    /// the same name, or appended when the name is unused. Activation state is
-    /// shared with this toolkit just like [`Toolkit::with_tool`].
+    /// the same name, or appended when the name is unused.
     pub fn with_replaced_tool(&self, tool: Arc<dyn Tool>) -> Toolkit {
         self.with_replaced_tool_origin(tool, ToolOrigin::Builtin)
     }
@@ -251,6 +188,75 @@ impl Toolkit {
         self.derived(entries)
     }
 
+    fn group_names_for(&self, name: &str) -> Vec<String> {
+        self.groups
+            .iter()
+            .filter(|group| group.tools.iter().any(|tool| tool == name))
+            .map(|group| group.name.clone())
+            .collect()
+    }
+
+    fn descriptor_for(&self, entry: &ToolEntry) -> ToolDescriptor {
+        let tool = &entry.tool;
+        let name = tool.name().to_string();
+        ToolDescriptor {
+            name: name.clone(),
+            description: tool.description().to_string(),
+            namespace: tool.namespace().map(str::to_string),
+            exposure: tool.exposure(),
+            origin: entry.origin.clone(),
+            groups: self.group_names_for(&name),
+            default_active: tool.default_active(),
+            read_only: tool.is_read_only(),
+            annotations: tool.annotations(),
+        }
+    }
+
+    fn entry_active(
+        &self,
+        entry: &ToolEntry,
+        shared: &SharedActivation,
+        overlay: Option<&LoadoutOverlay>,
+    ) -> bool {
+        let name = entry.tool.name();
+        let exposure = entry.tool.exposure();
+        if exposure == ToolExposure::Hidden {
+            return false;
+        }
+        if let Some(overlay) = overlay
+            && (!overlay.ceiling.contains(name) || overlay.denied.contains(name))
+        {
+            return false;
+        }
+        let extra_active = shared.extra_active.contains(name)
+            || overlay.is_some_and(|overlay| overlay.enabled.contains(name));
+        let grouped = self
+            .groups
+            .iter()
+            .any(|group| group.tools.iter().any(|tool| tool == name));
+        let group_active = self.groups.iter().any(|group| {
+            shared.active_groups.contains(&group.name)
+                && group.tools.iter().any(|tool| tool == name)
+        });
+        let group_ok = !grouped || group_active || extra_active;
+        let exposure_ok = match exposure {
+            ToolExposure::Direct | ToolExposure::ModelOnly => true,
+            ToolExposure::Deferred => entry.tool.default_active() || extra_active,
+            ToolExposure::Hidden => false,
+        };
+        group_ok && exposure_ok
+    }
+
+    fn active_name_set(&self) -> HashSet<String> {
+        let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let overlay = self.overlay.as_deref();
+        self.entries
+            .iter()
+            .filter(|entry| self.entry_active(entry, &shared, overlay))
+            .map(|entry| entry.tool.name().to_string())
+            .collect()
+    }
+
     pub fn all_tools(&self) -> Vec<Arc<dyn Tool>> {
         self.entries
             .iter()
@@ -273,14 +279,11 @@ impl Toolkit {
     }
 
     pub fn active_tools_with_origins(&self) -> Vec<(Arc<dyn Tool>, ToolOrigin)> {
-        let active = self
-            .runtime
-            .active
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let overlay = self.overlay.as_deref();
         self.entries
             .iter()
-            .filter(|entry| self.runtime.tool_active_with(&active, entry.tool.name()))
+            .filter(|entry| self.entry_active(entry, &shared, overlay))
             .map(|entry| (entry.tool.clone(), entry.origin.clone()))
             .collect()
     }
@@ -299,27 +302,41 @@ impl Toolkit {
             .collect()
     }
 
+    /// Active tools excluding Hidden and ModelOnly entries.
+    pub fn user_visible_tools(&self) -> Vec<Arc<dyn Tool>> {
+        self.active_tools()
+            .into_iter()
+            .filter(|tool| {
+                !matches!(
+                    tool.exposure(),
+                    ToolExposure::Hidden | ToolExposure::ModelOnly
+                )
+            })
+            .collect()
+    }
+
+    /// Model-visible definitions for user-facing listings (excludes Hidden and
+    /// ModelOnly tools).
+    pub fn user_visible_definitions(&self) -> Vec<ToolDefinition> {
+        self.user_visible_tools()
+            .iter()
+            .map(|tool| ToolDefinition::from(&tool.spec()))
+            .collect()
+    }
+
     pub fn is_tool_active(&self, name: &str) -> bool {
-        if !self.entries.iter().any(|entry| entry.tool.name() == name) {
+        let Some(entry) = self.entries.iter().find(|entry| entry.tool.name() == name) else {
             return false;
-        }
-        let active = self
-            .runtime
-            .active
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        self.runtime.tool_active_with(&active, name)
+        };
+        let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        self.entry_active(entry, &shared, self.overlay.as_deref())
     }
 
     pub fn active_groups(&self) -> Vec<String> {
-        let active = self
-            .runtime
-            .active
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         self.groups
             .iter()
-            .filter(|group| active.contains(&group.name))
+            .filter(|group| shared.active_groups.contains(&group.name))
             .map(|group| group.name.clone())
             .collect()
     }
@@ -328,71 +345,227 @@ impl Toolkit {
         if !self.groups.iter().any(|group| group.name == name) {
             return Err(LoomError::config(format!("unknown tool group: {name}")));
         }
-        let mut active = self
-            .runtime
-            .active
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        Ok(active.insert(name.to_string()))
+        let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(shared.active_groups.insert(name.to_string()))
     }
 
     pub fn deactivate_group(&self, name: &str) -> Result<bool, LoomError> {
         if !self.groups.iter().any(|group| group.name == name) {
             return Err(LoomError::config(format!("unknown tool group: {name}")));
         }
-        let mut active = self
-            .runtime
-            .active
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        Ok(active.remove(name))
+        let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(shared.active_groups.remove(name))
     }
 
     pub fn groups_metadata(&self) -> String {
         metadata_lines(&self.groups)
     }
 
-    pub fn search_and_activate(&self, query: &str) -> SearchOutcome {
-        self.runtime.search_and_activate(query)
+    /// Activate a Deferred or group-gated tool individually. Unknown and
+    /// Hidden tools are configuration errors; tools outside the loadout
+    /// ceiling or denied return `Ok(false)`. Already active tools return
+    /// `Ok(false)`.
+    pub fn activate_tool(&self, name: &str) -> Result<bool, LoomError> {
+        let Some(entry) = self.entries.iter().find(|entry| entry.tool.name() == name) else {
+            return Err(LoomError::config(format!("unknown tool: {name}")));
+        };
+        if entry.tool.exposure() == ToolExposure::Hidden {
+            return Err(LoomError::config(format!("tool is hidden: {name}")));
+        }
+        if let Some(overlay) = &self.overlay
+            && (!overlay.ceiling.contains(name) || overlay.denied.contains(name))
+        {
+            return Ok(false);
+        }
+        let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if self.entry_active(entry, &shared, self.overlay.as_deref()) {
+            return Ok(false);
+        }
+        Ok(shared.extra_active.insert(name.to_string()))
     }
-}
 
-fn runtime_parts(tools: &[ToolEntry], groups: &[ToolGroup]) -> (Vec<GroupEntry>, HashSet<String>) {
-    let descriptions: Vec<(String, String)> = tools
-        .iter()
-        .map(|entry| {
-            (
-                entry.tool.name().to_string(),
-                entry.tool.description().to_string(),
-            )
-        })
-        .collect();
-    let entries: Vec<GroupEntry> = groups
-        .iter()
-        .map(|group| {
-            let mut seen = HashSet::new();
-            let group_tools = group
-                .tools
-                .iter()
-                .filter_map(|name| {
-                    if !seen.insert(name.as_str()) {
-                        return None;
-                    }
-                    descriptions
-                        .iter()
-                        .find(|(tool_name, _)| tool_name == name)
-                        .map(|(_, description)| (name.clone(), description.clone()))
-                })
-                .collect();
-            GroupEntry {
-                group: group.clone(),
-                tools: group_tools,
+    /// Snapshot the current descriptors, groups, activation, and overlay as a
+    /// loadout for host policy hooks.
+    pub fn loadout(&self) -> ToolLoadout {
+        let descriptors: Vec<ToolDescriptor> = self
+            .entries
+            .iter()
+            .map(|entry| self.descriptor_for(entry))
+            .collect();
+        let (ceiling, denied) = match &self.overlay {
+            Some(overlay) => (overlay.ceiling.clone(), overlay.denied.clone()),
+            None => (
+                descriptors
+                    .iter()
+                    .filter(|descriptor| descriptor.exposure != ToolExposure::Hidden)
+                    .map(|descriptor| descriptor.name.clone())
+                    .collect(),
+                BTreeSet::new(),
+            ),
+        };
+        let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let mut enabled: BTreeSet<String> = shared.extra_active.iter().cloned().collect();
+        if let Some(overlay) = &self.overlay {
+            enabled.extend(overlay.enabled.iter().cloned());
+        }
+        let active_groups: BTreeSet<String> = shared.active_groups.iter().cloned().collect();
+        ToolLoadout::from_snapshot(
+            descriptors,
+            self.groups.clone(),
+            ceiling,
+            denied,
+            enabled,
+            active_groups,
+        )
+    }
+
+    /// Derive a toolkit view applying `loadout` as a narrow-only overlay. The
+    /// derived view shares runtime group/individual activation with this
+    /// toolkit; its ceiling can only shrink and denials only accumulate when
+    /// applied to an already-overlaid view.
+    pub fn apply_loadout(&self, loadout: ToolLoadout) -> Toolkit {
+        let ceiling = match &self.overlay {
+            Some(existing) => existing
+                .ceiling
+                .intersection(loadout.ceiling())
+                .cloned()
+                .collect(),
+            None => loadout.ceiling().clone(),
+        };
+        let mut denied = match &self.overlay {
+            Some(existing) => existing.denied.clone(),
+            None => BTreeSet::new(),
+        };
+        denied.extend(loadout.denied().iter().cloned());
+        let mut enabled: BTreeSet<String> = loadout.enabled().iter().cloned().collect();
+        enabled.retain(|name| ceiling.contains(name) && !denied.contains(name));
+        Toolkit {
+            entries: self.entries.clone(),
+            groups: self.groups.clone(),
+            shared: self.shared.clone(),
+            overlay: Some(Arc::new(LoadoutOverlay {
+                ceiling,
+                denied,
+                enabled,
+            })),
+        }
+    }
+
+    pub fn search_and_activate(&self, query: &str) -> SearchOutcome {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return SearchOutcome {
+                matched_groups: Vec::new(),
+                newly_active_tools: Vec::new(),
+                matched_namespaces: Vec::new(),
+                matched_tools: Vec::new(),
+            };
+        }
+        let descriptors: Vec<ToolDescriptor> = self
+            .entries
+            .iter()
+            .map(|entry| self.descriptor_for(entry))
+            .collect();
+        let descriptor_map: std::collections::HashMap<&str, &ToolDescriptor> = descriptors
+            .iter()
+            .map(|descriptor| (descriptor.name.as_str(), descriptor))
+            .collect();
+        let matches = |text: &str| text.to_lowercase().contains(&needle);
+
+        let matched_groups: Vec<String> = self
+            .groups
+            .iter()
+            .filter(|group| {
+                matches(&group.name)
+                    || matches(&group.description)
+                    || group.tools.iter().any(|tool_name| {
+                        descriptor_map
+                            .get(tool_name.as_str())
+                            .is_some_and(|descriptor| {
+                                descriptor.exposure != ToolExposure::Hidden
+                                    && (matches(&descriptor.name)
+                                        || matches(&descriptor.description))
+                            })
+                    })
+            })
+            .map(|group| group.name.clone())
+            .collect();
+
+        let mut matched_namespaces: Vec<String> = descriptors
+            .iter()
+            .filter(|descriptor| descriptor.exposure != ToolExposure::Hidden)
+            .filter_map(|descriptor| descriptor.namespace.as_ref())
+            .filter(|namespace| matches(namespace))
+            .cloned()
+            .collect();
+        matched_namespaces.sort();
+        matched_namespaces.dedup();
+
+        let matched_tools: Vec<String> = descriptors
+            .iter()
+            .filter(|descriptor| {
+                descriptor.exposure != ToolExposure::Hidden
+                    && (matches(&descriptor.name) || matches(&descriptor.description))
+            })
+            .map(|descriptor| descriptor.name.clone())
+            .collect();
+
+        let was_active = self.active_name_set();
+        let overlay_allows = |name: &str| match &self.overlay {
+            Some(overlay) => overlay.ceiling.contains(name) && !overlay.denied.contains(name),
+            None => true,
+        };
+        {
+            let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            for group in &matched_groups {
+                shared.active_groups.insert(group.clone());
             }
-        })
-        .collect();
-    let grouped_tools: HashSet<String> = groups
-        .iter()
-        .flat_map(|group| group.tools.iter().cloned())
-        .collect();
-    (entries, grouped_tools)
+            for descriptor in &descriptors {
+                let namespace_matched = descriptor
+                    .namespace
+                    .as_deref()
+                    .is_some_and(|namespace| matched_namespaces.iter().any(|ns| ns == namespace));
+                let tool_matched = matched_tools.iter().any(|name| name == &descriptor.name);
+                if descriptor.exposure == ToolExposure::Deferred
+                    && (namespace_matched || tool_matched)
+                    && overlay_allows(&descriptor.name)
+                    && !was_active.contains(&descriptor.name)
+                {
+                    shared.extra_active.insert(descriptor.name.clone());
+                }
+            }
+        }
+
+        let now_active = self.active_name_set();
+        let mut ordered_candidates: Vec<String> = Vec::new();
+        for group in &self.groups {
+            if matched_groups.iter().any(|name| name == &group.name) {
+                ordered_candidates.extend(group.tools.iter().cloned());
+            }
+        }
+        for descriptor in &descriptors {
+            if descriptor
+                .namespace
+                .as_deref()
+                .is_some_and(|namespace| matched_namespaces.iter().any(|ns| ns == namespace))
+            {
+                ordered_candidates.push(descriptor.name.clone());
+            }
+        }
+        ordered_candidates.extend(matched_tools.iter().cloned());
+        let mut seen = HashSet::new();
+        let newly_active_tools: Vec<String> = ordered_candidates
+            .into_iter()
+            .filter(|name| {
+                seen.insert(name.clone()) && now_active.contains(name) && !was_active.contains(name)
+            })
+            .collect();
+
+        SearchOutcome {
+            matched_groups,
+            newly_active_tools,
+            matched_namespaces,
+            matched_tools,
+        }
+    }
 }

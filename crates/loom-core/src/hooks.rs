@@ -5,12 +5,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::cancellation::CancellationToken;
-use crate::error::LoomError;
+use crate::error::{ErrorKind, LoomError};
 use crate::event::AgentEndReason;
+use crate::loadout::ToolLoadout;
 use crate::message::{AgentInput, ContentBlock, Message, MessageProvenance, ToolResult};
 use crate::prompt::{PromptSection, SystemPrompt};
 use crate::provider::{ModelParams, ModelRequest};
-use crate::tool::ToolDefinition;
+use crate::tool::{ToolAnnotations, ToolDefinition, ToolExposure, ToolOrigin, ToolSpec};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookDecision {
@@ -28,6 +29,65 @@ pub struct ToolCallContext {
     pub tool_name: String,
     pub arguments: serde_json::Value,
     pub cancel: CancellationToken,
+}
+
+/// Typed tool-call payload passed to [`Hook::before_tool_call_typed`] and
+/// [`Hook::after_tool_call_typed`]. Carries the effective tool specification
+/// and host metadata alongside the legacy mutable call fields.
+#[derive(Debug, Clone)]
+pub struct ToolCallPayload {
+    pub call_id: String,
+    pub tool_name: String,
+    pub arguments: serde_json::Value,
+    pub cancel: CancellationToken,
+    pub spec: ToolSpec,
+    pub origin: Option<ToolOrigin>,
+    pub namespace: Option<String>,
+    pub exposure: ToolExposure,
+    pub annotations: ToolAnnotations,
+}
+
+impl ToolCallPayload {
+    /// Build a payload from a legacy call context and the resolved tool spec.
+    pub fn from_context(
+        call: &ToolCallContext,
+        spec: ToolSpec,
+        origin: Option<ToolOrigin>,
+    ) -> Self {
+        let namespace = spec.namespace.clone();
+        let exposure = spec.exposure;
+        let annotations = spec.annotations;
+        Self {
+            call_id: call.call_id.clone(),
+            tool_name: call.tool_name.clone(),
+            arguments: call.arguments.clone(),
+            cancel: call.cancel.clone(),
+            spec,
+            origin,
+            namespace,
+            exposure,
+            annotations,
+        }
+    }
+
+    /// Project the payload back to the legacy four-field context.
+    pub fn legacy_context(&self) -> ToolCallContext {
+        ToolCallContext {
+            call_id: self.call_id.clone(),
+            tool_name: self.tool_name.clone(),
+            arguments: self.arguments.clone(),
+            cancel: self.cancel.clone(),
+        }
+    }
+}
+
+/// Outcome of a post-call hook for a single tool result.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ToolResultAction {
+    Continue,
+    Replace(ToolResult),
+    /// Convert the result into a permission error and stop later hooks.
+    Block(String),
 }
 
 /// Full context visible to [`Hook::transform_context`].
@@ -169,6 +229,50 @@ pub trait Hook: Send + Sync {
         Ok(())
     }
 
+    /// Typed before-tool hook. The default bridges to the legacy
+    /// [`Hook::before_tool_call`] method, copying any tool-name or argument
+    /// rewrite back into the payload so preflight revalidates it.
+    async fn before_tool_call_typed(
+        &self,
+        call: &mut ToolCallPayload,
+    ) -> Result<HookDecision, LoomError> {
+        let mut ctx = call.legacy_context();
+        let decision = self.before_tool_call(&mut ctx).await?;
+        call.tool_name = ctx.tool_name;
+        call.arguments = ctx.arguments;
+        Ok(decision)
+    }
+
+    /// Typed after-tool hook. The default bridges to the legacy
+    /// [`Hook::after_tool_call`] method.
+    async fn after_tool_call_typed(
+        &self,
+        call: &ToolCallPayload,
+        result: &mut ToolResult,
+    ) -> Result<(), LoomError> {
+        let ctx = call.legacy_context();
+        self.after_tool_call(&ctx, result).await
+    }
+
+    /// Typed after-tool action. Defaults to running
+    /// [`Hook::after_tool_call_typed`] and continuing; override to replace or
+    /// block the result.
+    async fn after_tool_call_action(
+        &self,
+        call: &ToolCallPayload,
+        result: &mut ToolResult,
+    ) -> Result<ToolResultAction, LoomError> {
+        self.after_tool_call_typed(call, result).await?;
+        Ok(ToolResultAction::Continue)
+    }
+
+    /// Mutate the per-turn tool loadout. Hosts apply hooks in registration
+    /// order; mutations only narrow or activate Deferred tools within the
+    /// existing ceiling. Errors fail closed.
+    async fn tool_loadout(&self, _loadout: &mut ToolLoadout) -> Result<(), LoomError> {
+        Ok(())
+    }
+
     async fn on_system_prompt(&self, _sections: &mut Vec<PromptSection>) -> Result<(), LoomError> {
         Ok(())
     }
@@ -287,6 +391,70 @@ impl HookRegistry {
     ) -> Result<(), LoomError> {
         for hook in &self.hooks {
             hook.after_tool_call(call, result).await?;
+        }
+        Ok(())
+    }
+
+    /// Run typed before-tool hooks in registration order; a non-`Continue`
+    /// decision short-circuits remaining hooks. `refresh` runs before each
+    /// hook so metadata tracks a prior hook's tool-name rewrite.
+    pub async fn before_tool_call_typed_with<F>(
+        &self,
+        call: &mut ToolCallPayload,
+        mut refresh: F,
+    ) -> Result<HookDecision, LoomError>
+    where
+        F: FnMut(&mut ToolCallPayload) -> Result<(), LoomError>,
+    {
+        for hook in &self.hooks {
+            refresh(call)?;
+            match hook.before_tool_call_typed(call).await? {
+                HookDecision::Continue => {}
+                decision => return Ok(decision),
+            }
+        }
+        Ok(HookDecision::Continue)
+    }
+
+    /// Run typed before-tool hooks in registration order; a non-`Continue`
+    /// decision short-circuits remaining hooks.
+    pub async fn before_tool_call_typed(
+        &self,
+        call: &mut ToolCallPayload,
+    ) -> Result<HookDecision, LoomError> {
+        self.before_tool_call_typed_with(call, |_| Ok(())).await
+    }
+
+    /// Run typed after-tool hooks in registration order. Each hook's
+    /// [`ToolResultAction`] applies before the next hook: `Replace` swaps the
+    /// result and continues, `Block` converts it to a permission error and
+    /// stops.
+    pub async fn after_tool_call_typed(
+        &self,
+        call: &ToolCallPayload,
+        result: &mut ToolResult,
+    ) -> Result<(), LoomError> {
+        for hook in &self.hooks {
+            match hook.after_tool_call_action(call, result).await? {
+                ToolResultAction::Continue => {}
+                ToolResultAction::Replace(replacement) => *result = replacement,
+                ToolResultAction::Block(reason) => {
+                    *result = ToolResult::error_kind(
+                        ErrorKind::Permission,
+                        format!("tool result blocked: {reason}"),
+                    );
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Run tool-loadout hooks in registration order. Errors propagate so the
+    /// turn fails closed.
+    pub async fn tool_loadout(&self, loadout: &mut ToolLoadout) -> Result<(), LoomError> {
+        for hook in &self.hooks {
+            hook.tool_loadout(loadout).await?;
         }
         Ok(())
     }

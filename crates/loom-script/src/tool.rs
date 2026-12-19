@@ -179,6 +179,7 @@ fn convert_table(json: JsonValue) -> Result<ToolResult, String> {
         content: blocks,
         is_error,
         error,
+        structured_output: None,
     })
 }
 

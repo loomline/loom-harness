@@ -116,6 +116,7 @@ fn read_image(full_path: &Path, args_path: &str, max_image_bytes: usize) -> Opti
         }],
         is_error: false,
         error: None,
+        structured_output: None,
     })
 }
 

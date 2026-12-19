@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 
@@ -400,7 +400,37 @@ impl Agent {
                         break 'run AgentEndReason::Error;
                     }
                 };
-                let tool_definitions = match &toolkit {
+                let turn_toolkit = match &toolkit {
+                    Some(toolkit) => {
+                        let mut loadout = match guard_sync(ErrorPhase::Tool, "tool loadout", || {
+                            toolkit.loadout()
+                        }) {
+                            Ok(loadout) => loadout,
+                            Err(error) => {
+                                yield AgentEvent::Error { error };
+                                break 'run AgentEndReason::Error;
+                            }
+                        };
+                        if let Err(e) = guard_hook(hooks.tool_loadout(&mut loadout))
+                            .instrument(turn_span.clone())
+                            .await
+                        {
+                            yield AgentEvent::Error { error: e };
+                            break 'run AgentEndReason::Error;
+                        }
+                        match guard_sync(ErrorPhase::Tool, "tool loadout", || {
+                            toolkit.apply_loadout(loadout)
+                        }) {
+                            Ok(toolkit) => Some(toolkit),
+                            Err(error) => {
+                                yield AgentEvent::Error { error };
+                                break 'run AgentEndReason::Error;
+                            }
+                        }
+                    }
+                    None => None,
+                };
+                let tool_definitions = match &turn_toolkit {
                     Some(toolkit) => {
                         match guard_sync(ErrorPhase::Tool, "tool definitions", || {
                             toolkit.active_definitions()
@@ -742,12 +772,33 @@ impl Agent {
                 if has_tool_calls {
                     // Snapshot active tools once per batch so every call sees a
                     // consistent set; tool_search activations apply next turn.
-                    let active_tools: Vec<Arc<dyn Tool>> = match &toolkit {
-                        Some(toolkit) => toolkit.active_tools(),
-                        None => tools.clone(),
-                    };
+                    let (active_tools, origins): (Vec<Arc<dyn Tool>>, HashMap<_, _>) =
+                        match &turn_toolkit {
+                            Some(toolkit) => {
+                                match guard_sync(ErrorPhase::Tool, "active tools", || {
+                                    toolkit.active_tools_with_origins()
+                                }) {
+                                    Ok(pairs) => {
+                                        let mut active_tools =
+                                            Vec::with_capacity(pairs.len());
+                                        let mut origins = HashMap::with_capacity(pairs.len());
+                                        for (tool, origin) in pairs {
+                                            origins.insert(tool.name().to_string(), origin);
+                                            active_tools.push(tool);
+                                        }
+                                        (active_tools, origins)
+                                    }
+                                    Err(error) => {
+                                        yield AgentEvent::Error { error };
+                                        break 'run AgentEndReason::Error;
+                                    }
+                                }
+                            }
+                            None => (tools.clone(), HashMap::new()),
+                        };
                     let exec = ToolExec {
                         tools: active_tools,
+                        origins,
                         hooks: hooks.clone(),
                         middlewares: middlewares.clone(),
                         config: config.clone(),

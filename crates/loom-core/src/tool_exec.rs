@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -8,11 +9,11 @@ use crate::agent::AgentConfig;
 use crate::cancellation::CancellationToken;
 use crate::error::{ErrorKind, ErrorPhase, LoomError};
 use crate::guard::{guard_hook, guard_sync, guarded};
-use crate::hooks::{HookDecision, HookRegistry, ToolCallContext};
+use crate::hooks::{HookDecision, HookRegistry, ToolCallContext, ToolCallPayload};
 use crate::message::ToolResult;
 use crate::middleware::MiddlewareRegistry;
 use crate::permission::{PermissionBroker, PermissionDecision, PermissionRequest};
-use crate::tool::{ExecutionMode, Tool, ToolContext, ToolUpdateSender};
+use crate::tool::{ExecutionMode, Tool, ToolContext, ToolOrigin, ToolUpdateSender};
 use crate::tool_validate::validate_tool_arguments;
 
 /// Owned snapshot of everything a tool call needs so concurrent calls can each
@@ -20,6 +21,7 @@ use crate::tool_validate::validate_tool_arguments;
 #[derive(Clone)]
 pub(crate) struct ToolExec {
     pub(crate) tools: Vec<Arc<dyn Tool>>,
+    pub(crate) origins: HashMap<String, ToolOrigin>,
     pub(crate) hooks: HookRegistry,
     pub(crate) middlewares: MiddlewareRegistry,
     pub(crate) config: AgentConfig,
@@ -166,6 +168,32 @@ async fn broker_decision(
     }
 }
 
+fn build_payload(
+    ctx: &ToolCallContext,
+    tool: &Arc<dyn Tool>,
+    origins: &HashMap<String, ToolOrigin>,
+) -> Result<ToolCallPayload, LoomError> {
+    let spec = guard_sync(ErrorPhase::Tool, "tool spec", || tool.spec())?;
+    let origin = origins.get(&ctx.tool_name).cloned();
+    Ok(ToolCallPayload::from_context(ctx, spec, origin))
+}
+
+fn refresh_payload(
+    payload: &mut ToolCallPayload,
+    tools: &[Arc<dyn Tool>],
+    origins: &HashMap<String, ToolOrigin>,
+) -> Result<(), LoomError> {
+    if let Some(tool) = tools.iter().find(|tool| tool.name() == payload.tool_name) {
+        let spec = guard_sync(ErrorPhase::Tool, "tool spec", || tool.spec())?;
+        payload.origin = origins.get(&payload.tool_name).cloned();
+        payload.namespace = spec.namespace.clone();
+        payload.exposure = spec.exposure;
+        payload.annotations = spec.annotations;
+        payload.spec = spec;
+    }
+    Ok(())
+}
+
 /// Preflight one tool call in assistant source order: resolve the tool,
 /// validate and coerce arguments, then run `before_tool_call` hooks and the
 /// permission policy/broker. No tool body runs here. Preflight failures become
@@ -179,6 +207,7 @@ pub(crate) async fn preflight_tool_call(
 ) -> PreflightOutcome {
     let ToolExec {
         tools,
+        origins,
         hooks,
         config,
         cancel,
@@ -217,7 +246,23 @@ pub(crate) async fn preflight_tool_call(
     }
 
     // (3) Sequentially gate in source order so approvals cannot race.
-    let hook_result = guard_hook(hooks.before_tool_call(&mut ctx)).await;
+    let mut payload = match build_payload(&ctx, &initial_tool, origins) {
+        Ok(payload) => payload,
+        Err(error) => {
+            return PreflightOutcome::Result {
+                result: ToolResult::with_error(
+                    error.clone(),
+                    format!("tool metadata error: {error}"),
+                ),
+            };
+        }
+    };
+    let hook_result = guard_hook(hooks.before_tool_call_typed_with(&mut payload, |payload| {
+        refresh_payload(payload, tools, origins)
+    }))
+    .await;
+    ctx.tool_name = payload.tool_name;
+    ctx.arguments = payload.arguments;
     if tool_cancel.is_cancelled() || cancel.is_cancelled() {
         return PreflightOutcome::Cancelled;
     }
@@ -383,6 +428,7 @@ async fn execute_tool_call_inner(
     updates: Option<ToolUpdateSender>,
 ) -> ToolOutcome {
     let ToolExec {
+        origins,
         hooks,
         middlewares,
         cancel,
@@ -425,6 +471,7 @@ async fn execute_tool_call_inner(
     let updates_for_call = updates.clone();
     let body_cancel = tool_cancel.clone();
     let parent_cancel = (*cancel).clone();
+    let body_tool = tool.clone();
     // Shared across the middleware onion so after_tool_call can tell whether
     // the body actually returned and which context it executed with.
     #[derive(Default)]
@@ -458,7 +505,7 @@ async fn execute_tool_call_inner(
                 cancel: call.cancel,
                 updates: updates_for_call,
             };
-            let result = tool.execute(call.arguments, tool_ctx).await;
+            let result = body_tool.execute(call.arguments, tool_ctx).await;
             let mut state = body_state_for_call
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -554,8 +601,21 @@ async fn execute_tool_call_inner(
         // post-hook stays inside the same timeout/cancellation budget as the
         // body so a hanging hook cannot strand the call.
         let after_call = executed_call.as_ref().unwrap_or(&ctx);
+        let after_payload = match build_payload(after_call, &tool, origins) {
+            Ok(payload) => payload,
+            Err(error) => {
+                return ToolOutcome::Done {
+                    result: ToolResult::with_error(
+                        error.clone(),
+                        format!("tool metadata error: {error}"),
+                    ),
+                };
+            }
+        };
         let hook_outcome = {
-            let hook = Box::pin(guard_hook(hooks.after_tool_call(after_call, &mut result)));
+            let hook = Box::pin(guard_hook(
+                hooks.after_tool_call_typed(&after_payload, &mut result),
+            ));
             match deadline {
                 Some(deadline) => {
                     let remaining = deadline.saturating_duration_since(Instant::now());

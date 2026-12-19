@@ -117,6 +117,7 @@ fn oversized_tool_result_message_end_is_wire_bounded() {
             content: vec![media.clone()],
             is_error: false,
             error: None,
+            structured_output: None,
         },
         is_error: false,
     });
@@ -170,6 +171,7 @@ fn oversized_tool_result_message_end_is_wire_bounded() {
         content: vec![small.clone()],
         is_error: false,
         error: None,
+        structured_output: None,
     });
     assert_eq!(small_result.content, vec![small]);
 }

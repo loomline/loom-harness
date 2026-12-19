@@ -150,6 +150,7 @@ pub async fn apply_output_budget(
         content: original_content,
         is_error,
         error,
+        structured_output,
     } = result;
     let total = content_chars(&original_content);
     if total <= max_chars {
@@ -157,6 +158,7 @@ pub async fn apply_output_budget(
             content: original_content,
             is_error,
             error,
+            structured_output,
         };
     }
 
@@ -194,6 +196,7 @@ pub async fn apply_output_budget(
         content: truncated,
         is_error,
         error,
+        structured_output,
     }
 }
 

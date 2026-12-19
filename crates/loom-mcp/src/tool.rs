@@ -111,6 +111,7 @@ impl Tool for McpToolAdapter {
                     content: result.content,
                     is_error: result.is_error,
                     error,
+                    structured_output: None,
                 }
             }
             Err(error) => ToolResult::with_error(error.clone(), format!("mcp tool error: {error}")),

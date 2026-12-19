@@ -29,6 +29,43 @@ pub enum ToolScope {
     Main,
 }
 
+/// How a tool participates in model-facing tool lists and search.
+///
+/// `Direct` tools are active, model-visible, and user-visible by default.
+/// `Deferred` tools stay inactive until activated by default, a tool group,
+/// search, or a loadout, and are searchable while inactive. `Hidden` tools are
+/// never model-visible or searchable; only the host or a nested invocation can
+/// execute them. `ModelOnly` tools behave like `Direct` for the model but are
+/// omitted from user-facing tool listings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolExposure {
+    #[default]
+    Direct,
+    Deferred,
+    Hidden,
+    ModelOnly,
+}
+
+/// Declarative, advisory tool hints for hosts, policy, and UI. Providers never
+/// see these annotations; enforcement remains the permission layer's job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolAnnotations {
+    #[serde(skip_serializing_if = "is_false")]
+    pub read_only_hint: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub destructive_hint: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub idempotent_hint: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub open_world_hint: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Where a tool came from. Host-stamped in the toolkit and registration layer
 /// so precedence, child filtering, and worktree rebinding can attribute tools.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -117,6 +154,10 @@ pub struct ToolSpec {
     pub parameters: serde_json::Value,
     pub timeout: Option<Duration>,
     pub execution_mode: ExecutionMode,
+    pub exposure: ToolExposure,
+    pub namespace: Option<String>,
+    pub default_active: bool,
+    pub annotations: ToolAnnotations,
 }
 
 /// Handle a tool uses to stream progress updates while it runs. Updates are
@@ -200,6 +241,30 @@ pub trait Tool: Send + Sync {
         ToolScope::All
     }
 
+    /// Model-facing exposure tier. See [`ToolExposure`] for the contract.
+    fn exposure(&self) -> ToolExposure {
+        ToolExposure::Direct
+    }
+
+    /// Optional namespace for grouping related tools (search and loadouts).
+    fn namespace(&self) -> Option<&str> {
+        None
+    }
+
+    /// Whether the tool starts active without group, search, or loadout
+    /// activation. Deferred and Hidden tools default to inactive.
+    fn default_active(&self) -> bool {
+        !matches!(
+            self.exposure(),
+            ToolExposure::Deferred | ToolExposure::Hidden
+        )
+    }
+
+    /// Declarative hints for hosts and UI; never sent to providers.
+    fn annotations(&self) -> ToolAnnotations {
+        ToolAnnotations::default()
+    }
+
     /// Whether the tool only observes state. Permission policies use this to
     /// distinguish read-only calls from mutating ones.
     fn is_read_only(&self) -> bool {
@@ -219,6 +284,10 @@ pub trait Tool: Send + Sync {
             parameters: self.parameters(),
             timeout: self.timeout(),
             execution_mode: self.execution_mode(),
+            exposure: self.exposure(),
+            namespace: self.namespace().map(str::to_string),
+            default_active: self.default_active(),
+            annotations: self.annotations(),
         }
     }
 

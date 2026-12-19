@@ -322,6 +322,12 @@ pub struct ToolResult {
     pub is_error: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<LoomError>,
+    /// Machine-readable result separate from the model-facing `content`.
+    /// Hosts and nested callers read it; it is not injected into the
+    /// transcript as text. Omitted from JSON when absent so legacy payloads
+    /// round-trip unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_output: Option<serde_json::Value>,
 }
 
 impl ToolResult {
@@ -330,7 +336,13 @@ impl ToolResult {
             content: vec![ContentBlock::text(text)],
             is_error: false,
             error: None,
+            structured_output: None,
         }
+    }
+
+    /// Text result with an attached structured value.
+    pub fn structured(text: impl Into<String>, value: serde_json::Value) -> Self {
+        Self::text(text).with_structured_output(value)
     }
 
     pub fn error(text: impl Into<String>) -> Self {
@@ -343,6 +355,7 @@ impl ToolResult {
             content: vec![ContentBlock::text(text)],
             is_error: true,
             error: Some(error),
+            structured_output: None,
         }
     }
 
@@ -353,6 +366,15 @@ impl ToolResult {
 
     pub fn error_kind_of(&self) -> Option<ErrorKind> {
         self.error.as_ref().map(|error| error.kind)
+    }
+
+    pub fn with_structured_output(mut self, value: serde_json::Value) -> Self {
+        self.structured_output = Some(value);
+        self
+    }
+
+    pub fn structured_output(&self) -> Option<&serde_json::Value> {
+        self.structured_output.as_ref()
     }
 }
 

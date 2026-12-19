@@ -13,8 +13,10 @@ pub mod event;
 mod guard;
 pub mod hooks;
 pub mod interaction;
+pub mod loadout;
 pub mod message;
 pub mod middleware;
+pub mod nested_tool;
 pub mod permission;
 pub mod prompt;
 pub mod provider;
@@ -36,11 +38,12 @@ pub use event::{
 };
 pub use hooks::{
     ContextItem, ContextTransform, Hook, HookDecision, HookEvent, HookRegistry, RequestContext,
-    ToolCallContext,
+    ToolCallContext, ToolCallPayload, ToolResultAction,
 };
 pub use interaction::{
     InteractionKind, InteractionResolution, PendingInteraction, UserInputBroker,
 };
+pub use loadout::{ToolDescriptor, ToolLoadout};
 pub use message::{
     AgentInput, ContentBlock, ContextTrust, MediaKind, MediaSource, Message, MessageProvenance,
     Role, StopReason, ToolResult, Usage,
@@ -48,6 +51,11 @@ pub use message::{
 pub use middleware::{
     BoxFuture, CompactionNext, Middleware, MiddlewareRegistry, ModelCallNext, SystemPromptNext,
     ToolCallNext,
+};
+pub use nested_tool::{
+    DEFAULT_MAX_NESTED_TOOL_DEPTH, DEFAULT_MAX_NESTED_TOOL_RECORDS, DEFAULT_NESTED_PREVIEW_CHARS,
+    NestedCallParent, NestedToolCall, NestedToolCallRecord, NestedToolLimits, NestedToolRequest,
+    NestedToolStatus, NestedToolTracker, ensure_not_cancelled,
 };
 pub use permission::{
     PermissionBroker, PermissionDecision, PermissionMode, PermissionPolicy, PermissionRequest,
@@ -59,8 +67,8 @@ pub use provider::{
 pub use retry::{RetryConfig, RetryMiddleware, backoff_delay};
 pub use streaming_json::{StreamingJsonParser, parse_partial_json};
 pub use tool::{
-    ExecutionMode, Tool, ToolContext, ToolDefinition, ToolOrigin, ToolScope, ToolSpec,
-    ToolUpdateSender, parse_tool_args, schema_for,
+    ExecutionMode, Tool, ToolAnnotations, ToolContext, ToolDefinition, ToolExposure, ToolOrigin,
+    ToolScope, ToolSpec, ToolUpdateSender, parse_tool_args, schema_for,
 };
 pub use tool_validate::{coerce_tool_arguments, validate_tool_arguments};
 pub use toolkit::{SearchOutcome, ToolGroup, Toolkit};

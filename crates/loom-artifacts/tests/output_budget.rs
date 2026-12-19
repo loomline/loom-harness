@@ -165,6 +165,7 @@ fn truncation_spans_blocks_head_first_and_drops_trailing_text() {
         ],
         is_error: false,
         error: None,
+        structured_output: None,
     };
     let out = block_on(apply_output_budget(result, "c1", "echo", 5, None));
     assert_eq!(out.content.len(), 3);
@@ -248,6 +249,7 @@ fn nested_tool_result_truncates_recursively() {
         ],
         is_error: false,
         error: None,
+        structured_output: None,
     };
     let out = block_on(apply_output_budget(result, "c1", "outer", 5, None));
     assert_eq!(out.content.len(), 3);
@@ -292,6 +294,7 @@ fn custom_blocks_are_kept_and_count_toward_budget() {
         ],
         is_error: false,
         error: None,
+        structured_output: None,
     };
     // "citation" = 8 chars + `{"a":1}` = 7 chars => 15 chars consumed.
     let out = block_on(apply_output_budget(result, "c1", "custom", 17, None));
@@ -314,6 +317,7 @@ fn single_custom_over_budget_is_dropped_with_accurate_note() {
         content: vec![ContentBlock::custom("citation", json!({"a": 1}))],
         is_error: false,
         error: None,
+        structured_output: None,
     };
     let out = block_on(apply_output_budget(
         result,
@@ -348,6 +352,7 @@ fn oversized_custom_dropped_in_mixed_blocks_keeps_retained_chars_within_budget()
         ],
         is_error: false,
         error: None,
+        structured_output: None,
     };
     let out = block_on(apply_output_budget(result, "c1", "mixed", 10, None));
     assert_eq!(
@@ -370,6 +375,7 @@ fn custom_at_cap_is_unchanged_without_artifact() {
         ],
         is_error: false,
         error: None,
+        structured_output: None,
     };
     // "abc" = 3 chars + custom 15 chars => exactly the 18-char cap.
     let out = block_on(apply_output_budget(
@@ -400,6 +406,7 @@ fn nested_oversized_custom_block_is_dropped_and_counted() {
         ],
         is_error: false,
         error: None,
+        structured_output: None,
     };
     let out = block_on(apply_output_budget(result, "c1", "outer", 10, None));
     assert_eq!(out.content.len(), 3);
@@ -557,6 +564,7 @@ fn blob_store_roundtrip_preserves_media_error_and_sha256() {
         content: vec![ContentBlock::text("0123456789"), media.clone()],
         is_error: true,
         error: Some(original_error.clone()),
+        structured_output: None,
     };
     let out = block_on(apply_output_budget(
         original,
@@ -612,6 +620,7 @@ fn media_only_result_is_free_under_budget() {
         content: vec![media.clone()],
         is_error: false,
         error: None,
+        structured_output: None,
     };
     let out = block_on(apply_output_budget(
         original.clone(),

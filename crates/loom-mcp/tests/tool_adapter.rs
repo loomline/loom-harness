@@ -207,6 +207,7 @@ async fn execute_forwards_remote_name_and_maps_results() {
             content: vec![ContentBlock::text("result from server")],
             is_error: false,
             error: None,
+            structured_output: None,
         }
     );
     // Prefix applies to the exposed name only; the remote name is unprefixed.
