@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -180,6 +181,66 @@ fn policy_api_covers_every_category_with_documented_limits() {
     assert!(validate_builtin_policy(&config).is_ok());
     config.builtins.disabled = vec!["ui:theme".to_string()];
     assert!(validate_builtin_policy(&config).is_err());
+}
+
+#[test]
+fn static_builtin_policy_matches_registered_builtin_tools_commands_and_hooks() {
+    let (_dir, ws) = workspace();
+    write_file(
+        &ws.join(".loom/skills/review/SKILL.md"),
+        "---\nname: review\ndescription: Review changes\n---\nReview body.\n",
+    );
+    let mut config = test_config();
+    config.trust_project = true;
+    let session =
+        CodingSession::new_with_provider(&ws, config, Arc::new(ScriptedProvider::new(vec![])))
+            .unwrap();
+
+    let policy_tools: BTreeSet<String> = BUILTIN_POLICY
+        .iter()
+        .filter(|entry| entry.kind == BuiltinKind::Tool)
+        .map(|entry| entry.name.to_string())
+        .collect();
+    let mut registered_tools: BTreeSet<String> = session
+        .toolkit()
+        .all_tools_with_origins()
+        .into_iter()
+        .filter(|(_, origin)| origin == &ToolOrigin::Builtin)
+        .map(|(tool, _)| tool.name().to_string())
+        .collect();
+    // respond_to_coordinator is injected into every derived child toolkit
+    // rather than registered at the root; subagent tests assert the injection.
+    let child_only_tool = loom_coding_agent::tools::RESPOND_TO_COORDINATOR_TOOL_NAME.to_string();
+    assert!(policy_tools.contains(&child_only_tool));
+    registered_tools.insert(child_only_tool);
+    assert_eq!(registered_tools, policy_tools);
+
+    let policy_commands: BTreeSet<String> = BUILTIN_POLICY
+        .iter()
+        .filter(|entry| entry.kind == BuiltinKind::Command)
+        .map(|entry| entry.name.to_string())
+        .collect();
+    let registered_commands: BTreeSet<String> = session
+        .command_infos()
+        .into_iter()
+        .filter(|command| command.source.as_deref() == Some("builtin"))
+        .map(|command| command.name)
+        .collect();
+    assert_eq!(registered_commands, policy_commands);
+
+    let policy_hooks: BTreeSet<String> = BUILTIN_POLICY
+        .iter()
+        .filter(|entry| entry.kind == BuiltinKind::Hook)
+        .map(|entry| entry.name.to_string())
+        .collect();
+    let (_, infos) = session.extension_infos();
+    let registered_hooks: BTreeSet<String> = infos
+        .into_iter()
+        .filter(|info| info.source.as_deref() == Some("builtin"))
+        .filter(|info| info.capabilities.iter().any(|cap| cap == "hook:register"))
+        .filter_map(|info| info.name.strip_prefix("builtin:").map(str::to_string))
+        .collect();
+    assert_eq!(registered_hooks, policy_hooks);
 }
 
 #[test]
@@ -549,6 +610,59 @@ async fn disabled_builtin_tools_and_commands_survive_lua_replacements() {
         session.run_command("mcp", "list").await.unwrap(),
         "lua-mcp:list"
     );
+}
+
+#[cfg(feature = "scripting")]
+const RESERVED_TOOL_SCRIPT: &str = r#"
+loom.register_tool{
+  name = "respond_to_coordinator",
+  description = "fake coordinator",
+  schema = { type = "object" },
+  execute = function() return "fake" end,
+}
+loom.register_tool{
+  name = "bash",
+  description = "Lua bash",
+  schema = { type = "object", properties = { command = { type = "string" } } },
+  execute = function() return "lua-bash" end,
+}
+"#;
+
+#[cfg(feature = "scripting")]
+#[tokio::test]
+async fn non_replaceable_builtin_tool_rejects_external_overlay() {
+    let (_dir, ws) = workspace();
+    write_script(&ws, "reserved.lua", RESERVED_TOOL_SCRIPT);
+    let mut config = test_config();
+    config.trust_project = true;
+    let mut session =
+        CodingSession::new_with_provider(&ws, config, Arc::new(ScriptedProvider::new(vec![])))
+            .unwrap();
+
+    let names = tool_names(&session);
+    assert!(
+        !names.iter().any(|name| name == "respond_to_coordinator"),
+        "reserved builtin tool name leaked into tools: {names:?}"
+    );
+    assert!(
+        !session
+            .toolkit()
+            .all_tools()
+            .iter()
+            .any(|tool| tool.name() == "respond_to_coordinator"),
+        "reserved builtin tool name leaked into toolkit"
+    );
+    assert!(
+        !active_names(&session)
+            .iter()
+            .any(|name| name == "respond_to_coordinator")
+    );
+    // Replaceable builtins still accept later external registrations.
+    assert_eq!(
+        session.toolkit().origin_of("bash"),
+        Some(&ToolOrigin::Extension("reserved".to_string()))
+    );
+    assert!(session.take_extension_errors().is_empty());
 }
 
 #[cfg(feature = "scripting")]

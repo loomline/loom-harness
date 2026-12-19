@@ -955,8 +955,9 @@ pub(crate) struct ExtensionToolSet {
 }
 
 /// Built-in extension tools with external extension tools merged on top.
-/// A later external registration with the same name replaces the built-in tool
-/// in place; new external tools append after built-ins.
+/// A later external registration with the same name replaces a replaceable
+/// built-in tool in place; new external tools append after built-ins. External
+/// and MCP tools cannot claim a non-replaceable built-in name.
 pub(crate) fn extension_tools(
     builtins: &BuiltinSet,
     extensions: &Extensions,
@@ -964,12 +965,25 @@ pub(crate) fn extension_tools(
 ) -> ExtensionToolSet {
     #[cfg_attr(not(feature = "scripting"), allow(unused_mut))]
     let mut tools = builtins.tools_with_origins();
+    tools.retain(|(tool, origin)| {
+        *origin == ToolOrigin::Builtin
+            || crate::builtin_policy::allows_external_registration(
+                crate::builtin_policy::BuiltinKind::Tool,
+                tool.name(),
+            )
+    });
     #[cfg_attr(not(feature = "scripting"), allow(unused_mut))]
     let mut non_builtin_names: HashSet<String> =
         builtins.mcp_tool_names().iter().cloned().collect();
     #[cfg(feature = "scripting")]
     if let Some(host) = extensions.as_ref() {
         for (tool, origin) in host.current().scoped(scope.clone()).tools_with_origins() {
+            if !crate::builtin_policy::allows_external_registration(
+                crate::builtin_policy::BuiltinKind::Tool,
+                tool.name(),
+            ) {
+                continue;
+            }
             non_builtin_names.insert(tool.name().to_string());
             if let Some(slot) = tools
                 .iter_mut()

@@ -374,6 +374,14 @@ pub fn is_disableable(kind: BuiltinKind, name: &str) -> bool {
     policy_entry(kind, name).is_some_and(|entry| entry.disableable)
 }
 
+/// Whether a later extension, package, or MCP registration may supply a
+/// resource with this name. Names outside the built-in policy are unrestricted;
+/// known built-ins follow their `replaceable` flag, so a non-replaceable
+/// built-in such as `tool:respond_to_coordinator` rejects external overrides.
+pub fn allows_external_registration(kind: BuiltinKind, name: &str) -> bool {
+    policy_entry(kind, name).is_none_or(|entry| entry.replaceable)
+}
+
 /// Split a canonical selector such as `tool:bash` or `middleware:retry`.
 pub fn parse_selector(selector: &str) -> Result<(BuiltinKind, &str), LoomError> {
     let trimmed = selector.trim();
@@ -532,6 +540,14 @@ mod tests {
         assert!(is_disableable(BuiltinKind::Template, "anything"));
         assert!(!is_disableable(BuiltinKind::Ui, "theme"));
         assert!(!is_builtin(BuiltinKind::Tool, "not_a_tool"));
+        assert!(allows_external_registration(BuiltinKind::Tool, "bash"));
+        assert!(allows_external_registration(BuiltinKind::Tool, "custom"));
+        assert!(allows_external_registration(BuiltinKind::Ui, "custom"));
+        assert!(!allows_external_registration(
+            BuiltinKind::Tool,
+            "respond_to_coordinator"
+        ));
+        assert!(!allows_external_registration(BuiltinKind::Ui, "theme"));
     }
 
     #[test]

@@ -226,13 +226,21 @@ pub(crate) fn assemble_tools(
     }
     // Built-in extension and external tools arrive in merged order; overlay
     // them onto the base list so a later same-named registration replaces a
-    // base tool in place and new tools append deterministically.
+    // replaceable base tool in place and new tools append deterministically.
     let ExtensionToolSet {
         tools: extension_tools,
         non_builtin_names,
     } = extension_tools;
     for (tool, origin) in extension_tools {
         let name = tool.name().to_string();
+        if origin != ToolOrigin::Builtin
+            && !crate::builtin_policy::allows_external_registration(
+                crate::builtin_policy::BuiltinKind::Tool,
+                &name,
+            )
+        {
+            continue;
+        }
         if let Some(slot) = tools.iter_mut().find(|existing| existing.name() == name) {
             *slot = tool;
         } else {

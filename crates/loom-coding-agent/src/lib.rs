@@ -35,8 +35,9 @@ pub use approval::{
     ApprovalRequest, ChannelPermissionBroker, ChannelUserInputBroker, UserInputRequest,
 };
 pub use builtin_policy::{
-    BUILTIN_POLICY, BuiltinDisableSet, BuiltinKind, BuiltinPolicyEntry, is_builtin, is_disableable,
-    is_replaceable, policy_entry, validate_builtin_policy,
+    BUILTIN_POLICY, BuiltinDisableSet, BuiltinKind, BuiltinPolicyEntry,
+    allows_external_registration, is_builtin, is_disableable, is_replaceable, policy_entry,
+    validate_builtin_policy,
 };
 pub use config::Config;
 pub use frontend::{ext_cli, headless, render, repl};
