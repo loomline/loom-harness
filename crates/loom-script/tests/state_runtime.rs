@@ -1,3 +1,4 @@
+use loom_layout::WorkspaceLayout;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -178,9 +179,8 @@ loom.register_tool{
     ];
     *sink.messages.lock().unwrap() = vec![Message::user("verify")];
     let sink_dyn: Arc<dyn EntrySink> = sink.clone();
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default()
             .with_entry_sink(sink_dyn)
             .with_workspace_trusted(true),
@@ -253,9 +253,8 @@ loom.register_tool{
 }
 "#,
     );
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default().with_workspace_trusted(true),
     );
     let set = host.current();
@@ -350,9 +349,8 @@ end)
     );
     let sink = Arc::new(RecordingInputSink::default());
     let sink_dyn: Arc<dyn RuntimeInputSink> = sink.clone();
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default()
             .with_input_sink(sink_dyn)
             .with_workspace_trusted(true),
@@ -446,9 +444,8 @@ loom.register_tool{
 }
 "#,
     );
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default().with_workspace_trusted(true),
     );
     let set = host.current();
@@ -550,9 +547,8 @@ loom.register_tool{
     );
     let sink = Arc::new(RecordingModelSink::default());
     let sink_dyn: Arc<dyn ModelJobSink> = sink.clone();
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default()
             .with_model_job_sink(sink_dyn)
             .with_workspace_trusted(true),
@@ -618,9 +614,8 @@ loom.register_tool{
 }
 "#,
     );
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default().with_workspace_trusted(true),
     );
     let set = host.current();
@@ -672,9 +667,8 @@ loom.register_tool{{
     let sink_dyn: Arc<dyn EntrySink> = sink;
     let input_dyn: Arc<dyn RuntimeInputSink> = input.clone();
     let model_dyn: Arc<dyn ModelJobSink> = model.clone();
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default()
             .with_entry_sink(sink_dyn)
             .with_input_sink(input_dyn)

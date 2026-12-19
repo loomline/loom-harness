@@ -41,7 +41,7 @@ fn loads_json_and_toml_themes_sorted_with_name_and_description_fallbacks() {
     fs::create_dir_all(config.join("themes/nested.json")).unwrap();
 
     let set = load_resources(
-        &WorkspaceLayout::new(root.join("ws")).with_config_dir(&config),
+        &WorkspaceLayout::new(root.join("ws"), ".loom").with_config_dir(&config),
         false,
     );
     assert!(set.errors.is_empty(), "{:?}", set.errors);
@@ -100,7 +100,7 @@ fn invalid_themes_are_recorded_without_aborting_valid_ones() {
     write(&config, "themes/empty-name.json", r#"{"name":"","x":1}"#);
 
     let set = load_resources(
-        &WorkspaceLayout::new(root.join("ws")).with_config_dir(&config),
+        &WorkspaceLayout::new(root.join("ws"), ".loom").with_config_dir(&config),
         false,
     );
     assert_eq!(set.themes.len(), 1);
@@ -158,7 +158,7 @@ fn symlinked_theme_files_and_directories_are_rejected() {
     symlink(root.join("outside.json"), config.join("themes/link.json")).unwrap();
 
     let set = load_resources(
-        &WorkspaceLayout::new(root.join("ws")).with_config_dir(&config),
+        &WorkspaceLayout::new(root.join("ws"), ".loom").with_config_dir(&config),
         false,
     );
     assert!(set.themes.is_empty());
@@ -177,7 +177,7 @@ fn symlinked_theme_files_and_directories_are_rejected() {
     write(&real_themes, "ok.json", r#"{"x":1}"#);
     symlink(&real_themes, linked_root.join("themes")).unwrap();
     let set = load_resources(
-        &WorkspaceLayout::new(root.join("ws")).with_config_dir(&linked_root),
+        &WorkspaceLayout::new(root.join("ws"), ".loom").with_config_dir(&linked_root),
         false,
     );
     assert!(set.themes.is_empty());
@@ -217,7 +217,7 @@ fn project_themes_require_trust_and_override_user_themes() {
     );
 
     let untrusted = load_resources(
-        &WorkspaceLayout::new(&workspace).with_config_dir(&config),
+        &WorkspaceLayout::new(&workspace, ".loom").with_config_dir(&config),
         false,
     );
     assert!(untrusted.errors.is_empty(), "{:?}", untrusted.errors);
@@ -231,7 +231,7 @@ fn project_themes_require_trust_and_override_user_themes() {
     assert!(untrusted.theme("project-only").is_none());
 
     let trusted = load_resources(
-        &WorkspaceLayout::new(&workspace).with_config_dir(&config),
+        &WorkspaceLayout::new(&workspace, ".loom").with_config_dir(&config),
         true,
     );
     assert!(trusted.errors.is_empty(), "{:?}", trusted.errors);

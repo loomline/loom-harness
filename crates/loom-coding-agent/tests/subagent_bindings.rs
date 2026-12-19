@@ -507,7 +507,7 @@ async fn child_artifact_media_resolves_from_child_workspace_blob_store() {
     let handle = host.spawn_child_with_worktree(spec, true).await.unwrap();
     let child_id = handle.child_session_id;
     let child_worktree = worktree_path(&child_metadata(&load_entries(&store, &child_id)).unwrap());
-    let blob_store = FileBlobStore::for_layout(&WorkspaceLayout::new(&child_worktree));
+    let blob_store = FileBlobStore::for_layout(&WorkspaceLayout::new(&child_worktree, ".loom"));
     let artifact = blob_store.put(b"child-image-bytes".to_vec()).await.unwrap();
     store
         .append(

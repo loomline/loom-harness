@@ -39,8 +39,9 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
     tests/             agent_loop, context_pipeline, contract, v2_contract, middleware, toolkit, permission,
                        error_taxonomy, event_protocol, media_input, panic_isolation, retry_middleware,
                        streaming_json, tool_streaming, tool_validate, preflight_and_hooks
+  loom-layout/         WorkspaceLayout (explicit workspace root, state directory name, optional user config dir)
   loom-artifacts/      Artifact, BlobStore, OutputBudgetConfig/apply_output_budget, OutputBudgetMiddleware;
-                       file::FileBlobStore (`.loom/blobs/<sha256>`)
+                       file::FileBlobStore (`<state_dir>/blobs/<sha256>`)
   loom-compaction/     CompactionHandler trait, CompactionMiddleware, token estimators, media token constants
   loom-structured/     run_structured<T> schema loop (final_answer tool + text fallback, 3 attempts)
   loom-subagent/       SubagentRuntime bounded delegation, ChildSessionLauncher/ChildAgentRunner, contract types
@@ -113,6 +114,11 @@ frontends.
 - The loop hard-codes no storage, filesystem, or UI: it runs on an injected
   streaming `ModelProvider`, the tool list/toolkit, hooks, middleware,
   permission policy/broker, and steering.
+- Path layout is explicit: `loom-layout::WorkspaceLayout::new(workspace_root,
+  state_dir_name)` carries the application's state directory name and optional
+  user config directory; harness crates derive state paths from it and never
+  default to `.loom`. The coding-agent owns the `.loom` default
+  (`DEFAULT_STATE_DIR_NAME`) and builds layouts from it.
 - Context assembly is a two-stage request pipeline. Each turn runs
   `Hook::on_system_prompt` then system-prompt middleware (fallible `Result`,
   fail-closed) to build `SystemPrompt`, and `Hook::transform_context` mutates
@@ -192,7 +198,7 @@ frontends.
   `Agent::run`, steering, `Hook::transform_input`, and `CodingSession::run_turn`.
   `ArtifactRef` lives in core; `BlobStore`, `Artifact`, output-budget
   application, `OutputBudgetMiddleware`, and `FileBlobStore` live in
-  `loom-artifacts` (`.loom/blobs/<sha256>`). Providers accept only
+  `loom-artifacts` (`<state_dir>/blobs/<sha256>` from the supplied layout). Providers accept only
   `Base64`/`Url` (URLs are never fetched); coding-agent `MediaMiddleware`
   resolves `Artifact` via `BlobStore` and capability-gates with
   `validate_request_capabilities` before retry and compaction. Unsupported
@@ -369,9 +375,11 @@ frontends.
   feature: each generation owns one actor OS thread with a `!Send` Lua state
   and local task set, communicating over JSON actor messages; scripts are
   trusted code (no sandbox). WASM runtimes are deferred. Extension directories
-  are `<config_dir>/extensions`, then `<workspace>/.loom/extensions` only when
-  `trust_project` (sorted; symlinks rejected), plus installed package
-  directories. Loose top-level `*.lua` files are user-trusted synthesized
+  are `<config_dir>/extensions`, then `<workspace>/<state_dir>/extensions`
+  (coding-agent: `.loom`) only when `trust_project` (sorted; symlinks
+  rejected), plus installed package directories. `ExtensionHost` takes an
+  explicit `WorkspaceLayout` (`load_with_layout`); it never synthesizes a
+  default state directory name. Loose top-level `*.lua` files are user-trusted synthesized
   extensions. Reload fingerprints
   regular files, runs `session_shutdown(reload)` on the old generation, builds,
   validates and publishes the new generation (load-time registrations and
@@ -389,10 +397,14 @@ frontends.
 - Packages live in `loom-packages`: sources are local directories, git
   repositories, sha256-verified `.tar.gz` archives (direct or via a static JSON
   registry index), and `[packages].registry` points at an HTTP(S) URL or a
-  `file://`/`local:`/plain path index. Installed layouts are
+  `file://`/`local:`/plain path index. `PackageConfig::from_layout` derives
+  user and project package roots and lockfiles from the supplied
+  `WorkspaceLayout` and fails closed when the layout has no user config
+  directory. Installed layouts are
   `<config_dir>/packages/<name>/<version>` (user) and
-  `<workspace>/.loom/packages/<name>/<version>` (project; only usable and
-  discovered when `trust_project` is enabled). A deterministic sorted
+  `<workspace>/<state_dir>/packages/<name>/<version>` (project; coding-agent
+  uses `.loom`, and project packages are only usable and discovered when
+  `trust_project` is enabled). A deterministic sorted
   `packages.lock` is written atomically per scope. Fresh installs
   auto-grant declared capabilities after host-capability validation;
   install-over-existing and updates that add capabilities fail closed unless
@@ -707,9 +719,11 @@ frontends.
   runs on demand with no persistent index and no session, using
   `ServerConfig.workspace.root` as the boundary (`-32003` when unconfigured or
   not a directory). Traversal runs on a blocking worker thread with bounds of
-  50,000 entries, depth 32, and 2 seconds, skips symlinks, `.git`, `.loom`,
-  `node_modules`, `target`, and hidden entries unless the query starts with
-  `.`, and applies workspace and nested `.gitignore` rules (negation, anchors,
+  50,000 entries, depth 32, and 2 seconds, skips symlinks, `.git`,
+  `node_modules`, `target`, any `ServerConfig.ignored_search_names` (the
+  coding-agent passes its layout state directory name, `.loom`), and hidden
+  entries unless the query starts with `.`, and applies workspace and nested
+  `.gitignore` rules (negation, anchors,
   directory-only patterns, `*`/`?`/`**` globs) without reading file contents.
   Matching is a case-insensitive subsequence with basename/prefix scoring and
   character `indices` into workspace-relative `/` paths; results are sorted by

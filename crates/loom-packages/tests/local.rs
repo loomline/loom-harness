@@ -5,7 +5,10 @@ use std::os::unix::fs::symlink;
 
 use loom_core::ErrorKind;
 use loom_ext::HostCapabilities;
-use loom_packages::{InstallOptions, Lockfile, PackageManager, PackageScope, SourceSpec};
+use loom_layout::WorkspaceLayout;
+use loom_packages::{
+    InstallOptions, Lockfile, PackageConfig, PackageManager, PackageScope, SourceSpec,
+};
 use tempfile::TempDir;
 
 use support::{
@@ -356,6 +359,46 @@ async fn project_scope_fails_closed_without_trust() {
     assert!(project_dir.join("proj/1.0.0/manifest.toml").is_file());
     assert!(temp.path().join("workspace/.loom/packages.lock").is_file());
     assert_eq!(trusted.list().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn custom_state_dir_name_is_used_for_project_packages_and_lockfile() {
+    let temp = TempDir::new().unwrap();
+    let source = temp.path().join("source/proj");
+    write_package(&source, "proj", "1.0.0", &["tool:register"]);
+    let layout = WorkspaceLayout::new(temp.path().join("workspace"), ".custom")
+        .with_config_dir(temp.path().join("config"));
+    let manager = PackageManager::new(
+        PackageConfig::from_layout(&layout)
+            .unwrap()
+            .with_project_trusted(true),
+    );
+    let locked = manager
+        .install(
+            PackageScope::Project,
+            &local_spec(&source),
+            &InstallOptions::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(locked.name, "proj");
+    let project_root = temp.path().join("workspace/.custom/packages");
+    assert_eq!(manager.project_package_dir().unwrap(), project_root);
+    assert!(project_root.join("proj/1.0.0/manifest.toml").is_file());
+    assert!(
+        temp.path()
+            .join("workspace/.custom/packages.lock")
+            .is_file()
+    );
+    assert!(!temp.path().join("workspace/.loom").exists());
+}
+
+#[test]
+fn from_layout_requires_user_config_dir() {
+    let layout = WorkspaceLayout::new("/tmp/loom-pkg-ws", ".custom");
+    let error = PackageConfig::from_layout(&layout).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Config);
+    assert!(error.to_string().contains("user config directory"));
 }
 
 #[tokio::test]

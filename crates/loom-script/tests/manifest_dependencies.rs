@@ -1,3 +1,4 @@
+use loom_layout::WorkspaceLayout;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -87,9 +88,8 @@ async fn dependency_and_order_metadata_override_discovery_sequence() {
         "name = \"base\"\nversion = \"0.1.0\"\nrequires = [\"tool:register\"]\norder = 100\n",
         &shared_and_tool("base"),
     );
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default().with_workspace_trusted(true),
     );
     let set = host.current();
@@ -140,9 +140,8 @@ async fn order_field_groups_with_existing_sequence_tie_breaker() {
         "name = \"a_tie\"\nversion = \"0.1.0\"\nrequires = [\"tool:register\"]\norder = 2\n",
         &tool_source("a_tie_tool", "a_tie"),
     );
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default().with_workspace_trusted(true),
     );
     let set = host.current();
@@ -181,9 +180,8 @@ async fn missing_dependency_and_dependents_fail_closed() {
         "name = \"ok\"\nversion = \"0.1.0\"\nrequires = [\"tool:register\"]\n",
         &tool_source("ok_tool", "ok"),
     );
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default().with_workspace_trusted(true),
     );
     let set = host.current();
@@ -239,9 +237,8 @@ async fn dependency_cycles_fail_closed() {
         "name = \"ok\"\nversion = \"0.1.0\"\nrequires = [\"tool:register\"]\n",
         &tool_source("ok_tool", "ok"),
     );
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default().with_workspace_trusted(true),
     );
     let set = host.current();
@@ -282,9 +279,8 @@ async fn no_metadata_preserves_existing_discovery_order_and_overrides() {
         shared_and_tool("explicit"),
     )
     .unwrap();
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default()
             .with_package_dirs(vec![explicit.path().to_path_buf()])
             .with_workspace_trusted(true),

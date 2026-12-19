@@ -77,9 +77,12 @@ fn session_with(workspace: &Path, config: Config) -> (CodingSession, Arc<Scripte
 }
 
 fn project_manager(workspace: &Path) -> PackageManager {
-    PackageManager::new(
-        PackageConfig::new(workspace.join("config"), workspace).with_project_trusted(true),
-    )
+    let layout = loom_layout::WorkspaceLayout::new(workspace, ".loom")
+        .with_config_dir(workspace.join("config"));
+    let config = PackageConfig::from_layout(&layout)
+        .unwrap()
+        .with_project_trusted(true);
+    PackageManager::new(config)
 }
 
 async fn install_project(workspace: &Path, source: &Path) {

@@ -34,7 +34,9 @@ pub const SESSIONS_SUBDIR: &str = ".loom/sessions";
 pub(crate) const BUILTIN_ORIGINS_TRACKED: &str = "\0loom-builtin-origins-tracked";
 
 pub fn sessions_dir(workspace: &Path) -> PathBuf {
-    workspace.join(SESSIONS_SUBDIR)
+    crate::config::workspace_layout(workspace)
+        .state_dir()
+        .join("sessions")
 }
 
 fn collect_extension_files(dir: &Path, files: &mut Vec<PathBuf>) {

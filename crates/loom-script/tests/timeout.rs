@@ -1,3 +1,4 @@
+use loom_layout::WorkspaceLayout;
 use std::path::Path;
 use std::time::Duration;
 
@@ -57,9 +58,8 @@ loom.register_provider{
 }
 "#,
     );
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default()
             .with_callback_timeout(Duration::from_millis(50))
             .with_workspace_trusted(true),

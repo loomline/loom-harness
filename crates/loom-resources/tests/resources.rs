@@ -49,7 +49,8 @@ impl TempDir {
 }
 
 fn layout(temp: &TempDir) -> WorkspaceLayout {
-    WorkspaceLayout::new(temp.path().join("ws")).with_config_dir(temp.path().join("config"))
+    WorkspaceLayout::new(temp.path().join("ws"), ".loom")
+        .with_config_dir(temp.path().join("config"))
 }
 
 impl Drop for TempDir {
@@ -652,9 +653,8 @@ fn custom_state_dir_name_is_used_for_project_resources() {
     temp.write("ws/.custom/prompts/project-prompt.md", "project prompt");
     temp.write("ws/.custom/themes/project.toml", "name = \"project\"\n");
 
-    let layout = WorkspaceLayout::new(temp.path().join("ws"))
-        .with_config_dir(temp.path().join("config"))
-        .with_state_dir_name(".custom");
+    let layout = WorkspaceLayout::new(temp.path().join("ws"), ".custom")
+        .with_config_dir(temp.path().join("config"));
     let set = load_resources(&layout, true);
     assert!(set.errors.is_empty(), "unexpected errors: {:?}", set.errors);
     let names: Vec<&str> = set.skills.iter().map(|s| s.name.as_str()).collect();

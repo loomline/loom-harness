@@ -1,3 +1,4 @@
+use loom_layout::WorkspaceLayout;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,7 +26,7 @@ fn host_with_sink(source: &str, sink: Arc<dyn EntrySink>) -> (TempDir, Extension
     let options = ExtensionOptions::default()
         .with_entry_sink(sink)
         .with_workspace_trusted(true);
-    let host = ExtensionHost::load_with_options(dir.path(), None, options);
+    let host = ExtensionHost::load_with_layout(WorkspaceLayout::new(dir.path(), ".loom"), options);
     (dir, host)
 }
 
@@ -202,9 +203,8 @@ loom.on("before_tool_call", function(ev)
 end)
 "#,
     );
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default().with_workspace_trusted(true),
     );
     let set = host.current();

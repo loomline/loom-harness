@@ -1,3 +1,4 @@
+use loom_layout::WorkspaceLayout;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -142,9 +143,8 @@ loom.register_tool{
     );
     let sink = Arc::new(RecordingBusSink::default());
     let sink_dyn: Arc<dyn BusSink> = sink.clone();
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default()
             .with_bus_sink(sink_dyn)
             .with_scope(scope())
@@ -247,9 +247,8 @@ loom.register_tool{
     );
     let sink = Arc::new(RecordingBusSink::default());
     let sink_dyn: Arc<dyn BusSink> = sink.clone();
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default()
             .with_bus_sink(sink_dyn)
             .with_workspace_trusted(true),
@@ -292,9 +291,8 @@ loom.register_tool{
         "bad.lua",
         r#"loom.bus.subscribe("single", function() end)"#,
     );
-    let host = ExtensionHost::load_with_options(
-        bad_dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(bad_dir.path(), ".loom"),
         ExtensionOptions::default().with_workspace_trusted(true),
     );
     let errors = host.current().load_errors();
@@ -331,9 +329,8 @@ loom.register_tool{
 }
 "#,
     );
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default().with_workspace_trusted(true),
     );
     let set = host.current();

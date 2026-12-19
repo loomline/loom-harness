@@ -1,3 +1,4 @@
+use loom_layout::WorkspaceLayout;
 use loom_testing::ScriptedProvider;
 use std::path::Path;
 use std::sync::Arc;
@@ -20,9 +21,8 @@ fn write_script(workspace: &Path, name: &str, source: &str) {
 fn host_with_script(source: &str) -> (TempDir, ExtensionHost) {
     let dir = tempfile::tempdir().unwrap();
     write_script(dir.path(), "ext.lua", source);
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default().with_workspace_trusted(true),
     );
     (dir, host)

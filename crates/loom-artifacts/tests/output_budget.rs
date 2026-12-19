@@ -692,7 +692,7 @@ fn file_blob_store_for_layout_honors_custom_state_dir() {
 
     let workspace =
         std::env::temp_dir().join(format!("loom-artifacts-layout-{}", uuid::Uuid::new_v4()));
-    let layout = WorkspaceLayout::new(&workspace).with_state_dir_name(".custom");
+    let layout = WorkspaceLayout::new(&workspace, ".custom");
     let store = loom_artifacts::FileBlobStore::for_layout(&layout);
     let reference = block_on(store.put(b"hello".to_vec())).unwrap();
     assert!(reference.location.contains(".custom"));

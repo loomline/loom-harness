@@ -1,3 +1,4 @@
+use loom_layout::WorkspaceLayout;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -35,9 +36,8 @@ impl EntrySink for RecordingSink {
 
 fn host_with_sink(workspace: &Path, sink: Arc<RecordingSink>) -> ExtensionHost {
     let sink_dyn: Arc<dyn EntrySink> = sink;
-    ExtensionHost::load_with_options(
-        workspace,
-        None,
+    ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(workspace, ".loom"),
         ExtensionOptions::default()
             .with_entry_sink(sink_dyn)
             .with_workspace_trusted(true),
@@ -264,7 +264,10 @@ loom.register_tool{ name = "ok", execute = function() return "ok" end }
 #[test]
 fn host_load_without_extension_files_dispatches_no_errors() {
     let dir = TempDir::new().unwrap();
-    let host = ExtensionHost::load(dir.path(), None);
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
+        ExtensionOptions::default(),
+    );
     assert!(host.current().is_empty());
     assert!(host.current().load_errors().is_empty());
 }

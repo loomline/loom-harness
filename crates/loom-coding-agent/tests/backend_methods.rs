@@ -430,8 +430,12 @@ async fn backend_reload_extensions_refreshes_resources_and_installed_packages() 
         &source.join("prompts/packed.md"),
         "---\ndescription: Packed\n---\nPacked $1.\n",
     );
+    let layout = loom_layout::WorkspaceLayout::new(&workspace, ".loom")
+        .with_config_dir(workspace.join("config"));
     let manager = PackageManager::new(
-        PackageConfig::new(workspace.join("config"), &workspace).with_project_trusted(true),
+        PackageConfig::from_layout(&layout)
+            .unwrap()
+            .with_project_trusted(true),
     );
     manager
         .install(

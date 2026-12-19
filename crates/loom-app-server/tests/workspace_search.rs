@@ -124,6 +124,39 @@ async fn search_returns_ranked_relative_matches_and_indices() {
 }
 
 #[tokio::test]
+async fn configured_custom_state_dir_is_skipped_by_server_search() {
+    let env = TestEnv::new(vec![]);
+    let ws = tempdir().unwrap();
+    write(ws.path(), ".agent-state/secret.txt");
+    write(ws.path(), "visible.txt");
+    let config =
+        workspace_config(&env, ws.path()).with_ignored_search_names([".agent-state".to_string()]);
+    let (mut client, _handle) = spawn_server_with(&env, config, 64 * 1024);
+    client.initialize().await;
+
+    let result = client
+        .call(
+            methods::FILES_SEARCH,
+            json!({"search_id": "s", "query": "secret"}),
+        )
+        .await;
+    assert_eq!(result["matches"], json!([]));
+    let visible = client
+        .call(
+            methods::FILES_SEARCH,
+            json!({"search_id": "v", "query": "visible"}),
+        )
+        .await;
+    let paths: Vec<&str> = visible["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, vec!["visible.txt"]);
+}
+
+#[tokio::test]
 async fn default_limit_is_fifty_and_max_limit_bounds_results() {
     let env = TestEnv::new(vec![]);
     let ws = tempdir().unwrap();

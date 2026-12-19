@@ -2,6 +2,7 @@
 //! reload generations, scoped child attribution, mock UI broker, in-memory
 //! session persistence, scripted model jobs, and protocol capability parsing.
 
+use loom_layout::WorkspaceLayout;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -104,9 +105,8 @@ loom.register_tool{
 }
 "#,
     );
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default().with_workspace_trusted(true),
     );
     let set_v1 = host.current();
@@ -220,9 +220,8 @@ loom.register_middleware{
 }
 "#,
     );
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default().with_workspace_trusted(true),
     );
     let set = host.current();
@@ -309,9 +308,8 @@ loom.register_command{
         action: ExtensionUiAction::Submitted,
         values: BTreeMap::from([("ok".to_string(), json!(true))]),
     });
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default()
             .with_ui_broker(Arc::new(broker.clone()))
             .with_workspace_trusted(true),
@@ -481,9 +479,8 @@ loom.register_tool{
     let store = MemorySessionStore::new();
     let session = store.create().unwrap();
     let sink = SessionBridgeSink::new(store.clone(), &session.id);
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default()
             .with_entry_sink(Arc::new(sink.clone()))
             .with_input_sink(Arc::new(sink))
@@ -675,9 +672,8 @@ loom.register_tool{
         ))]],
     ));
     let sink = Arc::new(ProviderJobSink::new(Arc::clone(&provider)));
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default()
             .with_model_job_sink(sink.clone())
             .with_workspace_trusted(true),

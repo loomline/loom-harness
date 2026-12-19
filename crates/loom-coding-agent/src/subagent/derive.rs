@@ -13,7 +13,6 @@ use loom_core::{
 };
 #[cfg(feature = "scripting")]
 use loom_ext::{AgentKind, BackgroundWorkSummary, ExecutionScope};
-use loom_layout::WorkspaceLayout;
 use loom_providers::ModelInfo;
 use loom_session::Summarizer;
 use loom_subagent::{
@@ -380,7 +379,7 @@ pub(crate) fn child_runtime_middlewares(context: &SubagentContext) -> Vec<Arc<dy
         .unwrap_or_else(|| config::fallback_model_info(&context.model, &context.provider_name));
     let blob_store: Arc<dyn BlobStore> = match &context.services {
         Some(services) => services.blob_store_for_workspace(&context.workspace),
-        None => Arc::new(FileBlobStore::for_layout(&WorkspaceLayout::new(
+        None => Arc::new(FileBlobStore::for_layout(&config::workspace_layout(
             &context.workspace,
         ))),
     };

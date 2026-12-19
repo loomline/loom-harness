@@ -245,7 +245,7 @@ impl SessionServices {
         if self.explicit_blob_store {
             self.blob_store.clone()
         } else {
-            Arc::new(FileBlobStore::for_layout(&WorkspaceLayout::new(
+            Arc::new(FileBlobStore::for_layout(&crate::config::workspace_layout(
                 workspace.as_ref(),
             )))
         }

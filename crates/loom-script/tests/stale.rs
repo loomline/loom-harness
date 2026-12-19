@@ -1,3 +1,4 @@
+use loom_layout::WorkspaceLayout;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -91,9 +92,8 @@ async fn stale_generation_rejects_every_host_mutating_operation() {
     write_script(dir.path(), "ext.lua", V1);
     let sink = Arc::new(RecordingSink::default());
     let sink_dyn: Arc<dyn EntrySink> = sink.clone();
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default()
             .with_entry_sink(sink_dyn)
             .with_workspace_trusted(true),

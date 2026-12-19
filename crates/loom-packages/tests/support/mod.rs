@@ -6,11 +6,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use flate2::write::GzEncoder;
+use loom_layout::WorkspaceLayout;
 use loom_packages::PackageConfig;
 use ring::digest::{SHA256, digest};
 
 pub fn test_config(root: &Path) -> PackageConfig {
-    PackageConfig::new(root.join("config"), root.join("workspace"))
+    let layout =
+        WorkspaceLayout::new(root.join("workspace"), ".loom").with_config_dir(root.join("config"));
+    PackageConfig::from_layout(&layout).unwrap()
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {

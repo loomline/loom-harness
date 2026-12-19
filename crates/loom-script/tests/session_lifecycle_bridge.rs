@@ -1,3 +1,4 @@
+use loom_layout::WorkspaceLayout;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -130,9 +131,8 @@ loom.register_tool{
     );
     let input_sink = Arc::new(RecordingInputSink::default());
     let input_dyn: Arc<dyn RuntimeInputSink> = input_sink.clone();
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default()
             .with_input_sink(input_dyn)
             .with_workspace_trusted(true),
@@ -417,9 +417,8 @@ loom.register_command{
     let sink = Arc::new(RecordingSessionSink::default());
     sink.idle.store(true, Ordering::SeqCst);
     let sink_dyn: Arc<dyn SessionControlSink> = sink.clone();
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default()
             .with_session_control_sink(sink_dyn)
             .with_workspace_trusted(true),
@@ -533,9 +532,8 @@ loom.register_tool{
 }
 "#,
     );
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default().with_workspace_trusted(true),
     );
     let set = host.current();
@@ -571,9 +569,8 @@ loom.register_tool{
     );
     let sink = Arc::new(RecordingSessionSink::default());
     let sink_dyn: Arc<dyn SessionControlSink> = sink.clone();
-    let host = ExtensionHost::load_with_options(
-        dir2.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir2.path(), ".loom"),
         ExtensionOptions::default()
             .with_session_control_sink(sink_dyn)
             .with_workspace_trusted(true),

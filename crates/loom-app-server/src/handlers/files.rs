@@ -232,14 +232,12 @@ pub(super) async fn file_search(
     }
     let query = params.query.clone();
     let search_token = token.clone();
+    let limits = SearchLimits {
+        ignored_names: state.config.ignored_search_names.clone(),
+        ..SearchLimits::default()
+    };
     let outcome = tokio::task::spawn_blocking(move || {
-        search_workspace(
-            &root,
-            &query,
-            limit as usize,
-            &search_token,
-            &SearchLimits::default(),
-        )
+        search_workspace(&root, &query, limit as usize, &search_token, &limits)
     })
     .await
     .map_err(|error| internal_error(format!("file search task failed: {error}")))?

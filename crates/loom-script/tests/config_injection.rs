@@ -1,3 +1,4 @@
+use loom_layout::WorkspaceLayout;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -108,7 +109,7 @@ async fn schema_config_is_validated_injected_and_enabled_is_stripped() {
             "configured",
             json!({"greeting": "hi", "count": 2, "enabled": true}),
         )]));
-    let host = ExtensionHost::load_with_options(dir.path(), None, options);
+    let host = ExtensionHost::load_with_layout(WorkspaceLayout::new(dir.path(), ".loom"), options);
     let set = host.current();
     assert!(set.load_errors().is_empty(), "{:?}", set.load_errors());
     let result = call_tool(&host, "get_config").await;
@@ -124,9 +125,8 @@ async fn missing_config_provides_empty_table() {
         "ext.lua",
         "loom.register_tool{ name = \"get_config\", execute = function(args, ctx) return type(ctx.config) .. \":\" .. tostring(next(ctx.config)) end }\n",
     );
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default().with_workspace_trusted(true),
     );
     assert!(host.current().load_errors().is_empty());
@@ -141,7 +141,7 @@ async fn loose_script_config_without_schema_strips_only_enabled_flag() {
     let options = ExtensionOptions::default()
         .with_workspace_trusted(true)
         .with_extension_configs(configs(&[("ext", json!({"enabled": true}))]));
-    let host = ExtensionHost::load_with_options(dir.path(), None, options);
+    let host = ExtensionHost::load_with_layout(WorkspaceLayout::new(dir.path(), ".loom"), options);
     let set = host.current();
     assert!(set.load_errors().is_empty(), "{:?}", set.load_errors());
     let result = call_tool(&host, "get_config").await;
@@ -159,7 +159,7 @@ async fn disabled_extension_is_skipped_without_errors() {
     let options = ExtensionOptions::default()
         .with_workspace_trusted(true)
         .with_extension_configs(configs(&[("disabled", json!({"enabled": false}))]));
-    let host = ExtensionHost::load_with_options(dir.path(), None, options);
+    let host = ExtensionHost::load_with_layout(WorkspaceLayout::new(dir.path(), ".loom"), options);
     let set = host.current();
     assert!(set.load_errors().is_empty(), "{:?}", set.load_errors());
     assert!(set.tools().is_empty());
@@ -189,7 +189,7 @@ async fn invalid_schema_config_fails_load_and_skips_extension() {
     let options = ExtensionOptions::default()
         .with_workspace_trusted(true)
         .with_extension_configs(configs(&[("configured", json!({"greeting": 5}))]));
-    let host = ExtensionHost::load_with_options(dir.path(), None, options);
+    let host = ExtensionHost::load_with_layout(WorkspaceLayout::new(dir.path(), ".loom"), options);
     let set = host.current();
     assert!(set.tools().is_empty());
     let errors = set.load_errors();
@@ -217,7 +217,7 @@ fn invalid_enabled_type_fails_load() {
     let options = ExtensionOptions::default()
         .with_workspace_trusted(true)
         .with_extension_configs(configs(&[("ext", json!({"enabled": "yes"}))]));
-    let host = ExtensionHost::load_with_options(dir.path(), None, options);
+    let host = ExtensionHost::load_with_layout(WorkspaceLayout::new(dir.path(), ".loom"), options);
     let set = host.current();
     assert!(set.tools().is_empty());
     let errors = set.load_errors();
@@ -240,7 +240,7 @@ fn unknown_config_key_without_schema_fails_load() {
     let options = ExtensionOptions::default()
         .with_workspace_trusted(true)
         .with_extension_configs(configs(&[("ext", json!({"unknown": true}))]));
-    let host = ExtensionHost::load_with_options(dir.path(), None, options);
+    let host = ExtensionHost::load_with_layout(WorkspaceLayout::new(dir.path(), ".loom"), options);
     let set = host.current();
     assert!(set.tools().is_empty());
     let errors = set.load_errors();
@@ -274,9 +274,8 @@ fn missing_and_symlinked_schema_files_fail_load() {
     #[cfg(unix)]
     std::os::unix::fs::symlink(linked.join("real.json"), linked.join("link.json")).unwrap();
 
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default().with_workspace_trusted(true),
     );
     let set = host.current();
@@ -378,7 +377,7 @@ fn session_scope_and_id_flow_through_lifecycle_and_reload() {
         .with_workspace_trusted(true)
         .with_session_id("sess-event")
         .with_scope(scope("sess-scope", "agent-a"));
-    let host = ExtensionHost::load_with_options(dir.path(), None, options);
+    let host = ExtensionHost::load_with_layout(WorkspaceLayout::new(dir.path(), ".loom"), options);
     assert!(host.current().load_errors().is_empty());
     let initial = sink.entries();
     assert_eq!(initial.len(), 1, "{initial:?}");

@@ -1,3 +1,4 @@
+use loom_layout::WorkspaceLayout;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -140,7 +141,7 @@ fn host_with_broker(
     if let Some(broker) = broker {
         options = options.with_ui_broker(broker);
     }
-    let host = ExtensionHost::load_with_options(dir.path(), None, options);
+    let host = ExtensionHost::load_with_layout(WorkspaceLayout::new(dir.path(), ".loom"), options);
     (dir, host)
 }
 
@@ -440,9 +441,8 @@ loom.register_command{
 }
 "#,
     );
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default()
             .with_ui_broker(broker_dyn)
             .with_workspace_trusted(true),
@@ -510,9 +510,8 @@ loom.register_tool{
     let broker_dyn: Arc<dyn ExtensionUiBroker> = broker.clone();
     let dir = tempfile::tempdir().unwrap();
     write_script(dir.path(), "ext.lua", source);
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default()
             .with_ui_broker(broker_dyn)
             .with_workspace_trusted(true),

@@ -56,6 +56,10 @@ pub struct ServerConfig {
     /// dispatched through the same registry as built-in methods; a custom
     /// handler with a built-in name replaces the built-in.
     pub method_handlers: HashMap<String, Arc<MethodHandler>>,
+    /// Extra directory/file names skipped by workspace file search. Empty by
+    /// default; hosts pass their workspace state directory name (for example
+    /// `.loom`) so state files never show up in search results.
+    pub ignored_search_names: Vec<String>,
 }
 
 impl ServerConfig {
@@ -75,6 +79,7 @@ impl ServerConfig {
             extension_ui_timeout: DEFAULT_EXTENSION_UI_TIMEOUT,
             capabilities: BackendCapabilities::default(),
             method_handlers: HashMap::new(),
+            ignored_search_names: Vec::new(),
         }
     }
 
@@ -116,6 +121,17 @@ impl ServerConfig {
 
     pub fn with_workspace(mut self, workspace: loom_protocol::WorkspaceInfo) -> Self {
         self.workspace = Some(workspace);
+        self
+    }
+
+    /// Sets directory/file names skipped by workspace file search in addition
+    /// to the built-in `.git`, `node_modules`, and `target` skips.
+    pub fn with_ignored_search_names<I, S>(mut self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.ignored_search_names = names.into_iter().map(Into::into).collect();
         self
     }
 }

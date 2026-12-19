@@ -1,3 +1,4 @@
+use loom_layout::WorkspaceLayout;
 use std::path::{Path, PathBuf};
 
 use loom_core::{CancellationToken, ContentBlock, ToolContext};
@@ -55,9 +56,8 @@ fn text_of(result: &loom_core::ToolResult) -> String {
 }
 
 fn load_host(source_workspace: &TempDir) -> ExtensionHost {
-    ExtensionHost::load_with_options(
-        source_workspace.path(),
-        None,
+    ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(source_workspace.path(), ".loom"),
         ExtensionOptions::default().with_workspace_trusted(true),
     )
 }
@@ -129,9 +129,8 @@ async fn package_with_satisfied_requirements_loads_in_order() {
     let caps = ExtensionCapabilities::new()
         .with_modes(["plan"])
         .with_features(["x"]);
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default()
             .with_capabilities(caps)
             .with_workspace_trusted(true),
@@ -177,9 +176,8 @@ async fn unsatisfied_requirement_skips_package_and_records_error() {
     let names: Vec<String> = set.tools().iter().map(|t| t.name().to_string()).collect();
     assert_eq!(names, vec!["top_tool".to_string()]);
 
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default()
             .with_capabilities(ExtensionCapabilities::new().with_modes(["plan"]))
             .with_workspace_trusted(true),
@@ -296,9 +294,8 @@ async fn reload_picks_up_manifest_and_package_file_changes() {
         "main.lua",
         &tool_source("gated_tool", "v1"),
     );
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default()
             .with_capabilities(ExtensionCapabilities::new().with_modes(["plan"]))
             .with_workspace_trusted(true),
@@ -384,9 +381,8 @@ async fn symlinked_entry_and_directory_loop_are_rejected() {
     symlink(&ext, ext.join("loop")).unwrap();
     write_script(dir.path(), "top.lua", &tool_source("top", "top"));
 
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default().with_workspace_trusted(true),
     );
     let set = host.current();

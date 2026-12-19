@@ -68,7 +68,9 @@ pub fn user_mcp_config_path(user_config_dir: &Path) -> PathBuf {
 }
 
 pub fn project_mcp_config_path(workspace: &Path) -> PathBuf {
-    workspace.join(".loom").join("mcp.json")
+    crate::config::workspace_layout(workspace)
+        .state_dir()
+        .join("mcp.json")
 }
 
 fn has_non_empty(value: &Option<String>) -> bool {

@@ -1,3 +1,4 @@
+use loom_layout::WorkspaceLayout;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -257,9 +258,8 @@ impl NestedToolExecutor for RecordingExecutor {
 
 fn load_example(name: &str, options: ExtensionOptions) -> (TempDir, ExtensionHost) {
     let workspace = tempfile::tempdir().unwrap();
-    let host = ExtensionHost::load_with_options(
-        workspace.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(workspace.path(), ".loom"),
         options.with_package_dirs(vec![example_dir(name)]),
     );
     (workspace, host)

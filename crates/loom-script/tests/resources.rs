@@ -1,3 +1,4 @@
+use loom_layout::WorkspaceLayout;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -80,9 +81,8 @@ loom.register_command{
     );
     let sink = Arc::new(RecordingSink::default());
     let sink_dyn: Arc<dyn EntrySink> = sink.clone();
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default()
             .with_entry_sink(sink_dyn)
             .with_workspace_trusted(true),
@@ -161,9 +161,8 @@ loom.register_template{ name = "shared", description = "second", template = "two
 loom.register_subagent{ name = "shared", description = "second", max_turns = 2 }
 "#,
     );
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default().with_workspace_trusted(true),
     );
     let set = host.current();
@@ -210,9 +209,8 @@ fn register_subagent_validates_definition_fields() {
     for (file, source, _) in cases {
         write_script(dir.path(), file, source);
     }
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default().with_workspace_trusted(true),
     );
     let set = host.current();
@@ -247,9 +245,8 @@ loom.register_template{ name = "pkg_template", template = "pkg $1" }
 loom.register_command{ name = "pkg_cmd", execute = function() return "pkg" end }
 "#,
     );
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default().with_workspace_trusted(true),
     );
     let set = host.current();

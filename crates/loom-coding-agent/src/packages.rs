@@ -662,12 +662,11 @@ pub(crate) fn parse_registry_locator(locator: &str) -> Result<RegistrySource, Lo
 
 /// Builds the package manager from the layered config and current resources.
 pub(crate) fn build_package_manager(
-    workspace: &Path,
+    layout: &WorkspaceLayout,
     config: &Config,
     resources: &ResourceSet,
-    config_dir: &Path,
 ) -> Result<PackageManager, LoomError> {
-    let mut package_config = PackageConfig::new(config_dir, workspace)
+    let mut package_config = PackageConfig::from_layout(layout)?
         .with_project_trusted(config.trust_project)
         .with_host_capabilities(host_capabilities(resources));
     if let Some(locator) = &config.packages.registry {
@@ -718,8 +717,10 @@ pub(crate) fn build_package_manager_for_workspace_with_config_dir(
     config: &Config,
     config_dir: &Path,
 ) -> Result<PackageManager, LoomError> {
-    let layout = crate::config::workspace_layout_with_config_dir(workspace, config_dir);
-    let base = load_resources(&layout, config.trust_project);
+    let base = load_resources(
+        &crate::config::workspace_layout_with_config_dir(workspace, config_dir),
+        config.trust_project,
+    );
     build_package_manager_for_workspace_with_base(workspace, config, config_dir, &base)
 }
 
@@ -733,5 +734,5 @@ pub(crate) fn build_package_manager_for_workspace_with_base(
 ) -> Result<PackageManager, LoomError> {
     let layout = crate::config::workspace_layout_with_config_dir(workspace, config_dir);
     let resources = capability_resources_with_base(&layout, config, base);
-    build_package_manager(workspace, config, &resources, config_dir)
+    build_package_manager(&layout, config, &resources)
 }

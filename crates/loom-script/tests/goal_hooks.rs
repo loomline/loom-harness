@@ -1,3 +1,4 @@
+use loom_layout::WorkspaceLayout;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -31,9 +32,8 @@ fn write_package(workspace: &Path, name: &str, manifest: &str, source: &str) {
 fn host_with_script(source: &str) -> (tempfile::TempDir, ExtensionHost) {
     let dir = tempfile::tempdir().unwrap();
     write_script(dir.path(), "ext.lua", source);
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default().with_workspace_trusted(true),
     );
     (dir, host)
@@ -121,9 +121,8 @@ loom.register_tool{ name = "probe", execute = function() return "ok" end }
     );
     let sink = Arc::new(RecordingInputSink::default());
     let sink_dyn: Arc<dyn RuntimeInputSink> = sink.clone();
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default()
             .with_input_sink(sink_dyn)
             .with_workspace_trusted(true),
@@ -173,9 +172,8 @@ loom.on("agent_settled", function(ev)
 end)
 "#,
     );
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default().with_workspace_trusted(true),
     );
     let set = host.current();
@@ -199,9 +197,8 @@ async fn agent_settled_registration_and_malformed_decisions_fail_closed() {
         "name = \"no_subscribe\"\nversion = \"0.1.0\"\nrequires = [\"tool:register\"]\n",
         "loom.on(\"agent_settled\", function() return nil end)\nloom.register_tool{ name = \"t\", execute = function() return \"ok\" end }\n",
     );
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default().with_workspace_trusted(true),
     );
     let set = host.current();
@@ -232,9 +229,8 @@ async fn agent_settled_registration_and_malformed_decisions_fail_closed() {
             "ext.lua",
             &format!("loom.on(\"agent_settled\", function(ev, ctx) {body} end)\n"),
         );
-        let host = ExtensionHost::load_with_options(
-            dir.path(),
-            None,
+        let host = ExtensionHost::load_with_layout(
+            WorkspaceLayout::new(dir.path(), ".loom"),
             ExtensionOptions::default().with_workspace_trusted(true),
         );
         let set = host.current();
@@ -284,9 +280,8 @@ end)
     );
     let sink = Arc::new(RecordingInputSink::default());
     let sink_dyn: Arc<dyn RuntimeInputSink> = sink.clone();
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default()
             .with_input_sink(sink_dyn)
             .with_workspace_trusted(true),
@@ -373,9 +368,8 @@ async fn request_context_pass_through_malformed_and_capability_fail_closed() {
         "name = \"limited\"\nversion = \"0.1.0\"\nrequires = [\"event:subscribe\"]\n",
         "loom.on(\"request_context\", function(ev, ctx) return nil end)\n",
     );
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default().with_workspace_trusted(true),
     );
     let set = host.current();

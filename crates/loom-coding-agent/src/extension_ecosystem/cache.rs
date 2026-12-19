@@ -19,7 +19,12 @@ pub(crate) struct ExtensionCacheSink {
 impl ExtensionCacheSink {
     #[cfg(feature = "scripting")]
     pub(crate) fn new(workspace: &Path) -> Self {
-        Self::with_root(workspace.join(".loom").join("cache").join("extensions"))
+        Self::with_root(
+            crate::config::workspace_layout(workspace)
+                .state_dir()
+                .join("cache")
+                .join("extensions"),
+        )
     }
 
     fn with_root(root: PathBuf) -> Self {

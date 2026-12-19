@@ -1,3 +1,4 @@
+use loom_layout::WorkspaceLayout;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -89,9 +90,8 @@ async fn explicit_package_dirs_load_after_extension_dirs_in_order_and_watch_file
         ),
     );
 
-    let host = ExtensionHost::load_with_options(
-        &workspace,
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(&workspace, ".loom"),
         ExtensionOptions::default()
             .with_package_dirs(vec![user_pkg.clone(), project_pkg.clone()])
             .with_workspace_trusted(true),
@@ -181,9 +181,8 @@ fn invalid_explicit_package_dirs_are_recorded_and_skipped() {
         &tool_source("good_tool", "good"),
     );
 
-    let host = ExtensionHost::load_with_options(
-        &workspace,
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(&workspace, ".loom"),
         ExtensionOptions::default().with_package_dirs(vec![
             bad_capability,
             bad_api,
@@ -220,9 +219,8 @@ fn invalid_explicit_package_dirs_are_recorded_and_skipped() {
     );
     assert!(tool_names(&host).is_empty());
 
-    let host = ExtensionHost::load_with_options(
-        &workspace,
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(&workspace, ".loom"),
         ExtensionOptions::default()
             .with_host_capabilities(HostCapabilities::standard().with_modes(["plan"]))
             .with_package_dirs(vec![good]),
@@ -260,9 +258,8 @@ fn package_manifest_sha256_is_verified_on_load() {
         &source,
     );
 
-    let host = ExtensionHost::load_with_options(
-        &workspace,
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(&workspace, ".loom"),
         ExtensionOptions::default().with_package_dirs(vec![mismatched, matched]),
     );
     let set = host.current();
@@ -291,9 +288,8 @@ fn symlinked_extension_roots_are_skipped_like_fingerprinting() {
     fs::create_dir_all(&config_dir).unwrap();
     symlink(&real, config_dir.join("extensions")).unwrap();
 
-    let host = ExtensionHost::load_with_options(
-        &workspace,
-        Some(config_dir.clone()),
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(&workspace, ".loom").with_config_dir(config_dir.clone()),
         ExtensionOptions::default(),
     );
     let set = host.current();
@@ -331,9 +327,8 @@ fn symlinked_package_directory_and_manifest_are_rejected() {
         &tool_source("linked_manifest_tool", "x"),
     );
 
-    let host = ExtensionHost::load_with_options(
-        &workspace,
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(&workspace, ".loom"),
         ExtensionOptions::default().with_package_dirs(vec![linked_dir, linked_manifest]),
     );
     let set = host.current();
@@ -413,9 +408,8 @@ fn reload_with_package_dirs_runs_reload_lifecycle_on_old_and_new_generations() {
     );
     let sink = Arc::new(LifecycleSink::default());
     let sink_dyn: Arc<dyn EntrySink> = sink.clone();
-    let host = ExtensionHost::load_with_options(
-        &workspace,
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(&workspace, ".loom"),
         ExtensionOptions::default()
             .with_entry_sink(sink_dyn)
             .with_workspace_trusted(true),

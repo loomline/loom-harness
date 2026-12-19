@@ -93,6 +93,19 @@ async fn shared_components_drive_in_process_server_with_stdio_configuration() {
     // catalog source built from the coding-agent config.
     let journal_dir = server_config.journal_dir.clone().expect("journal dir");
     assert_eq!(journal_dir, sessions_dir(&ws).join("journal"));
+    assert_eq!(sessions_dir(&ws), ws.join(".loom/sessions"));
+    assert_eq!(
+        server_config.ignored_search_names,
+        vec![".loom".to_string()]
+    );
+    assert_eq!(
+        loom_coding_agent::config::workspace_layout(&ws).state_dir(),
+        ws.join(".loom")
+    );
+    assert_eq!(
+        loom_coding_agent::config::Config::project_config_path(&ws),
+        ws.join(".loom/config.toml")
+    );
     assert!(server_config.store.is_some());
     let models = server_config.models.clone().expect("model source");
     let first_models = models();

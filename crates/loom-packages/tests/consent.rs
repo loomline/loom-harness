@@ -3,6 +3,7 @@ mod support;
 use std::fs;
 use std::time::Duration;
 
+use loom_layout::WorkspaceLayout;
 use loom_packages::{
     Consent, InstallOptions, PackageConfig, PackageError, PackageManager, PackageScope,
 };
@@ -13,10 +14,9 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use support::{TarEntry, local_spec, sha256_hex, tar_gz, test_config, write_package};
 
 fn manager(temp: &TempDir) -> PackageManager {
-    PackageManager::new(PackageConfig::new(
-        temp.path().join("config"),
-        temp.path().join("workspace"),
-    ))
+    let layout = WorkspaceLayout::new(temp.path().join("workspace"), ".loom")
+        .with_config_dir(temp.path().join("config"));
+    PackageManager::new(PackageConfig::from_layout(&layout).unwrap())
 }
 
 fn package_dir(temp: &TempDir, name: &str, version: &str) -> std::path::PathBuf {

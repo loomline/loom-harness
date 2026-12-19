@@ -75,7 +75,9 @@ pub struct PlanModeState {
 impl PlanModeState {
     pub fn new(workspace: impl AsRef<Path>, session_id: &str) -> Self {
         let workspace = normalize_lexical(&absolutize(workspace.as_ref()));
-        let plan_dir = workspace.join(".loom").join("plans");
+        let plan_dir = crate::config::workspace_layout(&workspace)
+            .state_dir()
+            .join("plans");
         let plan_path = plan_dir.join(format!("{session_id}.md"));
         Self {
             active: Arc::new(AtomicBool::new(false)),

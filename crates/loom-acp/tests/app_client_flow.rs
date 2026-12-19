@@ -149,7 +149,7 @@ async fn spawn_stack(workspace: &Path, config: Config, provider: Arc<dyn ModelPr
     });
     let (read, write) = tokio::io::split(server_io);
     let server_config = ServerConfig::new(Arc::new(FileBlobStore::for_layout(
-        &WorkspaceLayout::new(workspace),
+        &WorkspaceLayout::new(workspace, ".loom"),
     )));
     let factory = app_server_factory(workspace.to_path_buf(), config, Some(provider));
     let app_handle = tokio::spawn(async move { serve(read, write, server_config, factory).await });

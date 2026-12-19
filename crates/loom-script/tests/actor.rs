@@ -1,3 +1,4 @@
+use loom_layout::WorkspaceLayout;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -95,9 +96,8 @@ loom.register_tool{
 fn serial_host(dir: &tempfile::TempDir, sink: Arc<GatedSink>) -> ExtensionHost {
     write_script(dir.path(), "serial.lua", SERIAL_SCRIPT);
     let sink_dyn: Arc<dyn EntrySink> = sink;
-    ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default()
             .with_entry_sink(sink_dyn)
             .with_workspace_trusted(true),
@@ -180,9 +180,8 @@ loom.register_tool{
 }
 "#,
     );
-    let host_two = ExtensionHost::load_with_options(
-        dir_two.path(),
-        None,
+    let host_two = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir_two.path(), ".loom"),
         ExtensionOptions::default().with_workspace_trusted(true),
     );
     let fast = host_two

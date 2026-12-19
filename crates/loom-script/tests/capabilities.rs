@@ -1,3 +1,4 @@
+use loom_layout::WorkspaceLayout;
 use std::path::{Path, PathBuf};
 
 use loom_script::{EXTENSION_API_VERSION, ExtensionHost, ExtensionOptions};
@@ -84,9 +85,8 @@ fn capabilities_and_extension_metadata_cover_loose_packages_and_failures() {
         &source_bad,
     );
 
-    let host = ExtensionHost::load_with_options(
-        workspace,
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(workspace, ".loom"),
         ExtensionOptions::default().with_workspace_trusted(true),
     );
     let set = host.current();
@@ -247,9 +247,8 @@ async fn runtime_registrations_require_operation_capability_tokens() {
             source,
         );
     }
-    let host = ExtensionHost::load_with_options(
-        workspace,
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(workspace, ".loom"),
         ExtensionOptions::default().with_workspace_trusted(true),
     );
     let set = host.current();

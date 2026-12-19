@@ -73,8 +73,8 @@ pub(crate) fn worktree_path_for(
             ),
         )
     })?;
-    Ok(workspace
-        .join(".loom")
+    Ok(crate::config::workspace_layout(&workspace)
+        .state_dir()
         .join("worktrees")
         .join(child_session_id))
 }

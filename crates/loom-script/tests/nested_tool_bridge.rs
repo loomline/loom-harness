@@ -1,3 +1,4 @@
+use loom_layout::WorkspaceLayout;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -29,7 +30,7 @@ fn host_with_script(
     if let Some(executor) = executor {
         options = options.with_nested_tool_executor(executor);
     }
-    let host = ExtensionHost::load_with_options(dir.path(), None, options);
+    let host = ExtensionHost::load_with_layout(WorkspaceLayout::new(dir.path(), ".loom"), options);
     (dir, host)
 }
 

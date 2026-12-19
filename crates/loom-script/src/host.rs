@@ -111,10 +111,6 @@ pub struct ExtensionOptions {
     /// Explicit installed package directories loaded after the script
     /// directories, in order. Later registrations override earlier ones.
     pub package_dirs: Vec<PathBuf>,
-    /// Layout used for default script directories and context paths. When
-    /// `None`, `load_with_options` derives a default `.loom` layout from its
-    /// `workspace` and `config_dir` arguments.
-    pub layout: Option<WorkspaceLayout>,
     /// Explicit script directories that replace layout-derived script roots
     /// when set. Later directories override earlier registrations.
     pub script_dirs: Option<Vec<PathBuf>>,
@@ -156,7 +152,6 @@ impl Default for ExtensionOptions {
             host_capabilities: None,
             callback_timeout: DEFAULT_CALLBACK_TIMEOUT,
             package_dirs: Vec::new(),
-            layout: None,
             script_dirs: None,
             workspace_trusted: false,
             extension_configs: BTreeMap::new(),
@@ -202,11 +197,6 @@ impl ExtensionOptions {
 
     pub fn with_package_dirs(mut self, package_dirs: Vec<PathBuf>) -> Self {
         self.package_dirs = package_dirs;
-        self
-    }
-
-    pub fn with_layout(mut self, layout: WorkspaceLayout) -> Self {
-        self.layout = Some(layout);
         self
     }
 
@@ -395,29 +385,6 @@ pub struct ExtensionHost {
 }
 
 impl ExtensionHost {
-    /// Loads all `*.lua` scripts and packages now using a default layout built
-    /// from `workspace` and optional `config_dir`.
-    pub fn load(workspace: impl Into<PathBuf>, config_dir: Option<PathBuf>) -> Self {
-        Self::load_with_options(workspace, config_dir, ExtensionOptions::default())
-    }
-
-    /// Loads scripts and extension packages using explicit host options.
-    /// `options.layout` takes precedence over `workspace` and `config_dir`.
-    pub fn load_with_options(
-        workspace: impl Into<PathBuf>,
-        config_dir: Option<PathBuf>,
-        mut options: ExtensionOptions,
-    ) -> Self {
-        if let Some(layout) = options.layout.take() {
-            return Self::load_with_layout(layout, options);
-        }
-        let mut layout = WorkspaceLayout::new(workspace);
-        if let Some(config_dir) = config_dir {
-            layout = layout.with_config_dir(config_dir);
-        }
-        Self::load_with_layout(layout, options)
-    }
-
     /// Loads scripts and extension packages for an explicit layout. Script
     /// roots come from [`extension_dirs`] unless `options.script_dirs` replaces
     /// them.

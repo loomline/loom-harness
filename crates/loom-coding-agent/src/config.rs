@@ -587,7 +587,7 @@ impl Config {
     }
 
     pub fn project_config_path(cwd: &Path) -> PathBuf {
-        WorkspaceLayout::new(cwd).state_dir().join("config.toml")
+        workspace_layout(cwd).state_dir().join("config.toml")
     }
 }
 
@@ -618,16 +618,20 @@ pub fn config_dir(workspace: &Path) -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join(format!("loom-config-{}", std::process::id())))
 }
 
-/// Default workspace layout: workspace root plus the environment-resolved
-/// user config directory.
+/// Coding-agent project state directory name under each workspace root.
+pub const DEFAULT_STATE_DIR_NAME: &str = ".loom";
+
+/// Default coding-agent workspace layout: workspace root with state under
+/// [`DEFAULT_STATE_DIR_NAME`], plus the environment-resolved user config
+/// directory.
 pub fn workspace_layout(workspace: &Path) -> WorkspaceLayout {
-    WorkspaceLayout::new(workspace).with_config_dir(config_dir(workspace))
+    WorkspaceLayout::new(workspace, DEFAULT_STATE_DIR_NAME).with_config_dir(config_dir(workspace))
 }
 
-/// Workspace layout with an explicit user config directory, avoiding
-/// environment lookups.
+/// Coding-agent workspace layout with an explicit user config directory,
+/// avoiding environment lookups.
 pub fn workspace_layout_with_config_dir(workspace: &Path, config_dir: &Path) -> WorkspaceLayout {
-    WorkspaceLayout::new(workspace).with_config_dir(config_dir)
+    WorkspaceLayout::new(workspace, DEFAULT_STATE_DIR_NAME).with_config_dir(config_dir)
 }
 
 /// Effective permission mode for a config. An omitted mode stays `bypass` so

@@ -1,3 +1,4 @@
+use loom_layout::WorkspaceLayout;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -245,7 +246,7 @@ fn load_with(
     if let Some(broker) = broker {
         options = options.with_ui_broker(broker);
     }
-    let host = ExtensionHost::load_with_options(dir.path(), None, options);
+    let host = ExtensionHost::load_with_layout(WorkspaceLayout::new(dir.path(), ".loom"), options);
     (dir, host)
 }
 
@@ -370,9 +371,8 @@ async fn lua_ui_functions_forward_stamped_descriptors_to_sink() {
     let sink_dyn: Arc<dyn UiDescriptorSink> = sink.clone();
     let dir = tempfile::tempdir().unwrap();
     write_script(dir.path(), "ext.lua", SCRIPT);
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default()
             .with_workspace_trusted(true)
             .with_ui_descriptor_sink(sink_dyn),
@@ -440,9 +440,8 @@ async fn lua_ui_rejects_invalid_tables_and_arguments() {
     let sink_dyn: Arc<dyn UiDescriptorSink> = sink.clone();
     let dir = tempfile::tempdir().unwrap();
     write_script(dir.path(), "ext.lua", SCRIPT);
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default()
             .with_workspace_trusted(true)
             .with_ui_descriptor_sink(sink_dyn),
@@ -539,9 +538,8 @@ loom.register_tool{
     let sink_dyn: Arc<dyn UiDescriptorSink> = sink.clone();
     let dir = tempfile::tempdir().unwrap();
     write_script(dir.path(), "ext.lua", source);
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default()
             .with_workspace_trusted(true)
             .with_ui_descriptor_sink(sink_dyn),
@@ -576,9 +574,8 @@ loom.register_command{
     );
     let sink = RecordingSink::new();
     let sink_dyn: Arc<dyn UiDescriptorSink> = sink.clone();
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default()
             .with_workspace_trusted(true)
             .with_ui_descriptor_sink(sink_dyn),
@@ -596,9 +593,8 @@ loom.register_command{
     write_script(dir.path(), "ext.lua", source);
     let sink = RecordingSink::new();
     let sink_dyn: Arc<dyn UiDescriptorSink> = sink.clone();
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default()
             .with_workspace_trusted(true)
             .with_ui_descriptor_sink(sink_dyn),
@@ -646,9 +642,8 @@ loom.register_tool{
     let sink_dyn: Arc<dyn UiDescriptorSink> = sink.clone();
     let dir = tempfile::tempdir().unwrap();
     write_script(dir.path(), "ext.lua", source);
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default()
             .with_workspace_trusted(true)
             .with_ui_descriptor_sink(sink_dyn),
@@ -817,9 +812,8 @@ loom.register_command{
 "#,
     );
     let broker = MockResourceBroker::new();
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default()
             .with_workspace_trusted(true)
             .with_ui_broker(broker.clone()),
@@ -888,9 +882,8 @@ loom.register_tool{
 "#,
     );
     let broker = MockResourceBroker::new();
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default()
             .with_workspace_trusted(true)
             .with_ui_broker(broker.clone()),

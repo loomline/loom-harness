@@ -115,7 +115,7 @@ fn skill_directory_appears_in_metadata_and_tool_result_with_body() {
     )
     .unwrap();
     let set = Arc::new(load_resources(
-        &WorkspaceLayout::new(&workspace).with_config_dir(&config),
+        &WorkspaceLayout::new(&workspace, ".loom").with_config_dir(&config),
         false,
     ));
     assert!(set.errors.is_empty(), "{:?}", set.errors);

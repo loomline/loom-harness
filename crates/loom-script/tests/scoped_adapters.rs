@@ -1,3 +1,4 @@
+use loom_layout::WorkspaceLayout;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -156,9 +157,8 @@ async fn scoped_views_rebuild_tools_hooks_and_middlewares_with_scope() {
     let dir = tempfile::tempdir().unwrap();
     write_script(dir.path(), "ext1.lua", EXT1);
     write_script(dir.path(), "ext2.lua", EXT2);
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default().with_workspace_trusted(true),
     );
     let set = host.current();
@@ -271,9 +271,8 @@ loom.register_tool{ name = "session_seen", execute = function() return session_s
 async fn event_dispatch_scopes_payload_and_context() {
     let dir = tempfile::tempdir().unwrap();
     write_script(dir.path(), "ext.lua", EVENT_SCRIPT);
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default()
             .with_workspace_trusted(true)
             .with_session_id("sess-a-core")
@@ -312,9 +311,8 @@ async fn event_dispatch_scopes_payload_and_context() {
 async fn regular_event_handle_flattens_nested_event_scope() {
     let dir = tempfile::tempdir().unwrap();
     write_script(dir.path(), "ext.lua", EVENT_SCRIPT);
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default().with_workspace_trusted(true),
     );
     let set = host.current();
@@ -340,9 +338,8 @@ fn settled_handlers_make_set_non_empty() {
         "ext.lua",
         "loom.on(\"agent_settled\", function(ev) return nil end)\n",
     );
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default().with_workspace_trusted(true),
     );
     let set: Arc<ExtensionSet> = host.current();
@@ -372,9 +369,8 @@ loom.register_command{
 async fn scoped_command_execution_uses_current_scope() {
     let dir = tempfile::tempdir().unwrap();
     write_script(dir.path(), "cmd.lua", COMMAND_SCRIPT);
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default().with_workspace_trusted(true),
     );
     let set = host.current();

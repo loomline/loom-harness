@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use loom_ext::HostCapabilities;
+use loom_layout::WorkspaceLayout;
 use semver::Version;
 
 use crate::digest::package_tree_digest;
@@ -40,22 +41,30 @@ pub struct PackageConfig {
 }
 
 impl PackageConfig {
-    /// Standard layout: `<config_dir>/packages` and
-    /// `<config_dir>/packages.lock` for the user scope,
-    /// `<workspace>/.loom/packages` and `<workspace>/.loom/packages.lock`
-    /// for the project scope. Project scope is untrusted by default.
-    pub fn new(config_dir: impl Into<PathBuf>, workspace: impl Into<PathBuf>) -> Self {
-        let config_dir = config_dir.into();
-        let workspace = workspace.into();
-        Self {
-            user_root: config_dir.join("packages"),
-            user_lockfile: config_dir.join("packages.lock"),
-            project_root: workspace.join(".loom").join("packages"),
-            project_lockfile: workspace.join(".loom").join("packages.lock"),
+    /// Derive package roots from an application-supplied
+    /// [`WorkspaceLayout`]: the layout's user package directory and lockfile
+    /// for the user scope, and its project package directory and lockfile for
+    /// the project scope. Project scope is untrusted by default.
+    ///
+    /// User-scoped packages require a configured user config directory. A
+    /// layout without one fails closed with a configuration error instead of
+    /// silently placing user packages inside the workspace state directory.
+    pub fn from_layout(layout: &WorkspaceLayout) -> PackageResult<Self> {
+        let user_root = layout.user_packages_dir().ok_or_else(|| {
+            config_error("package management requires a user config directory in the layout")
+        })?;
+        let user_lockfile = layout.user_packages_lockfile().ok_or_else(|| {
+            config_error("package management requires a user config directory in the layout")
+        })?;
+        Ok(Self {
+            user_root,
+            user_lockfile,
+            project_root: layout.packages_dir(),
+            project_lockfile: layout.packages_lockfile(),
             project_trusted: false,
             host_capabilities: HostCapabilities::new(),
             registry: None,
-        }
+        })
     }
 
     pub fn with_user_paths(

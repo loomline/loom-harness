@@ -39,7 +39,8 @@ pub fn app_server_components(workspace: PathBuf, config: Config) -> (ServerConfi
         .with_journal_dir(journal_dir)
         .with_store(store)
         .with_models(models)
-        .with_workspace(workspace_info(&workspace));
+        .with_workspace(workspace_info(&workspace))
+        .with_ignored_search_names([layout.state_dir_name()]);
     let factory = app_server_factory(workspace, config, None);
     (server_config, factory)
 }

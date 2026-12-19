@@ -1,5 +1,6 @@
 mod extension_ecosystem_common;
 
+use loom_layout::WorkspaceLayout;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -647,9 +648,8 @@ loom.register_command{
 }
 "#,
     );
-    let host = loom_script::ExtensionHost::load_with_options(
-        &sink_workspace,
-        None,
+    let host = loom_script::ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(&sink_workspace, ".loom"),
         loom_script::ExtensionOptions::default().with_workspace_trusted(true),
     );
     let set = host.current();

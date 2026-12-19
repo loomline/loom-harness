@@ -14,8 +14,12 @@ fn write(root: &Path, rel: &str, contents: &str) {
 }
 
 fn paths(root: &Path, query: &str, limit: usize) -> Vec<String> {
+    paths_with_limits(root, query, limit, &SearchLimits::default())
+}
+
+fn paths_with_limits(root: &Path, query: &str, limit: usize, limits: &SearchLimits) -> Vec<String> {
     let token = CancellationToken::new();
-    let outcome = search_workspace(root, query, limit, &token, &SearchLimits::default()).unwrap();
+    let outcome = search_workspace(root, query, limit, &token, limits).unwrap();
     outcome.matches.into_iter().map(|m| m.path).collect()
 }
 
@@ -70,12 +74,15 @@ fn hidden_entries_and_ignored_directories_are_skipped() {
     write(root, "target/inside.txt", "x");
 
     assert!(paths(root, "inside", 50).is_empty());
-    assert!(paths(root, "loom", 50).is_empty());
     assert_eq!(paths(root, "visible", 50), vec!["visible.txt"]);
 
-    // Queries starting with `.` expose dotfiles, but `.git`, `.loom`,
-    // `node_modules`, and `target` stay skipped.
-    let dot_paths = paths(root, ".", 50);
+    // Queries starting with `.` expose dotfiles, but the built-in skips stay
+    // skipped and configured ignored names such as a state dir are too.
+    let limits = SearchLimits {
+        ignored_names: vec![".loom".to_string()],
+        ..SearchLimits::default()
+    };
+    let dot_paths = paths_with_limits(root, ".", 50, &limits);
     assert!(dot_paths.contains(&".hidden-file".to_string()));
     assert!(dot_paths.contains(&".hidden-dir/inside.txt".to_string()));
     for path in &dot_paths {
@@ -84,6 +91,32 @@ fn hidden_entries_and_ignored_directories_are_skipped() {
         assert!(!path.starts_with("node_modules/"), "{path}");
         assert!(!path.starts_with("target/"), "{path}");
     }
+}
+
+#[test]
+fn configured_custom_state_dir_name_is_skipped() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write(root, ".agent-state/sessions/s.jsonl", "x");
+    write(root, ".agent-state/config.toml", "x");
+    write(root, "visible.txt", "x");
+
+    let limits = SearchLimits {
+        ignored_names: vec![".agent-state".to_string()],
+        ..SearchLimits::default()
+    };
+    assert!(paths_with_limits(root, "config", 50, &limits).is_empty());
+    assert!(paths_with_limits(root, "sessions", 50, &limits).is_empty());
+    assert_eq!(
+        paths_with_limits(root, "visible", 50, &limits),
+        vec!["visible.txt"]
+    );
+    let dot_paths = paths_with_limits(root, ".", 50, &limits);
+    assert!(
+        dot_paths
+            .iter()
+            .all(|path| !path.starts_with(".agent-state/"))
+    );
 }
 
 #[test]

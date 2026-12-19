@@ -1,3 +1,4 @@
+use loom_layout::WorkspaceLayout;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -171,9 +172,8 @@ loom.register_tool{
     );
     let sink = Arc::new(MemoryCacheSink::default());
     let sink_dyn: Arc<dyn CacheSink> = sink.clone();
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default()
             .with_cache_sink(sink_dyn)
             .with_workspace_trusted(true),
@@ -271,9 +271,8 @@ loom.register_tool{
 }
 "#,
     );
-    let host = ExtensionHost::load_with_options(
-        dir.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
         ExtensionOptions::default().with_workspace_trusted(true),
     );
     let set = host.current();
@@ -319,9 +318,8 @@ loom.register_tool{
     );
     let sink = Arc::new(MemoryCacheSink::default());
     let sink_dyn: Arc<dyn CacheSink> = sink.clone();
-    let host = ExtensionHost::load_with_options(
-        dir2.path(),
-        None,
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir2.path(), ".loom"),
         ExtensionOptions::default()
             .with_cache_sink(sink_dyn)
             .with_workspace_trusted(true),

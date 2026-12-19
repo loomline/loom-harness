@@ -1633,6 +1633,7 @@ dependencies = [
  "flate2",
  "loom-core",
  "loom-ext",
+ "loom-layout",
  "reqwest",
  "ring",
  "semver",

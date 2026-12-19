@@ -16,25 +16,21 @@ pub struct WorkspaceLayout {
 }
 
 impl WorkspaceLayout {
-    /// Build a layout rooted at `workspace_root` with state under `.loom` and
-    /// no user config directory.
-    pub fn new(workspace_root: impl Into<PathBuf>) -> Self {
+    /// Build a layout rooted at `workspace_root` with project state under the
+    /// explicit `state_dir_name` directory and no user config directory.
+    /// Applications choose the state directory name (for example `.loom`) and
+    /// pass it here; this crate only resolves paths under it.
+    pub fn new(workspace_root: impl Into<PathBuf>, state_dir_name: impl Into<String>) -> Self {
         Self {
             workspace_root: workspace_root.into(),
             config_dir: None,
-            state_dir_name: ".loom".to_string(),
+            state_dir_name: state_dir_name.into(),
         }
     }
 
     /// Set the user config directory used for user-scope paths.
     pub fn with_config_dir(mut self, config_dir: impl Into<PathBuf>) -> Self {
         self.config_dir = Some(config_dir.into());
-        self
-    }
-
-    /// Replace the project state directory name (default `.loom`).
-    pub fn with_state_dir_name(mut self, state_dir_name: impl Into<String>) -> Self {
-        self.state_dir_name = state_dir_name.into();
         self
     }
 
@@ -46,6 +42,11 @@ impl WorkspaceLayout {
     /// Optional user config directory.
     pub fn config_dir(&self) -> Option<&Path> {
         self.config_dir.as_deref()
+    }
+
+    /// Project state directory name as configured by the application.
+    pub fn state_dir_name(&self) -> &str {
+        &self.state_dir_name
     }
 
     /// Project state directory (`<workspace_root>/<state_dir_name>`).
@@ -126,10 +127,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_layout_uses_dot_loom() {
-        let layout = WorkspaceLayout::new("/tmp/ws");
+    fn explicit_layout_paths_use_state_dir_name() {
+        let layout = WorkspaceLayout::new("/tmp/ws", ".loom");
         assert_eq!(layout.workspace_root(), Path::new("/tmp/ws"));
         assert_eq!(layout.config_dir(), None);
+        assert_eq!(layout.state_dir_name(), ".loom");
         assert_eq!(layout.state_dir(), PathBuf::from("/tmp/ws/.loom"));
         assert_eq!(layout.blobs_dir(), PathBuf::from("/tmp/ws/.loom/blobs"));
         assert_eq!(
@@ -156,10 +158,9 @@ mod tests {
     }
 
     #[test]
-    fn custom_state_dir_and_user_dirs() {
-        let layout = WorkspaceLayout::new("/tmp/ws")
-            .with_state_dir_name(".agent-state")
-            .with_config_dir("/tmp/config");
+    fn custom_state_dir_name_and_user_dirs() {
+        let layout = WorkspaceLayout::new("/tmp/ws", ".agent-state").with_config_dir("/tmp/config");
+        assert_eq!(layout.state_dir_name(), ".agent-state");
         assert_eq!(layout.state_dir(), PathBuf::from("/tmp/ws/.agent-state"));
         assert_eq!(
             layout.blobs_dir(),

@@ -62,7 +62,7 @@ fn text_of_build_input(input: &loom_core::AgentInput) -> String {
 async fn build_input_turns_supported_at_path_into_artifact_media() {
     let dir = tempdir().unwrap();
     std::fs::write(dir.path().join("pixel.png"), PNG_BYTES).unwrap();
-    let store = FileBlobStore::for_layout(&WorkspaceLayout::new(dir.path()));
+    let store = FileBlobStore::for_layout(&WorkspaceLayout::new(dir.path(), ".loom"));
 
     let input = build_input("describe @pixel.png please", dir.path(), &store).await;
     assert_eq!(input.content.len(), 2);
@@ -99,7 +99,7 @@ async fn build_input_turns_supported_at_path_into_artifact_media() {
 async fn build_input_preserves_prompt_whitespace_around_attachment() {
     let dir = tempdir().unwrap();
     std::fs::write(dir.path().join("pixel.png"), PNG_BYTES).unwrap();
-    let store = FileBlobStore::for_layout(&WorkspaceLayout::new(dir.path()));
+    let store = FileBlobStore::for_layout(&WorkspaceLayout::new(dir.path(), ".loom"));
 
     let prompt = "line one\n  indented  text @pixel.png\tand   more\nlast";
     let input = build_input(prompt, dir.path(), &store).await;
@@ -117,7 +117,7 @@ async fn build_input_rejects_oversized_attachment_without_storing() {
     let file = std::fs::File::create(&path).unwrap();
     // Sparse file with an oversized length so the test does not write 20 MiB.
     file.set_len(20 * 1024 * 1024 + 1).unwrap();
-    let store = FileBlobStore::for_layout(&WorkspaceLayout::new(dir.path()));
+    let store = FileBlobStore::for_layout(&WorkspaceLayout::new(dir.path(), ".loom"));
 
     let input = build_input("describe @huge.png", dir.path(), &store).await;
     assert_eq!(input.content.len(), 1, "got: {input:?}");
@@ -132,7 +132,7 @@ async fn build_input_rejects_oversized_attachment_without_storing() {
 #[tokio::test]
 async fn build_input_without_attachments_is_plain_text() {
     let dir = tempdir().unwrap();
-    let store = FileBlobStore::for_layout(&WorkspaceLayout::new(dir.path()));
+    let store = FileBlobStore::for_layout(&WorkspaceLayout::new(dir.path(), ".loom"));
     let input = build_input("  hello world  ", dir.path(), &store).await;
     assert_eq!(input.content, vec![ContentBlock::text("hello world")]);
     assert!(text_of_build_input(&input) == "hello world");
@@ -142,7 +142,7 @@ async fn build_input_without_attachments_is_plain_text() {
 async fn build_input_leaves_missing_or_unsupported_at_tokens_literal() {
     let dir = tempdir().unwrap();
     std::fs::write(dir.path().join("notes.txt"), "plain").unwrap();
-    let store = FileBlobStore::for_layout(&WorkspaceLayout::new(dir.path()));
+    let store = FileBlobStore::for_layout(&WorkspaceLayout::new(dir.path(), ".loom"));
     let input = build_input(
         "check @missing.png and @notes.txt and @",
         dir.path(),
@@ -204,7 +204,7 @@ async fn repl_attachment_is_persisted_as_artifact_and_sent_as_base64() {
         other => panic!("expected media block, got {other:?}"),
     }
 
-    let store = FileBlobStore::for_layout(&WorkspaceLayout::new(&workspace));
+    let store = FileBlobStore::for_layout(&WorkspaceLayout::new(&workspace, ".loom"));
     let session =
         loom_session::FileSessionStore::new(loom_coding_agent::session::sessions_dir(&workspace))
             .load(&session_id)
@@ -251,7 +251,7 @@ async fn attachment_to_text_only_model_fails_before_provider_without_retry() {
     )]]));
     let mut session =
         CodingSession::new_with_provider(&workspace, text_only_config(), provider.clone()).unwrap();
-    let store = FileBlobStore::for_layout(&WorkspaceLayout::new(&workspace));
+    let store = FileBlobStore::for_layout(&WorkspaceLayout::new(&workspace, ".loom"));
     let input = build_input("look @pixel.png", &workspace, &store).await;
 
     let cancel = CancellationToken::new();

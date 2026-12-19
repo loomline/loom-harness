@@ -2,8 +2,9 @@
 //!
 //! Traversal is on demand (no persistent index), never follows symlinks, reads
 //! only `.gitignore` metadata files, and honors nested gitignore rules. The
-//! caller validates the query/limit and supplies the workspace root; this
-//! module emits only workspace-relative paths with `/` separators.
+//! caller validates the query/limit and supplies the workspace root plus any
+//! host-configured ignored directory names; this module emits only
+//! workspace-relative paths with `/` separators.
 
 use std::collections::HashMap;
 use std::fs;
@@ -21,16 +22,21 @@ pub const DEFAULT_MAX_DEPTH: usize = 32;
 pub const DEFAULT_MAX_DURATION: Duration = Duration::from_secs(2);
 
 /// Directory/file names skipped regardless of the query.
-const SKIPPED_NAMES: &[&str] = &[".git", ".loom", "node_modules", "target"];
+const SKIPPED_NAMES: &[&str] = &[".git", "node_modules", "target"];
 /// `.gitignore` files larger than this are ignored instead of read.
 const MAX_GITIGNORE_BYTES: u64 = 256 * 1024;
 
-/// Traversal bounds; tests may lower them to exercise truncation.
+/// Traversal bounds and host-configured skips; tests may lower the bounds to
+/// exercise truncation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchLimits {
     pub max_entries: usize,
     pub max_depth: usize,
     pub max_duration: Duration,
+    /// Additional directory/file names skipped regardless of the query. The
+    /// app-server host sets this from its configured workspace state directory
+    /// name so application state never appears in search results.
+    pub ignored_names: Vec<String>,
 }
 
 impl Default for SearchLimits {
@@ -39,6 +45,7 @@ impl Default for SearchLimits {
             max_entries: DEFAULT_MAX_ENTRIES,
             max_depth: DEFAULT_MAX_DEPTH,
             max_duration: DEFAULT_MAX_DURATION,
+            ignored_names: Vec::new(),
         }
     }
 }
@@ -166,7 +173,13 @@ impl SearchState<'_> {
             let Some(name) = name_os.to_str() else {
                 continue;
             };
-            if SKIPPED_NAMES.contains(&name) {
+            if SKIPPED_NAMES.contains(&name)
+                || self
+                    .limits
+                    .ignored_names
+                    .iter()
+                    .any(|ignored| ignored == name)
+            {
                 continue;
             }
             if self.hide_hidden && name.starts_with('.') {
