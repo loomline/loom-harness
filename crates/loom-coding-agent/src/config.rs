@@ -10,10 +10,11 @@ mod extensions;
 mod models;
 pub(crate) use models::fallback_model_info;
 pub use models::{
-    RequestHeaderBridge, ResolvedModel, build_catalog, build_provider,
+    RequestHeaderBridge, ResolvedModel, build_catalog, build_catalog_with_base, build_provider,
     build_provider_with_api_key_store, build_provider_with_api_key_store_and_header_hook,
     build_provider_with_config, build_provider_with_env, infer_provider_from_id, resolve_model,
     resolve_model_with_env, resolved_thinking, resource_filters, try_build_catalog,
+    try_build_catalog_with_base,
 };
 pub(crate) use models::{apply_selection_hooks_async, apply_selection_hooks_sync};
 use models::{merge_params, validate_providers};

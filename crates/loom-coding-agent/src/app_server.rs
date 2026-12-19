@@ -160,8 +160,35 @@ fn protocol_ui_state(
 }
 
 /// Adapts [`CodingSession`] to the app-server's [`SessionBackend`] contract.
-struct CodingSessionBackend {
+pub struct CodingSessionBackend {
     session: CodingSession,
+}
+
+impl CodingSessionBackend {
+    pub fn new(session: CodingSession) -> Self {
+        Self { session }
+    }
+
+    pub fn session(&self) -> &CodingSession {
+        &self.session
+    }
+
+    pub fn into_session(self) -> CodingSession {
+        self.session
+    }
+}
+
+/// Maps a model catalog to the protocol `model/list` summary shape.
+pub fn model_list_summaries(catalog: &loom_providers::ModelCatalog) -> Vec<ModelSummary> {
+    catalog
+        .iter()
+        .map(|info| ModelSummary {
+            id: info.id.clone(),
+            provider: info.provider.clone(),
+            context_window: info.effective.context_window,
+            max_output_tokens: info.effective.max_output_tokens,
+        })
+        .collect()
 }
 
 #[async_trait]
@@ -448,9 +475,27 @@ pub fn app_server_factory(
     config: Config,
     provider_override: Option<Arc<dyn ModelProvider>>,
 ) -> BackendFactory {
+    app_server_factory_with_options(
+        workspace,
+        config,
+        provider_override,
+        crate::session::SessionOptions::default(),
+    )
+}
+
+/// Backend factory variant using injected session options (stores, config
+/// dir, model catalog, resource loader, event sink, clock, credentials).
+pub fn app_server_factory_with_options(
+    workspace: PathBuf,
+    config: Config,
+    provider_override: Option<Arc<dyn ModelProvider>>,
+    options: crate::session::SessionOptions,
+) -> BackendFactory {
+    use crate::session::services::{catalog_for_options, options_api_key_store};
     Arc::new(move |request: BackendRequest| {
         let mut session_config = config.clone();
-        let catalog = config::build_catalog(&session_config);
+        let env_store = options_api_key_store(&options);
+        let catalog = catalog_for_options(&session_config, &options);
         if let Some(provider) = &provider_override {
             if let Some(model) = &request.model
                 && catalog.get(model).is_none()
@@ -465,23 +510,26 @@ pub fn app_server_factory(
             }
             let session = match request.session_id {
                 Some(session_id) if request.model.is_some() => {
-                    CodingSession::resume_with_provider_explicit_model(
+                    CodingSession::resume_with_provider_explicit_model_and_options(
                         workspace.clone(),
                         session_config,
                         &session_id,
                         provider.clone(),
+                        options.clone(),
                     )
                 }
-                Some(session_id) => CodingSession::resume_with_provider(
+                Some(session_id) => CodingSession::resume_with_provider_and_options(
                     workspace.clone(),
                     session_config,
                     &session_id,
                     provider.clone(),
+                    options.clone(),
                 ),
-                None => CodingSession::new_with_provider(
+                None => CodingSession::new_with_options(
                     workspace.clone(),
                     session_config,
                     provider.clone(),
+                    options.clone(),
                 ),
             }
             .map_err(map_missing_session)?;
@@ -493,27 +541,30 @@ pub fn app_server_factory(
             &mut session_config,
             &catalog,
             request.model.as_deref(),
-            &|key| std::env::var(key).ok(),
+            &|key| env_store.get(key),
         )?;
         let session = match request.session_id {
             Some(session_id) if request.model.is_some() => {
-                CodingSession::resume_with_config_and_resolved_explicit_model(
+                CodingSession::resume_with_config_and_resolved_explicit_model_and_options(
                     workspace.clone(),
                     session_config,
                     &session_id,
                     resolved,
+                    options.clone(),
                 )
             }
-            Some(session_id) => CodingSession::resume_with_config_and_resolved(
+            Some(session_id) => CodingSession::resume_with_config_and_resolved_and_options(
                 workspace.clone(),
                 session_config,
                 &session_id,
                 resolved,
+                options.clone(),
             ),
-            None => CodingSession::new_with_config_and_resolved(
+            None => CodingSession::new_with_config_and_resolved_and_options(
                 workspace.clone(),
                 session_config,
                 resolved,
+                options.clone(),
             ),
         }
         .map_err(map_missing_session)?;

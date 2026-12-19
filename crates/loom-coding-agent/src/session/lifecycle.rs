@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex, atomic::Ordering};
 use loom_core::{ErrorKind, LoomError, ModelProvider, SystemPrompt};
 #[cfg(feature = "scripting")]
 use loom_resources::ResourceSet;
-use loom_resources::load_resources;
 use loom_session::EntryKind;
 
 use crate::config::{self, Config, ResolvedModel};
@@ -22,8 +21,8 @@ use crate::extensions::{
 use crate::packages;
 use crate::permission::{CodingPermissionSnapshot, PlanModeState};
 use crate::session_build::{
-    AgentBuild, AssembledTools, append_initial_entries, assemble_tools,
-    extension_source_fingerprint, rebuild_agent, tool_names_from_definitions,
+    AgentBuild, AssembledTools, append_initial_entries, assemble_tools, rebuild_agent,
+    tool_names_from_definitions,
 };
 use crate::subagent::{ProviderResolver, SubagentContext};
 use loom_core::Toolkit;
@@ -50,9 +49,13 @@ impl CodingSession {
             .as_ref()
             .map(|host| host.current().generation());
         let config_dir = self.services.config_dir().to_path_buf();
-        let base_resources =
-            load_resources(&self.workspace, &config_dir, self.config.trust_project);
-        let fingerprint = extension_source_fingerprint(&self.workspace, &self.config, &config_dir);
+        let base_resources = self.services.load_base_resources(self.config.trust_project);
+        let fingerprint = crate::session_build::extension_source_fingerprint_with_base(
+            &self.workspace,
+            &self.config,
+            &config_dir,
+            &base_resources,
+        );
         let source_changed = !self.subagent.extension_sources_match(fingerprint);
         if source_changed {
             // The extension host has no rollback API, so validate a candidate
@@ -83,6 +86,7 @@ impl CodingSession {
             &mut self.package_dirs,
             self.extension_ui_slot.clone(),
             &main_scope,
+            &self.catalog,
         ) else {
             return Ok(false);
         };
@@ -143,10 +147,11 @@ impl CodingSession {
             }
         }
         let config_dir = self.services.config_dir();
-        let layer = packages::discover_package_layer_with_config_dir(
+        let layer = packages::discover_package_layer_with_base(
             &self.workspace,
             &self.config,
             config_dir,
+            base_resources,
         );
         let capability_resources = merge_preview_resources(base_resources, &layer.resources);
         let options = loom_script::ExtensionOptions::default()
@@ -438,18 +443,22 @@ impl CodingSession {
     pub fn switch_model(&mut self, model: &str) -> Result<(), LoomError> {
         let mut new_config = self.config.clone();
         new_config.model = Some(model.to_string());
-        let new_catalog = config::build_catalog(&new_config);
+        let new_catalog = config::build_catalog_with_base(
+            &new_config,
+            self.services.base_model_catalog().clone(),
+        );
         // Catalog-known models carry their own provider; a configured or
         // persisted provider is only a fallback for ids the catalog lacks.
         if new_catalog.get(model).is_some() {
             new_config.provider = None;
         }
+        let api_key_store = self.services.api_key_store();
         // An explicit `/model <id>` switch must not be shadowed by LOOM_MODEL.
         let mut new_resolved = config::resolve_model_with_env(&new_config, &new_catalog, &|key| {
             if key == "LOOM_MODEL" {
                 None
             } else {
-                std::env::var(key).ok()
+                api_key_store.get(key)
             }
         })?;
         let mut new_config = Config {
@@ -464,6 +473,7 @@ impl CodingSession {
             &mut new_config,
             &mut new_resolved,
             Some("switch_model".to_string()),
+            &|key| api_key_store.get(key),
         )?;
         // Bare subagent model ids resolve against the parent provider; fail
         // the switch instead of keeping stale definitions that only fail later

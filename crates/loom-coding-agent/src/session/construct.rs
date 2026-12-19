@@ -1,3 +1,4 @@
+use super::services::{catalog_for_options, options_api_key_store};
 use super::*;
 
 impl CodingSession {
@@ -26,9 +27,10 @@ impl CodingSession {
         options: SessionOptions,
     ) -> Result<Self, LoomError> {
         let workspace = workspace.into();
-        let catalog = config::build_catalog(&config);
+        let env_store = options_api_key_store(&options);
+        let catalog = catalog_for_options(&config, &options);
         let resolved =
-            resolve_explicit_model_with_env(&config, &catalog, &|key| std::env::var(key).ok())?;
+            resolve_explicit_model_with_env(&config, &catalog, &|key| env_store.get(key))?;
         Self::create_with(
             workspace,
             config,
@@ -85,7 +87,7 @@ impl CodingSession {
         provider: Arc<dyn ModelProvider>,
         options: SessionOptions,
     ) -> Result<Self, LoomError> {
-        let catalog = config::build_catalog(&config);
+        let catalog = catalog_for_options(&config, &options);
         Self::create_with(
             workspace.into(),
             config,
@@ -130,7 +132,7 @@ impl CodingSession {
         honor_persisted_model: bool,
         options: SessionOptions,
     ) -> Result<Self, LoomError> {
-        let catalog = config::build_catalog(&config);
+        let catalog = catalog_for_options(&config, &options);
         Self::resume_with(
             workspace.into(),
             config,
@@ -167,7 +169,7 @@ impl CodingSession {
         options: SessionOptions,
     ) -> Result<Self, LoomError> {
         let workspace = workspace.into();
-        let catalog = config::build_catalog(&config);
+        let catalog = catalog_for_options(&config, &options);
         Self::create_with(workspace, config, catalog, resolved, None, None, options)
     }
 
@@ -202,11 +204,7 @@ impl CodingSession {
         let session_id_shared = Arc::new(Mutex::new(session_id.clone()));
         let extension_ui_slot = extension_ui_slot();
         let user_config_dir = services.config_dir().to_path_buf();
-        let base_resources = Arc::new(load_resources(
-            &workspace,
-            &user_config_dir,
-            config.trust_project,
-        ));
+        let base_resources = Arc::new(services.load_base_resources(config.trust_project));
         let mcp = Arc::new(AsyncMutex::new(McpManager::new_with_oauth_store(
             &workspace,
             &user_config_dir,
@@ -238,6 +236,7 @@ impl CodingSession {
             &base_resources,
             extension_ui_slot.clone(),
             &main_scope,
+            &catalog,
         );
         let extensions = loaded.extensions;
         let resources = loaded.resources;
@@ -252,6 +251,7 @@ impl CodingSession {
             &mut config,
             &mut resolved,
             selection_trigger,
+            &|key| api_key_store.get(key),
         ) {
             let _ = store.delete(&session_id);
             return Err(error);
@@ -453,8 +453,10 @@ impl CodingSession {
         options: SessionOptions,
     ) -> Result<Self, LoomError> {
         let workspace = workspace.into();
-        let catalog = config::build_catalog(&config);
-        let resolved = config::resolve_model(&config, &catalog)?;
+        let env_store = options_api_key_store(&options);
+        let catalog = catalog_for_options(&config, &options);
+        let resolved =
+            config::resolve_model_with_env(&config, &catalog, &|key| env_store.get(key))?;
         Self::resume_with(
             workspace, config, catalog, session_id, resolved, None, None, true, options,
         )
@@ -492,9 +494,10 @@ impl CodingSession {
         options: SessionOptions,
     ) -> Result<Self, LoomError> {
         let workspace = workspace.into();
-        let catalog = config::build_catalog(&config);
+        let env_store = options_api_key_store(&options);
+        let catalog = catalog_for_options(&config, &options);
         let resolved =
-            resolve_explicit_model_with_env(&config, &catalog, &|key| std::env::var(key).ok())?;
+            resolve_explicit_model_with_env(&config, &catalog, &|key| env_store.get(key))?;
         Self::resume_with(
             workspace,
             config,
@@ -534,6 +537,33 @@ impl CodingSession {
         )
     }
 
+    /// Resumes a session pinned to a caller-selected model with injected
+    /// session services.
+    pub fn resume_with_provider_explicit_model_and_options(
+        workspace: impl Into<PathBuf>,
+        config: Config,
+        session_id: &str,
+        provider: Arc<dyn ModelProvider>,
+        options: SessionOptions,
+    ) -> Result<Self, LoomError> {
+        let workspace = workspace.into();
+        let env_store = options_api_key_store(&options);
+        let catalog = catalog_for_options(&config, &options);
+        let resolved =
+            resolve_explicit_model_with_env(&config, &catalog, &|key| env_store.get(key))?;
+        Self::resume_with(
+            workspace,
+            config,
+            catalog,
+            session_id,
+            resolved,
+            Some(provider.clone()),
+            Some(provider),
+            false,
+            options,
+        )
+    }
+
     /// Resumes a session from an already loaded config and a resolved model,
     /// preserving the extension-aware provider selection used by the REPL.
     pub fn resume_with_config_and_resolved(
@@ -566,7 +596,7 @@ impl CodingSession {
         options: SessionOptions,
     ) -> Result<Self, LoomError> {
         let workspace = workspace.into();
-        let catalog = config::build_catalog(&config);
+        let catalog = catalog_for_options(&config, &options);
         Self::resume_with(
             workspace, config, catalog, session_id, resolved, None, None, true, options,
         )
@@ -596,6 +626,22 @@ impl CodingSession {
         )
     }
 
+    /// Resumes a session from a caller-selected resolved model with injected
+    /// session services.
+    pub fn resume_with_config_and_resolved_explicit_model_and_options(
+        workspace: impl Into<PathBuf>,
+        config: Config,
+        session_id: &str,
+        resolved: ResolvedModel,
+        options: SessionOptions,
+    ) -> Result<Self, LoomError> {
+        let workspace = workspace.into();
+        let catalog = catalog_for_options(&config, &options);
+        Self::resume_with(
+            workspace, config, catalog, session_id, resolved, None, None, false, options,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn resume_with(
         workspace: PathBuf,
@@ -620,8 +666,8 @@ impl CodingSession {
         // A persisted model change is session state and wins over the
         // configured default, unless an environment override selects the
         // model or the recorded model cannot be resolved any more.
-        let env_model_override = std::env::var("LOOM_MODEL")
-            .ok()
+        let env_model_override = api_key_store
+            .get("LOOM_MODEL")
             .is_some_and(|value| !value.trim().is_empty());
         if honor_persisted_model && !env_model_override {
             let persisted = loaded_session
@@ -644,7 +690,7 @@ impl CodingSession {
                 }
                 if let Ok(persisted_resolved) =
                     config::resolve_model_with_env(&temp_config, &catalog, &|key| {
-                        std::env::var(key).ok()
+                        api_key_store.get(key)
                     })
                 {
                     resolved = persisted_resolved;
@@ -669,11 +715,7 @@ impl CodingSession {
         let session_id_shared = Arc::new(Mutex::new(session_id.to_string()));
         let extension_ui_slot = extension_ui_slot();
         let user_config_dir = services.config_dir().to_path_buf();
-        let base_resources = Arc::new(load_resources(
-            &workspace,
-            &user_config_dir,
-            config.trust_project,
-        ));
+        let base_resources = Arc::new(services.load_base_resources(config.trust_project));
         let mcp = Arc::new(AsyncMutex::new(McpManager::new_with_oauth_store(
             &workspace,
             &user_config_dir,
@@ -708,6 +750,7 @@ impl CodingSession {
             &base_resources,
             extension_ui_slot.clone(),
             &main_scope,
+            &catalog,
         );
         let extensions = loaded.extensions;
         let resources = loaded.resources;
@@ -721,6 +764,7 @@ impl CodingSession {
             &mut config,
             &mut resolved,
             Some(extension_runtime.last_trigger()),
+            &|key| api_key_store.get(key),
         )?;
         let main_scope = initial_main_scope(
             session_id,

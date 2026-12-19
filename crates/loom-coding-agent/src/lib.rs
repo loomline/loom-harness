@@ -22,10 +22,13 @@ pub mod prompt;
 mod prompt_capture;
 pub mod session;
 mod session_build;
+pub use session_build::{SESSIONS_SUBDIR, sessions_dir};
 pub mod subagent;
 pub mod tools;
 
-pub use app_server::app_server_factory;
+pub use app_server::{
+    CodingSessionBackend, app_server_factory, app_server_factory_with_options, model_list_summaries,
+};
 pub use approval::{
     ApprovalRequest, ChannelPermissionBroker, ChannelUserInputBroker, UserInputRequest,
 };
@@ -36,7 +39,10 @@ pub use builtin_policy::{
 pub use config::Config;
 pub use frontend::{ext_cli, ext_commands, headless, render, repl};
 pub use permission::{CodingPermissionPolicy, CodingPermissionSnapshot, PlanModeState};
-pub use session::{CodingSession, SteerHandle, build_system_prompt, build_system_prompt_sections};
+pub use session::{
+    Clock, CodingSession, SessionEventSink, SessionOptions, SessionServices, SteerHandle,
+    SystemClock, build_system_prompt, build_system_prompt_sections,
+};
 pub use subagent::{
     ADVISORY_WAKE_TURN_LIMIT, SendMessageOutcome, SubagentContext, SubagentHost,
     SubagentNotifications,

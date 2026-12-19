@@ -30,12 +30,14 @@ impl CodingSession {
         let previous_provider = self.resolved.provider.clone();
         let previous_model = self.resolved.model.clone();
         let trigger = Some(self.extension_runtime.last_trigger());
+        let api_key_store = self.services.api_key_store();
         let changed = config::apply_selection_hooks_async(
             &self.hooks,
             &self.catalog,
             &mut self.config,
             &mut self.resolved,
             trigger,
+            &|key| api_key_store.get(key),
         )
         .await?;
         if !changed {
@@ -64,8 +66,15 @@ impl CodingSession {
         self.extension_runtime.set_last_trigger("user");
         self.extension_runtime
             .set_root_scope(Some(self.main_scope()));
+        let sink = self.services.event_sink();
+        let mut forward = |event: &AgentEvent| {
+            on_event(event);
+            if let Some(sink) = &sink {
+                sink.on_event(event);
+            }
+        };
         let result = self
-            .run_turn_inner(input, TurnMode::Prompt, cancel, on_event)
+            .run_turn_inner(input, TurnMode::Prompt, cancel, &mut forward)
             .await;
         self.process_controls_keep_result(result).await
     }
@@ -93,8 +102,15 @@ impl CodingSession {
         self.extension_runtime.set_last_trigger(trigger);
         self.extension_runtime
             .set_root_scope(Some(self.main_scope()));
+        let sink = self.services.event_sink();
+        let mut forward = |event: &AgentEvent| {
+            on_event(event);
+            if let Some(sink) = &sink {
+                sink.on_event(event);
+            }
+        };
         let result = self
-            .run_turn_inner(AgentInput::default(), TurnMode::Wake, cancel, on_event)
+            .run_turn_inner(AgentInput::default(), TurnMode::Wake, cancel, &mut forward)
             .await;
         self.process_controls_keep_result(result).await
     }

@@ -15,6 +15,7 @@ pub use filter::{
     scope_for_source, wildcard_match,
 };
 pub use resources::{
-    PromptTemplate, ResourceError, ResourceSet, ResourceSource, Skill, Theme, load_resources,
+    DefaultResourceLoader, PromptTemplate, ResourceError, ResourceLoader, ResourceSet,
+    ResourceSource, Skill, Theme, load_resources,
 };
 pub use tool::SkillTool;

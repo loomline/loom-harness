@@ -84,7 +84,10 @@ pub(crate) fn derive_child_context(
         .permission_snapshot
         .narrowed_by_mode(definition.permission_mode.as_ref());
 
-    let catalog = crate::config::build_catalog(&parent.config);
+    let catalog = match &parent.services {
+        Some(services) => services.build_model_catalog(&parent.config),
+        None => crate::config::build_catalog(&parent.config),
+    };
     let (provider, provider_name, model, params, model_info): (_, _, _, _, ModelInfo) =
         match definition.model.as_deref() {
             Some(reference) => {
@@ -357,7 +360,10 @@ pub(crate) fn derive_child_context(
 /// Runtime middleware chain for one child run, rebuilt from the child's own
 /// session id/store, resolved model capabilities, workspace, and blob store.
 pub(crate) fn child_runtime_middlewares(context: &SubagentContext) -> Vec<Arc<dyn Middleware>> {
-    let catalog = crate::config::build_catalog(&context.config);
+    let catalog = match &context.services {
+        Some(services) => services.build_model_catalog(&context.config),
+        None => crate::config::build_catalog(&context.config),
+    };
     let model_info = context
         .model_info
         .clone()

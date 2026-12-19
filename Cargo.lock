@@ -1515,6 +1515,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "loom-embed"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "loom-app-client",
+ "loom-app-server",
+ "loom-artifacts",
+ "loom-coding-agent",
+ "loom-core",
+ "loom-ext",
+ "loom-mcp",
+ "loom-protocol",
+ "loom-providers",
+ "loom-resources",
+ "loom-session",
+ "loom-testing",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "loom-evals"
 version = "0.1.0"
 dependencies = [

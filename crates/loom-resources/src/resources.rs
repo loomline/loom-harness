@@ -228,6 +228,32 @@ impl ResourceSet {
     }
 }
 
+/// Injectable source of base resources for embedded hosts.
+///
+/// Hosts such as `loom-coding-agent` read resources through this trait so a
+/// secondary application can supply its own skill, template, and theme set
+/// while package bundles, extension contributions, discovery hooks, and config
+/// filters continue to layer on top.
+pub trait ResourceLoader: Send + Sync {
+    fn load(&self, workspace: &Path, config_dir: &Path, project_trusted: bool) -> ResourceSet;
+}
+
+/// Default loader backed by filesystem discovery in [`load_resources`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DefaultResourceLoader;
+
+impl DefaultResourceLoader {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl ResourceLoader for DefaultResourceLoader {
+    fn load(&self, workspace: &Path, config_dir: &Path, project_trusted: bool) -> ResourceSet {
+        load_resources(workspace, config_dir, project_trusted)
+    }
+}
+
 /// Discover user resources from `config_dir` and, when trusted, project
 /// resources from `workspace/.loom`. User resources load first, then project
 /// resources overwrite same-named entries; all lists are emitted sorted by

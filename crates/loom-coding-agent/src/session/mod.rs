@@ -12,7 +12,7 @@ use loom_core::{
 };
 use loom_policy::PermissionRule;
 use loom_providers::ModelCatalog;
-use loom_resources::{ResourceSet, load_resources};
+use loom_resources::ResourceSet;
 use loom_session::{EntryKind, Session, SessionStore, SessionSummary};
 use loom_subagent::{RolloutBudget, SubagentDefinition};
 
@@ -47,7 +47,9 @@ pub use crate::compaction::{ProviderSummarizer, render_transcript};
 pub use crate::prompt::{build_system_prompt, build_system_prompt_sections};
 
 pub use crate::session_build::{SESSIONS_SUBDIR, SteerHandle, config_dir, sessions_dir};
-pub use services::{Clock, SessionOptions, SessionServices, SystemClock, session_services};
+pub use services::{
+    Clock, SessionEventSink, SessionOptions, SessionServices, SystemClock, session_services,
+};
 
 mod builtins;
 mod construct;
@@ -152,10 +154,12 @@ impl CodingSession {
     }
 
     pub(crate) fn package_manager(&self) -> Result<loom_packages::PackageManager, LoomError> {
-        crate::packages::build_package_manager_for_workspace_with_config_dir(
+        let base = self.services.load_base_resources(self.config.trust_project);
+        crate::packages::build_package_manager_for_workspace_with_base(
             &self.workspace,
             &self.config,
             self.services.config_dir(),
+            &base,
         )
     }
 
@@ -365,6 +369,12 @@ impl CodingSession {
     /// Current effective model catalog, including config overlays, virtual
     /// models, declared/effective capabilities, and pricing metadata.
     pub fn model_registry(&self) -> &ModelCatalog {
+        &self.catalog
+    }
+
+    /// Alias for [`Self::model_registry`] for hosts that resolve models by
+    /// catalog name.
+    pub fn model_catalog(&self) -> &ModelCatalog {
         &self.catalog
     }
 

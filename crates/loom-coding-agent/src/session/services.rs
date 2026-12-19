@@ -11,9 +11,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use loom_artifacts::BlobStore;
-use loom_core::{CancellationToken, HookRegistry, ModelProvider};
+use loom_core::{AgentEvent, CancellationToken, HookRegistry, ModelProvider};
 use loom_mcp::OAuthTokenStore;
-use loom_providers::{ApiKeyStore, EnvApiKeyStore, RequestHeaderHook};
+use loom_providers::{ApiKeyStore, EnvApiKeyStore, ModelCatalog, RequestHeaderHook};
+use loom_resources::{DefaultResourceLoader, ResourceLoader, ResourceSet};
 use loom_session::{FileSessionStore, SessionStore, Summarizer};
 use loom_subagent::RolloutBudget;
 
@@ -49,6 +50,13 @@ impl Clock for SystemClock {
     }
 }
 
+/// Receives every [`AgentEvent`] emitted by a session turn in addition to the
+/// turn's caller callback. Embedded hosts use this to observe streamed events
+/// without holding the turn future.
+pub trait SessionEventSink: Send + Sync {
+    fn on_event(&self, event: &AgentEvent);
+}
+
 /// Host-supplied overrides for services a coding session depends on.
 #[derive(Clone, Default)]
 pub struct SessionOptions {
@@ -59,6 +67,15 @@ pub struct SessionOptions {
     pub mcp_oauth_store: Option<Arc<dyn OAuthTokenStore>>,
     pub config_dir: Option<PathBuf>,
     pub clock: Option<Arc<dyn Clock>>,
+    /// Base model catalog before config provider models, overrides, and
+    /// virtual models are layered on top. Defaults to the provider builtin
+    /// catalog.
+    pub model_catalog: Option<ModelCatalog>,
+    /// Base resource source. Package bundles, extension contributions,
+    /// discovery hooks, and config filters are applied on top.
+    pub resource_loader: Option<Arc<dyn ResourceLoader>>,
+    /// Event observer invoked for every AgentEvent emitted by turns.
+    pub event_sink: Option<Arc<dyn SessionEventSink>>,
 }
 
 impl SessionOptions {
@@ -100,6 +117,39 @@ impl SessionOptions {
         self.clock = Some(clock);
         self
     }
+
+    pub fn with_model_catalog(mut self, catalog: ModelCatalog) -> Self {
+        self.model_catalog = Some(catalog);
+        self
+    }
+
+    pub fn with_resource_loader(mut self, loader: Arc<dyn ResourceLoader>) -> Self {
+        self.resource_loader = Some(loader);
+        self
+    }
+
+    pub fn with_event_sink(mut self, sink: Arc<dyn SessionEventSink>) -> Self {
+        self.event_sink = Some(sink);
+        self
+    }
+}
+
+/// Environment lookup backed by the options' API key store; the default
+/// store reads process environment variables, preserving CLI behavior.
+pub(crate) fn options_api_key_store(options: &SessionOptions) -> Arc<dyn ApiKeyStore> {
+    options
+        .api_key_store
+        .clone()
+        .unwrap_or_else(|| Arc::new(EnvApiKeyStore::new()))
+}
+
+/// Builds the model catalog from a base catalog plus config layers.
+pub(crate) fn catalog_for_options(config: &Config, options: &SessionOptions) -> ModelCatalog {
+    let base = options
+        .model_catalog
+        .clone()
+        .unwrap_or_else(ModelCatalog::builtin);
+    crate::config::build_catalog_with_base(config, base)
 }
 
 /// Resolved per-session services: explicit overrides with defaults bound to
@@ -117,6 +167,9 @@ pub struct SessionServices {
     mcp_oauth_store: Option<Arc<dyn OAuthTokenStore>>,
     clock: Arc<dyn Clock>,
     header_hooks: Arc<Mutex<HookRegistry>>,
+    base_catalog: ModelCatalog,
+    resource_loader: Arc<dyn ResourceLoader>,
+    event_sink: Option<Arc<dyn SessionEventSink>>,
 }
 
 impl SessionServices {
@@ -150,6 +203,11 @@ impl SessionServices {
                 .clock
                 .unwrap_or_else(|| Arc::new(SystemClock::new())),
             header_hooks: Arc::new(Mutex::new(HookRegistry::new())),
+            base_catalog: options.model_catalog.unwrap_or_else(ModelCatalog::builtin),
+            resource_loader: options
+                .resource_loader
+                .unwrap_or_else(|| Arc::new(DefaultResourceLoader::new())),
+            event_sink: options.event_sink,
         }
     }
 
@@ -196,6 +254,27 @@ impl SessionServices {
 
     pub fn clock(&self) -> Arc<dyn Clock> {
         self.clock.clone()
+    }
+
+    pub fn base_model_catalog(&self) -> &ModelCatalog {
+        &self.base_catalog
+    }
+
+    pub fn build_model_catalog(&self, config: &Config) -> ModelCatalog {
+        crate::config::build_catalog_with_base(config, self.base_catalog.clone())
+    }
+
+    pub fn resource_loader(&self) -> Arc<dyn ResourceLoader> {
+        self.resource_loader.clone()
+    }
+
+    pub fn load_base_resources(&self, project_trusted: bool) -> ResourceSet {
+        self.resource_loader
+            .load(&self.workspace, &self.config_dir, project_trusted)
+    }
+
+    pub fn event_sink(&self) -> Option<Arc<dyn SessionEventSink>> {
+        self.event_sink.clone()
     }
 
     /// Shared hook registry observed by request-header bridges attached to

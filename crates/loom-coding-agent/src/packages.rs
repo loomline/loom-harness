@@ -527,10 +527,13 @@ fn load_package_subagents(
 /// packages override same-named entries; errors accumulate. The explicit user
 /// config directory keeps embedded sessions independent of HOME and
 /// `LOOM_CONFIG_DIR`.
-pub(crate) fn discover_package_layer_with_config_dir(
+/// Discovers installed packages while validating required capabilities against
+/// a caller-supplied base resource set (from an injected resource loader).
+pub(crate) fn discover_package_layer_with_base(
     workspace: &Path,
     config: &Config,
     config_dir: &Path,
+    base: &ResourceSet,
 ) -> PackageLayer {
     let mut errors = Vec::new();
     let mut candidates = Vec::new();
@@ -554,7 +557,6 @@ pub(crate) fn discover_package_layer_with_config_dir(
             )),
         }
     }
-    let base = load_resources(workspace, config_dir, config.trust_project);
     let mut accepted: Vec<(
         usize,
         InstalledPackage,
@@ -586,7 +588,7 @@ pub(crate) fn discover_package_layer_with_config_dir(
         pending = next;
     }
     if !pending.is_empty() {
-        let mut pool = base;
+        let mut pool = base.clone();
         for (_, _, resources, _) in &accepted {
             merge_resources(&mut pool, resources, false);
         }
@@ -675,9 +677,14 @@ pub(crate) fn build_package_manager(
 
 /// Host-capability resources matching extension loading: disk resources plus
 /// bundled skills from installed packages.
-fn capability_resources(workspace: &Path, config: &Config, config_dir: &Path) -> ResourceSet {
-    let mut resources = load_resources(workspace, config_dir, config.trust_project);
-    let layer = discover_package_layer_with_config_dir(workspace, config, config_dir);
+fn capability_resources_with_base(
+    workspace: &Path,
+    config: &Config,
+    config_dir: &Path,
+    base: &ResourceSet,
+) -> ResourceSet {
+    let mut resources = base.clone();
+    let layer = discover_package_layer_with_base(workspace, config, config_dir, base);
     for skill in layer.resources.skills {
         if let Some(existing) = resources
             .skills
@@ -708,6 +715,18 @@ pub(crate) fn build_package_manager_for_workspace_with_config_dir(
     config: &Config,
     config_dir: &Path,
 ) -> Result<PackageManager, LoomError> {
-    let resources = capability_resources(workspace, config, config_dir);
+    let base = load_resources(workspace, config_dir, config.trust_project);
+    build_package_manager_for_workspace_with_base(workspace, config, config_dir, &base)
+}
+
+/// Builds the package manager with host capabilities computed from an
+/// injected base resource set.
+pub(crate) fn build_package_manager_for_workspace_with_base(
+    workspace: &Path,
+    config: &Config,
+    config_dir: &Path,
+    base: &ResourceSet,
+) -> Result<PackageManager, LoomError> {
+    let resources = capability_resources_with_base(workspace, config, config_dir, base);
     build_package_manager(workspace, config, &resources, config_dir)
 }

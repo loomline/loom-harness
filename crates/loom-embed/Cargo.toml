@@ -1,0 +1,34 @@
+[package]
+name = "loom-embed"
+version.workspace = true
+edition.workspace = true
+
+[features]
+scripting = ["loom-coding-agent/scripting"]
+
+[dependencies]
+loom-artifacts = { path = "../loom-artifacts" }
+loom-coding-agent = { path = "../loom-coding-agent" }
+loom-core = { path = "../loom-core" }
+loom-ext = { path = "../loom-ext" }
+loom-mcp = { path = "../loom-mcp" }
+loom-protocol = { path = "../loom-protocol" }
+loom-providers = { path = "../loom-providers" }
+loom-resources = { path = "../loom-resources" }
+loom-session = { path = "../loom-session" }
+loom-app-server = { path = "../loom-app-server" }
+async-trait = "0.1"
+futures = "0.3"
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "rt", "sync", "time"] }
+
+[dev-dependencies]
+loom-testing = { path = "../loom-testing" }
+loom-app-client = { path = "../loom-app-client" }
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "rt-multi-thread", "macros", "sync", "time"] }
+
+[[test]]
+name = "extension_ui"
+path = "tests/extension_ui.rs"
+required-features = ["scripting"]

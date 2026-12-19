@@ -65,10 +65,13 @@ fn collect_extension_files(dir: &Path, files: &mut Vec<PathBuf>) {
 /// user and trusted workspace script directories plus the active package
 /// directories. Used to decide whether a reload must be previewed before the
 /// live extension host is mutated.
-pub(crate) fn extension_source_fingerprint(
+/// Fingerprint variant using base resources from an injected resource loader
+/// so package discovery validates capabilities identically to session load.
+pub(crate) fn extension_source_fingerprint_with_base(
     workspace: &Path,
     config: &Config,
     config_dir: &Path,
+    base: &ResourceSet,
 ) -> u64 {
     let mut hasher = DefaultHasher::new();
     let mut roots = vec![config_dir.join("extensions")];
@@ -76,7 +79,7 @@ pub(crate) fn extension_source_fingerprint(
         roots.push(workspace.join(".loom").join("extensions"));
     }
     let layer =
-        crate::packages::discover_package_layer_with_config_dir(workspace, config, config_dir);
+        crate::packages::discover_package_layer_with_base(workspace, config, config_dir, base);
     roots.extend(layer.dirs.iter().cloned());
     roots.hash(&mut hasher);
     for root in roots {

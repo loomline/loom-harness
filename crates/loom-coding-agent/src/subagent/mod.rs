@@ -196,7 +196,10 @@ impl Drop for ChildContextGuard {
 }
 
 fn registry_for_context(context: &SubagentContext) -> Result<SubagentRegistry, LoomError> {
-    let catalog = build_catalog(&context.config);
+    let catalog = match &context.services {
+        Some(services) => services.build_model_catalog(&context.config),
+        None => build_catalog(&context.config),
+    };
     build_subagent_registry(
         &context.config,
         &catalog,
@@ -214,12 +217,22 @@ impl SubagentHost {
             .as_ref()
             .map(|services| services.config_dir().to_path_buf())
             .unwrap_or_else(|| crate::session_build::config_dir(&context.workspace));
-        let extension_source_fingerprint =
-            Some(crate::session_build::extension_source_fingerprint(
+        let base_resources = match &context.services {
+            Some(services) => services.load_base_resources(context.config.trust_project),
+            None => loom_resources::load_resources(
+                &context.workspace,
+                &config_dir,
+                context.config.trust_project,
+            ),
+        };
+        let extension_source_fingerprint = Some(
+            crate::session_build::extension_source_fingerprint_with_base(
                 &context.workspace,
                 &context.config,
                 &config_dir,
-            ));
+                &base_resources,
+            ),
+        );
         let runtime = match &context.budget {
             Some(budget) => SubagentRuntime::with_spawner_and_budget(
                 limits,

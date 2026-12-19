@@ -404,8 +404,9 @@ fn session_content_visibility(
     }
 }
 
-fn model_catalog_json(config: &Config) -> serde_json::Value {
-    let models: Vec<_> = config::build_catalog(config).iter().cloned().collect();
+#[cfg(feature = "scripting")]
+fn model_catalog_json(catalog: &loom_providers::ModelCatalog) -> serde_json::Value {
+    let models: Vec<_> = catalog.iter().cloned().collect();
     serde_json::to_value(models).unwrap_or(serde_json::Value::Null)
 }
 
@@ -428,6 +429,7 @@ pub(crate) fn load_extensions(
     package_dirs: &[PathBuf],
     ui_slot: crate::extension_ui::ExtensionUiSlot,
     scope: &ExecutionScope,
+    catalog: &loom_providers::ModelCatalog,
 ) -> Extensions {
     #[cfg(feature = "scripting")]
     {
@@ -461,7 +463,7 @@ pub(crate) fn load_extensions(
             .with_workspace_trusted(config.trust_project)
             .with_scope(scope.clone())
             .with_session_id(scope.session_id.clone())
-            .with_model_catalog(model_catalog_json(config));
+            .with_model_catalog(model_catalog_json(catalog));
         let host = Arc::new(loom_script::ExtensionHost::load_with_options(
             workspace.to_path_buf(),
             Some(config_dir.to_path_buf()),
@@ -483,6 +485,7 @@ pub(crate) fn load_extensions(
             package_dirs,
             ui_slot,
             scope,
+            catalog,
         );
         Extensions
     }
@@ -620,9 +623,11 @@ pub(crate) fn load_session_extensions(
     base_resources: &ResourceSet,
     ui_slot: crate::extension_ui::ExtensionUiSlot,
     scope: &ExecutionScope,
+    catalog: &loom_providers::ModelCatalog,
 ) -> SessionExtensions {
     crate::context_files::record_workspace_trust(workspace, config.trust_project);
-    let layer = packages::discover_package_layer_with_config_dir(workspace, config, config_dir);
+    let layer =
+        packages::discover_package_layer_with_base(workspace, config, config_dir, base_resources);
     let mut capability_resources = merge_bundled_resources(base_resources, &layer.resources);
     crate::builtin_policy::apply_resource_policy(&mut capability_resources, config);
     let extensions = load_extensions(
@@ -636,6 +641,7 @@ pub(crate) fn load_session_extensions(
         &layer.dirs,
         ui_slot,
         scope,
+        catalog,
     );
     let resources = merge_extension_resources(
         &extensions,
@@ -669,11 +675,13 @@ pub(crate) fn reload_session_extensions(
     package_dirs: &mut Vec<PathBuf>,
     ui_slot: crate::extension_ui::ExtensionUiSlot,
     scope: &ExecutionScope,
+    catalog: &loom_providers::ModelCatalog,
 ) -> Option<(Arc<ResourceSet>, Vec<loom_subagent::SubagentDefinition>)> {
     crate::context_files::record_workspace_trust(workspace, config.trust_project);
     #[cfg(not(feature = "scripting"))]
-    let _ = scope;
-    let layer = packages::discover_package_layer_with_config_dir(workspace, config, config_dir);
+    let _ = (scope, catalog);
+    let layer =
+        packages::discover_package_layer_with_base(workspace, config, config_dir, base_resources);
     let dirs_changed = layer.dirs != *package_dirs;
     let reloaded = {
         #[cfg(feature = "scripting")]
@@ -697,6 +705,7 @@ pub(crate) fn reload_session_extensions(
                         &layer.dirs,
                         ui_slot,
                         scope,
+                        catalog,
                     );
                 }
                 *package_dirs = layer.dirs.clone();
@@ -709,7 +718,7 @@ pub(crate) fn reload_session_extensions(
         }
         #[cfg(not(feature = "scripting"))]
         {
-            let _ = (config_dir, store, session_id, runtime, ui_slot);
+            let _ = (config_dir, store, session_id, runtime, ui_slot, catalog);
             if dirs_changed {
                 *package_dirs = layer.dirs.clone();
                 true

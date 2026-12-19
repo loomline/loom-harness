@@ -141,11 +141,18 @@ pub(crate) fn fallback_model_info(model: &str, provider: &str) -> ModelInfo {
 /// entries (virtual models via `base_model`, and capability overrides) applied
 /// through a validated [`ModelCatalogOverlay`].
 pub fn build_catalog(config: &Config) -> ModelCatalog {
-    try_build_catalog(config).unwrap_or_else(|_| seed_catalog(config))
+    build_catalog_with_base(config, ModelCatalog::builtin())
 }
 
-fn seed_catalog(config: &Config) -> ModelCatalog {
-    let mut catalog = ModelCatalog::builtin();
+/// Builds a catalog starting from a host-injected base instead of the builtin
+/// catalog, then layers config provider models, overrides, and virtual models
+/// on top exactly like [`build_catalog`].
+pub fn build_catalog_with_base(config: &Config, base: ModelCatalog) -> ModelCatalog {
+    try_build_catalog_with_base(config, base.clone())
+        .unwrap_or_else(|_| seed_catalog_with_base(config, base))
+}
+
+fn seed_catalog_with_base(config: &Config, mut catalog: ModelCatalog) -> ModelCatalog {
     for (provider_name, settings) in &config.providers {
         for model in &settings.models {
             let capabilities = capabilities_from_provider_model(model);
@@ -181,7 +188,15 @@ fn capabilities_from_provider_model(model: &ProviderModelConfig) -> ModelCapabil
 /// Validated catalog build used by config loading and hosts that need errors
 /// for an invalid `base_model` reference.
 pub fn try_build_catalog(config: &Config) -> Result<ModelCatalog, LoomError> {
-    let mut catalog = seed_catalog(config);
+    try_build_catalog_with_base(config, ModelCatalog::builtin())
+}
+
+/// Validated catalog build over an injected base catalog.
+pub fn try_build_catalog_with_base(
+    config: &Config,
+    base: ModelCatalog,
+) -> Result<ModelCatalog, LoomError> {
+    let mut catalog = seed_catalog_with_base(config, base);
     let overlay = catalog_overlay_for_config(config, &catalog)?;
     if !overlay.removals.is_empty()
         || !overlay.virtual_models.is_empty()
@@ -484,6 +499,7 @@ pub(crate) fn apply_selection(
     catalog: &ModelCatalog,
     resolved: &mut ResolvedModel,
     selection: loom_providers::ModelSelection,
+    env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<bool, LoomError> {
     let changed = selection.provider != resolved.provider
         || selection.model != resolved.model
@@ -506,8 +522,7 @@ pub(crate) fn apply_selection(
     let target_changed =
         selection.provider != resolved.provider || selection.model != resolved.model;
     let base_url = if target_changed {
-        std::env::var("LOOM_BASE_URL")
-            .ok()
+        env("LOOM_BASE_URL")
             .filter(|value| !value.trim().is_empty())
             .or_else(|| config.base_url.clone().filter(|url| !url.trim().is_empty()))
     } else {
@@ -544,22 +559,25 @@ pub(crate) fn apply_selection_hooks_sync(
     config: &mut Config,
     resolved: &mut ResolvedModel,
     trigger: Option<String>,
+    env: &(dyn Fn(&str) -> Option<String> + Sync),
 ) -> Result<bool, LoomError> {
     let selection =
         futures::executor::block_on(run_selection_hooks(registry, catalog, resolved, trigger))?;
-    apply_selection(config, catalog, resolved, selection)
+    apply_selection(config, catalog, resolved, selection, env)
 }
 
 /// Async variant used at per-turn selection so hooks run on the caller task.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_selection_hooks_async(
     registry: &loom_core::HookRegistry,
     catalog: &ModelCatalog,
     config: &mut Config,
     resolved: &mut ResolvedModel,
     trigger: Option<String>,
+    env: &(dyn Fn(&str) -> Option<String> + Sync),
 ) -> Result<bool, LoomError> {
     let selection = run_selection_hooks(registry, catalog, resolved, trigger).await?;
-    apply_selection(config, catalog, resolved, selection)
+    apply_selection(config, catalog, resolved, selection, env)
 }
 
 /// Applies a resolved provider header hook bridge to HTTP providers built from
@@ -780,7 +798,7 @@ pub fn build_provider_with_api_key_store_and_header_hook(
     build_provider_with_lookups(
         config,
         resolved,
-        &|key| std::env::var(key).ok(),
+        &|key| keys.get(key),
         &|key| keys.get(key),
         header_hook,
     )
