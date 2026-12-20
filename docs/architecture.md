@@ -160,7 +160,15 @@ frontends.
   JSONL persistence, event forwarding, steering persistence, model switching,
   manual/optional compaction, branching, and metadata; app-specific tools,
   built-ins, UI descriptors, bundled packages, and application prompt text
-  stay in the host.
+  stay in the host. Coding-agent delegates generic foundations to
+  `loom-runtime` through thin facades: MCP config/manager/commands, runtime
+  config mapping and layering, model catalog/resolution and provider assembly,
+  session service defaults, context file loading, prompt part assembly, tool
+  overlay and middleware slot ordering, the annotation-driven always-allow
+  permission helper, and the provider-backed summarizer. Coding-specific
+  policy, prompt text, built-in tools, plan/subagent/session logic, session
+  services overrides, and coding session/backend orchestration remain in
+  `loom-coding-agent`.
 - Path layout is explicit: `loom-layout::WorkspaceLayout::new(workspace_root,
   state_dir_name)` carries the application's state directory name and optional
   user config directory; harness crates derive state paths from it and never
@@ -299,8 +307,9 @@ frontends.
   triggers are `Threshold`, `Overflow`, and `Manual`; the middleware emits
   `CompactionStart`/`CompactionEnd` with outcomes
   `Compacted`/`Skipped`/`Failed`. The coding agent supplies
-  `CodingCompactionHandler`/`ProviderSummarizer` and contributes
-  `CompactionMiddleware` through its built-in extension layer.
+  `CodingCompactionHandler` and re-exports `loom-runtime`'s
+  `ProviderSummarizer`, and contributes `CompactionMiddleware` through its
+  built-in extension layer.
 - Session compaction planning uses whole turns with `keep_turns` (default 2)
   when the transcript fits within `keep_recent_tokens` (default 20000), and
   otherwise walks backward by token estimate to choose the cut point. Valid
@@ -631,8 +640,9 @@ frontends.
   manifest (`load_package_resources`, rejecting symlinks and path escapes,
   and failing closed when canonical path confinement cannot resolve the package
   directory or resource).
-- Context instruction files are assembled into request-time prompt sections
-  by coding-agent `context_files.rs`: `AGENTS.md` from the user resource dir
+- Context instruction files are loaded by `loom-runtime` using the
+  coding-agent policy in `context_files.rs` and assembled into request-time
+  prompt sections: `AGENTS.md` from the user resource dir
   then workspace ancestors outermost to innermost (combined 32 KiB cap,
   `[context truncated]` marker), nearest `SYSTEM.md` overrides the default
   role/guidelines sections, nearest `APPEND_SYSTEM.md` appends
@@ -664,9 +674,11 @@ frontends.
   sanitized to `[A-Za-z0-9_]`, capped at 64 characters with an 8-hex sha256
   suffix when shortened, and deterministically disambiguated on sanitized
   collisions; MCP server names are validated against namespace collisions.
-- Coding-agent MCP wiring: user `<config_dir>/mcp.json` is always loaded and
-  project `<workspace>/.loom/mcp.json` only when `trust_project` (project
-  entries override user by name); entries set exactly one of `command` (stdio)
+- Coding-agent MCP wiring delegates config loading, connection management, and
+  `/mcp` commands to `loom-runtime`, keeping the coding constructor and status
+  API facade: user `<config_dir>/mcp.json` is always loaded and project
+  `<workspace>/.loom/mcp.json` only when `trust_project` (project entries
+  override user by name); entries set exactly one of `command` (stdio)
   or `url` (streamable HTTP) plus optional `disabled`; non-loopback URLs must
   use HTTPS and OAuth tokens are bound to the endpoint URL. Sanitized/colliding
   tool names still use the `mcp__<server>__<tool>` shape where possible; each
