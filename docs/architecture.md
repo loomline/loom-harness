@@ -58,7 +58,8 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
   loom-ext-rpc/        Optional out-of-process JSON-RPC 2.0 extension host (language/fault isolation, not a sandbox)
   loom-acp/            Separate ACP adapter (wire/codec, server, AppClientBackend, CLI wrapper)
   loom-embed/          Harness-only Rust embedding facade (EmbeddingBuilder, EmbeddedSession, app-server composition; no loom-coding-agent dependency)
-  loom-protocol/       Wire-only JSON-RPC 2.0 app-server protocol (envelope, LF codec, 34 methods, error codes,
+  loom-protocol/       Wire-only JSON-RPC 2.0 app-server protocol (envelope, LF codec, 34 built-in methods plus custom
+                       method registry/capability filtering, error codes,
                        params/results, SessionEvent, optional SessionInfo plan/metadata, extension UI/descriptors/resources,
                        schema module, initialize protocol_version/api_version)
   loom-app-server/     App-server host library (MethodHandler registry and capability negotiation/filtering, dispatch,
@@ -66,7 +67,8 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
                        commands/extensions, bounded workspace file search, handlers/control.rs, search.rs)
   loom-app-client/     App-server protocol client: typed methods, event stream, extension UI events/resolve, session cursor,
                        pending interactions, attachment upload (client.rs, events.rs, cursor.rs, interactions.rs, error.rs)
-  loom-tui/            Coding-agent terminal frontend: terminal engine/drawing, input and keymap, theme, width/wrapping,
+  loom-tui/            Generic terminal frontend over the app-server protocol: terminal engine/drawing, input and keymap,
+                       server-driven domain commands, pluggable tool renderers (`ToolRendererRegistry`), theme, width/wrapping,
                        editor/composer, markdown and syntax highlighting, diff and tool renderers, transcript cells and
                        search, fullscreen selection/select-mode/OSC 52 copy, mouse settings, lazy history backfill,
                        view/footer/modals, app state/effects/modal keys, async runner
@@ -89,6 +91,8 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
                        branching, metadata, host seams for tools/prompts/hooks/middleware/permission/
                        plan/extensions), injected extension host request/sink/UI loading,
                        RuntimeSessionBackend and app_server_factory over SessionBackend
+  loom-secondary-host/ Offline secondary-host fixture crate: runtime sessions, host seams, fake extension host,
+                       goal extension load smoke, manifest boundary assertions (no loom-coding-agent dependency)
   loom-policy/         Permission rule engine (command/path globs, escape_glob), dangerous-command heuristic, GuardedTool
   loom-resources/      SKILL.md / prompt / theme discovery with project trust, filters/discovery hooks, ResourceLoader,
                        template render/render_args, SkillTool, manifest-bundled package resources
@@ -500,7 +504,8 @@ frontends.
   no factory it yields empty views while resource merging still applies base,
   package, registered, discovery-hook, filter, and optional host policy
   stages. Hosts own overlay policy when combining these views with their own
-  tools.- Lua scripts run in `loom-script` (`mlua`) behind the `scripting` cargo
+  tools.
+- Lua scripts run in `loom-script` (`mlua`) behind the `scripting` cargo
   feature: each generation owns one actor OS thread with a `!Send` Lua state
   and local task set, communicating over JSON actor messages; scripts are
   trusted code with host privileges (capability tokens are not a sandbox).
@@ -1405,8 +1410,9 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   parsed from the output-budget artifact note text.
 - `--app-server` reserves stdout for protocol frames only; all diagnostics go
   to stderr, and `--resume` cannot be combined with `--app-server`.
-- Blob store has no GC: `.loom/blobs/<sha256>` files persist after session
-  deletion; `loom_artifacts::file::FileBlobStore` writes through a temp file +
+- Blob store has no GC: `<state_dir>/blobs/<sha256>` files (coding-agent
+  `.loom/blobs/<sha256>`) persist after session deletion;
+  `loom_artifacts::file::FileBlobStore` writes through a temp file +
   rename and only accepts 64-hex blob ids. Attachment `begin`/`chunk` are
   idempotent/resumable; commit verifies the declared sha256 before storing.
 - The 1000-line ratchet counts non-comment lines across `src/` and `tests/`;
@@ -1513,10 +1519,10 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   reload, or model switches.
 - Workspace paths: harness crates derive state/user paths through
   `WorkspaceLayout`; do not re-derive `<workspace>/.loom` or `<config_dir>`
-  paths in individual crates. `WorkspaceLayout::new` takes the workspace root
-  and defaults the state directory to `.loom`; use `with_config_dir` to attach
-  the user resource root and `with_state_dir_name` to override the state
-  directory.
+  paths in individual crates. `WorkspaceLayout::new(workspace_root,
+  state_dir_name)` takes an explicit state directory name with no `.loom`
+  default in harness crates (the coding agent owns that default); use
+  `with_config_dir` to attach the user resource root.
 - SessionInfo and app-server capabilities: `SessionInfo` is `#[non_exhaustive]`
   with every field optional (`name`, `model`, `permission_mode`,
   `thinking_level`, `plan`, `context`, host `metadata`); absent/empty fields
@@ -1526,9 +1532,14 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   methods); dispatch returns `-32601` for disabled or unknown methods.
 - `CLAUDE.md` is a symlink to `AGENTS.md` and `.claude` points at `.agents`;
   edit through the real paths.
-- TUI frontend boundaries: `loom-tui` depends on `loom-protocol` and
-  `loom-app-client`, never on `loom-coding-agent`; all runtime effects go
-  through app-server methods and the event stream. The coding-agent TUI entry
+- TUI frontend boundaries: `loom-tui` is a generic terminal frontend over the
+  app-server protocol; it depends on `loom-protocol` and `loom-app-client`,
+  never on `loom-coding-agent`, and all runtime effects go through app-server
+  methods and the event stream. Domain commands come from the server's
+  `command/list` merged by name with built-in terminal-control commands, and
+  hosts register pluggable `ToolRenderer`s by exact tool name or namespace in
+  `ToolRendererRegistry` with `GenericToolRenderer` fallback so the frontend
+  knows no concrete tool names. The coding-agent TUI entry
   uses `app_server_components` and an in-process duplex so `--app-server` and
   the TUI share one host setup, including the `initialize` workspace metadata;
   the TUI client handshake advertises the `extension_ui` capability. Remote

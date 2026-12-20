@@ -80,6 +80,11 @@ show a `SessionEntrySink` over `MemorySessionStore` implementing
 - `crates/loom-script/tests/examples_packages.rs` loads the example packages
   under `extensions/examples/` and checks their manifests, registrations, and
   behavior.
+- `crates/loom-secondary-host/tests/` exercises harness-only secondary-host
+  composition without `loom-coding-agent`: scripted `RuntimeSession` turns
+  with injected stores and `RuntimeHooks`, a fake `ExtensionHostFactory`, an
+  injected-host-disabled path, a `loom-goal` loading smoke under the
+  `scripting` feature, and manifest dependency-boundary assertions.
 
 See [Lua extension API](lua-api.md) for the script surface and
 [Protocol schema](protocol-schema.md) for wire contracts.

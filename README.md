@@ -21,26 +21,38 @@ scenarios against the loop.
 | Path | What it is |
 | --- | --- |
 | `crates/loom-core` | Minimal loop and contracts: messages, tools, tool preflight/validation, events, hooks, middleware, permissions, interactions, retry, streaming JSON, toolkit groups, cancellation, toolkit, error taxonomy. No filesystem, network, or storage I/O |
-| `crates/loom-layout` | `WorkspaceLayout` pure workspace/config/state path derivation (no I/O or environment access) |
-| `crates/loom-artifacts` | `Artifact`, `BlobStore`, output-budget configuration/middleware, and content-addressed `FileBlobStore` (`.loom/blobs/<sha256>`) |
+| `crates/loom-layout` | `WorkspaceLayout` pure workspace/config/state path derivation with explicit state directory name (no I/O or environment access) |
+| `crates/loom-runtime` | Generic host foundations: explicit session paths/services/config, `RuntimeSession`, extension package/session orchestration with injected `ExtensionHostFactory`, `RuntimeSessionBackend` and `app_server_factory`; no `loom-script` or `loom-coding-agent` dependency |
+| `crates/loom-artifacts` | `Artifact`, `BlobStore`, output-budget configuration/middleware, and content-addressed `FileBlobStore` (`<state_dir>/blobs/<sha256>`) |
 | `crates/loom-compaction` | `CompactionHandler`, `CompactionMiddleware`, token estimators, and media token estimates |
 | `crates/loom-structured` | `run_structured<T>` schema-validation loop (`final_answer` tool plus text fallback, 3 attempts) |
 | `crates/loom-subagent` | Bounded `SubagentRuntime`, child session launcher/runner, and subagent contract types |
-| `crates/loom-testing` | `ScriptedProvider` mock for offline tests |
-| `crates/loom-ext` | Extension manifests, API version, capability grants, generation registry, host/API/event/context types |
-| `crates/loom-packages` | Package sources (local, git, archive, registry index), lockfile, installer/manager, capability consent |
+| `crates/loom-testing` | Offline fixtures: `ScriptedProvider`, `MemorySessionStore`, `MemoryBlobStore`, `MockUiBroker`, and conformance suites |
+| `crates/loom-ext` | Extension manifests/jobs/bus/cache/lifecycle/UI descriptors, API version, capability grants, generation registry, host/API/event/context types, `ExtensionHostFactory`/`host_runtime`, generic `extension_session` wiring, `ExtensionValue` registrations |
+| `crates/loom-packages` | Package sources (local, git, archive, registry index), lockfile, installer/manager, static inspect, optional `PackageValidator` delegation, capability consent |
 | `crates/loom-script` | Lua extension runtime on `loom-ext` (per-generation actor VM), behind the `scripting` cargo feature |
+| `crates/loom-ext-rpc` | Optional out-of-process JSON-RPC 2.0 extension host (language/fault isolation, not a sandbox) |
+| `crates/loom-acp` | Separate ACP adapter over the app-server client |
+| `crates/loom-embed` | Harness-only Rust embedding facade over `loom-runtime` and app-server with injectable services and alternate-app example; no `loom-coding-agent` dependency |
 | `crates/loom-policy` | Permission rule engine (command/path globs, first-match), dangerous-command heuristic, `GuardedTool` |
-| `crates/loom-protocol` | Wire-only JSON-RPC 2.0 app-server protocol: envelope, LF codec, 34 methods, error codes, params/results, `SessionEvent`, optional `SessionInfo` plan/metadata |
-| `crates/loom-app-server` | App-server host library: dispatch, runtime, snapshots, durable journal, event translation, broker bridge, attachments, command/extension handlers |
+| `crates/loom-protocol` | Wire-only JSON-RPC 2.0 app-server protocol: envelope, LF codec, 34 built-in methods plus custom method registry/capability filtering, error codes, params/results, `SessionEvent`, optional `SessionInfo` plan/metadata |
+| `crates/loom-app-server` | App-server host library: method registry and capability negotiation/filtering, dispatch, runtime, snapshots, durable journal, event translation, broker bridge, attachments, command/extension handlers |
+| `crates/loom-app-client` | App-server protocol client: typed methods, event stream, cursor, pending interactions, extension UI, attachments |
+| `crates/loom-tui` | Generic terminal frontend over the app-server protocol: server-driven commands, pluggable tool renderers by name/namespace with generic fallback, editor, transcript, theme/markdown/diff renderers, modals, async runner; never depends on `loom-coding-agent` |
 | `crates/loom-providers` | Anthropic, OpenAI Chat Completions, and OpenAI Responses adapters, SSE, auth/OAuth refresh, catalog refresh, token counters, media capability gating, pricing, `Retry-After` parsing |
 | `crates/loom-session` | JSONL session schema v2 store and v1 migration, projection, compaction, media context budget, prompt snapshots, interactions, usage totals, microcompaction, branch summaries |
 | `crates/loom-resources` | `SKILL.md` and prompt-template discovery with project trust, template rendering, `SkillTool`, package-bundled resources |
 | `crates/loom-mcp` | MCP client: stdio and streamable HTTP transports, OAuth token-store trait, request timeouts, progress, tool adapters |
 | `crates/loom-coding-agent` | Reference library and `loom` CLI: runtime/session/config, built-in extension layer, base tools (read/write/edit/bash/glob/grep), MCP wiring, packages, media/compaction/approval, REPL, headless print, `--app-server`, `loom ext` |
 | `crates/loom-evals` | Offline scenario runner: scripted model responses, built-in test tools, TOML expectations, `loom-eval` binary |
+| `crates/loom-secondary-host` | Offline secondary-host fixture crate: runtime sessions, host seams, fake extension host, goal extension load smoke, manifest boundaries; never depends on `loom-coding-agent` |
 | `evals/` | Shipped eval scenarios (text response, tool call, tool error, max turns, exhausted responses) |
 | `docs/protocol.md` | User-facing app-server protocol reference |
+| `docs/protocol-schema.md` | Published protocol schema and snapshot/replay notes |
+| `docs/lua-api.md` | Lua extension API reference |
+| `docs/embedding.md` | Rust embedding facade and example alternate application |
+| `docs/testing-fixtures.md` | Offline testing fixtures and conformance suite |
+| `docs/architecture.md` | Architecture contract set and pitfalls |
 | `.agents/notes/` | Durable architecture notes and decisions |
 | `tools/` | Agent-note verification, file-size ratchet, and their self-tests |
 
@@ -276,8 +288,12 @@ subagent git worktrees in `.loom/worktrees/`, and project packages/lockfile in
 ## Protocol and architecture docs
 
 - [App-server protocol reference](docs/protocol.md) — transport, framing,
-  handshake, every method (34 request methods including commands and
-  extensions), events, interactions, attachments, durable journal, and limits.
+  handshake, the 34 built-in request methods plus custom method
+  registration/capability negotiation, events, interactions, attachments,
+  durable journal, and limits.
+- [Protocol schema](docs/protocol-schema.md), [Lua extension API](docs/lua-api.md),
+  [Rust embedding](docs/embedding.md), [testing fixtures](docs/testing-fixtures.md),
+  and [architecture](docs/architecture.md).
 - [Minimal core redesign](.agents/notes/implemented/architecture/2026-12-16-minimal-core-redesign.md)
   — core boundary, capability crate split, Lua actor runtime, packages and
   consent, context pipeline, tool preflight, and protocol extensions.

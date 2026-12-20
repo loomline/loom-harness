@@ -56,25 +56,26 @@ Do not destroy work outside your own changes.
 ```
 crates/                Cargo workspace members (crates/*, edition 2024, resolver 3; version 0.1.0)
   loom-core/           Minimal loop and contracts library; no I/O, light deps only
-  loom-artifacts/      Artifact, BlobStore, output budget middleware, FileBlobStore (`.loom/blobs/<sha256>`)
+  loom-artifacts/      Artifact, BlobStore, output budget middleware, FileBlobStore (`<state_dir>/blobs/<sha256>`)
   loom-compaction/     CompactionHandler trait, CompactionMiddleware, token estimators, media token constants
   loom-structured/     run_structured<T> schema loop (final_answer tool + text fallback, 3 attempts)
   loom-subagent/       SubagentRuntime bounded delegation, launcher/runner, contract types
   loom-testing/        Offline fixtures: ScriptedProvider, MemorySessionStore, MemoryBlobStore, MockUiBroker, conformance tests
-  loom-ext/            Extension manifest/jobs/bus/cache/lifecycle/UI descriptors, generation registry, host/api
-  loom-packages/       Package sources, PackageManager, content-addressed lockfile, deps/rollback/local links/provenance, static inspect, consent
+  loom-ext/            Extension manifest/jobs/bus/cache/lifecycle/UI descriptors, generation registry, host/api, host_runtime trait/factory, generic extension_session wiring, ExtensionValue registrations
+  loom-packages/       Package sources, PackageManager, content-addressed lockfile, deps/rollback/local links/provenance, static inspect, optional PackageValidator, consent
   loom-script/         Lua extension layer on loom-ext: per-generation actor VM, ecosystem hooks/APIs, behind `scripting`
   loom-ext-rpc/        Optional out-of-process JSON-RPC extension host (language/fault isolation, not a sandbox)
   loom-acp/            Separate ACP adapter boundary over the app-server client
-  loom-embed/          Harness-only Rust embedding facade over loom-runtime and app-server; alternate-app example
-  loom-protocol/       Wire-only JSON-RPC 2.0 app-server protocol (envelope, LF codec, 34 methods, errors)
-  loom-app-server/     App-server host library (dispatch, snapshots, durable journal, translations, handlers)
+  loom-embed/          Harness-only Rust embedding facade over loom-runtime and app-server; no loom-coding-agent dependency; alternate-app example
+  loom-protocol/       Wire-only JSON-RPC 2.0 app-server protocol (envelope, LF codec, 34 built-in methods plus custom method registry/capability filtering, errors, optional SessionInfo plan/metadata)
+  loom-app-server/     App-server host library (method registry and capability negotiation, dispatch, snapshots, durable journal, translations, handlers)
   loom-app-client/     App-server protocol client (typed methods, event stream, cursor, interactions, attachments)
-  loom-tui/            Coding-agent terminal frontend: terminal engine, renderers, editor, transcript, app state/modals, runner
+  loom-tui/            Generic terminal frontend over the app-server protocol: terminal engine, server-driven commands, pluggable tool renderers, editor, transcript, app state/modals, runner
   loom-providers/      Anthropic/OpenAI Chat/OpenAI Responses adapters, auth/OAuth/API-key stores, catalog overlays/selection/header hooks, tokens, pricing
   loom-session/        JSONL schema v2 store + migration, projection, compaction v2, metadata/content entries, media budget, microcompact
   loom-coding-agent/   Reference CLI/library (`loom`): runtime, built-in extension layer, base tools, TUI (in-process app server), line REPL, headless, app-server
-  loom-runtime/        Generic host foundations: explicit paths/services/config, RuntimeSession, injected extension host loading, app-server backend/factory
+  loom-runtime/        Generic host foundations (no loom-script or loom-coding-agent dependency): explicit paths/services/config, RuntimeSession, injected extension host loading, app-server backend/factory
+  loom-secondary-host/ Offline fixture crate: harness-only secondary host tests (runtime sessions, host seams, fake extension host, goal load smoke, manifests)
   loom-policy/         Permission rule engine (globs, escape_glob), dangerous-command heuristic, GuardedTool
   loom-resources/      SKILL.md / prompt / theme discovery with project trust, filters/discovery hooks, SkillTool, package resources
   loom-mcp/            MCP client (stdio + streamable HTTP, injectable OAuth token stores, timeouts, progress)
@@ -115,7 +116,7 @@ cargo test -p loom-protocol
 cargo test -p loom-app-server
 cargo test -p loom-app-client
 cargo test -p loom-tui
-cargo test -p loom-embed -p loom-ext-rpc -p loom-acp
+cargo test -p loom-runtime -p loom-embed -p loom-ext-rpc -p loom-acp -p loom-secondary-host --all-features
 cargo test --test agent_loop              # loop behavior
 cargo test --test contract                # type/serde contracts
 cargo test -p loom-coding-agent --features scripting
@@ -187,6 +188,7 @@ contract set, configuration surface, and pitfalls are in
 - `AgentEvent` is immutable once emitted. `ModelEvent` deltas are block-indexed; the terminal `ModelEvent::Message` is the transcript unit.
 - Tool calls run a sequential preflight in assistant source order: argument coercion and `jsonschema` validation, `before_tool_call` (rewrites are re-resolved and re-validated), then the fail-closed permission gate. Calls run in parallel unless any tool declares `ExecutionMode::Sequential`, in which case the whole batch runs sequentially; results stay in source order.
 - `Tool` stays object-safe. `ToolSpec.timeout` is `Option` with no global default; `execution_mode` defaults to `parallel` (`tool_search` is sequential); any mutating tool must declare `Sequential` explicitly.
+- `ToolAnnotations` (`read_only_hint`, `destructive_hint`, `idempotent_hint`, `open_world_hint`, `file_edit_hint`, `shell_command_arg`) are advisory hints carried into `PermissionRequest` and approval interactions; command extraction, accept-edits, read-only/plan overlays, and always-allow scoping derive from annotations instead of hardcoded tool names, enforcement stays in the permission layer, and providers never see annotations.
 - `StopReason::MaxTokens` tool calls are never executed: they become synthetic `InvalidRequest` errors. Streaming JSON parsing accepts partial fragments for preview, but malformed or incomplete completed arguments are a structured tool error.
 - `Hook::after_tool_call` runs only after a tool body returns a result and may rewrite it; preflight failures, permission denials, timeouts, cancellations, and panics skip it.
 - Panics are isolated in `loom-core/src/guard.rs`: a panicking tool becomes an error result and the loop continues; a panicking hook, middleware, or provider emits `AgentEvent::Error` (kind `internal`) and ends the run with reason `error`.
@@ -202,16 +204,19 @@ contract set, configuration surface, and pitfalls are in
 - Subagent notifications are schema v2 `SubagentNotification` entries projected to synthetic user messages; one session-layer path appends the entry then steers, queues, or wakes the parent; `ParentChildRecord` and status records live in `Custom("subagent")`; child events forward with the child session id without a second runtime, and child history is read-only.
 - Shared rollout budget (`[subagent.budget]`) is one session-lifetime `RolloutBudget` across parent and descendants: weighted tokens (provider units take precedence), compaction charged, request-only reminders, non-retryable post-response exhaustion, no sibling cancellation, and no spawn blocking.
 - Extension generations are immutable: a callback or registration holding a stale generation fails with `stale extension generation`; missing capability requirements fail closed at load.
+- Extension hosts are injectable and disableable through `loom-ext::ExtensionHostFactory`/`ExtensionRuntimeHost` and `SessionOptions`; `Disabled`/`without_extensions` and host-wide `[extensions] enabled = false` load no extension tools/hooks/middleware/commands or bundled goal while turns still run. `loom-ext` never depends on `loom-script`, `loom-app-server`, or `loom-coding-agent`; the coding agent materializes bundled `loom-goal` under trusted `<config_dir>/bundled/loom-goal/<version>/` (never shared temp or symlinks) and loads it only with scripting enabled.
+- Extension execution and provenance: contexts carry `ExecutionScope` (session/agent/branch identity plus generic `host` key/value metadata for app-specific state); host-specific input-admission refusals use `InputRefusal::Host { code, message }`; capability requirements fail closed at load.
+- Workspace paths flow through explicit `WorkspaceLayout::new(workspace_root, state_dir_name)` and `with_config_dir`; harness crates never default the state directory to `.loom` (coding-agent owns that default) or re-derive `<workspace>/.loom`/`<config_dir>` paths.
 - Package trust and consent fail closed: project packages under `.loom/packages` require `trust_project`; installs/updates that add capabilities need exact consent; package management never edits permission rules.
 - Coding-agent built-in capabilities live in a built-in extension layer (`builtin:*`); later same-name Lua/package registrations replace built-ins deterministically; hooks and middlewares keep built-in order ahead of Lua; built-in replacement policy is declared uniformly in `builtin_policy.rs`.
 - Extension lifecycle/context: session mutation hooks are vetoable and fail closed; guarded session operations are capability-gated (`session:control`); the event bus is ordered/best-effort/non-durable; ephemeral state resets on reload/switch; host jobs carry metadata and durable `loom:jobs` records, enforce per-branch idempotency, cancel on reload/fork, and recover abandoned starts on resume.
 - Tool ecosystem: exposure/namespace/annotations/loadout hook decisions run per turn with host ceilings that only narrow; `ToolOrigin` is host-stamped; `tool_search` covers groups/namespaces/deferred tools; nested `execute_tool` has bounded depth/records, cancellation, and origin attribution; structured output is separate from model text.
 - Extension UI uses bounded protocol descriptors and optional `ui://` resource declarations with plain-text fallbacks and client capability negotiation; TUI renders descriptors only and advertises no rich UI; no HTML/JS renderer ships in the harness.
-- Packaging stays static/declarative: manifests parse without execution; lockfiles pin content digests and dependencies; previous generations roll back; local links require developer mode and project trust; provenance is digest-bound metadata only and never grants capabilities.
-- Embedding/RPC/ACP: `loom-embed` depends only on harness crates (never `loom-coding-agent`) and composes `loom-runtime` sessions/app servers through injectable services and never owns contracts; `loom-runtime` never depends on `loom-script` or `loom-coding-agent`; `loom-ext-rpc` and `loom-acp` are separate optional boundaries, not internal protocols or security sandboxes.
+- Packaging stays static/declarative: manifests parse without execution; manifest `runtime` is a validated identifier (default `lua`) and runtime-specific entry checks use an optional injected `PackageValidator` (`loom-script::LuaPackageValidator` checks Lua syntax without execution); lockfiles pin content digests and dependencies; previous generations roll back; local links require developer mode and project trust; provenance is digest-bound metadata only and never grants capabilities.
+- Embedding/RPC/ACP: `loom-embed` depends only on harness crates (never `loom-coding-agent`), composes `loom-runtime` sessions/app servers through injectable services, and never owns contracts; `loom-runtime` owns generic session/app-server assembly (`RuntimeSession`, `RuntimeSessionBackend`, `app_server_factory`) and injected extension host loading, and never depends on `loom-script` or `loom-coding-agent`; `loom-ext-rpc` and `loom-acp` are separate optional boundaries, not internal protocols or security sandboxes.
 - MCP lives in `loom-mcp`, not core; project MCP config loads only with `trust_project`; MCP adapters default to sequential execution.
-- App-server runtime failures travel as `session/event` notifications, never as JSON-RPC error responses. `loom-protocol` depends only on `loom-core` and stays wire-only (no client runtime); `loom-app-server` does not depend on the coding agent.
-- The TUI talks to the coding-agent runtime only through `loom-app-client` and the app-server protocol (in-process duplex in `loom`); `loom-tui` never depends on `loom-coding-agent`. The `loom` CLI defaults to the TUI only when stdin and stdout are terminals and `--repl`/`--app-server`/`--print`/help/version are absent; `--repl` or redirected streams use the line REPL. Repeatable `--workspace` and `--connect` (a shell command running `--app-server` over stdio) apply only to the TUI; non-TUI modes accept one workspace and no connect. The TUI restores the terminal (alternate screen, raw mode, panic hook) on exit.
+- App-server runtime failures travel as `session/event` notifications, never as JSON-RPC error responses. `loom-protocol` depends only on `loom-core` and stays wire-only (no client runtime); `loom-app-server` owns the `MethodHandler` registry with `BackendCapabilities` negotiation/filtering (built-in plus sorted custom methods), `SessionInfo` fields are all optional (including `plan` and host `metadata`), and `loom-app-server` does not depend on the coding agent.
+- The TUI is a generic terminal frontend over the app-server protocol: server `command/list` drives domain commands, hosts register pluggable `ToolRenderer`s by name/namespace with a generic fallback, and `loom-tui` depends only on `loom-protocol`/`loom-app-client`, never on `loom-coding-agent`; all runtime effects go through the app-server client. The `loom` CLI defaults to the TUI only when stdin and stdout are terminals and `--repl`/`--app-server`/`--print`/help/version are absent; `--repl` or redirected streams use the line REPL. Repeatable `--workspace` and `--connect` (a shell command running `--app-server` over stdio) apply only to the TUI; non-TUI modes accept one workspace and no connect. The TUI restores the terminal (alternate screen, raw mode, panic hook) on exit.
 - Context instruction files ignore symlinks and non-regular files; workspace/ancestor `SYSTEM.md` and `APPEND_SYSTEM.md` require `trust_project`; the combined `AGENTS.md` body is capped at 32 KiB.
 - Libraries only emit `tracing` debug spans (`agent.run`, `agent.turn`, `model.call`, `tool.call`, `provider.request`); hosts install any subscriber or exporter.
 

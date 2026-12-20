@@ -224,6 +224,8 @@ or default API key store.
 MemoryBlobStore, MockUiBroker}` and `loom-app-client` over in-process duplex
 pipes. A dependency boundary test asserts `loom-embed` does not depend on
 `loom-coding-agent` and `loom-runtime` does not depend on `loom-script` or
-`loom-coding-agent`. See
+`loom-coding-agent`. The `loom-secondary-host` fixture crate exercises the same
+harness-only composition directly on `loom-runtime`, `loom-ext`, and
+`loom-testing` (including a goal extension loading smoke). See
 [Testing fixtures and conformance suites](testing-fixtures.md) for the shared
 doubles.
