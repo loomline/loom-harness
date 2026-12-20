@@ -1,35 +1,34 @@
-//! Thin wrapper around a coding-agent session with embedded-host ergonomics.
+//! Thin wrapper around a runtime session with embedded-host ergonomics.
 
 use std::path::Path;
 use std::sync::Arc;
 
 use loom_artifacts::BlobStore;
-use loom_coding_agent::session::Clock;
-use loom_coding_agent::{CodingSession, Config, SessionServices};
 use loom_core::{AgentEndReason, AgentEvent, AgentInput, CancellationToken, LoomError};
 use loom_providers::{ModelCatalog, ModelInfo};
 use loom_resources::ResourceSet;
+use loom_runtime::{Clock, RuntimeConfig, RuntimeSession, SessionServices};
 use loom_session::SessionStore;
 
 /// A live session built by an [`crate::EmbeddingBuilder`].
 pub struct EmbeddedSession {
-    session: CodingSession,
+    session: RuntimeSession,
 }
 
 impl EmbeddedSession {
-    pub fn new(session: CodingSession) -> Self {
+    pub fn new(session: RuntimeSession) -> Self {
         Self { session }
     }
 
-    pub fn session(&self) -> &CodingSession {
+    pub fn session(&self) -> &RuntimeSession {
         &self.session
     }
 
-    pub fn session_mut(&mut self) -> &mut CodingSession {
+    pub fn session_mut(&mut self) -> &mut RuntimeSession {
         &mut self.session
     }
 
-    pub fn into_session(self) -> CodingSession {
+    pub fn into_session(self) -> RuntimeSession {
         self.session
     }
 
@@ -41,7 +40,7 @@ impl EmbeddedSession {
         self.session.workspace()
     }
 
-    pub fn config(&self) -> &Config {
+    pub fn config(&self) -> &RuntimeConfig {
         self.session.config()
     }
 
@@ -66,7 +65,7 @@ impl EmbeddedSession {
     }
 
     pub fn session_store(&self) -> Arc<dyn SessionStore> {
-        self.session.store()
+        self.session.services().session_store()
     }
 
     pub fn blob_store(&self) -> Arc<dyn BlobStore> {
@@ -95,13 +94,19 @@ impl EmbeddedSession {
         &mut self,
         text: impl Into<String>,
     ) -> Result<AgentEndReason, LoomError> {
+        self.run_prompt_with_cancel(text, CancellationToken::new())
+            .await
+    }
+
+    /// Runs one prompt turn with an explicit cancellation token.
+    pub async fn run_prompt_with_cancel(
+        &mut self,
+        text: impl Into<String>,
+        cancel: CancellationToken,
+    ) -> Result<AgentEndReason, LoomError> {
         let mut ignore = |_: &AgentEvent| {};
         self.session
-            .run_turn(
-                AgentInput::text(text),
-                CancellationToken::new(),
-                &mut ignore,
-            )
+            .run_turn(AgentInput::text(text), cancel, &mut ignore)
             .await
     }
 
@@ -115,8 +120,22 @@ impl EmbeddedSession {
     where
         F: FnMut(&AgentEvent) + ?Sized,
     {
+        self.run_prompt_with_events_and_cancel(text, CancellationToken::new(), on_event)
+            .await
+    }
+
+    /// Runs one prompt turn with cancellation and a caller event callback.
+    pub async fn run_prompt_with_events_and_cancel<F>(
+        &mut self,
+        text: impl Into<String>,
+        cancel: CancellationToken,
+        on_event: &mut F,
+    ) -> Result<AgentEndReason, LoomError>
+    where
+        F: FnMut(&AgentEvent) + ?Sized,
+    {
         self.session
-            .run_turn(AgentInput::text(text), CancellationToken::new(), on_event)
+            .run_turn(AgentInput::text(text), cancel, on_event)
             .await
     }
 
@@ -131,5 +150,18 @@ impl EmbeddedSession {
         F: FnMut(&AgentEvent) + ?Sized,
     {
         self.session.run_turn(input, cancel, on_event).await
+    }
+
+    /// Alias for [`Self::run_turn`] naming the cancellation variant explicitly.
+    pub async fn run_turn_with_cancel<F>(
+        &mut self,
+        input: impl Into<AgentInput>,
+        cancel: CancellationToken,
+        on_event: &mut F,
+    ) -> Result<AgentEndReason, LoomError>
+    where
+        F: FnMut(&AgentEvent) + ?Sized,
+    {
+        self.run_turn(input, cancel, on_event).await
     }
 }

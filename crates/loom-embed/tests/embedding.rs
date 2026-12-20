@@ -5,10 +5,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use loom_core::{Message, ModelEvent};
 use loom_embed::{
-    AgentEndReason, AgentEvent, BlobStore, Config, EmbeddedSession, Embedding, EmbeddingBuilder,
+    AgentEndReason, AgentEvent, BlobStore, EmbeddedSession, Embedding, EmbeddingBuilder,
     ExtUiBrokerAdapter, HostExtensionUiBroker, LoomError, MemoryApiKeyStore, ModelCapabilities,
-    ModelCatalog, ModelInfo, ResourceLoader, ResourceSet, ResourceSource, SessionEventSink, Skill,
-    Theme, WorkspaceInfo,
+    ModelCatalog, ModelInfo, ResourceLoader, ResourceSet, ResourceSource, RuntimeConfig,
+    SessionEventSink, Skill, Theme, WorkspaceInfo,
 };
 use loom_ext::ExtensionUiBroker as ExtUiBroker;
 use loom_layout::WorkspaceLayout;
@@ -16,6 +16,7 @@ use loom_mcp::MemoryOAuthTokenStore;
 use loom_protocol::ui::{ExtensionUiAction, UiDocument as WireDocument, UiNode as WireNode};
 use loom_protocol::ui_descriptors::UiResourceDeclaration as WireResourceDeclaration;
 use loom_resources::PromptTemplate;
+use loom_runtime::ModelOverride;
 use loom_session::Summarizer;
 use loom_testing::{
     MemoryBlobStore, MemorySessionStore, MockUiBroker, MockUiCall, ScriptedProvider,
@@ -232,10 +233,21 @@ async fn builder_injects_all_services_and_isolates_environment() {
             .join("SKILL.md"),
         "---\nname: workspace-skill\ndescription: Disk\n---\nDISK\n",
     );
-    write_file(
-        &config_dir.join("config.toml"),
-        "model = \"catalog-a\"\nprovider = \"openai\"\ntrust_project = true\n\n[models.overlay-model]\nprovider = \"openai\"\ncontext_window = 16000\nmax_output_tokens = 1000\n",
-    );
+    let config = RuntimeConfig {
+        model: Some("catalog-a".to_string()),
+        provider: Some("openai".to_string()),
+        trust_project: true,
+        models: std::collections::BTreeMap::from([(
+            "overlay-model".to_string(),
+            ModelOverride {
+                provider: Some("openai".to_string()),
+                context_window: Some(16_000),
+                max_output_tokens: Some(1_000),
+                ..ModelOverride::default()
+            },
+        )]),
+        ..RuntimeConfig::default()
+    };
 
     let mut env = EnvGuard::new();
     env.set("HOME", &home);
@@ -258,6 +270,7 @@ async fn builder_injects_all_services_and_isolates_environment() {
     ]));
 
     let builder = Embedding::builder(&workspace)
+        .with_config(config)
         .with_config_dir(&config_dir)
         .with_provider(provider.clone())
         .with_model_catalog(base_catalog())
@@ -282,10 +295,10 @@ async fn builder_injects_all_services_and_isolates_environment() {
     assert_eq!(session.session_id(), "session-1");
     assert_eq!(session.workspace(), workspace.as_path());
     assert_eq!(store.sessions().len(), 1);
-    assert_eq!(session.services().config_dir(), config_dir.as_path());
+    assert_eq!(session.services().config_dir(), Some(config_dir.as_path()));
     assert_eq!(
         session.services().user_config_path(),
-        config_dir.join("config.toml")
+        Some(config_dir.join("config.toml"))
     );
     assert_eq!(session.clock().now_unix_ms(), 424_242);
     assert!(session.services().mcp_oauth_store().is_some());
@@ -438,10 +451,10 @@ async fn api_key_store_resolves_provider_credentials_without_process_environment
         "openai",
         capabilities(32_000, 2_048),
     ));
-    let config = Config {
+    let config = RuntimeConfig {
         model: Some("key-model".to_string()),
         provider: Some("openai".to_string()),
-        ..Config::default()
+        ..RuntimeConfig::default()
     };
 
     let missing = EmbeddingBuilder::new(&workspace)

@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use loom_core::ModelEvent;
 use loom_embed::{
-    Config, EmbeddingBuilder, ModelCapabilities, ModelCatalog, ModelInfo, SessionEventSink,
+    EmbeddingBuilder, ModelCapabilities, ModelCatalog, ModelInfo, RuntimeConfig, SessionEventSink,
 };
 use loom_ext::{ExtensionUiBroker as ExtUiBroker, UiNode};
 use loom_providers::Modality;
@@ -54,11 +54,11 @@ async fn builder_installs_extension_ui_broker_on_sessions() {
 
     let mut catalog = ModelCatalog::new();
     catalog.insert(ModelInfo::new("embed-model", "openai", capabilities()));
-    let config = Config {
+    let config = RuntimeConfig {
         model: Some("embed-model".to_string()),
         provider: Some("openai".to_string()),
         trust_project: true,
-        ..Config::default()
+        ..RuntimeConfig::default()
     };
     let provider = Arc::new(ScriptedProvider::new(Vec::<Vec<ModelEvent>>::new()));
     let mock = Arc::new(MockUiBroker::new());

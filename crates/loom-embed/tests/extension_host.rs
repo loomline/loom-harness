@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use loom_core::{Message, ModelEvent};
 use loom_embed::{
-    Config, Embedding, EmbeddingBuilder, ErrorKind, ExtensionHostFactory, ExtensionHostOption,
+    Embedding, EmbeddingBuilder, ErrorKind, ExtensionHostFactory, ExtensionHostOption,
     ExtensionHostRequest, ExtensionRuntimeHost, LoomError, ModelCapabilities, ModelCatalog,
-    ModelInfo,
+    ModelInfo, RuntimeConfig,
 };
 use loom_testing::{MemoryBlobStore, MemorySessionStore, ScriptedProvider};
 use tempfile::tempdir;
@@ -44,10 +44,10 @@ fn test_catalog() -> ModelCatalog {
 
 fn test_builder(workspace: &std::path::Path) -> EmbeddingBuilder {
     Embedding::builder(workspace)
-        .with_config(Config {
+        .with_config(RuntimeConfig {
             model: Some("catalog-a".to_string()),
             provider: Some("openai".to_string()),
-            ..Config::default()
+            ..RuntimeConfig::default()
         })
         .with_model_catalog(test_catalog())
         .with_session_store(Arc::new(MemorySessionStore::new()))
@@ -62,9 +62,10 @@ fn builder_forwards_custom_extension_host_factory() {
     std::fs::create_dir_all(&workspace).unwrap();
     let builder = test_builder(&workspace).with_extension_host_factory(Arc::new(RejectingFactory));
     assert!(matches!(
-        builder.session_options().extension_host,
+        builder.extension_host_option(),
         ExtensionHostOption::Custom(_)
     ));
+    assert!(builder.session_options().extension_host.is_some());
     let error = builder.build_session().err().expect("factory error");
     assert_eq!(error.kind, ErrorKind::Config);
     assert_eq!(error.message, "injected extension factory called");
@@ -86,9 +87,10 @@ async fn builder_without_extensions_disables_host_and_completes_turn() {
         .without_extensions()
         .with_provider(provider);
     assert!(matches!(
-        builder.session_options().extension_host,
+        builder.extension_host_option(),
         ExtensionHostOption::Disabled
     ));
+    assert!(builder.session_options().extension_host.is_none());
     let mut session = builder.build_session().expect("disabled session");
     assert!(session.services().extension_host_factory().is_none());
     let mut events = Vec::new();
@@ -111,8 +113,9 @@ fn builder_with_explicit_extension_host_option_is_forwarded() {
     std::fs::create_dir_all(&workspace).unwrap();
     let builder = test_builder(&workspace).with_extension_host(ExtensionHostOption::Disabled);
     assert!(matches!(
-        builder.session_options().extension_host,
+        builder.extension_host_option(),
         ExtensionHostOption::Disabled
     ));
+    assert!(builder.session_options().extension_host.is_none());
     assert!(builder.build_session().is_ok());
 }

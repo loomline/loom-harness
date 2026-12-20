@@ -9,9 +9,11 @@
 //! never reads process env/home state, applies application defaults, or embeds
 //! an extension script host.
 
+pub mod app_server;
 pub mod catalog;
 pub mod config;
 pub mod context_files;
+pub mod extension_ui;
 pub mod extensions;
 pub mod mcp;
 pub mod middleware;
@@ -24,6 +26,10 @@ pub mod session;
 pub mod summarizer;
 pub mod tools;
 
+pub use app_server::{
+    RuntimeSessionBackend, app_server_factory, app_server_factory_with_default_model,
+    apply_persisted_model, model_list_summaries,
+};
 pub use catalog::{
     EnvKeys, ResolvedModel, build_catalog, build_catalog_with_base, fallback_model_info,
     infer_provider_from_id, no_env, resolve_definition_model, resolve_explicit_model,
@@ -41,6 +47,7 @@ pub use context_files::{
     ContextFileEntry, ContextFilePolicy, ContextFileStrategy, DEFAULT_CONTEXT_MAX_BYTES,
     LoadedContext, LoadedContextSection, load_context_files, load_context_sections,
 };
+pub use extension_ui::{ExtensionUiSlot, SessionExtensionUiBroker, extension_ui_slot};
 pub use extensions::{
     InstalledPackage, PackageDiagnostic, PackageLayer, PackageLayerOptions, ResourceMergeOptions,
     ResourcePolicyFn, SessionExtensions, build_package_manager, discover_installed_packages,

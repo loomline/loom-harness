@@ -66,7 +66,7 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
   loom-script/         Lua extension layer on loom-ext: per-generation actor VM, ecosystem hooks/APIs, behind `scripting`
   loom-ext-rpc/        Optional out-of-process JSON-RPC extension host (language/fault isolation, not a sandbox)
   loom-acp/            Separate ACP adapter boundary over the app-server client
-  loom-embed/          Rust embedding facade with injectable services and alternate-app example
+  loom-embed/          Harness-only Rust embedding facade over loom-runtime and app-server; alternate-app example
   loom-protocol/       Wire-only JSON-RPC 2.0 app-server protocol (envelope, LF codec, 34 methods, errors)
   loom-app-server/     App-server host library (dispatch, snapshots, durable journal, translations, handlers)
   loom-app-client/     App-server protocol client (typed methods, event stream, cursor, interactions, attachments)
@@ -74,6 +74,7 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
   loom-providers/      Anthropic/OpenAI Chat/OpenAI Responses adapters, auth/OAuth/API-key stores, catalog overlays/selection/header hooks, tokens, pricing
   loom-session/        JSONL schema v2 store + migration, projection, compaction v2, metadata/content entries, media budget, microcompact
   loom-coding-agent/   Reference CLI/library (`loom`): runtime, built-in extension layer, base tools, TUI (in-process app server), line REPL, headless, app-server
+  loom-runtime/        Generic host foundations: explicit paths/services/config, RuntimeSession, injected extension host loading, app-server backend/factory
   loom-policy/         Permission rule engine (globs, escape_glob), dangerous-command heuristic, GuardedTool
   loom-resources/      SKILL.md / prompt / theme discovery with project trust, filters/discovery hooks, SkillTool, package resources
   loom-mcp/            MCP client (stdio + streamable HTTP, injectable OAuth token stores, timeouts, progress)
@@ -207,7 +208,7 @@ contract set, configuration surface, and pitfalls are in
 - Tool ecosystem: exposure/namespace/annotations/loadout hook decisions run per turn with host ceilings that only narrow; `ToolOrigin` is host-stamped; `tool_search` covers groups/namespaces/deferred tools; nested `execute_tool` has bounded depth/records, cancellation, and origin attribution; structured output is separate from model text.
 - Extension UI uses bounded protocol descriptors and optional `ui://` resource declarations with plain-text fallbacks and client capability negotiation; TUI renders descriptors only and advertises no rich UI; no HTML/JS renderer ships in the harness.
 - Packaging stays static/declarative: manifests parse without execution; lockfiles pin content digests and dependencies; previous generations roll back; local links require developer mode and project trust; provenance is digest-bound metadata only and never grants capabilities.
-- Embedding/RPC/ACP: `loom-embed` composes sessions/app servers through injectable services and never owns contracts; `loom-ext-rpc` and `loom-acp` are separate optional boundaries, not internal protocols or security sandboxes.
+- Embedding/RPC/ACP: `loom-embed` depends only on harness crates (never `loom-coding-agent`) and composes `loom-runtime` sessions/app servers through injectable services and never owns contracts; `loom-runtime` never depends on `loom-script` or `loom-coding-agent`; `loom-ext-rpc` and `loom-acp` are separate optional boundaries, not internal protocols or security sandboxes.
 - MCP lives in `loom-mcp`, not core; project MCP config loads only with `trust_project`; MCP adapters default to sequential execution.
 - App-server runtime failures travel as `session/event` notifications, never as JSON-RPC error responses. `loom-protocol` depends only on `loom-core` and stays wire-only (no client runtime); `loom-app-server` does not depend on the coding agent.
 - The TUI talks to the coding-agent runtime only through `loom-app-client` and the app-server protocol (in-process duplex in `loom`); `loom-tui` never depends on `loom-coding-agent`. The `loom` CLI defaults to the TUI only when stdin and stdout are terminals and `--repl`/`--app-server`/`--print`/help/version are absent; `--repl` or redirected streams use the line REPL. Repeatable `--workspace` and `--connect` (a shell command running `--app-server` over stdio) apply only to the TUI; non-TUI modes accept one workspace and no connect. The TUI restores the terminal (alternate screen, raw mode, panic hook) on exit.

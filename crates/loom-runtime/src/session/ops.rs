@@ -141,7 +141,10 @@ impl RuntimeSession {
             return Ok(false);
         }
         let previous = Arc::clone(&self.resources);
-        self.resources = Arc::new(self.services.load_base_resources(self.config.trust_project));
+        if let Err(error) = self.reload_session_resources() {
+            self.resources = previous;
+            return Err(error);
+        }
         if let Err(error) = self.rebuild_agent() {
             self.resources = previous;
             return Err(error);
@@ -294,6 +297,14 @@ impl RuntimeSession {
         if cancel.is_cancelled() {
             return Err(LoomError::cancel());
         }
+        if let Some(snapshot) = self.extension_runtime.snapshot() {
+            futures::executor::block_on(loom_ext::check_session_mutation(
+                snapshot.as_ref(),
+                &loom_ext::SessionMutation::Tree {
+                    target_entry_id: entry_id.to_string(),
+                },
+            ))?;
+        }
         if !summarize {
             let outcome = switch_leaf(self.store.as_ref(), &self.session_id, entry_id)?;
             return Ok(summary_text(outcome.summary_entry));
@@ -329,6 +340,14 @@ impl RuntimeSession {
     ) -> Result<Option<String>, LoomError> {
         if cancel.is_cancelled() {
             return Err(LoomError::cancel());
+        }
+        if let Some(snapshot) = self.extension_runtime.snapshot() {
+            futures::executor::block_on(loom_ext::check_session_mutation(
+                snapshot.as_ref(),
+                &loom_ext::SessionMutation::Fork {
+                    from_entry_id: entry_id.to_string(),
+                },
+            ))?;
         }
         let summarizer = self.services.summarizer(
             Arc::clone(&self.provider),

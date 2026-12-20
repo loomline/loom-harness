@@ -78,6 +78,10 @@ pub struct RuntimeConfig {
     pub subagent: SubagentSettings,
     #[serde(default)]
     pub subagents: BTreeMap<String, SubagentDefinitionConfig>,
+    /// Host-wide extension switch; `Some(false)` disables every extension
+    /// including injected hosts. Omitted means enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extensions_enabled: Option<bool>,
     /// Per-extension config tables keyed by extension name, including the
     /// per-extension `enabled` control key.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -702,6 +706,15 @@ impl RuntimeConfig {
                 self.subagent.clone()
             },
             subagents,
+            extensions_enabled: if merge_project {
+                match (self.extensions_enabled, overlay.extensions_enabled) {
+                    (Some(false), _) | (_, Some(false)) => Some(false),
+                    (Some(true), _) | (_, Some(true)) => Some(true),
+                    (None, None) => None,
+                }
+            } else {
+                self.extensions_enabled
+            },
             extensions: merged_extensions.0,
             extension_runtime: merged_extensions.1,
         }
@@ -809,8 +822,22 @@ impl RuntimeConfig {
     pub fn extension_configs(&self) -> BTreeMap<String, serde_json::Value> {
         self.extensions
             .iter()
+            .filter(|(name, _)| name.as_str() != "enabled")
             .map(|(name, value)| (name.clone(), strip_enabled(value)))
             .collect()
+    }
+
+    /// Whether the extension host may load for this config. A host-wide
+    /// `extensions_enabled = Some(false)` or an `[extensions] enabled = false`
+    /// entry disables every extension including injected hosts.
+    pub fn extensions_host_enabled(&self) -> bool {
+        if self.extensions_enabled == Some(false) {
+            return false;
+        }
+        self.extensions
+            .get("enabled")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true)
     }
 
     /// Whether an extension is enabled by merged config. Extensions without an
@@ -905,7 +932,7 @@ pub fn merge_params(base: &ModelParams, overlay: &ModelParams) -> ModelParams {
 fn is_reserved_extension_key(name: &str) -> bool {
     matches!(
         name,
-        "max_consecutive_turns" | "max_pending_inputs" | "model_job_timeout_ms"
+        "enabled" | "max_consecutive_turns" | "max_pending_inputs" | "model_job_timeout_ms"
     )
 }
 

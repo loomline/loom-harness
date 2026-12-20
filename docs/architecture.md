@@ -57,7 +57,7 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
                        hooks/middleware/tools/ecosystem APIs, context UI bridge (ui.rs), behind `scripting`
   loom-ext-rpc/        Optional out-of-process JSON-RPC 2.0 extension host (language/fault isolation, not a sandbox)
   loom-acp/            Separate ACP adapter (wire/codec, server, AppClientBackend, CLI wrapper)
-  loom-embed/          Rust embedding facade (EmbeddingBuilder, EmbeddedSession, app-server composition)
+  loom-embed/          Harness-only Rust embedding facade (EmbeddingBuilder, EmbeddedSession, app-server composition; no loom-coding-agent dependency)
   loom-protocol/       Wire-only JSON-RPC 2.0 app-server protocol (envelope, LF codec, 34 methods, error codes,
                        params/results, SessionEvent, optional SessionInfo plan/metadata, extension UI/descriptors/resources,
                        schema module, initialize protocol_version/api_version)
@@ -87,7 +87,8 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
                        extension package-layer discovery and session extension orchestration, and
                        generic RuntimeSession (turn persistence/events, model switching, compaction,
                        branching, metadata, host seams for tools/prompts/hooks/middleware/permission/
-                       plan/extensions)
+                       plan/extensions), injected extension host request/sink/UI loading,
+                       RuntimeSessionBackend and app_server_factory over SessionBackend
   loom-policy/         Permission rule engine (command/path globs, escape_glob), dangerous-command heuristic, GuardedTool
   loom-resources/      SKILL.md / prompt / theme discovery with project trust, filters/discovery hooks, ResourceLoader,
                        template render/render_args, SkillTool, manifest-bundled package resources
@@ -141,11 +142,21 @@ frontends.
   without depending on `loom-coding-agent` or `loom-script`: hosts inject
   tools/groups/policy, prompt parts or an assembler, hooks/middleware,
   permission overlay/broker, plan state, compaction handler, command handlers,
-  and extension access through `SessionExtensionProvider` (or
-  `HostExtensionProvider` over `loom_ext::ExtensionRuntimeHost`). The runtime
-  owns JSONL persistence, event forwarding, steering persistence, model
-  switching, manual/optional compaction, branching, and metadata; app-specific
-  tools, built-ins, UI descriptors, and app-server wiring stay in the host.
+  extension access through `SessionExtensionProvider`, and extension hosts
+  through `SessionOptions.extension_host` (`ExtensionHostFactory`). The runtime
+  loads the injected host, builds the generic request (layout, scope, session
+  id, configs, package dirs, trust, model catalog, entry/UI-descriptor/input/
+  model-job/nested-tool/session-control sinks, and the
+  `SessionExtensionUiBroker` slot adapter), merges package/extension
+  resources, enforces mutation checks on fork/tree/switch, and drains queued
+  extension control requests. `loom_runtime::RuntimeSessionBackend` implements
+  `loom_app_server::SessionBackend` over `RuntimeSession`;
+  `app_server_factory` creates or resumes sessions from explicit paths,
+  config, options, hooks, and an optional provider override. The runtime owns
+  JSONL persistence, event forwarding, steering persistence, model switching,
+  manual/optional compaction, branching, and metadata; app-specific tools,
+  built-ins, UI descriptors, bundled packages, and application prompt text
+  stay in the host.
 - Path layout is explicit: `loom-layout::WorkspaceLayout::new(workspace_root,
   state_dir_name)` carries the application's state directory name and optional
   user config directory; harness crates derive state paths from it and never
@@ -469,7 +480,11 @@ frontends.
   middleware, or bundled goal package while turns still run, and `Custom`
   injects a secondary host factory that receives explicit package directories
   only (no bundled goal). `[extensions] enabled = false` disables all of these
-  paths. `loom-embed` forwards the same choice through its builder.- `loom-runtime::extensions` orchestrates the generic host side of that
+  paths. `loom-embed` defines the same `ExtensionHostOption` facade choice and
+  forwards the selected factory through `SessionOptions.extension_host`
+  (its `Default` uses `LoomScriptHostFactory` only under `scripting`; it does
+  not depend on `loom-coding-agent` and installs no bundled goal).
+- `loom-runtime::extensions` orchestrates the generic host side of that
   boundary without embedding a script host or application defaults.
   `discover_package_layer` scans installed user and trusted project package
   roots (plus explicit package dirs), validates manifests statically with an
@@ -1214,9 +1229,10 @@ frontends.
   capabilities or bypassing consent); capability tokens, static validation,
   consent, and provenance are trust decisions and attribution records, not a
   sandbox or OS-level confinement, and loaded extension code runs with host
-  privileges. `loom-embed` builds sessions and
-  app-server hosts from injected services (including the extension host
-  choice/factory) without owning contracts; `loom-ext-rpc`
+  privileges. `loom-embed` depends only on harness crates (never
+  `loom-coding-agent`) and builds sessions and app-server hosts from injected
+  services (including the extension host choice/factory) without owning
+  contracts; `loom-ext-rpc`
   is a capability-negotiated subset over a same-user subprocess (proxied tools
   and commands, one-way event notifications, hooks reserved/rejected) with
   language/fault isolation, not semantic parity or a security sandbox;

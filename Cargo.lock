@@ -1525,7 +1525,6 @@ dependencies = [
  "loom-app-client",
  "loom-app-server",
  "loom-artifacts",
- "loom-coding-agent",
  "loom-core",
  "loom-ext",
  "loom-layout",
@@ -1533,6 +1532,8 @@ dependencies = [
  "loom-protocol",
  "loom-providers",
  "loom-resources",
+ "loom-runtime",
+ "loom-script",
  "loom-session",
  "loom-testing",
  "serde_json",
@@ -1710,6 +1711,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "futures",
+ "loom-app-server",
  "loom-artifacts",
  "loom-compaction",
  "loom-core",
@@ -1718,6 +1720,7 @@ dependencies = [
  "loom-mcp",
  "loom-packages",
  "loom-policy",
+ "loom-protocol",
  "loom-providers",
  "loom-resources",
  "loom-session",
@@ -1728,6 +1731,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "tracing",
 ]
 
 [[package]]

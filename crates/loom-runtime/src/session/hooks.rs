@@ -56,6 +56,12 @@ pub trait PlanState: Send + Sync {
         ))
     }
 
+    /// Host-owned plan contents shown by protocol session info; hosts without
+    /// plan contents return `None`.
+    fn contents(&self) -> Option<String> {
+        None
+    }
+
     /// Effective permission decision while plan mode is active. Unmatched
     /// mutating calls are denied; read-only calls and explicit rules keep
     /// their base decision.
@@ -149,6 +155,9 @@ pub struct RuntimeHooks {
     pub default_permission_mode: Option<String>,
     pub plan_state: Option<Arc<dyn PlanState>>,
     pub extension_provider: Option<Arc<dyn SessionExtensionProvider>>,
+    /// Optional extension host backing `extension_provider`; surfaces host
+    /// metadata, generations, and reloads to app-server adapters.
+    pub extension_host: Option<Arc<dyn loom_ext::ExtensionRuntimeHost>>,
     pub command_handlers: BTreeMap<String, Arc<dyn CommandHandler>>,
     /// Explicit compaction handler for the middleware; wins over the generic
     /// session-backed summarizer handler.
@@ -177,6 +186,7 @@ impl Default for RuntimeHooks {
             default_permission_mode: Some(PermissionMode::DEFAULT.to_string()),
             plan_state: None,
             extension_provider: None,
+            extension_host: None,
             command_handlers: BTreeMap::new(),
             compaction_handler: None,
             session_compaction: false,
@@ -283,6 +293,7 @@ impl RuntimeHooks {
         host: Arc<dyn ExtensionRuntimeHost>,
         scope: ExecutionScope,
     ) -> Self {
+        self.extension_host = Some(Arc::clone(&host));
         self.extension_provider = Some(Arc::new(HostExtensionProvider::new(host, scope)));
         self
     }

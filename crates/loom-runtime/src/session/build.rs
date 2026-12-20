@@ -464,6 +464,7 @@ impl RuntimeSession {
         self.hooks = merged_hooks;
         self.middlewares = middlewares;
         self.agent = agent;
+        self.sync_after_rebuild();
         Ok(())
     }
 }

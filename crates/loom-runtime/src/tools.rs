@@ -11,7 +11,7 @@ use std::sync::Arc;
 use loom_core::{Tool, ToolOrigin};
 
 /// Host policy consulted while overlaying external tools onto base tools.
-pub trait ToolOverlayPolicy {
+pub trait ToolOverlayPolicy: Send + Sync {
     /// Whether an external non-builtin registration may be added or replace a
     /// base tool. Builtin-origin registrations bypass this check.
     fn allow_external(&self, name: &str, origin: &ToolOrigin) -> bool {

@@ -1,4 +1,4 @@
-//! Embedding builder and app-server composition.
+//! Embedding builder and app-server composition over generic harness APIs.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -6,56 +6,64 @@ use std::time::Duration;
 
 use loom_app_server::{BackendFactory, ExtensionUiBroker as HostUiBroker, ServerConfig, serve};
 use loom_artifacts::BlobStore;
-use loom_coding_agent::artifacts::FileBlobStore;
-use loom_coding_agent::config::{
-    build_catalog_with_base, workspace_layout, workspace_layout_with_config_dir,
-};
-use loom_coding_agent::{
-    Clock, CodingSession, Config, ExtensionHostOption, SessionEventSink, SessionOptions,
-    app_server_factory_with_options, model_list_summaries, sessions_dir,
-};
+use loom_artifacts::file::FileBlobStore;
 use loom_core::{LoomError, ModelProvider};
 use loom_ext::{ExtensionHostFactory, ExtensionUiBroker as ExtUiBroker};
 use loom_mcp::OAuthTokenStore;
 use loom_protocol::WorkspaceInfo;
 use loom_providers::{ApiKeyStore, ModelCatalog};
 use loom_resources::ResourceLoader;
+use loom_runtime::catalog::{EnvKeys, resolve_model};
+use loom_runtime::services::DEFAULT_SESSIONS_SUBDIR;
+use loom_runtime::{
+    ResolvedModel, RuntimeConfig, RuntimeHooks, RuntimeSession, SessionEventSink, SessionOptions,
+    SessionPaths, SessionServices, app_server_factory, apply_persisted_model, model_list_summaries,
+    options_api_key_store, try_build_catalog_with_base,
+};
 use loom_session::{FileSessionStore, SessionStore, Summarizer};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::session::EmbeddedSession;
 use crate::ui_bridge::ExtUiBrokerAdapter;
 
-/// Loads config either from an explicit value or from the workspace/config
-/// directory using the coding-agent layering rules.
+/// Default project state directory name chosen by this facade (not a harness
+/// default; other hosts choose their own `state_dir_name`).
+pub const DEFAULT_STATE_DIR_NAME: &str = ".loom";
+
+/// Session extension host selection for directly built and served sessions.
 #[derive(Clone)]
-struct ConfigSource {
-    workspace: PathBuf,
-    config: Option<Config>,
-    config_dir: Option<PathBuf>,
+pub enum ExtensionHostOption {
+    /// Use the bundled Lua host when the `scripting` feature is enabled;
+    /// otherwise extensions stay disabled.
+    Default,
+    /// Disable extension host loading.
+    Disabled,
+    /// Install a host-supplied extension factory.
+    Custom(Arc<dyn ExtensionHostFactory>),
 }
 
-impl ConfigSource {
-    fn load(&self) -> Result<Config, LoomError> {
-        if let Some(config) = &self.config {
-            return Ok(config.clone());
-        }
-        match &self.config_dir {
-            Some(dir) => Config::load_with_config_dir(&self.workspace, dir),
-            None => Config::load(&self.workspace),
-        }
+fn default_extension_host_factory() -> Option<Arc<dyn ExtensionHostFactory>> {
+    #[cfg(feature = "scripting")]
+    {
+        Some(Arc::new(loom_script::LoomScriptHostFactory::new()))
+    }
+    #[cfg(not(feature = "scripting"))]
+    {
+        None
     }
 }
 
-/// Builder for an embedded coding-agent host.
+/// Builder for an embedded host composed from harness crates.
 ///
-/// Every service is injectable; unset services resolve the coding-agent
-/// defaults. `with_config_dir` also isolates user resources, packages, MCP
-/// config, and extension directories from `$HOME`.
+/// Every service is injectable. The builder supplies explicit
+/// [`RuntimeConfig`], [`SessionPaths`], [`SessionOptions`], and
+/// [`RuntimeHooks`] to [`loom_runtime`]; it never reads application config
+/// files or process environment unless an injected store or hook does.
 #[derive(Clone)]
 pub struct EmbeddingBuilder {
     workspace: PathBuf,
-    config: Option<Config>,
+    state_dir_name: String,
+    config: Option<RuntimeConfig>,
     config_dir: Option<PathBuf>,
     provider: Option<Arc<dyn ModelProvider>>,
     model_catalog: Option<ModelCatalog>,
@@ -65,9 +73,10 @@ pub struct EmbeddingBuilder {
     summarizer: Option<Arc<dyn Summarizer>>,
     api_key_store: Option<Arc<dyn ApiKeyStore>>,
     mcp_oauth_store: Option<Arc<dyn OAuthTokenStore>>,
-    clock: Option<Arc<dyn Clock>>,
+    clock: Option<Arc<dyn loom_runtime::Clock>>,
     event_sink: Option<Arc<dyn SessionEventSink>>,
     extension_host: Option<ExtensionHostOption>,
+    hooks: RuntimeHooks,
     ui_broker: Option<Arc<dyn ExtUiBroker>>,
     host_ui_broker: Option<Arc<dyn HostUiBroker>>,
     journal_dir: Option<PathBuf>,
@@ -81,6 +90,7 @@ impl EmbeddingBuilder {
     pub fn new(workspace: impl Into<PathBuf>) -> Self {
         Self {
             workspace: workspace.into(),
+            state_dir_name: DEFAULT_STATE_DIR_NAME.to_string(),
             config: None,
             config_dir: None,
             provider: None,
@@ -94,6 +104,7 @@ impl EmbeddingBuilder {
             clock: None,
             event_sink: None,
             extension_host: None,
+            hooks: RuntimeHooks::default(),
             ui_broker: None,
             host_ui_broker: None,
             journal_dir: None,
@@ -108,13 +119,20 @@ impl EmbeddingBuilder {
         &self.workspace
     }
 
-    pub fn with_config(mut self, config: Config) -> Self {
+    /// Explicit project state directory name under the workspace root; the
+    /// `.loom` default is this facade's choice, not a runtime assumption.
+    pub fn with_state_dir_name(mut self, name: impl Into<String>) -> Self {
+        self.state_dir_name = name.into();
+        self
+    }
+
+    pub fn with_config(mut self, config: RuntimeConfig) -> Self {
         self.config = Some(config);
         self
     }
 
-    /// Uses `config_dir` for user config/resources/packages/MCP/extensions and
-    /// loads the layered config from it unless `with_config` was also called.
+    /// Sets the explicit user config/resource root used for the workspace
+    /// layout, resources, packages, MCP config, and extension directories.
     pub fn with_config_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.config_dir = Some(dir.into());
         self
@@ -160,13 +178,21 @@ impl EmbeddingBuilder {
         self
     }
 
-    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+    pub fn with_clock(mut self, clock: Arc<dyn loom_runtime::Clock>) -> Self {
         self.clock = Some(clock);
         self
     }
 
     pub fn with_event_sink(mut self, sink: Arc<dyn SessionEventSink>) -> Self {
         self.event_sink = Some(sink);
+        self
+    }
+
+    /// Injects host seams (tools, prompt assembly, hooks, middleware, plan
+    /// state, command handlers, compaction, permission policy) for sessions
+    /// built from this builder.
+    pub fn with_hooks(mut self, hooks: RuntimeHooks) -> Self {
+        self.hooks = hooks;
         self
     }
 
@@ -187,6 +213,13 @@ impl EmbeddingBuilder {
     pub fn without_extensions(mut self) -> Self {
         self.extension_host = Some(ExtensionHostOption::Disabled);
         self
+    }
+
+    /// Effective extension host option (defaulting to [`ExtensionHostOption::Default`]).
+    pub fn extension_host_option(&self) -> ExtensionHostOption {
+        self.extension_host
+            .clone()
+            .unwrap_or(ExtensionHostOption::Default)
     }
 
     /// Installs an extension-facing UI broker on directly built sessions.
@@ -224,12 +257,18 @@ impl EmbeddingBuilder {
         self
     }
 
-    fn config_source(&self) -> ConfigSource {
-        ConfigSource {
-            workspace: self.workspace.clone(),
-            config: self.config.clone(),
-            config_dir: self.config_dir.clone(),
+    /// Explicit paths derived from the builder's workspace, state dir name,
+    /// and config directory.
+    pub fn session_paths(&self) -> SessionPaths {
+        let paths = SessionPaths::new(self.workspace.clone(), self.state_dir_name.clone());
+        match &self.config_dir {
+            Some(dir) => paths.with_config_dir(dir.clone()),
+            None => paths,
         }
+    }
+
+    fn effective_config(&self) -> RuntimeConfig {
+        self.config.clone().unwrap_or_default()
     }
 
     /// Host-supplied session options matching this builder.
@@ -265,24 +304,23 @@ impl EmbeddingBuilder {
         if let Some(sink) = &self.event_sink {
             options = options.with_event_sink(sink.clone());
         }
-        if let Some(option) = &self.extension_host {
-            options = options.with_extension_host(option.clone());
-        }
-        options
+        let factory = match self.extension_host_option() {
+            ExtensionHostOption::Default => default_extension_host_factory(),
+            ExtensionHostOption::Disabled => None,
+            ExtensionHostOption::Custom(factory) => Some(factory),
+        };
+        options.with_extension_host(factory)
     }
 
-    fn effective_catalog(&self, config: &Config) -> ModelCatalog {
-        let base = self
+    fn base_catalog(&self, options: &SessionOptions) -> ModelCatalog {
+        options
             .model_catalog
             .clone()
-            .unwrap_or_else(ModelCatalog::builtin);
-        build_catalog_with_base(config, base)
+            .unwrap_or_else(ModelCatalog::builtin)
     }
 
-    fn env_lookup(&self) -> Arc<dyn ApiKeyStore> {
-        self.api_key_store
-            .clone()
-            .unwrap_or_else(|| Arc::new(loom_providers::EnvApiKeyStore::new()))
+    fn env_lookup(options: &SessionOptions) -> Arc<dyn ApiKeyStore> {
+        options_api_key_store(options)
     }
 
     fn host_broker(&self) -> Option<Arc<dyn HostUiBroker>> {
@@ -294,79 +332,102 @@ impl EmbeddingBuilder {
         })
     }
 
-    fn install_broker(&self, session: &mut CodingSession) {
+    fn install_broker(&self, session: &mut RuntimeSession) {
         if let Some(broker) = self.host_broker() {
             session.set_extension_ui_broker(Some(broker));
         }
     }
 
-    /// Creates a new session with all configured injectables.
-    pub fn build_session(&self) -> Result<EmbeddedSession, LoomError> {
-        let config = self.config_source().load()?;
+    fn resolve_for_builder(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<
+        (
+            SessionPaths,
+            RuntimeConfig,
+            ResolvedModel,
+            SessionOptions,
+            RuntimeHooks,
+        ),
+        LoomError,
+    > {
+        let paths = self.session_paths();
         let options = self.session_options();
-        let mut session = match &self.provider {
-            Some(provider) => CodingSession::new_with_options(
-                self.workspace.clone(),
-                config,
-                provider.clone(),
-                options,
-            )?,
-            None => {
-                let catalog = self.effective_catalog(&config);
-                let env_store = self.env_lookup();
-                let resolved =
-                    loom_coding_agent::config::resolve_model_with_env(&config, &catalog, &|key| {
-                        env_store.get(key)
-                    })?;
-                CodingSession::new_with_config_and_resolved_and_options(
-                    self.workspace.clone(),
-                    config,
-                    resolved,
-                    options,
-                )?
+        let mut config = self.effective_config();
+        let base = self.base_catalog(&options);
+        let catalog = try_build_catalog_with_base(&config, base)?;
+        let services = SessionServices::new(paths.clone(), options.clone());
+        if let Some(session_id) = session_id
+            && let Ok(existing) = services.session_store().load(session_id)
+        {
+            apply_persisted_model(&mut config, &catalog, &existing);
+        }
+        let env_keys = self
+            .hooks
+            .env_keys
+            .clone()
+            .unwrap_or_else(|| EnvKeys::new("", "", ""));
+        let env_store = Self::env_lookup(&options);
+        let env = |key: &str| {
+            if key.is_empty() {
+                None
+            } else {
+                env_store.get(key)
             }
         };
+        let resolved = resolve_model(&config, &catalog, &env_keys, "", &env)?;
+        config.model = Some(resolved.model.clone());
+        config.provider = Some(resolved.provider.clone());
+        Ok((paths, config, resolved, options, self.hooks.clone()))
+    }
+
+    /// Creates a new session with all configured injectables.
+    pub fn build_session(&self) -> Result<EmbeddedSession, LoomError> {
+        let (paths, config, resolved, options, hooks) = self.resolve_for_builder(None)?;
+        let mut session = RuntimeSession::new(
+            paths,
+            config,
+            resolved,
+            self.provider.clone(),
+            options,
+            hooks,
+        )?;
         self.install_broker(&mut session);
         Ok(EmbeddedSession::new(session))
     }
 
     /// Resumes an existing session with all configured injectables.
     pub fn resume_session(&self, session_id: &str) -> Result<EmbeddedSession, LoomError> {
-        let config = self.config_source().load()?;
-        let options = self.session_options();
-        let mut session = match &self.provider {
-            Some(provider) => CodingSession::resume_with_provider_and_options(
-                self.workspace.clone(),
-                config,
-                session_id,
-                provider.clone(),
-                options,
-            )?,
-            None => CodingSession::resume_with_options(
-                self.workspace.clone(),
-                config,
-                session_id,
-                options,
-            )?,
-        };
+        let (paths, config, resolved, options, hooks) =
+            self.resolve_for_builder(Some(session_id))?;
+        let mut session = RuntimeSession::resume(
+            paths,
+            config,
+            resolved,
+            session_id,
+            self.provider.clone(),
+            options,
+            hooks,
+        )?;
         self.install_broker(&mut session);
         Ok(EmbeddedSession::new(session))
     }
 
-    /// Backend factory for the app-server protocol. Config is loaded per
-    /// request so config errors surface as request errors.
+    /// Backend factory for the app-server protocol using the builder's
+    /// explicit paths, config, session options, hooks, and provider override.
     pub fn session_factory(&self) -> BackendFactory {
-        let source = self.config_source();
-        let workspace = self.workspace.clone();
-        let provider = self.provider.clone();
+        let paths = self.session_paths();
+        let config = self.effective_config();
         let options = self.session_options();
+        let hooks = self.hooks.clone();
+        let provider = self.provider.clone();
         Arc::new(move |request| {
-            let config = source.load()?;
-            app_server_factory_with_options(
-                workspace.clone(),
-                config,
-                provider.clone(),
+            app_server_factory(
+                paths.clone(),
+                config.clone(),
                 options.clone(),
+                hooks.clone(),
+                provider.clone(),
             )(request)
         })
     }
@@ -388,19 +449,18 @@ impl EmbeddingBuilder {
         &self,
         models: loom_app_server::server::ModelListSource,
     ) -> ServerConfig {
-        let layout = match &self.config_dir {
-            Some(dir) => workspace_layout_with_config_dir(&self.workspace, dir),
-            None => workspace_layout(&self.workspace),
-        };
+        let paths = self.session_paths();
+        let layout = paths.layout();
         let blob_store = self
             .blob_store
             .clone()
             .unwrap_or_else(|| Arc::new(FileBlobStore::for_layout(&layout)));
         let mut config = ServerConfig::new(blob_store);
-        let store = self
-            .session_store
-            .clone()
-            .unwrap_or_else(|| Arc::new(FileSessionStore::new(sessions_dir(&self.workspace))));
+        let store = self.session_store.clone().unwrap_or_else(|| {
+            Arc::new(FileSessionStore::new(
+                paths.sessions_dir(DEFAULT_SESSIONS_SUBDIR),
+            ))
+        });
         config = config
             .with_store(store)
             .with_models(models)
@@ -420,31 +480,36 @@ impl EmbeddingBuilder {
         config
     }
 
-    fn eager_model_summaries(&self, config: &Config) -> Vec<loom_protocol::ModelSummary> {
-        model_list_summaries(&self.effective_catalog(config))
+    fn effective_catalog(&self, config: &RuntimeConfig) -> Result<ModelCatalog, LoomError> {
+        let base = self
+            .model_catalog
+            .clone()
+            .unwrap_or_else(ModelCatalog::builtin);
+        try_build_catalog_with_base(config, base)
     }
 
     /// Server configuration for the app-server protocol using configured
     /// stores, model catalog, workspace metadata, and journal directory.
-    /// Config errors are deferred to requests; use [`Self::try_server_config`]
-    /// to surface them before serving.
     pub fn server_config(&self) -> ServerConfig {
-        let source = self.config_source();
-        let catalog = self.model_catalog.clone();
-        let models: loom_app_server::server::ModelListSource = Arc::new(move || {
-            let Ok(config) = source.load() else {
-                return Vec::new();
-            };
-            let base = catalog.clone().unwrap_or_else(ModelCatalog::builtin);
-            model_list_summaries(&build_catalog_with_base(&config, base))
-        });
+        let config = self.effective_config();
+        let base = self
+            .model_catalog
+            .clone()
+            .unwrap_or_else(ModelCatalog::builtin);
+        let summaries = if let Ok(catalog) = try_build_catalog_with_base(&config, base) {
+            model_list_summaries(&catalog)
+        } else {
+            Vec::new()
+        };
+        let models: loom_app_server::server::ModelListSource = Arc::new(move || summaries.clone());
         self.build_server_config(models)
     }
 
-    /// Like [`Self::server_config`] but fails if the config cannot be loaded.
+    /// Like [`Self::server_config`] but surfaces catalog build errors eagerly.
     pub fn try_server_config(&self) -> Result<ServerConfig, LoomError> {
-        let config = self.config_source().load()?;
-        let summaries = self.eager_model_summaries(&config);
+        let config = self.effective_config();
+        let catalog = self.effective_catalog(&config)?;
+        let summaries = model_list_summaries(&catalog);
         let models: loom_app_server::server::ModelListSource = Arc::new(move || summaries.clone());
         Ok(self.build_server_config(models))
     }

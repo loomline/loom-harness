@@ -10,6 +10,7 @@
 pub mod build;
 pub mod compaction;
 pub mod extension;
+pub mod extensions;
 pub mod hooks;
 pub mod ops;
 pub mod turn;
@@ -24,6 +25,7 @@ use loom_core::{
     PermissionBroker, PermissionMode, SystemPrompt, ThinkingConfig, Tool, ToolOrigin, Toolkit,
     Usage,
 };
+use loom_ext::extension_session::ExtensionRuntime;
 use loom_policy::PermissionRule;
 use loom_providers::{ModelCatalog, ModelInfo};
 use loom_resources::ResourceSet;
@@ -34,6 +36,7 @@ use loom_session::{
 
 use crate::catalog::{ResolvedModel, resolved_thinking, try_build_catalog_with_base};
 use crate::config::RuntimeConfig;
+use crate::extension_ui::ExtensionUiSlot;
 use crate::paths::SessionPaths;
 use crate::services::{SessionOptions, SessionServices};
 
@@ -90,6 +93,11 @@ pub struct RuntimeSession {
     pub(crate) permission_broker: Option<Arc<dyn PermissionBroker>>,
     pub(crate) plan_state: Option<Arc<dyn PlanState>>,
     pub(crate) extension_provider: Option<Arc<dyn SessionExtensionProvider>>,
+    pub(crate) extension_host: Option<Arc<dyn loom_ext::ExtensionRuntimeHost>>,
+    pub(crate) extensions: Option<crate::extensions::SessionExtensions>,
+    pub(crate) session_id_shared: Arc<Mutex<String>>,
+    pub(crate) extension_ui_slot: ExtensionUiSlot,
+    pub(crate) extension_runtime: ExtensionRuntime,
     pub(crate) hook_config: RuntimeHooks,
     pub(crate) prompt_capture: PromptCapture,
     pub(crate) pending_steering: Arc<Mutex<Vec<AgentInput>>>,
@@ -196,7 +204,6 @@ impl RuntimeSession {
         hooks: RuntimeHooks,
         initial_entries: bool,
     ) -> Result<Self, LoomError> {
-        let extension_provider = hooks.extension_provider.clone();
         let scope = session_scope(
             &session_id,
             &resolved,
@@ -206,6 +213,36 @@ impl RuntimeSession {
                 .as_ref()
                 .is_some_and(|plan| plan.is_active()),
         );
+        let session_id_shared = Arc::new(Mutex::new(session_id.clone()));
+        let extension_ui_slot = crate::extension_ui::extension_ui_slot();
+        let extension_runtime = ExtensionRuntime::new(
+            store.clone(),
+            session_id_shared.clone(),
+            config.extension_runtime.clone(),
+        );
+        let loaded = extensions::load_session_extensions(extensions::ExtensionLoadInputs {
+            workspace: &workspace,
+            config: &config,
+            catalog: &catalog,
+            services: &services,
+            store: store.clone(),
+            session_id: session_id.clone(),
+            session_id_shared: session_id_shared.clone(),
+            extension_runtime: &extension_runtime,
+            extension_ui_slot: &extension_ui_slot,
+            resources,
+            scope: scope.clone(),
+            hooks: &hooks,
+        })?;
+        let resources = loaded.resources;
+        let extension_host = loaded.host.or_else(|| hooks.extension_host.clone());
+        let extensions = loaded.extensions;
+        let extension_provider = hooks.extension_provider.clone().or_else(|| {
+            extension_host.clone().map(|host| {
+                Arc::new(HostExtensionProvider::new(host, scope.clone()))
+                    as Arc<dyn SessionExtensionProvider>
+            })
+        });
         if let Some(extension_provider) = &extension_provider {
             extension_provider.update_scope(&scope);
         }
@@ -247,6 +284,11 @@ impl RuntimeSession {
             permission_broker,
             plan_state,
             extension_provider,
+            extension_host,
+            extensions,
+            session_id_shared,
+            extension_ui_slot,
+            extension_runtime,
             hook_config,
             prompt_capture: PromptCapture::new(),
             pending_steering: Arc::new(Mutex::new(Vec::new())),

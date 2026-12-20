@@ -1,23 +1,26 @@
 //! Minimal alternate application built only on harness crates and the Rust
-//! embedding facade. It does not import `loom_coding_agent::frontend` (no TUI,
-//! REPL, or app-server frontend) and observes streamed turns through an
-//! injected event sink.
+//! embedding facade. It supplies its own runtime config, hooks and tool,
+//! workspace state directory name, and event sink; it does not depend on the
+//! reference CLI crate.
 //!
 //! Usage:
-//!   cargo run -p loom-embed --example alternate_app -- [--workspace DIR] [--config-dir DIR] [--offline] "prompt"
+//!   cargo run -p loom-embed --example alternate_app -- [--workspace DIR] [--config-dir DIR] [--state-dir NAME] [--model MODEL] [--offline] "prompt"
 //! With no prompt argument the prompt is read from stdin. Without `--offline`
-//! the coding-agent default provider is resolved from config and environment.
+//! the configured model resolves a provider from the runtime catalog and the
+//! injected/default API key store.
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use async_trait::async_trait;
 use loom_core::{
     AgentEndReason, AgentEvent, ContentBlock, ErrorKind, LoomError, Message, MessageDelta,
-    ModelEvent, ModelProvider, ModelRequest, ModelStream, Role,
+    ModelEvent, ModelProvider, ModelRequest, ModelStream, Role, Tool, ToolContext, ToolResult,
 };
-use loom_embed::{EmbeddingBuilder, SessionEventSink};
+use loom_embed::{EmbeddingBuilder, RuntimeConfig, RuntimeHooks, SessionEventSink, WorkspaceInfo};
+use serde_json::json;
 
 #[derive(Default)]
 struct PrintSink {
@@ -131,9 +134,41 @@ impl ModelProvider for OfflineProvider {
     }
 }
 
+struct HostInfoTool {
+    workspace: PathBuf,
+}
+
+#[async_trait]
+impl Tool for HostInfoTool {
+    fn name(&self) -> &str {
+        "host_info"
+    }
+
+    fn description(&self) -> &str {
+        "Return the workspace path and active host name"
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        json!({"type": "object", "properties": {}})
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    async fn execute(&self, _args: serde_json::Value, _ctx: ToolContext) -> ToolResult {
+        ToolResult::text(format!(
+            "alternate_app workspace={}",
+            self.workspace.display()
+        ))
+    }
+}
+
 struct Options {
     workspace: PathBuf,
     config_dir: Option<PathBuf>,
+    state_dir: String,
+    model: String,
     offline: bool,
     prompt: String,
 }
@@ -141,6 +176,8 @@ struct Options {
 fn parse_args() -> Result<Options, LoomError> {
     let mut workspace = None;
     let mut config_dir = None;
+    let mut state_dir = ".loom-host".to_string();
+    let mut model = "claude-sonnet-4-5".to_string();
     let mut offline = false;
     let mut prompt_parts = Vec::new();
     let mut args = std::env::args().skip(1);
@@ -158,10 +195,20 @@ fn parse_args() -> Result<Options, LoomError> {
                 })?;
                 config_dir = Some(PathBuf::from(value));
             }
+            "--state-dir" => {
+                state_dir = args.next().ok_or_else(|| {
+                    LoomError::new(ErrorKind::InvalidRequest, "--state-dir requires a name")
+                })?;
+            }
+            "--model" => {
+                model = args.next().ok_or_else(|| {
+                    LoomError::new(ErrorKind::InvalidRequest, "--model requires a model id")
+                })?;
+            }
             "--offline" => offline = true,
             "--help" | "-h" => {
                 println!(
-                    "usage: alternate_app [--workspace DIR] [--config-dir DIR] [--offline] [prompt...]"
+                    "usage: alternate_app [--workspace DIR] [--config-dir DIR] [--state-dir NAME] [--model MODEL] [--offline] [prompt...]"
                 );
                 std::process::exit(0);
             }
@@ -197,6 +244,8 @@ fn parse_args() -> Result<Options, LoomError> {
     Ok(Options {
         workspace,
         config_dir,
+        state_dir,
+        model,
         offline,
         prompt,
     })
@@ -204,8 +253,30 @@ fn parse_args() -> Result<Options, LoomError> {
 
 async fn run() -> Result<(), LoomError> {
     let options = parse_args()?;
-    let mut builder =
-        EmbeddingBuilder::new(&options.workspace).with_event_sink(Arc::new(PrintSink::default()));
+    let config = RuntimeConfig {
+        model: Some(options.model.clone()),
+        ..RuntimeConfig::default()
+    };
+    let hooks = RuntimeHooks::default()
+        .with_tool(Arc::new(HostInfoTool {
+            workspace: options.workspace.clone(),
+        }))
+        .with_prompt_parts(loom_runtime::PromptParts::new().with_role(
+            loom_core::PromptSection::new(
+                "role",
+                "Role",
+                "You are a concise assistant hosted by the alternate_app example.",
+            ),
+        ));
+    let mut builder = EmbeddingBuilder::new(&options.workspace)
+        .with_config(config)
+        .with_state_dir_name(options.state_dir.clone())
+        .with_hooks(hooks)
+        .with_workspace_info(WorkspaceInfo {
+            root: options.workspace.display().to_string(),
+            name: Some("alternate-app".to_string()),
+        })
+        .with_event_sink(Arc::new(PrintSink::default()));
     if let Some(config_dir) = options.config_dir {
         builder = builder.with_config_dir(config_dir);
     }

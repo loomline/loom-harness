@@ -1,7 +1,7 @@
 //! Adapter from an extension-facing [`loom_ext::ExtensionUiBroker`] to the
-//! app-server host broker slot installed on a coding session.
+//! app-server host broker slot installed on a runtime session.
 //!
-//! The coding session translates extension UI calls to the host-facing broker
+//! The runtime session translates extension UI calls to the host-facing broker
 //! trait; embedded hosts usually implement the simpler extension-facing trait
 //! (for example `loom_testing::MockUiBroker`). The two document/response types
 //! share the same JSON wire shape, so this bridge converts through serde.

@@ -1,0 +1,507 @@
+//! Generic app-server backend and factory over [`RuntimeSession`].
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use loom_app_server::{
+    ApprovalRecorder, BackendFactory, BackendRequest, ChildEventSerializer, ExtensionUiBroker,
+    PlanState, SessionBackend, SteerSink, WakeInput,
+};
+use loom_core::{
+    AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, LoomError, ModelProvider,
+    PermissionBroker, PermissionMode, UserInputBroker,
+};
+use loom_protocol::results::{CommandInfo, ExtensionInfo, ModelSummary};
+use loom_protocol::{
+    ContextUsage, ExtensionStateSnapshot, SessionInfo, SessionPlanState, SessionUsageSummary,
+};
+use loom_session::SessionStore;
+
+use crate::catalog::{EnvKeys, resolve_requested_model, try_build_catalog_with_base};
+use crate::config::RuntimeConfig;
+use crate::paths::SessionPaths;
+use crate::services::{SessionOptions, SessionServices};
+use crate::session::{RuntimeHooks, RuntimeSession, SteerHandle};
+use loom_providers::ModelCatalog;
+
+struct SessionSteerSink(SteerHandle);
+
+impl SteerSink for SessionSteerSink {
+    fn steer(&self, input: AgentInput) {
+        self.0.steer(input);
+    }
+}
+
+fn protocol_ui_slot(slot: loom_ext::UiSlot) -> loom_protocol::ui_descriptors::UiSlot {
+    use loom_protocol::ui_descriptors::UiSlot as Wire;
+    match slot {
+        loom_ext::UiSlot::Status => Wire::Status,
+        loom_ext::UiSlot::Widget => Wire::Widget,
+        loom_ext::UiSlot::Header => Wire::Header,
+        loom_ext::UiSlot::Footer => Wire::Footer,
+        loom_ext::UiSlot::Toast => Wire::Toast,
+    }
+}
+
+fn protocol_ui_descriptor(
+    descriptor: loom_ext::UiDescriptor,
+) -> loom_protocol::ui_descriptors::UiDescriptor {
+    use loom_protocol::ui_descriptors::UiDescriptorLevel as WireLevel;
+    loom_protocol::ui_descriptors::UiDescriptor {
+        extension: descriptor.extension,
+        id: descriptor.id,
+        slot: protocol_ui_slot(descriptor.slot),
+        text: descriptor.text,
+        title: descriptor.title,
+        detail: descriptor.detail,
+        level: descriptor.level.map(|level| match level {
+            loom_ext::UiDescriptorLevel::Info => WireLevel::Info,
+            loom_ext::UiDescriptorLevel::Warning => WireLevel::Warning,
+            loom_ext::UiDescriptorLevel::Error => WireLevel::Error,
+            loom_ext::UiDescriptorLevel::Success => WireLevel::Success,
+        }),
+        progress: descriptor.progress.map(|progress| {
+            loom_protocol::ui_descriptors::UiDescriptorProgress {
+                current: progress.current,
+                total: progress.total,
+            }
+        }),
+        custom_type: descriptor.custom_type,
+        ephemeral: descriptor.ephemeral,
+    }
+}
+
+fn protocol_ui_render_descriptor(
+    descriptor: loom_ext::UiRenderDescriptor,
+) -> loom_protocol::ui_descriptors::UiRenderDescriptor {
+    use loom_protocol::ui_descriptors::UiRenderKind as Wire;
+    let kind = match descriptor.kind {
+        loom_ext::UiRenderKind::Message => Wire::Message,
+        loom_ext::UiRenderKind::Entry => Wire::Entry,
+        loom_ext::UiRenderKind::Tool => Wire::Tool,
+    };
+    loom_protocol::ui_descriptors::UiRenderDescriptor {
+        extension: descriptor.extension,
+        kind,
+        custom_type: descriptor.custom_type,
+        fallback_text: descriptor.fallback_text,
+        title: descriptor.title,
+        label: descriptor.label,
+        accent: descriptor.accent,
+        structured_content: descriptor.structured_content,
+    }
+}
+
+fn protocol_ui_state(
+    (descriptors, render_descriptors): (
+        Vec<loom_ext::UiDescriptor>,
+        Vec<loom_ext::UiRenderDescriptor>,
+    ),
+) -> (
+    Vec<loom_protocol::ui_descriptors::UiDescriptor>,
+    Vec<loom_protocol::ui_descriptors::UiRenderDescriptor>,
+) {
+    (
+        descriptors
+            .into_iter()
+            .map(protocol_ui_descriptor)
+            .collect(),
+        render_descriptors
+            .into_iter()
+            .map(protocol_ui_render_descriptor)
+            .collect(),
+    )
+}
+
+/// Maps a model catalog to the protocol `model/list` summary shape.
+pub fn model_list_summaries(catalog: &ModelCatalog) -> Vec<ModelSummary> {
+    catalog
+        .iter()
+        .map(|info| ModelSummary {
+            id: info.id.clone(),
+            provider: info.provider.clone(),
+            context_window: info.effective.context_window,
+            max_output_tokens: info.effective.max_output_tokens,
+        })
+        .collect()
+}
+
+/// Adapts a [`RuntimeSession`] to the app-server [`SessionBackend`] contract.
+pub struct RuntimeSessionBackend {
+    session: RuntimeSession,
+    approval_recorder: Option<Arc<dyn ApprovalRecorder>>,
+}
+
+impl RuntimeSessionBackend {
+    pub fn new(session: RuntimeSession) -> Self {
+        Self {
+            session,
+            approval_recorder: None,
+        }
+    }
+
+    pub fn with_approval_recorder(mut self, recorder: Arc<dyn ApprovalRecorder>) -> Self {
+        self.approval_recorder = Some(recorder);
+        self
+    }
+
+    pub fn session(&self) -> &RuntimeSession {
+        &self.session
+    }
+
+    pub fn session_mut(&mut self) -> &mut RuntimeSession {
+        &mut self.session
+    }
+
+    pub fn into_session(self) -> RuntimeSession {
+        self.session
+    }
+}
+
+#[async_trait]
+impl SessionBackend for RuntimeSessionBackend {
+    fn session_id(&self) -> String {
+        self.session.session_id().to_string()
+    }
+
+    fn model(&self) -> Option<String> {
+        Some(self.session.model().to_string())
+    }
+
+    fn store(&self) -> Arc<dyn SessionStore> {
+        self.session.store()
+    }
+
+    fn set_permission_broker(&mut self, broker: Option<Arc<dyn PermissionBroker>>) {
+        let _ = self.session.set_permission_broker(broker);
+    }
+
+    fn set_user_input_broker(&mut self, _broker: Option<Arc<dyn UserInputBroker>>) {}
+
+    fn set_extension_ui_broker(&mut self, broker: Option<Arc<dyn ExtensionUiBroker>>) {
+        self.session.set_extension_ui_broker(broker);
+    }
+
+    fn set_wake_notifier(&mut self, notifier: Arc<dyn Fn() + Send + Sync>) {
+        self.session.set_wake_notifier(notifier);
+    }
+
+    fn set_child_event_sink(&mut self, _sink: Arc<dyn Fn(String, AgentEvent) + Send + Sync>) {}
+
+    fn set_child_event_serializer(&mut self, _serializer: Arc<dyn ChildEventSerializer>) {}
+
+    fn take_wake_inputs(&mut self) -> Vec<WakeInput> {
+        self.session.take_wake_inputs()
+    }
+
+    fn set_user_input_pending_flag(&mut self, flag: Arc<std::sync::atomic::AtomicBool>) {
+        self.session.set_extension_user_input_pending_flag(flag);
+    }
+
+    fn take_extension_state_updates(&mut self) -> Vec<ExtensionStateSnapshot> {
+        self.session.take_extension_state_updates()
+    }
+
+    fn client_ui_state(
+        &self,
+    ) -> (
+        Vec<loom_protocol::ui_descriptors::UiDescriptor>,
+        Vec<loom_protocol::ui_descriptors::UiRenderDescriptor>,
+    ) {
+        protocol_ui_state(self.session.ui_descriptor_state())
+    }
+
+    fn take_ui_descriptor_updates(
+        &mut self,
+    ) -> Option<(
+        Vec<loom_protocol::ui_descriptors::UiDescriptor>,
+        Vec<loom_protocol::ui_descriptors::UiRenderDescriptor>,
+    )> {
+        self.session
+            .take_ui_descriptor_updates()
+            .map(protocol_ui_state)
+    }
+
+    async fn notify_settled(&mut self, reason: Option<AgentEndReason>, error: Option<LoomError>) {
+        if let Err(control) = self.session.process_extension_control_requests().await {
+            tracing::warn!(
+                error = %control,
+                "extension session control request failed before settled dispatch"
+            );
+        }
+        let trigger = self.session.extension_runtime().last_trigger();
+        let _ = self.session.dispatch_settled(&trigger, reason, error).await;
+        if let Err(control) = self.session.process_extension_control_requests().await {
+            tracing::warn!(
+                error = %control,
+                "extension session control request failed after settled dispatch"
+            );
+        }
+    }
+
+    fn steering_handle(&self) -> Box<dyn SteerSink> {
+        Box::new(SessionSteerSink(self.session.steering_handle()))
+    }
+
+    fn session_info(&self) -> SessionInfo {
+        let mut info = SessionInfo::default();
+        info.model = Some(self.session.model().to_string());
+        info.permission_mode = Some(self.session.permission_mode().as_str().to_string());
+        info.thinking_level = self.session.thinking_level().map(str::to_string);
+        info.plan = Some(SessionPlanState {
+            active: self.session.is_plan_mode(),
+            contents: self.session.plan_contents(),
+        });
+        info
+    }
+
+    fn context_window(&self) -> Option<u64> {
+        Some(self.session.model_info().effective.context_window as u64)
+    }
+
+    fn context_usage(&self) -> Option<ContextUsage> {
+        let usage = self.session.context_usage().ok()??;
+        Some(ContextUsage {
+            prompt_tokens: usage.prompt_tokens,
+            context_window: usage.context_window,
+        })
+    }
+
+    async fn set_thinking_level(&mut self, level: &str) -> Result<(), LoomError> {
+        self.session.set_thinking_level(level)
+    }
+
+    fn approval_recorder(&self) -> Option<Arc<dyn ApprovalRecorder>> {
+        self.approval_recorder.clone()
+    }
+
+    async fn run_turn(
+        &mut self,
+        input: AgentInput,
+        cancel: CancellationToken,
+        on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+    ) -> Result<AgentEndReason, LoomError> {
+        let mut forward = |event: &AgentEvent| on_event(event);
+        self.session.run_turn(input, cancel, &mut forward).await
+    }
+
+    fn reload_extensions(&mut self) -> bool {
+        self.session.reload_extensions()
+    }
+
+    async fn compact(&mut self) -> Result<bool, LoomError> {
+        self.session
+            .compact(true)
+            .await
+            .map(|entry| entry.is_some())
+    }
+
+    fn usage_summary(&self) -> Option<SessionUsageSummary> {
+        let totals = self.session.usage_totals().ok()?;
+        let mut summary = SessionUsageSummary {
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+            cost_usd: None,
+        };
+        for model in totals {
+            summary.input_tokens = summary.input_tokens.saturating_add(model.input_tokens);
+            summary.output_tokens = summary.output_tokens.saturating_add(model.output_tokens);
+            summary.cache_read_input_tokens = summary
+                .cache_read_input_tokens
+                .saturating_add(model.cache_read_input_tokens);
+            summary.cache_creation_input_tokens = summary
+                .cache_creation_input_tokens
+                .saturating_add(model.cache_creation_input_tokens);
+        }
+        Some(summary)
+    }
+
+    fn models(&self) -> Vec<ModelSummary> {
+        model_list_summaries(self.session.model_catalog())
+    }
+
+    async fn set_model(&mut self, model: &str) -> Result<(), LoomError> {
+        if self.session.model_info_for(model).is_none() {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!("unknown model: {model}"),
+            ));
+        }
+        self.session.switch_model(model)
+    }
+
+    async fn set_permission_mode(&mut self, mode: &str) -> Result<(), LoomError> {
+        if !PermissionMode::BUILTIN_MODES.contains(&mode) {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!("unknown permission mode: {mode}"),
+            ));
+        }
+        self.session.set_permission_mode(PermissionMode::new(mode))
+    }
+
+    async fn fork(&mut self, from_entry_id: Option<String>) -> Result<(), LoomError> {
+        let entry_id = match from_entry_id {
+            Some(entry_id) => entry_id,
+            None => self
+                .session
+                .load_session()?
+                .leaf
+                .ok_or_else(|| LoomError::session("session has no leaf to fork"))?,
+        };
+        self.session.fork(&entry_id).await?;
+        Ok(())
+    }
+
+    async fn switch_leaf(
+        &mut self,
+        entry_id: &str,
+        summarize: bool,
+    ) -> Result<Option<String>, LoomError> {
+        self.session.switch_leaf(entry_id, summarize).await
+    }
+
+    async fn list_commands(&mut self, _session_id: &str) -> Result<Vec<CommandInfo>, LoomError> {
+        Ok(self.session.protocol_command_infos())
+    }
+
+    async fn run_command(
+        &mut self,
+        _session_id: &str,
+        name: &str,
+        arguments: &str,
+    ) -> Result<String, LoomError> {
+        self.session.run_command(name, arguments).await
+    }
+
+    async fn list_extensions(
+        &mut self,
+        _session_id: &str,
+    ) -> Result<(u64, Vec<ExtensionInfo>), LoomError> {
+        Ok(self.session.extension_infos())
+    }
+
+    async fn plan(&mut self, active: Option<bool>) -> Result<PlanState, LoomError> {
+        if let Some(active) = active {
+            self.session.set_plan_mode(active)?;
+        }
+        Ok(PlanState {
+            active: self.session.is_plan_mode(),
+            contents: self.session.plan_contents(),
+        })
+    }
+}
+
+/// Builds the backend factory used by `serve`: creates new sessions or
+/// resumes persisted ones using explicit paths, config, options, hooks, and an
+/// optional provider override.
+pub fn app_server_factory(
+    paths: SessionPaths,
+    config: RuntimeConfig,
+    options: SessionOptions,
+    hooks: RuntimeHooks,
+    provider_override: Option<Arc<dyn ModelProvider>>,
+) -> BackendFactory {
+    app_server_factory_with_default_model(paths, config, options, hooks, provider_override, "")
+}
+
+/// Backend factory variant with an explicit fallback model id used when
+/// neither the request nor the config selects a model.
+pub fn app_server_factory_with_default_model(
+    paths: SessionPaths,
+    config: RuntimeConfig,
+    options: SessionOptions,
+    hooks: RuntimeHooks,
+    provider_override: Option<Arc<dyn ModelProvider>>,
+    default_model: &'static str,
+) -> BackendFactory {
+    Arc::new(move |request: BackendRequest| {
+        let mut session_config = config.clone();
+        let services = SessionServices::new(paths.clone(), options.clone());
+        let catalog =
+            try_build_catalog_with_base(&session_config, services.base_model_catalog().clone())?;
+        let env_store = services.api_key_store();
+        let env_keys = hooks
+            .env_keys
+            .clone()
+            .unwrap_or_else(|| EnvKeys::new("", "", ""));
+        let env = |key: &str| {
+            if key.is_empty() {
+                None
+            } else {
+                env_store.get(key)
+            }
+        };
+        if request.model.is_none()
+            && let Some(session_id) = request.session_id.as_deref()
+            && let Ok(existing) = services.session_store().load(session_id)
+        {
+            apply_persisted_model(&mut session_config, &catalog, &existing);
+        }
+        let resolved = resolve_requested_model(
+            &mut session_config,
+            &catalog,
+            &env_keys,
+            default_model,
+            request.model.as_deref(),
+            &env,
+        )?;
+        let session = match request.session_id {
+            Some(session_id) => RuntimeSession::resume(
+                paths.clone(),
+                session_config,
+                resolved,
+                session_id,
+                provider_override.clone(),
+                options.clone(),
+                hooks.clone(),
+            ),
+            None => RuntimeSession::new(
+                paths.clone(),
+                session_config,
+                resolved,
+                provider_override.clone(),
+                options.clone(),
+                hooks.clone(),
+            ),
+        }
+        .map_err(map_missing_session)?;
+        Ok(Box::new(RuntimeSessionBackend::new(session)))
+    })
+}
+
+fn map_missing_session(error: LoomError) -> LoomError {
+    if error.kind == ErrorKind::Session && error.message.starts_with("session not found") {
+        LoomError::new(ErrorKind::NotFound, error.message)
+    } else {
+        error
+    }
+}
+
+/// Map a recorded persisted `ModelChange` onto a resumed config so callers
+/// that do not request an explicit model continue with the last active model.
+pub fn apply_persisted_model(
+    config: &mut RuntimeConfig,
+    catalog: &ModelCatalog,
+    session: &loom_session::Session,
+) -> bool {
+    let Some((model, provider)) = session.current_path().ok().and_then(|path| {
+        path.iter().rev().find_map(|entry| match &entry.kind {
+            loom_session::EntryKind::ModelChange { model, provider } => {
+                Some((model.clone(), provider.clone()))
+            }
+            _ => None,
+        })
+    }) else {
+        return false;
+    };
+    if catalog.get(&model).is_some() {
+        config.model = Some(model);
+        config.provider = provider;
+        true
+    } else {
+        false
+    }
+}

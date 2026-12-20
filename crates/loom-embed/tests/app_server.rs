@@ -7,7 +7,7 @@ use loom_app_client::{
 };
 use loom_core::{AgentEndReason, AgentEvent, ContentBlock, LoomError, Message, ModelEvent, Role};
 use loom_embed::{
-    BlobStore, Config, EmbeddingBuilder, ModelCapabilities, ModelCatalog, ModelInfo,
+    BlobStore, EmbeddingBuilder, ModelCapabilities, ModelCatalog, ModelInfo, RuntimeConfig,
     SessionEventSink, WorkspaceInfo,
 };
 use loom_providers::Modality;
@@ -96,11 +96,11 @@ fn catalog_with(model: &str) -> ModelCatalog {
     catalog
 }
 
-fn config_for(model: &str) -> Config {
-    Config {
+fn config_for(model: &str) -> RuntimeConfig {
+    RuntimeConfig {
         model: Some(model.to_string()),
         provider: Some("openai".to_string()),
-        ..Config::default()
+        ..RuntimeConfig::default()
     }
 }
 
