@@ -3,13 +3,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use loom_core::{AgentInput, CancellationToken, ErrorKind};
-use loom_ext::{
+use crate::{
     BackgroundWorkSummary, Generation, InputDelivery, RuntimeInputRequest, RuntimeInputSink,
     SessionControlSink,
 };
+use loom_core::{AgentInput, CancellationToken, ErrorKind};
 
-use crate::extension_runtime::SessionControlRequest;
+use crate::extension_session::SessionControlRequest;
 
 use super::default_fixture;
 

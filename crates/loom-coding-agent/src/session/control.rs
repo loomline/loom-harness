@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use loom_core::{CancellationToken, ErrorKind, LoomError};
 use loom_ext::SessionMutation;
+use loom_ext::extension_session::SessionControlRequest;
 
-use crate::extension_runtime::SessionControlRequest;
 use crate::permission::PlanModeState;
 
 use super::CodingSession;
@@ -98,13 +98,10 @@ impl CodingSession {
     /// Invalidate generation-bound ephemeral state and toast extensions that
     /// the active session identity changed so durable state can be rehydrated.
     pub(super) fn reset_session_extension_state(&self) {
-        #[cfg(feature = "scripting")]
         if let Some(host) = self.extensions.as_ref() {
             host.clear_ephemeral();
-            let _ = host.session_start(loom_script::SessionStartReason::Switch);
+            let _ = host.session_start(loom_ext::SessionStartReason::Switch);
         }
-        #[cfg(not(feature = "scripting"))]
-        let _ = self;
     }
 
     /// Drain queued extension session-control requests and apply them in order.

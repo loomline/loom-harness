@@ -24,7 +24,6 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::builtins::BuiltinSet;
 use crate::config::{self, Config, ResolvedModel};
 use crate::cost::{CostReport, cost_report_for};
-use crate::extension_runtime::ExtensionRuntime;
 use crate::extension_ui::{ExtensionUiSlot, extension_ui_slot};
 use crate::extensions::extension_only_hooks;
 use crate::extensions::{
@@ -42,13 +41,15 @@ use crate::subagent::{
     ADVISORY_WAKE_TURN_LIMIT, SubagentContext, SubagentHost, SubagentNotifications,
 };
 use builtins::construct_builtins;
+use loom_ext::extension_session::ExtensionRuntime;
 
 pub use crate::compaction::{ProviderSummarizer, render_transcript};
 pub use crate::prompt::{build_system_prompt, build_system_prompt_sections};
 
 pub use crate::session_build::{SESSIONS_SUBDIR, SteerHandle, config_dir, sessions_dir};
 pub use services::{
-    Clock, SessionEventSink, SessionOptions, SessionServices, SystemClock, session_services,
+    Clock, ExtensionHostOption, SessionEventSink, SessionOptions, SessionServices, SystemClock,
+    session_services,
 };
 
 mod builtins;
@@ -92,9 +93,7 @@ pub struct CodingSession {
     builtins: BuiltinSet,
     mcp: Arc<AsyncMutex<McpManager>>,
     mcp_dirty: Arc<AtomicBool>,
-    #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
     extensions: Extensions,
-    #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
     extension_generation_reported: u64,
     package_dirs: Vec<PathBuf>,
     package_subagents: Vec<SubagentDefinition>,
@@ -439,16 +438,15 @@ impl CodingSession {
     /// runtime errors, and resource load errors not yet reported.
     pub fn take_extension_errors(&mut self) -> Vec<String> {
         let mut errors = Vec::new();
-        #[cfg(feature = "scripting")]
         if let Some(host) = self.extensions.clone() {
-            let set = host.current();
-            if set.generation() != self.extension_generation_reported {
-                for error in set.load_errors() {
+            let generation = host.generation();
+            if generation != self.extension_generation_reported {
+                for error in host.load_errors() {
                     errors.push(error.to_string());
                 }
-                self.extension_generation_reported = set.generation();
+                self.extension_generation_reported = generation;
             }
-            for error in set.take_runtime_errors() {
+            for error in host.take_runtime_errors() {
                 errors.push(error.to_string());
             }
         }

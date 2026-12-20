@@ -2,54 +2,61 @@
 //! queueing, auxiliary model jobs, and execution scope helpers.
 
 mod control;
+mod entries;
 mod extension_jobs;
 mod guard;
 mod nested;
+mod settings;
 mod sinks;
 #[cfg(test)]
 mod tests;
 mod ui_descriptors;
 
-pub(crate) use control::SessionControlRequest;
-pub(crate) use guard::{TurnActiveGuard, spawn_detached};
-pub(crate) use nested::NestedAgentSlot;
-#[cfg(feature = "scripting")]
+pub use control::SessionControlRequest;
+pub use entries::SessionEntrySink;
+pub use extension_jobs::{JOB_RECORD_KIND, JOB_RECORD_NAMESPACE, ModelRuntimeContext};
+pub use guard::{TurnActiveGuard, spawn_detached};
+pub use nested::NestedAgentSlot;
 use nested::NestedToolSink;
+pub use settings::{
+    DEFAULT_MAX_CONSECUTIVE_TURNS, DEFAULT_MAX_PENDING_INPUTS, DEFAULT_MODEL_JOB_TIMEOUT_MS,
+    ExtensionRuntimeSettings,
+};
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
-use loom_app_server::WakeInput;
+use crate::{
+    BackgroundWorkSummary, ExecutionScope, Generation, InputDelivery, InputOutcome, InputRefusal,
+    InputVisibility, JobInfo, ModelCompleteRequest, RuntimeInputRequest,
+};
 use loom_core::{
     Agent, AgentInput, CancellationToken, ContentBlock, ContextTrust, ErrorKind, LoomError,
     Message, MessageProvenance, NestedToolCallRecord, NestedToolTracker, Role,
 };
-use loom_ext::{
-    BackgroundWorkSummary, ExecutionScope, Generation, InputDelivery, InputOutcome, InputRefusal,
-    InputVisibility, JobInfo, ModelCompleteRequest, RuntimeInputRequest,
-};
-use loom_protocol::ExtensionStateSnapshot as ProtocolStateSnapshot;
-#[cfg(any(feature = "scripting", test))]
 use loom_session::ExtensionStateLevel as SessionLevel;
-use loom_session::{EntryKind, SessionStore};
+use loom_session::{EntryKind, ExtensionStateSnapshot, SessionStore};
 use serde_json::Value;
 
-use crate::config::ExtensionRuntimeSettings;
+type EventEmitter = Arc<dyn Fn(crate::ExtensionEvent) + Send + Sync>;
 
-pub(crate) use extension_jobs::ModelRuntimeContext;
-
-type EventEmitter = Arc<dyn Fn(loom_ext::ExtensionEvent) + Send + Sync>;
-
-/// One appended extension state entry awaiting protocol delivery.
+/// One appended extension state entry awaiting host delivery.
 #[derive(Debug, Clone)]
-pub(crate) struct StateUpdate {
-    pub snapshot: ProtocolStateSnapshot,
+pub struct StateUpdate {
+    pub snapshot: ExtensionStateSnapshot,
+}
+
+/// One queued extension wake input taken from the runtime queue.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExtensionWakeInput {
+    pub input: AgentInput,
+    pub queue_only: bool,
 }
 
 /// Receipt for an admitted or refused input request on one branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Receipt {
+pub struct Receipt {
     pub outcome: InputOutcome,
     pub reason: Option<InputRefusal>,
     pub branch_leaf: Option<String>,
@@ -57,7 +64,7 @@ pub(crate) struct Receipt {
 
 /// Stable admission result returned to the caller/emitter.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct AdmissionResult {
+pub struct AdmissionResult {
     pub outcome: InputOutcome,
     pub reason: Option<InputRefusal>,
     pub wake: bool,
@@ -130,7 +137,7 @@ struct RuntimeInner {
     session_id: Arc<Mutex<String>>,
     settings: ExtensionRuntimeSettings,
     configs: RwLock<std::collections::BTreeMap<String, Value>>,
-    snapshot: RwLock<Option<Arc<loom_ext::ExtensionSnapshot>>>,
+    snapshot: RwLock<Option<Arc<crate::ExtensionSnapshot>>>,
     waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     emitter: Mutex<Option<EventEmitter>>,
     state: Mutex<RuntimeState>,
@@ -142,6 +149,7 @@ struct RuntimeInner {
     shared_user_pending: Mutex<Option<Arc<AtomicBool>>>,
     steer_target: Mutex<Option<SteerTarget>>,
     model_context: RwLock<Option<ModelRuntimeContext>>,
+    usage_observer: RwLock<Option<Arc<dyn Fn(&loom_core::Usage) + Send + Sync>>>,
     background_source: RwLock<Option<Arc<dyn Fn() -> BackgroundWorkSummary + Send + Sync>>>,
     root_scope: RwLock<Option<ExecutionScope>>,
     jobs: Mutex<HashMap<String, extension_jobs::JobEntry>>,
@@ -160,7 +168,7 @@ struct RuntimeInner {
 
 /// Cloneable handle to the session's extension runtime.
 #[derive(Clone)]
-pub(crate) struct ExtensionRuntime {
+pub struct ExtensionRuntime {
     inner: Arc<RuntimeInner>,
 }
 
@@ -176,7 +184,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-pub(crate) fn input_is_empty(input: &AgentInput) -> bool {
+pub fn input_is_empty(input: &AgentInput) -> bool {
     input.content.is_empty()
         || input.content.iter().all(|block| match block {
             ContentBlock::Text { text } => text.trim().is_empty(),
@@ -191,61 +199,36 @@ fn to_session_visibility(visibility: InputVisibility) -> loom_session::Extension
     }
 }
 
-#[cfg(any(feature = "scripting", test))]
-pub(crate) fn to_session_status(
-    status: Option<loom_ext::ExtensionStateStatus>,
+pub fn to_session_status(
+    status: Option<crate::ExtensionStateStatus>,
 ) -> Option<loom_session::ExtensionStateStatus> {
     status.map(|status| loom_session::ExtensionStateStatus {
         text: status.text,
         level: match status.level {
-            loom_ext::ExtensionStateLevel::Info => SessionLevel::Info,
-            loom_ext::ExtensionStateLevel::Warning => SessionLevel::Warning,
-            loom_ext::ExtensionStateLevel::Error => SessionLevel::Error,
-            loom_ext::ExtensionStateLevel::Success => SessionLevel::Success,
+            crate::ExtensionStateLevel::Info => SessionLevel::Info,
+            crate::ExtensionStateLevel::Warning => SessionLevel::Warning,
+            crate::ExtensionStateLevel::Error => SessionLevel::Error,
+            crate::ExtensionStateLevel::Success => SessionLevel::Success,
         },
     })
 }
 
-#[cfg(any(feature = "scripting", test))]
-pub(crate) fn to_extension_status(
+pub fn to_extension_status(
     status: Option<loom_session::ExtensionStateStatus>,
-) -> Option<loom_ext::ExtensionStateStatus> {
-    status.map(|status| loom_ext::ExtensionStateStatus {
+) -> Option<crate::ExtensionStateStatus> {
+    status.map(|status| crate::ExtensionStateStatus {
         text: status.text,
         level: match status.level {
-            SessionLevel::Info => loom_ext::ExtensionStateLevel::Info,
-            SessionLevel::Warning => loom_ext::ExtensionStateLevel::Warning,
-            SessionLevel::Error => loom_ext::ExtensionStateLevel::Error,
-            SessionLevel::Success => loom_ext::ExtensionStateLevel::Success,
+            SessionLevel::Info => crate::ExtensionStateLevel::Info,
+            SessionLevel::Warning => crate::ExtensionStateLevel::Warning,
+            SessionLevel::Error => crate::ExtensionStateLevel::Error,
+            SessionLevel::Success => crate::ExtensionStateLevel::Success,
         },
     })
-}
-
-#[cfg(any(feature = "scripting", test))]
-pub(crate) fn to_protocol_snapshot(
-    snapshot: loom_session::ExtensionStateSnapshot,
-) -> ProtocolStateSnapshot {
-    ProtocolStateSnapshot {
-        extension: snapshot.extension,
-        key: snapshot.key,
-        revision: snapshot.revision,
-        value: snapshot.value,
-        status: snapshot
-            .status
-            .map(|status| loom_protocol::ExtensionStateStatus {
-                text: status.text,
-                level: match status.level {
-                    SessionLevel::Info => loom_protocol::ExtensionStateLevel::Info,
-                    SessionLevel::Warning => loom_protocol::ExtensionStateLevel::Warning,
-                    SessionLevel::Error => loom_protocol::ExtensionStateLevel::Error,
-                    SessionLevel::Success => loom_protocol::ExtensionStateLevel::Success,
-                },
-            }),
-    }
 }
 
 impl ExtensionRuntime {
-    pub(crate) fn new(
+    pub fn new(
         store: Arc<dyn SessionStore>,
         session_id: Arc<Mutex<String>>,
         settings: ExtensionRuntimeSettings,
@@ -268,6 +251,7 @@ impl ExtensionRuntime {
                 shared_user_pending: Mutex::new(None),
                 steer_target: Mutex::new(None),
                 model_context: RwLock::new(None),
+                usage_observer: RwLock::new(None),
                 background_source: RwLock::new(None),
                 root_scope: RwLock::new(None),
                 jobs: Mutex::new(HashMap::new()),
@@ -285,12 +269,12 @@ impl ExtensionRuntime {
         runtime
     }
 
-    pub(crate) fn session_id(&self) -> String {
+    pub fn session_id(&self) -> String {
         lock(&self.inner.session_id).clone()
     }
 
     /// Spawn detached host work on the captured host runtime when available.
-    pub(crate) fn spawn<F>(&self, future: F)
+    pub fn spawn<F>(&self, future: F)
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
@@ -301,11 +285,11 @@ impl ExtensionRuntime {
         }
     }
 
-    pub(crate) fn local_user_pending_flag(&self) -> Arc<AtomicBool> {
+    pub fn local_user_pending_flag(&self) -> Arc<AtomicBool> {
         self.inner.local_user_pending.clone()
     }
 
-    pub(crate) fn set_configs(&self, configs: std::collections::BTreeMap<String, Value>) {
+    pub fn set_configs(&self, configs: std::collections::BTreeMap<String, Value>) {
         *self
             .inner
             .configs
@@ -313,8 +297,7 @@ impl ExtensionRuntime {
             .unwrap_or_else(|e| e.into_inner()) = configs;
     }
 
-    #[cfg(any(feature = "scripting", test))]
-    pub(crate) fn set_snapshot(&self, snapshot: Option<Arc<loom_ext::ExtensionSnapshot>>) {
+    pub fn set_snapshot(&self, snapshot: Option<Arc<crate::ExtensionSnapshot>>) {
         *self
             .inner
             .snapshot
@@ -322,7 +305,7 @@ impl ExtensionRuntime {
             .unwrap_or_else(|e| e.into_inner()) = snapshot;
     }
 
-    pub(crate) fn snapshot(&self) -> Option<Arc<loom_ext::ExtensionSnapshot>> {
+    pub fn snapshot(&self) -> Option<Arc<crate::ExtensionSnapshot>> {
         self.inner
             .snapshot
             .read()
@@ -330,19 +313,18 @@ impl ExtensionRuntime {
             .clone()
     }
 
-    pub(crate) fn set_waker(&self, waker: Option<Arc<dyn Fn() + Send + Sync>>) {
+    pub fn set_waker(&self, waker: Option<Arc<dyn Fn() + Send + Sync>>) {
         *lock(&self.inner.waker) = waker;
     }
 
-    #[cfg(any(feature = "scripting", test))]
-    pub(crate) fn set_event_emitter(
+    pub fn set_event_emitter(
         &self,
-        emitter: Option<Arc<dyn Fn(loom_ext::ExtensionEvent) + Send + Sync>>,
+        emitter: Option<Arc<dyn Fn(crate::ExtensionEvent) + Send + Sync>>,
     ) {
         *lock(&self.inner.emitter) = emitter;
     }
 
-    pub(crate) fn emit(&self, event: loom_ext::ExtensionEvent) {
+    pub fn emit(&self, event: crate::ExtensionEvent) {
         let emitter = lock(&self.inner.emitter).clone();
         if let Some(emitter) = emitter {
             emitter(event);
@@ -356,26 +338,25 @@ impl ExtensionRuntime {
         }
     }
 
-    #[cfg(any(feature = "scripting", test))]
-    pub(crate) fn wake(&self) {
+    pub fn wake(&self) {
         self.notify_waker();
     }
 
-    pub(crate) fn set_shared_user_input_pending_flag(&self, flag: Arc<AtomicBool>) {
+    pub fn set_shared_user_input_pending_flag(&self, flag: Arc<AtomicBool>) {
         *lock(&self.inner.shared_user_pending) = Some(flag.clone());
         self.set_user_pending_flag(self.local_user_pending() || flag.load(Ordering::SeqCst));
     }
 
-    pub(crate) fn set_user_pending_flag(&self, _pending: bool) {
+    pub fn set_user_pending_flag(&self, _pending: bool) {
         // The user-input pending flag itself is owned by the caller; this
         // method exists for symmetry when a host needs to force a refresh.
     }
 
-    pub(crate) fn local_user_pending(&self) -> bool {
+    pub fn local_user_pending(&self) -> bool {
         self.inner.local_user_pending.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn user_input_pending(&self) -> bool {
+    pub fn user_input_pending(&self) -> bool {
         if self.inner.local_user_pending.load(Ordering::SeqCst) {
             return true;
         }
@@ -384,50 +365,46 @@ impl ExtensionRuntime {
             .is_some_and(|flag| flag.load(Ordering::SeqCst))
     }
 
-    pub(crate) fn mark_local_user_pending(&self, pending: bool) {
+    pub fn mark_local_user_pending(&self, pending: bool) {
         self.inner
             .local_user_pending
             .store(pending, Ordering::SeqCst);
     }
 
-    pub(crate) fn clear_local_user_pending_if_drained(
-        &self,
-        pending: &Arc<Mutex<Vec<AgentInput>>>,
-    ) {
+    pub fn clear_local_user_pending_if_drained(&self, pending: &Arc<Mutex<Vec<AgentInput>>>) {
         let empty = lock(pending).is_empty();
         if empty {
             self.inner.local_user_pending.store(false, Ordering::SeqCst);
         }
     }
 
-    pub(crate) fn set_steer_target(&self, agent: Agent) {
+    pub fn set_steer_target(&self, agent: Agent) {
         *lock(&self.inner.steer_target) = Some(SteerTarget { agent });
     }
 
     /// Install the agent that executes nested extension tool calls. Child
     /// runs use dedicated slots obtained from [`ExtensionRuntime::nested_sink_for_slot`].
-    pub(crate) fn set_nested_agent(&self, agent: Agent) {
+    pub fn set_nested_agent(&self, agent: Agent) {
         *lock(&self.inner.nested_agent) = Some(agent);
     }
 
-    pub(crate) fn nested_agent_slot(&self) -> NestedAgentSlot {
+    pub fn nested_agent_slot(&self) -> NestedAgentSlot {
         Arc::clone(&self.inner.nested_agent)
     }
 
-    #[cfg(feature = "scripting")]
-    pub(crate) fn nested_sink_for_slot(
+    pub fn nested_sink_for_slot(
         &self,
         slot: NestedAgentSlot,
-    ) -> Arc<dyn loom_ext::NestedToolExecutor> {
+    ) -> Arc<dyn crate::NestedToolExecutor> {
         Arc::new(NestedToolSink::new(self.clone(), slot))
     }
 
     /// Bounded history of nested tool calls executed by this runtime.
-    pub(crate) fn nested_tool_records(&self) -> Vec<NestedToolCallRecord> {
+    pub fn nested_tool_records(&self) -> Vec<NestedToolCallRecord> {
         lock(&self.inner.nested_tracker).records()
     }
 
-    pub(crate) fn set_model_context(&self, context: Option<ModelRuntimeContext>) {
+    pub fn set_model_context(&self, context: Option<ModelRuntimeContext>) {
         *self
             .inner
             .model_context
@@ -435,7 +412,31 @@ impl ExtensionRuntime {
             .unwrap_or_else(|e| e.into_inner()) = context;
     }
 
-    pub(crate) fn set_background_source(
+    /// Install an observer notified after an auxiliary job records usage.
+    pub fn set_usage_observer(
+        &self,
+        observer: Option<Arc<dyn Fn(&loom_core::Usage) + Send + Sync>>,
+    ) {
+        *self
+            .inner
+            .usage_observer
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = observer;
+    }
+
+    pub fn record_usage_observer(&self, usage: &loom_core::Usage) {
+        let observer = self
+            .inner
+            .usage_observer
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(observer) = observer {
+            observer(usage);
+        }
+    }
+
+    pub fn set_background_source(
         &self,
         source: Option<Arc<dyn Fn() -> BackgroundWorkSummary + Send + Sync>>,
     ) {
@@ -446,7 +447,7 @@ impl ExtensionRuntime {
             .unwrap_or_else(|e| e.into_inner()) = source;
     }
 
-    pub(crate) fn external_background_summary(&self) -> BackgroundWorkSummary {
+    pub fn external_background_summary(&self) -> BackgroundWorkSummary {
         let source = self
             .inner
             .background_source
@@ -456,7 +457,7 @@ impl ExtensionRuntime {
         source.map(|source| source()).unwrap_or_default()
     }
 
-    pub(crate) fn set_root_scope(&self, scope: Option<ExecutionScope>) {
+    pub fn set_root_scope(&self, scope: Option<ExecutionScope>) {
         *self
             .inner
             .root_scope
@@ -464,8 +465,7 @@ impl ExtensionRuntime {
             .unwrap_or_else(|e| e.into_inner()) = scope;
     }
 
-    #[cfg(feature = "scripting")]
-    pub(crate) fn root_scope(&self) -> Option<ExecutionScope> {
+    pub fn root_scope(&self) -> Option<ExecutionScope> {
         self.inner
             .root_scope
             .read()
@@ -473,30 +473,30 @@ impl ExtensionRuntime {
             .clone()
     }
 
-    pub(crate) fn set_plan_mode(&self, active: bool) {
+    pub fn set_plan_mode(&self, active: bool) {
         lock(&self.inner.state).plan_mode = active;
     }
 
-    pub(crate) fn set_last_trigger(&self, trigger: impl Into<String>) {
+    pub fn set_last_trigger(&self, trigger: impl Into<String>) {
         lock(&self.inner.state).last_trigger = trigger.into();
     }
 
-    pub(crate) fn last_trigger(&self) -> String {
+    pub fn last_trigger(&self) -> String {
         lock(&self.inner.state).last_trigger.clone()
     }
 
-    pub(crate) fn begin_turn(&self) {
+    pub fn begin_turn(&self) {
         self.clear_ephemeral_ui_descriptors();
         let mut state = lock(&self.inner.state);
         state.turn_active = true;
         state.steerable = false;
     }
 
-    pub(crate) fn set_steerable(&self, steerable: bool) {
+    pub fn set_steerable(&self, steerable: bool) {
         lock(&self.inner.state).steerable = steerable;
     }
 
-    pub(crate) fn finish_turn(&self, interrupted: bool) {
+    pub fn finish_turn(&self, interrupted: bool) {
         let _ = lock(&self.inner.active_cancel).take();
         let mut state = lock(&self.inner.state);
         state.turn_active = false;
@@ -514,13 +514,13 @@ impl ExtensionRuntime {
         self.inner.local_user_pending.store(false, Ordering::SeqCst);
     }
 
-    pub(crate) fn begin_turn_guard(&self, cancel: CancellationToken) -> TurnActiveGuard {
+    pub fn begin_turn_guard(&self, cancel: CancellationToken) -> TurnActiveGuard {
         self.begin_turn();
         self.set_active_cancel(Some(cancel.clone()));
         TurnActiveGuard::new(self.clone(), cancel)
     }
 
-    pub(crate) fn note_user_prompt(&self) {
+    pub fn note_user_prompt(&self) {
         let mut state = lock(&self.inner.state);
         state.interrupted = false;
         state.consecutive_extension_turns = 0;
@@ -530,7 +530,7 @@ impl ExtensionRuntime {
 
     /// Clear per-session admission, wake, and job state after switching to a
     /// fresh session identity.
-    pub(crate) fn reset_for_session(&self) {
+    pub fn reset_for_session(&self) {
         extension_jobs::cancel_all(self);
         let mut state = lock(&self.inner.state);
         state.receipts.clear();
@@ -551,20 +551,19 @@ impl ExtensionRuntime {
         let _ = extension_jobs::recover_abandoned(self);
     }
 
-    pub(crate) fn set_shutdown(&self) {
+    pub fn set_shutdown(&self) {
         self.inner.shutdown.store(true, Ordering::SeqCst);
     }
 
-    pub(crate) fn is_shutdown(&self) -> bool {
+    pub fn is_shutdown(&self) -> bool {
         self.inner.shutdown.load(Ordering::SeqCst)
     }
 
-    #[cfg(any(feature = "scripting", test))]
-    pub(crate) fn push_state_update(&self, snapshot: ProtocolStateSnapshot) {
+    pub fn push_state_update(&self, snapshot: ExtensionStateSnapshot) {
         lock(&self.inner.state_updates).push(StateUpdate { snapshot });
     }
 
-    pub(crate) fn take_state_updates(&self) -> Vec<ProtocolStateSnapshot> {
+    pub fn take_state_updates(&self) -> Vec<ExtensionStateSnapshot> {
         let drained: Vec<StateUpdate> = {
             let mut queue = lock(&self.inner.state_updates);
             queue.drain(..).collect()
@@ -572,7 +571,7 @@ impl ExtensionRuntime {
         drained.into_iter().map(|update| update.snapshot).collect()
     }
 
-    pub(crate) fn allocate_request_id(&self) -> String {
+    pub fn allocate_request_id(&self) -> String {
         format!(
             "req-{}",
             self.inner.next_request_id.fetch_add(1, Ordering::SeqCst) + 1
@@ -919,7 +918,7 @@ impl ExtensionRuntime {
         Some((entry.id, message, request.input.to_user_message()))
     }
 
-    pub(crate) fn admit_request(
+    pub fn admit_request(
         &self,
         extension_id: &str,
         generation: Generation,
@@ -932,14 +931,14 @@ impl ExtensionRuntime {
         result
     }
 
-    pub(crate) fn flush_inner(&self) {
+    pub fn flush_inner(&self) {
         let pending: Vec<PendingRequest> = {
             let mut queue = lock(&self.inner.pending_requests);
             queue.drain(..).collect()
         };
         for pending in pending {
             let result = self.admit(&pending.extension_id, pending.generation, pending.request);
-            self.emit(loom_ext::ExtensionEvent::ExtensionInputResult {
+            self.emit(crate::ExtensionEvent::ExtensionInputResult {
                 request_id: pending.request_id,
                 outcome: result.outcome,
                 reason: result.reason,
@@ -950,7 +949,7 @@ impl ExtensionRuntime {
         }
     }
 
-    pub(crate) fn take_wake_inputs(&self) -> Vec<WakeInput> {
+    pub fn take_wake_inputs(&self) -> Vec<ExtensionWakeInput> {
         let entries: Vec<ExtensionWakeEntry> = {
             let mut state = lock(&self.inner.state);
             let entries: Vec<_> = state.wake_queue.drain(..).collect();
@@ -964,24 +963,20 @@ impl ExtensionRuntime {
         };
         entries
             .into_iter()
-            .map(|entry| {
-                let wake = WakeInput::entry_backed(entry.input);
-                if entry.queue_only {
-                    wake.queue_only()
-                } else {
-                    wake
-                }
+            .map(|entry| ExtensionWakeInput {
+                input: entry.input,
+                queue_only: entry.queue_only,
             })
             .collect()
     }
 
-    pub(crate) fn queued_wake_count(&self) -> usize {
+    pub fn queued_wake_count(&self) -> usize {
         lock(&self.inner.state).wake_queue.len()
     }
 
     /// Match a wake turn input against the extension wake entries taken from
     /// the queue and return the trigger stamped when it was admitted.
-    pub(crate) fn match_wake_trigger(&self, input: &AgentInput) -> Option<String> {
+    pub fn match_wake_trigger(&self, input: &AgentInput) -> Option<String> {
         let mut state = lock(&self.inner.state);
         let position = state
             .taken_wakes
@@ -992,7 +987,7 @@ impl ExtensionRuntime {
 
     /// Consume a user message produced by a steered extension input so the
     /// turn loop does not append a duplicate `Message` entry.
-    pub(crate) fn consume_steered_message(&self, message: &Message) -> bool {
+    pub fn consume_steered_message(&self, message: &Message) -> bool {
         if message.role != Role::User {
             return false;
         }
@@ -1014,7 +1009,7 @@ impl ExtensionRuntime {
         false
     }
 
-    pub(crate) fn submit_model_complete(
+    pub fn submit_model_complete(
         &self,
         extension_id: &str,
         generation: Generation,
@@ -1023,7 +1018,7 @@ impl ExtensionRuntime {
         extension_jobs::submit(self, extension_id, generation, request)
     }
 
-    pub(crate) fn cancel_job(
+    pub fn cancel_job(
         &self,
         extension_id: &str,
         generation: Generation,
@@ -1032,11 +1027,11 @@ impl ExtensionRuntime {
         extension_jobs::cancel(self, extension_id, generation, job_id)
     }
 
-    pub(crate) fn cancel_all_jobs(&self) {
+    pub fn cancel_all_jobs(&self) {
         extension_jobs::cancel_all(self);
     }
 
-    pub(crate) fn job_status(
+    pub fn job_status(
         &self,
         extension_id: &str,
         generation: Generation,
@@ -1045,7 +1040,7 @@ impl ExtensionRuntime {
         extension_jobs::status(self, extension_id, generation, job_id)
     }
 
-    pub(crate) fn list_jobs(
+    pub fn list_jobs(
         &self,
         extension_id: &str,
         generation: Generation,
@@ -1053,18 +1048,15 @@ impl ExtensionRuntime {
         extension_jobs::list(self, extension_id, generation)
     }
 
-    pub(crate) fn recover_abandoned_jobs(&self) -> Result<(), LoomError> {
+    pub fn recover_abandoned_jobs(&self) -> Result<(), LoomError> {
         extension_jobs::recover_abandoned(self)
     }
 
-    pub(crate) fn active_job_count(&self) -> usize {
+    pub fn active_job_count(&self) -> usize {
         lock(&self.inner.jobs).len()
     }
 
-    pub(crate) fn verify_generation_for_job(
-        &self,
-        generation: Generation,
-    ) -> Result<(), LoomError> {
+    pub fn verify_generation_for_job(&self, generation: Generation) -> Result<(), LoomError> {
         if let Some(snapshot) = self.snapshot()
             && snapshot.generation() != generation
         {
@@ -1079,7 +1071,7 @@ impl ExtensionRuntime {
         Ok(())
     }
 
-    pub(crate) fn validate_loaded_for_job(
+    pub fn validate_loaded_for_job(
         &self,
         extension_id: &str,
         generation: Generation,

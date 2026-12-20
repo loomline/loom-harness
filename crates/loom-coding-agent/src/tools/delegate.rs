@@ -400,9 +400,7 @@ mod tests {
             extension_definitions: Vec::new(),
             model_info: None,
             builtin_tool_names: Default::default(),
-            #[cfg(feature = "scripting")]
             extension_hooks: loom_core::HookRegistry::new(),
-            #[cfg(feature = "scripting")]
             extension_set: None,
         };
         let host = SubagentHost::new(context).unwrap();
@@ -482,9 +480,7 @@ mod tests {
             extension_definitions: Vec::new(),
             model_info: None,
             builtin_tool_names: Default::default(),
-            #[cfg(feature = "scripting")]
             extension_hooks: loom_core::HookRegistry::new(),
-            #[cfg(feature = "scripting")]
             extension_set: None,
         };
         let host = SubagentHost::new(context).unwrap();

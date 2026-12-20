@@ -237,6 +237,7 @@ mod provider;
 mod reentrant;
 mod registrations;
 mod runtime;
+mod runtime_host;
 mod session_api;
 mod session_mutation;
 mod set;
@@ -259,6 +260,7 @@ pub use loom_ext::{
     SessionShutdownReason, SessionStartReason,
 };
 pub use loom_subagent::SubagentDefinition;
+pub use runtime_host::LoomScriptHostFactory;
 pub use set::{ExtensionSet, ScopedExtensionSet};
 pub use syntax::{LuaPackageValidator, validate_lua_file, validate_lua_syntax};
 

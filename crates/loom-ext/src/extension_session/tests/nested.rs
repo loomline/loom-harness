@@ -3,17 +3,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use crate::{Generation, NestedToolExecutor, NestedToolRequest};
 use async_trait::async_trait;
 use loom_core::{
     Agent, CancellationToken, ErrorKind, NestedToolStatus, Tool, ToolAnnotations, ToolContext,
     ToolExposure, ToolOrigin, ToolResult, Toolkit,
 };
-use loom_ext::{Generation, NestedToolExecutor, NestedToolRequest};
 use loom_testing::ScriptedProvider;
 use serde_json::{Value, json};
 
 use super::{TestRuntime, default_fixture};
-use crate::extension_runtime::ExtensionRuntime;
+use crate::extension_session::ExtensionRuntime;
 
 struct EchoTool;
 

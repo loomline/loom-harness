@@ -2,23 +2,23 @@
 
 use std::sync::{Arc, Mutex};
 
+use crate::{Generation, NestedToolExecutor, NestedToolRequest};
 use async_trait::async_trait;
 use loom_core::{Agent, ErrorKind, LoomError, ToolResult};
-use loom_ext::{Generation, NestedToolExecutor, NestedToolRequest};
 
 use super::{ExtensionRuntime, lock};
 
-pub(crate) type NestedAgentSlot = Arc<Mutex<Option<Agent>>>;
+pub type NestedAgentSlot = Arc<Mutex<Option<Agent>>>;
 
 /// Executes `ctx.execute_tool` requests against one agent while sharing the
 /// extension runtime's validation, tracker, and bounded record history.
-pub(crate) struct NestedToolSink {
+pub struct NestedToolSink {
     runtime: ExtensionRuntime,
     agent: Arc<Mutex<Option<Agent>>>,
 }
 
 impl NestedToolSink {
-    pub(crate) fn new(runtime: ExtensionRuntime, agent: NestedAgentSlot) -> Self {
+    pub fn new(runtime: ExtensionRuntime, agent: NestedAgentSlot) -> Self {
         Self { runtime, agent }
     }
 }

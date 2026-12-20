@@ -2,21 +2,21 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use crate::{
+    BackgroundWorkSummary, ExtensionEvent, Generation, InputDelivery, InputOutcome, InputRefusal,
+    InputVisibility, RuntimeInputRequest, RuntimeInputSink,
+};
 use futures::StreamExt;
 use loom_core::{
     Agent, AgentInput, CancellationToken, ContentBlock, ContextTrust, Message, ModelEvent, Role,
     StopReason,
 };
-use loom_ext::{
-    BackgroundWorkSummary, ExtensionEvent, Generation, InputDelivery, InputOutcome, InputRefusal,
-    InputVisibility, RuntimeInputRequest, RuntimeInputSink,
-};
 use loom_testing::ScriptedProvider;
 use serde_json::json;
 
 use super::{default_fixture, fixture, request, session_entry_kinds, user_message};
-use crate::config::ExtensionRuntimeSettings;
-use crate::extension_runtime::ExtensionRuntime;
+use crate::extension_session::ExtensionRuntime;
+use crate::extension_session::ExtensionRuntimeSettings;
 
 fn capture_events(runtime: &ExtensionRuntime) -> Arc<std::sync::Mutex<Vec<ExtensionEvent>>> {
     let events = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -107,8 +107,6 @@ fn start_if_idle_delivers_user_input_wake_and_persists_entry() {
     let wakes = runtime.take_wake_inputs();
     assert_eq!(wakes.len(), 1);
     assert_eq!(wakes[0].input, AgentInput::text("hello"));
-    assert!(wakes[0].entry_backed);
-    assert!(wakes[0].reserved_slot);
     assert!(!wakes[0].queue_only);
     assert_eq!(runtime.queued_wake_count(), 0);
     assert_eq!(
@@ -147,7 +145,6 @@ fn model_only_visibility_enqueues_empty_wake() {
     let wakes = runtime.take_wake_inputs();
     assert_eq!(wakes.len(), 1);
     assert!(wakes[0].input.is_empty());
-    assert!(wakes[0].entry_backed);
     assert_eq!(
         runtime.match_wake_trigger(&AgentInput::default()),
         Some("extension:ext".to_string())
@@ -176,7 +173,6 @@ fn queue_delivery_queues_without_starting_turn_or_counting_turns() {
     let wakes = runtime.take_wake_inputs();
     assert_eq!(wakes.len(), 1);
     assert!(wakes[0].queue_only);
-    assert!(wakes[0].entry_backed);
     assert_eq!(wakes[0].input, AgentInput::text("queued text"));
     assert_eq!(
         runtime.match_wake_trigger(&AgentInput::text("queued text")),
@@ -800,7 +796,7 @@ fn reset_for_session_clears_admission_state() {
         fixture.generation,
         request(InputDelivery::StartIfIdle, "dup", "text"),
     );
-    runtime.push_state_update(loom_protocol::ExtensionStateSnapshot {
+    runtime.push_state_update(loom_session::ExtensionStateSnapshot {
         extension: "ext".into(),
         key: "k".into(),
         revision: 1,

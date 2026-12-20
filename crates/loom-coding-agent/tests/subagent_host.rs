@@ -70,9 +70,7 @@ fn host_context_with_definitions(
         extension_definitions,
         model_info: None,
         builtin_tool_names: Default::default(),
-        #[cfg(feature = "scripting")]
         extension_hooks: loom_core::HookRegistry::new(),
-        #[cfg(feature = "scripting")]
         extension_set: None,
     }
 }

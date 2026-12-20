@@ -5,19 +5,16 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex, atomic::Ordering};
 
 use loom_core::{ErrorKind, LoomError, ModelProvider, SystemPrompt};
-#[cfg(feature = "scripting")]
+use loom_ext::ExtensionHostFactory;
 use loom_resources::ResourceSet;
 use loom_session::EntryKind;
 
 use crate::config::{self, Config, ResolvedModel};
-#[cfg(feature = "scripting")]
-use crate::extensions::extension_only_hooks;
 use crate::extensions::{
-    builtin_shared_hooks, extension_command_infos, extension_hooks, extension_infos,
-    extension_middlewares, extension_tools, merged_subagent_definitions, reload_session_extensions,
-    select_provider, select_provider_lua,
+    builtin_shared_hooks, extension_command_infos, extension_hooks, extension_host_request,
+    extension_infos, extension_middlewares, extension_only_hooks, extension_tools,
+    merged_subagent_definitions, reload_session_extensions, select_provider, select_provider_lua,
 };
-#[cfg(feature = "scripting")]
 use crate::packages;
 use crate::permission::{CodingPermissionSnapshot, PlanModeState};
 use crate::session_build::{
@@ -43,11 +40,7 @@ impl CodingSession {
     /// subagent definitions while keeping the previous extension generation
     /// and subagent registry active.
     pub fn try_reload_extensions(&mut self) -> Result<bool, LoomError> {
-        #[cfg(feature = "scripting")]
-        let previous_generation = self
-            .extensions
-            .as_ref()
-            .map(|host| host.current().generation());
+        let previous_generation = self.extensions.as_ref().map(|host| host.generation());
         let config_dir = self.services.config_dir().to_path_buf();
         let base_resources = self.services.load_base_resources(self.config.trust_project);
         let fingerprint = crate::session_build::extension_source_fingerprint_with_base(
@@ -57,20 +50,17 @@ impl CodingSession {
             &base_resources,
         );
         let source_changed = !self.subagent.extension_sources_match(fingerprint);
-        if source_changed {
+        let extension_host_factory = self.services.extension_host_factory();
+        if source_changed && let Some(factory) = extension_host_factory.as_ref() {
             // The extension host has no rollback API, so validate a candidate
             // extension generation before reload_session_extensions swaps the
-            // live host. Previewed session lifecycle entries go to a discard
-            // sink and never reach the session log.
-            #[cfg(feature = "scripting")]
-            {
-                let candidate_definitions = self.preview_extension_definitions(&base_resources);
-                let mut candidate = self.subagent_context();
-                candidate.extension_definitions = candidate_definitions;
-                self.subagent.validate_context(&candidate)?;
-            }
-            #[cfg(not(feature = "scripting"))]
-            let _ = &base_resources;
+            // live host. Previewed session lifecycle entries go to the host's
+            // side-effect-free preview path and never reach the session log.
+            let candidate_definitions =
+                self.preview_extension_definitions(&base_resources, factory.as_ref())?;
+            let mut candidate = self.subagent_context();
+            candidate.extension_definitions = candidate_definitions;
+            self.subagent.validate_context(&candidate)?;
         }
         let main_scope = self.main_scope();
         let Some((resources, package_subagents)) = reload_session_extensions(
@@ -87,27 +77,24 @@ impl CodingSession {
             self.extension_ui_slot.clone(),
             &main_scope,
             &self.catalog,
-        ) else {
+            extension_host_factory.as_ref(),
+            self.services.use_bundled_goal(),
+        )?
+        else {
             return Ok(false);
         };
         // Extension jobs are bound to a generation; only an actual host reload
         // invalidates them. A no-op reload check must leave in-flight verifier
         // and auxiliary model jobs running.
-        #[cfg(feature = "scripting")]
-        {
-            let next_generation = self
-                .extensions
-                .as_ref()
-                .map(|host| host.current().generation());
-            if next_generation != previous_generation {
-                self.extension_runtime.cancel_all_jobs();
-                match next_generation {
-                    Some(generation) => {
-                        self.extension_runtime
-                            .clear_stale_ui_descriptors(generation.into());
-                    }
-                    None => self.extension_runtime.clear_ui_descriptors(),
+        let next_generation = self.extensions.as_ref().map(|host| host.generation());
+        if next_generation != previous_generation {
+            self.extension_runtime.cancel_all_jobs();
+            match next_generation {
+                Some(generation) => {
+                    self.extension_runtime
+                        .clear_stale_ui_descriptors(generation.into());
                 }
+                None => self.extension_runtime.clear_ui_descriptors(),
             }
         }
         self.resources = resources;
@@ -131,36 +118,34 @@ impl CodingSession {
         Ok(true)
     }
 
-    #[cfg(feature = "scripting")]
     fn preview_extension_definitions(
         &self,
         base_resources: &ResourceSet,
-    ) -> Vec<loom_subagent::SubagentDefinition> {
-        struct DiscardEntrySink;
-        impl loom_script::EntrySink for DiscardEntrySink {
-            fn append_entry(
-                &self,
-                _namespace: &str,
-                _data: serde_json::Value,
-            ) -> Result<String, LoomError> {
-                Ok(String::new())
-            }
-        }
+        factory: &dyn ExtensionHostFactory,
+    ) -> Result<Vec<loom_subagent::SubagentDefinition>, LoomError> {
         let config_dir = self.services.config_dir();
         let layout = config::workspace_layout_with_config_dir(&self.workspace, config_dir);
-        let layer =
-            packages::discover_package_layer_with_base(&layout, &self.config, base_resources);
+        let layer = packages::discover_package_layer_with_base_and_bundled(
+            &layout,
+            &self.config,
+            base_resources,
+            self.services.use_bundled_goal(),
+        );
         let capability_resources = merge_preview_resources(base_resources, &layer.resources);
-        let options = loom_script::ExtensionOptions::default()
-            .with_entry_sink(Arc::new(DiscardEntrySink))
-            .with_extension_configs(self.config.extensions.clone())
-            .with_host_capabilities(packages::host_capabilities(&capability_resources))
-            .with_package_dirs(layer.dirs)
-            .with_workspace_trusted(self.config.trust_project);
-        let preview = loom_script::ExtensionHost::load_with_layout(layout, options);
+        let scope = self.main_scope();
+        let request = extension_host_request(
+            &self.workspace,
+            &self.config,
+            config_dir,
+            &capability_resources,
+            &layer.dirs,
+            &scope,
+            &self.catalog,
+        );
+        let preview = factory.preview(&request)?;
         let mut definitions = layer.subagents;
-        definitions.extend(preview.current().subagents());
-        definitions
+        definitions.extend(loom_subagent::subagent_definitions(preview.as_ref()));
+        Ok(definitions)
     }
 
     /// Reload extensions if changed, then run a registered command through the
@@ -190,21 +175,10 @@ impl CodingSession {
         name: &str,
         args: &str,
     ) -> Result<Option<String>, LoomError> {
-        #[cfg(feature = "scripting")]
         let main_scope = self.main_scope();
-        #[cfg(feature = "scripting")]
         let lua_output = match self.extensions.clone() {
-            Some(host) => {
-                host.current()
-                    .run_command_scoped(name, args, main_scope)
-                    .await?
-            }
+            Some(host) => host.run_command_scoped(name, args, main_scope).await?,
             None => None,
-        };
-        #[cfg(not(feature = "scripting"))]
-        let lua_output: Option<String> = {
-            let _ = (name, args);
-            None
         };
         if lua_output.is_some() {
             Ok(lua_output)
@@ -302,7 +276,6 @@ impl CodingSession {
             resources: self.resources.clone(),
             toolkit,
             hooks: builtin_shared_hooks(&self.builtins),
-            #[cfg(feature = "scripting")]
             extension_hooks: extension_only_hooks(&self.extensions, &self.main_scope()),
             middlewares: extension_middlewares(&self.extensions, &self.main_scope()),
             context_hook: self.builtins.context_hook(),
@@ -315,8 +288,7 @@ impl CodingSession {
             ),
             model_info: Some(self.resolved.info.clone()),
             builtin_tool_names,
-            #[cfg(feature = "scripting")]
-            extension_set: self.extensions.as_ref().map(|host| host.current()),
+            extension_set: self.extensions.clone(),
         }
     }
 
@@ -564,7 +536,6 @@ impl CodingSession {
     }
 }
 
-#[cfg(feature = "scripting")]
 fn merge_preview_resources(base: &ResourceSet, bundled: &ResourceSet) -> ResourceSet {
     let mut merged = base.clone();
     for skill in &bundled.skills {

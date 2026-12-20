@@ -35,13 +35,15 @@ pub use loom_artifacts::BlobStore;
 pub use loom_coding_agent::SessionEventSink as EventSink;
 pub use loom_coding_agent::app_server::CodingSessionBackend;
 pub use loom_coding_agent::{
-    Clock, CodingSession, Config, SessionEventSink, SessionOptions, SessionServices, SystemClock,
-    model_list_summaries,
+    Clock, CodingSession, Config, ExtensionHostOption, SessionEventSink, SessionOptions,
+    SessionServices, SystemClock, model_list_summaries,
 };
 pub use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, LoomError, ModelProvider,
 };
-pub use loom_ext::ExtensionUiBroker;
+pub use loom_ext::{
+    ExtensionHostFactory, ExtensionHostRequest, ExtensionRuntimeHost, ExtensionUiBroker,
+};
 pub use loom_mcp::OAuthTokenStore;
 pub use loom_protocol::{ModelSummary, WorkspaceInfo};
 pub use loom_providers::{

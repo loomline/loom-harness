@@ -2,22 +2,19 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::{ExtensionEvent, Generation, JobInfo, JobStatus, ModelCompleteRequest, ModelJobStatus};
 use loom_core::{
     ContentBlock, ErrorKind, LoomError, Message, ModelEvent, ModelParams, ModelProvider,
     ModelRequest, ModelStream, Usage,
 };
-use loom_ext::{
-    ExtensionEvent, Generation, JobInfo, JobStatus, ModelCompleteRequest, ModelJobStatus,
-};
-use loom_subagent::{RolloutBudget, RolloutBudgetConfig};
 use loom_testing::ScriptedProvider;
 use serde_json::json;
 
 use super::{
     append_custom, build_snapshot, default_fixture, fixture, job_records, session_entry_kinds,
 };
-use crate::config::ExtensionRuntimeSettings;
-use crate::extension_runtime::{ExtensionRuntime, ModelRuntimeContext};
+use crate::extension_session::ExtensionRuntimeSettings;
+use crate::extension_session::{ExtensionRuntime, ModelRuntimeContext};
 
 struct PendingProvider;
 
@@ -79,14 +76,12 @@ fn set_context(
     provider: Arc<dyn ModelProvider>,
     params: ModelParams,
     max_output_tokens: Option<u32>,
-    budget: Option<Arc<RolloutBudget>>,
 ) {
     runtime.set_model_context(Some(ModelRuntimeContext {
         provider,
         model: "test-model".to_string(),
         params,
         max_output_tokens,
-        budget,
     }));
 }
 
@@ -105,7 +100,11 @@ async fn completed_job_records_usage_budget_and_emits_event() {
     let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
         message.clone(),
     )]]));
-    let budget = RolloutBudget::new(RolloutBudgetConfig::new(1000, true)).unwrap();
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let observer = observed.clone();
+    runtime.set_usage_observer(Some(Arc::new(move |usage| {
+        observer.lock().unwrap().push(*usage);
+    })));
     let params = ModelParams {
         max_tokens: Some(200),
         temperature: Some(0.5),
@@ -116,7 +115,6 @@ async fn completed_job_records_usage_budget_and_emits_event() {
         provider.clone() as Arc<dyn ModelProvider>,
         params,
         Some(256),
-        Some(budget.clone()),
     );
     let mut complete = request("summarize");
     complete.max_tokens = Some(64);
@@ -173,7 +171,7 @@ async fn completed_job_records_usage_budget_and_emits_event() {
     assert_eq!(records[0]["status"], "started");
     assert_eq!(records[1]["status"], "completed");
     assert!(records[1]["result"].is_object());
-    assert!((budget.used_weighted_tokens() - 3.5).abs() < f64::EPSILON);
+    assert_eq!(observed.lock().unwrap().as_slice(), &[usage]);
 }
 
 #[tokio::test]
@@ -192,7 +190,6 @@ async fn completed_job_without_usage_keeps_context_max_tokens() {
         runtime,
         provider.clone() as Arc<dyn ModelProvider>,
         params,
-        None,
         None,
     );
     runtime
@@ -228,7 +225,6 @@ async fn failed_job_emits_error_event_and_empty_stream_fails() {
         provider as Arc<dyn ModelProvider>,
         ModelParams::default(),
         None,
-        None,
     );
     runtime
         .submit_model_complete("ext", fixture.generation, request("fail"))
@@ -263,7 +259,6 @@ async fn failed_job_emits_error_event_and_empty_stream_fails() {
         provider as Arc<dyn ModelProvider>,
         ModelParams::default(),
         None,
-        None,
     );
     other
         .runtime
@@ -292,7 +287,7 @@ fn submit_validates_extension_generation_and_request_shape() {
     assert!(missing_context.message.contains("no model context"));
 
     let provider: Arc<dyn ModelProvider> = Arc::new(PendingProvider);
-    set_context(runtime, provider, ModelParams::default(), Some(32), None);
+    set_context(runtime, provider, ModelParams::default(), Some(32));
 
     let stale = Generation::new(fixture.generation.get() + 1);
     let error = runtime
@@ -360,7 +355,7 @@ async fn cancel_tracks_ownership_and_generation() {
     runtime.set_snapshot(Some(snapshot));
     let events = capture_events(runtime);
     let provider: Arc<dyn ModelProvider> = Arc::new(PendingProvider);
-    set_context(runtime, provider, ModelParams::default(), None, None);
+    set_context(runtime, provider, ModelParams::default(), None);
 
     let job_id = runtime
         .submit_model_complete("ext", fixture.generation, request("long"))
@@ -425,7 +420,7 @@ async fn cancel_all_and_reset_cancel_every_active_job() {
     let runtime = &fixture.runtime;
     let events = capture_events(runtime);
     let provider: Arc<dyn ModelProvider> = Arc::new(PendingProvider);
-    set_context(runtime, provider, ModelParams::default(), None, None);
+    set_context(runtime, provider, ModelParams::default(), None);
     runtime
         .submit_model_complete("ext", fixture.generation, request("one"))
         .unwrap();
@@ -466,7 +461,7 @@ async fn job_timeout_emits_timeout_failure() {
     let runtime = &fixture.runtime;
     let events = capture_events(runtime);
     let provider: Arc<dyn ModelProvider> = Arc::new(PendingProvider);
-    set_context(runtime, provider, ModelParams::default(), None, None);
+    set_context(runtime, provider, ModelParams::default(), None);
     runtime
         .submit_model_complete("ext", fixture.generation, request("timeout"))
         .unwrap();
@@ -493,7 +488,7 @@ async fn interrupted_turn_cancels_pending_jobs() {
     let runtime = &fixture.runtime;
     let events = capture_events(runtime);
     let provider: Arc<dyn ModelProvider> = Arc::new(PendingProvider);
-    set_context(runtime, provider, ModelParams::default(), None, None);
+    set_context(runtime, provider, ModelParams::default(), None);
     runtime
         .submit_model_complete("ext", fixture.generation, request("verify"))
         .unwrap();
@@ -549,7 +544,7 @@ async fn job_status_list_metadata_visibility_and_ownership() {
     fixture.runtime.set_snapshot(Some(snapshot));
     let runtime = &fixture.runtime;
     let provider: Arc<dyn ModelProvider> = Arc::new(PendingProvider);
-    set_context(runtime, provider, ModelParams::default(), None, None);
+    set_context(runtime, provider, ModelParams::default(), None);
 
     let mut req = request("long");
     req.idempotency_key = Some("  key-1  ".to_string());
@@ -644,7 +639,6 @@ async fn idempotency_is_scoped_by_branch_and_terminal_records() {
         provider.clone() as Arc<dyn ModelProvider>,
         ModelParams::default(),
         None,
-        None,
     );
     let events = capture_events(runtime);
     let mut req = request("complete");
@@ -679,7 +673,7 @@ async fn idempotency_is_scoped_by_branch_and_terminal_records() {
         )
         .unwrap();
     let pending: Arc<dyn ModelProvider> = Arc::new(PendingProvider);
-    set_context(runtime, pending, ModelParams::default(), None, None);
+    set_context(runtime, pending, ModelParams::default(), None);
     let mut req = request("branch");
     req.idempotency_key = Some("shared".to_string());
     let first = runtime
@@ -716,7 +710,7 @@ async fn cancel_all_writes_terminal_records_to_bound_session() {
     let runtime = &fixture.runtime;
     let events = capture_events(runtime);
     let provider: Arc<dyn ModelProvider> = Arc::new(PendingProvider);
-    set_context(runtime, provider, ModelParams::default(), None, None);
+    set_context(runtime, provider, ModelParams::default(), None);
     let job_id = runtime
         .submit_model_complete("ext", fixture.generation, request("bound"))
         .unwrap();

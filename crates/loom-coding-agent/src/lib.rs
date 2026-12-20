@@ -12,7 +12,7 @@ pub mod context_files;
 pub mod cost;
 pub mod ext_commands;
 mod extension_ecosystem;
-mod extension_runtime;
+mod extension_host;
 mod extension_ui;
 pub mod extensions;
 pub mod frontend;
@@ -43,8 +43,8 @@ pub use config::Config;
 pub use frontend::{ext_cli, headless, render, repl};
 pub use permission::{CodingPermissionPolicy, CodingPermissionSnapshot, PlanModeState};
 pub use session::{
-    Clock, CodingSession, SessionEventSink, SessionOptions, SessionServices, SteerHandle,
-    SystemClock, build_system_prompt, build_system_prompt_sections,
+    Clock, CodingSession, ExtensionHostOption, SessionEventSink, SessionOptions, SessionServices,
+    SteerHandle, SystemClock, build_system_prompt, build_system_prompt_sections,
 };
 pub use subagent::{
     ADVISORY_WAKE_TURN_LIMIT, SendMessageOutcome, SubagentContext, SubagentHost,

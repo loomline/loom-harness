@@ -6,13 +6,11 @@ use std::sync::Arc;
 
 use loom_artifacts::{BlobStore, OutputBudgetConfig, OutputBudgetMiddleware};
 use loom_compaction::{CompactionHandler, CompactionMiddleware};
-#[cfg(feature = "scripting")]
-use loom_core::ToolScope;
 use loom_core::{
-    HookRegistry, LoomError, Middleware, RetryMiddleware, Tool, ToolExposure, ToolOrigin, Toolkit,
+    HookRegistry, LoomError, Middleware, RetryMiddleware, Tool, ToolExposure, ToolOrigin,
+    ToolScope, Toolkit,
 };
-#[cfg(feature = "scripting")]
-use loom_ext::{AgentKind, BackgroundWorkSummary, ExecutionScope};
+use loom_ext::{AgentKind, BackgroundWorkSummary, ExecutionScope, ScopedExtensionRuntime};
 use loom_providers::ModelInfo;
 use loom_session::Summarizer;
 use loom_subagent::{
@@ -151,7 +149,6 @@ pub(crate) fn derive_child_context(
             }
         };
 
-    #[cfg(feature = "scripting")]
     let child_scope = ExecutionScope {
         session_id: child_session_id.to_string(),
         agent_id: child_session_id.to_string(),
@@ -171,26 +168,27 @@ pub(crate) fn derive_child_context(
             ),
         ]),
     };
-    #[cfg(feature = "scripting")]
-    let child_scoped = parent.extension_set.as_ref().map(|set| {
-        let scoped = set.scoped(child_scope.clone());
-        match host.nested_sink_for_child(child_session_id) {
-            Some(executor) => scoped.with_nested_tool_executor(executor),
-            None => scoped,
-        }
-    });
-    #[cfg(feature = "scripting")]
+    let child_scoped: Option<Arc<dyn ScopedExtensionRuntime>> =
+        parent.extension_set.as_ref().map(|extension_host| {
+            match host.nested_sink_for_child(child_session_id) {
+                Some(executor) => {
+                    extension_host.scoped_with_nested_executor(child_scope.clone(), executor)
+                }
+                None => extension_host.scoped(child_scope.clone()),
+            }
+        });
     let parent_extension_tool_names: HashSet<String> = parent
         .extension_set
         .as_ref()
-        .map(|set| {
-            set.tools()
+        .map(|extension_host| {
+            extension_host
+                .snapshot()
+                .tools()
                 .into_iter()
                 .map(|tool| tool.name().to_string())
                 .collect()
         })
         .unwrap_or_default();
-    #[cfg(feature = "scripting")]
     let child_extension_tools: HashMap<String, (Arc<dyn Tool>, ToolOrigin)> = child_scoped
         .as_ref()
         .map(|set| {
@@ -214,7 +212,6 @@ pub(crate) fn derive_child_context(
             // Always reinjected below with the child's own session id.
             continue;
         }
-        #[cfg(feature = "scripting")]
         if parent.extension_set.is_some() && parent_extension_tool_names.contains(name) {
             if tool.scope() == ToolScope::Main {
                 continue;
@@ -320,7 +317,6 @@ pub(crate) fn derive_child_context(
     for hook in parent.hooks.hooks() {
         hooks.add(hook.clone());
     }
-    #[cfg(feature = "scripting")]
     let (extension_hooks, middlewares) = match &child_scoped {
         Some(scoped) => {
             let mut extension_hooks = HookRegistry::new();
@@ -331,8 +327,6 @@ pub(crate) fn derive_child_context(
         }
         None => (parent.extension_hooks.clone(), parent.middlewares.clone()),
     };
-    #[cfg(not(feature = "scripting"))]
-    let middlewares = parent.middlewares.clone();
 
     Ok(SubagentContext {
         workspace: child_workspace,
@@ -358,9 +352,7 @@ pub(crate) fn derive_child_context(
         notifications: parent.notifications.clone(),
         budget: parent.budget.clone(),
         extension_definitions: parent.extension_definitions.clone(),
-        #[cfg(feature = "scripting")]
         extension_hooks,
-        #[cfg(feature = "scripting")]
         extension_set: parent.extension_set.clone(),
     })
 }
@@ -606,9 +598,7 @@ mod tests {
             extension_definitions: Vec::new(),
             model_info: None,
             builtin_tool_names,
-            #[cfg(feature = "scripting")]
             extension_hooks: loom_core::HookRegistry::new(),
-            #[cfg(feature = "scripting")]
             extension_set: None,
         };
         let host = SubagentHost::new(parent.clone()).unwrap();

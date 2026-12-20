@@ -1,9 +1,9 @@
 //! Bridge trait implementations for the extension runtime.
 
-use loom_core::LoomError;
-use loom_ext::{
+use crate::{
     Generation, JobInfo, ModelCompleteRequest, ModelJobSink, RuntimeInputRequest, RuntimeInputSink,
 };
+use loom_core::LoomError;
 
 use super::{ExtensionRuntime, PendingRequest, lock};
 

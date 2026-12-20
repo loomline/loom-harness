@@ -18,7 +18,7 @@ struct PublishItem {
 }
 
 struct HostSlot {
-    host: Mutex<Option<Weak<loom_script::ExtensionHost>>>,
+    host: Mutex<Option<Weak<dyn loom_ext::ExtensionRuntimeHost>>>,
     ready: Condvar,
     closed: AtomicBool,
 }
@@ -50,7 +50,7 @@ impl ExtensionBusSink {
         }
     }
 
-    pub(crate) fn set_host(&self, host: Arc<loom_script::ExtensionHost>) {
+    pub(crate) fn set_host(&self, host: Arc<dyn loom_ext::ExtensionRuntimeHost>) {
         *lock(&self.slot.host) = Some(Arc::downgrade(&host));
         self.slot.ready.notify_all();
     }
@@ -105,7 +105,7 @@ fn run_worker(rx: Receiver<PublishItem>, slot: Arc<HostSlot>) {
     }
 }
 
-fn resolve_host(slot: &HostSlot) -> Option<Arc<loom_script::ExtensionHost>> {
+fn resolve_host(slot: &HostSlot) -> Option<Arc<dyn loom_ext::ExtensionRuntimeHost>> {
     loop {
         {
             let guard = lock(&slot.host);
@@ -126,10 +126,9 @@ async fn dispatch(slot: &HostSlot, item: PublishItem) {
     };
     let mut waited = 0;
     loop {
-        let set = host.current();
-        let current = set.generation();
+        let current = host.generation();
         if current == item.generation.get() {
-            let snapshot = set.snapshot();
+            let snapshot = host.snapshot();
             let result = loom_ext::publish_bus_event(
                 &snapshot,
                 &item.topic,

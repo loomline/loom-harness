@@ -11,11 +11,11 @@ use loom_coding_agent::config::{
     build_catalog_with_base, workspace_layout, workspace_layout_with_config_dir,
 };
 use loom_coding_agent::{
-    Clock, CodingSession, Config, SessionEventSink, SessionOptions,
+    Clock, CodingSession, Config, ExtensionHostOption, SessionEventSink, SessionOptions,
     app_server_factory_with_options, model_list_summaries, sessions_dir,
 };
 use loom_core::{LoomError, ModelProvider};
-use loom_ext::ExtensionUiBroker as ExtUiBroker;
+use loom_ext::{ExtensionHostFactory, ExtensionUiBroker as ExtUiBroker};
 use loom_mcp::OAuthTokenStore;
 use loom_protocol::WorkspaceInfo;
 use loom_providers::{ApiKeyStore, ModelCatalog};
@@ -67,6 +67,7 @@ pub struct EmbeddingBuilder {
     mcp_oauth_store: Option<Arc<dyn OAuthTokenStore>>,
     clock: Option<Arc<dyn Clock>>,
     event_sink: Option<Arc<dyn SessionEventSink>>,
+    extension_host: Option<ExtensionHostOption>,
     ui_broker: Option<Arc<dyn ExtUiBroker>>,
     host_ui_broker: Option<Arc<dyn HostUiBroker>>,
     journal_dir: Option<PathBuf>,
@@ -92,6 +93,7 @@ impl EmbeddingBuilder {
             mcp_oauth_store: None,
             clock: None,
             event_sink: None,
+            extension_host: None,
             ui_broker: None,
             host_ui_broker: None,
             journal_dir: None,
@@ -165,6 +167,25 @@ impl EmbeddingBuilder {
 
     pub fn with_event_sink(mut self, sink: Arc<dyn SessionEventSink>) -> Self {
         self.event_sink = Some(sink);
+        self
+    }
+
+    /// Selects the extension host used by sessions built from this builder.
+    pub fn with_extension_host(mut self, option: ExtensionHostOption) -> Self {
+        self.extension_host = Some(option);
+        self
+    }
+
+    /// Injects a custom extension host factory for sessions built from this
+    /// builder.
+    pub fn with_extension_host_factory(mut self, factory: Arc<dyn ExtensionHostFactory>) -> Self {
+        self.extension_host = Some(ExtensionHostOption::Custom(factory));
+        self
+    }
+
+    /// Disables extensions for sessions built from this builder.
+    pub fn without_extensions(mut self) -> Self {
+        self.extension_host = Some(ExtensionHostOption::Disabled);
         self
     }
 
@@ -243,6 +264,9 @@ impl EmbeddingBuilder {
         }
         if let Some(sink) = &self.event_sink {
             options = options.with_event_sink(sink.clone());
+        }
+        if let Some(option) = &self.extension_host {
+            options = options.with_extension_host(option.clone());
         }
         options
     }

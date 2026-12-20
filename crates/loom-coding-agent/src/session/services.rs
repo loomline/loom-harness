@@ -10,8 +10,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use std::fmt;
+
 use loom_artifacts::BlobStore;
 use loom_core::{AgentEvent, CancellationToken, HookRegistry, ModelProvider};
+use loom_ext::ExtensionHostFactory;
 use loom_layout::WorkspaceLayout;
 use loom_mcp::OAuthTokenStore;
 use loom_providers::{ApiKeyStore, EnvApiKeyStore, ModelCatalog, RequestHeaderHook};
@@ -58,6 +61,35 @@ pub trait SessionEventSink: Send + Sync {
     fn on_event(&self, event: &AgentEvent);
 }
 
+/// Extension host choice for a session.
+///
+/// `Default` resolves to the bundled Lua host when the `scripting` feature is
+/// enabled and to no extensions otherwise. Secondary hosts can inject their
+/// own [`ExtensionHostFactory`] or disable extensions without changing cargo
+/// features.
+#[derive(Clone)]
+pub enum ExtensionHostOption {
+    Default,
+    Disabled,
+    Custom(Arc<dyn ExtensionHostFactory>),
+}
+
+impl Default for ExtensionHostOption {
+    fn default() -> Self {
+        Self::Default
+    }
+}
+
+impl fmt::Debug for ExtensionHostOption {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Default => f.write_str("Default"),
+            Self::Disabled => f.write_str("Disabled"),
+            Self::Custom(_) => f.write_str("Custom(<factory>)"),
+        }
+    }
+}
+
 /// Host-supplied overrides for services a coding session depends on.
 #[derive(Clone, Default)]
 pub struct SessionOptions {
@@ -77,6 +109,9 @@ pub struct SessionOptions {
     pub resource_loader: Option<Arc<dyn ResourceLoader>>,
     /// Event observer invoked for every AgentEvent emitted by turns.
     pub event_sink: Option<Arc<dyn SessionEventSink>>,
+    /// Extension host choice. Defaults to the bundled Lua host when compiled
+    /// with `scripting`; otherwise extensions are disabled.
+    pub extension_host: ExtensionHostOption,
 }
 
 impl SessionOptions {
@@ -133,6 +168,25 @@ impl SessionOptions {
         self.event_sink = Some(sink);
         self
     }
+
+    /// Selects a custom extension host factory for this session.
+    pub fn with_extension_host_factory(mut self, factory: Arc<dyn ExtensionHostFactory>) -> Self {
+        self.extension_host = ExtensionHostOption::Custom(factory);
+        self
+    }
+
+    /// Selects an explicit extension host option.
+    pub fn with_extension_host(mut self, option: ExtensionHostOption) -> Self {
+        self.extension_host = option;
+        self
+    }
+
+    /// Disables extensions for this session: no host is created, no extension
+    /// tools/hooks/middleware load, and the bundled goal package is skipped.
+    pub fn without_extensions(mut self) -> Self {
+        self.extension_host = ExtensionHostOption::Disabled;
+        self
+    }
 }
 
 /// Environment lookup backed by the options' API key store; the default
@@ -172,6 +226,8 @@ pub struct SessionServices {
     base_catalog: ModelCatalog,
     resource_loader: Arc<dyn ResourceLoader>,
     event_sink: Option<Arc<dyn SessionEventSink>>,
+    extension_host_factory: Option<Arc<dyn ExtensionHostFactory>>,
+    bundled_goal: bool,
 }
 
 impl SessionServices {
@@ -192,6 +248,15 @@ impl SessionServices {
         let api_key_store = options
             .api_key_store
             .unwrap_or_else(|| Arc::new(EnvApiKeyStore::new()));
+        let (extension_host_factory, bundled_goal) = match options.extension_host {
+            ExtensionHostOption::Default => {
+                let factory = crate::extension_host::default_extension_host_factory();
+                let bundled_goal = factory.is_some();
+                (factory, bundled_goal)
+            }
+            ExtensionHostOption::Disabled => (None, false),
+            ExtensionHostOption::Custom(factory) => (Some(factory), false),
+        };
         Self {
             workspace,
             config_dir,
@@ -212,7 +277,21 @@ impl SessionServices {
                 .resource_loader
                 .unwrap_or_else(|| Arc::new(DefaultResourceLoader::new())),
             event_sink: options.event_sink,
+            extension_host_factory,
+            bundled_goal,
         }
+    }
+
+    /// Resolved extension host factory, or `None` when extensions are
+    /// disabled or no default host is compiled in.
+    pub fn extension_host_factory(&self) -> Option<Arc<dyn ExtensionHostFactory>> {
+        self.extension_host_factory.clone()
+    }
+
+    /// Whether the bundled `loom-goal` package is enabled for this session.
+    /// Only the default bundled Lua host includes it.
+    pub(crate) fn use_bundled_goal(&self) -> bool {
+        self.bundled_goal
     }
 
     pub fn workspace(&self) -> &Path {

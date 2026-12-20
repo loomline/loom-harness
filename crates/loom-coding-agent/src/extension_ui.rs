@@ -36,7 +36,6 @@ pub(crate) fn extension_ui_slot() -> ExtensionUiSlot {
 /// Adapts the app-server protocol broker to the extension-facing trait for one
 /// session. `session_id` is shared with the session because `new_session`
 /// changes the active identity while extension contexts stay alive.
-#[cfg_attr(not(any(test, feature = "scripting")), allow(dead_code))]
 pub(crate) struct SessionExtensionUiBroker {
     slot: ExtensionUiSlot,
     session_id: Arc<Mutex<String>>,
@@ -45,7 +44,6 @@ pub(crate) struct SessionExtensionUiBroker {
     handle_sessions: Mutex<HashMap<String, String>>,
 }
 
-#[cfg_attr(not(any(test, feature = "scripting")), allow(dead_code))]
 impl SessionExtensionUiBroker {
     pub(crate) fn new(slot: ExtensionUiSlot, session_id: Arc<Mutex<String>>) -> Self {
         Self {
@@ -99,7 +97,6 @@ impl SessionExtensionUiBroker {
     }
 }
 
-#[cfg_attr(not(any(test, feature = "scripting")), allow(dead_code))]
 fn conversion_error(what: &str, error: impl std::fmt::Display) -> LoomError {
     LoomError::new(
         ErrorKind::Internal,
@@ -107,14 +104,12 @@ fn conversion_error(what: &str, error: impl std::fmt::Display) -> LoomError {
     )
 }
 
-#[cfg_attr(not(any(test, feature = "scripting")), allow(dead_code))]
 fn to_wire_document(document: UiDocument) -> Result<WireDocument, LoomError> {
     let value =
         serde_json::to_value(document).map_err(|error| conversion_error("document", error))?;
     serde_json::from_value(value).map_err(|error| conversion_error("document", error))
 }
 
-#[cfg_attr(not(any(test, feature = "scripting")), allow(dead_code))]
 fn from_wire_response(response: WireResponse) -> Result<ExtensionUiResponse, LoomError> {
     let value =
         serde_json::to_value(response).map_err(|error| conversion_error("response", error))?;

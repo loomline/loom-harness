@@ -9,35 +9,31 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 
+use crate::{ExtensionEvent, Generation, JobInfo, JobStatus, ModelCompleteRequest, ModelJobStatus};
 use futures::StreamExt;
 use loom_core::ModelEvent;
 use loom_core::{
     CancellationToken, ErrorKind, LoomError, Message, ModelParams, ModelProvider, ModelRequest,
 };
-use loom_ext::{
-    ExtensionEvent, Generation, JobInfo, JobStatus, ModelCompleteRequest, ModelJobStatus,
-};
 use loom_session::{EntryKind, SessionStore};
-use loom_subagent::RolloutBudget;
 use serde_json::{Map, Value};
 
 use super::{ExtensionRuntime, lock};
 
 /// Session-log custom namespace holding durable extension job records.
-pub(crate) const JOB_RECORD_NAMESPACE: &str = "loom:jobs";
+pub const JOB_RECORD_NAMESPACE: &str = "loom:jobs";
 /// Discriminator stored on durable job records alongside the `JobInfo` fields.
-pub(crate) const JOB_RECORD_KIND: &str = "job";
+pub const JOB_RECORD_KIND: &str = "job";
 /// Bound on retained terminal job records; active jobs are never evicted.
 const MAX_TERMINAL_JOB_RECORDS: usize = 128;
 
 /// Model selection and provider context copied into each job at submission.
 #[derive(Clone)]
-pub(crate) struct ModelRuntimeContext {
+pub struct ModelRuntimeContext {
     pub provider: Arc<dyn ModelProvider>,
     pub model: String,
     pub params: ModelParams,
     pub max_output_tokens: Option<u32>,
-    pub budget: Option<Arc<RolloutBudget>>,
 }
 
 pub(super) struct JobEntry {
@@ -390,9 +386,7 @@ pub(super) fn submit(
                         usage,
                         Some(&context.model),
                     );
-                    if let Some(budget) = context.budget.as_ref() {
-                        budget.record_usage(usage);
-                    }
+                    runtime_clone.record_usage_observer(usage);
                 }
                 (
                     JobStatus::Completed,

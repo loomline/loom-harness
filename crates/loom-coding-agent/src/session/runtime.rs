@@ -7,11 +7,42 @@ use std::sync::atomic::AtomicBool;
 
 use loom_app_server::WakeInput;
 use loom_core::{AgentEndReason, LoomError, NestedToolCallRecord};
+use loom_ext::extension_session::{ExtensionRuntime, ExtensionWakeInput, ModelRuntimeContext};
 use loom_ext::{AgentKind, BackgroundWorkSummary, ExecutionScope, ExtensionEvent, TURN_REQUEST};
 
-use crate::extension_runtime::{ExtensionRuntime, ModelRuntimeContext};
-
 use super::CodingSession;
+
+fn protocol_state_snapshot(
+    snapshot: loom_session::ExtensionStateSnapshot,
+) -> loom_protocol::ExtensionStateSnapshot {
+    use loom_protocol::{
+        ExtensionStateLevel as ProtocolLevel, ExtensionStateStatus as ProtocolStatus,
+    };
+    loom_protocol::ExtensionStateSnapshot {
+        extension: snapshot.extension,
+        key: snapshot.key,
+        revision: snapshot.revision,
+        value: snapshot.value,
+        status: snapshot.status.map(|status| ProtocolStatus {
+            text: status.text,
+            level: match status.level {
+                loom_session::ExtensionStateLevel::Info => ProtocolLevel::Info,
+                loom_session::ExtensionStateLevel::Warning => ProtocolLevel::Warning,
+                loom_session::ExtensionStateLevel::Error => ProtocolLevel::Error,
+                loom_session::ExtensionStateLevel::Success => ProtocolLevel::Success,
+            },
+        }),
+    }
+}
+
+fn protocol_wake_input(wake: ExtensionWakeInput) -> WakeInput {
+    let input = WakeInput::entry_backed(wake.input);
+    if wake.queue_only {
+        input.queue_only()
+    } else {
+        input
+    }
+}
 
 impl CodingSession {
     pub(crate) fn extension_runtime(&self) -> ExtensionRuntime {
@@ -63,7 +94,11 @@ impl CodingSession {
 
     /// Drain extension state updates appended since the last call.
     pub fn take_extension_state_updates(&self) -> Vec<loom_protocol::ExtensionStateSnapshot> {
-        self.extension_runtime.take_state_updates()
+        self.extension_runtime
+            .take_state_updates()
+            .into_iter()
+            .map(protocol_state_snapshot)
+            .collect()
     }
 
     /// Current declarative UI descriptors and render descriptors for this
@@ -106,13 +141,17 @@ impl CodingSession {
 
     /// Drain extension wake inputs in delivery order.
     pub fn take_extension_wake_inputs(&self) -> Vec<WakeInput> {
-        self.extension_runtime.take_wake_inputs()
+        self.extension_runtime
+            .take_wake_inputs()
+            .into_iter()
+            .map(protocol_wake_input)
+            .collect()
     }
 
     /// Drain queued wake inputs: admitted extension inputs first, then
     /// background child notifications.
     pub fn take_all_wake_inputs(&self) -> Vec<WakeInput> {
-        let mut inputs = self.extension_runtime.take_wake_inputs();
+        let mut inputs = self.take_extension_wake_inputs();
         inputs.extend(self.notifications.take_wake_inputs());
         inputs
     }
@@ -122,6 +161,11 @@ impl CodingSession {
     pub(crate) fn sync_extension_runtime_context(&self) {
         let runtime = &self.extension_runtime;
         runtime.set_plan_mode(self.plan.is_active());
+        runtime.set_usage_observer(self.budget.clone().map(|budget| {
+            Arc::new(move |usage: &loom_core::Usage| {
+                budget.record_usage(usage);
+            }) as Arc<dyn Fn(&loom_core::Usage) + Send + Sync>
+        }));
         runtime.set_model_context(Some(ModelRuntimeContext {
             provider: self.provider.clone(),
             model: self.resolved.model.clone(),
@@ -129,7 +173,6 @@ impl CodingSession {
             max_output_tokens: u32::try_from(self.resolved.info.effective.max_output_tokens)
                 .ok()
                 .filter(|limit| *limit > 0),
-            budget: self.budget.clone(),
         }));
         let subagent = self.subagent.clone();
         let notifications = self.notifications.clone();
@@ -137,17 +180,10 @@ impl CodingSession {
             active: subagent.background_active_count(),
             queued: notifications.pending_wake_count(),
         })));
-        #[cfg(feature = "scripting")]
-        {
-            runtime.set_snapshot(
-                self.extensions
-                    .as_ref()
-                    .map(|host| host.current().snapshot()),
-            );
-            let scope = self.main_scope();
-            if let Some(host) = self.extensions.as_ref() {
-                host.set_session_scope(self.session_id.clone(), scope);
-            }
+        runtime.set_snapshot(self.extensions.as_ref().map(|host| host.snapshot()));
+        let scope = self.main_scope();
+        if let Some(host) = self.extensions.as_ref() {
+            host.set_session_scope(self.session_id.clone(), scope);
         }
         runtime.set_steer_target(self.agent.clone());
         runtime.set_nested_agent(self.agent.clone());
@@ -159,10 +195,9 @@ impl CodingSession {
         self.extension_runtime.nested_tool_records()
     }
 
-    /// Install the scripting host event emitter used by host-originated
-    /// extension events (`extension_input_result`, `model_complete`).
+    /// Install the host event emitter used by host-originated extension events
+    /// (`extension_input_result`, `model_complete`).
     pub(crate) fn install_extension_event_emitter(&self) {
-        #[cfg(feature = "scripting")]
         if let Some(host) = self.extensions.clone() {
             let runtime = self.extension_runtime.clone();
             let emitter_runtime = runtime.clone();
@@ -171,7 +206,7 @@ impl CodingSession {
                 let runtime = emitter_runtime.clone();
                 let scope_runtime = runtime.clone();
                 runtime.spawn(async move {
-                    let snapshot = host.current().snapshot();
+                    let snapshot = host.snapshot();
                     if let Some(scope) = scope_runtime.root_scope() {
                         let _ = loom_ext::notify_event_with_scope(&snapshot, &event, &scope).await;
                     } else {
@@ -181,8 +216,6 @@ impl CodingSession {
             });
             runtime.set_event_emitter(Some(emitter));
         }
-        #[cfg(not(feature = "scripting"))]
-        let _ = self;
     }
 
     /// Dispatch `agent_settled` handlers for the current snapshot and admit

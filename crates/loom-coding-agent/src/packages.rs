@@ -536,6 +536,18 @@ pub(crate) fn discover_package_layer_with_base(
     config: &Config,
     base: &ResourceSet,
 ) -> PackageLayer {
+    discover_package_layer_with_base_and_bundled(layout, config, base, true)
+}
+
+/// Like [`discover_package_layer_with_base`], with control over whether the
+/// bundled `loom-goal` package is included for hosts that do not enable the
+/// default Lua host.
+pub(crate) fn discover_package_layer_with_base_and_bundled(
+    layout: &WorkspaceLayout,
+    config: &Config,
+    base: &ResourceSet,
+    include_bundled_goal: bool,
+) -> PackageLayer {
     let mut errors = Vec::new();
     let mut candidates = Vec::new();
     for (index, package) in discover_installed_packages(layout, config.trust_project)
@@ -608,7 +620,7 @@ pub(crate) fn discover_package_layer_with_base(
     }
     accepted.sort_by_key(|(index, _, _, _)| *index);
     #[cfg(feature = "scripting")]
-    let bundled_goal = {
+    let bundled_goal = if include_bundled_goal {
         let installed_goal = accepted
             .iter()
             .any(|(_, package, _, _)| package.manifest.name == BUNDLED_GOAL_NAME);
@@ -617,7 +629,11 @@ pub(crate) fn discover_package_layer_with_base(
         } else {
             materialize_bundled_goal_package()
         }
+    } else {
+        None
     };
+    #[cfg(not(feature = "scripting"))]
+    let _ = include_bundled_goal;
     let mut dirs = Vec::new();
     #[cfg(feature = "scripting")]
     if let Some(dir) = bundled_goal {

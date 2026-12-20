@@ -2,14 +2,14 @@
 
 use std::time::{Duration, Instant};
 
+use crate::{Generation, SessionControlSink};
 use loom_core::{CancellationToken, ErrorKind, LoomError};
-use loom_ext::{Generation, SessionControlSink};
 
 use super::{ExtensionRuntime, lock};
 
 /// One validated session control request waiting for the host session.
 #[derive(Debug, Clone)]
-pub(crate) enum SessionControlRequest {
+pub enum SessionControlRequest {
     Compact {
         extension: String,
         generation: Generation,
@@ -29,12 +29,12 @@ pub(crate) enum SessionControlRequest {
 }
 
 impl ExtensionRuntime {
-    pub(crate) fn set_active_cancel(&self, cancel: Option<CancellationToken>) {
+    pub fn set_active_cancel(&self, cancel: Option<CancellationToken>) {
         *lock(&self.inner.active_cancel) = cancel;
     }
 
     /// Cancel the turn currently active on this session, if any.
-    pub(crate) fn abort_active_turn(&self) -> bool {
+    pub fn abort_active_turn(&self) -> bool {
         let cancel = lock(&self.inner.active_cancel).clone();
         match cancel {
             Some(cancel) => {
@@ -45,7 +45,7 @@ impl ExtensionRuntime {
         }
     }
 
-    pub(crate) fn is_idle(&self) -> bool {
+    pub fn is_idle(&self) -> bool {
         let (turn_active, wake_empty, taken_empty) = {
             let state = lock(&self.inner.state);
             (
@@ -65,7 +65,7 @@ impl ExtensionRuntime {
             && lock(&self.inner.pending_requests).is_empty()
     }
 
-    pub(crate) fn wait_for_idle(&self, timeout: Duration) -> bool {
+    pub fn wait_for_idle(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         loop {
             if self.is_idle() {
@@ -80,11 +80,11 @@ impl ExtensionRuntime {
         }
     }
 
-    pub(crate) fn emit_session_control(&self, request: SessionControlRequest) {
+    pub fn emit_session_control(&self, request: SessionControlRequest) {
         lock(&self.inner.session_control_requests).push_back(request);
     }
 
-    pub(crate) fn take_session_control_request(&self) -> Option<SessionControlRequest> {
+    pub fn take_session_control_request(&self) -> Option<SessionControlRequest> {
         lock(&self.inner.session_control_requests).pop_front()
     }
 

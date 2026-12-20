@@ -66,9 +66,7 @@ fn host_for(
         budget: None,
         extension_definitions: Vec::new(),
         builtin_tool_names: Default::default(),
-        #[cfg(feature = "scripting")]
         extension_hooks: loom_core::HookRegistry::new(),
-        #[cfg(feature = "scripting")]
         extension_set: None,
     };
     let host = SubagentHost::new(context).unwrap();

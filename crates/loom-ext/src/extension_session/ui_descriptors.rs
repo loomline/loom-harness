@@ -6,11 +6,11 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use loom_core::{ErrorKind, LoomError};
-use loom_ext::{
+use crate::{
     Generation, MAX_UI_DESCRIPTORS, MAX_UI_RENDER_DESCRIPTORS, UiDescriptor, UiDescriptorSink,
     UiRenderDescriptor, UiRenderKind, validate_ui_descriptor, validate_ui_render_descriptor,
 };
+use loom_core::{ErrorKind, LoomError};
 
 use super::{ExtensionRuntime, lock};
 
@@ -119,7 +119,7 @@ impl ExtensionRuntime {
 
     /// Current descriptors sorted by `(extension, id)` and render descriptors
     /// sorted by `(extension, kind, custom_type)`.
-    pub(crate) fn ui_descriptor_state(&self) -> (Vec<UiDescriptor>, Vec<UiRenderDescriptor>) {
+    pub fn ui_descriptor_state(&self) -> (Vec<UiDescriptor>, Vec<UiRenderDescriptor>) {
         let descriptors = lock(&self.inner.ui_descriptors.descriptors)
             .values()
             .map(|stored| stored.descriptor.clone())
@@ -134,7 +134,7 @@ impl ExtensionRuntime {
     /// Drains a full descriptor replacement when state changed since the last
     /// call. The dirty flag is cleared atomically before reading maps so a
     /// concurrent mutation marks a later update dirty.
-    pub(crate) fn take_ui_descriptor_updates(
+    pub fn take_ui_descriptor_updates(
         &self,
     ) -> Option<(Vec<UiDescriptor>, Vec<UiRenderDescriptor>)> {
         if !self
@@ -150,7 +150,7 @@ impl ExtensionRuntime {
 
     /// Clears every descriptor and render descriptor owned by any extension.
     /// Used on session identity reset.
-    pub(crate) fn clear_ui_descriptors(&self) {
+    pub fn clear_ui_descriptors(&self) {
         let removed_descriptors = {
             let mut map = lock(&self.inner.ui_descriptors.descriptors);
             let had_entries = !map.is_empty();
@@ -170,8 +170,7 @@ impl ExtensionRuntime {
 
     /// Drops descriptors written by replaced generations after a reload while
     /// preserving descriptors the new generation declared while loading.
-    #[cfg(feature = "scripting")]
-    pub(crate) fn clear_stale_ui_descriptors(&self, generation: Generation) {
+    pub fn clear_stale_ui_descriptors(&self, generation: Generation) {
         let removed_descriptors = {
             let mut map = lock(&self.inner.ui_descriptors.descriptors);
             let before = map.len();
@@ -191,7 +190,7 @@ impl ExtensionRuntime {
 
     /// Removes descriptors marked ephemeral at the start of a turn while
     /// leaving persistent descriptors in place until replaced or cleared.
-    pub(crate) fn clear_ephemeral_ui_descriptors(&self) {
+    pub fn clear_ephemeral_ui_descriptors(&self) {
         let mut map = lock(&self.inner.ui_descriptors.descriptors);
         let before = map.len();
         map.retain(|_, stored| !stored.descriptor.ephemeral);

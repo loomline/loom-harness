@@ -1,10 +1,16 @@
-//! Runtime extension contracts and registry for loom-harness.
+//! Runtime extension contracts, registry, host abstraction, and session
+//! runtime for loom-harness.
 //!
 //! This crate is the single extension API shared by Rust built-in extensions
-//! and the Lua bridge. It is pure contracts and ordered registries: no
-//! filesystem, network, executor, or scripting runtime dependencies. Host
-//! applications discover packages, read files, and own persistence through the
-//! [`EntrySink`] trait.
+//! and external extension hosts. It owns ordered registries, the
+//! [`ExtensionRuntimeHost`]/[`ExtensionHostFactory`] contract used by hosts to
+//! plug in a concrete runtime, and the provider-agnostic
+//! [`extension_session::ExtensionRuntime`] wiring (input admission, state
+//! updates, wake queue, jobs, and execution scopes). It carries no scripting
+//! runtime, network, or application dependency: host applications discover
+//! packages, read files, and own persistence through [`EntrySink`] and the
+//! host factory traits, while `loom-script` implements the Lua host and
+//! `loom-coding-agent` injects the chosen factory per session.
 //!
 //! # Manifests and capabilities
 //!
@@ -58,7 +64,9 @@ mod cache;
 mod capability;
 mod context;
 mod event;
+pub mod extension_session;
 mod host;
+pub mod host_runtime;
 mod lifecycle;
 mod lock;
 mod manifest;
@@ -89,6 +97,10 @@ pub use event::{
 pub use host::{
     ExtensionBuilder, ExtensionHost, GenerationHost, dispatch_event, dispatch_event_with_scope,
     notify_event, notify_event_with_scope, run_session_shutdown, run_session_start,
+};
+pub use host_runtime::{
+    ExtensionHostError, ExtensionHostFactory, ExtensionHostInfo, ExtensionHostRequest,
+    ExtensionRuntimeHost, ScopedExtensionRuntime,
 };
 pub use lifecycle::{
     SessionControlSink, SessionMutation, SessionMutationDecision, SessionMutationHandler,

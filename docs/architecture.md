@@ -49,8 +49,8 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
                        extension-value definition adapter (extension.rs)
   loom-testing/        ScriptedProvider, MemorySessionStore, MemoryBlobStore, MockUiBroker fixtures + conformance tests
   loom-ext/            Extension manifest/jobs/bus/cache/lifecycle/nested-tool/UI-descriptor contracts, generic
-                       ExtensionValue registrations, generation registry, host/api, extension UI contracts/broker
-                       (ui.rs, ui_descriptors.rs)
+                       ExtensionValue registrations, generation registry, host/api, host_runtime trait/factory,
+                       generic extension_session runtime, extension UI contracts/broker (ui.rs, ui_descriptors.rs)
   loom-packages/       Package sources, PackageManager, content-addressed lockfile (digests/dependencies/rollback/local links/provenance),
                        static inspect, optional PackageValidator delegation, consent
   loom-script/         Lua extension layer on loom-ext: per-generation actor VM with reentrant nested-tool bridge,
@@ -425,6 +425,21 @@ frontends.
   attributable). `extensions/loom-goal/` is the bundled default-enabled goal
   plugin (state machine, verifier, continuation, budget, blocker audit, `/goal`
   commands/modal UI).
+- Extension hosts are pluggable through `loom-ext::host_runtime`:
+  `ExtensionHostFactory::create` builds an `ExtensionRuntimeHost` for a
+  session request (workspace layout, scope, capabilities, configs, package
+  dirs, and sinks), and `preview` validates without sink side effects. The
+  host owns discovery, lifecycle, reload, scoped views, commands, and
+  metadata; `loom-ext::extension_session` owns the generic session wiring
+  shared by every host. `loom-script` implements the trait with
+  `LoomScriptHostFactory`; `loom-ext` never depends on `loom-script`,
+  `loom-app-server`, or `loom-coding-agent`. Coding-agent sessions select the
+  host through `SessionOptions` (`ExtensionHostOption::{Default, Disabled,
+  Custom}`): `Default` uses the Lua host when the `scripting` feature is
+  enabled and otherwise disables extensions, `Disabled`/`without_extensions`
+  loads no extensions, tools, hooks, middleware, or bundled goal package
+  while turns still run, and `Custom` injects a secondary host factory.
+  `loom-embed` forwards the same choice through its builder.
 - Lua scripts run in `loom-script` (`mlua`) behind the `scripting` cargo
   feature: each generation owns one actor OS thread with a `!Send` Lua state
   and local task set, communicating over JSON actor messages; scripts are
@@ -1141,7 +1156,7 @@ frontends.
   entries; themes, resource filters (`!`, `+scope:pattern`, `-scope:pattern`),
   and discovery hooks follow trust/precedence; `SessionOptions` injects stores,
   summarizer, auth stores, config dir, clock, model catalog, resource loader,
-  and event sink.
+  event sink, and extension host choice/factory.
 - Packaging and embedding: package manifests validate statically (including
   optional `runtime` identifier, config schema, resources, and subagent files)
   and `loom-packages` stays language-agnostic by delegating entry validation to
@@ -1155,7 +1170,8 @@ frontends.
   consent, and provenance are trust decisions and attribution records, not a
   sandbox or OS-level confinement, and loaded extension code runs with host
   privileges. `loom-embed` builds sessions and
-  app-server hosts from injected services without owning contracts; `loom-ext-rpc`
+  app-server hosts from injected services (including the extension host
+  choice/factory) without owning contracts; `loom-ext-rpc`
   is a capability-negotiated subset over a same-user subprocess (proxied tools
   and commands, one-way event notifications, hooks reserved/rejected) with
   language/fault isolation, not semantic parity or a security sandbox;

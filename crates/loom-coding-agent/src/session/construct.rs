@@ -226,7 +226,8 @@ impl CodingSession {
             plan.is_active(),
             &extension_runtime.last_trigger(),
         );
-        let loaded = load_session_extensions(
+        let extension_host_factory = services.extension_host_factory();
+        let loaded = match load_session_extensions(
             &workspace,
             &config,
             &user_config_dir,
@@ -237,7 +238,15 @@ impl CodingSession {
             extension_ui_slot.clone(),
             &main_scope,
             &catalog,
-        );
+            extension_host_factory.as_ref(),
+            services.use_bundled_goal(),
+        ) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                let _ = store.delete(&session_id);
+                return Err(error);
+            }
+        };
         let extensions = loaded.extensions;
         let resources = loaded.resources;
         let package_dirs = loaded.package_dirs;
@@ -312,10 +321,8 @@ impl CodingSession {
             extension_definitions: merged_subagent_definitions(&extensions, &package_subagents),
             model_info: Some(resolved.info.clone()),
             builtin_tool_names: HashSet::new(),
-            #[cfg(feature = "scripting")]
             extension_hooks: extension_only_hooks(&extensions, &main_scope),
-            #[cfg(feature = "scripting")]
-            extension_set: extensions.as_ref().map(|host| host.current()),
+            extension_set: extensions.clone(),
         })?;
         subagent.set_nested_runtime(extension_runtime.clone());
         let builtins = construct_builtins(
@@ -740,6 +747,7 @@ impl CodingSession {
             plan.is_active(),
             &extension_runtime.last_trigger(),
         );
+        let extension_host_factory = services.extension_host_factory();
         let loaded = load_session_extensions(
             &workspace,
             &config,
@@ -751,7 +759,9 @@ impl CodingSession {
             extension_ui_slot.clone(),
             &main_scope,
             &catalog,
-        );
+            extension_host_factory.as_ref(),
+            services.use_bundled_goal(),
+        )?;
         let extensions = loaded.extensions;
         let resources = loaded.resources;
         let package_dirs = loaded.package_dirs;
@@ -810,10 +820,8 @@ impl CodingSession {
             extension_definitions: merged_subagent_definitions(&extensions, &package_subagents),
             model_info: Some(resolved.info.clone()),
             builtin_tool_names: HashSet::new(),
-            #[cfg(feature = "scripting")]
             extension_hooks: extension_only_hooks(&extensions, &main_scope),
-            #[cfg(feature = "scripting")]
-            extension_set: extensions.as_ref().map(|host| host.current()),
+            extension_set: extensions.clone(),
         })?;
         subagent.set_nested_runtime(extension_runtime.clone());
         let builtins = construct_builtins(

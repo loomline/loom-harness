@@ -1,17 +1,17 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use loom_core::{AgentInput, ContentBlock, ErrorKind, Message, Role};
-use loom_ext::{
+use crate::{
     CapabilityGrant, EntrySink, ExtensionContext, ExtensionEvent, ExtensionId, ExtensionReadEntry,
     ExtensionStateLevel, ExtensionStateStatus, GenerationClock, HostCapabilities, InputDelivery,
     InputOutcome, MODEL_CALL, RuntimeInputRequest, SESSION_READ, SESSION_WRITE, STATE_WRITE,
     TURN_REQUEST,
 };
+use loom_core::{AgentInput, ContentBlock, ErrorKind, Message, Role};
 use serde_json::json;
 
 use super::{TestRuntime, append_custom, default_fixture, manifest, session_entry_kinds};
-use crate::extensions::SessionEntrySink;
+use crate::extension_session::SessionEntrySink;
 
 fn sink(fixture: &TestRuntime) -> SessionEntrySink {
     SessionEntrySink::new(
@@ -101,7 +101,7 @@ fn append_entry_and_state_use_namespaced_entries_and_queue_state_updates() {
     assert_eq!(updates[0].value, json!({"step": 1}));
     let status = updates[0].status.as_ref().unwrap();
     assert_eq!(status.text, "working");
-    assert_eq!(status.level, loom_protocol::ExtensionStateLevel::Warning);
+    assert_eq!(status.level, loom_session::ExtensionStateLevel::Warning);
     assert!(runtime.take_state_updates().is_empty());
 
     ctx.append_state(
@@ -120,7 +120,7 @@ fn append_entry_and_state_use_namespaced_entries_and_queue_state_updates() {
     assert_eq!(updates[0].value, json!({"step": 2}));
     assert_eq!(
         updates[0].status.as_ref().unwrap().level,
-        loom_protocol::ExtensionStateLevel::Success
+        loom_session::ExtensionStateLevel::Success
     );
 
     let legacy = sink(&fixture).append_entry("legacy", json!(true)).unwrap();
@@ -313,7 +313,7 @@ fn capability_checks_fail_closed_before_writing() {
             "turn:request",
         ),
         (
-            ctx.model_complete(loom_ext::ModelCompleteRequest {
+            ctx.model_complete(crate::ModelCompleteRequest {
                 purpose: "p".into(),
                 system: None,
                 messages: vec![Message::user("hi")],

@@ -23,9 +23,10 @@ use loom_subagent::{
 
 use crate::config::{self, Config, ResolvedModel, build_catalog, build_subagent_registry};
 use crate::context_files::ContextPromptHook;
-use crate::extension_runtime::{ExtensionRuntime, NestedAgentSlot};
 use crate::permission::CodingPermissionSnapshot;
 use crate::session_build::SteerHandle;
+use loom_ext::ExtensionRuntimeHost;
+use loom_ext::extension_session::{ExtensionRuntime, NestedAgentSlot};
 
 use derive::derive_child_context;
 use spawn::{ChildMetadata, child_metadata};
@@ -78,12 +79,10 @@ pub struct SubagentContext {
     pub builtin_tool_names: HashSet<String>,
     /// Extension-provided hooks separate from inherited built-in hooks so a
     /// child derivation can replace them with child-scoped adapters.
-    #[cfg(feature = "scripting")]
     pub extension_hooks: HookRegistry,
-    /// Loaded scripting extensions, if any, for deriving scoped child tools,
-    /// hooks, and middlewares.
-    #[cfg(feature = "scripting")]
-    pub extension_set: Option<Arc<loom_script::ExtensionSet>>,
+    /// Extension host, if any, for deriving scoped child tools, hooks, and
+    /// middlewares.
+    pub extension_set: Option<Arc<dyn ExtensionRuntimeHost>>,
 }
 
 impl SubagentContext {
@@ -97,7 +96,6 @@ impl SubagentContext {
         for hook in self.hooks.hooks() {
             hooks.add(hook.clone());
         }
-        #[cfg(feature = "scripting")]
         for hook in self.extension_hooks.hooks() {
             hooks.add(hook.clone());
         }
@@ -274,7 +272,6 @@ impl SubagentHost {
     }
 
     /// Nested tool executor bound to `child_session_id`'s own agent slot.
-    #[cfg(feature = "scripting")]
     pub(crate) fn nested_sink_for_child(
         &self,
         child_session_id: &str,

@@ -5,7 +5,7 @@ use loom_core::{AgentEndReason, CancellationToken};
 use super::ExtensionRuntime;
 
 /// RAII guard that clears active-turn state and records interruption on cancel.
-pub(crate) struct TurnActiveGuard {
+pub struct TurnActiveGuard {
     runtime: ExtensionRuntime,
     cancel: CancellationToken,
     interrupted: bool,
@@ -23,17 +23,17 @@ impl TurnActiveGuard {
     }
 
     #[cfg(test)]
-    pub(crate) fn mark_interrupted(&mut self) {
+    pub fn mark_interrupted(&mut self) {
         self.interrupted = true;
     }
 
-    pub(crate) fn end_reason(&mut self, reason: Option<&AgentEndReason>) {
+    pub fn end_reason(&mut self, reason: Option<&AgentEndReason>) {
         if matches!(reason, Some(AgentEndReason::Cancelled)) || self.cancel.is_cancelled() {
             self.interrupted = true;
         }
     }
 
-    pub(crate) fn finish(mut self) {
+    pub fn finish(mut self) {
         self.finished = true;
         let interrupted = self.interrupted || self.cancel.is_cancelled();
         self.runtime.finish_turn(interrupted);
@@ -50,7 +50,7 @@ impl Drop for TurnActiveGuard {
 }
 
 /// Job task execution entry point used by the job module.
-pub(crate) fn spawn_detached<F>(future: F)
+pub fn spawn_detached<F>(future: F)
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {

@@ -8,16 +8,16 @@ mod sink;
 
 use std::sync::{Arc, Mutex};
 
-use loom_core::{AgentInput, ContentBlock, Message, Role};
-use loom_ext::{
+use crate::{
     ExtensionHost, ExtensionManifest, ExtensionSnapshot, Generation, HostCapabilities,
     InputDelivery, RuntimeInputRequest,
 };
+use loom_core::{AgentInput, ContentBlock, Message, Role};
 use loom_session::{EntryKind, FileSessionStore, SessionStore};
 use serde_json::Value;
 use tempfile::TempDir;
 
-use crate::config::ExtensionRuntimeSettings;
+use super::ExtensionRuntimeSettings;
 
 use super::ExtensionRuntime;
 
