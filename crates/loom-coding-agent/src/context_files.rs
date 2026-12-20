@@ -3,52 +3,13 @@
 //! `APPEND_SYSTEM.md` suffix. Files are re-read per model call so edits apply
 //! to a running session.
 
-use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
 
 use loom_core::{Hook, LoomError, PromptSection};
 use loom_runtime::{ContextFileEntry, ContextFilePolicy};
 
 /// Upper bound on the combined `AGENTS.md` context body, in bytes.
 pub const CONTEXT_MAX_BYTES: usize = loom_runtime::DEFAULT_CONTEXT_MAX_BYTES;
-
-fn canonical_workspace_key(workspace: &Path) -> PathBuf {
-    fs::canonicalize(workspace)
-        .or_else(|_| std::path::absolute(workspace))
-        .unwrap_or_else(|_| workspace.to_path_buf())
-}
-
-fn workspace_trust_map() -> &'static RwLock<HashMap<PathBuf, bool>> {
-    static TRUST: OnceLock<RwLock<HashMap<PathBuf, bool>>> = OnceLock::new();
-    TRUST.get_or_init(|| RwLock::new(HashMap::new()))
-}
-
-/// Records whether the project at `workspace` is user-trusted so prompt and
-/// hook call sites that do not carry a `Config` can read the same policy.
-pub(crate) fn record_workspace_trust(workspace: &Path, trusted: bool) {
-    let key = canonical_workspace_key(workspace);
-    workspace_trust_map()
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key, trusted);
-}
-
-/// Fails closed (`false`) when no trust decision was recorded for the
-/// workspace or one of its ancestors.
-pub(crate) fn workspace_is_trusted(workspace: &Path) -> bool {
-    let key = canonical_workspace_key(workspace);
-    let map = workspace_trust_map()
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
-    for ancestor in key.ancestors() {
-        if let Some(trusted) = map.get(ancestor) {
-            return *trusted;
-        }
-    }
-    false
-}
 
 /// Coding-agent instruction file policy: trust-gated `SYSTEM.md` and
 /// `APPEND_SYSTEM.md` overrides around the merged `AGENTS.md` ancestry.
@@ -207,9 +168,9 @@ impl ContextPromptHook {
 #[async_trait::async_trait]
 impl Hook for ContextPromptHook {
     async fn on_system_prompt(&self, sections: &mut Vec<PromptSection>) -> Result<(), LoomError> {
-        let trusted = self
-            .trust_project
-            .unwrap_or_else(|| workspace_is_trusted(&self.workspace));
+        // Explicit per-hook trust only: a hook without a trust decision fails
+        // closed instead of consulting shared process state.
+        let trusted = self.trust_project.unwrap_or(false);
         apply_context_sections_with_trust(
             sections,
             &self.workspace,

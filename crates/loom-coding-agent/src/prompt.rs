@@ -27,13 +27,14 @@ pub(crate) fn default_guidelines_section() -> PromptSection {
 
 /// Structured, deterministic system prompt. Sections stay addressable so
 /// snapshots can report per-section changes; the wire prompt is `render()`.
-/// Uses recorded workspace trust and fails closed when none was recorded.
+/// Project trust defaults to false (fail closed); callers with a trust
+/// decision use [`build_system_prompt_sections_with_trust`].
 pub fn build_system_prompt_sections(
     workspace: &Path,
     tools: &[ToolDefinition],
     resources: &ResourceSet,
 ) -> SystemPrompt {
-    build_system_prompt_sections_with_plan(workspace, tools, resources, None)
+    build_system_prompt_sections_with_trust(workspace, tools, resources, false)
 }
 
 /// Builds the prompt sections with explicit project trust for instruction
@@ -49,26 +50,6 @@ pub fn build_system_prompt_sections_with_trust(
         tools,
         resources,
         None,
-        trust_project,
-        &crate::session::config_dir(workspace),
-    )
-}
-
-/// Like [`build_system_prompt_sections`], adding the persisted plan section
-/// after the workspace (or context) section when a non-empty plan file exists,
-/// then applying context instruction files for the workspace.
-pub fn build_system_prompt_sections_with_plan(
-    workspace: &Path,
-    tools: &[ToolDefinition],
-    resources: &ResourceSet,
-    plan: Option<&PlanModeState>,
-) -> SystemPrompt {
-    let trust_project = crate::context_files::workspace_is_trusted(workspace);
-    build_system_prompt_sections_inner(
-        workspace,
-        tools,
-        resources,
-        plan,
         trust_project,
         &crate::session::config_dir(workspace),
     )

@@ -641,3 +641,39 @@ async fn max_turns_config_stops_tool_loop_with_max_turns_reason() {
         "read target exists"
     );
 }
+
+#[tokio::test]
+async fn trusted_session_does_not_leak_trust_to_other_prompt_builds() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("SYSTEM.md"), "workspace system override").unwrap();
+
+    let provider = Arc::new(ScriptedProvider::new(Vec::<Vec<ModelEvent>>::new()));
+    let mut config = test_config();
+    config.trust_project = true;
+    let _trusted = CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+
+    // Public fail-closed builders and untrusted hooks must not inherit project
+    // trust from another session in the same process.
+    let prompt = loom_coding_agent::prompt::build_system_prompt_sections(
+        &workspace,
+        &[],
+        &ResourceSet::default(),
+    );
+    assert!(!prompt.render().contains("workspace system override"));
+
+    let hook = loom_coding_agent::context_files::ContextPromptHook::new(
+        &workspace,
+        dir.path().join("config"),
+    );
+    let mut sections = base_sections();
+    loom_core::Hook::on_system_prompt(&hook, &mut sections)
+        .await
+        .unwrap();
+    assert!(
+        !sections
+            .iter()
+            .any(|section| section.body.contains("workspace system override"))
+    );
+}

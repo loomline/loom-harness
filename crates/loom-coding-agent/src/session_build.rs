@@ -361,7 +361,6 @@ pub(crate) fn rebuild_agent(
         let _ = toolkit.activate_group(group);
     }
     let definitions = toolkit.active_definitions();
-    crate::context_files::record_workspace_trust(build.workspace, build.config.trust_project);
     let system_prompt = system_prompt_for_with_trust_and_config_dir(
         build.workspace,
         &definitions,

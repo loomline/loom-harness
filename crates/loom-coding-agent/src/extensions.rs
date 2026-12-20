@@ -272,7 +272,6 @@ pub(crate) fn load_session_extensions(
     factory: Option<&Arc<dyn ExtensionHostFactory>>,
     bundled_goal: bool,
 ) -> Result<SessionExtensions, LoomError> {
-    crate::context_files::record_workspace_trust(workspace, config.trust_project);
     let layout = config::workspace_layout_with_config_dir(workspace, config_dir);
     let layer = match factory {
         Some(_) => packages::discover_package_layer_with_base_and_bundled(
@@ -335,7 +334,6 @@ pub(crate) fn reload_session_extensions(
     factory: Option<&Arc<dyn ExtensionHostFactory>>,
     bundled_goal: bool,
 ) -> Result<Option<(Arc<ResourceSet>, Vec<loom_subagent::SubagentDefinition>)>, LoomError> {
-    crate::context_files::record_workspace_trust(workspace, config.trust_project);
     let Some(factory) = factory else {
         return Ok(None);
     };
