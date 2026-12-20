@@ -12,6 +12,7 @@
 pub mod catalog;
 pub mod config;
 pub mod context_files;
+pub mod extensions;
 pub mod mcp;
 pub mod middleware;
 pub mod paths;
@@ -38,6 +39,12 @@ pub use config::{
 pub use context_files::{
     ContextFileEntry, ContextFilePolicy, ContextFileStrategy, DEFAULT_CONTEXT_MAX_BYTES,
     LoadedContext, LoadedContextSection, load_context_files, load_context_sections,
+};
+pub use extensions::{
+    InstalledPackage, PackageDiagnostic, PackageLayer, PackageLayerOptions, ResourceMergeOptions,
+    ResourcePolicyFn, SessionExtensions, build_package_manager, discover_installed_packages,
+    discover_package_layer, merge_resource_sets, merge_resources, merge_resources_blocking,
+    package_manager_config,
 };
 pub use mcp::{
     FileOAuthTokenStore, MCP_CONNECT_TIMEOUT, McpCommandOutcome, McpManager, McpServerConfig,

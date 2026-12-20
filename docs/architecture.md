@@ -83,7 +83,8 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
                        line REPL, headless --print, --app-server, `loom ext`
   loom-runtime/        Generic host foundations: explicit session paths, injectable services, layered runtime config,
                        model catalog/provider assembly, context file loading, prompt assembly, tool overlay,
-                       middleware ordering, permission policy seams, provider-backed summarizer
+                       middleware ordering, permission policy seams, provider-backed summarizer,
+                       extension package-layer discovery and session extension orchestration
   loom-policy/         Permission rule engine (command/path globs, escape_glob), dangerous-command heuristic, GuardedTool
   loom-resources/      SKILL.md / prompt / theme discovery with project trust, filters/discovery hooks, ResourceLoader,
                        template render/render_args, SkillTool, manifest-bundled package resources
@@ -456,8 +457,23 @@ frontends.
   middleware, or bundled goal package while turns still run, and `Custom`
   injects a secondary host factory that receives explicit package directories
   only (no bundled goal). `[extensions] enabled = false` disables all of these
-  paths. `loom-embed` forwards the same choice through its builder.
-- Lua scripts run in `loom-script` (`mlua`) behind the `scripting` cargo
+  paths. `loom-embed` forwards the same choice through its builder.- `loom-runtime::extensions` orchestrates the generic host side of that
+  boundary without embedding a script host or application defaults.
+  `discover_package_layer` scans installed user and trusted project package
+  roots (plus explicit package dirs), validates manifests statically with an
+  optional injected `PackageValidator`, accepts packages against host
+  capabilities including skills contributed by earlier accepted packages, and
+  returns ordered package dirs, merged bundled resources, package subagent
+  definitions, and diagnostics. `SessionExtensions` wraps an optional
+  `ExtensionHostFactory` and its `ExtensionRuntimeHost`: it forwards the
+  request, exposes scoped tools/hooks/middleware/providers/commands/skills/
+  templates/extension values and adapted subagent definitions, dispatches
+  extension events with `ExecutionScope`, tracks lifecycle and runtime errors
+  for host display, and reloads when package dirs or host state change; with
+  no factory it yields empty views while resource merging still applies base,
+  package, registered, discovery-hook, filter, and optional host policy
+  stages. Hosts own overlay policy when combining these views with their own
+  tools.- Lua scripts run in `loom-script` (`mlua`) behind the `scripting` cargo
   feature: each generation owns one actor OS thread with a `!Send` Lua state
   and local task set, communicating over JSON actor messages; scripts are
   trusted code with host privileges (capability tokens are not a sandbox).

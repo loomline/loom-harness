@@ -9,6 +9,7 @@ loom-core = { path = "../loom-core" }
 loom-ext = { path = "../loom-ext" }
 loom-layout = { path = "../loom-layout" }
 loom-mcp = { path = "../loom-mcp" }
+loom-packages = { path = "../loom-packages" }
 loom-policy = { path = "../loom-policy" }
 loom-providers = { path = "../loom-providers" }
 loom-resources = { path = "../loom-resources" }
@@ -19,6 +20,7 @@ futures = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+toml = "0.8"
 
 [dev-dependencies]
 loom-testing = { path = "../loom-testing" }

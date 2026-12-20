@@ -1715,6 +1715,7 @@ dependencies = [
  "loom-ext",
  "loom-layout",
  "loom-mcp",
+ "loom-packages",
  "loom-policy",
  "loom-providers",
  "loom-resources",
@@ -1725,6 +1726,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "toml",
 ]
 
 [[package]]
