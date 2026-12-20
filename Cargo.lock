@@ -1759,6 +1759,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "loom-secondary-host"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "loom-core",
+ "loom-ext",
+ "loom-layout",
+ "loom-resources",
+ "loom-runtime",
+ "loom-script",
+ "loom-session",
+ "loom-testing",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "loom-session"
 version = "0.1.0"
 dependencies = [
