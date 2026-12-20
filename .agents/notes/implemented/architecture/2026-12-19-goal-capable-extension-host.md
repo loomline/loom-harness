@@ -478,8 +478,9 @@ The shipped behavior is covered by deterministic offline tests:
 
 - `extensions/loom-goal/main.lua`, `manifest.toml`, and `config.schema.json`
   live in the repository-level `extensions/loom-goal/` package; the coding-agent
-  embeds them through `include_str!` and materializes them into a deterministic
-  temp cache for bundled loading. `extensions/loom-goal-tests/` (a workspace
+  embeds them through `include_str!` and materializes them safely under
+  `<config_dir>/bundled/loom-goal/<version>/` for bundled loading.
+  `extensions/loom-goal-tests/` (a workspace
   test package) covers bundled loading/config/disable, goal tools and commands,
   plan mode, blocker/empty/failure/budget/usage/cancel state transitions,
   verifier pass/fail/malformed/cancel paths and retries, request-context

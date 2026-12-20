@@ -73,7 +73,7 @@ Every service is optional; unset services resolve the coding-agent defaults.
 | `with_event_sink(Arc<dyn SessionEventSink>)` | Turn event observer | None (caller callback only) |
 | `with_extension_host(ExtensionHostOption)` | Session extension host choice: `Default`, `Disabled`, or `Custom(Arc<dyn ExtensionHostFactory>)` | `Default` (Lua host with `scripting`, otherwise disabled) |
 | `with_extension_host_factory(Arc<dyn ExtensionHostFactory>)` | Injects a custom extension host (`ExtensionHostOption::Custom`) | None |
-| `without_extensions()` | Disables the extension host, extension tools/hooks/middleware, and bundled goal package | Extensions enabled by default |
+| `without_extensions()` | Disables the extension host, extension tools/hooks/middleware, and bundled goal package | Extensions enabled by default (`[extensions] enabled = false` disables host-wide) |
 | `with_ui_broker(Arc<dyn loom_ext::ExtensionUiBroker>)` | Extension UI broker for directly built sessions | None (extension UI calls fail closed) |
 | `with_host_ui_broker(Arc<dyn loom_app_server::ExtensionUiBroker>)` | Host/protocol UI broker; wins over `with_ui_broker` | Adapts `with_ui_broker` through serde bridge |
 | `with_journal_dir(Path)` | App-server event journal directory | In-memory journal |
@@ -82,10 +82,16 @@ Every service is optional; unset services resolve the coding-agent defaults.
 | `with_extension_ui_timeout(Duration)` | App-server UI wait timeout | `DEFAULT_EXTENSION_UI_TIMEOUT` |
 
 Extension hosts implement `loom_ext::ExtensionHostFactory`; the default host is
-the Lua host from `loom-script` when the `scripting` feature is enabled.
+the Lua host from `loom-script` when the `scripting` feature is enabled and
+includes the bundled `loom-goal` package materialized under
+`<config_dir>/bundled/loom-goal/<version>/` with symlink rejection, content
+verification, atomic replacement, and failure reporting as extension errors.
 `without_extensions()` or `with_extension_host(ExtensionHostOption::Disabled)`
 keeps the session turn loop working with no extension host loaded;
-`with_extension_host_factory` installs a host without changing harness crates.
+`with_extension_host_factory` installs a host without changing harness crates
+and receives explicit package directories only, not the bundled goal. Config
+`[extensions] enabled = false` disables all extension loading, including the
+bundled goal and injected hosts.
 
 `with_config_dir` is the isolation switch: when set, config loading, resources,
 packages, MCP config, extensions, and `/permissions` style config writes use

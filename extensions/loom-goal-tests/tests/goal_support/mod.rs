@@ -12,7 +12,7 @@ use loom_app_server::{
     ExtensionUiRequest as HostUiRequest,
 };
 use loom_coding_agent::config::{Config, ModelOverride};
-use loom_coding_agent::session::CodingSession;
+use loom_coding_agent::session::{CodingSession, SessionOptions};
 use loom_core::{
     AgentEndReason, CancellationToken, ContentBlock, ContextTrust, LoomError, Message, ModelEvent,
     ModelProvider, ModelRequest, ModelStream, Role, StopReason, ToolContext, ToolResult, Usage,
@@ -61,12 +61,20 @@ pub fn goal_config(value: Value) -> Config {
     config
 }
 
+pub fn config_dir_for(workspace: &Path) -> PathBuf {
+    workspace
+        .parent()
+        .map(|parent| parent.join("loom-config"))
+        .unwrap_or_else(|| workspace.join(".loom-config"))
+}
+
 pub fn session_with_config(
     workspace: &Path,
     config: Config,
     provider: Arc<dyn ModelProvider>,
 ) -> CodingSession {
-    CodingSession::new_with_provider(workspace, config, provider).unwrap()
+    let options = SessionOptions::new().with_config_dir(config_dir_for(workspace));
+    CodingSession::new_with_options(workspace, config, provider, options).unwrap()
 }
 
 pub fn session_with(workspace: &Path, provider: Arc<dyn ModelProvider>) -> CodingSession {

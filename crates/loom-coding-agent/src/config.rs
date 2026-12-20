@@ -110,6 +110,11 @@ pub struct Config {
     /// extracted into `extension_runtime` instead.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extensions: BTreeMap<String, serde_json::Value>,
+    /// Host-wide extension switch parsed from `[extensions].enabled`. `None`
+    /// and `Some(true)` load extensions; `Some(false)` disables the extension
+    /// host, bundled goal, and injected extension hosts for the session.
+    #[serde(skip)]
+    pub extensions_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "ExtensionRuntimeSettings::is_default")]
     pub extension_runtime: ExtensionRuntimeSettings,
 }
@@ -569,6 +574,7 @@ impl Config {
             // config must not override the user's terminal appearance.
             ui: self.ui.clone(),
             extensions: merged_extensions.0,
+            extensions_enabled: merged_extensions.2,
             extension_runtime: merged_extensions.1,
         }
     }

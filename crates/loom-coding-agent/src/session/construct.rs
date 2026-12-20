@@ -226,7 +226,7 @@ impl CodingSession {
             plan.is_active(),
             &extension_runtime.last_trigger(),
         );
-        let extension_host_factory = services.extension_host_factory();
+        let extension_host_factory = services.extension_host_factory_for(&config);
         let loaded = match load_session_extensions(
             &workspace,
             &config,
@@ -239,7 +239,7 @@ impl CodingSession {
             &main_scope,
             &catalog,
             extension_host_factory.as_ref(),
-            services.use_bundled_goal(),
+            services.use_bundled_goal_for(&config),
         ) {
             Ok(loaded) => loaded,
             Err(error) => {
@@ -747,7 +747,7 @@ impl CodingSession {
             plan.is_active(),
             &extension_runtime.last_trigger(),
         );
-        let extension_host_factory = services.extension_host_factory();
+        let extension_host_factory = services.extension_host_factory_for(&config);
         let loaded = load_session_extensions(
             &workspace,
             &config,
@@ -760,7 +760,7 @@ impl CodingSession {
             &main_scope,
             &catalog,
             extension_host_factory.as_ref(),
-            services.use_bundled_goal(),
+            services.use_bundled_goal_for(&config),
         )?;
         let extensions = loaded.extensions;
         let resources = loaded.resources;

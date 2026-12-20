@@ -167,3 +167,8 @@ name = "session_content"
 path = "tests/session_content.rs"
 required-features = ["scripting"]
 
+[[test]]
+name = "bundled_goal"
+path = "tests/bundled_goal.rs"
+required-features = ["scripting"]
+

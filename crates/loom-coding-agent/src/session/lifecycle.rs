@@ -48,9 +48,10 @@ impl CodingSession {
             &self.config,
             &config_dir,
             &base_resources,
+            self.services.use_bundled_goal_for(&self.config),
         );
         let source_changed = !self.subagent.extension_sources_match(fingerprint);
-        let extension_host_factory = self.services.extension_host_factory();
+        let extension_host_factory = self.services.extension_host_factory_for(&self.config);
         if source_changed && let Some(factory) = extension_host_factory.as_ref() {
             // The extension host has no rollback API, so validate a candidate
             // extension generation before reload_session_extensions swaps the
@@ -78,7 +79,7 @@ impl CodingSession {
             &main_scope,
             &self.catalog,
             extension_host_factory.as_ref(),
-            self.services.use_bundled_goal(),
+            self.services.use_bundled_goal_for(&self.config),
         )?
         else {
             return Ok(false);
@@ -129,7 +130,7 @@ impl CodingSession {
             &layout,
             &self.config,
             base_resources,
-            self.services.use_bundled_goal(),
+            self.services.use_bundled_goal_for(&self.config),
         );
         let capability_resources = merge_preview_resources(base_resources, &layer.resources);
         let scope = self.main_scope();

@@ -20,6 +20,9 @@ use loom_subagent::SubagentDefinition;
 use crate::config::Config;
 use crate::session::config_dir;
 
+#[cfg(feature = "scripting")]
+mod bundled_goal;
+
 /// One installed package version directory discovered under a scope root.
 #[derive(Debug, Clone)]
 pub(crate) struct InstalledPackage {
@@ -336,72 +339,6 @@ fn merge_resources(target: &mut ResourceSet, source: &ResourceSet, include_error
     }
 }
 
-#[cfg(feature = "scripting")]
-const BUNDLED_GOAL_VERSION: &str = "0.1.0";
-
-#[cfg(feature = "scripting")]
-const BUNDLED_GOAL_NAME: &str = "loom-goal";
-
-#[cfg(feature = "scripting")]
-const BUNDLED_GOAL_FILES: &[(&str, &str)] = &[
-    (
-        "manifest.toml",
-        include_str!("../../../extensions/loom-goal/manifest.toml"),
-    ),
-    (
-        "config.schema.json",
-        include_str!("../../../extensions/loom-goal/config.schema.json"),
-    ),
-    (
-        "main.lua",
-        include_str!("../../../extensions/loom-goal/main.lua"),
-    ),
-];
-
-/// Materializes the bundled `loom-goal` package into a deterministic cache
-/// directory outside the workspace and user config trees. File contents are
-/// written only when missing or different so concurrent sessions sharing the
-/// cache converge on identical bytes.
-#[cfg(feature = "scripting")]
-fn materialize_bundled_goal_package() -> Option<PathBuf> {
-    let dir = std::env::temp_dir()
-        .join("loom-bundled")
-        .join(format!("{BUNDLED_GOAL_NAME}-{BUNDLED_GOAL_VERSION}"));
-    if let Err(error) = materialize_bundled_goal_files(&dir) {
-        let _ = error;
-        return None;
-    }
-    Some(dir)
-}
-
-#[cfg(feature = "scripting")]
-fn materialize_bundled_goal_files(dir: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    let meta = std::fs::symlink_metadata(dir)?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(std::io::Error::other(format!(
-            "bundled package cache path is not a directory: {}",
-            dir.display()
-        )));
-    }
-    for (name, content) in BUNDLED_GOAL_FILES {
-        let path = dir.join(name);
-        if let Ok(meta) = std::fs::symlink_metadata(&path) {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(std::io::Error::other(format!(
-                    "bundled package file is not a regular file: {}",
-                    path.display()
-                )));
-            }
-            if std::fs::read_to_string(&path).is_ok_and(|existing| existing == *content) {
-                continue;
-            }
-        }
-        std::fs::write(&path, content)?;
-    }
-    Ok(())
-}
-
 fn load_bundled_resources(package: &InstalledPackage) -> ResourceSet {
     let mut resources = load_package_resources_with_themes(
         &package.dir,
@@ -536,7 +473,12 @@ pub(crate) fn discover_package_layer_with_base(
     config: &Config,
     base: &ResourceSet,
 ) -> PackageLayer {
-    discover_package_layer_with_base_and_bundled(layout, config, base, true)
+    discover_package_layer_with_base_and_bundled(
+        layout,
+        config,
+        base,
+        config.extensions_host_enabled(),
+    )
 }
 
 /// Like [`discover_package_layer_with_base`], with control over whether the
@@ -620,14 +562,38 @@ pub(crate) fn discover_package_layer_with_base_and_bundled(
     }
     accepted.sort_by_key(|(index, _, _, _)| *index);
     #[cfg(feature = "scripting")]
-    let bundled_goal = if include_bundled_goal {
+    let bundled_goal = if include_bundled_goal && config.extensions_host_enabled() {
         let installed_goal = accepted
             .iter()
-            .any(|(_, package, _, _)| package.manifest.name == BUNDLED_GOAL_NAME);
+            .any(|(_, package, _, _)| package.manifest.name == bundled_goal::BUNDLED_GOAL_NAME);
         if installed_goal {
             None
         } else {
-            materialize_bundled_goal_package()
+            match layout.config_dir() {
+                Some(config_dir) => match bundled_goal::materialize(config_dir) {
+                    Ok(dir) => Some(dir),
+                    Err(error) => {
+                        errors.push(ResourceError::new(
+                            bundled_goal::target_dir(config_dir),
+                            format!(
+                                "bundled package `{}` could not be materialized: {error}",
+                                bundled_goal::BUNDLED_GOAL_NAME
+                            ),
+                        ));
+                        None
+                    }
+                },
+                None => {
+                    errors.push(ResourceError::new(
+                        layout.state_dir(),
+                        format!(
+                            "bundled package `{}` could not be materialized: user config directory is unavailable",
+                            bundled_goal::BUNDLED_GOAL_NAME
+                        ),
+                    ));
+                    None
+                }
+            }
         }
     } else {
         None
@@ -751,4 +717,30 @@ pub(crate) fn build_package_manager_for_workspace_with_base(
     let layout = crate::config::workspace_layout_with_config_dir(workspace, config_dir);
     let resources = capability_resources_with_base(&layout, config, base);
     build_package_manager(&layout, config, &resources)
+}
+
+#[cfg(all(test, feature = "scripting"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_goal_without_config_dir_fails_closed() {
+        let layout = WorkspaceLayout::new("/nonexistent-workspace", ".loom");
+        let layer = discover_package_layer_with_base_and_bundled(
+            &layout,
+            &Config::default(),
+            &ResourceSet::default(),
+            true,
+        );
+        assert!(layer.dirs.is_empty());
+        assert!(
+            layer.resources.errors.iter().any(|error| {
+                let message = error.to_string();
+                message.contains("loom-goal")
+                    && message.contains("user config directory is unavailable")
+            }),
+            "{:?}",
+            layer.resources.errors
+        );
+    }
 }

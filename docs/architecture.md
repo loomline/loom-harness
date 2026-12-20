@@ -403,7 +403,11 @@ frontends.
   validated fail-closed against the manifest's `config_schema` before injecting
   `ctx.config`; invalid config records a load error and disables the extension.
   Host-wide `[extensions]` scalars set `max_consecutive_turns`,
-  `max_pending_inputs`, and `model_job_timeout_ms`.
+  `max_pending_inputs`, and `model_job_timeout_ms`; `[extensions] enabled = false`
+  disables all extension loading for the session, including the bundled
+  `loom-goal` package and injected custom hosts. The switch defaults to enabled,
+  requires `trust_project` for a project layer, and stays disabled once the user
+  layer disables it (a trusted project layer can disable but not re-enable).
 - Goal-capable extension runtime: extensions register actionable `agent_settled`
   handlers (dispatched only at true session idle via app-server `notify_settled`
   or directly) and submit host-admitted inputs with `ctx.request_input`
@@ -427,7 +431,15 @@ frontends.
   scoped extension adapters (main-scope tools hidden from children; child usage
   attributable). `extensions/loom-goal/` is the bundled default-enabled goal
   plugin (state machine, verifier, continuation, budget, blocker audit, `/goal`
-  commands/modal UI).
+  commands/modal UI). The coding agent embeds its files and materializes them
+  under `<config_dir>/bundled/loom-goal/<version>/` (never the shared temp
+  directory): every target path component must be a real directory or regular
+  file (symlinks and other file types are rejected), existing files are
+  verified before use, differing or corrupt regular files are replaced through
+  a unique same-directory temp file and atomic rename, and directories/files
+  use user-only permissions on Unix (0700/0600). Materialization failures are
+  reported as resource/extension load errors and the bundled goal is not
+  loaded; a missing config directory fails closed the same way.
 - Extension hosts are pluggable through `loom-ext::host_runtime`:
   `ExtensionHostFactory::create` builds an `ExtensionRuntimeHost` for a
   session request (workspace layout, scope, capabilities, configs, package
@@ -438,11 +450,13 @@ frontends.
   `LoomScriptHostFactory`; `loom-ext` never depends on `loom-script`,
   `loom-app-server`, or `loom-coding-agent`. Coding-agent sessions select the
   host through `SessionOptions` (`ExtensionHostOption::{Default, Disabled,
-  Custom}`): `Default` uses the Lua host when the `scripting` feature is
-  enabled and otherwise disables extensions, `Disabled`/`without_extensions`
-  loads no extensions, tools, hooks, middleware, or bundled goal package
-  while turns still run, and `Custom` injects a secondary host factory.
-  `loom-embed` forwards the same choice through its builder.
+  Custom}`): `Default` uses the Lua host and bundled `loom-goal` package when
+  the `scripting` feature is enabled and otherwise disables extensions,
+  `Disabled`/`without_extensions` loads no extensions, tools, hooks,
+  middleware, or bundled goal package while turns still run, and `Custom`
+  injects a secondary host factory that receives explicit package directories
+  only (no bundled goal). `[extensions] enabled = false` disables all of these
+  paths. `loom-embed` forwards the same choice through its builder.
 - Lua scripts run in `loom-script` (`mlua`) behind the `scripting` cargo
   feature: each generation owns one actor OS thread with a `!Send` Lua state
   and local task set, communicating over JSON actor messages; scripts are

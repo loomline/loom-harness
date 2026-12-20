@@ -223,12 +223,17 @@ impl SubagentHost {
                 loom_resources::load_resources(&layout, context.config.trust_project)
             }
         };
+        let include_bundled_goal = match &context.services {
+            Some(services) => services.use_bundled_goal_for(&context.config),
+            None => context.config.extensions_host_enabled(),
+        };
         let extension_source_fingerprint = Some(
             crate::session_build::extension_source_fingerprint_with_base(
                 &context.workspace,
                 &context.config,
                 &config_dir,
                 &base_resources,
+                include_bundled_goal,
             ),
         );
         let runtime = match &context.budget {

@@ -9,7 +9,7 @@ use goal_support::{
     goal_config, goal_status, goal_tokens, message_text, result_text, run_turn, usage, wait_goal,
     wait_until, workspace,
 };
-use loom_coding_agent::session::CodingSession;
+use loom_coding_agent::session::{CodingSession, SessionOptions};
 use loom_core::{AgentEndReason, ContentBlock, ModelRequest, ToolResult};
 use loom_session::SubagentNotificationKind;
 use serde_json::{Value, json};
@@ -22,7 +22,8 @@ fn session_with_worker(ws: &std::path::Path, provider: Arc<RoutingProvider>) -> 
         "worker".to_string(),
         subagent_support::worker_definition("child-model"),
     );
-    CodingSession::new_with_provider(ws, config, provider).unwrap()
+    let options = SessionOptions::new().with_config_dir(goal_support::config_dir_for(ws));
+    CodingSession::new_with_options(ws, config, provider, options).unwrap()
 }
 
 fn parse_tool_json(result: &ToolResult) -> Value {

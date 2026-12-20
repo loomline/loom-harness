@@ -299,6 +299,7 @@ impl ExtensionRuntimeHost for FakeHost {
 struct CapturedRequest {
     session_id: String,
     extension_configs: BTreeMap<String, Value>,
+    package_dirs: Vec<PathBuf>,
     has_entry_sink: bool,
     has_ui_broker: bool,
     has_input_sink: bool,
@@ -342,6 +343,7 @@ impl ExtensionHostFactory for FakeFactory {
             .push(CapturedRequest {
                 session_id: request.session_id.clone(),
                 extension_configs: request.extension_configs.clone(),
+                package_dirs: request.package_dirs.clone(),
                 has_entry_sink: request.entry_sink.is_some(),
                 has_ui_broker: request.ui_broker.is_some(),
                 has_input_sink: request.input_sink.is_some(),
@@ -367,6 +369,14 @@ async fn custom_factory_exposes_tool_hook_middleware_and_command_in_session() {
     config
         .extensions
         .insert("fake".to_string(), json!({"enabled": true}));
+    let explicit_package = config_dir.join("packages/explicit/1.0.0");
+    fs::create_dir_all(&explicit_package).unwrap();
+    fs::write(
+        explicit_package.join("manifest.toml"),
+        "name = \"explicit\"\nversion = \"1.0.0\"\napi_version = \"1\"\nentry = \"main.lua\"\n",
+    )
+    .unwrap();
+    fs::write(explicit_package.join("main.lua"), "-- explicit package").unwrap();
 
     let factory = Arc::new(FakeFactory::new());
     let provider = Arc::new(ScriptedProvider::new(vec![
@@ -413,6 +423,24 @@ async fn custom_factory_exposes_tool_hook_middleware_and_command_in_session() {
         captured.extension_configs.get("fake"),
         Some(&json!({"enabled": true}))
     );
+    assert_eq!(
+        captured.package_dirs,
+        vec![explicit_package.clone()],
+        "custom host must receive explicit package dirs only"
+    );
+    assert!(
+        !captured
+            .package_dirs
+            .iter()
+            .any(|dir| dir.starts_with(config_dir.join("bundled"))),
+        "custom host received bundled goal package dirs: {:?}",
+        captured.package_dirs
+    );
+    assert!(
+        !config_dir.join("bundled").exists(),
+        "custom host session must not materialize the bundled goal"
+    );
+    assert!(!tool_names(&session).contains(&"get_goal".to_string()));
     assert!(captured.has_entry_sink);
     assert!(captured.has_ui_broker);
     assert!(captured.has_input_sink);
@@ -466,8 +494,13 @@ async fn without_extensions_skips_workspace_extensions_bundled_goal_and_complete
     let workspace = dir.path().join("ws");
     let config_dir = dir.path().join("config");
     fs::create_dir_all(&workspace).unwrap();
-    fs::create_dir_all(&config_dir).unwrap();
+    fs::create_dir_all(config_dir.join("extensions")).unwrap();
     write_script(&workspace, "ws.lua", &tool_script("workspace_tool"));
+    fs::write(
+        config_dir.join("extensions/user.lua"),
+        tool_script("user_tool"),
+    )
+    .unwrap();
     let mut config = test_config();
     config.trust_project = true;
 
@@ -484,15 +517,27 @@ async fn without_extensions_skips_workspace_extensions_bundled_goal_and_complete
         CodingSession::new_with_options(&workspace, config, provider.clone(), options).unwrap();
 
     assert!(session.services().extension_host_factory().is_none());
+    assert!(
+        session
+            .services()
+            .extension_host_factory_for(session.config())
+            .is_none()
+    );
     let names = tool_names(&session);
     assert!(!names.contains(&"workspace_tool".to_string()), "{names:?}");
+    assert!(!names.contains(&"user_tool".to_string()), "{names:?}");
     assert!(!names.contains(&"get_goal".to_string()), "{names:?}");
     assert!(!names.contains(&"create_goal".to_string()), "{names:?}");
     assert!(!names.contains(&"update_goal".to_string()), "{names:?}");
     let (_, infos) = session.extension_infos();
     assert!(!infos.iter().any(|info| info.name == "loom-goal"));
     assert!(!infos.iter().any(|info| info.name == "ws"));
+    assert!(!config_dir.join("bundled").exists());
     assert!(!session.reload_extensions());
+    assert!(
+        !config_dir.join("bundled").exists(),
+        "reload with extensions disabled must not materialize the bundled goal"
+    );
 
     let reason = session
         .run_turn("hello", CancellationToken::new(), &mut |_: &AgentEvent| {})
@@ -548,6 +593,13 @@ async fn default_host_loads_workspace_extensions_and_bundled_goal() {
         infos.iter().any(|info| info.name == "loom-goal"),
         "{infos:?}"
     );
+    let bundled = config_dir.join("bundled/loom-goal/0.1.0");
+    assert!(bundled.join("manifest.toml").is_file());
+    assert!(bundled.join("config.schema.json").is_file());
+    assert_eq!(
+        fs::read_to_string(bundled.join("main.lua")).unwrap(),
+        include_str!("../../../extensions/loom-goal/main.lua")
+    );
 
     let reason = session
         .run_turn("hello", CancellationToken::new(), &mut |_: &AgentEvent| {})
@@ -555,6 +607,117 @@ async fn default_host_loads_workspace_extensions_and_bundled_goal() {
         .unwrap();
     assert_eq!(reason, AgentEndReason::Completed);
     assert!(!provider.requests().is_empty());
+}
+
+#[cfg(feature = "scripting")]
+#[tokio::test]
+async fn host_wide_disabled_config_skips_workspace_user_and_bundled_extensions() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    let config_dir = dir.path().join("config");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(config_dir.join("extensions")).unwrap();
+    write_script(&workspace, "ws.lua", &tool_script("workspace_tool"));
+    fs::write(
+        config_dir.join("extensions/user.lua"),
+        tool_script("user_tool"),
+    )
+    .unwrap();
+    let mut config = test_config();
+    config.trust_project = true;
+    config.extensions_enabled = Some(false);
+
+    let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("ok")]));
+    let options = SessionOptions::new()
+        .with_session_store(Arc::new(MemorySessionStore::new()))
+        .with_blob_store(Arc::new(MemoryBlobStore::new()))
+        .with_config_dir(&config_dir);
+    let mut session =
+        CodingSession::new_with_options(&workspace, config, provider.clone(), options).unwrap();
+
+    assert!(
+        session
+            .services()
+            .extension_host_factory_for(session.config())
+            .is_none()
+    );
+    let names = tool_names(&session);
+    for hidden in [
+        "workspace_tool",
+        "user_tool",
+        "get_goal",
+        "create_goal",
+        "update_goal",
+    ] {
+        assert!(
+            !names.contains(&hidden.to_string()),
+            "host-wide disable loaded `{hidden}`: {names:?}"
+        );
+    }
+    let (_, infos) = session.extension_infos();
+    for hidden in ["loom-goal", "ws", "user"] {
+        assert!(
+            !infos.iter().any(|info| info.name == hidden),
+            "host-wide disable reported `{hidden}`: {infos:?}"
+        );
+    }
+    assert!(!config_dir.join("bundled").exists());
+    assert!(!session.reload_extensions());
+    assert!(!config_dir.join("bundled").exists());
+
+    let reason = session
+        .run_turn("hello", CancellationToken::new(), &mut |_: &AgentEvent| {})
+        .await
+        .unwrap();
+    assert_eq!(reason, AgentEndReason::Completed);
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(!requests[0].tools.iter().any(|tool| tool.name == "get_goal"));
+    assert!(
+        !requests[0]
+            .tools
+            .iter()
+            .any(|tool| tool.name == "workspace_tool")
+    );
+}
+
+#[tokio::test]
+async fn host_wide_disabled_config_skips_injected_custom_host() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    let config_dir = dir.path().join("config");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&config_dir).unwrap();
+    let mut config = test_config();
+    config.extensions_enabled = Some(false);
+
+    let factory = Arc::new(FakeFactory::new());
+    let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("ok")]));
+    let options = SessionOptions::new()
+        .with_session_store(Arc::new(MemorySessionStore::new()))
+        .with_blob_store(Arc::new(MemoryBlobStore::new()))
+        .with_config_dir(&config_dir)
+        .with_extension_host_factory(factory.clone());
+    let session = CodingSession::new_with_options(&workspace, config, provider, options).unwrap();
+
+    assert!(factory.captured().is_empty());
+    assert!(
+        session
+            .services()
+            .extension_host_factory_for(session.config())
+            .is_none()
+    );
+    let names = tool_names(&session);
+    assert!(!names.contains(&"injected_tool".to_string()), "{names:?}");
+    let (_, infos) = session.extension_infos();
+    assert!(!infos.iter().any(|info| info.name == "fake_host"));
+    assert!(
+        !session
+            .command_infos()
+            .iter()
+            .any(|command| command.name == "injected_command")
+    );
+    assert!(!config_dir.join("bundled").exists());
 }
 
 #[cfg(not(feature = "scripting"))]

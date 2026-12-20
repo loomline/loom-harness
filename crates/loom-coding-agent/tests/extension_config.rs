@@ -75,10 +75,35 @@ limit = 3
 }
 
 #[test]
-fn host_wide_enabled_and_invalid_extension_values_are_rejected() {
-    let error = parse("[extensions]\nenabled = false\n").unwrap_err();
+fn host_wide_enabled_parses_and_invalid_extension_values_are_rejected() {
+    let defaults = parse("").unwrap();
+    assert!(defaults.extensions_host_enabled());
+    assert_eq!(defaults.extensions_enabled, None);
+
+    let disabled = parse("[extensions]\nenabled = false\n").unwrap();
+    assert_eq!(disabled.extensions_enabled, Some(false));
+    assert!(!disabled.extensions_host_enabled());
+    assert!(!disabled.extensions.contains_key("enabled"));
+    assert_eq!(disabled.extension_configs().get("enabled"), None);
+
+    let forced_enabled = parse("[extensions]\nenabled = true\n").unwrap();
+    assert_eq!(forced_enabled.extensions_enabled, Some(true));
+    assert!(forced_enabled.extensions_host_enabled());
+
+    let per_extension = parse(
+        "[extensions]\nenabled = false\n\n[extensions.notes]\nenabled = false\nprefix = \"n:\"\n",
+    )
+    .unwrap();
+    assert!(!per_extension.extensions_host_enabled());
+    assert!(!per_extension.extension_enabled("notes", "notes"));
+    assert_eq!(
+        per_extension.extensions.get("notes"),
+        Some(&json!({"enabled": false, "prefix": "n:"}))
+    );
+
+    let error = parse("[extensions]\nenabled = \"no\"\n").unwrap_err();
     assert!(
-        error.contains("host-wide `[extensions].enabled` is not supported"),
+        error.contains("`extensions.enabled` must be a boolean"),
         "{error}"
     );
 
@@ -104,6 +129,53 @@ fn host_wide_enabled_and_invalid_extension_values_are_rejected() {
     assert!(
         error.contains("`extensions.model_job_timeout_ms` is out of range"),
         "{error}"
+    );
+}
+
+#[test]
+fn host_wide_disable_is_sticky_and_trust_gated() {
+    let dir = tempdir().unwrap();
+    let user_path = dir.path().join("user.toml");
+    let project_path = dir.path().join("project.toml");
+
+    write_config(
+        &user_path,
+        "trust_project = false\n\n[extensions]\nenabled = true\n",
+    );
+    write_config(
+        &project_path,
+        "trust_project = true\n\n[extensions]\nenabled = false\n",
+    );
+    let untrusted = Config::load_paths(Some(&project_path), Some(&user_path)).unwrap();
+    assert!(!untrusted.trust_project);
+    assert!(
+        untrusted.extensions_host_enabled(),
+        "untrusted project config must not disable extensions"
+    );
+
+    write_config(
+        &user_path,
+        "trust_project = true\n\n[extensions]\nenabled = true\n",
+    );
+    let disabled_by_project = Config::load_paths(Some(&project_path), Some(&user_path)).unwrap();
+    assert!(disabled_by_project.trust_project);
+    assert!(!disabled_by_project.extensions_host_enabled());
+
+    write_config(
+        &project_path,
+        "trust_project = true\n\n[extensions]\nenabled = true\n",
+    );
+    let enabled = Config::load_paths(Some(&project_path), Some(&user_path)).unwrap();
+    assert!(enabled.extensions_host_enabled());
+
+    write_config(
+        &user_path,
+        "trust_project = true\n\n[extensions]\nenabled = false\n",
+    );
+    let sticky = Config::load_paths(Some(&project_path), Some(&user_path)).unwrap();
+    assert!(
+        !sticky.extensions_host_enabled(),
+        "trusted project config must not re-enable user-disabled extensions"
     );
 }
 

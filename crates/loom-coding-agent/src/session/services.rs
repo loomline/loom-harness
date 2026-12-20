@@ -288,10 +288,23 @@ impl SessionServices {
         self.extension_host_factory.clone()
     }
 
-    /// Whether the bundled `loom-goal` package is enabled for this session.
-    /// Only the default bundled Lua host includes it.
-    pub(crate) fn use_bundled_goal(&self) -> bool {
-        self.bundled_goal
+    /// Extension host factory honoring the session's host-wide `[extensions]
+    /// enabled` switch, including for injected custom hosts.
+    pub fn extension_host_factory_for(
+        &self,
+        config: &Config,
+    ) -> Option<Arc<dyn ExtensionHostFactory>> {
+        if config.extensions_host_enabled() {
+            self.extension_host_factory()
+        } else {
+            None
+        }
+    }
+
+    /// Bundled goal materialization for a config, honoring the host-wide
+    /// `[extensions] enabled` switch.
+    pub(crate) fn use_bundled_goal_for(&self, config: &Config) -> bool {
+        self.bundled_goal && config.extensions_host_enabled()
     }
 
     pub fn workspace(&self) -> &Path {

@@ -74,6 +74,7 @@ pub(crate) fn extension_source_fingerprint_with_base(
     config: &Config,
     config_dir: &Path,
     base: &ResourceSet,
+    include_bundled_goal: bool,
 ) -> u64 {
     let mut hasher = DefaultHasher::new();
     let layout = config::workspace_layout_with_config_dir(workspace, config_dir);
@@ -84,7 +85,12 @@ pub(crate) fn extension_source_fingerprint_with_base(
     if config.trust_project {
         roots.push(layout.extensions_dir());
     }
-    let layer = crate::packages::discover_package_layer_with_base(&layout, config, base);
+    let layer = crate::packages::discover_package_layer_with_base_and_bundled(
+        &layout,
+        config,
+        base,
+        include_bundled_goal,
+    );
     roots.extend(layer.dirs.iter().cloned());
     roots.hash(&mut hasher);
     for root in roots {

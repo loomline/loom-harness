@@ -17,7 +17,8 @@ use super::{
     SubagentDefinitionConfig, SubagentSettings, ToolsSettings, UiSettings,
 };
 
-const RESERVED_KEYS: [&str; 3] = [
+const RESERVED_KEYS: [&str; 4] = [
+    "enabled",
     "max_consecutive_turns",
     "max_pending_inputs",
     "model_job_timeout_ms",
@@ -37,19 +38,28 @@ where
     T::try_from(raw).map_err(|_| format!("`extensions.{key}` is out of range: {raw}"))
 }
 
-/// Split the raw TOML `[extensions]` table into reserved runtime scalars and
-/// per-extension JSON values.
+/// Split the raw TOML `[extensions]` table into reserved runtime scalars,
+/// per-extension JSON values, and the optional host-wide `enabled` switch.
 fn split_extensions(
     block: BTreeMap<String, toml::Value>,
-) -> Result<(BTreeMap<String, Value>, ExtensionRuntimeSettings), String> {
+) -> Result<
+    (
+        BTreeMap<String, Value>,
+        ExtensionRuntimeSettings,
+        Option<bool>,
+    ),
+    String,
+> {
     let mut runtime = ExtensionRuntimeSettings::default();
     let mut configs = BTreeMap::new();
+    let mut extensions_enabled = None;
     for (key, value) in block {
         if key == "enabled" {
-            return Err(
-                "host-wide `[extensions].enabled` is not supported; disable extensions individually"
-                    .to_string(),
-            );
+            let Some(enabled) = value.as_bool() else {
+                return Err("`extensions.enabled` must be a boolean".to_string());
+            };
+            extensions_enabled = Some(enabled);
+            continue;
         }
         match key.as_str() {
             "max_consecutive_turns" => {
@@ -72,7 +82,7 @@ fn split_extensions(
             }
         }
     }
-    Ok((configs, runtime))
+    Ok((configs, runtime, extensions_enabled))
 }
 
 fn validate_reserved_key(key: &str) -> bool {
@@ -116,7 +126,7 @@ impl<'de> Deserialize<'de> for Config {
         D: Deserializer<'de>,
     {
         let raw = RawConfig::deserialize(deserializer)?;
-        let (extensions, mut extension_runtime) =
+        let (extensions, mut extension_runtime, extensions_enabled) =
             split_extensions(raw.extensions).map_err(D::Error::custom)?;
         // Explicit `[extension_runtime]` is only used by serialized configs;
         // reserved keys in `[extensions]` take precedence.
@@ -146,6 +156,7 @@ impl<'de> Deserialize<'de> for Config {
             resources: raw.resources,
             ui: raw.ui,
             extensions,
+            extensions_enabled,
             extension_runtime,
         })
     }
@@ -174,16 +185,33 @@ impl Config {
         true
     }
 
+    /// Whether the extension host is enabled for the session. `[extensions]
+    /// enabled = false` disables all extension loading, including the bundled
+    /// `loom-goal` package; the default is enabled.
+    pub fn extensions_host_enabled(&self) -> bool {
+        self.extensions_enabled != Some(false)
+    }
+
     /// Merge project `[extensions]` only when the trusted base layer allows it.
     /// Per-extension objects merge key by key so a project table can override
     /// selected fields (including `enabled`) without dropping user fields.
+    /// Disabling the host is sticky: once the user layer disables extensions,
+    /// a trusted project layer cannot re-enable them.
     pub(crate) fn merge_extensions_with(
         &self,
         overlay: &Config,
         trusted: bool,
-    ) -> (BTreeMap<String, Value>, ExtensionRuntimeSettings) {
+    ) -> (
+        BTreeMap<String, Value>,
+        ExtensionRuntimeSettings,
+        Option<bool>,
+    ) {
         if !trusted {
-            return (self.extensions.clone(), self.extension_runtime.clone());
+            return (
+                self.extensions.clone(),
+                self.extension_runtime.clone(),
+                self.extensions_enabled,
+            );
         }
         let mut extensions = self.extensions.clone();
         for (name, overlay_value) in &overlay.extensions {
@@ -197,10 +225,16 @@ impl Config {
                 }
             }
         }
+        let extensions_enabled = if self.extensions_enabled == Some(false) {
+            Some(false)
+        } else {
+            overlay.extensions_enabled.or(self.extensions_enabled)
+        };
         (
             extensions,
             self.extension_runtime
                 .merged_with(&overlay.extension_runtime),
+            extensions_enabled,
         )
     }
 }
