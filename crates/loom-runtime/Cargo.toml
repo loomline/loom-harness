@@ -1,0 +1,26 @@
+[package]
+name = "loom-runtime"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+loom-artifacts = { path = "../loom-artifacts" }
+loom-core = { path = "../loom-core" }
+loom-ext = { path = "../loom-ext" }
+loom-layout = { path = "../loom-layout" }
+loom-mcp = { path = "../loom-mcp" }
+loom-policy = { path = "../loom-policy" }
+loom-providers = { path = "../loom-providers" }
+loom-resources = { path = "../loom-resources" }
+loom-session = { path = "../loom-session" }
+loom-subagent = { path = "../loom-subagent" }
+async-trait = "0.1"
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros"] }
+
+[dev-dependencies]
+loom-testing = { path = "../loom-testing" }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }

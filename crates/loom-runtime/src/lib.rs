@@ -1,0 +1,56 @@
+//! Generic host foundations for session-oriented agent applications.
+//!
+//! The crate provides reusable, host-parameterized pieces extracted from Loom's
+//! reference application: explicit session paths, injectable session services,
+//! generic runtime config layering, model catalog/provider assembly, context
+//! file loading, prompt assembly, tool overlay, middleware ordering, and
+//! permission policy seams. Hosts supply all application names, state/config
+//! locations, default models, env keys, and policy callbacks; the runtime
+//! never reads process env/home state, applies application defaults, or embeds
+//! an extension script host.
+
+pub mod catalog;
+pub mod config;
+pub mod context_files;
+pub mod middleware;
+pub mod paths;
+pub mod permission;
+pub mod prompt;
+pub mod provider;
+pub mod services;
+pub mod summarizer;
+pub mod tools;
+
+pub use catalog::{
+    EnvKeys, ResolvedModel, build_catalog, build_catalog_with_base, fallback_model_info,
+    infer_provider_from_id, no_env, resolve_definition_model, resolve_explicit_model,
+    resolve_model, resolve_requested_model, resolved_thinking, try_build_catalog,
+    try_build_catalog_with_base, validate_providers,
+};
+pub use config::{
+    ChildSessionCleanup, CompactionSettings, DEFAULT_MAX_CONTEXT_IMAGES,
+    DEFAULT_READ_MAX_IMAGE_BYTES, FALLBACK_CONTEXT_WINDOW, FALLBACK_MAX_OUTPUT_TOKENS,
+    MediaSettings, ModelOverride, PermissionRuleConfig, PermissionsSettings, ProviderModelConfig,
+    ProviderSettings, RetrySettings, RuntimeConfig, SubagentBudgetSettings,
+    SubagentDefinitionConfig, SubagentSettings, ToolsSettings, WorktreeCleanup, merge_params,
+};
+pub use context_files::{
+    ContextFileEntry, ContextFilePolicy, ContextFileStrategy, DEFAULT_CONTEXT_MAX_BYTES,
+    LoadedContext, LoadedContextSection, load_context_files, load_context_sections,
+};
+pub use middleware::{MiddlewareLayer, MiddlewareSlot, MiddlewareStack, order_middlewares};
+pub use paths::SessionPaths;
+pub use permission::{
+    OverlayPermissionPolicy, PermissionOverlay, PermissionOverlayFn, PermissionPolicySnapshot,
+    always_allow_rule,
+};
+pub use prompt::{PromptParts, build_prompt};
+pub use provider::{
+    ProviderBuildOptions, RequestHeaderBridge, build_provider, build_provider_with_env,
+};
+pub use services::{
+    Clock, DEFAULT_SESSIONS_SUBDIR, SessionEventSink, SessionOptions, SessionServices, SystemClock,
+    options_api_key_store, session_services,
+};
+pub use summarizer::{ProviderSummarizer, render_transcript};
+pub use tools::{AllowAllToolPolicy, ToolOverlay, ToolOverlayPolicy, overlay_tools};

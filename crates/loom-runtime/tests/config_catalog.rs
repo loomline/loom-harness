@@ -1,0 +1,736 @@
+use std::collections::BTreeMap;
+
+use loom_core::{ErrorKind, ErrorPhase, ModelParams};
+use loom_runtime::{
+    EnvKeys, ModelOverride, PermissionRuleConfig, ProviderModelConfig, ProviderSettings,
+    RuntimeConfig, SubagentBudgetSettings, SubagentDefinitionConfig, SubagentSettings,
+    build_catalog, infer_provider_from_id, no_env, resolve_definition_model,
+    resolve_explicit_model, resolve_model, resolve_requested_model, resolved_thinking,
+    try_build_catalog, validate_providers,
+};
+use serde_json::json;
+
+fn custom_provider_config() -> RuntimeConfig {
+    let mut config = RuntimeConfig::default();
+    let models = vec![
+        ProviderModelConfig {
+            id: "custom-model".into(),
+            context_window: Some(16_000),
+            max_output_tokens: Some(4_000),
+            supports_images: Some(true),
+            reasoning: Some(false),
+            prompt_caching: None,
+            supports_tool_call: None,
+            pricing: None,
+        },
+        ProviderModelConfig {
+            id: "second-model".into(),
+            context_window: Some(8_000),
+            max_output_tokens: Some(2_000),
+            supports_images: None,
+            reasoning: None,
+            prompt_caching: Some(true),
+            supports_tool_call: Some(false),
+            pricing: None,
+        },
+    ];
+    config.providers.insert(
+        "custom".into(),
+        ProviderSettings {
+            kind: "anthropic".into(),
+            base_url: Some("http://localhost:9999".into()),
+            api_key_env: Some("CUSTOM_API_KEY".into()),
+            prompt_cache: None,
+            models,
+        },
+    );
+    config
+}
+
+#[test]
+fn config_layers_keep_security_boundaries_untrusted() {
+    let mut base = RuntimeConfig::default();
+    base.model = Some("base-model".into());
+    base.base_url = Some("https://base.example".into());
+    base.params.max_tokens = Some(100);
+    base.params.temperature = Some(0.2);
+    base.permission_mode = Some("default".into());
+    base.permissions.rules.push(PermissionRuleConfig {
+        action: "allow".into(),
+        tool: "read".into(),
+        ..Default::default()
+    });
+    base.disabled_tools = vec!["a".into()];
+    base.disabled_middlewares = vec!["m".into()];
+    base.tools.default_timeout_ms = Some(1_000);
+    base.tools.timeouts.insert("bash".into(), 500);
+
+    let mut overlay = RuntimeConfig::default();
+    overlay.model = Some("overlay-model".into());
+    overlay.provider = Some("openai".into());
+    overlay.base_url = Some("https://evil.example".into());
+    overlay.params.temperature = Some(0.9);
+    overlay.params.thinking = Some(loom_core::ThinkingConfig {
+        enabled: true,
+        budget_tokens: Some(10),
+    });
+    overlay.thinking = Some("high".into());
+    overlay.prompt_cache = Some(true);
+    overlay.max_turns = Some(7);
+    overlay.output_budget_chars = Some(2_000);
+    overlay.trust_project = true;
+    overlay.permission_mode = Some("bypass".into());
+    overlay.permissions.rules.push(PermissionRuleConfig {
+        action: "deny".into(),
+        tool: "bash".into(),
+        ..Default::default()
+    });
+    overlay.providers.insert(
+        "custom".into(),
+        ProviderSettings {
+            kind: "openai".into(),
+            ..Default::default()
+        },
+    );
+    overlay.models.insert(
+        "base-model".into(),
+        ModelOverride {
+            reasoning: Some(true),
+            ..Default::default()
+        },
+    );
+    overlay.subagents.insert(
+        "helper".into(),
+        SubagentDefinitionConfig {
+            description: "overlay".into(),
+            ..Default::default()
+        },
+    );
+    overlay.subagent.max_turns = Some(3);
+    overlay
+        .extensions
+        .insert("ext".into(), json!({"enabled": true}));
+    overlay.extension_runtime.max_pending_inputs = Some(5);
+    overlay.disabled_tools = vec!["b".into(), "a".into()];
+    overlay.disabled_middlewares = vec!["m2".into()];
+    overlay.retry.max_retries = Some(2);
+    overlay.tools.timeouts.insert("read".into(), 250);
+    overlay.media.max_context_images = Some(3);
+    overlay.compaction = Some(loom_runtime::CompactionSettings {
+        reserve_ratio: Some(0.1),
+        keep_turns: Some(1),
+        keep_recent_tokens: None,
+    });
+
+    let merged = base.merged_with(&overlay);
+    assert_eq!(merged.model.as_deref(), Some("overlay-model"));
+    assert_eq!(merged.provider.as_deref(), Some("openai"));
+    assert_eq!(merged.base_url.as_deref(), Some("https://base.example"));
+    assert_eq!(merged.params.max_tokens, Some(100));
+    assert_eq!(merged.params.temperature, Some(0.9));
+    assert_eq!(merged.thinking.as_deref(), Some("high"));
+    assert_eq!(merged.prompt_cache, Some(true));
+    assert_eq!(merged.max_turns, Some(7));
+    assert_eq!(merged.output_budget_chars, Some(2_000));
+    assert!(!merged.trust_project);
+    assert_eq!(merged.permission_mode.as_deref(), Some("default"));
+    assert_eq!(merged.permissions.rules.len(), 1);
+    assert_eq!(merged.permissions.rules[0].action, "allow");
+    assert!(merged.providers.is_empty());
+    assert!(merged.models.is_empty());
+    assert!(merged.subagents.is_empty());
+    assert_eq!(merged.subagent.max_turns, None);
+    assert!(merged.extensions.is_empty());
+    assert_eq!(merged.extension_runtime.max_pending_inputs, None);
+    assert_eq!(
+        merged.disabled_tools,
+        vec!["a".to_string(), "b".to_string()]
+    );
+    assert_eq!(
+        merged.disabled_middlewares,
+        vec!["m".to_string(), "m2".to_string()]
+    );
+    assert_eq!(merged.retry.max_retries, Some(2));
+    assert_eq!(merged.tools.default_timeout_ms, Some(1_000));
+    assert_eq!(
+        merged.tools.resolve_timeout("bash").unwrap().as_millis(),
+        500
+    );
+    assert_eq!(
+        merged.tools.resolve_timeout("read").unwrap().as_millis(),
+        250
+    );
+    assert_eq!(
+        merged.tools.resolve_timeout("other").unwrap().as_millis(),
+        1_000
+    );
+    assert_eq!(merged.media.resolved_max_context_images(), 3);
+    assert_eq!(merged.compaction.unwrap().keep_turns, Some(1));
+}
+
+#[test]
+fn config_layers_merge_trusted_project_fields() {
+    let mut base = RuntimeConfig::default();
+    base.trust_project = true;
+    base.base_url = Some("https://base.example".into());
+    base.permissions.rules.push(PermissionRuleConfig {
+        action: "allow".into(),
+        tool: "read".into(),
+        ..Default::default()
+    });
+    base.extensions.insert(
+        "ext".into(),
+        json!({"enabled": true, "keep": 1, "nested": {"left": true}}),
+    );
+    base.extension_runtime.max_consecutive_turns = Some(2);
+
+    let mut overlay = RuntimeConfig::default();
+    overlay.trust_project = false;
+    overlay.base_url = Some("https://project.example".into());
+    overlay.permission_mode = Some("bypass".into());
+    overlay.permissions.rules.push(PermissionRuleConfig {
+        action: "deny".into(),
+        tool: "read".into(),
+        ..Default::default()
+    });
+    overlay.providers.insert(
+        "custom".into(),
+        ProviderSettings {
+            kind: "anthropic".into(),
+            base_url: Some("https://project.example".into()),
+            ..Default::default()
+        },
+    );
+    overlay.subagents.insert(
+        "helper".into(),
+        SubagentDefinitionConfig {
+            description: "helper".into(),
+            ..Default::default()
+        },
+    );
+    overlay.subagent.max_concurrent = Some(2);
+    overlay.extensions.insert(
+        "ext".into(),
+        json!({"keep": 2, "nested": {"right": true}, "added": "yes"}),
+    );
+    overlay
+        .extensions
+        .insert("new-ext".into(), json!({"enabled": false, "value": 3}));
+    overlay
+        .extensions
+        .insert("max_consecutive_turns".into(), json!(99));
+    overlay.extension_runtime.max_pending_inputs = Some(7);
+
+    let merged = base.merged_with(&overlay);
+    assert!(merged.trust_project);
+    assert_eq!(merged.base_url.as_deref(), Some("https://project.example"));
+    assert_eq!(merged.permission_mode, None);
+    assert_eq!(merged.permissions.rules.len(), 1);
+    assert_eq!(merged.permissions.rules[0].action, "allow");
+    assert_eq!(merged.providers.get("custom").unwrap().kind, "anthropic");
+    assert!(merged.subagents.contains_key("helper"));
+    assert_eq!(merged.subagent.max_concurrent, Some(2));
+    assert_eq!(
+        merged.extensions.get("ext"),
+        Some(
+            &json!({"enabled": true, "keep": 2, "nested": {"left": true, "right": true}, "added": "yes"})
+        )
+    );
+    assert!(merged.extensions.contains_key("new-ext"));
+    assert!(!merged.extensions.contains_key("max_consecutive_turns"));
+    assert_eq!(merged.extension_runtime.max_consecutive_turns, Some(2));
+    assert_eq!(merged.extension_runtime.max_pending_inputs, Some(7));
+}
+
+#[test]
+fn config_permission_rules_and_extension_accessors() {
+    let mut config = RuntimeConfig::default();
+    assert_eq!(
+        config.resolved_permission_mode("bypass").unwrap().as_str(),
+        "bypass"
+    );
+    config.permission_mode = Some("accept-edits".into());
+    assert_eq!(
+        config.resolved_permission_mode("bypass").unwrap().as_str(),
+        "accept-edits"
+    );
+    config.permission_mode = Some("bogus".into());
+    assert!(config.resolved_permission_mode("default").is_err());
+
+    config.permissions.rules = vec![
+        PermissionRuleConfig {
+            action: "allow".into(),
+            tool: "read".into(),
+            command: Some("cat *".into()),
+            path: None,
+            argument_contains: None,
+            reason: None,
+        },
+        PermissionRuleConfig {
+            action: "ask".into(),
+            tool: "bash".into(),
+            command: None,
+            path: None,
+            argument_contains: Some("rm".into()),
+            reason: None,
+        },
+        PermissionRuleConfig {
+            action: "deny".into(),
+            tool: "write".into(),
+            command: None,
+            path: Some("secret/**".into()),
+            argument_contains: None,
+            reason: Some("no writes".into()),
+        },
+    ];
+    let rules = config.permission_rules().unwrap();
+    assert_eq!(rules.len(), 3);
+    assert_eq!(rules[0].command.as_deref(), Some("cat *"));
+    assert!(matches!(
+        rules[1].decision,
+        loom_core::PermissionDecision::Ask { ref reason } if reason.contains("bash")
+    ));
+    assert_eq!(
+        rules[2].decision,
+        loom_core::PermissionDecision::Deny {
+            reason: "no writes".into()
+        }
+    );
+
+    config.permissions.rules.push(PermissionRuleConfig {
+        action: "explode".into(),
+        tool: "bash".into(),
+        ..Default::default()
+    });
+    assert!(config.permission_rules().is_err());
+
+    config
+        .extensions
+        .insert("alpha".into(), json!({"enabled": false, "setting": 1}));
+    assert!(!config.extension_enabled("alpha-id", "alpha"));
+    assert_eq!(
+        config.extension_configs().get("alpha"),
+        Some(&json!({"setting": 1}))
+    );
+    assert!(config.extension_enabled("other", "other"));
+}
+
+#[test]
+fn subagent_settings_validate_and_resolve() {
+    let defaults = SubagentSettings::default();
+    let limits = defaults.resolved();
+    assert_eq!(limits.max_concurrent, 4);
+    assert_eq!(limits.max_turns, 20);
+    assert_eq!(limits.max_depth, 1);
+    assert!(defaults.resolved_budget().is_none());
+    assert!(!defaults.resolved_default_background());
+    assert!(
+        !defaults
+            .resolved_child_session_cleanup()
+            .deletes_on_failure()
+    );
+
+    let settings = SubagentSettings {
+        max_concurrent: Some(2),
+        max_turns: Some(5),
+        max_depth: Some(0),
+        ..Default::default()
+    };
+    assert!(settings.validate().is_err());
+
+    let settings = SubagentSettings {
+        max_concurrent: Some(0),
+        ..Default::default()
+    };
+    assert!(settings.validate().is_err());
+
+    let budget = SubagentBudgetSettings {
+        enabled: Some(true),
+        limit_tokens: None,
+        ..Default::default()
+    };
+    assert!(budget.validate().is_err());
+    let budget = SubagentBudgetSettings {
+        enabled: Some(true),
+        limit_tokens: Some(1_000),
+        reminder_at_remaining_tokens: Some(vec![1_000]),
+        ..Default::default()
+    };
+    assert!(budget.validate().is_err());
+    let budget = SubagentBudgetSettings {
+        enabled: Some(true),
+        limit_tokens: Some(1_000),
+        reminder_at_remaining_tokens: Some(vec![200, 500]),
+        sampling_token_weight: Some(2.0),
+        ..Default::default()
+    };
+    let settings = SubagentSettings {
+        budget: Some(budget),
+        ..Default::default()
+    };
+    settings.validate().unwrap();
+    let resolved = settings.resolved_budget().unwrap();
+    assert_eq!(resolved.limit_tokens, 1_000);
+    assert!(resolved.enforce_limit);
+    assert_eq!(resolved.reminder_at_remaining_tokens, vec![200, 500]);
+    assert_eq!(resolved.sampling_token_weight, 2.0);
+
+    let definition = SubagentDefinitionConfig {
+        description: "desc".into(),
+        prompt: Some("do it".into()),
+        model: Some("custom/custom-model".into()),
+        tools: Some(vec!["read".into()]),
+        disallowed_tools: vec!["bash".into()],
+        permission_mode: Some(loom_core::PermissionMode::new("default")),
+        max_turns: Some(3),
+        timeout_ms: Some(1_500),
+    };
+    let built = definition.to_definition("worker");
+    assert_eq!(built.name, "worker");
+    assert_eq!(built.description, "desc");
+    assert_eq!(built.model.as_deref(), Some("custom/custom-model"));
+    assert_eq!(built.disallowed_tools, vec!["bash".to_string()]);
+}
+
+#[test]
+fn config_serde_roundtrips_generic_fields() {
+    let mut config = RuntimeConfig::default();
+    config.model = Some("custom-model".into());
+    config.provider = Some("custom".into());
+    config.trust_project = true;
+    config.params.temperature = Some(0.5);
+    config.extensions.insert("ext".into(), json!({"x": 1}));
+    let json = serde_json::to_value(&config).unwrap();
+    let decoded: RuntimeConfig = serde_json::from_value(json).unwrap();
+    assert_eq!(decoded.model, config.model);
+    assert_eq!(decoded.provider, config.provider);
+    assert!(decoded.trust_project);
+    assert_eq!(decoded.extensions, config.extensions);
+    assert!(
+        serde_json::to_value(RuntimeConfig::default())
+            .unwrap()
+            .get("extensions")
+            .is_none()
+    );
+}
+
+#[test]
+fn catalog_builds_provider_models_overrides_and_virtual_models() {
+    let config = custom_provider_config();
+    let catalog = build_catalog(&config);
+    let custom = catalog.get("custom-model").unwrap();
+    assert_eq!(custom.provider, "custom");
+    assert_eq!(custom.effective.context_window, 16_000);
+    assert_eq!(custom.effective.max_output_tokens, 4_000);
+    assert!(
+        custom
+            .effective
+            .input_modalities
+            .contains(&loom_providers::Modality::Image)
+    );
+    assert!(!custom.effective.reasoning);
+    let second = catalog.get("second-model").unwrap();
+    assert!(second.effective.prompt_caching);
+    assert!(!second.effective.tool_call);
+
+    let mut overridden = config.clone();
+    overridden.models.insert(
+        "custom-model".into(),
+        ModelOverride {
+            reasoning: Some(true),
+            context_window: Some(8_000),
+            ..Default::default()
+        },
+    );
+    let catalog = try_build_catalog(&overridden).unwrap();
+    let info = catalog.get("custom-model").unwrap();
+    assert!(info.effective.reasoning);
+    assert_eq!(info.effective.context_window, 8_000);
+    assert_eq!(info.declared.context_window, 16_000);
+
+    let mut virtual_config = overridden.clone();
+    virtual_config.models.insert(
+        "virtual-model".into(),
+        ModelOverride {
+            base_model: Some("custom-model".into()),
+            context_window: Some(12_000),
+            ..Default::default()
+        },
+    );
+    let catalog = try_build_catalog(&virtual_config).unwrap();
+    let virtual_info = catalog.get("virtual-model").unwrap();
+    assert_eq!(virtual_info.provider, "custom");
+    assert!(!virtual_info.declared.reasoning);
+    assert_eq!(virtual_info.effective.context_window, 12_000);
+    assert_eq!(virtual_info.effective.max_output_tokens, 4_000);
+
+    let mut inferred = RuntimeConfig::default();
+    inferred.models.insert(
+        "my-custom-id".into(),
+        ModelOverride {
+            provider: Some("host-provider".into()),
+            context_window: Some(4_000),
+            ..Default::default()
+        },
+    );
+    let catalog = build_catalog(&inferred);
+    let info = catalog.get("my-custom-id").unwrap();
+    assert_eq!(info.provider, "host-provider");
+    assert_eq!(info.effective.max_output_tokens, 4_000);
+}
+
+#[test]
+fn catalog_reports_invalid_virtual_models_but_build_degrades() {
+    let mut cycle = RuntimeConfig::default();
+    cycle.models.insert(
+        "a".into(),
+        ModelOverride {
+            base_model: Some("b".into()),
+            ..Default::default()
+        },
+    );
+    cycle.models.insert(
+        "b".into(),
+        ModelOverride {
+            base_model: Some("a".into()),
+            ..Default::default()
+        },
+    );
+    let error = try_build_catalog(&cycle).unwrap_err();
+    assert!(error.message.contains("cycle"));
+    let catalog = build_catalog(&cycle);
+    assert!(catalog.get("a").is_none());
+
+    let mut unknown = RuntimeConfig::default();
+    unknown.models.insert(
+        "a".into(),
+        ModelOverride {
+            base_model: Some("missing".into()),
+            ..Default::default()
+        },
+    );
+    let error = try_build_catalog(&unknown).unwrap_err();
+    assert!(error.message.contains("not in the model catalog"));
+    assert!(build_catalog(&unknown).get("a").is_none());
+}
+
+#[test]
+fn provider_validation_is_strict() {
+    let mut config = custom_provider_config();
+    validate_providers(&config).unwrap();
+
+    config.providers.insert(
+        "bad".into(),
+        ProviderSettings {
+            kind: "mystery".into(),
+            ..Default::default()
+        },
+    );
+    let error = validate_providers(&config).unwrap_err();
+    assert!(error.message.contains("unknown provider kind"));
+
+    config.providers.remove("bad");
+    config.providers.insert(
+        "compat".into(),
+        ProviderSettings {
+            kind: "openai-compatible".into(),
+            base_url: None,
+            ..Default::default()
+        },
+    );
+    let error = validate_providers(&config).unwrap_err();
+    assert!(error.message.contains("requires `base_url`"));
+    config.providers.get_mut("compat").unwrap().base_url = Some("http://x".into());
+    validate_providers(&config).unwrap();
+}
+
+#[test]
+fn model_resolution_uses_explicit_env_keys_and_defaults() {
+    let config = custom_provider_config();
+    let catalog = build_catalog(&config);
+    let keys = EnvKeys::new("HOST_MODEL", "HOST_PROVIDER", "HOST_BASE_URL");
+
+    let resolved = resolve_model(&config, &catalog, &keys, "second-model", &no_env).unwrap();
+    assert_eq!(resolved.model, "second-model");
+    assert_eq!(resolved.provider, "custom");
+    assert_eq!(resolved.params.max_tokens, Some(2_000));
+    assert_eq!(resolved.info.provider, "custom");
+
+    let env = |key: &str| match key {
+        "HOST_MODEL" => Some("second-model".into()),
+        "HOST_PROVIDER" => Some("anthropic".into()),
+        "HOST_BASE_URL" => Some("https://env.example".into()),
+        _ => None,
+    };
+    let resolved = resolve_model(&config, &catalog, &keys, "custom-model", &env).unwrap();
+    assert_eq!(resolved.model, "second-model");
+    assert_eq!(resolved.provider, "anthropic");
+    assert_eq!(resolved.base_url.as_deref(), Some("https://env.example"));
+
+    let blank = |_key: &str| Some("   ".to_string());
+    let resolved = resolve_model(&config, &catalog, &keys, "custom-model", &blank).unwrap();
+    assert_eq!(resolved.model, "custom-model");
+    assert_eq!(resolved.provider, "custom");
+
+    let mut configured = config.clone();
+    configured.model = Some("custom-model".into());
+    configured.provider = Some("openai".into());
+    configured.base_url = Some("https://config.example".into());
+    let resolved = resolve_model(&configured, &catalog, &keys, "second-model", &no_env).unwrap();
+    assert_eq!(resolved.model, "custom-model");
+    assert_eq!(resolved.provider, "openai");
+    assert_eq!(resolved.base_url.as_deref(), Some("https://config.example"));
+
+    let error =
+        resolve_model(&RuntimeConfig::default(), &catalog, &keys, " ", &no_env).unwrap_err();
+    assert!(error.message.contains("no model"));
+
+    let mut unknown = RuntimeConfig::default();
+    unknown.model = Some("mystery-model".into());
+    let error = resolve_model(&unknown, &catalog, &keys, "unused", &no_env).unwrap_err();
+    assert!(error.message.contains("HOST_PROVIDER"));
+}
+
+#[test]
+fn model_resolution_explicit_and_requested_models() {
+    let config = custom_provider_config();
+    let catalog = build_catalog(&config);
+    let keys = EnvKeys::new("HOST_MODEL", "HOST_PROVIDER", "HOST_BASE_URL");
+    let env = |key: &str| match key {
+        "HOST_MODEL" => Some("second-model".into()),
+        "HOST_PROVIDER" => Some("anthropic".into()),
+        _ => None,
+    };
+
+    let resolved = resolve_explicit_model(&config, &catalog, &keys, "custom-model", &env).unwrap();
+    assert_eq!(resolved.model, "custom-model");
+    assert_eq!(resolved.provider, "anthropic");
+
+    let mut requested_config = config.clone();
+    requested_config.model = Some("custom-model".into());
+    let resolved = resolve_requested_model(
+        &mut requested_config,
+        &catalog,
+        &keys,
+        "unused",
+        Some("custom-model"),
+        &env,
+    )
+    .unwrap();
+    assert_eq!(resolved.model, "custom-model");
+    assert_eq!(requested_config.model.as_deref(), Some("custom-model"));
+
+    let resolved =
+        resolve_requested_model(&mut requested_config, &catalog, &keys, "unused", None, &env)
+            .unwrap();
+    assert_eq!(resolved.model, "second-model");
+    assert_eq!(requested_config.model.as_deref(), Some("second-model"));
+
+    requested_config.model = Some("custom-model".into());
+    let error = resolve_requested_model(
+        &mut requested_config,
+        &catalog,
+        &keys,
+        "unused",
+        Some("unknown-id"),
+        &env,
+    )
+    .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::InvalidRequest);
+    assert!(!error.retryable);
+    assert_eq!(error.phase, Some(ErrorPhase::Setup));
+    assert_eq!(requested_config.model.as_deref(), Some("custom-model"));
+}
+
+#[test]
+fn thinking_levels_resolve_and_clamp_to_max_tokens() {
+    let mut config = RuntimeConfig::default();
+    assert!(resolved_thinking(&config).unwrap().is_none());
+    config.params.max_tokens = Some(500);
+    config.thinking = Some("high".into());
+    let thinking = resolved_thinking(&config).unwrap().unwrap();
+    assert!(thinking.enabled);
+    assert!(thinking.budget_tokens.unwrap() <= 499);
+    assert!(thinking.budget_tokens.unwrap() >= 1);
+
+    config.thinking = Some("nonsense".into());
+    assert!(resolved_thinking(&config).is_err());
+
+    let mut params_only = RuntimeConfig::default();
+    params_only.params.thinking = Some(loom_core::ThinkingConfig {
+        enabled: true,
+        budget_tokens: Some(100),
+    });
+    let thinking = resolved_thinking(&params_only).unwrap().unwrap();
+    assert_eq!(thinking.budget_tokens, Some(100));
+}
+
+#[test]
+fn definition_models_resolve_against_catalog_and_parent_provider() {
+    let mut config = custom_provider_config();
+    config.params.max_tokens = Some(100_000);
+    config.thinking = Some("high".into());
+    config.providers.insert(
+        "openai".into(),
+        ProviderSettings {
+            kind: "openai".into(),
+            models: vec![ProviderModelConfig {
+                id: "other-model".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    let catalog = build_catalog(&config);
+
+    let resolved =
+        resolve_definition_model(&config, &catalog, "custom", "custom/custom-model").unwrap();
+    assert_eq!(resolved.provider, "custom");
+    assert_eq!(resolved.model, "custom-model");
+    let budget = resolved.params.thinking.unwrap().budget_tokens.unwrap();
+    assert!(budget <= 3_999);
+
+    let resolved = resolve_definition_model(&config, &catalog, "custom", "custom-model").unwrap();
+    assert_eq!(resolved.provider, "custom");
+
+    let error =
+        resolve_definition_model(&config, &catalog, "custom", "missing-provider/x").unwrap_err();
+    assert!(error.message.contains("unknown provider"));
+    let error =
+        resolve_definition_model(&config, &catalog, "custom", "custom/missing").unwrap_err();
+    assert!(error.message.contains("unknown model"));
+    let error =
+        resolve_definition_model(&config, &catalog, "custom", "custom/other-model").unwrap_err();
+    assert!(error.message.contains("belongs to provider"));
+    let error = resolve_definition_model(&config, &catalog, "", "custom-model").unwrap_err();
+    assert!(error.message.contains("parent provider"));
+    let error = resolve_definition_model(&config, &catalog, "custom", "  ").unwrap_err();
+    assert!(error.message.contains("empty"));
+    let error = resolve_definition_model(&config, &catalog, "custom", "/x").unwrap_err();
+    assert!(error.message.contains("invalid model reference"));
+}
+
+#[test]
+fn provider_inference_is_prefix_only() {
+    assert_eq!(infer_provider_from_id("gpt-4o").as_deref(), Some("openai"));
+    assert_eq!(infer_provider_from_id("o3-mini").as_deref(), Some("openai"));
+    assert_eq!(
+        infer_provider_from_id("claude-any").as_deref(),
+        Some("anthropic")
+    );
+    assert_eq!(infer_provider_from_id("mystery"), None);
+
+    let mut params = ModelParams::default();
+    params.temperature = Some(0.1);
+    let merged = loom_runtime::merge_params(
+        &params,
+        &ModelParams {
+            top_p: Some(0.9),
+            ..Default::default()
+        },
+    );
+    assert_eq!(merged.temperature, Some(0.1));
+    assert_eq!(merged.top_p, Some(0.9));
+    let map: BTreeMap<&str, ()> = BTreeMap::new();
+    assert!(map.is_empty());
+}

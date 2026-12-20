@@ -1,0 +1,333 @@
+use std::sync::Arc;
+
+use loom_core::{
+    CancellationToken, ContentBlock, ErrorKind, MediaKind, MediaSource, Message, ModelEvent,
+    ModelParams, StopReason, ThinkingConfig, ToolChoice, Usage,
+};
+use loom_runtime::{ProviderSummarizer, render_transcript};
+use loom_session::Summarizer;
+use loom_subagent::{RolloutBudget, RolloutBudgetConfig};
+use loom_testing::ScriptedProvider;
+use serde_json::json;
+
+fn assistant_message(content: Vec<ContentBlock>, stop_reason: Option<StopReason>) -> Message {
+    let mut message = Message::assistant(content);
+    message.stop_reason = stop_reason;
+    message
+}
+
+fn response_provider(
+    content: Vec<ContentBlock>,
+    stop_reason: Option<StopReason>,
+    usage: Option<Usage>,
+) -> Arc<ScriptedProvider> {
+    let mut message = assistant_message(content, stop_reason);
+    message.usage = usage;
+    Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
+        message,
+    )]]))
+}
+
+#[tokio::test]
+async fn summarizer_builds_plain_text_request_and_returns_summary() {
+    let usage = Usage {
+        input_tokens: 10,
+        output_tokens: 5,
+        ..Default::default()
+    };
+    let provider = response_provider(
+        vec![ContentBlock::text("the summary")],
+        Some(StopReason::EndTurn),
+        Some(usage),
+    );
+    let params = ModelParams {
+        max_tokens: Some(500),
+        temperature: Some(0.3),
+        thinking: Some(ThinkingConfig {
+            enabled: true,
+            budget_tokens: Some(100),
+        }),
+        response_schema: Some(json!({"type": "object"})),
+        top_p: Some(0.8),
+        stop: Some(vec!["STOP".into()]),
+        tool_choice: Some(ToolChoice::Auto),
+        extra: Some([("seed".to_string(), json!(1))].into_iter().collect()),
+    };
+    let summarizer = ProviderSummarizer::new(provider.clone(), "summarizer-model", params);
+
+    let messages = vec![
+        Message::user("hello"),
+        Message::assistant(vec![
+            ContentBlock::Thinking {
+                thinking: "hidden".into(),
+                signature: None,
+            },
+            ContentBlock::text("visible"),
+        ]),
+    ];
+    let text = summarizer.summarize(&messages).await.unwrap();
+    assert_eq!(text, "the summary");
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(request.model, "summarizer-model");
+    assert!(request.tools.is_empty());
+    let system = request.system.as_deref().unwrap();
+    assert!(system.contains("summarize conversations"));
+    assert_eq!(request.messages.len(), 1);
+    let prompt = join_text(&request.messages[0]);
+    assert!(prompt.contains("[user]\nhello"));
+    assert!(prompt.contains("[assistant]\nvisible"));
+    assert!(!prompt.contains("hidden"));
+    assert_eq!(request.params.max_tokens, Some(500));
+    assert_eq!(request.params.temperature, Some(0.3));
+    assert_eq!(request.params.top_p, Some(0.8));
+    assert_eq!(
+        request.params.thinking.as_ref().unwrap().budget_tokens,
+        Some(100)
+    );
+    assert!(request.params.response_schema.is_none());
+    assert!(request.params.stop.is_none());
+    assert!(request.params.tool_choice.is_none());
+    assert!(request.params.extra.is_none());
+}
+
+fn join_text(message: &Message) -> String {
+    message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn summarizer_appends_instructions_and_turn_prefix_prompt() {
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Message(assistant_message(
+            vec![ContentBlock::text("first")],
+            Some(StopReason::EndTurn),
+        ))],
+        vec![ModelEvent::Message(assistant_message(
+            vec![ContentBlock::text("second")],
+            Some(StopReason::EndTurn),
+        ))],
+        vec![ModelEvent::Message(assistant_message(
+            vec![ContentBlock::text("third")],
+            Some(StopReason::EndTurn),
+        ))],
+    ]));
+    let summarizer = ProviderSummarizer::new(provider.clone(), "m", ModelParams::default());
+    let cancel = CancellationToken::new();
+    let messages = vec![Message::user("hi")];
+
+    let text = summarizer
+        .summarize_with_instructions_and_cancel(&messages, Some("  focus here  "), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(text, "first");
+    let text = summarizer
+        .summarize_with_instructions_and_cancel(&messages, Some("   "), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(text, "second");
+    let text = summarizer
+        .summarize_turn_prefix_with_cancel(&messages, Some("extra"), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(text, "third");
+
+    let requests = provider.requests();
+    assert!(
+        requests[0]
+            .system
+            .as_deref()
+            .unwrap()
+            .ends_with("\n\nfocus here")
+    );
+    assert!(
+        !requests[1]
+            .system
+            .as_deref()
+            .unwrap()
+            .contains("focus here")
+    );
+    let prefix = requests[2].system.as_deref().unwrap();
+    assert!(prefix.contains("earlier context"));
+    assert!(prefix.ends_with("\n\nextra"));
+}
+
+#[tokio::test]
+async fn summarizer_charges_shared_budget() {
+    let usage = Usage {
+        input_tokens: 100,
+        output_tokens: 50,
+        ..Default::default()
+    };
+    let provider = response_provider(
+        vec![ContentBlock::text("ok")],
+        Some(StopReason::EndTurn),
+        Some(usage),
+    );
+    let budget = RolloutBudget::new(RolloutBudgetConfig {
+        limit_tokens: 10_000,
+        enforce_limit: true,
+        reminder_at_remaining_tokens: Vec::new(),
+        sampling_token_weight: 1.0,
+        prefill_token_weight: 1.0,
+    })
+    .unwrap();
+    let summarizer = ProviderSummarizer::new(provider, "m", ModelParams::default())
+        .with_budget(Some(budget.clone()));
+    summarizer.summarize(&[Message::user("hi")]).await.unwrap();
+    assert!(budget.used_weighted_tokens() > 0.0);
+}
+
+#[tokio::test]
+async fn summarizer_fails_closed_on_cancellation_and_bad_responses() {
+    let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+    let summarizer = ProviderSummarizer::new(provider.clone(), "m", ModelParams::default());
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let error = summarizer
+        .summarize_with_cancel(&[Message::user("hi")], &cancelled)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Cancelled);
+    assert!(provider.requests().is_empty());
+
+    let provider = response_provider(
+        vec![ContentBlock::text("partial")],
+        Some(StopReason::MaxTokens),
+        None,
+    );
+    let summarizer = ProviderSummarizer::new(provider, "m", ModelParams::default());
+    let error = summarizer
+        .summarize(&[Message::user("hi")])
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("truncated"));
+
+    let provider = response_provider(
+        vec![ContentBlock::ToolCall {
+            id: "1".into(),
+            name: "tool".into(),
+            arguments: json!({}),
+        }],
+        Some(StopReason::ToolUse),
+        None,
+    );
+    let summarizer = ProviderSummarizer::new(provider, "m", ModelParams::default());
+    let error = summarizer
+        .summarize(&[Message::user("hi")])
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("tool call"));
+
+    let provider = response_provider(vec![ContentBlock::text("  ")], None, None);
+    let summarizer = ProviderSummarizer::new(provider, "m", ModelParams::default());
+    let error = summarizer
+        .summarize(&[Message::user("hi")])
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("no text"));
+
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![]]));
+    let summarizer = ProviderSummarizer::new(provider, "m", ModelParams::default());
+    let error = summarizer
+        .summarize(&[Message::user("hi")])
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("without a message"));
+
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Error(
+        loom_core::LoomError::provider("upstream failed"),
+    )]]));
+    let summarizer = ProviderSummarizer::new(provider, "m", ModelParams::default());
+    let error = summarizer
+        .summarize(&[Message::user("hi")])
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("upstream failed"));
+
+    let provider = response_provider(
+        vec![ContentBlock::text("x")],
+        Some(StopReason::Cancelled),
+        None,
+    );
+    let summarizer = ProviderSummarizer::new(provider, "m", ModelParams::default());
+    let error = summarizer
+        .summarize(&[Message::user("hi")])
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Cancelled);
+
+    let provider = response_provider(vec![ContentBlock::text("x")], Some(StopReason::Error), None);
+    let summarizer = ProviderSummarizer::new(provider, "m", ModelParams::default());
+    let error = summarizer
+        .summarize(&[Message::user("hi")])
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("error"));
+}
+
+#[test]
+fn render_transcript_formats_blocks_and_truncates_tool_results() {
+    let long = "a".repeat(2_500);
+    let tool_result = ContentBlock::ToolResult {
+        tool_call_id: "call-1".into(),
+        tool_name: Some("bash".into()),
+        content: vec![ContentBlock::text(long)],
+        is_error: false,
+    };
+    let media = ContentBlock::Media {
+        kind: MediaKind::Image,
+        media_type: "image/png".into(),
+        source: MediaSource::Url {
+            url: "http://example.invalid/image.png".into(),
+        },
+        name: None,
+    };
+    let messages = vec![
+        Message::user("question"),
+        Message::assistant(vec![
+            ContentBlock::Thinking {
+                thinking: "secret".into(),
+                signature: None,
+            },
+            ContentBlock::text("answer"),
+            ContentBlock::ToolCall {
+                id: "call-1".into(),
+                name: "bash".into(),
+                arguments: json!({"command": "echo hi"}),
+            },
+        ]),
+        Message::tool_results(vec![tool_result, media]),
+        Message::new(
+            loom_core::Role::User,
+            vec![ContentBlock::Hint { hint: "tip".into() }],
+        ),
+    ];
+    let transcript = render_transcript(&messages);
+    assert!(transcript.contains("[user]\nquestion"));
+    assert!(transcript.contains("[assistant]\nanswer"));
+    assert!(!transcript.contains("secret"));
+    assert!(transcript.contains("tool_call bash(call-1):"));
+    assert!(transcript.contains("echo hi"));
+    assert!(transcript.contains("tool_result call-1: "));
+    assert!(transcript.contains("[... 500 more characters truncated]"));
+    assert!(transcript.contains("[image]"));
+    assert!(transcript.contains("[hint] tip"));
+
+    let error_result = ContentBlock::ToolResult {
+        tool_call_id: "call-2".into(),
+        tool_name: None,
+        content: vec![ContentBlock::text("boom")],
+        is_error: true,
+    };
+    let rendered = render_transcript(&[Message::tool_results(vec![error_result])]);
+    assert!(rendered.contains("tool_result call-2 [error]: boom"));
+}

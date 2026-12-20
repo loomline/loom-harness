@@ -81,6 +81,9 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
   loom-coding-agent/   Reference CLI/library (`loom`): runtime/session/config/built-in extension layer/MCP/packages/media/approval,
                        built-in base tools (read/write/edit/bash/glob/grep), TUI frontend (in-process app server),
                        line REPL, headless --print, --app-server, `loom ext`
+  loom-runtime/        Generic host foundations: explicit session paths, injectable services, layered runtime config,
+                       model catalog/provider assembly, context file loading, prompt assembly, tool overlay,
+                       middleware ordering, permission policy seams, provider-backed summarizer
   loom-policy/         Permission rule engine (command/path globs, escape_glob), dangerous-command heuristic, GuardedTool
   loom-resources/      SKILL.md / prompt / theme discovery with project trust, filters/discovery hooks, ResourceLoader,
                        template render/render_args, SkillTool, manifest-bundled package resources

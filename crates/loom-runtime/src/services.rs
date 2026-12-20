@@ -1,0 +1,376 @@
+//! Injectable session services and their resolved defaults.
+//!
+//! All defaults derive from the host-supplied [`SessionPaths`] and injected
+//! options: project state lives under the explicit workspace plus
+//! `state_dir_name`, user paths only exist when a config directory was
+//! supplied, and extensions stay disabled unless a host injects an
+//! `ExtensionHostFactory` (the runtime does not compile in a script host).
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use loom_artifacts::BlobStore;
+use loom_artifacts::file::FileBlobStore;
+use loom_core::{AgentEvent, CancellationToken, HookRegistry, ModelProvider};
+use loom_ext::ExtensionHostFactory;
+use loom_layout::WorkspaceLayout;
+use loom_mcp::OAuthTokenStore;
+use loom_providers::{ApiKeyStore, EnvApiKeyStore, ModelCatalog, RequestHeaderHook};
+use loom_resources::{DefaultResourceLoader, ResourceLoader, ResourceSet};
+use loom_session::{FileSessionStore, SessionStore, Summarizer};
+use loom_subagent::RolloutBudget;
+
+use crate::catalog::{ResolvedModel, build_catalog_with_base};
+use crate::config::RuntimeConfig;
+use crate::paths::SessionPaths;
+use crate::provider::RequestHeaderBridge;
+use crate::summarizer::ProviderSummarizer;
+
+/// Default subdirectory under the project state directory for session logs.
+pub const DEFAULT_SESSIONS_SUBDIR: &str = "sessions";
+
+/// Source of wall-clock time for hosts that need deterministic timestamps.
+pub trait Clock: Send + Sync {
+    fn now_unix_ms(&self) -> u64;
+}
+
+/// Default wall-clock implementation backed by `SystemTime`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemClock;
+
+impl SystemClock {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Clock for SystemClock {
+    fn now_unix_ms(&self) -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|duration| u64::try_from(duration.as_millis()).ok())
+            .unwrap_or(0)
+    }
+}
+
+/// Receives every [`AgentEvent`] emitted by a session turn in addition to the
+/// turn's caller callback.
+pub trait SessionEventSink: Send + Sync {
+    fn on_event(&self, event: &AgentEvent);
+}
+
+/// Host-supplied overrides for services a runtime session depends on.
+///
+/// `extension_host: None` (the default) disables extensions: hosts inject an
+/// [`ExtensionHostFactory`] explicitly when they want extensions loaded.
+#[derive(Clone, Default)]
+pub struct SessionOptions {
+    pub session_store: Option<Arc<dyn SessionStore>>,
+    pub blob_store: Option<Arc<dyn BlobStore>>,
+    pub summarizer: Option<Arc<dyn Summarizer>>,
+    pub api_key_store: Option<Arc<dyn ApiKeyStore>>,
+    pub mcp_oauth_store: Option<Arc<dyn OAuthTokenStore>>,
+    /// Explicit user config directory; overrides `SessionPaths::config_dir`.
+    pub config_dir: Option<PathBuf>,
+    pub clock: Option<Arc<dyn Clock>>,
+    /// Base model catalog before config provider models, overrides, and
+    /// virtual models are layered on top. Defaults to the provider builtin
+    /// catalog.
+    pub model_catalog: Option<ModelCatalog>,
+    /// Base resource source. Defaults to filesystem discovery over the
+    /// explicit workspace layout.
+    pub resource_loader: Option<Arc<dyn ResourceLoader>>,
+    /// Event observer invoked for every AgentEvent emitted by turns.
+    pub event_sink: Option<Arc<dyn SessionEventSink>>,
+    /// Injected extension host factory; `None` disables extensions.
+    pub extension_host: Option<Arc<dyn ExtensionHostFactory>>,
+}
+
+impl SessionOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_session_store(mut self, store: Arc<dyn SessionStore>) -> Self {
+        self.session_store = Some(store);
+        self
+    }
+
+    pub fn with_blob_store(mut self, store: Arc<dyn BlobStore>) -> Self {
+        self.blob_store = Some(store);
+        self
+    }
+
+    pub fn with_summarizer(mut self, summarizer: Arc<dyn Summarizer>) -> Self {
+        self.summarizer = Some(summarizer);
+        self
+    }
+
+    pub fn with_api_key_store(mut self, store: Arc<dyn ApiKeyStore>) -> Self {
+        self.api_key_store = Some(store);
+        self
+    }
+
+    pub fn with_mcp_oauth_store(mut self, store: Arc<dyn OAuthTokenStore>) -> Self {
+        self.mcp_oauth_store = Some(store);
+        self
+    }
+
+    pub fn with_config_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.config_dir = Some(dir.into());
+        self
+    }
+
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    pub fn with_model_catalog(mut self, catalog: ModelCatalog) -> Self {
+        self.model_catalog = Some(catalog);
+        self
+    }
+
+    pub fn with_resource_loader(mut self, loader: Arc<dyn ResourceLoader>) -> Self {
+        self.resource_loader = Some(loader);
+        self
+    }
+
+    pub fn with_event_sink(mut self, sink: Arc<dyn SessionEventSink>) -> Self {
+        self.event_sink = Some(sink);
+        self
+    }
+
+    /// Inject an extension host factory for this session.
+    pub fn with_extension_host_factory(mut self, factory: Arc<dyn ExtensionHostFactory>) -> Self {
+        self.extension_host = Some(factory);
+        self
+    }
+
+    /// Set the extension host explicitly (`None` disables extensions).
+    pub fn with_extension_host(mut self, factory: Option<Arc<dyn ExtensionHostFactory>>) -> Self {
+        self.extension_host = factory;
+        self
+    }
+
+    /// Disables extensions for this session: no host is created and no
+    /// extension tools/hooks/middleware load.
+    pub fn without_extensions(mut self) -> Self {
+        self.extension_host = None;
+        self
+    }
+}
+
+/// Resolve the API key store from options, defaulting to the provider crate's
+/// environment-backed store. Hosts wanting no process environment inject a
+/// store (for example `MemoryApiKeyStore`).
+pub fn options_api_key_store(options: &SessionOptions) -> Arc<dyn ApiKeyStore> {
+    options
+        .api_key_store
+        .clone()
+        .unwrap_or_else(|| Arc::new(EnvApiKeyStore::new()))
+}
+
+/// Resolved per-session services: explicit overrides with defaults bound to
+/// the host-supplied paths at construction time.
+#[derive(Clone)]
+pub struct SessionServices {
+    paths: SessionPaths,
+    config_dir: Option<PathBuf>,
+    layout: WorkspaceLayout,
+    session_store: Arc<dyn SessionStore>,
+    blob_store: Arc<dyn BlobStore>,
+    explicit_blob_store: bool,
+    summarizer: Option<Arc<dyn Summarizer>>,
+    api_key_store: Arc<dyn ApiKeyStore>,
+    mcp_oauth_store: Option<Arc<dyn OAuthTokenStore>>,
+    clock: Arc<dyn Clock>,
+    header_hooks: Arc<Mutex<HookRegistry>>,
+    base_catalog: ModelCatalog,
+    resource_loader: Arc<dyn ResourceLoader>,
+    event_sink: Option<Arc<dyn SessionEventSink>>,
+    extension_host_factory: Option<Arc<dyn ExtensionHostFactory>>,
+}
+
+impl SessionServices {
+    pub fn new(paths: SessionPaths, options: SessionOptions) -> Self {
+        let config_dir = options
+            .config_dir
+            .clone()
+            .or_else(|| paths.config_dir.clone());
+        let mut layout = WorkspaceLayout::new(paths.workspace(), &paths.state_dir_name);
+        if let Some(dir) = &config_dir {
+            layout = layout.with_config_dir(dir);
+        }
+        let api_key_store = options_api_key_store(&options);
+        let session_store = options.session_store.unwrap_or_else(|| {
+            Arc::new(FileSessionStore::new(
+                paths.sessions_dir(DEFAULT_SESSIONS_SUBDIR),
+            ))
+        });
+        let explicit_blob_store = options.blob_store.is_some();
+        let blob_store = options
+            .blob_store
+            .unwrap_or_else(|| Arc::new(FileBlobStore::for_layout(&layout)));
+        Self {
+            paths,
+            config_dir,
+            layout,
+            session_store,
+            blob_store,
+            explicit_blob_store,
+            summarizer: options.summarizer,
+            api_key_store,
+            mcp_oauth_store: options.mcp_oauth_store,
+            clock: options
+                .clock
+                .unwrap_or_else(|| Arc::new(SystemClock::new())),
+            header_hooks: Arc::new(Mutex::new(HookRegistry::new())),
+            base_catalog: options.model_catalog.unwrap_or_else(ModelCatalog::builtin),
+            resource_loader: options
+                .resource_loader
+                .unwrap_or_else(|| Arc::new(DefaultResourceLoader::new())),
+            event_sink: options.event_sink,
+            extension_host_factory: options.extension_host,
+        }
+    }
+
+    /// Resolved extension host factory, or `None` when extensions are
+    /// disabled.
+    pub fn extension_host_factory(&self) -> Option<Arc<dyn ExtensionHostFactory>> {
+        self.extension_host_factory.clone()
+    }
+
+    pub fn paths(&self) -> &SessionPaths {
+        &self.paths
+    }
+
+    pub fn workspace(&self) -> &Path {
+        self.paths.workspace()
+    }
+
+    /// Resolved user config root, or `None` when the host supplied none.
+    pub fn config_dir(&self) -> Option<&Path> {
+        self.config_dir.as_deref()
+    }
+
+    /// Resolved workspace layout for this session's workspace and config dir.
+    pub fn layout(&self) -> &WorkspaceLayout {
+        &self.layout
+    }
+
+    pub fn session_store(&self) -> Arc<dyn SessionStore> {
+        self.session_store.clone()
+    }
+
+    pub fn blob_store(&self) -> Arc<dyn BlobStore> {
+        self.blob_store.clone()
+    }
+
+    /// Blob store for a child workspace. An explicitly injected store is shared
+    /// so host-managed artifacts stay reachable; the default file store is
+    /// re-rooted at `workspace` using the same state dir name and config dir.
+    pub fn blob_store_for_workspace(&self, workspace: impl AsRef<Path>) -> Arc<dyn BlobStore> {
+        if self.explicit_blob_store {
+            self.blob_store.clone()
+        } else {
+            let mut layout =
+                WorkspaceLayout::new(workspace.as_ref(), self.paths.state_dir_name.clone());
+            if let Some(dir) = &self.config_dir {
+                layout = layout.with_config_dir(dir);
+            }
+            Arc::new(FileBlobStore::for_layout(&layout))
+        }
+    }
+
+    pub fn api_key_store(&self) -> Arc<dyn ApiKeyStore> {
+        self.api_key_store.clone()
+    }
+
+    pub fn mcp_oauth_store(&self) -> Option<Arc<dyn OAuthTokenStore>> {
+        self.mcp_oauth_store.clone()
+    }
+
+    pub fn injected_summarizer(&self) -> Option<Arc<dyn Summarizer>> {
+        self.summarizer.clone()
+    }
+
+    pub fn clock(&self) -> Arc<dyn Clock> {
+        self.clock.clone()
+    }
+
+    pub fn base_model_catalog(&self) -> &ModelCatalog {
+        &self.base_catalog
+    }
+
+    pub fn build_model_catalog(&self, config: &RuntimeConfig) -> ModelCatalog {
+        build_catalog_with_base(config, self.base_catalog.clone())
+    }
+
+    pub fn resource_loader(&self) -> Arc<dyn ResourceLoader> {
+        self.resource_loader.clone()
+    }
+
+    pub fn load_base_resources(&self, project_trusted: bool) -> ResourceSet {
+        self.resource_loader.load(&self.layout, project_trusted)
+    }
+
+    pub fn event_sink(&self) -> Option<Arc<dyn SessionEventSink>> {
+        self.event_sink.clone()
+    }
+
+    /// Shared hook registry observed by request-header bridges attached to
+    /// providers. Rebuilding hooks updates this registry in place so already
+    /// built providers pick up extension reloads on their next request.
+    pub fn header_hooks_registry(&self) -> Arc<Mutex<HookRegistry>> {
+        Arc::clone(&self.header_hooks)
+    }
+
+    pub fn set_header_hooks(&self, hooks: &HookRegistry) {
+        *self
+            .header_hooks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = hooks.clone();
+    }
+
+    pub fn header_hook(&self) -> Arc<dyn RequestHeaderHook> {
+        Arc::new(RequestHeaderBridge::new(Arc::clone(&self.header_hooks)))
+    }
+
+    /// User-level config path when a config directory was supplied; hosts own
+    /// the file format and writing.
+    pub fn user_config_path(&self) -> Option<PathBuf> {
+        self.config_dir.as_ref().map(|dir| dir.join("config.toml"))
+    }
+
+    /// Summarizer used by compaction middleware and branch summaries. An
+    /// injected summarizer is returned as-is (the host owns its budget and
+    /// cancellation behavior); otherwise a `ProviderSummarizer` charges the
+    /// shared rollout budget and optionally remembers a cancellation token for
+    /// branch summary calls that have no explicit token argument.
+    pub fn summarizer(
+        &self,
+        provider: Arc<dyn ModelProvider>,
+        resolved: &ResolvedModel,
+        budget: Option<Arc<RolloutBudget>>,
+        cancel: Option<CancellationToken>,
+    ) -> Arc<dyn Summarizer> {
+        if let Some(summarizer) = &self.summarizer {
+            return summarizer.clone();
+        }
+        let mut summarizer =
+            ProviderSummarizer::new(provider, resolved.model.clone(), resolved.params.clone())
+                .with_budget(budget);
+        if let Some(cancel) = cancel {
+            summarizer = summarizer.with_cancel(cancel);
+        }
+        Arc::new(summarizer)
+    }
+}
+
+/// Constructor helper taking explicit session paths.
+pub fn session_services(paths: SessionPaths, options: SessionOptions) -> SessionServices {
+    SessionServices::new(paths, options)
+}
