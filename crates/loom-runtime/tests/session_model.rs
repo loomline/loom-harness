@@ -66,7 +66,7 @@ async fn switch_model_updates_config_agent_and_persists_model_change() {
         requests[1]
             .messages
             .iter()
-            .map(|message| message.role.clone())
+            .map(|message| message.role)
             .collect::<Vec<_>>(),
         vec![
             loom_core::Role::User,

@@ -31,18 +31,17 @@ where
     T::try_from(raw).map_err(|_| format!("`extensions.{key}` is out of range: {raw}"))
 }
 
+/// Parsed `[extensions]` table: per-extension JSON values, runtime scalars,
+/// and the optional host-wide `enabled` switch.
+type SplitExtensions = (
+    BTreeMap<String, Value>,
+    ExtensionRuntimeSettings,
+    Option<bool>,
+);
+
 /// Split the raw TOML `[extensions]` table into reserved runtime scalars,
 /// per-extension JSON values, and the optional host-wide `enabled` switch.
-fn split_extensions(
-    block: BTreeMap<String, toml::Value>,
-) -> Result<
-    (
-        BTreeMap<String, Value>,
-        ExtensionRuntimeSettings,
-        Option<bool>,
-    ),
-    String,
-> {
+fn split_extensions(block: BTreeMap<String, toml::Value>) -> Result<SplitExtensions, String> {
     let mut runtime = ExtensionRuntimeSettings::default();
     let mut configs = BTreeMap::new();
     let mut extensions_enabled = None;

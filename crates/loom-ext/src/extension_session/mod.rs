@@ -41,6 +41,9 @@ use serde_json::Value;
 
 type EventEmitter = Arc<dyn Fn(crate::ExtensionEvent) + Send + Sync>;
 
+/// Observer notified after an auxiliary job records usage.
+pub type UsageObserver = Arc<dyn Fn(&loom_core::Usage) + Send + Sync>;
+
 /// One appended extension state entry awaiting host delivery.
 #[derive(Debug, Clone)]
 pub struct StateUpdate {
@@ -149,7 +152,7 @@ struct RuntimeInner {
     shared_user_pending: Mutex<Option<Arc<AtomicBool>>>,
     steer_target: Mutex<Option<SteerTarget>>,
     model_context: RwLock<Option<ModelRuntimeContext>>,
-    usage_observer: RwLock<Option<Arc<dyn Fn(&loom_core::Usage) + Send + Sync>>>,
+    usage_observer: RwLock<Option<UsageObserver>>,
     background_source: RwLock<Option<Arc<dyn Fn() -> BackgroundWorkSummary + Send + Sync>>>,
     root_scope: RwLock<Option<ExecutionScope>>,
     jobs: Mutex<HashMap<String, extension_jobs::JobEntry>>,
@@ -413,10 +416,7 @@ impl ExtensionRuntime {
     }
 
     /// Install an observer notified after an auxiliary job records usage.
-    pub fn set_usage_observer(
-        &self,
-        observer: Option<Arc<dyn Fn(&loom_core::Usage) + Send + Sync>>,
-    ) {
+    pub fn set_usage_observer(&self, observer: Option<UsageObserver>) {
         *self
             .inner
             .usage_observer

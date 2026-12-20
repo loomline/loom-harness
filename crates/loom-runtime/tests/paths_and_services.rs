@@ -163,8 +163,10 @@ async fn services_injected_options_override_defaults() {
     assert!(Arc::ptr_eq(&injected, &summarizer));
 
     let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(Vec::new()));
-    let mut config = loom_runtime::RuntimeConfig::default();
-    config.provider = Some("openai".into());
+    let config = loom_runtime::RuntimeConfig {
+        provider: Some("openai".into()),
+        ..Default::default()
+    };
     let catalog = services.build_model_catalog(&config);
     let resolved = resolve_model(
         &config,

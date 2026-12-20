@@ -55,10 +55,7 @@ async fn resume_loads_persisted_transcript_without_writing_initial_entries() {
     assert_eq!(resumed.workspace(), env.workspace.as_path());
     assert_eq!(env.store.entries(&session_id).unwrap().len(), before_len);
     let projected = resumed.project().unwrap();
-    let roles: Vec<Role> = projected
-        .iter()
-        .map(|message| message.role.clone())
-        .collect();
+    let roles: Vec<Role> = projected.iter().map(|message| message.role).collect();
     assert_eq!(roles, vec![Role::User, Role::Assistant]);
 
     let reason = resumed
@@ -75,7 +72,7 @@ async fn resume_loads_persisted_transcript_without_writing_initial_entries() {
     let request_roles: Vec<Role> = requests[0]
         .messages
         .iter()
-        .map(|message| message.role.clone())
+        .map(|message| message.role)
         .collect();
     assert_eq!(request_roles, vec![Role::User, Role::Assistant, Role::User]);
     let projected = resumed.project().unwrap();

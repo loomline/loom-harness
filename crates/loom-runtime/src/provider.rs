@@ -95,7 +95,7 @@ fn key_value(keys: &dyn ApiKeyStore, key: &str) -> Result<String, LoomError> {
         .ok_or_else(|| LoomError::config(format!("{key} is not set or is empty")))
 }
 
-fn base_url_override<'a>(options: &'a ProviderBuildOptions<'_>) -> Option<String> {
+fn base_url_override(options: &ProviderBuildOptions<'_>) -> Option<String> {
     let key = options.base_url_env_key?.trim();
     if key.is_empty() {
         return None;

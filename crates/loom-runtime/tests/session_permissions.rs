@@ -125,12 +125,18 @@ async fn annotation_overlay_decides_allow_ask_and_deny_in_dont_ask_mode() {
     let mut config = default_mode_config("gpt-4o-mini");
     config.permission_mode = Some("dont-ask".into());
 
-    let mut open_annotations = ToolAnnotations::default();
-    open_annotations.open_world_hint = true;
-    let mut confirm_annotations = ToolAnnotations::default();
-    confirm_annotations.idempotent_hint = true;
-    let mut destroy_annotations = ToolAnnotations::default();
-    destroy_annotations.destructive_hint = true;
+    let open_annotations = ToolAnnotations {
+        open_world_hint: true,
+        ..ToolAnnotations::default()
+    };
+    let confirm_annotations = ToolAnnotations {
+        idempotent_hint: true,
+        ..ToolAnnotations::default()
+    };
+    let destroy_annotations = ToolAnnotations {
+        destructive_hint: true,
+        ..ToolAnnotations::default()
+    };
 
     let hooks = RuntimeHooks::new()
         .with_tool(Arc::new(
@@ -159,11 +165,11 @@ async fn annotation_overlay_decides_allow_ask_and_deny_in_dont_ask_mode() {
             .find(|(call_id, _, _)| call_id == id)
             .unwrap_or_else(|| panic!("missing result for {id}: {results:?}"))
     };
-    assert_eq!(by_id("call-open").1, false);
+    assert!(!by_id("call-open").1);
     assert!(by_id("call-open").2.contains("open:ok"));
-    assert_eq!(by_id("call-confirm").1, false);
+    assert!(!by_id("call-confirm").1);
     assert!(by_id("call-confirm").2.contains("confirm:ok"));
-    assert_eq!(by_id("call-destroy").1, true);
+    assert!(by_id("call-destroy").1);
     assert!(by_id("call-destroy").2.contains("destructive tool denied"));
 
     assert_eq!(broker.calls.load(Ordering::SeqCst), 1);
@@ -198,10 +204,14 @@ async fn broker_deny_and_explicit_rule_deny_fail_closed() {
             reason: Some("blocked by policy".into()),
         });
 
-    let mut confirm_annotations = ToolAnnotations::default();
-    confirm_annotations.idempotent_hint = true;
-    let mut ruled_annotations = ToolAnnotations::default();
-    ruled_annotations.open_world_hint = true;
+    let confirm_annotations = ToolAnnotations {
+        idempotent_hint: true,
+        ..ToolAnnotations::default()
+    };
+    let ruled_annotations = ToolAnnotations {
+        open_world_hint: true,
+        ..ToolAnnotations::default()
+    };
     let hooks = RuntimeHooks::new()
         .with_tool(Arc::new(
             TestTool::new("confirm").annotations(confirm_annotations),

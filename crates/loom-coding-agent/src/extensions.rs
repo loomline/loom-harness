@@ -314,6 +314,8 @@ pub(crate) fn load_session_extensions(
     })
 }
 
+type ReloadedExtensions = Option<(Arc<ResourceSet>, Vec<loom_subagent::SubagentDefinition>)>;
+
 /// Rebuilds the host when the installed package set changed, or reloads it when
 /// a watched file changed. Returns refreshed resources when a reload happened.
 #[allow(clippy::too_many_arguments)]
@@ -333,7 +335,7 @@ pub(crate) fn reload_session_extensions(
     catalog: &loom_providers::ModelCatalog,
     factory: Option<&Arc<dyn ExtensionHostFactory>>,
     bundled_goal: bool,
-) -> Result<Option<(Arc<ResourceSet>, Vec<loom_subagent::SubagentDefinition>)>, LoomError> {
+) -> Result<ReloadedExtensions, LoomError> {
     let Some(factory) = factory else {
         return Ok(None);
     };

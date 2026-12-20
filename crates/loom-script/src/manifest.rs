@@ -496,13 +496,13 @@ pub(crate) fn discover(
     for dir in script_dirs {
         // Discovery and fingerprinting must agree: a symlinked root is never
         // followed, so edits behind it cannot silently reload code.
-        let Ok(root_meta) = std::fs::symlink_metadata(&dir) else {
+        let Ok(root_meta) = std::fs::symlink_metadata(dir) else {
             continue;
         };
         if root_meta.file_type().is_symlink() {
             continue;
         }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+        let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
         };
         let mut scripts = Vec::new();

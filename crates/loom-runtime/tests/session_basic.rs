@@ -153,10 +153,7 @@ async fn tool_turn_executes_host_tool_and_persists_tool_result() {
 
     assert_eq!(provider.requests().len(), 2);
     let projected = session.project().unwrap();
-    let roles: Vec<Role> = projected
-        .iter()
-        .map(|message| message.role.clone())
-        .collect();
+    let roles: Vec<Role> = projected.iter().map(|message| message.role).collect();
     assert_eq!(
         roles,
         vec![Role::User, Role::Assistant, Role::Tool, Role::Assistant]

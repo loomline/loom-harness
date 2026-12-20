@@ -84,10 +84,7 @@ async fn steering_input_is_delivered_and_persisted() {
     assert_eq!(last.role, Role::User);
     assert_eq!(last.content, vec![ContentBlock::text("steered input")]);
     let projected = session.project().unwrap();
-    let roles: Vec<Role> = projected
-        .iter()
-        .map(|message| message.role.clone())
-        .collect();
+    let roles: Vec<Role> = projected.iter().map(|message| message.role).collect();
     assert_eq!(
         roles,
         vec![Role::User, Role::Assistant, Role::User, Role::Assistant]

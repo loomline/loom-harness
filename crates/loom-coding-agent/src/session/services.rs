@@ -34,17 +34,12 @@ pub use loom_runtime::{Clock, SessionEventSink, SystemClock};
 /// enabled and to no extensions otherwise. Secondary hosts can inject their
 /// own [`ExtensionHostFactory`] or disable extensions without changing cargo
 /// features.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub enum ExtensionHostOption {
+    #[default]
     Default,
     Disabled,
     Custom(Arc<dyn ExtensionHostFactory>),
-}
-
-impl Default for ExtensionHostOption {
-    fn default() -> Self {
-        Self::Default
-    }
 }
 
 impl fmt::Debug for ExtensionHostOption {

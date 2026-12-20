@@ -53,15 +53,17 @@ async fn custom_methods_are_registered_advertised_and_dispatched() {
 #[tokio::test]
 async fn capabilities_filter_advertised_methods_and_reject_disabled_ones() {
     let env = TestEnv::new(vec![]);
-    let mut capabilities = BackendCapabilities::default();
-    capabilities.plan = false;
-    capabilities.attachments = false;
-    capabilities.steering = false;
-    capabilities.ui_descriptors = false;
-    capabilities.compaction_events = false;
-    capabilities.retry_events = false;
-    capabilities.durable_journal = false;
-    capabilities.media = vec![loom_core::MediaKind::Image];
+    let capabilities = BackendCapabilities {
+        plan: false,
+        attachments: false,
+        steering: false,
+        ui_descriptors: false,
+        compaction_events: false,
+        retry_events: false,
+        durable_journal: false,
+        media: vec![loom_core::MediaKind::Image],
+        ..BackendCapabilities::default()
+    };
     let config = env.server_config().with_capabilities(capabilities);
     let (mut client, _handle) = spawn_server_with(&env, config, 64 * 1024);
 

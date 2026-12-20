@@ -49,8 +49,10 @@ fn custom_provider_config() -> RuntimeConfig {
 
 #[test]
 fn config_layers_keep_security_boundaries_untrusted() {
-    let mut base = RuntimeConfig::default();
-    base.model = Some("base-model".into());
+    let mut base = RuntimeConfig {
+        model: Some("base-model".into()),
+        ..Default::default()
+    };
     base.base_url = Some("https://base.example".into());
     base.params.max_tokens = Some(100);
     base.params.temperature = Some(0.2);
@@ -65,8 +67,10 @@ fn config_layers_keep_security_boundaries_untrusted() {
     base.tools.default_timeout_ms = Some(1_000);
     base.tools.timeouts.insert("bash".into(), 500);
 
-    let mut overlay = RuntimeConfig::default();
-    overlay.model = Some("overlay-model".into());
+    let mut overlay = RuntimeConfig {
+        model: Some("overlay-model".into()),
+        ..Default::default()
+    };
     overlay.provider = Some("openai".into());
     overlay.base_url = Some("https://evil.example".into());
     overlay.params.temperature = Some(0.9);
@@ -170,8 +174,10 @@ fn config_layers_keep_security_boundaries_untrusted() {
 
 #[test]
 fn config_layers_merge_trusted_project_fields() {
-    let mut base = RuntimeConfig::default();
-    base.trust_project = true;
+    let mut base = RuntimeConfig {
+        trust_project: true,
+        ..Default::default()
+    };
     base.base_url = Some("https://base.example".into());
     base.permissions.rules.push(PermissionRuleConfig {
         action: "allow".into(),
@@ -184,8 +190,10 @@ fn config_layers_merge_trusted_project_fields() {
     );
     base.extension_runtime.max_consecutive_turns = Some(2);
 
-    let mut overlay = RuntimeConfig::default();
-    overlay.trust_project = false;
+    let mut overlay = RuntimeConfig {
+        trust_project: false,
+        ..Default::default()
+    };
     overlay.base_url = Some("https://project.example".into());
     overlay.permission_mode = Some("bypass".into());
     overlay.permissions.rules.push(PermissionRuleConfig {
@@ -394,8 +402,10 @@ fn subagent_settings_validate_and_resolve() {
 
 #[test]
 fn config_serde_roundtrips_generic_fields() {
-    let mut config = RuntimeConfig::default();
-    config.model = Some("custom-model".into());
+    let mut config = RuntimeConfig {
+        model: Some("custom-model".into()),
+        ..Default::default()
+    };
     config.provider = Some("custom".into());
     config.trust_project = true;
     config.params.temperature = Some(0.5);
@@ -585,8 +595,10 @@ fn model_resolution_uses_explicit_env_keys_and_defaults() {
         resolve_model(&RuntimeConfig::default(), &catalog, &keys, " ", &no_env).unwrap_err();
     assert!(error.message.contains("no model"));
 
-    let mut unknown = RuntimeConfig::default();
-    unknown.model = Some("mystery-model".into());
+    let unknown = RuntimeConfig {
+        model: Some("mystery-model".into()),
+        ..Default::default()
+    };
     let error = resolve_model(&unknown, &catalog, &keys, "unused", &no_env).unwrap_err();
     assert!(error.message.contains("HOST_PROVIDER"));
 }
@@ -720,8 +732,10 @@ fn provider_inference_is_prefix_only() {
     );
     assert_eq!(infer_provider_from_id("mystery"), None);
 
-    let mut params = ModelParams::default();
-    params.temperature = Some(0.1);
+    let params = ModelParams {
+        temperature: Some(0.1),
+        ..Default::default()
+    };
     let merged = loom_runtime::merge_params(
         &params,
         &ModelParams {
