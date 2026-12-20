@@ -3,11 +3,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use loom_core::{
-    PermissionDecision, PermissionMode, PermissionPolicy, PermissionRequest, ToolAnnotations,
-};
+use loom_core::{PermissionDecision, PermissionMode, PermissionPolicy, PermissionRequest};
 use loom_policy::{
-    NarrowedPolicy, PermissionRule, PolicyEngine, PolicySnapshot, escape_glob, intersect_decisions,
+    NarrowedPolicy, PermissionRule, PolicyEngine, PolicySnapshot, intersect_decisions,
 };
 
 const PLAN_WRITE_DENIED: &str =
@@ -15,28 +13,7 @@ const PLAN_WRITE_DENIED: &str =
 /// Upper bound on plan bytes embedded in the system prompt.
 pub const PLAN_MAX_BYTES: usize = 64 * 1024;
 
-/// Builds the allow rule recorded when a user chooses "always allow" for a
-/// tool approval: tools annotated with a shell command argument are scoped by
-/// that command glob, tools annotated as file edits by the path glob, and
-/// other tools by tool name only.
-pub(crate) fn always_allow_rule(
-    tool_name: &str,
-    arguments: &serde_json::Value,
-    annotations: &ToolAnnotations,
-) -> PermissionRule {
-    let rule = PermissionRule::new(tool_name.to_string(), PermissionDecision::allow());
-    if let Some(command_key) = annotations.shell_command_arg.as_deref()
-        && let Some(command) = arguments.get(command_key).and_then(|value| value.as_str())
-    {
-        return rule.with_command(escape_glob(command));
-    }
-    if annotations.file_edit_hint
-        && let Some(path) = arguments.get("path").and_then(|value| value.as_str())
-    {
-        return rule.with_path(escape_glob(path));
-    }
-    rule
-}
+pub(crate) use loom_runtime::always_allow_rule;
 
 fn absolutize(path: &Path) -> PathBuf {
     if path.is_absolute() {
@@ -347,7 +324,7 @@ impl PermissionPolicy for CodingPermissionSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use loom_core::PermissionMode;
+    use loom_core::{PermissionMode, ToolAnnotations};
     use loom_policy::PermissionRule;
     use serde_json::json;
 
