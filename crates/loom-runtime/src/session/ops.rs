@@ -1,0 +1,416 @@
+//! Session operations: model switching, commands, reload, branching,
+//! compaction, and metadata.
+
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+
+use loom_core::{CancellationToken, ErrorKind, LoomError, PermissionBroker, PermissionMode};
+use loom_ext::CommandInfo;
+use loom_session::compaction::compact_session_with_options_and_cancel;
+use loom_session::{
+    CompactionOptions, EntryId, EntryKind, SessionEntry, SessionTree, add_session_label,
+    clear_session_name, fork_with_summary_with_budget, remove_session_label,
+    remove_session_metadata, session_labels, session_metadata, session_name, session_tree,
+    set_session_metadata, set_session_name, switch_leaf, switch_leaf_with_summary_with_budget,
+};
+use serde_json::Value;
+
+use crate::catalog::{
+    EnvKeys, resolve_explicit_model, resolved_thinking, try_build_catalog_with_base,
+};
+
+use super::RuntimeSession;
+use super::build::select_provider;
+
+impl RuntimeSession {
+    /// Switch the active model, rebuild the agent, and persist a
+    /// `ModelChange` entry when the resolved model or provider changed.
+    pub fn switch_model(&mut self, model: &str) -> Result<(), LoomError> {
+        let mut new_config = self.config.clone();
+        new_config.model = Some(model.to_string());
+        let new_catalog =
+            try_build_catalog_with_base(&new_config, self.services.base_model_catalog().clone())?;
+        // Catalog-known models carry their own provider; a configured or
+        // persisted provider is only a fallback for ids the catalog lacks.
+        if new_catalog.get(model).is_some() {
+            new_config.provider = None;
+        }
+        let env_keys = self
+            .hook_config
+            .env_keys
+            .clone()
+            .unwrap_or_else(|| EnvKeys::new("", "", ""));
+        let api_key_store = self.services.api_key_store();
+        let env = |key: &str| {
+            if key.is_empty() {
+                None
+            } else {
+                api_key_store.get(key)
+            }
+        };
+        let mut new_resolved =
+            resolve_explicit_model(&new_config, &new_catalog, &env_keys, model, &env)?;
+        let new_config = crate::config::RuntimeConfig {
+            model: Some(new_resolved.model.clone()),
+            provider: Some(new_resolved.provider.clone()),
+            ..new_config
+        };
+        new_resolved.params.thinking = resolved_thinking(&new_config)?;
+        let new_provider = match &self.provider_override {
+            Some(provider) => Arc::clone(provider),
+            None => select_provider(
+                &self.services,
+                &new_config,
+                &new_resolved,
+                self.extension_provider.as_ref(),
+                &self.hook_config,
+            )?,
+        };
+        let target_changed = new_resolved.model != self.resolved.model
+            || new_resolved.provider != self.resolved.provider;
+        if target_changed {
+            self.store.append(
+                &self.session_id,
+                EntryKind::ModelChange {
+                    model: new_resolved.model.clone(),
+                    provider: Some(new_resolved.provider.clone()),
+                },
+            )?;
+        }
+        self.config = new_config;
+        self.catalog = new_catalog;
+        self.resolved = new_resolved;
+        self.provider = new_provider;
+        self.pending_steering = Arc::new(Mutex::new(Vec::new()));
+        self.rebuild_agent()?;
+        Ok(())
+    }
+
+    pub fn set_permission_mode(&mut self, mode: PermissionMode) -> Result<(), LoomError> {
+        if !PermissionMode::BUILTIN_MODES.contains(&mode.as_str()) {
+            return Err(LoomError::config(format!(
+                "unknown permission mode: {}",
+                mode.as_str()
+            )));
+        }
+        self.permission_mode = mode;
+        self.rebuild_agent()
+    }
+
+    pub fn set_permission_broker(
+        &mut self,
+        broker: Option<Arc<dyn PermissionBroker>>,
+    ) -> Result<(), LoomError> {
+        self.permission_broker = broker;
+        self.rebuild_agent()
+    }
+
+    pub fn is_plan_mode(&self) -> bool {
+        self.plan_state
+            .as_ref()
+            .is_some_and(|plan| plan.is_active())
+    }
+
+    pub fn set_plan_mode(&mut self, active: bool) -> Result<(), LoomError> {
+        let Some(plan) = &self.plan_state else {
+            if active {
+                return Err(LoomError::new(
+                    ErrorKind::InvalidRequest,
+                    "plan mode is not configured for this session",
+                ));
+            }
+            return Ok(());
+        };
+        plan.set_active(active)?;
+        self.rebuild_agent()
+    }
+
+    /// Re-check extensions, reload bundled resources when the provider reports
+    /// a new generation, and rebuild the agent when anything changed. Errors
+    /// are swallowed for best-effort callers; use `try_reload_extensions` to
+    /// surface them.
+    pub fn reload_extensions(&mut self) -> bool {
+        self.try_reload_extensions().unwrap_or(false)
+    }
+
+    pub fn try_reload_extensions(&mut self) -> Result<bool, LoomError> {
+        let Some(provider) = &self.extension_provider else {
+            return Ok(false);
+        };
+        if !provider.reload()? {
+            return Ok(false);
+        }
+        let previous = Arc::clone(&self.resources);
+        self.resources = Arc::new(self.services.load_base_resources(self.config.trust_project));
+        if let Err(error) = self.rebuild_agent() {
+            self.resources = previous;
+            return Err(error);
+        }
+        Ok(true)
+    }
+
+    /// Commands contributed by the extension provider.
+    pub fn extension_commands(&self) -> Vec<CommandInfo> {
+        self.extension_provider
+            .as_ref()
+            .map(|provider| provider.commands())
+            .unwrap_or_default()
+    }
+
+    /// Available commands: extension commands, then host command handlers,
+    /// then resource skills and templates. Later duplicates are skipped so the
+    /// first (highest precedence) registration owns the name.
+    pub fn command_infos(&self) -> Vec<CommandInfo> {
+        let mut commands = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push = |name: String, description: String| {
+            if seen.insert(name.clone()) {
+                commands.push(CommandInfo { name, description });
+            }
+        };
+        for command in self.extension_commands() {
+            push(command.name, command.description);
+        }
+        for (name, handler) in &self.hook_config.command_handlers {
+            push(name.clone(), handler.description().to_string());
+        }
+        for skill in &self.resources.skills {
+            push(skill.name.clone(), skill.description.clone());
+        }
+        for template in &self.resources.templates {
+            push(
+                template.name.clone(),
+                template.description.clone().unwrap_or_default(),
+            );
+        }
+        commands
+    }
+
+    /// Drain extension load/runtime errors and newly observed resource errors.
+    pub fn take_extension_errors(&mut self) -> Vec<String> {
+        let mut errors = std::mem::take(&mut self.extension_errors);
+        if let Some(provider) = &self.extension_provider {
+            errors.extend(provider.take_errors());
+        }
+        for error in &self.resources.errors {
+            let message = error.to_string();
+            if self.reported_resource_errors.insert(message.clone()) {
+                errors.push(message);
+            }
+        }
+        errors
+    }
+
+    /// Run an extension command, host command handler, skill body, or prompt
+    /// template. Unknown names return `ErrorKind::NotFound`.
+    pub async fn run_command(&mut self, name: &str, args: &str) -> Result<String, LoomError> {
+        self.reload_extensions();
+        if let Some(provider) = &self.extension_provider
+            && let Some(output) = provider.run_command(name, args).await?
+        {
+            return Ok(output);
+        }
+        if let Some(handler) = self.hook_config.command_handlers.get(name) {
+            return handler.handle(args).await;
+        }
+        if let Some(skill) = self.resources.skill(name) {
+            return Ok(skill.body.clone());
+        }
+        if let Some(template) = self.resources.template(name) {
+            return Ok(template.render_args(args));
+        }
+        Err(LoomError::new(
+            ErrorKind::NotFound,
+            format!("unknown command: {name}"),
+        ))
+    }
+
+    pub async fn compact(&mut self, force: bool) -> Result<Option<SessionEntry>, LoomError> {
+        self.compact_with_cancel(force, CancellationToken::new())
+            .await
+    }
+
+    pub async fn compact_with_cancel(
+        &mut self,
+        force: bool,
+        cancel: CancellationToken,
+    ) -> Result<Option<SessionEntry>, LoomError> {
+        self.compact_with_options_and_cancel(force, None, cancel)
+            .await
+    }
+
+    pub async fn compact_with_options_and_cancel(
+        &mut self,
+        force: bool,
+        instructions: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<Option<SessionEntry>, LoomError> {
+        if cancel.is_cancelled() {
+            return Err(LoomError::cancel());
+        }
+        let compaction_config = self.config.compaction_config(&self.resolved.info);
+        let summarizer = self.services.summarizer(
+            Arc::clone(&self.provider),
+            &self.resolved,
+            None,
+            Some(cancel.clone()),
+        );
+        let options = CompactionOptions {
+            force,
+            instructions,
+            ..CompactionOptions::default()
+        };
+        compact_session_with_options_and_cancel(
+            self.store.as_ref(),
+            &self.session_id,
+            &compaction_config,
+            summarizer.as_ref(),
+            &options,
+            &cancel,
+        )
+        .await
+    }
+
+    pub fn tree(&self) -> Result<SessionTree, LoomError> {
+        let session = self.load_session()?;
+        session_tree(&session)
+    }
+
+    pub async fn switch_leaf(
+        &mut self,
+        entry_id: &str,
+        summarize: bool,
+    ) -> Result<Option<String>, LoomError> {
+        self.switch_leaf_with_cancel(entry_id, summarize, CancellationToken::new())
+            .await
+    }
+
+    pub async fn switch_leaf_with_cancel(
+        &mut self,
+        entry_id: &str,
+        summarize: bool,
+        cancel: CancellationToken,
+    ) -> Result<Option<String>, LoomError> {
+        if cancel.is_cancelled() {
+            return Err(LoomError::cancel());
+        }
+        if !summarize {
+            let outcome = switch_leaf(self.store.as_ref(), &self.session_id, entry_id)?;
+            return Ok(summary_text(outcome.summary_entry));
+        }
+        let summarizer = self.services.summarizer(
+            Arc::clone(&self.provider),
+            &self.resolved,
+            None,
+            Some(cancel),
+        );
+        let compaction = self.config.compaction_config(&self.resolved.info);
+        let budget = (compaction.context_window > 0).then(|| compaction.input_budget());
+        let outcome = switch_leaf_with_summary_with_budget(
+            self.store.as_ref(),
+            &self.session_id,
+            entry_id,
+            budget,
+            summarizer.as_ref(),
+        )
+        .await?;
+        Ok(summary_text(outcome.summary_entry))
+    }
+
+    pub async fn fork(&mut self, entry_id: &str) -> Result<Option<String>, LoomError> {
+        self.fork_with_cancel(entry_id, CancellationToken::new())
+            .await
+    }
+
+    pub async fn fork_with_cancel(
+        &mut self,
+        entry_id: &str,
+        cancel: CancellationToken,
+    ) -> Result<Option<String>, LoomError> {
+        if cancel.is_cancelled() {
+            return Err(LoomError::cancel());
+        }
+        let summarizer = self.services.summarizer(
+            Arc::clone(&self.provider),
+            &self.resolved,
+            None,
+            Some(cancel),
+        );
+        let compaction = self.config.compaction_config(&self.resolved.info);
+        let budget = (compaction.context_window > 0).then(|| compaction.input_budget());
+        let outcome = fork_with_summary_with_budget(
+            self.store.as_ref(),
+            &self.session_id,
+            entry_id,
+            budget,
+            summarizer.as_ref(),
+        )
+        .await?;
+        Ok(summary_text(outcome.summary_entry))
+    }
+
+    pub fn session_name(&self) -> Result<Option<String>, LoomError> {
+        let session = self.load_session()?;
+        Ok(session_name(&session))
+    }
+
+    pub fn set_session_name(&self, name: &str) -> Result<EntryId, LoomError> {
+        let entry = set_session_name(self.store.as_ref(), &self.session_id, name)?;
+        Ok(entry.id)
+    }
+
+    pub fn clear_session_name(&self) -> Result<EntryId, LoomError> {
+        let entry = clear_session_name(self.store.as_ref(), &self.session_id)?;
+        Ok(entry.id)
+    }
+
+    pub fn session_labels(&self) -> Result<Vec<String>, LoomError> {
+        let session = self.load_session()?;
+        Ok(session_labels(&session))
+    }
+
+    pub fn add_session_label(&self, label: &str) -> Result<EntryId, LoomError> {
+        let entry = add_session_label(self.store.as_ref(), &self.session_id, label)?;
+        Ok(entry.id)
+    }
+
+    pub fn remove_session_label(&self, label: &str) -> Result<EntryId, LoomError> {
+        let entry = remove_session_label(self.store.as_ref(), &self.session_id, label)?;
+        Ok(entry.id)
+    }
+
+    pub fn session_metadata(
+        &self,
+        namespace: &str,
+    ) -> Result<std::collections::BTreeMap<String, Value>, LoomError> {
+        let session = self.load_session()?;
+        Ok(session_metadata(&session, namespace))
+    }
+
+    pub fn set_session_metadata(
+        &self,
+        namespace: &str,
+        key: &str,
+        value: Value,
+    ) -> Result<EntryId, LoomError> {
+        let entry =
+            set_session_metadata(self.store.as_ref(), &self.session_id, namespace, key, value)?;
+        Ok(entry.id)
+    }
+
+    pub fn remove_session_metadata(
+        &self,
+        namespace: &str,
+        key: &str,
+    ) -> Result<EntryId, LoomError> {
+        let entry = remove_session_metadata(self.store.as_ref(), &self.session_id, namespace, key)?;
+        Ok(entry.id)
+    }
+}
+
+fn summary_text(entry: Option<SessionEntry>) -> Option<String> {
+    entry.and_then(|entry| match entry.kind {
+        EntryKind::BranchSummary { summary, .. } => Some(summary),
+        _ => None,
+    })
+}

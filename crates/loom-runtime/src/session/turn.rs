@@ -1,0 +1,323 @@
+//! Turn execution and event persistence for `RuntimeSession`.
+
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+
+use futures::StreamExt;
+use loom_core::{
+    Agent, AgentEndReason, AgentEvent, AgentInput, CancellationToken, CompactionOutcome,
+    CompactionTrigger, ContentBlock, LoomError, Message, Role,
+};
+use loom_session::{
+    EntryKind, limit_context_media, microcompact_messages, needs_compaction_with_usage,
+    record_prompt_snapshot, record_usage,
+};
+
+use super::RuntimeSession;
+use super::build::tool_names_from_definitions;
+use super::compaction::latest_relevant_usage;
+
+/// Handle for queueing steering input into the running turn's agent.
+#[derive(Clone)]
+pub struct SteerHandle {
+    pub(crate) agent: Agent,
+    pub(crate) pending: Arc<Mutex<Vec<AgentInput>>>,
+}
+
+impl SteerHandle {
+    /// Queue steering input for the running turn. Input reaches the session
+    /// log only if the agent actually delivers it as a user message.
+    pub fn steer(&self, input: impl Into<AgentInput>) {
+        let input = input.into();
+        self.agent.steer(input.clone());
+        self.pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(input);
+    }
+}
+
+impl RuntimeSession {
+    fn compaction_enabled(&self) -> bool {
+        self.hook_config.compaction_handler.is_some() || self.hook_config.session_compaction
+    }
+
+    /// Drive one user turn, forwarding every event to `on_event` and to the
+    /// configured session event sink. Messages, tool results, tool errors,
+    /// usage, and the prompt snapshot are persisted to the session store.
+    pub async fn run_turn<F: FnMut(&AgentEvent) + ?Sized>(
+        &mut self,
+        input: impl Into<AgentInput>,
+        cancel: CancellationToken,
+        on_event: &mut F,
+    ) -> Result<AgentEndReason, LoomError> {
+        let input: AgentInput = input.into();
+        let sink = self.services.event_sink();
+        let mut forward = |event: &AgentEvent| {
+            on_event(event);
+            if let Some(sink) = &sink {
+                sink.on_event(event);
+            }
+        };
+        self.run_turn_inner(input, cancel, &mut forward).await
+    }
+
+    async fn run_turn_inner<F: FnMut(&AgentEvent) + ?Sized>(
+        &mut self,
+        input: AgentInput,
+        cancel: CancellationToken,
+        on_event: &mut F,
+    ) -> Result<AgentEndReason, LoomError> {
+        self.refresh_extension_scope();
+        if self.compaction_enabled() {
+            let compaction_config = self.config.compaction_config(&self.resolved.info);
+            let session = self.load_session()?;
+            let relevant_usage = latest_relevant_usage(&session)?;
+            let projected = session.project()?;
+            if needs_compaction_with_usage(
+                &projected,
+                &compaction_config,
+                relevant_usage.map(|usage| usage.prompt_tokens()),
+            ) {
+                let estimated_tokens = match relevant_usage {
+                    Some(usage) => usize::try_from(usage.prompt_tokens()).unwrap_or(usize::MAX),
+                    None => {
+                        let request = loom_core::ModelRequest {
+                            model: self.resolved.model.clone(),
+                            system: None,
+                            messages: projected.clone(),
+                            tools: self.toolkit.active_definitions(),
+                            params: self.resolved.params.clone(),
+                            cancel: CancellationToken::new(),
+                        };
+                        loom_compaction::estimate_request_tokens(&request)
+                    }
+                };
+                let trigger = CompactionTrigger::Threshold { estimated_tokens };
+                on_event(&AgentEvent::CompactionStart {
+                    trigger: trigger.clone(),
+                });
+                match self.compact_with_cancel(true, cancel.clone()).await {
+                    Ok(Some(_)) => on_event(&AgentEvent::CompactionEnd {
+                        trigger,
+                        outcome: CompactionOutcome::Compacted,
+                        error: None,
+                    }),
+                    Ok(None) => on_event(&AgentEvent::CompactionEnd {
+                        trigger,
+                        outcome: CompactionOutcome::Skipped,
+                        error: None,
+                    }),
+                    Err(error) => {
+                        on_event(&AgentEvent::CompactionEnd {
+                            trigger,
+                            outcome: CompactionOutcome::Failed,
+                            error: Some(error.clone()),
+                        });
+                        return Err(error);
+                    }
+                }
+            }
+        }
+
+        let mut context = self.project()?;
+        context = microcompact_messages(&context, &loom_session::MicroCompactionConfig::default());
+        limit_context_media(
+            &mut context,
+            self.config.media.resolved_max_context_images(),
+        );
+
+        let store = Arc::clone(&self.store);
+        let session_id = self.session_id.clone();
+        store.append(
+            &session_id,
+            EntryKind::Message {
+                message: input.to_user_message(),
+            },
+        )?;
+        let mut expect_initial_echo = !input.is_empty();
+
+        let agent = self.agent.clone();
+        let pending = Arc::clone(&self.pending_steering);
+        self.prompt_capture.reset();
+        let mut stream = agent.run(context, input, cancel);
+        let mut turn_tool_results: Vec<ContentBlock> = Vec::new();
+        let mut result_ids: HashSet<String> = HashSet::new();
+        let mut pending_calls: Vec<(String, String)> = Vec::new();
+        let mut end_reason: Option<AgentEndReason> = None;
+
+        while let Some(event) = stream.next().await {
+            match &event {
+                AgentEvent::ToolExecutionEnd {
+                    tool_call_id,
+                    tool_name,
+                    result,
+                    is_error,
+                } => {
+                    if result_ids.insert(tool_call_id.clone()) {
+                        turn_tool_results.push(ContentBlock::tool_result(
+                            tool_call_id.clone(),
+                            Some(tool_name.clone()),
+                            result.content.clone(),
+                            *is_error,
+                        ));
+                    }
+                }
+                AgentEvent::MessageEnd { message } => {
+                    if message.role == Role::User {
+                        // The core agent echoes the initial input and only
+                        // actually delivered steered inputs as user messages.
+                        if expect_initial_echo {
+                            expect_initial_echo = false;
+                        } else {
+                            let delivered = {
+                                let mut queue = pending.lock().unwrap_or_else(|e| e.into_inner());
+                                if queue
+                                    .first()
+                                    .is_some_and(|steered| steered.to_user_message() == *message)
+                                {
+                                    queue.remove(0);
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if delivered {
+                                store.append(
+                                    &session_id,
+                                    EntryKind::Message {
+                                        message: message.clone(),
+                                    },
+                                )?;
+                            }
+                        }
+                    } else {
+                        if message.role == Role::Assistant {
+                            for block in &message.content {
+                                if let ContentBlock::ToolCall { id, name, .. } = block {
+                                    pending_calls.push((id.clone(), name.clone()));
+                                }
+                            }
+                        }
+                        if message.role == Role::Tool {
+                            let mut delivered = Vec::new();
+                            for block in &message.content {
+                                if let ContentBlock::ToolResult { tool_call_id, .. } = block {
+                                    result_ids.insert(tool_call_id.clone());
+                                    delivered.push(tool_call_id.clone());
+                                }
+                            }
+                            if !delivered.is_empty() {
+                                turn_tool_results.retain(|block| match block {
+                                    ContentBlock::ToolResult { tool_call_id, .. } => {
+                                        !delivered.contains(tool_call_id)
+                                    }
+                                    _ => true,
+                                });
+                            }
+                        }
+                        store.append(
+                            &session_id,
+                            EntryKind::Message {
+                                message: message.clone(),
+                            },
+                        )?;
+                        if let Some(usage) = message.usage {
+                            record_usage(
+                                store.as_ref(),
+                                &session_id,
+                                &usage,
+                                Some(self.resolved.model.as_str()),
+                            )?;
+                        }
+                    }
+                }
+                AgentEvent::TurnEnd { .. } => {
+                    if !turn_tool_results.is_empty() {
+                        let blocks = std::mem::take(&mut turn_tool_results);
+                        store.append(
+                            &session_id,
+                            EntryKind::Message {
+                                message: Message::tool_results(blocks),
+                            },
+                        )?;
+                    }
+                    pending_calls.retain(|(id, _)| !result_ids.contains(id));
+                }
+                AgentEvent::AgentEnd { reason } => {
+                    end_reason = Some(reason.clone());
+                }
+                _ => {}
+            }
+            on_event(&event);
+        }
+
+        if !turn_tool_results.is_empty() {
+            let blocks = std::mem::take(&mut turn_tool_results);
+            store.append(
+                &session_id,
+                EntryKind::Message {
+                    message: Message::tool_results(blocks),
+                },
+            )?;
+        }
+        let synthetic_reason = match end_reason {
+            Some(AgentEndReason::Cancelled) => "tool call cancelled",
+            Some(AgentEndReason::Error) => "tool call aborted: agent run ended with error",
+            Some(AgentEndReason::MaxTurns) => "tool call not completed: maximum turns reached",
+            Some(AgentEndReason::Completed) | None => "tool call ended without a result",
+        };
+        let synthetic: Vec<ContentBlock> = pending_calls
+            .into_iter()
+            .filter(|(id, _)| !result_ids.contains(id))
+            .map(|(id, name)| {
+                ContentBlock::tool_result(
+                    id,
+                    Some(name),
+                    vec![ContentBlock::text(synthetic_reason)],
+                    true,
+                )
+            })
+            .collect();
+        if !synthetic.is_empty() {
+            store.append(
+                &session_id,
+                EntryKind::Message {
+                    message: Message::tool_results(synthetic),
+                },
+            )?;
+        }
+
+        let (prompt, sections, tools) = match self.prompt_capture.snapshot() {
+            Some(captured) => {
+                let tools = captured.tools.unwrap_or_else(|| {
+                    tool_names_from_definitions(&self.toolkit.active_definitions())
+                });
+                (captured.prompt, captured.sections, tools)
+            }
+            None => {
+                let definitions = self.toolkit.active_definitions();
+                (
+                    self.system_prompt.render(),
+                    self.system_prompt.sections.clone(),
+                    tool_names_from_definitions(&definitions),
+                )
+            }
+        };
+        record_prompt_snapshot(store.as_ref(), &session_id, &prompt, &sections, &tools)?;
+
+        end_reason.ok_or_else(|| LoomError::session("agent stream ended without agent_end"))
+    }
+
+    pub fn steering_handle(&self) -> SteerHandle {
+        SteerHandle {
+            agent: self.agent.clone(),
+            pending: Arc::clone(&self.pending_steering),
+        }
+    }
+
+    /// Queue steering input into the current agent's queue.
+    pub fn steer(&self, input: impl Into<AgentInput>) {
+        self.steering_handle().steer(input);
+    }
+}

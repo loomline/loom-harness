@@ -1711,6 +1711,7 @@ dependencies = [
  "async-trait",
  "futures",
  "loom-artifacts",
+ "loom-compaction",
  "loom-core",
  "loom-ext",
  "loom-layout",

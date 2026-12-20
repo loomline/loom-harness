@@ -20,6 +20,7 @@ pub mod permission;
 pub mod prompt;
 pub mod provider;
 pub mod services;
+pub mod session;
 pub mod summarizer;
 pub mod tools;
 
@@ -65,6 +66,12 @@ pub use provider::{
 pub use services::{
     Clock, DEFAULT_SESSIONS_SUBDIR, SessionEventSink, SessionOptions, SessionServices, SystemClock,
     options_api_key_store, session_services,
+};
+pub use session::{
+    CommandHandler, CommandHandlerFn, ContextUsage, HostExtensionProvider, PromptAssembler,
+    PromptContext, RuntimeCompactionHandler, RuntimeHooks, RuntimeSession,
+    SessionExtensionProvider, SessionHooks, SessionPlanState, SessionStatus, SimplePlanState,
+    SteerHandle, latest_relevant_usage,
 };
 pub use summarizer::{ProviderSummarizer, render_transcript};
 pub use tools::{AllowAllToolPolicy, ToolOverlay, ToolOverlayPolicy, overlay_tools};

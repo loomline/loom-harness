@@ -1,0 +1,469 @@
+//! Agent assembly and rebuilds for `RuntimeSession`.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use loom_artifacts::{OutputBudgetConfig, OutputBudgetMiddleware};
+use loom_compaction::CompactionMiddleware;
+use loom_core::{
+    Agent, LoomError, Middleware, ModelCallNext, ModelProvider, ModelRequest, ModelStream,
+    PermissionDecision, PermissionPolicy, PermissionRequest, PromptSection, RetryMiddleware,
+    SystemPrompt, SystemPromptNext, Tool, ToolDefinition, ToolGroup, ToolOrigin, Toolkit,
+};
+use loom_ext::{AgentKind, BackgroundWorkSummary, ExecutionScope};
+use loom_policy::PolicyEngine;
+
+use crate::catalog::ResolvedModel;
+use crate::config::RuntimeConfig;
+use crate::context_files::load_context_files;
+use crate::middleware::{MiddlewareLayer, MiddlewareSlot, order_middlewares};
+use crate::permission::PermissionOverlay;
+use crate::prompt::{PromptParts, build_prompt};
+use crate::provider::ProviderBuildOptions;
+use crate::services::SessionServices;
+use crate::tools::{ToolOverlayPolicy, overlay_tools};
+
+use super::RuntimeSession;
+use super::compaction::RuntimeCompactionHandler;
+use super::extension::SessionExtensionProvider;
+use super::hooks::{PlanState, PromptContext, RuntimeHooks};
+
+#[derive(Clone, Default)]
+pub(crate) struct PromptCapture {
+    state: Arc<Mutex<PromptCaptureState>>,
+}
+
+#[derive(Default)]
+struct PromptCaptureState {
+    system_prompt: Option<SystemPrompt>,
+    request_system: Option<Option<String>>,
+    request_tools: Option<Vec<String>>,
+}
+
+pub(crate) struct CapturedPrompt {
+    pub(crate) prompt: String,
+    pub(crate) sections: Vec<PromptSection>,
+    pub(crate) tools: Option<Vec<String>>,
+}
+
+impl PromptCapture {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn reset(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        *state = PromptCaptureState::default();
+    }
+
+    fn set_system_prompt(&self, prompt: SystemPrompt) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.system_prompt = Some(prompt);
+    }
+
+    fn set_request(&self, system: Option<String>, tools: Vec<String>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.request_system = Some(system);
+        state.request_tools = Some(tools);
+    }
+
+    pub(crate) fn snapshot(&self) -> Option<CapturedPrompt> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let system_prompt = state.system_prompt.clone()?;
+        let prompt = match &state.request_system {
+            Some(Some(system)) => system.clone(),
+            Some(None) => String::new(),
+            None => system_prompt.render(),
+        };
+        Some(CapturedPrompt {
+            prompt,
+            sections: system_prompt.sections,
+            tools: state.request_tools.clone(),
+        })
+    }
+}
+
+/// Outermost middleware: captures the prompt after all `on_system_prompt`
+/// hooks and inner system-prompt middleware have run.
+pub(crate) struct SystemPromptCaptureMiddleware {
+    capture: PromptCapture,
+}
+
+impl SystemPromptCaptureMiddleware {
+    pub(crate) fn new(capture: PromptCapture) -> Self {
+        Self { capture }
+    }
+}
+
+#[async_trait]
+impl Middleware for SystemPromptCaptureMiddleware {
+    async fn system_prompt(
+        &self,
+        prompt: SystemPrompt,
+        next: SystemPromptNext,
+    ) -> Result<SystemPrompt, LoomError> {
+        let prompt = next(prompt).await?;
+        self.capture.set_system_prompt(prompt.clone());
+        Ok(prompt)
+    }
+}
+
+/// Innermost middleware: captures the final request right before the provider
+/// call.
+pub(crate) struct ModelRequestCaptureMiddleware {
+    capture: PromptCapture,
+}
+
+impl ModelRequestCaptureMiddleware {
+    pub(crate) fn new(capture: PromptCapture) -> Self {
+        Self { capture }
+    }
+}
+
+#[async_trait]
+impl Middleware for ModelRequestCaptureMiddleware {
+    async fn model_call(&self, request: ModelRequest, next: ModelCallNext) -> ModelStream {
+        let tools = request.tools.iter().map(|tool| tool.name.clone()).collect();
+        self.capture.set_request(request.system.clone(), tools);
+        next(request).await
+    }
+}
+
+/// Base policy plus optional host overlay plus optional plan mode restriction.
+pub(crate) struct RuntimePermissionPolicy {
+    base: PolicyEngine,
+    overlay: Option<Arc<dyn PermissionOverlay>>,
+    plan: Option<Arc<dyn PlanState>>,
+}
+
+impl RuntimePermissionPolicy {
+    pub(crate) fn new(
+        base: PolicyEngine,
+        overlay: Option<Arc<dyn PermissionOverlay>>,
+        plan: Option<Arc<dyn PlanState>>,
+    ) -> Self {
+        Self {
+            base,
+            overlay,
+            plan,
+        }
+    }
+}
+
+impl PermissionPolicy for RuntimePermissionPolicy {
+    fn evaluate(&self, request: &PermissionRequest) -> PermissionDecision {
+        let base = self.base.evaluate(request);
+        let has_rule = self.base.has_matching_rule(request);
+        let decision = match &self.overlay {
+            Some(overlay) => overlay.overlay(request, base, has_rule),
+            None => base,
+        };
+        match &self.plan {
+            Some(plan) => plan.overlay(request, decision, has_rule),
+            None => decision,
+        }
+    }
+}
+
+struct HostToolPolicy<'a> {
+    inner: &'a dyn ToolOverlayPolicy,
+    config: &'a RuntimeConfig,
+}
+
+impl ToolOverlayPolicy for HostToolPolicy<'_> {
+    fn allow_external(&self, name: &str, origin: &ToolOrigin) -> bool {
+        self.inner.allow_external(name, origin)
+    }
+
+    fn allow_replace_base(&self, name: &str, origin: &ToolOrigin) -> bool {
+        self.inner.allow_replace_base(name, origin)
+    }
+
+    fn is_disabled(&self, name: &str) -> bool {
+        self.config.is_tool_disabled(name) || self.inner.is_disabled(name)
+    }
+}
+
+pub(crate) fn tool_names_from_definitions(definitions: &[ToolDefinition]) -> Vec<String> {
+    definitions
+        .iter()
+        .map(|definition| definition.name.clone())
+        .collect()
+}
+
+pub(crate) fn session_scope(
+    session_id: &str,
+    resolved: &ResolvedModel,
+    permission_mode: &loom_core::PermissionMode,
+    plan_active: bool,
+) -> ExecutionScope {
+    let mut scope = ExecutionScope {
+        session_id: session_id.to_string(),
+        agent_id: "main".to_string(),
+        parent_session_id: None,
+        agent_kind: AgentKind::Main,
+        model: Some(resolved.model.clone()),
+        trigger: None,
+        background_work: BackgroundWorkSummary::default(),
+        host: BTreeMap::new(),
+    };
+    scope.insert_host("provider", resolved.provider.clone());
+    scope.insert_host("permission_mode", permission_mode.as_str().to_string());
+    scope.insert_host("plan_mode", plan_active);
+    scope
+}
+
+/// Select an extension-provided provider matching the resolved provider name,
+/// else build one from config with injected auth and header hooks.
+pub(crate) fn select_provider(
+    services: &SessionServices,
+    config: &RuntimeConfig,
+    resolved: &ResolvedModel,
+    extension_provider: Option<&Arc<dyn SessionExtensionProvider>>,
+    hooks: &RuntimeHooks,
+) -> Result<Arc<dyn ModelProvider>, LoomError> {
+    if let Some(provider) = extension_provider
+        && let Some((_, provider)) = provider
+            .providers()
+            .into_iter()
+            .find(|(name, _)| name == &resolved.provider)
+    {
+        return Ok(provider);
+    }
+    let keys = services.api_key_store();
+    let env = |key: &str| keys.get(key);
+    let header_hook = services.header_hook();
+    let options = ProviderBuildOptions::new(keys.as_ref(), &env)
+        .with_header_hook(Some(header_hook))
+        .with_base_url_env_key_opt(hooks.env_keys.as_ref().map(|keys| keys.base_url.as_str()));
+    crate::provider::build_provider(config, resolved, options)
+}
+
+impl RuntimeSession {
+    pub(crate) fn refresh_extension_scope(&self) {
+        if let Some(provider) = &self.extension_provider {
+            let scope = session_scope(
+                &self.session_id,
+                &self.resolved,
+                &self.permission_mode,
+                self.plan_state
+                    .as_ref()
+                    .is_some_and(|plan| plan.is_active()),
+            );
+            provider.update_scope(&scope);
+        }
+    }
+
+    fn build_middlewares(
+        &self,
+        extension_middlewares: &[Arc<dyn Middleware>],
+    ) -> Vec<Arc<dyn Middleware>> {
+        let mut layers = self.hook_config.middlewares.clone();
+        if !self.config.is_middleware_disabled("retry") {
+            let retry = RetryMiddleware::new(self.config.retry.resolved());
+            layers.push(MiddlewareLayer::new(
+                MiddlewareSlot::Retry,
+                "retry",
+                Arc::new(retry),
+            ));
+        }
+        if !self.config.is_middleware_disabled("compaction") {
+            if let Some(handler) = &self.hook_config.compaction_handler {
+                layers.push(MiddlewareLayer::new(
+                    MiddlewareSlot::Compaction,
+                    "compaction",
+                    Arc::new(CompactionMiddleware::new(Arc::clone(handler))),
+                ));
+            } else if self.hook_config.session_compaction {
+                let summarizer = self.services.summarizer(
+                    Arc::clone(&self.provider),
+                    &self.resolved,
+                    None,
+                    None,
+                );
+                let config = self.config.compaction_config(&self.resolved.info);
+                let handler = Arc::new(RuntimeCompactionHandler::new(
+                    Arc::clone(&self.store),
+                    self.session_id.clone(),
+                    config,
+                    summarizer,
+                ));
+                layers.push(MiddlewareLayer::new(
+                    MiddlewareSlot::Compaction,
+                    "compaction",
+                    Arc::new(CompactionMiddleware::new(handler)),
+                ));
+            }
+        }
+        if let Some(max_chars) = self.config.output_budget_chars
+            && max_chars > 0
+            && !self.config.is_middleware_disabled("output_budget")
+        {
+            let middleware = OutputBudgetMiddleware::new(
+                OutputBudgetConfig::new(max_chars),
+                Some(self.services.blob_store()),
+            );
+            layers.push(MiddlewareLayer::new(
+                MiddlewareSlot::OutputBudget,
+                "output_budget",
+                Arc::new(middleware),
+            ));
+        }
+        for (index, middleware) in extension_middlewares.iter().enumerate() {
+            layers.push(MiddlewareLayer::new(
+                MiddlewareSlot::Extension,
+                format!("extension:{index}"),
+                Arc::clone(middleware),
+            ));
+        }
+        for (index, middleware) in self.hook_config.extra_middlewares.iter().enumerate() {
+            layers.push(MiddlewareLayer::new(
+                MiddlewareSlot::Extension,
+                format!("extra:{index}"),
+                Arc::clone(middleware),
+            ));
+        }
+        let is_disabled = |name: &str| self.config.is_middleware_disabled(name);
+        order_middlewares(layers, &is_disabled)
+    }
+
+    pub(crate) fn rebuild_agent(&mut self) -> Result<(), LoomError> {
+        self.refresh_extension_scope();
+        let extension_provider = self.extension_provider.clone();
+        let extension_tools = extension_provider
+            .as_ref()
+            .map(|provider| provider.tools_with_origins())
+            .unwrap_or_default();
+        let extension_hooks = extension_provider
+            .as_ref()
+            .map(|provider| provider.hooks())
+            .unwrap_or_default();
+        let extension_middlewares = extension_provider
+            .as_ref()
+            .map(|provider| provider.middlewares())
+            .unwrap_or_default();
+
+        let mut merged_hooks = self.hook_config.hooks.clone();
+        for hook in extension_hooks.hooks() {
+            merged_hooks.add(Arc::clone(hook));
+        }
+        self.services.set_header_hooks(&merged_hooks);
+
+        let tool_policy = HostToolPolicy {
+            inner: self.hook_config.tool_policy.as_ref(),
+            config: &self.config,
+        };
+        let overlay = overlay_tools(
+            self.hook_config.base_tools.clone(),
+            extension_tools,
+            &tool_policy,
+        );
+        let tool_origins: HashMap<String, ToolOrigin> = overlay.origins.clone();
+        let tools = overlay.tools;
+
+        let groups: Vec<ToolGroup> = self
+            .hook_config
+            .tool_groups
+            .iter()
+            .cloned()
+            .map(|mut group| {
+                if let Some(active) = &self.config.tools.active_groups {
+                    group.default_active = active.iter().any(|name| name == &group.name);
+                }
+                group
+            })
+            .collect();
+        let tools_with_origins: Vec<(Arc<dyn Tool>, ToolOrigin)> = tools
+            .iter()
+            .map(|tool| {
+                let origin = tool_origins
+                    .get(tool.name())
+                    .cloned()
+                    .unwrap_or(ToolOrigin::Builtin);
+                (Arc::clone(tool), origin)
+            })
+            .collect();
+        let toolkit = Toolkit::new_with_origins(tools_with_origins, groups);
+        for group in &self.activated_groups {
+            let _ = toolkit.activate_group(group);
+        }
+        let definitions = toolkit.active_definitions();
+
+        let loaded_context = load_context_files(
+            &self.workspace,
+            self.services.config_dir(),
+            self.config.trust_project,
+            &self.hook_config.context_files,
+        );
+        let context_sections = loaded_context.prompt_sections();
+        let plan_active = self
+            .plan_state
+            .as_ref()
+            .is_some_and(|plan| plan.is_active());
+        let mut parts: PromptParts = match &self.hook_config.prompt_assembler {
+            Some(assembler) => {
+                let context = PromptContext {
+                    workspace: &self.workspace,
+                    config: &self.config,
+                    resources: &self.resources,
+                    context: &context_sections,
+                    tools: &definitions,
+                    plan_active,
+                };
+                assembler(&context)
+            }
+            None => self.hook_config.prompt_parts.clone(),
+        };
+        for section in context_sections {
+            if !parts
+                .context
+                .iter()
+                .any(|existing| existing.id == section.id)
+            {
+                parts.context.push(section);
+            }
+        }
+        let system_prompt = build_prompt(&parts);
+
+        let middlewares = self.build_middlewares(&extension_middlewares);
+        let policy = RuntimePermissionPolicy::new(
+            PolicyEngine::with_rules(self.permission_mode.clone(), self.permission_rules.clone()),
+            self.hook_config.permission_overlay.clone(),
+            self.plan_state.clone(),
+        );
+        let mut builder = Agent::builder(Arc::clone(&self.provider), self.resolved.model.clone())
+            .toolkit(toolkit.clone())
+            .hooks(merged_hooks.clone())
+            .params(self.resolved.params.clone())
+            .system_prompt(system_prompt.clone())
+            .permission_mode(self.permission_mode.clone())
+            .permission_policy(Arc::new(policy))
+            .middleware(Arc::new(SystemPromptCaptureMiddleware::new(
+                self.prompt_capture.clone(),
+            )));
+        for middleware in &middlewares {
+            builder = builder.middleware(Arc::clone(middleware));
+        }
+        if let Some(broker) = &self.permission_broker {
+            builder = builder.permission_broker(Arc::clone(broker));
+        }
+        builder = builder.middleware(Arc::new(ModelRequestCaptureMiddleware::new(
+            self.prompt_capture.clone(),
+        )));
+        if let Some(max_turns) = self.config.max_turns {
+            builder = builder.max_turns(max_turns);
+        }
+        let agent = builder.build();
+
+        self.activated_groups = toolkit.active_groups();
+        self.tools = tools;
+        self.tool_origins = tool_origins;
+        self.toolkit = toolkit;
+        self.system_prompt = system_prompt;
+        self.hooks = merged_hooks;
+        self.middlewares = middlewares;
+        self.agent = agent;
+        Ok(())
+    }
+}

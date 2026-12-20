@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 loom-artifacts = { path = "../loom-artifacts" }
+loom-compaction = { path = "../loom-compaction" }
 loom-core = { path = "../loom-core" }
 loom-ext = { path = "../loom-ext" }
 loom-layout = { path = "../loom-layout" }

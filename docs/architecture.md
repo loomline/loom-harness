@@ -84,7 +84,10 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
   loom-runtime/        Generic host foundations: explicit session paths, injectable services, layered runtime config,
                        model catalog/provider assembly, context file loading, prompt assembly, tool overlay,
                        middleware ordering, permission policy seams, provider-backed summarizer,
-                       extension package-layer discovery and session extension orchestration
+                       extension package-layer discovery and session extension orchestration, and
+                       generic RuntimeSession (turn persistence/events, model switching, compaction,
+                       branching, metadata, host seams for tools/prompts/hooks/middleware/permission/
+                       plan/extensions)
   loom-policy/         Permission rule engine (command/path globs, escape_glob), dangerous-command heuristic, GuardedTool
   loom-resources/      SKILL.md / prompt / theme discovery with project trust, filters/discovery hooks, ResourceLoader,
                        template render/render_args, SkillTool, manifest-bundled package resources
@@ -120,20 +123,29 @@ frontends.
   permissions, interactions, retry, toolkit, streaming JSON parsing, and error
   taxonomy. Every capability crate depends on it, never the reverse.
 - Workspace path derivation lives in `loom-layout::WorkspaceLayout`, which is
-  pure data with no filesystem or environment access: `new(workspace_root)`
-  defaults the state directory to `.loom`, `with_config_dir` adds the user
-  resource root, `with_state_dir_name` overrides `.loom`, and methods derive
-  state/user blob, package, extension, skill, prompt, and theme paths. Harness
-  crates accept a layout instead of re-deriving paths:
+  pure data with no filesystem or environment access: `new(workspace_root,
+  state_dir_name)` takes the explicit project state directory name,
+  `with_config_dir` adds the user resource root, and methods derive state/user
+  blob, package, extension, skill, prompt, and theme paths. Harness crates
+  accept a layout instead of re-deriving paths:
   `ResourceLoader::load(&WorkspaceLayout, project_trusted)` and
   `load_resources`, `FileBlobStore::for_layout`,
-  `loom_script::ExtensionOptions::{with_layout, with_script_dirs}`,
+  `loom_script::ExtensionOptions::with_script_dirs` and
   `ExtensionHost::load_with_layout`/`extension_dirs`, `loom_packages` roots,
   and coding-agent `config::workspace_layout`/
   `workspace_layout_with_config_dir` plus `SessionServices::layout()`.
 - The loop hard-codes no storage, filesystem, or UI: it runs on an injected
   streaming `ModelProvider`, the tool list/toolkit, hooks, middleware,
   permission policy/broker, and steering.
+- `loom-runtime` exposes generic host building blocks and `RuntimeSession`
+  without depending on `loom-coding-agent` or `loom-script`: hosts inject
+  tools/groups/policy, prompt parts or an assembler, hooks/middleware,
+  permission overlay/broker, plan state, compaction handler, command handlers,
+  and extension access through `SessionExtensionProvider` (or
+  `HostExtensionProvider` over `loom_ext::ExtensionRuntimeHost`). The runtime
+  owns JSONL persistence, event forwarding, steering persistence, model
+  switching, manual/optional compaction, branching, and metadata; app-specific
+  tools, built-ins, UI descriptors, and app-server wiring stay in the host.
 - Path layout is explicit: `loom-layout::WorkspaceLayout::new(workspace_root,
   state_dir_name)` carries the application's state directory name and optional
   user config directory; harness crates derive state paths from it and never

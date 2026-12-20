@@ -1,0 +1,484 @@
+//! Generic host runtime session built on the foundation crates.
+//!
+//! A [`RuntimeSession`] owns a `loom-session` JSONL log, a `loom-core::Agent`,
+//! and the host-supplied seams in [`RuntimeHooks`]. Hosts inject tools, prompt
+//! assembly, permission overlays, compaction policy, providers, and optional
+//! extension integration; the runtime owns turn persistence, streaming events,
+//! model switching, branching, and session metadata without depending on the
+//! reference coding agent or a script host.
+
+pub mod build;
+pub mod compaction;
+pub mod extension;
+pub mod hooks;
+pub mod ops;
+pub mod turn;
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use loom_artifacts::BlobStore;
+use loom_core::{
+    Agent, AgentInput, ErrorKind, HookRegistry, LoomError, Middleware, ModelProvider,
+    PermissionBroker, PermissionMode, SystemPrompt, ThinkingConfig, Tool, ToolOrigin, Toolkit,
+    Usage,
+};
+use loom_policy::PermissionRule;
+use loom_providers::{ModelCatalog, ModelInfo};
+use loom_resources::ResourceSet;
+use loom_session::{
+    EntryKind, ModelUsageTotals, PromptSnapshotRecord, Session, SessionStore,
+    latest_prompt_snapshot, latest_usage, record_prompt_snapshot, usage_totals,
+};
+
+use crate::catalog::{ResolvedModel, resolved_thinking, try_build_catalog_with_base};
+use crate::config::RuntimeConfig;
+use crate::paths::SessionPaths;
+use crate::services::{SessionOptions, SessionServices};
+
+use build::{PromptCapture, session_scope, tool_names_from_definitions};
+
+pub use compaction::{RuntimeCompactionHandler, latest_relevant_usage};
+pub use extension::{HostExtensionProvider, SessionExtensionProvider};
+use hooks::PlanState;
+pub use hooks::{
+    CommandHandler, CommandHandlerFn, PlanState as SessionPlanState, PromptAssembler,
+    PromptContext, RuntimeHooks, RuntimeHooks as SessionHooks, SimplePlanState,
+};
+pub use turn::SteerHandle;
+
+/// Point-in-time context usage for the active session path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextUsage {
+    pub prompt_tokens: u64,
+    pub context_window: u64,
+}
+
+/// Model, permission, plan, and context summary for a session.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionStatus {
+    pub session_id: String,
+    pub model: String,
+    pub provider: String,
+    pub permission_mode: PermissionMode,
+    pub plan_mode: bool,
+    pub context_usage: Option<ContextUsage>,
+}
+
+/// A live session: persisted JSONL log, model-visible projection, and agent.
+pub struct RuntimeSession {
+    pub(crate) workspace: PathBuf,
+    pub(crate) config: RuntimeConfig,
+    pub(crate) catalog: ModelCatalog,
+    pub(crate) resolved: ResolvedModel,
+    pub(crate) provider: Arc<dyn ModelProvider>,
+    pub(crate) provider_override: Option<Arc<dyn ModelProvider>>,
+    pub(crate) services: SessionServices,
+    pub(crate) store: Arc<dyn SessionStore>,
+    pub(crate) session_id: String,
+    pub(crate) resources: Arc<ResourceSet>,
+    pub(crate) toolkit: Toolkit,
+    pub(crate) agent: Agent,
+    pub(crate) system_prompt: SystemPrompt,
+    pub(crate) tools: Vec<Arc<dyn Tool>>,
+    pub(crate) tool_origins: HashMap<String, ToolOrigin>,
+    pub(crate) hooks: HookRegistry,
+    pub(crate) middlewares: Vec<Arc<dyn Middleware>>,
+    pub(crate) permission_mode: PermissionMode,
+    pub(crate) permission_rules: Vec<PermissionRule>,
+    pub(crate) permission_broker: Option<Arc<dyn PermissionBroker>>,
+    pub(crate) plan_state: Option<Arc<dyn PlanState>>,
+    pub(crate) extension_provider: Option<Arc<dyn SessionExtensionProvider>>,
+    pub(crate) hook_config: RuntimeHooks,
+    pub(crate) prompt_capture: PromptCapture,
+    pub(crate) pending_steering: Arc<Mutex<Vec<AgentInput>>>,
+    pub(crate) extension_errors: Vec<String>,
+    pub(crate) reported_resource_errors: HashSet<String>,
+    pub(crate) activated_groups: Vec<String>,
+}
+
+impl RuntimeSession {
+    /// Create a new session in the store and build its agent.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        paths: SessionPaths,
+        config: RuntimeConfig,
+        resolved_model: ResolvedModel,
+        provider: Option<Arc<dyn ModelProvider>>,
+        options: SessionOptions,
+        hooks: RuntimeHooks,
+    ) -> Result<Self, LoomError> {
+        let services = SessionServices::new(paths, options);
+        let (config, resolved, permission_mode, permission_rules, catalog) =
+            prepare_construction(&config, resolved_model, &services, &hooks)?;
+        let resources = Arc::new(services.load_base_resources(config.trust_project));
+        let store = services.session_store();
+        let session = store.create()?;
+        let session_id = session.id;
+        let workspace = services.workspace().to_path_buf();
+        let result = Self::assemble(
+            workspace,
+            config,
+            catalog,
+            resolved,
+            permission_mode,
+            permission_rules,
+            resources,
+            store.clone(),
+            services,
+            session_id.clone(),
+            provider,
+            hooks,
+            true,
+        );
+        match result {
+            Ok(session) => Ok(session),
+            Err(error) => {
+                let _ = store.delete(&session_id);
+                Err(error)
+            }
+        }
+    }
+
+    /// Resume an existing persisted session by id without writing initial
+    /// entries or altering its transcript.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resume(
+        paths: SessionPaths,
+        config: RuntimeConfig,
+        resolved_model: ResolvedModel,
+        session_id: impl Into<String>,
+        provider: Option<Arc<dyn ModelProvider>>,
+        options: SessionOptions,
+        hooks: RuntimeHooks,
+    ) -> Result<Self, LoomError> {
+        let services = SessionServices::new(paths, options);
+        let (config, resolved, permission_mode, permission_rules, catalog) =
+            prepare_construction(&config, resolved_model, &services, &hooks)?;
+        let store = services.session_store();
+        let session_id = session_id.into();
+        let existing = store.load(&session_id)?;
+        // Validate the persisted projection before accepting the session.
+        existing.project()?;
+        let resources = Arc::new(services.load_base_resources(config.trust_project));
+        let workspace = services.workspace().to_path_buf();
+        Self::assemble(
+            workspace,
+            config,
+            catalog,
+            resolved,
+            permission_mode,
+            permission_rules,
+            resources,
+            store,
+            services,
+            session_id,
+            provider,
+            hooks,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assemble(
+        workspace: PathBuf,
+        config: RuntimeConfig,
+        catalog: ModelCatalog,
+        resolved: ResolvedModel,
+        permission_mode: PermissionMode,
+        permission_rules: Vec<PermissionRule>,
+        resources: Arc<ResourceSet>,
+        store: Arc<dyn SessionStore>,
+        services: SessionServices,
+        session_id: String,
+        provider: Option<Arc<dyn ModelProvider>>,
+        hooks: RuntimeHooks,
+        initial_entries: bool,
+    ) -> Result<Self, LoomError> {
+        let extension_provider = hooks.extension_provider.clone();
+        let scope = session_scope(
+            &session_id,
+            &resolved,
+            &permission_mode,
+            hooks
+                .plan_state
+                .as_ref()
+                .is_some_and(|plan| plan.is_active()),
+        );
+        if let Some(extension_provider) = &extension_provider {
+            extension_provider.update_scope(&scope);
+        }
+        let provider_override = provider.clone();
+        let provider = match provider {
+            Some(provider) => provider,
+            None => build::select_provider(
+                &services,
+                &config,
+                &resolved,
+                extension_provider.as_ref(),
+                &hooks,
+            )?,
+        };
+        let agent = Agent::builder(Arc::clone(&provider), resolved.model.clone()).build();
+        let permission_broker = hooks.permission_broker.clone();
+        let plan_state = hooks.plan_state.clone();
+        let hook_config = hooks;
+        let mut session = Self {
+            workspace,
+            config,
+            catalog,
+            resolved,
+            provider,
+            provider_override,
+            services,
+            store,
+            session_id,
+            resources,
+            toolkit: Toolkit::new(Vec::new(), Vec::new()),
+            agent,
+            system_prompt: SystemPrompt::default(),
+            tools: Vec::new(),
+            tool_origins: HashMap::new(),
+            hooks: HookRegistry::new(),
+            middlewares: Vec::new(),
+            permission_mode,
+            permission_rules,
+            permission_broker,
+            plan_state,
+            extension_provider,
+            hook_config,
+            prompt_capture: PromptCapture::new(),
+            pending_steering: Arc::new(Mutex::new(Vec::new())),
+            extension_errors: Vec::new(),
+            reported_resource_errors: HashSet::new(),
+            activated_groups: Vec::new(),
+        };
+        session.rebuild_agent()?;
+        if initial_entries {
+            session.store.append(
+                &session.session_id,
+                EntryKind::ModelChange {
+                    model: session.resolved.model.clone(),
+                    provider: Some(session.resolved.provider.clone()),
+                },
+            )?;
+            let definitions = session.toolkit.active_definitions();
+            record_prompt_snapshot(
+                session.store.as_ref(),
+                &session.session_id,
+                &session.system_prompt.render(),
+                &session.system_prompt.sections,
+                &tool_names_from_definitions(&definitions),
+            )?;
+        }
+        Ok(session)
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn workspace(&self) -> &Path {
+        &self.workspace
+    }
+
+    pub fn config(&self) -> &RuntimeConfig {
+        &self.config
+    }
+
+    pub fn services(&self) -> &SessionServices {
+        &self.services
+    }
+
+    pub fn store(&self) -> Arc<dyn SessionStore> {
+        Arc::clone(&self.store)
+    }
+
+    pub fn session_store(&self) -> Arc<dyn SessionStore> {
+        self.store()
+    }
+
+    pub fn blob_store(&self) -> Arc<dyn BlobStore> {
+        self.services.blob_store()
+    }
+
+    pub fn resources(&self) -> &ResourceSet {
+        self.resources.as_ref()
+    }
+
+    pub fn model_catalog(&self) -> &ModelCatalog {
+        &self.catalog
+    }
+
+    pub fn model_infos(&self) -> Vec<ModelInfo> {
+        self.catalog.iter().cloned().collect()
+    }
+
+    pub fn model_info_for(&self, model: &str) -> Option<&ModelInfo> {
+        self.catalog.get(model)
+    }
+
+    pub fn model(&self) -> &str {
+        &self.resolved.model
+    }
+
+    pub fn provider_name(&self) -> &str {
+        &self.resolved.provider
+    }
+
+    pub fn model_info(&self) -> &ModelInfo {
+        &self.resolved.info
+    }
+
+    /// Alias matching the reference session surface.
+    pub fn info(&self) -> &ModelInfo {
+        self.model_info()
+    }
+
+    pub fn provider(&self) -> Arc<dyn ModelProvider> {
+        Arc::clone(&self.provider)
+    }
+
+    pub fn permission_mode(&self) -> &PermissionMode {
+        &self.permission_mode
+    }
+
+    pub fn permission_rules(&self) -> &[PermissionRule] {
+        &self.permission_rules
+    }
+
+    pub fn thinking_level(&self) -> Option<&str> {
+        self.config.thinking.as_deref()
+    }
+
+    pub fn set_thinking_level(&mut self, level: &str) -> Result<(), LoomError> {
+        let trimmed = level.trim();
+        ThinkingConfig::from_level(trimmed)?;
+        self.config.thinking = Some(trimmed.to_string());
+        self.resolved.params.thinking = resolved_thinking(&self.config)?;
+        self.rebuild_agent()
+    }
+
+    pub fn tools(&self) -> &[Arc<dyn Tool>] {
+        &self.tools
+    }
+
+    pub fn tool_origins(&self) -> &HashMap<String, ToolOrigin> {
+        &self.tool_origins
+    }
+
+    pub fn toolkit(&self) -> &Toolkit {
+        &self.toolkit
+    }
+
+    pub fn agent(&self) -> Agent {
+        self.agent.clone()
+    }
+
+    pub fn system_prompt(&self) -> &SystemPrompt {
+        &self.system_prompt
+    }
+
+    pub fn hooks(&self) -> &HookRegistry {
+        &self.hooks
+    }
+
+    pub fn middlewares(&self) -> &[Arc<dyn Middleware>] {
+        &self.middlewares
+    }
+
+    pub fn extension_provider(&self) -> Option<Arc<dyn SessionExtensionProvider>> {
+        self.extension_provider.clone()
+    }
+
+    pub fn active_tool_definitions(&self) -> Vec<loom_core::ToolDefinition> {
+        self.toolkit.active_definitions()
+    }
+
+    pub fn load_session(&self) -> Result<Session, LoomError> {
+        self.store.load(&self.session_id)
+    }
+
+    pub fn project(&self) -> Result<Vec<loom_core::Message>, LoomError> {
+        self.load_session()?.project()
+    }
+
+    pub fn latest_usage(&self) -> Result<Option<Usage>, LoomError> {
+        let session = self.load_session()?;
+        latest_usage(&session)
+    }
+
+    pub fn usage_totals(&self) -> Result<Vec<ModelUsageTotals>, LoomError> {
+        let session = self.load_session()?;
+        usage_totals(&session)
+    }
+
+    pub fn latest_prompt_snapshot(&self) -> Result<Option<PromptSnapshotRecord>, LoomError> {
+        let session = self.load_session()?;
+        latest_prompt_snapshot(&session)
+    }
+
+    pub fn context_usage(&self) -> Result<Option<ContextUsage>, LoomError> {
+        let session = self.load_session()?;
+        let Some(usage) = latest_usage(&session)? else {
+            return Ok(None);
+        };
+        Ok(Some(ContextUsage {
+            prompt_tokens: usage.prompt_tokens(),
+            context_window: self.resolved.info.effective.context_window as u64,
+        }))
+    }
+
+    pub fn status(&self) -> Result<SessionStatus, LoomError> {
+        Ok(SessionStatus {
+            session_id: self.session_id.clone(),
+            model: self.resolved.model.clone(),
+            provider: self.resolved.provider.clone(),
+            permission_mode: self.permission_mode.clone(),
+            plan_mode: self
+                .plan_state
+                .as_ref()
+                .is_some_and(|plan| plan.is_active()),
+            context_usage: self.context_usage()?,
+        })
+    }
+}
+
+type PreparedConstruction = (
+    RuntimeConfig,
+    ResolvedModel,
+    PermissionMode,
+    Vec<PermissionRule>,
+    ModelCatalog,
+);
+
+fn prepare_construction(
+    config: &RuntimeConfig,
+    mut resolved: ResolvedModel,
+    services: &SessionServices,
+    hooks: &RuntimeHooks,
+) -> Result<PreparedConstruction, LoomError> {
+    let catalog = try_build_catalog_with_base(config, services.base_model_catalog().clone())?;
+    resolved.params.thinking = resolved_thinking(config)?;
+    let default_mode = hooks
+        .default_permission_mode
+        .as_deref()
+        .unwrap_or(PermissionMode::DEFAULT)
+        .trim();
+    if config.permission_mode.is_none() && !PermissionMode::BUILTIN_MODES.contains(&default_mode) {
+        return Err(LoomError::new(
+            ErrorKind::InvalidRequest,
+            format!("unknown permission mode: {default_mode}"),
+        ));
+    }
+    let permission_mode = config.resolved_permission_mode(default_mode)?;
+    let permission_rules = config.permission_rules()?;
+    Ok((
+        config.clone(),
+        resolved,
+        permission_mode,
+        permission_rules,
+        catalog,
+    ))
+}
