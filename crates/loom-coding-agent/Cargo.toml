@@ -27,6 +27,7 @@ loom-policy = { path = "../loom-policy" }
 loom-protocol = { path = "../loom-protocol" }
 loom-providers = { path = "../loom-providers" }
 loom-resources = { path = "../loom-resources" }
+loom-runtime = { path = "../loom-runtime" }
 loom-session = { path = "../loom-session" }
 loom-script = { path = "../loom-script", optional = true }
 async-trait = "0.1"

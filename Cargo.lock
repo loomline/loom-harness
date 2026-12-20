@@ -1466,6 +1466,7 @@ dependencies = [
  "loom-protocol",
  "loom-providers",
  "loom-resources",
+ "loom-runtime",
  "loom-script",
  "loom-session",
  "loom-subagent",

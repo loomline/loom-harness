@@ -1,99 +1,168 @@
 //! MCP server configuration, connection management, and `/mcp` commands.
 //!
-//! User servers live in `<config_dir(workspace)>/mcp.json` and project servers
-//! in `<workspace>/.loom/mcp.json` (only when `trust_project` is enabled).
-//! Project entries replace user entries with the same name. The effective
-//! `disabled` flag skips connecting that server. Tools are exposed as
-//! `mcp__<server>__<tool>` so servers with identical tool names never collide;
-//! the one exception is the synthetic resource tool `mcp__<server>__read_resource`,
-//! which shares a namespace with a remote tool of the same name on the same
-//! server.
-//!
-//! Connected servers that surface transports with a notification stream (stdio)
-//! are watched for `notifications/tools/list_changed` and
-//! `notifications/resources/list_changed`; the manager refreshes their tools
-//! and resources in the background and integrates the result on the next
-//! [`McpManager::ensure_ready`] call.
+//! Coding-agent facade over `loom_runtime::mcp`: configuration loading and
+//! connection management live in the runtime, while this module keeps the
+//! coding-agent constructor signatures (workspace plus explicit user config
+//! directory) and re-exports the public config/status types.
 
-mod commands;
-mod config;
-mod connect;
-mod manager;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
-use std::path::Path;
+use loom_core::{LoomError, Tool, ToolGroup, ToolOrigin};
+use loom_layout::WorkspaceLayout;
+use loom_mcp::{McpClient, OAuthTokenStore};
+use loom_runtime::McpManager as RuntimeMcpManager;
 
-pub use config::{
-    FileOAuthTokenStore, McpServerConfig, McpSettings, add_user_server, load_mcp_config,
-    load_mcp_file, project_mcp_config_path, remove_user_server, set_user_server_disabled,
-    user_mcp_config_path, validate_server_config,
+pub use loom_runtime::{
+    FileOAuthTokenStore, MCP_CONNECT_TIMEOUT, McpCommandOutcome, McpServerConfig, McpServerState,
+    McpServerStatus, McpSettings, add_user_server, format_statuses, load_mcp_file,
+    remove_user_server, set_user_server_disabled, user_mcp_config_path, validate_server_config,
+    validate_server_names,
 };
-pub use manager::{MCP_CONNECT_TIMEOUT, McpManager};
 
-/// Connection state for one configured server.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum McpServerState {
-    Pending,
-    Connected { tools: usize, resources: usize },
-    Failed { error: String },
+fn workspace_layout(workspace: &Path) -> WorkspaceLayout {
+    WorkspaceLayout::new(workspace, crate::config::DEFAULT_STATE_DIR_NAME)
 }
 
-/// Status row rendered by `/mcp`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct McpServerStatus {
-    pub name: String,
-    pub disabled: bool,
-    pub state: McpServerState,
-    /// Last refresh/reconnect error observed after the server connected; the
-    /// previous tools stay in service while this is recorded.
-    pub last_error: Option<String>,
+/// Project MCP config under the workspace state directory.
+pub fn project_mcp_config_path(workspace: &Path) -> PathBuf {
+    loom_runtime::project_mcp_config_path(&workspace_layout(workspace))
 }
 
-/// Outcome of one `/mcp` command.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct McpCommandOutcome {
-    pub output: String,
-    /// True when the session's tool list/groups should be rebuilt.
-    pub changed: bool,
+/// Load effective MCP settings: the user file under `user_config_dir` always,
+/// and the project file only when `trust_project` is true. Project entries
+/// replace user entries with the same name.
+pub fn load_mcp_config(
+    workspace: &Path,
+    user_config_dir: &Path,
+    trust_project: bool,
+) -> Result<McpSettings, LoomError> {
+    let layout = workspace_layout(workspace).with_config_dir(user_config_dir);
+    loom_runtime::load_mcp_config(&layout, trust_project)
 }
 
-/// Render status rows; shared with the `/mcp` handler.
-pub fn format_statuses(statuses: &[McpServerStatus], config_path: &Path) -> String {
-    if statuses.is_empty() {
-        return format!(
-            "no MCP servers configured; add servers under `mcpServers` in {}",
-            config_path.display()
-        );
+/// Owns MCP settings and per-server connections for one coding session.
+pub struct McpManager {
+    inner: RuntimeMcpManager,
+}
+
+impl McpManager {
+    pub fn new(
+        workspace: impl Into<PathBuf>,
+        user_config_dir: impl Into<PathBuf>,
+        trust_project: bool,
+    ) -> Result<Self, LoomError> {
+        Self::new_with_timeout(
+            workspace,
+            user_config_dir,
+            trust_project,
+            MCP_CONNECT_TIMEOUT,
+        )
     }
-    statuses
-        .iter()
-        .map(|status| {
-            if status.disabled {
-                return format!("{}: disabled", status.name);
-            }
-            match &status.state {
-                McpServerState::Pending => format!("{}: connecting", status.name),
-                McpServerState::Connected { tools, resources } => {
-                    let base = format!(
-                        "{}: connected (tools: {tools}, resources: {resources})",
-                        status.name
-                    );
-                    match &status.last_error {
-                        Some(error) => format!("{base} (last error: {error})"),
-                        None => base,
-                    }
-                }
-                McpServerState::Failed { error } => format!("{}: failed: {error}", status.name),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
 
-pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
+    pub fn new_with_timeout(
+        workspace: impl Into<PathBuf>,
+        user_config_dir: impl Into<PathBuf>,
+        trust_project: bool,
+        connect_timeout: Duration,
+    ) -> Result<Self, LoomError> {
+        Self::new_with_timeout_and_oauth(
+            workspace,
+            user_config_dir,
+            trust_project,
+            connect_timeout,
+            None,
+        )
     }
-    let mut out: String = text.chars().take(max_chars).collect();
-    out.push_str("...");
-    out
+
+    pub fn new_with_oauth_store(
+        workspace: impl Into<PathBuf>,
+        user_config_dir: impl Into<PathBuf>,
+        trust_project: bool,
+        oauth_store: Option<Arc<dyn OAuthTokenStore>>,
+    ) -> Result<Self, LoomError> {
+        Self::new_with_timeout_and_oauth(
+            workspace,
+            user_config_dir,
+            trust_project,
+            MCP_CONNECT_TIMEOUT,
+            oauth_store,
+        )
+    }
+
+    fn new_with_timeout_and_oauth(
+        workspace: impl Into<PathBuf>,
+        user_config_dir: impl Into<PathBuf>,
+        trust_project: bool,
+        connect_timeout: Duration,
+        oauth_store: Option<Arc<dyn OAuthTokenStore>>,
+    ) -> Result<Self, LoomError> {
+        let workspace = workspace.into();
+        let user_config_dir = user_config_dir.into();
+        let layout = workspace_layout(&workspace).with_config_dir(&user_config_dir);
+        let inner = RuntimeMcpManager::new_with_timeout_and_oauth(
+            layout,
+            trust_project,
+            connect_timeout,
+            oauth_store,
+        )?;
+        Ok(Self { inner })
+    }
+
+    /// Update the user config directory and reload settings from disk.
+    pub fn set_user_config_dir(&mut self, dir: PathBuf) -> Result<(), LoomError> {
+        self.inner.set_config_dir(Some(dir))
+    }
+
+    pub fn user_config_path(&self) -> PathBuf {
+        self.inner
+            .user_config_path()
+            .expect("coding-agent MCP manager always has a user config dir")
+    }
+
+    pub fn settings(&self) -> &McpSettings {
+        self.inner.settings()
+    }
+
+    pub fn tools(&self) -> &[Arc<dyn Tool>] {
+        self.inner.tools()
+    }
+
+    pub fn tools_with_origins(&self) -> Vec<(Arc<dyn Tool>, ToolOrigin)> {
+        self.inner.tools_with_origins()
+    }
+
+    pub fn groups(&self) -> &[ToolGroup] {
+        self.inner.groups()
+    }
+
+    pub fn client(&self, server: &str) -> Option<Arc<McpClient>> {
+        self.inner.client(server)
+    }
+
+    pub fn statuses(&self) -> Vec<McpServerStatus> {
+        self.inner.statuses()
+    }
+
+    pub fn status_text(&self) -> String {
+        self.inner.status_text()
+    }
+
+    pub fn start_background(&mut self) {
+        self.inner.start_background();
+    }
+
+    pub async fn ensure_ready(&mut self) -> bool {
+        self.inner.ensure_ready().await
+    }
+
+    pub fn reload(&mut self) -> Result<(), LoomError> {
+        self.inner.reload()
+    }
+
+    /// Handle `/mcp [list|add|remove|disable|enable|reload]`.
+    pub async fn handle_command(&mut self, arg: &str) -> Result<McpCommandOutcome, LoomError> {
+        self.inner.handle_command(arg).await
+    }
 }
