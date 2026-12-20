@@ -17,13 +17,6 @@ use super::{
     SubagentDefinitionConfig, SubagentSettings, ToolsSettings, UiSettings,
 };
 
-const RESERVED_KEYS: [&str; 4] = [
-    "enabled",
-    "max_consecutive_turns",
-    "max_pending_inputs",
-    "model_job_timeout_ms",
-];
-
 fn convert_value(value: toml::Value) -> Result<Value, String> {
     serde_json::to_value(value).map_err(|error| error.to_string())
 }
@@ -83,10 +76,6 @@ fn split_extensions(
         }
     }
     Ok((configs, runtime, extensions_enabled))
-}
-
-fn validate_reserved_key(key: &str) -> bool {
-    RESERVED_KEYS.contains(&key)
 }
 
 #[derive(Default, Deserialize)]
@@ -191,52 +180,6 @@ impl Config {
     pub fn extensions_host_enabled(&self) -> bool {
         self.extensions_enabled != Some(false)
     }
-
-    /// Merge project `[extensions]` only when the trusted base layer allows it.
-    /// Per-extension objects merge key by key so a project table can override
-    /// selected fields (including `enabled`) without dropping user fields.
-    /// Disabling the host is sticky: once the user layer disables extensions,
-    /// a trusted project layer cannot re-enable them.
-    pub(crate) fn merge_extensions_with(
-        &self,
-        overlay: &Config,
-        trusted: bool,
-    ) -> (
-        BTreeMap<String, Value>,
-        ExtensionRuntimeSettings,
-        Option<bool>,
-    ) {
-        if !trusted {
-            return (
-                self.extensions.clone(),
-                self.extension_runtime.clone(),
-                self.extensions_enabled,
-            );
-        }
-        let mut extensions = self.extensions.clone();
-        for (name, overlay_value) in &overlay.extensions {
-            if validate_reserved_key(name) {
-                continue;
-            }
-            match extensions.get_mut(name) {
-                Some(base) => merge_json(base, overlay_value),
-                None => {
-                    extensions.insert(name.clone(), overlay_value.clone());
-                }
-            }
-        }
-        let extensions_enabled = if self.extensions_enabled == Some(false) {
-            Some(false)
-        } else {
-            overlay.extensions_enabled.or(self.extensions_enabled)
-        };
-        (
-            extensions,
-            self.extension_runtime
-                .merged_with(&overlay.extension_runtime),
-            extensions_enabled,
-        )
-    }
 }
 
 fn strip_enabled(value: &Value) -> Value {
@@ -247,21 +190,5 @@ fn strip_enabled(value: &Value) -> Value {
             Value::Object(stripped)
         }
         other => other.clone(),
-    }
-}
-
-fn merge_json(base: &mut Value, overlay: &Value) {
-    match (base, overlay) {
-        (Value::Object(base_map), Value::Object(overlay_map)) => {
-            for (key, value) in overlay_map {
-                match base_map.get_mut(key) {
-                    Some(existing) => merge_json(existing, value),
-                    None => {
-                        base_map.insert(key.clone(), value.clone());
-                    }
-                }
-            }
-        }
-        (base, overlay) => *base = overlay.clone(),
     }
 }

@@ -10,43 +10,7 @@ use super::{BUILTIN_TOOL_GROUP_NAMES, Config};
 /// Resolve configured permission rule entries into engine rules, validating the
 /// action names and filling in default ask/deny reasons.
 pub fn permission_rules(config: &Config) -> Result<Vec<PermissionRule>, LoomError> {
-    let mut rules = Vec::with_capacity(config.permissions.rules.len());
-    for entry in &config.permissions.rules {
-        let action = entry.action.trim().to_ascii_lowercase();
-        let decision = match action.as_str() {
-            "allow" => PermissionDecision::allow(),
-            "ask" => PermissionDecision::ask(
-                entry
-                    .reason
-                    .clone()
-                    .unwrap_or_else(|| format!("rule requires approval: {}", entry.tool)),
-            ),
-            "deny" => PermissionDecision::deny(
-                entry
-                    .reason
-                    .clone()
-                    .unwrap_or_else(|| format!("denied by rule: {}", entry.tool)),
-            ),
-            _ => {
-                return Err(LoomError::config(format!(
-                    "unknown permission rule action: {}",
-                    entry.action
-                )));
-            }
-        };
-        let mut rule = PermissionRule::new(entry.tool.clone(), decision);
-        if let Some(command) = &entry.command {
-            rule = rule.with_command(command.clone());
-        }
-        if let Some(path) = &entry.path {
-            rule = rule.with_path(path.clone());
-        }
-        if let Some(argument_contains) = &entry.argument_contains {
-            rule = rule.with_argument_contains(argument_contains.clone());
-        }
-        rules.push(rule);
-    }
-    Ok(rules)
+    config.runtime_config().permission_rules()
 }
 
 /// Reject unknown builtin tool group names before a session starts using the

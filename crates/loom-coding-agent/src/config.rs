@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-use loom_core::{LoomError, ModelParams, PermissionMode, RetryConfig};
+use loom_core::{LoomError, ModelParams, PermissionMode};
 use loom_layout::WorkspaceLayout;
-use loom_providers::{Modality, ModelCapabilities, ModelInfo, ModelPricing};
+use loom_providers::ModelInfo;
+use loom_runtime::RuntimeConfig;
 use loom_session::CompactionConfig;
 
 mod extensions;
@@ -18,7 +18,6 @@ pub use models::{
     try_build_catalog_with_base,
 };
 pub(crate) use models::{apply_selection_hooks_async, apply_selection_hooks_sync};
-use models::{merge_params, validate_providers};
 mod keymap;
 mod mouse;
 mod notifications;
@@ -30,22 +29,22 @@ pub use extensions::{
     ExtensionRuntimeSettings,
 };
 pub use keymap::{UiKeymapSettings, resolved_ui_keymap};
+pub use loom_runtime::{
+    ChildSessionCleanup, CompactionSettings, DEFAULT_MAX_CONTEXT_IMAGES,
+    DEFAULT_READ_MAX_IMAGE_BYTES, FALLBACK_CONTEXT_WINDOW, FALLBACK_MAX_OUTPUT_TOKENS,
+    MediaSettings, ModelOverride, PermissionRuleConfig, PermissionsSettings, ProviderModelConfig,
+    ProviderSettings, RetrySettings, SubagentBudgetSettings, SubagentDefinitionConfig,
+    SubagentSettings, ToolsSettings, WorktreeCleanup,
+};
 pub use mouse::resolved_ui_mouse;
 pub use notifications::{UiNotificationsSettings, resolved_ui_notifications};
 pub(crate) use permissions::append_permission_rule;
 pub use permissions::{permission_rules, validate_tool_groups};
 pub(crate) use subagent::build_subagent_registry;
-pub use subagent::{
-    ChildSessionCleanup, SubagentBudgetSettings, SubagentDefinitionConfig, SubagentSettings,
-    WorktreeCleanup, resolve_subagent_model, validate_subagent_config,
-};
+pub use subagent::{resolve_subagent_model, validate_subagent_config};
 pub use vim::resolved_ui_vim;
 
 pub const DEFAULT_MODEL: &str = "claude-sonnet-4-5";
-pub const FALLBACK_CONTEXT_WINDOW: usize = 128_000;
-pub const FALLBACK_MAX_OUTPUT_TOKENS: usize = 8_192;
-pub const DEFAULT_MAX_CONTEXT_IMAGES: usize = 5;
-pub const DEFAULT_READ_MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 pub const BUILTIN_TOOL_GROUP_NAMES: [&str; 4] = ["files", "search", "shell", "planning"];
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -192,243 +191,6 @@ impl BuiltinsSettings {
     }
 }
 
-/// `[permissions]`: ordered permission rules from the user config layer only.
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq)]
-pub struct PermissionsSettings {
-    #[serde(default)]
-    pub rules: Vec<PermissionRuleConfig>,
-}
-
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq)]
-pub struct PermissionRuleConfig {
-    pub action: String,
-    pub tool: String,
-    #[serde(default)]
-    pub command: Option<String>,
-    #[serde(default)]
-    pub path: Option<String>,
-    #[serde(default)]
-    pub argument_contains: Option<String>,
-    #[serde(default)]
-    pub reason: Option<String>,
-}
-
-/// `[retry]`: model-call retry policy owned by the core retry middleware.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct RetrySettings {
-    pub max_retries: Option<u32>,
-    pub initial_backoff_ms: Option<u64>,
-    pub max_backoff_ms: Option<u64>,
-    pub jitter: Option<bool>,
-}
-
-impl RetrySettings {
-    pub fn resolved(&self) -> RetryConfig {
-        let defaults = RetryConfig::default();
-        RetryConfig {
-            max_retries: self.max_retries.unwrap_or(defaults.max_retries),
-            initial_backoff: self
-                .initial_backoff_ms
-                .map(Duration::from_millis)
-                .unwrap_or(defaults.initial_backoff),
-            max_backoff: self
-                .max_backoff_ms
-                .map(Duration::from_millis)
-                .unwrap_or(defaults.max_backoff),
-            jitter: self.jitter.unwrap_or(defaults.jitter),
-        }
-    }
-
-    fn merged_with(&self, overlay: &RetrySettings) -> RetrySettings {
-        RetrySettings {
-            max_retries: overlay.max_retries.or(self.max_retries),
-            initial_backoff_ms: overlay.initial_backoff_ms.or(self.initial_backoff_ms),
-            max_backoff_ms: overlay.max_backoff_ms.or(self.max_backoff_ms),
-            jitter: overlay.jitter.or(self.jitter),
-        }
-    }
-}
-
-/// `[tools]`: default and per-tool timeout overrides in milliseconds.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ToolsSettings {
-    pub default_timeout_ms: Option<u64>,
-    #[serde(default)]
-    pub timeouts: BTreeMap<String, u64>,
-    /// When set, only the named builtin tool groups start active; when `None`
-    /// every builtin group stays default-active.
-    #[serde(default)]
-    pub active_groups: Option<Vec<String>>,
-}
-
-impl ToolsSettings {
-    /// Per-tool override wins over `default_timeout_ms`; `None` leaves the
-    /// tool's own declared timeout in place.
-    pub fn resolve_timeout(&self, tool_name: &str) -> Option<Duration> {
-        self.timeouts
-            .get(tool_name)
-            .copied()
-            .or(self.default_timeout_ms)
-            .map(Duration::from_millis)
-    }
-
-    fn merged_with(&self, overlay: &ToolsSettings) -> ToolsSettings {
-        let mut timeouts = self.timeouts.clone();
-        for (name, ms) in &overlay.timeouts {
-            timeouts.insert(name.clone(), *ms);
-        }
-        ToolsSettings {
-            default_timeout_ms: overlay.default_timeout_ms.or(self.default_timeout_ms),
-            timeouts,
-            active_groups: overlay
-                .active_groups
-                .clone()
-                .or_else(|| self.active_groups.clone()),
-        }
-    }
-}
-
-/// `[media]`: image budget controls for the model-visible context and tools.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct MediaSettings {
-    pub max_context_images: Option<usize>,
-    pub read_max_image_bytes: Option<usize>,
-}
-
-impl MediaSettings {
-    pub fn resolved_max_context_images(&self) -> usize {
-        self.max_context_images
-            .unwrap_or(DEFAULT_MAX_CONTEXT_IMAGES)
-    }
-
-    pub fn resolved_read_max_image_bytes(&self) -> usize {
-        self.read_max_image_bytes
-            .unwrap_or(DEFAULT_READ_MAX_IMAGE_BYTES)
-    }
-
-    fn merged_with(&self, overlay: &MediaSettings) -> MediaSettings {
-        MediaSettings {
-            max_context_images: overlay.max_context_images.or(self.max_context_images),
-            read_max_image_bytes: overlay.read_max_image_bytes.or(self.read_max_image_bytes),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-pub struct ModelOverride {
-    pub provider: Option<String>,
-    /// Optional base model whose declared capabilities seed a virtual model.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base_model: Option<String>,
-    pub context_window: Option<usize>,
-    pub max_output_tokens: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub supports_images: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub supports_tool_call: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt_caching: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input_modalities: Option<Vec<Modality>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output_modalities: Option<Vec<Modality>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pricing: Option<ModelPricing>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub capabilities: Option<ModelCapabilities>,
-}
-
-/// `[providers.<name>]`: a named provider backend and its model entries.
-#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct ProviderSettings {
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub kind: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_key_env: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt_cache: Option<bool>,
-    #[serde(default)]
-    pub models: Vec<ProviderModelConfig>,
-}
-
-impl ProviderSettings {
-    fn merged_with(&self, overlay: &ProviderSettings) -> ProviderSettings {
-        let mut models = self.models.clone();
-        for overlay_model in &overlay.models {
-            if let Some(index) = models.iter().position(|model| model.id == overlay_model.id) {
-                let merged = models[index].merged_with(overlay_model);
-                models[index] = merged;
-            } else {
-                models.push(overlay_model.clone());
-            }
-        }
-        ProviderSettings {
-            kind: if overlay.kind.trim().is_empty() {
-                self.kind.clone()
-            } else {
-                overlay.kind.clone()
-            },
-            base_url: overlay.base_url.clone().or_else(|| self.base_url.clone()),
-            api_key_env: overlay
-                .api_key_env
-                .clone()
-                .or_else(|| self.api_key_env.clone()),
-            prompt_cache: overlay.prompt_cache.or(self.prompt_cache),
-            models,
-        }
-    }
-}
-
-/// One model entry under `[[providers.<name>.models]]`.
-#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct ProviderModelConfig {
-    pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context_window: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_output_tokens: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub supports_images: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt_caching: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub supports_tool_call: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pricing: Option<loom_providers::ModelPricing>,
-}
-
-impl ProviderModelConfig {
-    fn merged_with(&self, overlay: &ProviderModelConfig) -> ProviderModelConfig {
-        ProviderModelConfig {
-            id: if overlay.id.trim().is_empty() {
-                self.id.clone()
-            } else {
-                overlay.id.clone()
-            },
-            context_window: overlay.context_window.or(self.context_window),
-            max_output_tokens: overlay.max_output_tokens.or(self.max_output_tokens),
-            supports_images: overlay.supports_images.or(self.supports_images),
-            prompt_caching: overlay.prompt_caching.or(self.prompt_caching),
-            reasoning: overlay.reasoning.or(self.reasoning),
-            supports_tool_call: overlay.supports_tool_call.or(self.supports_tool_call),
-            pricing: overlay.pricing.clone().or_else(|| self.pricing.clone()),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-pub struct CompactionSettings {
-    pub reserve_ratio: Option<f64>,
-    pub keep_turns: Option<usize>,
-    pub keep_recent_tokens: Option<usize>,
-}
-
 impl Config {
     /// Layered load: user config at `<home>/.config/loom/config.toml` overlaid by
     /// project `<cwd>/.loom/config.toml`.
@@ -458,7 +220,7 @@ impl Config {
         {
             config = config.merged_with(&project_config);
         }
-        validate_providers(&config)?;
+        loom_runtime::validate_providers(&config.runtime_config())?;
         subagent::validate_loaded_config(&config)?;
         crate::builtin_policy::validate_builtin_policy(&config)?;
         resource_filters(&config)?;
@@ -487,84 +249,66 @@ impl Config {
         Ok(Some(config))
     }
 
+    pub(crate) fn runtime_config(&self) -> RuntimeConfig {
+        RuntimeConfig {
+            model: self.model.clone(),
+            provider: self.provider.clone(),
+            base_url: self.base_url.clone(),
+            params: self.params.clone(),
+            thinking: self.thinking.clone(),
+            prompt_cache: self.prompt_cache,
+            models: self.models.clone(),
+            providers: self.providers.clone(),
+            compaction: self.compaction.clone(),
+            trust_project: self.trust_project,
+            output_budget_chars: self.output_budget_chars,
+            max_turns: self.max_turns,
+            permission_mode: self.permission_mode.clone(),
+            permissions: self.permissions.clone(),
+            disabled_tools: Vec::new(),
+            disabled_middlewares: Vec::new(),
+            retry: self.retry.clone(),
+            tools: self.tools.clone(),
+            media: self.media.clone(),
+            subagent: self.subagent.clone(),
+            subagents: self.subagents.clone(),
+            extensions_enabled: self.extensions_enabled,
+            extensions: self.extensions.clone(),
+            extension_runtime: self.extension_runtime.clone(),
+        }
+    }
+
     /// `overlay` wins field by field; nested maps merge per field.
     pub fn merged_with(&self, overlay: &Config) -> Config {
-        // Project config may define provider network endpoints, model routing,
-        // and credential environment names only when the user has trusted the
-        // project; an untrusted repository must not redirect provider traffic.
         let merge_provider_network = self.trust_project;
-        let merged_extensions = self.merge_extensions_with(overlay, merge_provider_network);
-        let mut models = self.models.clone();
-        if merge_provider_network {
-            for (id, overlay_override) in &overlay.models {
-                let merged = match models.get(id) {
-                    Some(base) => base.merged_with(overlay_override),
-                    None => overlay_override.clone(),
-                };
-                models.insert(id.clone(), merged);
-            }
-        }
-        let mut providers = self.providers.clone();
-        if merge_provider_network {
-            for (name, overlay_settings) in &overlay.providers {
-                let merged = match providers.get(name) {
-                    Some(base) => base.merged_with(overlay_settings),
-                    None => overlay_settings.clone(),
-                };
-                providers.insert(name.clone(), merged);
-            }
-        }
-        let mut subagents = self.subagents.clone();
-        if merge_provider_network {
-            for (name, definition) in &overlay.subagents {
-                subagents.insert(name.clone(), definition.clone());
-            }
-        }
-        let compaction = match (&self.compaction, &overlay.compaction) {
-            (Some(base), Some(overlay)) => Some(base.merged_with(overlay)),
-            (Some(base), None) => Some(base.clone()),
-            (None, Some(overlay)) => Some(overlay.clone()),
-            (None, None) => None,
-        };
+        let merged = self.runtime_config().merged_with(&overlay.runtime_config());
         Config {
-            model: overlay.model.clone().or_else(|| self.model.clone()),
-            provider: overlay.provider.clone().or_else(|| self.provider.clone()),
-            base_url: if merge_provider_network {
-                overlay.base_url.clone().or_else(|| self.base_url.clone())
-            } else {
-                self.base_url.clone()
-            },
-            params: merge_params(&self.params, &overlay.params),
-            thinking: overlay.thinking.clone().or_else(|| self.thinking.clone()),
-            prompt_cache: overlay.prompt_cache.or(self.prompt_cache),
-            models,
-            providers,
-            compaction,
-            // Trust and permission mode are repository-controlled inputs and
-            // must never be granted or weakened by the project layer; they come
-            // only from the user config layer.
-            trust_project: self.trust_project,
-            output_budget_chars: overlay.output_budget_chars.or(self.output_budget_chars),
-            max_turns: overlay.max_turns.or(self.max_turns),
-            permission_mode: self.permission_mode.clone(),
-            // Permission rules grant or restrict capabilities and must never be
-            // defined by repository-controlled project config.
-            permissions: self.permissions.clone(),
+            model: merged.model,
+            provider: merged.provider,
+            base_url: merged.base_url,
+            params: merged.params,
+            thinking: merged.thinking,
+            prompt_cache: merged.prompt_cache,
+            models: merged.models,
+            providers: merged.providers,
+            compaction: merged.compaction,
+            // Trust is a repository-controlled input and must never be granted
+            // or weakened by the project layer; it comes only from the user
+            // config layer.
+            trust_project: merged.trust_project,
+            output_budget_chars: merged.output_budget_chars,
+            max_turns: merged.max_turns,
+            permission_mode: merged.permission_mode,
+            permissions: merged.permissions,
             // Package registry choice is user-controlled; project config must
             // not redirect package installs to a different source.
             packages: self.packages.clone(),
             builtins: self.builtins.merged_with(&overlay.builtins),
-            retry: self.retry.merged_with(&overlay.retry),
-            tools: self.tools.merged_with(&overlay.tools),
-            media: self.media.merged_with(&overlay.media),
-            // Subagent bounds (concurrency, depth, timeout, budget) are
-            // project-controlled only when the workspace is trusted.
-            subagent: if merge_provider_network {
-                self.subagent.merged_with(&overlay.subagent)
-            } else {
-                self.subagent.clone()
-            },
-            subagents,
+            retry: merged.retry,
+            tools: merged.tools,
+            media: merged.media,
+            subagent: merged.subagent,
+            subagents: merged.subagents,
             resources: if merge_provider_network {
                 self.resources.merged_with(&overlay.resources)
             } else {
@@ -573,9 +317,9 @@ impl Config {
             // UI preferences are user-controlled presentation settings; project
             // config must not override the user's terminal appearance.
             ui: self.ui.clone(),
-            extensions: merged_extensions.0,
-            extensions_enabled: merged_extensions.2,
-            extension_runtime: merged_extensions.1,
+            extensions: merged.extensions,
+            extensions_enabled: merged.extensions_enabled,
+            extension_runtime: merged.extension_runtime,
         }
     }
 
@@ -645,19 +389,9 @@ pub fn workspace_layout_with_config_dir(workspace: &Path, config_dir: &Path) -> 
 /// opts into prompting explicitly; any configured value must name a builtin
 /// mode so typos fail at startup instead of silently allowing/denying calls.
 pub fn resolved_permission_mode(config: &Config) -> Result<PermissionMode, LoomError> {
-    match &config.permission_mode {
-        None => Ok(PermissionMode::new(PermissionMode::BYPASS)),
-        Some(value) => {
-            let trimmed = value.trim();
-            if PermissionMode::BUILTIN_MODES.contains(&trimmed) {
-                Ok(PermissionMode::new(trimmed))
-            } else {
-                Err(LoomError::config(format!(
-                    "unknown permission mode: {trimmed}"
-                )))
-            }
-        }
-    }
+    config
+        .runtime_config()
+        .resolved_permission_mode(PermissionMode::BYPASS)
 }
 
 /// Effective terminal UI theme. Absent stays unset so the frontend picks its
@@ -696,22 +430,5 @@ pub(crate) fn compaction_config_for_model_info(
     info: &ModelInfo,
     config: &Config,
 ) -> CompactionConfig {
-    CompactionConfig {
-        context_window: info.effective.context_window,
-        reserve_ratio: config
-            .compaction
-            .as_ref()
-            .and_then(|settings| settings.reserve_ratio)
-            .unwrap_or(0.2),
-        keep_turns: config
-            .compaction
-            .as_ref()
-            .and_then(|settings| settings.keep_turns)
-            .unwrap_or(2),
-        keep_recent_tokens: config
-            .compaction
-            .as_ref()
-            .and_then(|settings| settings.keep_recent_tokens)
-            .unwrap_or(20_000),
-    }
+    config.runtime_config().compaction_config(info)
 }
