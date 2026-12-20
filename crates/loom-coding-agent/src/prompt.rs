@@ -2,6 +2,7 @@ use std::path::Path;
 
 use loom_core::{Hook, LoomError, PromptSection, SystemPrompt, ToolDefinition};
 use loom_resources::ResourceSet;
+use loom_runtime::PromptParts;
 
 use crate::permission::PlanModeState;
 
@@ -91,30 +92,45 @@ fn build_system_prompt_sections_inner(
         .collect::<Vec<_>>()
         .join("\n");
 
-    let mut prompt = SystemPrompt::new();
-    prompt.push(default_role_section());
-    prompt.push(PromptSection::new(
-        "workspace",
-        "Workspace",
-        workspace_path.display().to_string(),
-    ));
-    if let Some(plan) = plan
-        && let Some(section) = plan_section(plan)
-    {
-        prompt.push(section);
-    }
-    prompt.push(PromptSection::new("tools", "Tools", tool_lines));
+    let mut parts = PromptParts::new()
+        .with_role(default_role_section())
+        .with_environment(PromptSection::new(
+            "workspace",
+            "Workspace",
+            workspace_path.display().to_string(),
+        ))
+        .with_instruction(PromptSection::new("tools", "Tools", tool_lines));
     if let Some(skills) = resources.skills_metadata_body() {
-        prompt.push(PromptSection::new("skills", "Skills", skills));
+        parts = parts.with_instruction(PromptSection::new("skills", "Skills", skills));
     }
-    prompt.push(default_guidelines_section());
+    parts = parts.with_guidelines(default_guidelines_section());
+    let mut prompt: SystemPrompt = loom_runtime::build_prompt(&parts);
     crate::context_files::apply_context_sections_with_trust(
         &mut prompt.sections,
         workspace,
         config_dir,
         trust_project,
     );
+    if let Some(plan) = plan
+        && let Some(section) = plan_section(plan)
+    {
+        insert_plan_section(&mut prompt.sections, section);
+    }
     prompt
+}
+
+fn insert_plan_section(sections: &mut Vec<PromptSection>, section: PromptSection) {
+    let index = sections
+        .iter()
+        .position(|section| section.id == "context")
+        .or_else(|| {
+            sections
+                .iter()
+                .position(|section| section.id == "workspace")
+        })
+        .map(|position| position + 1)
+        .unwrap_or(0);
+    sections.insert(index, section);
 }
 
 fn plan_section(plan: &PlanModeState) -> Option<PromptSection> {
@@ -149,17 +165,7 @@ impl Hook for PlanPromptHook {
     async fn on_system_prompt(&self, sections: &mut Vec<PromptSection>) -> Result<(), LoomError> {
         sections.retain(|section| section.id != "plan");
         if let Some(section) = plan_section(&self.plan) {
-            let index = sections
-                .iter()
-                .position(|section| section.id == "context")
-                .or_else(|| {
-                    sections
-                        .iter()
-                        .position(|section| section.id == "workspace")
-                })
-                .map(|position| position + 1)
-                .unwrap_or(0);
-            sections.insert(index, section);
+            insert_plan_section(sections, section);
         }
         Ok(())
     }

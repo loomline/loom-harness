@@ -12,6 +12,7 @@ use loom_core::{
 };
 use loom_policy::{PermissionRule, PolicyEngine};
 use loom_resources::ResourceSet;
+use loom_runtime::{MiddlewareSlot, MiddlewareStack, ToolOverlayPolicy, overlay_tools};
 use loom_session::{EntryKind, SessionStore, record_prompt_snapshot};
 use loom_subagent::RolloutBudget;
 
@@ -207,6 +208,24 @@ pub(crate) struct AssembledTools {
     pub(crate) builtin_tool_names: HashSet<String>,
 }
 
+struct CodingToolPolicy<'a> {
+    disabled: &'a crate::builtin_policy::BuiltinDisableSet,
+}
+
+impl ToolOverlayPolicy for CodingToolPolicy<'_> {
+    fn allow_external(&self, name: &str, origin: &ToolOrigin) -> bool {
+        let _ = origin;
+        crate::builtin_policy::allows_external_registration(
+            crate::builtin_policy::BuiltinKind::Tool,
+            name,
+        )
+    }
+
+    fn is_disabled(&self, name: &str) -> bool {
+        self.disabled.is_tool(name)
+    }
+}
+
 /// Assemble final session tools and the set of names still owned by the
 /// built-in layer. Extension and MCP registrations are never reported as
 /// built-in, including when they replace a stock tool name. Origins follow the
@@ -221,15 +240,6 @@ pub(crate) fn assemble_tools(
         workspace.to_path_buf(),
         config.media.resolved_read_max_image_bytes(),
     );
-    let mut tools = Vec::new();
-    let mut tool_origins: HashMap<String, ToolOrigin> = HashMap::new();
-    for tool in base {
-        if disabled.is_tool(tool.name()) {
-            continue;
-        }
-        tool_origins.insert(tool.name().to_string(), ToolOrigin::Builtin);
-        tools.push(tool);
-    }
     // Built-in extension and external tools arrive in merged order; overlay
     // them onto the base list so a later same-named registration replaces a
     // replaceable base tool in place and new tools append deterministically.
@@ -237,29 +247,12 @@ pub(crate) fn assemble_tools(
         tools: extension_tools,
         non_builtin_names,
     } = extension_tools;
-    for (tool, origin) in extension_tools {
-        let name = tool.name().to_string();
-        if origin != ToolOrigin::Builtin
-            && !crate::builtin_policy::allows_external_registration(
-                crate::builtin_policy::BuiltinKind::Tool,
-                &name,
-            )
-        {
-            continue;
-        }
-        if let Some(slot) = tools.iter_mut().find(|existing| existing.name() == name) {
-            *slot = tool;
-        } else {
-            tools.push(tool);
-        }
-        tool_origins.insert(name, origin);
-    }
-    // Disabled built-ins are removed only when the winning registration is
-    // still builtin-owned; a later extension/package/MCP replacement survives.
-    tools.retain(|tool| {
-        !(tool_origins.get(tool.name()) == Some(&ToolOrigin::Builtin)
-            && disabled.is_tool(tool.name()))
-    });
+    let policy = CodingToolPolicy {
+        disabled: &disabled,
+    };
+    let overlay = overlay_tools(base, extension_tools, &policy);
+    let mut tools = overlay.tools;
+    let tool_origins = overlay.origins;
     let mut builtin_tool_names: HashSet<String> = tools
         .iter()
         .map(|tool| tool.name().to_string())
@@ -388,49 +381,62 @@ pub(crate) fn runtime_middlewares(
     build: &AgentBuild<'_>,
     blob_store: &Arc<dyn BlobStore>,
 ) -> Vec<Arc<dyn Middleware>> {
-    let mut middlewares: Vec<Arc<dyn Middleware>> = Vec::new();
     // Middleware order is outermost-first: media resolution/capability gating
     // runs before retry so those errors are never retried, retry wraps
     // compaction so a compacted-and-retried call stays inside the retry budget,
     // and compaction sits closest to the provider.
     let disabled = build.config.disabled_builtins();
-    if !disabled.is_middleware("media") {
-        middlewares.push(Arc::new(MediaMiddleware::new(
+    let mut stack = MiddlewareStack::new();
+    stack.push(
+        MiddlewareSlot::Media,
+        "media",
+        Arc::new(MediaMiddleware::new(
             blob_store.clone(),
             build.resolved.info.effective_capabilities().clone(),
-        )));
-    }
-    if !disabled.is_middleware("retry") {
-        middlewares.push(Arc::new(RetryMiddleware::new(
-            build.config.retry.resolved(),
-        )));
-    }
-    if !disabled.is_middleware("compaction") {
-        for middleware in build.builtin_middlewares {
-            middlewares.push(Arc::clone(middleware));
-        }
+        )),
+    );
+    stack.push(
+        MiddlewareSlot::Retry,
+        "retry",
+        Arc::new(RetryMiddleware::new(build.config.retry.resolved())),
+    );
+    for middleware in build.builtin_middlewares {
+        stack.push(
+            MiddlewareSlot::Compaction,
+            "compaction",
+            Arc::clone(middleware),
+        );
     }
     // Budget sits inside retry and after compaction: compaction replaces the
     // request messages before the request-only reminder is appended, and
     // budget errors are marked non-retryable.
-    if let Some(budget) = build.budget
-        && !disabled.is_middleware("budget")
-    {
-        middlewares.push(Arc::new(BudgetMiddleware::new(Arc::clone(budget))));
+    if let Some(budget) = build.budget {
+        stack.push(
+            MiddlewareSlot::Budget,
+            "budget",
+            Arc::new(BudgetMiddleware::new(Arc::clone(budget))),
+        );
     }
     if let Some(max_output_chars) = build.config.output_budget_chars
         && max_output_chars > 0
-        && !disabled.is_middleware("output_budget")
     {
-        middlewares.push(Arc::new(OutputBudgetMiddleware::new(
-            OutputBudgetConfig::new(max_output_chars),
-            Some(blob_store.clone()),
-        )));
+        stack.push(
+            MiddlewareSlot::OutputBudget,
+            "output_budget",
+            Arc::new(OutputBudgetMiddleware::new(
+                OutputBudgetConfig::new(max_output_chars),
+                Some(blob_store.clone()),
+            )),
+        );
     }
     for middleware in build.extension_middlewares {
-        middlewares.push(Arc::clone(middleware));
+        stack.push(
+            MiddlewareSlot::Extension,
+            "extension",
+            Arc::clone(middleware),
+        );
     }
-    middlewares
+    stack.into_middlewares(&|name| disabled.is_middleware(name))
 }
 
 fn build_agent(
