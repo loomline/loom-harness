@@ -12,6 +12,7 @@
 pub mod catalog;
 pub mod config;
 pub mod context_files;
+pub mod mcp;
 pub mod middleware;
 pub mod paths;
 pub mod permission;
@@ -37,6 +38,12 @@ pub use config::{
 pub use context_files::{
     ContextFileEntry, ContextFilePolicy, ContextFileStrategy, DEFAULT_CONTEXT_MAX_BYTES,
     LoadedContext, LoadedContextSection, load_context_files, load_context_sections,
+};
+pub use mcp::{
+    FileOAuthTokenStore, MCP_CONNECT_TIMEOUT, McpCommandOutcome, McpManager, McpServerConfig,
+    McpServerState, McpServerStatus, McpSettings, add_user_server, format_statuses,
+    load_mcp_config, load_mcp_file, project_mcp_config_path, remove_user_server,
+    set_user_server_disabled, user_mcp_config_path, validate_server_config, validate_server_names,
 };
 pub use middleware::{MiddlewareLayer, MiddlewareSlot, MiddlewareStack, order_middlewares};
 pub use paths::SessionPaths;
