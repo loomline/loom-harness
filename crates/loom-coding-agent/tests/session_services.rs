@@ -9,7 +9,7 @@ use loom_coding_agent::config::{
     CompactionSettings, Config, ModelOverride, build_catalog, resolve_model_with_env,
 };
 use loom_coding_agent::mcp::McpServerState;
-use loom_coding_agent::session::{Clock, CodingSession, SessionOptions};
+use loom_coding_agent::session::{Clock, CodingSession, SessionOptions, SessionServices};
 use loom_core::{
     AgentEndReason, AgentEvent, CancellationToken, LoomError, Message, PermissionDecision,
 };
@@ -609,4 +609,41 @@ async fn injected_mcp_oauth_store_authenticates_http_server_from_config_dir() {
         !config_dir.join("mcp-auth.json").exists(),
         "injected OAuth store must not fall back to the file token store"
     );
+}
+
+#[test]
+fn session_services_build_model_catalog_layers_runtime_config_mapping() {
+    let dir = tempdir().unwrap();
+    let config: Config = toml::from_str(
+        r#"
+model = "virtual-model"
+
+[models.virtual-model]
+provider = "openai"
+context_window = 4096
+max_output_tokens = 512
+
+[providers.local]
+kind = "openai-compatible"
+base_url = "http://localhost:8080/v1"
+api_key_env = "LOCAL_KEY"
+
+[[providers.local.models]]
+id = "local-model"
+context_window = 8192
+"#,
+    )
+    .unwrap();
+    let services = SessionServices::new(
+        dir.path().join("ws"),
+        SessionOptions::new().with_session_store(Arc::new(MemorySessionStore::new())),
+    );
+    let catalog = services.build_model_catalog(&config);
+    let virtual_model = catalog.get("virtual-model").expect("virtual model");
+    assert_eq!(virtual_model.provider, "openai");
+    assert_eq!(virtual_model.declared.context_window, 4096);
+    assert_eq!(virtual_model.declared.max_output_tokens, 512);
+    let local_model = catalog.get("local-model").expect("provider model");
+    assert_eq!(local_model.provider, "local");
+    assert_eq!(local_model.declared.context_window, 8192);
 }
