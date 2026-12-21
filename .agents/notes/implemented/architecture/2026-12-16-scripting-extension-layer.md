@@ -211,3 +211,8 @@ flexibility is a stated goal.
   fail-closed transforms while keeping legacy return forms and hook aliases.
   Virtual models, MCP registration, TUI renderer registration, WASM, and hosted
   marketplaces remain deferred.
+
+## Related
+
+[Extension host boundary remediation and secondary-host parity](../../proposed/architecture/2026-12-21-extension-host-boundary-remediation.md)
+records audited defects and partial supersession of this note.

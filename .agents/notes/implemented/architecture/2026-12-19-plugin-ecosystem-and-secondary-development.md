@@ -407,3 +407,8 @@ the layers they need.
   tool exposure, UI, provider, resource, package, or embedding features should
   extend these bounded contracts rather than add app-specific hooks to harness
   crates.
+
+## Related
+
+[Extension host boundary remediation and secondary-host parity](../../proposed/architecture/2026-12-21-extension-host-boundary-remediation.md)
+records audited defects and partial supersession of this note.

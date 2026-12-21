@@ -219,3 +219,8 @@ while accepting legacy forms avoids breaking existing scripts.
   add a thread per generation and JSON conversion overhead at boundaries.
 - Scripts remain trusted and unsandboxed; this is a documented deployment
   constraint, not an enforced boundary.
+
+## Related
+
+[Extension host boundary remediation and secondary-host parity](../../proposed/architecture/2026-12-21-extension-host-boundary-remediation.md)
+records audited defects and partial supersession of this note.

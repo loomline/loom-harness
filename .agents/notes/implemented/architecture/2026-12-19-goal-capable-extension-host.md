@@ -535,3 +535,8 @@ The shipped behavior is covered by deterministic offline tests:
 - **Lua actor limits.** Lua callbacks remain synchronous actor invocations with
   timeouts; long-running extension work must use host jobs, and async completion
   callbacks observe generation staleness.
+
+## Related
+
+[Extension host boundary remediation and secondary-host parity](../../proposed/architecture/2026-12-21-extension-host-boundary-remediation.md)
+records audited defects and partial supersession of this note.
