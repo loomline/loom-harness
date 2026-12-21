@@ -417,6 +417,12 @@ impl SessionServices {
         self.mcp_config.as_ref()
     }
 
+    /// Replace the resolved MCP configuration after a runtime session updates
+    /// an explicit user config path.
+    pub(crate) fn set_mcp_config(&mut self, config: Option<McpConfig>) {
+        self.mcp_config = config;
+    }
+
     pub fn injected_summarizer(&self) -> Option<Arc<dyn Summarizer>> {
         self.summarizer.clone()
     }

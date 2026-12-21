@@ -21,6 +21,7 @@ use crate::catalog::{
 
 use super::RuntimeSession;
 use super::build::select_provider;
+use super::selection;
 
 impl RuntimeSession {
     /// Switch the active model, rebuild the agent, and persist a
@@ -50,12 +51,27 @@ impl RuntimeSession {
         };
         let mut new_resolved =
             resolve_explicit_model(&new_config, &new_catalog, &env_keys, model, &env)?;
-        let new_config = crate::config::RuntimeConfig {
+        let mut new_config = crate::config::RuntimeConfig {
             model: Some(new_resolved.model.clone()),
             provider: Some(new_resolved.provider.clone()),
             ..new_config
         };
         new_resolved.params.thinking = resolved_thinking(&new_config)?;
+        selection::apply_selection_hooks_sync(
+            &self.hooks,
+            &new_catalog,
+            &mut new_config,
+            &mut new_resolved,
+            Some("switch_model".to_string()),
+            self.hook_config
+                .env_keys
+                .as_ref()
+                .map(|keys| keys.base_url.as_str()),
+            &env,
+        )?;
+        if let Some(validator) = &self.hook_config.model_config_validator {
+            validator.validate(&new_config, &new_catalog, &new_resolved)?;
+        }
         let new_provider = match &self.provider_override {
             Some(provider) => Arc::clone(provider),
             None => select_provider(
@@ -68,21 +84,40 @@ impl RuntimeSession {
         };
         let target_changed = new_resolved.model != self.resolved.model
             || new_resolved.provider != self.resolved.provider;
-        if target_changed {
-            self.store.append(
+        let previous_config = std::mem::replace(&mut self.config, new_config);
+        let previous_catalog = std::mem::replace(&mut self.catalog, new_catalog);
+        let previous_resolved = std::mem::replace(&mut self.resolved, new_resolved);
+        let previous_provider = std::mem::replace(&mut self.provider, new_provider);
+        let previous_pending =
+            std::mem::replace(&mut self.pending_steering, Arc::new(Mutex::new(Vec::new())));
+        if let Err(error) = self.rebuild_agent() {
+            self.config = previous_config;
+            self.catalog = previous_catalog;
+            self.resolved = previous_resolved;
+            self.provider = previous_provider;
+            self.pending_steering = previous_pending;
+            self.refresh_extension_scope();
+            return Err(error);
+        }
+        if target_changed
+            && let Err(error) = self.store.append(
                 &self.session_id,
                 EntryKind::ModelChange {
-                    model: new_resolved.model.clone(),
-                    provider: Some(new_resolved.provider.clone()),
+                    model: self.resolved.model.clone(),
+                    provider: Some(self.resolved.provider.clone()),
                 },
-            )?;
+            )
+        {
+            self.config = previous_config;
+            self.catalog = previous_catalog;
+            self.resolved = previous_resolved;
+            self.provider = previous_provider;
+            self.pending_steering = previous_pending;
+            let _ = self.rebuild_agent();
+            self.refresh_extension_scope();
+            return Err(error);
         }
-        self.config = new_config;
-        self.catalog = new_catalog;
-        self.resolved = new_resolved;
-        self.provider = new_provider;
-        self.pending_steering = Arc::new(Mutex::new(Vec::new()));
-        self.rebuild_agent()?;
+        self.extension_runtime.mark_local_user_pending(false);
         Ok(())
     }
 
@@ -93,16 +128,27 @@ impl RuntimeSession {
                 mode.as_str()
             )));
         }
+        let previous = self.permission_mode.clone();
         self.permission_mode = mode;
-        self.rebuild_agent()
+        if let Err(error) = self.rebuild_agent() {
+            self.permission_mode = previous;
+            self.refresh_extension_scope();
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn set_permission_broker(
         &mut self,
         broker: Option<Arc<dyn PermissionBroker>>,
     ) -> Result<(), LoomError> {
-        self.permission_broker = broker;
-        self.rebuild_agent()
+        let previous = std::mem::replace(&mut self.permission_broker, broker);
+        if let Err(error) = self.rebuild_agent() {
+            self.permission_broker = previous;
+            self.refresh_extension_scope();
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn is_plan_mode(&self) -> bool {
@@ -112,7 +158,7 @@ impl RuntimeSession {
     }
 
     pub fn set_plan_mode(&mut self, active: bool) -> Result<(), LoomError> {
-        let Some(plan) = &self.plan_state else {
+        let Some(plan) = self.plan_state.clone() else {
             if active {
                 return Err(LoomError::new(
                     ErrorKind::InvalidRequest,
@@ -121,8 +167,14 @@ impl RuntimeSession {
             }
             return Ok(());
         };
+        let previous = plan.is_active();
         plan.set_active(active)?;
-        self.rebuild_agent()
+        if let Err(error) = self.rebuild_agent() {
+            let _ = plan.set_active(previous);
+            self.refresh_extension_scope();
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Re-check extensions, reload bundled resources when the provider reports

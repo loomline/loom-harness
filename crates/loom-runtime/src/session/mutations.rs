@@ -1,0 +1,252 @@
+//! Runtime session mutations that update host-facing state and rebuild the
+//! agent with rollback when a rebuild hook rejects the candidate.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use loom_core::{ErrorKind, LoomError, Tool, ToolOrigin, Toolkit};
+use loom_ext::SessionStartReason;
+use loom_policy::PermissionRule;
+
+use crate::mcp::{McpConfig, McpManager};
+
+use super::RuntimeSession;
+use super::append_initial_entries;
+use super::build::tool_names_from_definitions;
+
+fn normalize_permission_rule(mut rule: PermissionRule) -> Result<PermissionRule, LoomError> {
+    let tool = rule.tool.trim();
+    if tool.is_empty() {
+        return Err(LoomError::new(
+            ErrorKind::InvalidRequest,
+            "permission rule tool must not be empty",
+        ));
+    }
+    rule.tool = tool.to_string();
+    Ok(rule)
+}
+
+fn session_mcp_tool_signature(
+    tools: &[Arc<dyn Tool>],
+    origins: &HashMap<String, ToolOrigin>,
+) -> Vec<(String, String, String)> {
+    tools
+        .iter()
+        .filter(|tool| matches!(origins.get(tool.name()), Some(ToolOrigin::Mcp(_))))
+        .map(|tool| {
+            (
+                tool.name().to_string(),
+                tool.description().to_string(),
+                tool.parameters().to_string(),
+            )
+        })
+        .collect()
+}
+
+fn session_mcp_group_signature(toolkit: &Toolkit) -> Vec<(String, String, Vec<String>, bool)> {
+    toolkit
+        .groups()
+        .iter()
+        .filter(|group| group.name.starts_with("mcp:"))
+        .map(|group| {
+            (
+                group.name.clone(),
+                group.description.clone(),
+                group.tools.clone(),
+                group.default_active,
+            )
+        })
+        .collect()
+}
+
+fn mcp_tool_signature(manager: &McpManager) -> Vec<(String, String, String)> {
+    manager
+        .tools()
+        .iter()
+        .map(|tool| {
+            (
+                tool.name().to_string(),
+                tool.description().to_string(),
+                tool.parameters().to_string(),
+            )
+        })
+        .collect()
+}
+
+fn mcp_group_signature(manager: &McpManager) -> Vec<(String, String, Vec<String>, bool)> {
+    manager
+        .groups()
+        .iter()
+        .map(|group| {
+            (
+                group.name.clone(),
+                group.description.clone(),
+                group.tools.clone(),
+                group.default_active,
+            )
+        })
+        .collect()
+}
+
+impl RuntimeSession {
+    /// Append one permission rule and rebuild only when the rule is new.
+    /// Returns whether the rule list changed.
+    pub fn add_permission_rule(&mut self, rule: PermissionRule) -> Result<bool, LoomError> {
+        self.add_permission_rules([rule]).map(|added| added > 0)
+    }
+
+    /// Append permission rules in order, skipping existing and duplicate
+    /// entries. All rules are validated before any state changes, and one
+    /// rebuild runs when at least one rule was added.
+    pub fn add_permission_rules(
+        &mut self,
+        rules: impl IntoIterator<Item = PermissionRule>,
+    ) -> Result<usize, LoomError> {
+        let mut candidate = self.permission_rules.clone();
+        let mut added = 0usize;
+        for rule in rules {
+            let rule = normalize_permission_rule(rule)?;
+            if candidate.contains(&rule) {
+                continue;
+            }
+            candidate.push(rule);
+            added += 1;
+        }
+        if added == 0 {
+            return Ok(0);
+        }
+        let previous = std::mem::replace(&mut self.permission_rules, candidate);
+        if let Err(error) = self.rebuild_agent() {
+            self.permission_rules = previous;
+            self.refresh_extension_scope();
+            return Err(error);
+        }
+        Ok(added)
+    }
+
+    /// Point MCP config loading at an explicit user config path and reload
+    /// settings. Returns whether the discovered MCP tool or group set changed
+    /// and triggered an agent rebuild.
+    pub fn set_mcp_user_config_path(&mut self, path: Option<PathBuf>) -> Result<bool, LoomError> {
+        let previous_services_config = self.services.mcp_config().cloned();
+        if let Some(manager) = self.mcp.as_mut() {
+            let previous_path = manager.user_config_path().map(PathBuf::from);
+            let previous_tools = session_mcp_tool_signature(&self.tools, &self.tool_origins);
+            let previous_groups = session_mcp_group_signature(&self.toolkit);
+            manager.set_user_config_path(path)?;
+            let next_config = manager.config().clone();
+            let changed = previous_tools != mcp_tool_signature(manager)
+                || previous_groups != mcp_group_signature(manager);
+            self.services.set_mcp_config(Some(next_config));
+            if changed && let Err(error) = self.rebuild_agent() {
+                self.services.set_mcp_config(previous_services_config);
+                if let Some(manager) = self.mcp.as_mut()
+                    && let Err(rollback) = manager.set_user_config_path(previous_path)
+                {
+                    tracing::warn!(
+                        error = %rollback,
+                        "failed to restore MCP user config path after rebuild failure"
+                    );
+                }
+                self.refresh_extension_scope();
+                return Err(error);
+            }
+            return Ok(changed);
+        }
+        let path_is_some = path.is_some();
+        let next_config = match previous_services_config.clone() {
+            None => match path {
+                None => return Ok(false),
+                Some(path) => McpConfig::paths(Some(path), None, self.config.trust_project),
+            },
+            Some(McpConfig::Settings(_)) => {
+                return Err(LoomError::config(
+                    "MCP settings are injected; a user config path cannot be set",
+                ));
+            }
+            Some(config) => config.with_user_config_path(path),
+        };
+        if path_is_some && next_config.has_sources() {
+            let mut manager = McpManager::new_with_oauth_store(
+                next_config.clone(),
+                self.services.mcp_oauth_store(),
+            )?;
+            manager.start_background();
+            self.mcp = Some(manager);
+        }
+        self.services.set_mcp_config(Some(next_config));
+        Ok(false)
+    }
+
+    /// Create a fresh persisted session, switch this runtime to it, rebuild
+    /// the agent, and write its initial model and prompt entries. Failures
+    /// restore the previous session identity, toolkit, and agent state and
+    /// delete the uncommitted session.
+    pub fn reset_to_new_session(&mut self) -> Result<String, LoomError> {
+        let new_session = self.store.create()?;
+        let new_id = new_session.id;
+        let old_id = self.session_id.clone();
+        let old_groups = self.activated_groups.clone();
+        let old_toolkit = self.toolkit.clone();
+        self.session_id = new_id.clone();
+        *self
+            .session_id_shared
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = new_id.clone();
+        self.activated_groups.clear();
+        self.toolkit = Toolkit::new(Vec::new(), Vec::new());
+        if let Err(error) = self.rebuild_agent() {
+            self.restore_failed_reset(&old_id, old_groups, old_toolkit);
+            let _ = self.store.delete(&new_id);
+            return Err(error);
+        }
+        let definitions = self.toolkit.active_definitions();
+        if let Err(error) = append_initial_entries(
+            self.store.as_ref(),
+            &new_id,
+            &self.resolved,
+            &self.system_prompt,
+            &tool_names_from_definitions(&definitions),
+        ) {
+            self.restore_failed_reset(&old_id, old_groups, old_toolkit);
+            let _ = self.store.delete(&new_id);
+            let _ = self.rebuild_agent();
+            self.refresh_extension_scope();
+            return Err(error);
+        }
+        self.pending_steering = Arc::new(Mutex::new(Vec::new()));
+        self.extension_runtime.reset_for_session();
+        self.extension_runtime.set_last_trigger("user");
+        self.extension_runtime.clear_ephemeral_ui_descriptors();
+        if let Some(extensions) = &self.extensions {
+            extensions.clear_ephemeral();
+            if let Err(error) = extensions.session_start(SessionStartReason::Switch) {
+                tracing::warn!(
+                    error = %error,
+                    "extension session_start after reset failed"
+                );
+            }
+        }
+        self.extension_runtime.mark_local_user_pending(false);
+        self.sync_extension_runtime_context();
+        self.refresh_extension_scope();
+        Ok(new_id)
+    }
+
+    fn restore_failed_reset(
+        &mut self,
+        old_id: &str,
+        old_groups: Vec<String>,
+        old_toolkit: Toolkit,
+    ) {
+        self.session_id = old_id.to_string();
+        *self
+            .session_id_shared
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = old_id.to_string();
+        self.activated_groups = old_groups;
+        self.toolkit = old_toolkit;
+        self.refresh_extension_scope();
+    }
+}

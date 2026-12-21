@@ -4,7 +4,7 @@
 //! the runtime owns persistence, ordering, and the agent loop.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -16,17 +16,21 @@ use loom_core::{
     PermissionMode, PermissionRequest, PromptSection, Tool, ToolDefinition, ToolGroup,
 };
 use loom_ext::{ExecutionScope, ExtensionRuntimeHost};
-use loom_resources::ResourceSet;
+use loom_resources::{ResourceFilterSet, ResourceSet};
 
 use crate::catalog::EnvKeys;
 use crate::config::RuntimeConfig;
 use crate::context_files::ContextFilePolicy;
+use crate::extensions::ResourcePolicyFn;
 use crate::middleware::MiddlewareLayer;
 use crate::permission::PermissionOverlay;
 use crate::prompt::PromptParts;
 use crate::tools::ToolOverlayPolicy;
 
 use super::extension::{HostExtensionProvider, SessionExtensionProvider};
+use super::seams::{
+    BackgroundInputHook, ExtensionLoadPolicy, ModelConfigValidator, RebuildHook, ShutdownHook,
+};
 
 /// Host-visible inputs to prompt assembly, evaluated on initial build and on
 /// every agent rebuild (model switch, plan change, extension reload).
@@ -169,6 +173,27 @@ pub struct RuntimeHooks {
     pub session_compaction: bool,
     /// Host env key names used for provider/model resolution on switches.
     pub env_keys: Option<EnvKeys>,
+    /// Host coordination seam for background wake inputs and steered messages.
+    pub background_input_hook: Option<Arc<dyn BackgroundInputHook>>,
+    /// Host validation of candidate model/config state before commit.
+    pub model_config_validator: Option<Arc<dyn ModelConfigValidator>>,
+    /// Host policy for extension package roots, preview validation, and
+    /// post-reload provider selection.
+    pub extension_load_policy: Option<Arc<dyn ExtensionLoadPolicy>>,
+    /// Host callbacks around runtime agent rebuilds.
+    pub rebuild_hooks: Vec<Arc<dyn RebuildHook>>,
+    /// Host cleanup invoked once during session shutdown.
+    pub shutdown_hook: Option<Arc<dyn ShutdownHook>>,
+    /// Extra capability tool names advertised to extension packages in
+    /// addition to host base tools.
+    pub capability_tools: Vec<String>,
+    /// Extra host package directories scanned during extension loading and
+    /// reload (for example bundled packages managed by the host).
+    pub package_dirs: Vec<PathBuf>,
+    /// Resource filters applied to the merged session resources.
+    pub resource_filters: ResourceFilterSet,
+    /// Optional resource policy run last during session resource merging.
+    pub resource_policy: Option<ResourcePolicyFn>,
 }
 
 impl Default for RuntimeHooks {
@@ -194,6 +219,15 @@ impl Default for RuntimeHooks {
             compaction_handler: None,
             session_compaction: false,
             env_keys: None,
+            background_input_hook: None,
+            model_config_validator: None,
+            extension_load_policy: None,
+            rebuild_hooks: Vec::new(),
+            shutdown_hook: None,
+            capability_tools: Vec::new(),
+            package_dirs: Vec::new(),
+            resource_filters: ResourceFilterSet::default(),
+            resource_policy: None,
         }
     }
 }
@@ -339,6 +373,81 @@ impl RuntimeHooks {
 
     pub fn with_env_keys(mut self, keys: EnvKeys) -> Self {
         self.env_keys = Some(keys);
+        self
+    }
+
+    pub fn with_background_input_hook(mut self, hook: Arc<dyn BackgroundInputHook>) -> Self {
+        self.background_input_hook = Some(hook);
+        self
+    }
+
+    pub fn with_model_config_validator(mut self, validator: Arc<dyn ModelConfigValidator>) -> Self {
+        self.model_config_validator = Some(validator);
+        self
+    }
+
+    pub fn with_extension_load_policy(mut self, policy: Arc<dyn ExtensionLoadPolicy>) -> Self {
+        self.extension_load_policy = Some(policy);
+        self
+    }
+
+    pub fn with_rebuild_hook(mut self, hook: Arc<dyn RebuildHook>) -> Self {
+        self.rebuild_hooks.push(hook);
+        self
+    }
+
+    pub fn with_rebuild_hooks(
+        mut self,
+        hooks: impl IntoIterator<Item = Arc<dyn RebuildHook>>,
+    ) -> Self {
+        self.rebuild_hooks.extend(hooks);
+        self
+    }
+
+    pub fn with_shutdown_hook(mut self, hook: Arc<dyn ShutdownHook>) -> Self {
+        self.shutdown_hook = Some(hook);
+        self
+    }
+
+    pub fn with_shutdown_fn<F>(mut self, hook: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self.shutdown_hook = Some(Arc::new(super::seams::ShutdownHookFn::new(hook)));
+        self
+    }
+
+    pub fn with_capability_tools<I, S>(mut self, tools: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.capability_tools = tools.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn with_capability_tool(mut self, tool: impl Into<String>) -> Self {
+        self.capability_tools.push(tool.into());
+        self
+    }
+
+    pub fn with_package_dirs(mut self, dirs: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.package_dirs = dirs.into_iter().collect();
+        self
+    }
+
+    pub fn with_package_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.package_dirs.push(dir.into());
+        self
+    }
+
+    pub fn with_resource_filters(mut self, filters: ResourceFilterSet) -> Self {
+        self.resource_filters = filters;
+        self
+    }
+
+    pub fn with_resource_policy(mut self, policy: ResourcePolicyFn) -> Self {
+        self.resource_policy = Some(policy);
         self
     }
 }

@@ -12,7 +12,11 @@ pub mod compaction;
 pub mod extension;
 pub mod extensions;
 pub mod hooks;
+pub mod mutations;
 pub mod ops;
+pub mod reload;
+pub mod seams;
+mod selection;
 pub mod turn;
 
 use std::collections::{HashMap, HashSet};
@@ -49,6 +53,10 @@ use hooks::PlanState;
 pub use hooks::{
     CommandHandler, CommandHandlerFn, PlanState as SessionPlanState, PromptAssembler,
     PromptContext, RuntimeHooks, RuntimeHooks as SessionHooks, SimplePlanState,
+};
+pub use seams::{
+    BackgroundInputHook, ExtensionLoadPolicy, ModelConfigValidator, RebuildHook, RebuildView,
+    ShutdownHook, ShutdownHookFn,
 };
 pub use turn::SteerHandle;
 
@@ -113,6 +121,8 @@ pub struct RuntimeSession {
     pub(crate) reported_resource_errors: HashSet<String>,
     pub(crate) activated_groups: Vec<String>,
     pub(crate) mcp: Option<McpManager>,
+    pub(crate) last_extension_fingerprint: Option<u64>,
+    pub(crate) shutdown_called: bool,
 }
 
 impl RuntimeSession {
@@ -200,9 +210,9 @@ impl RuntimeSession {
     #[allow(clippy::too_many_arguments)]
     fn assemble(
         workspace: PathBuf,
-        config: RuntimeConfig,
+        mut config: RuntimeConfig,
         catalog: ModelCatalog,
-        resolved: ResolvedModel,
+        mut resolved: ResolvedModel,
         permission_mode: PermissionMode,
         permission_rules: Vec<PermissionRule>,
         resources: Arc<ResourceSet>,
@@ -213,15 +223,6 @@ impl RuntimeSession {
         hooks: RuntimeHooks,
         initial_entries: bool,
     ) -> Result<Self, LoomError> {
-        let scope = session_scope(
-            &session_id,
-            &resolved,
-            &permission_mode,
-            hooks
-                .plan_state
-                .as_ref()
-                .is_some_and(|plan| plan.is_active()),
-        );
         let session_id_shared = Arc::new(Mutex::new(session_id.clone()));
         let extension_ui_slot = crate::extension_ui::extension_ui_slot();
         let extension_runtime = ExtensionRuntime::new(
@@ -229,6 +230,22 @@ impl RuntimeSession {
             session_id_shared.clone(),
             config.extension_runtime.clone(),
         );
+        if !initial_entries {
+            extension_runtime.set_last_trigger("resume");
+        }
+        let initial_scope = {
+            let mut scope = session_scope(
+                &session_id,
+                &resolved,
+                &permission_mode,
+                hooks
+                    .plan_state
+                    .as_ref()
+                    .is_some_and(|plan| plan.is_active()),
+            );
+            scope.trigger = Some(extension_runtime.last_trigger());
+            scope
+        };
         let loaded = extensions::load_session_extensions(extensions::ExtensionLoadInputs {
             workspace: &workspace,
             config: &config,
@@ -240,7 +257,7 @@ impl RuntimeSession {
             extension_runtime: &extension_runtime,
             extension_ui_slot: &extension_ui_slot,
             resources,
-            scope: scope.clone(),
+            scope: initial_scope.clone(),
             hooks: &hooks,
         })?;
         let resources = loaded.resources;
@@ -248,8 +265,54 @@ impl RuntimeSession {
         let extensions = loaded.extensions;
         let extension_provider = loaded.provider;
         if let Some(extension_provider) = &extension_provider {
-            extension_provider.update_scope(&scope);
+            extension_provider.update_scope(&initial_scope);
         }
+        let mut selection_hooks = hooks.hooks.clone();
+        if let Some(provider) = &extension_provider {
+            for hook in provider.hooks().hooks() {
+                selection_hooks.add(Arc::clone(hook));
+            }
+        }
+        let api_key_store = services.api_key_store();
+        let env = |key: &str| {
+            if key.is_empty() {
+                None
+            } else {
+                api_key_store.get(key)
+            }
+        };
+        selection::apply_selection_hooks_sync(
+            &selection_hooks,
+            &catalog,
+            &mut config,
+            &mut resolved,
+            Some(extension_runtime.last_trigger()),
+            hooks.env_keys.as_ref().map(|keys| keys.base_url.as_str()),
+            &env,
+        )?;
+        let selected_scope = {
+            let mut scope = session_scope(
+                &session_id,
+                &resolved,
+                &permission_mode,
+                hooks
+                    .plan_state
+                    .as_ref()
+                    .is_some_and(|plan| plan.is_active()),
+            );
+            scope.trigger = Some(extension_runtime.last_trigger());
+            scope
+        };
+        if let Some(extension_provider) = &extension_provider {
+            extension_provider.update_scope(&selected_scope);
+        }
+        if let Some(validator) = &hooks.model_config_validator {
+            validator.validate(&config, &catalog, &resolved)?;
+        }
+        let last_extension_fingerprint = hooks
+            .extension_load_policy
+            .as_ref()
+            .and_then(|policy| policy.source_fingerprint());
         let provider_override = provider.clone();
         let provider = match provider {
             Some(provider) => provider,
@@ -311,22 +374,17 @@ impl RuntimeSession {
             reported_resource_errors: HashSet::new(),
             activated_groups: Vec::new(),
             mcp,
+            last_extension_fingerprint,
+            shutdown_called: false,
         };
         session.rebuild_agent()?;
         if initial_entries {
-            session.store.append(
-                &session.session_id,
-                EntryKind::ModelChange {
-                    model: session.resolved.model.clone(),
-                    provider: Some(session.resolved.provider.clone()),
-                },
-            )?;
             let definitions = session.toolkit.active_definitions();
-            record_prompt_snapshot(
+            append_initial_entries(
                 session.store.as_ref(),
                 &session.session_id,
-                &session.system_prompt.render(),
-                &session.system_prompt.sections,
+                &session.resolved,
+                &session.system_prompt,
                 &tool_names_from_definitions(&definitions),
             )?;
         }
@@ -410,12 +468,32 @@ impl RuntimeSession {
         self.config.thinking.as_deref()
     }
 
+    /// Effective thinking configuration sent on model requests.
+    pub fn thinking_config(&self) -> Option<&ThinkingConfig> {
+        self.resolved.params.thinking.as_ref()
+    }
+
     pub fn set_thinking_level(&mut self, level: &str) -> Result<(), LoomError> {
         let trimmed = level.trim();
         ThinkingConfig::from_level(trimmed)?;
-        self.config.thinking = Some(trimmed.to_string());
-        self.resolved.params.thinking = resolved_thinking(&self.config)?;
-        self.rebuild_agent()
+        let mut new_config = self.config.clone();
+        let mut new_resolved = self.resolved.clone();
+        new_config.thinking = Some(trimmed.to_string());
+        new_resolved.params.thinking = resolved_thinking(&new_config)?;
+        if let Some(validator) = &self.hook_config.model_config_validator {
+            validator.validate(&new_config, &self.catalog, &new_resolved)?;
+        }
+        let old_config = self.config.clone();
+        let old_resolved = self.resolved.clone();
+        self.config = new_config;
+        self.resolved = new_resolved;
+        if let Err(error) = self.rebuild_agent() {
+            self.config = old_config;
+            self.resolved = old_resolved;
+            self.refresh_extension_scope();
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn tools(&self) -> &[Arc<dyn Tool>] {
@@ -515,11 +593,21 @@ impl RuntimeSession {
             .unwrap_or_default()
     }
 
-    /// Cancel in-flight MCP work and close MCP connections. Idempotent and
-    /// called automatically when the session is dropped.
+    /// Cancel in-flight MCP work, close MCP connections, and run host shutdown
+    /// hooks. Idempotent and called automatically when the session is dropped.
     pub fn shutdown(&mut self) {
+        if self.shutdown_called {
+            return;
+        }
+        self.shutdown_called = true;
         if let Some(mcp) = &mut self.mcp {
             mcp.shutdown();
+        }
+        if let Some(hook) = &self.hook_config.background_input_hook {
+            hook.shutdown();
+        }
+        if let Some(hook) = &self.hook_config.shutdown_hook {
+            hook.shutdown();
         }
     }
 }
@@ -566,4 +654,28 @@ fn prepare_construction(
         permission_rules,
         catalog,
     ))
+}
+
+pub(crate) fn append_initial_entries(
+    store: &dyn SessionStore,
+    session_id: &str,
+    resolved: &ResolvedModel,
+    system_prompt: &SystemPrompt,
+    tools: &[String],
+) -> Result<(), LoomError> {
+    store.append(
+        session_id,
+        EntryKind::ModelChange {
+            model: resolved.model.clone(),
+            provider: Some(resolved.provider.clone()),
+        },
+    )?;
+    record_prompt_snapshot(
+        store,
+        session_id,
+        &system_prompt.render(),
+        &system_prompt.sections,
+        tools,
+    )?;
+    Ok(())
 }

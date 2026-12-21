@@ -450,18 +450,24 @@ pub struct CapturedRequest {
 
 pub struct RecordingFactory {
     snapshot: Mutex<Option<Arc<ExtensionSnapshot>>>,
+    preview: Mutex<Option<Arc<ExtensionSnapshot>>>,
     hosts: Mutex<Vec<Arc<RecordingHost>>>,
     captured: Mutex<Vec<CapturedRequest>>,
+    preview_requests: Mutex<Vec<CapturedRequest>>,
     create_calls: AtomicUsize,
+    preview_calls: AtomicUsize,
 }
 
 impl RecordingFactory {
     pub fn new(snapshot: Arc<ExtensionSnapshot>) -> Self {
         Self {
             snapshot: Mutex::new(Some(snapshot)),
+            preview: Mutex::new(None),
             hosts: Mutex::new(Vec::new()),
             captured: Mutex::new(Vec::new()),
+            preview_requests: Mutex::new(Vec::new()),
             create_calls: AtomicUsize::new(0),
+            preview_calls: AtomicUsize::new(0),
         }
     }
 
@@ -469,8 +475,17 @@ impl RecordingFactory {
         Self::new(empty_snapshot(1))
     }
 
+    pub fn with_preview(self, snapshot: Arc<ExtensionSnapshot>) -> Self {
+        *lock(&self.preview) = Some(snapshot);
+        self
+    }
+
     pub fn captured(&self) -> Vec<CapturedRequest> {
         lock(&self.captured).clone()
+    }
+
+    pub fn preview_requests(&self) -> Vec<CapturedRequest> {
+        lock(&self.preview_requests).clone()
     }
 
     pub fn hosts(&self) -> Vec<Arc<RecordingHost>> {
@@ -479,6 +494,34 @@ impl RecordingFactory {
 
     pub fn create_calls(&self) -> usize {
         self.create_calls.load(Ordering::SeqCst)
+    }
+
+    pub fn preview_calls(&self) -> usize {
+        self.preview_calls.load(Ordering::SeqCst)
+    }
+}
+
+fn capture_request(request: &ExtensionHostRequest) -> CapturedRequest {
+    CapturedRequest {
+        session_id: request.session_id.clone(),
+        scope: request.scope.clone(),
+        workspace: request.layout.workspace_root().to_path_buf(),
+        state_dir: request.layout.state_dir(),
+        config_dir: request.layout.config_dir().map(PathBuf::from),
+        extension_configs: request.extension_configs.clone(),
+        host_capabilities: request.host_capabilities.clone(),
+        package_dirs: request.package_dirs.clone(),
+        workspace_trusted: request.workspace_trusted,
+        has_model_catalog: request.model_catalog.is_some(),
+        has_entry_sink: request.entry_sink.is_some(),
+        has_ui_broker: request.ui_broker.is_some(),
+        has_ui_descriptor_sink: request.ui_descriptor_sink.is_some(),
+        has_input_sink: request.input_sink.is_some(),
+        has_model_job_sink: request.model_job_sink.is_some(),
+        has_nested_tool_executor: request.nested_tool_executor.is_some(),
+        has_session_control_sink: request.session_control_sink.is_some(),
+        bus_sink: request.bus_sink.clone(),
+        cache_sink: request.cache_sink.clone(),
     }
 }
 
@@ -496,28 +539,17 @@ impl ExtensionHostFactory for RecordingFactory {
             request.host_capabilities.clone(),
         ));
         lock(&self.hosts).push(host.clone());
-        lock(&self.captured).push(CapturedRequest {
-            session_id: request.session_id.clone(),
-            scope: request.scope.clone(),
-            workspace: request.layout.workspace_root().to_path_buf(),
-            state_dir: request.layout.state_dir(),
-            config_dir: request.layout.config_dir().map(PathBuf::from),
-            extension_configs: request.extension_configs.clone(),
-            host_capabilities: request.host_capabilities.clone(),
-            package_dirs: request.package_dirs.clone(),
-            workspace_trusted: request.workspace_trusted,
-            has_model_catalog: request.model_catalog.is_some(),
-            has_entry_sink: request.entry_sink.is_some(),
-            has_ui_broker: request.ui_broker.is_some(),
-            has_ui_descriptor_sink: request.ui_descriptor_sink.is_some(),
-            has_input_sink: request.input_sink.is_some(),
-            has_model_job_sink: request.model_job_sink.is_some(),
-            has_nested_tool_executor: request.nested_tool_executor.is_some(),
-            has_session_control_sink: request.session_control_sink.is_some(),
-            bus_sink: request.bus_sink.clone(),
-            cache_sink: request.cache_sink.clone(),
-        });
+        lock(&self.captured).push(capture_request(&request));
         Ok(host)
+    }
+
+    fn preview(&self, request: &ExtensionHostRequest) -> Result<Arc<ExtensionSnapshot>, LoomError> {
+        self.preview_calls.fetch_add(1, Ordering::SeqCst);
+        lock(&self.preview_requests).push(capture_request(request));
+        if let Some(snapshot) = lock(&self.preview).clone() {
+            return Ok(snapshot);
+        }
+        Ok(Arc::new(ExtensionSnapshot::empty(Generation::new(0))))
     }
 }
 

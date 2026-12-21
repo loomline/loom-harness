@@ -6,7 +6,7 @@
 //! and merges package/extension resources into the session. No script host or
 //! application extension layer is compiled in.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -42,12 +42,12 @@ pub(crate) struct LoadedSessionExtensions {
     pub(crate) resources: Arc<ResourceSet>,
 }
 
-fn model_catalog_json(catalog: &loom_providers::ModelCatalog) -> serde_json::Value {
+pub(crate) fn model_catalog_json(catalog: &loom_providers::ModelCatalog) -> serde_json::Value {
     let models: Vec<_> = catalog.iter().cloned().collect();
     serde_json::to_value(models).unwrap_or(serde_json::Value::Null)
 }
 
-fn host_capabilities(
+pub(crate) fn host_capabilities(
     resources: &ResourceSet,
     hooks: &super::RuntimeHooks,
     features: &[String],
@@ -61,7 +61,13 @@ fn host_capabilities(
                 .map(String::from),
         )
         .with_skills(resources.skills.iter().map(|skill| skill.name.clone()))
-        .with_tools(hooks.base_tools.iter().map(|tool| tool.name().to_string()))
+        .with_tools(
+            hooks
+                .base_tools
+                .iter()
+                .map(|tool| tool.name().to_string())
+                .chain(hooks.capability_tools.iter().cloned()),
+        )
         .with_features(
             features
                 .iter()
@@ -70,16 +76,37 @@ fn host_capabilities(
         )
 }
 
-fn discover_package_layer_for(
+/// Host-supplied extra package roots from runtime hooks and the active
+/// extension load policy, preserving discovery order without duplicates.
+pub(crate) fn extra_package_dirs(hooks: &super::RuntimeHooks) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let policy_dirs = hooks
+        .extension_load_policy
+        .as_ref()
+        .map(|policy| policy.package_dirs())
+        .unwrap_or_default();
+    for dir in hooks.package_dirs.iter().cloned().chain(policy_dirs) {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+pub(crate) fn discover_package_layer_for(
     layout: &WorkspaceLayout,
     config: &crate::config::RuntimeConfig,
     base: &ResourceSet,
     capabilities: HostCapabilities,
     validator: Option<Arc<dyn PackageValidator>>,
+    extra_dirs: Vec<PathBuf>,
 ) -> PackageLayer {
     let mut options = PackageLayerOptions::new(config.trust_project)
         .with_base_resources(base.clone())
         .with_host_capabilities(capabilities);
+    if !extra_dirs.is_empty() {
+        options = options.with_extra_package_dirs(extra_dirs);
+    }
     if let Some(validator) = validator {
         options = options.with_validator(validator);
     }
@@ -100,22 +127,33 @@ fn resource_discovery_context(
     })
 }
 
-fn merge_session_resources(
+pub(crate) fn merge_session_resources(
     workspace: &Path,
     config: &crate::config::RuntimeConfig,
     config_dir: Option<&Path>,
     extensions: Option<&SessionExtensions>,
     base: ResourceSet,
     layer: PackageLayer,
+    hooks: &super::RuntimeHooks,
 ) -> ResourceSet {
-    let Some(extensions) = extensions else {
+    let layer_empty = layer.resources.skills.is_empty()
+        && layer.resources.templates.is_empty()
+        && layer.resources.themes.is_empty()
+        && layer.resources.errors.is_empty();
+    let has_post_processing = !hooks.resource_filters.is_empty() || hooks.resource_policy.is_some();
+    if extensions.is_none() && layer_empty && !has_post_processing {
         return base;
-    };
+    }
     let mut options = ResourceMergeOptions::new(base).with_package_resources(layer.resources);
     if let Some(context) = resource_discovery_context(workspace, config, config_dir) {
         options = options.with_discovery_context(context);
     }
-    extensions.merge_resources(options)
+    options.filters = hooks.resource_filters.clone();
+    options.policy = hooks.resource_policy.clone();
+    match extensions {
+        Some(extensions) => extensions.merge_resources(options),
+        None => crate::extensions::merge_resources_blocking(None, options),
+    }
 }
 
 pub(crate) struct ExtensionLoadInputs<'a> {
@@ -178,11 +216,20 @@ pub(crate) fn load_session_extensions(
     inputs: ExtensionLoadInputs<'_>,
 ) -> Result<LoadedSessionExtensions, LoomError> {
     if inputs.services.extensions_disabled() || !inputs.config.extensions_host_enabled() {
+        let resources = merge_session_resources(
+            inputs.workspace,
+            inputs.config,
+            inputs.services.config_dir(),
+            None,
+            inputs.resources.as_ref().clone(),
+            PackageLayer::default(),
+            inputs.hooks,
+        );
         return Ok(LoadedSessionExtensions {
             extensions: None,
             host: None,
             provider: None,
-            resources: inputs.resources,
+            resources: Arc::new(resources),
         });
     }
 
@@ -237,19 +284,37 @@ pub(crate) fn load_session_extensions(
 
     let host_source = match host_source {
         HostSource::ProviderOnly(provider) => {
+            let resources = merge_session_resources(
+                inputs.workspace,
+                inputs.config,
+                inputs.services.config_dir(),
+                None,
+                inputs.resources.as_ref().clone(),
+                PackageLayer::default(),
+                inputs.hooks,
+            );
             return Ok(LoadedSessionExtensions {
                 extensions: None,
                 host: None,
                 provider: Some(provider),
-                resources: inputs.resources,
+                resources: Arc::new(resources),
             });
         }
         HostSource::None => {
+            let resources = merge_session_resources(
+                inputs.workspace,
+                inputs.config,
+                inputs.services.config_dir(),
+                None,
+                inputs.resources.as_ref().clone(),
+                PackageLayer::default(),
+                inputs.hooks,
+            );
             return Ok(LoadedSessionExtensions {
                 extensions: None,
                 host: None,
                 provider: None,
-                resources: inputs.resources,
+                resources: Arc::new(resources),
             });
         }
         other => other,
@@ -266,6 +331,7 @@ pub(crate) fn load_session_extensions(
         &inputs.resources,
         capabilities.clone(),
         inputs.services.package_validator(),
+        extra_package_dirs(inputs.hooks),
     );
     let (request, bus_sink) = build_host_request(&inputs, capabilities, layer.dirs.clone());
     let (extensions, host, provider) = match host_source {
@@ -303,6 +369,7 @@ pub(crate) fn load_session_extensions(
         Some(&extensions),
         inputs.resources.as_ref().clone(),
         layer,
+        inputs.hooks,
     );
     Ok(LoadedSessionExtensions {
         host,
@@ -563,9 +630,21 @@ impl RuntimeSession {
     }
 
     pub fn background_work_summary(&self) -> BackgroundWorkSummary {
+        let host = self
+            .hook_config
+            .background_input_hook
+            .as_ref()
+            .map(|hook| hook.summary())
+            .unwrap_or_default();
         BackgroundWorkSummary {
-            active: self.extension_runtime.active_job_count(),
-            queued: self.extension_runtime.queued_wake_count(),
+            active: self
+                .extension_runtime
+                .active_job_count()
+                .saturating_add(host.active),
+            queued: self
+                .extension_runtime
+                .queued_wake_count()
+                .saturating_add(host.queued),
         }
     }
 
@@ -604,6 +683,11 @@ impl RuntimeSession {
         self.extension_runtime.take_ui_descriptor_updates()
     }
 
+    /// Clear every UI descriptor and render descriptor owned by extensions.
+    pub fn clear_ui_descriptors(&self) {
+        self.extension_runtime.clear_ui_descriptors();
+    }
+
     pub fn take_extension_wake_inputs(&self) -> Vec<WakeInput> {
         self.extension_runtime
             .take_wake_inputs()
@@ -613,7 +697,11 @@ impl RuntimeSession {
     }
 
     pub fn take_wake_inputs(&self) -> Vec<WakeInput> {
-        self.take_extension_wake_inputs()
+        let mut inputs = self.take_extension_wake_inputs();
+        if let Some(hook) = &self.hook_config.background_input_hook {
+            inputs.extend(hook.take_wake_inputs());
+        }
+        inputs
     }
 
     pub fn nested_tool_records(&self) -> Vec<NestedToolCallRecord> {
@@ -631,6 +719,10 @@ impl RuntimeSession {
             max_output_tokens: u32::try_from(self.resolved.info.effective.max_output_tokens)
                 .ok()
                 .filter(|limit| *limit > 0),
+        }));
+        let background_hook = self.hook_config.background_input_hook.clone();
+        runtime.set_background_source(background_hook.map(|hook| {
+            Arc::new(move || hook.summary()) as Arc<dyn Fn() -> BackgroundWorkSummary + Send + Sync>
         }));
         runtime.set_snapshot(self.extension_host.as_ref().map(|host| host.snapshot()));
         let scope = self.main_scope();
@@ -920,88 +1012,4 @@ impl RuntimeSession {
         self.install_extension_event_emitter();
         self.sync_extension_runtime_context();
     }
-}
-
-impl RuntimeSession {
-    fn session_reload_inputs(&self) -> SessionReloadInputs {
-        let base = self.services.load_base_resources(self.config.trust_project);
-        let capabilities = self.session_host_capabilities(&base);
-        let layer = discover_package_layer_for(
-            self.services.layout(),
-            &self.config,
-            &base,
-            capabilities.clone(),
-            self.services.package_validator(),
-        );
-        SessionReloadInputs {
-            base,
-            layer,
-            capabilities,
-        }
-    }
-
-    pub(crate) fn session_host_capabilities(&self, resources: &ResourceSet) -> HostCapabilities {
-        host_capabilities(
-            resources,
-            &self.hook_config,
-            self.services.extension_features(),
-        )
-    }
-
-    fn merge_session_resources(&self, base: ResourceSet, layer: PackageLayer) -> ResourceSet {
-        merge_session_resources(
-            &self.workspace,
-            &self.config,
-            self.services.config_dir(),
-            self.extensions.as_ref(),
-            base,
-            layer,
-        )
-    }
-
-    /// Reload the active extension host (with updated package dirs and host
-    /// capabilities) and recompute merged resources when anything changed.
-    pub(crate) fn reload_extensions_internal(&mut self) -> Result<bool, LoomError> {
-        if self.extension_provider.is_none() && self.extensions.is_none() {
-            return Ok(false);
-        }
-        let previous_generation = self.extension_host.as_ref().map(|host| host.generation());
-        let inputs = self.session_reload_inputs();
-        let reloaded = if let Some(extensions) = &mut self.extensions {
-            extensions
-                .reload_with_package_dirs(inputs.layer.dirs.clone(), Some(inputs.capabilities))
-        } else if let Some(provider) = &self.extension_provider {
-            provider.reload()?
-        } else {
-            false
-        };
-        if !reloaded {
-            return Ok(false);
-        }
-        let next_generation = self.extension_host.as_ref().map(|host| host.generation());
-        if next_generation != previous_generation {
-            self.extension_runtime.cancel_all_jobs();
-            match next_generation {
-                Some(generation) => {
-                    self.extension_runtime
-                        .clear_stale_ui_descriptors(generation.into());
-                }
-                None => self.extension_runtime.clear_ui_descriptors(),
-            }
-        }
-        let previous = Arc::clone(&self.resources);
-        let merged = self.merge_session_resources(inputs.base, inputs.layer);
-        self.resources = Arc::new(merged);
-        if let Err(error) = self.rebuild_agent() {
-            self.resources = previous;
-            return Err(error);
-        }
-        Ok(true)
-    }
-}
-
-struct SessionReloadInputs {
-    base: ResourceSet,
-    layer: PackageLayer,
-    capabilities: HostCapabilities,
 }

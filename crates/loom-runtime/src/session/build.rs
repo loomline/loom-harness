@@ -29,6 +29,7 @@ use super::RuntimeSession;
 use super::compaction::RuntimeCompactionHandler;
 use super::extension::SessionExtensionProvider;
 use super::hooks::{PlanState, PromptContext, RuntimeHooks};
+use super::seams::RebuildView;
 
 #[derive(Clone, Default)]
 pub(crate) struct PromptCapture {
@@ -324,14 +325,14 @@ impl RuntimeSession {
     pub(crate) fn rebuild_agent(&mut self) -> Result<(), LoomError> {
         self.refresh_extension_scope();
         // Hosts may activate groups directly on the shared toolkit between
-        // rebuilds; carry those activations into the rebuilt toolkit.
-        let mut active_groups = std::mem::take(&mut self.activated_groups);
+        // rebuilds; carry those activations into the candidate toolkit without
+        // mutating session state until rebuild hooks accept the commit.
+        let mut active_groups = self.activated_groups.clone();
         for group in self.toolkit.active_groups() {
             if !active_groups.contains(&group) {
                 active_groups.push(group);
             }
         }
-        self.activated_groups = active_groups;
         let extension_provider = self.extension_provider.clone();
         let extension_tools = extension_provider
             .as_ref()
@@ -350,7 +351,6 @@ impl RuntimeSession {
         for hook in extension_hooks.hooks() {
             merged_hooks.add(Arc::clone(hook));
         }
-        self.services.set_header_hooks(&merged_hooks);
 
         let tool_policy = HostToolPolicy {
             inner: self.hook_config.tool_policy.as_ref(),
@@ -401,8 +401,8 @@ impl RuntimeSession {
             })
             .collect();
         let toolkit =
-            crate::tools::toolkit_with_tool_search_with_origins(tools_with_origins, groups);
-        for group in &self.activated_groups {
+            crate::tools::toolkit_with_tool_search_with_origins(tools_with_origins.clone(), groups);
+        for group in &active_groups {
             let _ = toolkit.activate_group(group);
         }
         let definitions = toolkit.active_definitions();
@@ -473,6 +473,34 @@ impl RuntimeSession {
         }
         let agent = builder.build();
 
+        let candidate_view = RebuildView {
+            workspace: &self.workspace,
+            config: &self.config,
+            resolved: &self.resolved,
+            catalog: &self.catalog,
+            permission_mode: &self.permission_mode,
+            permission_rules: &self.permission_rules,
+            resources: &self.resources,
+            tools: &tools,
+            tool_origins: &tool_origins,
+            tools_with_origins: &tools_with_origins,
+            hooks: &merged_hooks,
+            middlewares: &middlewares,
+            system_prompt: &system_prompt,
+            plan_active,
+            extension_provider: self.extension_provider.as_ref(),
+            extension_host: self.extension_host.as_ref(),
+        };
+        for hook in &self.hook_config.rebuild_hooks {
+            if let Err(error) = hook.before_commit(&candidate_view) {
+                // Restore the stored extension scope if the refresh above saw
+                // candidate fields that were rejected before commit.
+                self.refresh_extension_scope();
+                return Err(error);
+            }
+        }
+
+        self.services.set_header_hooks(&merged_hooks);
         self.activated_groups = toolkit.active_groups();
         self.tools = tools;
         self.tool_origins = tool_origins;
@@ -482,6 +510,27 @@ impl RuntimeSession {
         self.middlewares = middlewares;
         self.agent = agent;
         self.sync_after_rebuild();
+        let committed_view = RebuildView {
+            workspace: &self.workspace,
+            config: &self.config,
+            resolved: &self.resolved,
+            catalog: &self.catalog,
+            permission_mode: &self.permission_mode,
+            permission_rules: &self.permission_rules,
+            resources: &self.resources,
+            tools: &self.tools,
+            tool_origins: &self.tool_origins,
+            tools_with_origins: &tools_with_origins,
+            hooks: &self.hooks,
+            middlewares: &self.middlewares,
+            system_prompt: &self.system_prompt,
+            plan_active,
+            extension_provider: self.extension_provider.as_ref(),
+            extension_host: self.extension_host.as_ref(),
+        };
+        for hook in &self.hook_config.rebuild_hooks {
+            hook.after_commit(&committed_view);
+        }
         Ok(())
     }
 }

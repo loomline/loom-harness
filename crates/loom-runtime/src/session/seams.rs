@@ -1,0 +1,150 @@
+//! Generic host seams wired into runtime session lifecycle paths.
+//!
+//! These traits keep application-specific background work, model validation,
+//! extension preview policy, rebuild coordination, and shutdown cleanup in the
+//! host while the runtime owns when each seam runs and how failures roll back.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use loom_app_server::WakeInput;
+use loom_core::{
+    AgentInput, HookRegistry, LoomError, Message, Middleware, SystemPrompt, Tool, ToolOrigin,
+};
+use loom_ext::{BackgroundWorkSummary, ExtensionRuntimeHost, ExtensionSnapshot};
+use loom_policy::PermissionRule;
+use loom_providers::ModelCatalog;
+use loom_resources::ResourceSet;
+
+use crate::catalog::ResolvedModel;
+use crate::config::RuntimeConfig;
+
+use super::extension::SessionExtensionProvider;
+
+/// Host-owned background input state (for example subagent notifications)
+/// coordinated with runtime turns, steering, wake inputs, and shutdown.
+pub trait BackgroundInputHook: Send + Sync {
+    /// Called at the start of a user turn, before the user message is
+    /// processed. Hosts clear pending background wake inputs here.
+    fn before_user_turn(&self) {}
+
+    /// Called at the start of a wake turn whose input is not matched by the
+    /// extension runtime's queued wake entries.
+    fn before_wake_turn(&self, _input: &AgentInput) {}
+
+    /// Called when a steered user message is actually delivered by the agent.
+    fn on_steered(&self, _message: &Message) {}
+
+    /// Current host-owned active and queued background counts.
+    fn summary(&self) -> BackgroundWorkSummary {
+        BackgroundWorkSummary::default()
+    }
+
+    /// Drain host-owned wake inputs for the next wake turns.
+    fn take_wake_inputs(&self) -> Vec<WakeInput> {
+        Vec::new()
+    }
+
+    /// Release host background resources during session shutdown.
+    fn shutdown(&self) {}
+}
+
+/// Validates candidate model/config state before the runtime commits a
+/// construction, model switch, or extension reload.
+pub trait ModelConfigValidator: Send + Sync {
+    fn validate(
+        &self,
+        config: &RuntimeConfig,
+        catalog: &ModelCatalog,
+        resolved: &ResolvedModel,
+    ) -> Result<(), LoomError>;
+}
+
+/// Host policy for extension package roots, source-change fingerprinting,
+/// throwaway preview validation, and post-reload provider selection.
+pub trait ExtensionLoadPolicy: Send + Sync {
+    /// Additional package roots (for example a host-managed bundled package)
+    /// merged with [`RuntimeHooks::package_dirs`](super::RuntimeHooks::package_dirs).
+    fn package_dirs(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
+    /// Fingerprint of extension sources. A changed fingerprint asks the runtime
+    /// to validate a preview snapshot before swapping the live host.
+    fn source_fingerprint(&self) -> Option<u64> {
+        None
+    }
+
+    /// Validate a throwaway extension snapshot before the live host reloads.
+    fn validate_preview(&self, _snapshot: &ExtensionSnapshot) -> Result<(), LoomError> {
+        Ok(())
+    }
+
+    /// Called after a live extension reload succeeded. Returning `true` asks
+    /// the runtime to reselect the model provider unless a provider override is
+    /// installed.
+    fn on_reloaded(
+        &self,
+        _host: Option<&Arc<dyn ExtensionRuntimeHost>>,
+    ) -> Result<bool, LoomError> {
+        Ok(false)
+    }
+}
+
+/// Candidate agent state visible to rebuild hooks before and after commit.
+pub struct RebuildView<'a> {
+    pub workspace: &'a std::path::Path,
+    pub config: &'a RuntimeConfig,
+    pub resolved: &'a ResolvedModel,
+    pub catalog: &'a ModelCatalog,
+    pub permission_mode: &'a loom_core::PermissionMode,
+    pub permission_rules: &'a [PermissionRule],
+    pub resources: &'a ResourceSet,
+    pub tools: &'a [Arc<dyn Tool>],
+    pub tool_origins: &'a HashMap<String, ToolOrigin>,
+    pub tools_with_origins: &'a [(Arc<dyn Tool>, ToolOrigin)],
+    pub hooks: &'a HookRegistry,
+    pub middlewares: &'a [Arc<dyn Middleware>],
+    pub system_prompt: &'a SystemPrompt,
+    pub plan_active: bool,
+    pub extension_provider: Option<&'a Arc<dyn SessionExtensionProvider>>,
+    pub extension_host: Option<&'a Arc<dyn ExtensionRuntimeHost>>,
+}
+
+/// Host callbacks around every runtime agent rebuild.
+pub trait RebuildHook: Send + Sync {
+    /// Runs with candidate state before the runtime commits fields or side
+    /// effects. Returning an error rejects the rebuild and leaves the previous
+    /// agent state untouched.
+    fn before_commit(&self, _view: &RebuildView<'_>) -> Result<(), LoomError> {
+        Ok(())
+    }
+
+    /// Runs after the rebuilt agent, hooks, and runtime scope are committed.
+    fn after_commit(&self, _view: &RebuildView<'_>) {}
+}
+
+/// Host cleanup invoked once from [`RuntimeSession::shutdown`](super::RuntimeSession::shutdown)
+/// and on drop.
+pub trait ShutdownHook: Send + Sync {
+    fn shutdown(&self);
+}
+
+/// Adapter turning a closure into a [`ShutdownHook`].
+pub struct ShutdownHookFn<F>(pub F);
+
+impl<F> ShutdownHookFn<F> {
+    pub fn new(hook: F) -> Self {
+        Self(hook)
+    }
+}
+
+impl<F> ShutdownHook for ShutdownHookFn<F>
+where
+    F: Fn() + Send + Sync,
+{
+    fn shutdown(&self) {
+        (self.0)();
+    }
+}

@@ -15,8 +15,9 @@ use loom_session::{
 };
 
 use super::RuntimeSession;
-use super::build::tool_names_from_definitions;
+use super::build::{select_provider, tool_names_from_definitions};
 use super::compaction::latest_relevant_usage;
+use super::selection;
 
 /// Handle for queueing steering input into the running turn's agent.
 #[derive(Clone)]
@@ -62,6 +63,67 @@ impl RuntimeSession {
         self.hook_config.compaction_handler.is_some() || self.hook_config.session_compaction
     }
 
+    async fn apply_runtime_model_selection(&mut self) -> Result<(), LoomError> {
+        let mut candidate_config = self.config.clone();
+        let mut candidate_resolved = self.resolved.clone();
+        let api_key_store = self.services.api_key_store();
+        let env = |key: &str| {
+            if key.is_empty() {
+                None
+            } else {
+                api_key_store.get(key)
+            }
+        };
+        let changed = selection::apply_selection_hooks_async(
+            &self.hooks,
+            &self.catalog,
+            &mut candidate_config,
+            &mut candidate_resolved,
+            Some(self.extension_runtime.last_trigger()),
+            self.hook_config
+                .env_keys
+                .as_ref()
+                .map(|keys| keys.base_url.as_str()),
+            &env,
+        )
+        .await?;
+        if !changed {
+            return Ok(());
+        }
+        if let Some(validator) = &self.hook_config.model_config_validator {
+            validator.validate(&candidate_config, &self.catalog, &candidate_resolved)?;
+        }
+        let target_changed = candidate_resolved.provider != self.resolved.provider
+            || candidate_resolved.model != self.resolved.model;
+        let candidate_provider = if target_changed && self.provider_override.is_none() {
+            Some(select_provider(
+                &self.services,
+                &candidate_config,
+                &candidate_resolved,
+                self.extension_provider.as_ref(),
+                &self.hook_config,
+            )?)
+        } else {
+            None
+        };
+        let previous_config = std::mem::replace(&mut self.config, candidate_config);
+        let previous_resolved = std::mem::replace(&mut self.resolved, candidate_resolved);
+        let previous_provider = match candidate_provider {
+            Some(provider) => Some(std::mem::replace(&mut self.provider, provider)),
+            None => None,
+        };
+        if let Err(error) = self.rebuild_agent() {
+            self.config = previous_config;
+            self.resolved = previous_resolved;
+            if let Some(provider) = previous_provider {
+                self.provider = provider;
+            }
+            self.refresh_extension_scope();
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Drive one user turn, forwarding every event to `on_event` and to the
     /// configured session event sink. Messages, tool results, tool errors,
     /// usage, and the prompt snapshot are persisted to the session store.
@@ -72,6 +134,9 @@ impl RuntimeSession {
         on_event: &mut F,
     ) -> Result<AgentEndReason, LoomError> {
         let input: AgentInput = input.into();
+        if let Some(hook) = &self.hook_config.background_input_hook {
+            hook.before_user_turn();
+        }
         self.extension_runtime.note_user_prompt();
         self.extension_runtime.set_last_trigger("user");
         self.extension_runtime
@@ -98,16 +163,19 @@ impl RuntimeSession {
         cancel: CancellationToken,
         on_event: &mut F,
     ) -> Result<AgentEndReason, LoomError> {
-        let trigger = self
-            .extension_runtime
-            .match_wake_trigger(&input)
-            .unwrap_or_else(|| {
-                if loom_session::is_subagent_notification_message(&input.to_user_message()) {
-                    "subagent".to_string()
-                } else {
-                    "background".to_string()
-                }
-            });
+        let extension_trigger = self.extension_runtime.match_wake_trigger(&input);
+        if extension_trigger.is_none()
+            && let Some(hook) = &self.hook_config.background_input_hook
+        {
+            hook.before_wake_turn(&input);
+        }
+        let trigger = extension_trigger.unwrap_or_else(|| {
+            if loom_session::is_subagent_notification_message(&input.to_user_message()) {
+                "subagent".to_string()
+            } else {
+                "background".to_string()
+            }
+        });
         self.extension_runtime.set_last_trigger(trigger);
         self.extension_runtime
             .set_root_scope(Some(self.main_scope()));
@@ -132,6 +200,7 @@ impl RuntimeSession {
         on_event: &mut F,
     ) -> Result<AgentEndReason, LoomError> {
         let mut turn_guard = self.extension_runtime.begin_turn_guard(cancel.clone());
+        self.apply_runtime_model_selection().await?;
         self.refresh_extension_scope();
         let mcp_changed = match &mut self.mcp {
             Some(manager) => manager.ensure_ready_with_cancel(&cancel).await,
@@ -263,16 +332,20 @@ impl RuntimeSession {
                             };
                             let extension_steered =
                                 self.extension_runtime.consume_steered_message(message);
-                            if delivered
-                                && !loom_session::is_subagent_notification_message(message)
-                                && !extension_steered
-                            {
-                                store.append(
-                                    &session_id,
-                                    EntryKind::Message {
-                                        message: message.clone(),
-                                    },
-                                )?;
+                            if delivered {
+                                if let Some(hook) = &self.hook_config.background_input_hook {
+                                    hook.on_steered(message);
+                                }
+                                if !loom_session::is_subagent_notification_message(message)
+                                    && !extension_steered
+                                {
+                                    store.append(
+                                        &session_id,
+                                        EntryKind::Message {
+                                            message: message.clone(),
+                                        },
+                                    )?;
+                                }
                             }
                             self.extension_runtime
                                 .clear_local_user_pending_if_drained(&pending);
