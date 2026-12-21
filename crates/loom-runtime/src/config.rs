@@ -16,6 +16,9 @@ use loom_providers::{Modality, ModelCapabilities, ModelInfo, ModelPricing};
 use loom_session::CompactionConfig;
 use loom_subagent::{RolloutBudgetConfig, SubagentDefinition, SubagentLimits};
 
+pub mod loader;
+pub use loader::{load_config_file, load_config_layers, load_layered_toml};
+
 /// Fallback context window for models absent from the catalog and config.
 pub const FALLBACK_CONTEXT_WINDOW: usize = 128_000;
 /// Fallback output budget for models absent from the catalog and config.

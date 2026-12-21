@@ -214,15 +214,13 @@ impl Config {
     /// Testable variant with explicit paths (None = skip that layer; files may
     /// not exist).
     pub fn load_paths(project: Option<&Path>, user: Option<&Path>) -> Result<Config, LoomError> {
-        let mut config = match user {
-            Some(path) => Self::load_file(path)?.unwrap_or_default(),
-            None => Config::default(),
-        };
-        if let Some(path) = project
-            && let Some(project_config) = Self::load_file(path)?
-        {
-            config = config.merged_with(&project_config);
-        }
+        let config = loom_runtime::load_layered_toml(
+            user,
+            project,
+            Config::default,
+            |base| base.trust_project,
+            |base, project, _| base.merged_with(&project),
+        )?;
         loom_runtime::validate_providers(&config.runtime_config())?;
         subagent::validate_loaded_config(&config)?;
         crate::builtin_policy::validate_builtin_policy(&config)?;
@@ -233,23 +231,7 @@ impl Config {
 
     /// Load a single file; Ok(None) if it does not exist.
     pub fn load_file(path: &Path) -> Result<Option<Config>, LoomError> {
-        let contents = match std::fs::read_to_string(path) {
-            Ok(contents) => contents,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(LoomError::config(format!(
-                    "failed to read config file `{}`: {error}",
-                    path.display()
-                )));
-            }
-        };
-        let config = toml::from_str::<Config>(&contents).map_err(|error| {
-            LoomError::config(format!(
-                "failed to parse config file `{}`: {error}",
-                path.display()
-            ))
-        })?;
-        Ok(Some(config))
+        loom_runtime::load_config_file(path)
     }
 
     pub(crate) fn runtime_config(&self) -> RuntimeConfig {
