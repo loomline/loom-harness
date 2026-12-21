@@ -156,15 +156,73 @@ fn json_file_token_store_reports_malformed_documents_fail_closed() {
     let path = dir.path().join("mcp-auth.json");
     std::fs::write(&path, "not json").unwrap();
     let store = JsonFileOAuthTokenStore::new(&path);
+    let error = store.load_checked("server").unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Config, "{error:?}");
+    let error = store
+        .load_for_endpoint_checked("server", "https://a.example/mcp")
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Config, "{error:?}");
     assert!(store.load("server").is_none());
     let error = store.save("server", &token("access")).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Config, "{error:?}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
 
     std::fs::write(&path, json!({"server": {"unexpected": true}}).to_string()).unwrap();
+    let error = store.load_checked("server").unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Config, "{error:?}");
+    let error = store.clear("server").unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Config, "{error:?}");
     assert!(store.load("server").is_none());
     let error = store.save("server", &token("access")).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Config, "{error:?}");
+}
+
+#[test]
+fn json_file_token_store_treats_only_missing_files_as_no_token() {
+    let dir = tempdir().unwrap();
+    let missing = dir.path().join("absent").join("mcp-auth.json");
+    let store = JsonFileOAuthTokenStore::new(&missing);
+    assert_eq!(store.load_checked("server").unwrap(), None);
+    assert_eq!(
+        store
+            .load_for_endpoint_checked("server", "https://a.example/mcp")
+            .unwrap(),
+        None
+    );
+
+    // A path that exists but cannot be read as a credential file is an error,
+    // not "no token": using a directory deterministically fails every read.
+    let unreadable = dir.path().join("auth-dir");
+    std::fs::create_dir(&unreadable).unwrap();
+    let store = JsonFileOAuthTokenStore::new(&unreadable);
+    let error = store.load_checked("server").unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Config, "{error:?}");
+    let error = store
+        .load_for_endpoint_checked("server", "https://a.example/mcp")
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Config, "{error:?}");
+    let error = store.save("server", &token("access")).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Config, "{error:?}");
+    let error = store.clear("server").unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Config, "{error:?}");
+}
+
+#[tokio::test]
+async fn http_transport_fails_closed_when_token_file_is_corrupt() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("mcp-auth.json");
+    std::fs::write(&path, "not json").unwrap();
+    let store = Arc::new(JsonFileOAuthTokenStore::new(&path));
+    let error = match McpClient::connect_http(
+        HttpConfig::new("https://mcp.invalid/mcp").with_oauth(store, "demo"),
+    )
+    .await
+    {
+        Ok(_) => panic!("corrupt token file must fail the HTTP connect"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind, ErrorKind::Config, "{error:?}");
+    assert!(error.message.contains("mcp-auth.json"), "{error:?}");
 }
 
 struct OAuthHandler {

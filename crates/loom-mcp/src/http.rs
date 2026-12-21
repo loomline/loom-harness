@@ -40,6 +40,13 @@ pub struct OAuthToken {
 pub trait OAuthTokenStore: Send + Sync {
     fn load(&self, server: &str) -> Option<OAuthToken>;
 
+    /// Fallible variant of [`Self::load`]. Stores backed by files override this
+    /// so corrupt or unreadable state surfaces as an error instead of looking
+    /// like a missing token and triggering silent re-authentication.
+    fn load_checked(&self, server: &str) -> Result<Option<OAuthToken>, LoomError> {
+        Ok(self.load(server))
+    }
+
     fn save(&self, server: &str, token: &OAuthToken) -> Result<(), LoomError>;
 
     fn clear(&self, _server: &str) -> Result<(), LoomError> {
@@ -50,6 +57,16 @@ pub trait OAuthTokenStore: Send + Sync {
     /// Stores that do not bind tokens to an endpoint delegate to [`Self::load`].
     fn load_for_endpoint(&self, server: &str, _endpoint: &str) -> Option<OAuthToken> {
         self.load(server)
+    }
+
+    /// Fallible variant of [`Self::load_for_endpoint`]. Overridden by stores
+    /// that can report corrupt or unreadable backing state.
+    fn load_for_endpoint_checked(
+        &self,
+        server: &str,
+        endpoint: &str,
+    ) -> Result<Option<OAuthToken>, LoomError> {
+        Ok(self.load_for_endpoint(server, endpoint))
     }
 
     /// Persist a token bound to `endpoint`. Stores that do not bind tokens to
@@ -71,13 +88,18 @@ pub struct OAuthConfig {
 }
 
 impl OAuthConfig {
-    fn authorization_header(&self, endpoint: &str) -> Option<String> {
-        let token = self.store.load_for_endpoint(&self.server, endpoint)?;
+    fn authorization_header(&self, endpoint: &str) -> Result<Option<String>, LoomError> {
+        let Some(token) = self
+            .store
+            .load_for_endpoint_checked(&self.server, endpoint)?
+        else {
+            return Ok(None);
+        };
         let scheme = match token.token_type.as_deref().map(str::trim) {
             Some(kind) if kind.eq_ignore_ascii_case("bearer") => kind,
             _ => "Bearer",
         };
-        Some(format!("{scheme} {}", token.access_token))
+        Ok(Some(format!("{scheme} {}", token.access_token)))
     }
 }
 
@@ -481,10 +503,8 @@ impl HttpTransport {
                 .map_err(|e| config_error(format!("invalid mcp session id header value: {e}")))?;
             set_header(&mut headers, HeaderName::from_static(SESSION_HEADER), value);
         }
-        if let Some(authorization) = self
-            .oauth
-            .as_ref()
-            .and_then(|oauth| oauth.authorization_header(&self.endpoint))
+        if let Some(oauth) = self.oauth.as_ref()
+            && let Some(authorization) = oauth.authorization_header(&self.endpoint)?
         {
             let value = HeaderValue::from_str(&authorization)
                 .map_err(|e| config_error(format!("invalid mcp OAuth token header value: {e}")))?;

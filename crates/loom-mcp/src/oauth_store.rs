@@ -241,11 +241,15 @@ impl JsonFileOAuthTokenStore {
 
 impl OAuthTokenStore for JsonFileOAuthTokenStore {
     fn load(&self, server: &str) -> Option<OAuthToken> {
+        self.load_checked(server).ok().flatten()
+    }
+
+    fn load_checked(&self, server: &str) -> Result<Option<OAuthToken>, LoomError> {
         let _guard = self.lock();
-        self.read_tokens()
-            .ok()?
+        Ok(self
+            .read_tokens()?
             .remove(server)
-            .map(StoredToken::into_token)
+            .map(StoredToken::into_token))
     }
 
     fn save(&self, server: &str, token: &OAuthToken) -> Result<(), LoomError> {
@@ -268,12 +272,24 @@ impl OAuthTokenStore for JsonFileOAuthTokenStore {
     }
 
     fn load_for_endpoint(&self, server: &str, endpoint: &str) -> Option<OAuthToken> {
+        self.load_for_endpoint_checked(server, endpoint)
+            .ok()
+            .flatten()
+    }
+
+    fn load_for_endpoint_checked(
+        &self,
+        server: &str,
+        endpoint: &str,
+    ) -> Result<Option<OAuthToken>, LoomError> {
         let _guard = self.lock();
-        let stored = self.read_tokens().ok()?.remove(server)?;
+        let Some(stored) = self.read_tokens()?.remove(server) else {
+            return Ok(None);
+        };
         if stored.endpoint.as_deref() != Some(endpoint) {
-            return None;
+            return Ok(None);
         }
-        Some(stored.into_token())
+        Ok(Some(stored.into_token()))
     }
 
     fn save_for_endpoint(

@@ -11,6 +11,7 @@
 //! values, mapping text content to text blocks and base64 blobs to media.
 
 pub mod client;
+pub mod config;
 pub mod http;
 pub mod naming;
 pub mod oauth_store;
@@ -20,6 +21,10 @@ pub mod transport;
 pub mod types;
 
 pub use client::McpClient;
+pub use config::{
+    McpServerConfig, McpSettings, load_mcp_config, load_mcp_file, validate_server_config,
+    validate_server_names,
+};
 pub use http::{
     HttpConfig, HttpTransport, OAuthConfig, OAuthToken, OAuthTokenStore, ReconnectConfig,
 };
