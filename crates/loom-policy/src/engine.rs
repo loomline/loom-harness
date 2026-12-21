@@ -84,7 +84,8 @@ impl PermissionRule {
             }
         }
         if let Some(pattern) = &self.path {
-            let Some(path) = request.arguments.get("path").and_then(|v| v.as_str()) else {
+            let path_key = request.annotations.path_arg.as_deref().unwrap_or("path");
+            let Some(path) = request.arguments.get(path_key).and_then(|v| v.as_str()) else {
                 return false;
             };
             let path = normalize_path(path);

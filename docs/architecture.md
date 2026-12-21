@@ -209,7 +209,7 @@ frontends.
   default; `execution_mode` defaults to `parallel`. `is_read_only` defaults
   false and `is_concurrency_safe` defaults true. `tool_search` is sequential.
   `ToolAnnotations` (`read_only_hint`, `destructive_hint`, `idempotent_hint`,
-  `open_world_hint`, `file_edit_hint`, `shell_command_arg`) are advisory hints
+  `open_world_hint`, `file_edit_hint`, `shell_command_arg`, `path_arg`) are advisory hints
   for hosts, policy, and UI; providers never see them and enforcement remains
   in the permission layer. `ToolSpec`/`Tool` carry annotations, and preflight
   copies the resolved tool's annotations into `PermissionRequest`.
@@ -1205,7 +1205,7 @@ frontends.
   `ToolExposure`/`ToolAnnotations`/namespace/default_active metadata stays out
   of `ToolDefinition`; `ToolAnnotations` fields (`read_only_hint`,
   `destructive_hint`, `idempotent_hint`, `open_world_hint`, `file_edit_hint`,
-  `shell_command_arg`) travel from `ToolSpec`/`Tool` into `PermissionRequest`,
+  `shell_command_arg`, `path_arg`) travel from `ToolSpec`/`Tool` into `PermissionRequest`,
   approval interactions, permission rules, accept-edits/read-only fallbacks,
   dangerous-command extraction, and coding-agent plan/always-allow decisions as
   advisory hints enforced by the permission layer (providers never see them).
@@ -1340,10 +1340,11 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   or a broker returning `Ask` denies the call; coding-agent default
   `permission_mode` is `bypass` when omitted. Policy evaluation is
   annotation-driven: command rules and dangerous-command checks use
-  `shell_command_arg` (fallback `"command"`), accept-edits auto-allows only
-  `file_edit_hint`, read-only fallback/plan overlay honor `read_only_hint`, and
-  always-allow scopes command/path globs from annotations (path only for
-  `file_edit_hint` with a `path` argument, otherwise tool-name-only) instead of
+  `shell_command_arg` (fallback `"command"`), path rules use `path_arg`
+  (fallback `"path"`), accept-edits auto-allows only `file_edit_hint`,
+  read-only fallback/plan overlay honor `read_only_hint`, and always-allow
+  scopes command/path globs from annotations (path only for `file_edit_hint`
+  with the annotated path argument, otherwise tool-name-only) instead of
   hardcoded tool names. The dangerous-command heuristic
   is advisory only, not a security boundary, and escalates allow/read-only
   rules to Ask/Deny (explicit deny wins; bypass skips it). `trust_project`,

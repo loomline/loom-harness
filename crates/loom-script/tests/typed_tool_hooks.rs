@@ -74,6 +74,7 @@ fn payload(args: Value) -> ToolCallPayload {
             open_world_hint: true,
             file_edit_hint: true,
             shell_command_arg: Some("cmd".to_string()),
+            path_arg: None,
         },
     };
     ToolCallPayload::from_context(&call, spec, Some(ToolOrigin::Builtin))
@@ -156,6 +157,7 @@ async fn typed_before_hook_receives_metadata_and_applies_rewrites() {
             "open_world_hint": true,
             "file_edit_hint": true,
             "shell_command_arg": "cmd",
+            "path_arg": null,
         })
     );
     assert_eq!(recorded["spec"]["name"], json!("demo_tool"));
@@ -291,6 +293,7 @@ async fn typed_after_hook_receives_metadata_and_replaces_results() {
             "open_world_hint": true,
             "file_edit_hint": true,
             "shell_command_arg": "cmd",
+            "path_arg": null,
         })
     );
     assert_eq!(recorded["spec_name"], json!("demo_tool"));

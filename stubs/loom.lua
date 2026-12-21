@@ -20,6 +20,7 @@
 ---@field open_world_hint? boolean
 ---@field file_edit_hint? boolean
 ---@field shell_command_arg? string
+---@field path_arg? string
 
 ---@class LoomToolSpec
 ---@field name string

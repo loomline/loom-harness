@@ -35,7 +35,7 @@ exact field shapes.
 
 | Function | Capability | Purpose |
 | --- | --- | --- |
-| `register_tool(spec)` | `tool:register` | Register a tool (`name`, `description`, `schema`/`parameters`, `execute(args, ctx)`); metadata fields: `execution_mode` (`parallel` default, mutating tools must declare `sequential`), `timeout_ms`, `read_only`, `scope` (`all`/`main`), `exposure` (`direct`/`deferred`/`hidden`/`model_only`), `namespace`, `default_active`, `annotations` (`read_only_hint`, `destructive_hint`, `idempotent_hint`, `open_world_hint`, `file_edit_hint`, `shell_command_arg`) |
+| `register_tool(spec)` | `tool:register` | Register a tool (`name`, `description`, `schema`/`parameters`, `execute(args, ctx)`); metadata fields: `execution_mode` (`parallel` default, mutating tools must declare `sequential`), `timeout_ms`, `read_only`, `scope` (`all`/`main`), `exposure` (`direct`/`deferred`/`hidden`/`model_only`), `namespace`, `default_active`, `annotations` (`read_only_hint`, `destructive_hint`, `idempotent_hint`, `open_world_hint`, `file_edit_hint`, `shell_command_arg`, `path_arg`) |
 | `register_command(spec)` | `command:register` | Slash-style command (`name` without `/`, `execute(args, ctx)`) |
 | `register_provider(spec)` | `provider:register` | Provider (`name`, `stream(request, emit)`); `emit` streams events immediately, array returns are accepted when `emit` was not called |
 | `register_middleware(spec)` | `middleware:register` | Interception callbacks for `model_call`, `tool_call`, `compaction`, `system_prompt` (at least one); return `nil` to pass through or a replacement table |

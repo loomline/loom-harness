@@ -29,6 +29,7 @@ pub(super) fn annotations_json(annotations: &ToolAnnotations) -> JsonValue {
         "open_world_hint": annotations.open_world_hint,
         "file_edit_hint": annotations.file_edit_hint,
         "shell_command_arg": annotations.shell_command_arg,
+        "path_arg": annotations.path_arg,
     })
 }
 

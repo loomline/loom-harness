@@ -69,6 +69,7 @@ fn descriptor(
             open_world_hint: false,
             file_edit_hint: false,
             shell_command_arg: None,
+            path_arg: None,
         },
     }
 }
@@ -218,6 +219,7 @@ loom.register_tool{
             "open_world_hint": false,
             "file_edit_hint": false,
             "shell_command_arg": null,
+            "path_arg": null,
         })
     );
     let hidden = &descriptors[2];

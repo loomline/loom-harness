@@ -692,7 +692,7 @@ or for user input:
 
 `ToolApproval` optionally carries `annotations` (`ToolAnnotations` hints:
 `read_only_hint`, `destructive_hint`, `idempotent_hint`, `open_world_hint`,
-`file_edit_hint`, `shell_command_arg`); it is omitted when default and is
+`file_edit_hint`, `shell_command_arg`, `path_arg`); it is omitted when default and is
 propagated from the permission request by brokers so clients and remembered
 approvals can scope by command or file-edit hints. `UserInput` has no
 `call_id`/`tool_name`/`arguments`/`annotations` fields. `options` is

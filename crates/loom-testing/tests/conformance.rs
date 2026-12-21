@@ -599,6 +599,7 @@ fn protocol_capability_negotiation_and_type_roundtrips() {
             steering: vec!["steer".to_string(), "queue".to_string()],
             compaction_events: true,
             retry_events: true,
+            approval_recorder: false,
             methods: methods::ALL
                 .iter()
                 .map(|method| method.to_string())

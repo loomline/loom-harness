@@ -67,6 +67,10 @@ pub struct ToolAnnotations {
     /// Argument key carrying the shell command string, when the tool runs one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell_command_arg: Option<String>,
+    /// Argument key carrying the primary path for path-scoped permission
+    /// rules; unannotated tools fall back to `path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_arg: Option<String>,
 }
 
 impl ToolAnnotations {
@@ -77,6 +81,11 @@ impl ToolAnnotations {
 
     pub fn with_shell_command_arg(mut self, key: impl Into<String>) -> Self {
         self.shell_command_arg = Some(key.into());
+        self
+    }
+
+    pub fn with_path_arg(mut self, key: impl Into<String>) -> Self {
+        self.path_arg = Some(key.into());
         self
     }
 }

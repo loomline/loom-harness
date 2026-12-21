@@ -154,3 +154,42 @@ fn command_rule_reads_annotated_shell_arg() {
         PermissionDecision::ask("tool `run_shell` requires approval")
     );
 }
+
+#[test]
+fn path_rule_reads_annotated_path_arg() {
+    let annotations = ToolAnnotations {
+        path_arg: Some("file".to_string()),
+        ..ToolAnnotations::default()
+    };
+    let engine = PolicyEngine::new(PermissionMode::new(PermissionMode::DEFAULT)).with_rule(
+        PermissionRule::new("edit_file", PermissionDecision::allow()).with_path("src/**"),
+    );
+    assert_eq!(
+        engine.evaluate(&request(
+            "default",
+            "edit_file",
+            json!({ "file": "src/lib.rs" }),
+            annotations.clone()
+        )),
+        PermissionDecision::allow()
+    );
+    assert_eq!(
+        engine.evaluate(&request(
+            "default",
+            "edit_file",
+            json!({ "file": "secrets/key" }),
+            annotations.clone()
+        )),
+        PermissionDecision::ask("tool `edit_file` requires approval")
+    );
+    // The default `path` key is ignored when the tool declares another key.
+    assert_eq!(
+        engine.evaluate(&request(
+            "default",
+            "edit_file",
+            json!({ "path": "src/lib.rs" }),
+            annotations
+        )),
+        PermissionDecision::ask("tool `edit_file` requires approval")
+    );
+}
