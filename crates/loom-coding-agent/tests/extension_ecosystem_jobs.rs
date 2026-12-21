@@ -669,8 +669,6 @@ async fn resume_cancels_abandoned_jobs_and_hydrates_terminal_history() {
             .any(|entry| entry.id == malformed_entry.id),
         "malformed record stays in the session log"
     );
-    let leaf_before_resume = store.load(&session_id).unwrap().leaf.unwrap();
-
     let mut session = CodingSession::resume_with_provider(
         &workspace,
         test_config(),
@@ -682,7 +680,9 @@ async fn resume_cancels_abandoned_jobs_and_hydrates_terminal_history() {
     assert_eq!(orphan_records.len(), 2, "{orphan_records:?}");
     assert_eq!(orphan_records[0]["status"], "started");
     assert_eq!(orphan_records[1]["status"], "cancelled");
-    assert_eq!(orphan_records[1]["branch"], leaf_before_resume);
+    // Recovery binds idempotency to the last non-job branch entry so a later
+    // submit with the same key after resume still finds this record.
+    assert_eq!(orphan_records[1]["branch"], branch.id);
     assert_eq!(orphan_records[1]["reason"], "resumed");
     assert!(orphan_records[1].get("result").is_none());
     assert!(orphan_records[1].get("error").is_none());
@@ -895,7 +895,7 @@ async fn switch_leaf_recovery_and_cancel_cleanup_write_bound_session() {
     let inherited = job_info(
         &session_id,
         "job-switch",
-        Some(assistant_one),
+        Some(assistant_one.clone()),
         JobStatus::Started,
     );
     let started_entry = append_durable_job(store.as_ref(), &session_id, &inherited);
@@ -915,7 +915,8 @@ async fn switch_leaf_recovery_and_cancel_cleanup_write_bound_session() {
     let records = durable_job_records_for_id(&session, "job-switch");
     assert_eq!(records.len(), 2, "{records:?}");
     assert_eq!(records[1]["status"], "cancelled");
-    assert_eq!(records[1]["branch"], started_entry);
+    // The leaf is a job record; recovery binds to the branch head before it.
+    assert_eq!(records[1]["branch"], assistant_one);
     assert_eq!(records[1]["reason"], "resumed");
     let output = session
         .run_command("job_status", "job-switch")
@@ -923,7 +924,7 @@ async fn switch_leaf_recovery_and_cancel_cleanup_write_bound_session() {
         .unwrap();
     let fields = status_fields(&output);
     assert_eq!(fields[7], "cancelled");
-    assert_eq!(fields[4], started_entry);
+    assert_eq!(fields[4], assistant_one);
 
     assert_eq!(
         session.switch_leaf(&started_entry, false).await.unwrap(),
