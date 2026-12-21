@@ -1,6 +1,6 @@
 mod common;
 
-use common::{TestEnv, spawn_server, spawn_server_with};
+use common::{TestEnv, spawn_server_with};
 use loom_app_server::server::Outbound;
 use loom_app_server::{BackendCapabilities, MethodOutcome};
 use loom_protocol::jsonrpc::Notification;
@@ -97,10 +97,20 @@ async fn capabilities_filter_advertised_methods_and_reject_disabled_ones() {
             "{hidden} must not be advertised"
         );
     }
-    for expected in ["model/list", "session/create", "files/search"] {
+    for expected in ["model/list", "session/create"] {
         assert!(
             methods.contains(&expected),
             "{expected} must stay advertised"
+        );
+    }
+    for hidden in [
+        "files/search",
+        "files/search/cancel",
+        "extension/ui/resolve",
+    ] {
+        assert!(
+            !methods.contains(&hidden),
+            "{hidden} must be hidden when unconfigured or disabled"
         );
     }
 
@@ -122,7 +132,13 @@ async fn capabilities_filter_advertised_methods_and_reject_disabled_ones() {
 #[tokio::test]
 async fn default_capabilities_match_previous_advertisement() {
     let env = TestEnv::new(vec![]);
-    let (mut client, _handle) = spawn_server(&env);
+    let config = env
+        .server_config()
+        .with_workspace(loom_protocol::WorkspaceInfo {
+            root: "/tmp/workspace".into(),
+            name: None,
+        });
+    let (mut client, _handle) = spawn_server_with(&env, config, 64 * 1024);
     let initialized = client.initialize().await;
     let served = &initialized["capabilities"];
     assert_eq!(served["attachments"], true);

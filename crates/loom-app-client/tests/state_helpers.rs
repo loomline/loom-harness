@@ -1,6 +1,7 @@
 use loom_app_client::{
     CursorAdvance, InteractionResolution, PendingInteraction, PendingInteractions, SessionCursor,
-    SessionEvent, SessionEventParams, SessionInfo, SessionStatus, Snapshot, SnapshotMessage,
+    SessionEvent, SessionEventParams, SessionInfo, SessionStatus, SessionSubscribeResult, Snapshot,
+    SnapshotMessage, ToolUpdate,
 };
 
 fn snapshot(
@@ -28,12 +29,22 @@ fn snapshot(
 }
 
 fn event(session_id: &str, seq: u64) -> SessionEventParams {
+    event_with_epoch(session_id, 1, seq, SessionEvent::AgentStart)
+}
+
+fn event_with_epoch(
+    session_id: &str,
+    log_epoch: u64,
+    seq: u64,
+    event: SessionEvent,
+) -> SessionEventParams {
     SessionEventParams {
         session_id: session_id.to_string(),
+        log_epoch,
         seq,
         event_id: format!("e{seq}"),
         timestamp: seq,
-        event: SessionEvent::AgentStart,
+        event,
     }
 }
 
@@ -153,4 +164,88 @@ fn pending_interactions_apply_events_and_report_changes() {
     assert_eq!(removed.as_ref(), Some(&interaction));
     assert!(pending.is_empty());
     assert!(pending.remove("interaction-1").is_none());
+}
+
+#[test]
+fn cursor_requires_snapshot_on_gap_and_epoch_change() {
+    let mut cursor = SessionCursor::from_snapshot(&snapshot("sess-1", 4, 3, Vec::new()));
+    let gap = event_with_epoch("sess-1", 4, 5, SessionEvent::AgentStart);
+    assert_eq!(
+        cursor.advance(&gap),
+        CursorAdvance::Gap {
+            expected: 4,
+            got: 5
+        }
+    );
+    assert!(cursor.advance(&gap).needs_snapshot());
+    assert_eq!(cursor.seq, 3);
+
+    let mut stale_epoch = event("sess-1", 4);
+    stale_epoch.log_epoch = 3;
+    let outcome = cursor.advance(&stale_epoch);
+    assert_eq!(
+        outcome,
+        CursorAdvance::EpochChanged {
+            expected: 4,
+            got: 3
+        }
+    );
+    assert!(outcome.needs_snapshot());
+    assert_eq!(cursor.seq, 3);
+    assert_eq!(cursor.log_epoch, 4);
+}
+
+#[test]
+fn transient_events_apply_without_advancing_durable_cursor() {
+    let mut cursor = SessionCursor::from_snapshot(&snapshot("sess-1", 1, 2, Vec::new()));
+    let transient = event_with_epoch(
+        "sess-1",
+        1,
+        2,
+        SessionEvent::ToolUpdate {
+            tool_call_id: "c1".to_string(),
+            tool_name: "bash".to_string(),
+            update: ToolUpdate::StdoutDelta {
+                delta: "out".to_string(),
+            },
+        },
+    );
+    assert_eq!(cursor.advance(&transient), CursorAdvance::Transient);
+    assert!(!CursorAdvance::Transient.needs_snapshot());
+    assert_eq!(cursor.seq, 2);
+
+    // A transient event carrying a future durable seq signals missing durable
+    // events rather than applying out of order.
+    let future_transient = event_with_epoch(
+        "sess-1",
+        1,
+        4,
+        SessionEvent::ToolUpdate {
+            tool_call_id: "c1".to_string(),
+            tool_name: "bash".to_string(),
+            update: ToolUpdate::StdoutDelta {
+                delta: "out".to_string(),
+            },
+        },
+    );
+    assert!(cursor.advance(&future_transient).needs_snapshot());
+    assert_eq!(cursor.seq, 2);
+
+    let next = event("sess-1", 3);
+    assert_eq!(cursor.advance(&next), CursorAdvance::Advanced);
+    assert_eq!(cursor.seq, 3);
+}
+
+#[test]
+fn cursor_adopts_authoritative_snapshot_regardless_of_replayed() {
+    let mut cursor = SessionCursor::from_snapshot(&snapshot("sess-1", 1, 3, Vec::new()));
+    let result = SessionSubscribeResult {
+        snapshot: snapshot("sess-1", 9, 20, Vec::new()),
+        replayed: true,
+    };
+    cursor.adopt_subscribe_result(&result);
+    assert_eq!(cursor.log_epoch, 9);
+    assert_eq!(cursor.seq, 20);
+    cursor.adopt_snapshot(&snapshot("sess-1", 10, 2, Vec::new()));
+    assert_eq!((cursor.log_epoch, cursor.seq), (10, 2));
 }

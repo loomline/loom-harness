@@ -130,16 +130,21 @@ async fn command_methods_match_repl_resolution_over_app_server() {
     let skill = entry("review");
     assert_eq!(skill["kind"], "skill");
     assert_eq!(skill["description"], "Review changes");
+    assert_eq!(skill["output_action"], "submit_to_model");
     let template = entry("summarize");
     assert_eq!(template["kind"], "template");
     assert_eq!(template["description"], "Summarize a topic");
+    assert_eq!(template["output_action"], "submit_to_model");
     let mcp = entry("mcp");
     assert_eq!(mcp["kind"], "extension");
     assert_eq!(mcp["source"], "builtin");
+    assert_eq!(mcp["output_action"], "display");
 
     let init = entry("init");
     assert_eq!(init["kind"], "template");
     assert_eq!(init["source"], "builtin");
+    assert_eq!(init["output_action"], "submit_to_model");
+    assert_eq!(init["overrides_local"], true);
     assert!(init["argument_hint"].is_null());
     assert!(
         init["description"]

@@ -631,6 +631,7 @@ async fn snapshots_and_history_agree_on_ordinary_steered_and_notification_messag
             .iter()
             .map(|item| SessionEventParams {
                 session_id: session_id.clone(),
+                log_epoch: 1,
                 seq: 0,
                 event_id: String::new(),
                 timestamp: 0,

@@ -22,28 +22,58 @@ pub struct ModelListResult {
     pub models: Vec<ModelSummary>,
 }
 
-/// Source of an invocable command or trigger.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Optional source hint for a command descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum CommandKind {
+    #[default]
     Extension,
     Skill,
     Template,
     Builtin,
 }
 
-/// One command, skill trigger, or prompt template exposed by a session.
+/// How a client should handle the text `command/run` returns for a command.
+/// `Display` shows the output locally; `SubmitToModel` submits it as a user
+/// prompt to the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+#[serde(rename_all = "snake_case")]
+pub enum CommandOutputAction {
+    #[default]
+    Display,
+    SubmitToModel,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// One command, trigger, or prompt template exposed by a session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandInfo {
     pub name: String,
     #[serde(default)]
     pub description: String,
+    /// Optional origin hint; clients must branch on [`Self::output_action`]
+    /// rather than on this classification.
+    #[serde(default)]
     pub kind: CommandKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub argument_hint: Option<String>,
+    /// What the client does with `command/run` output for this command.
+    #[serde(default)]
+    pub output_action: CommandOutputAction,
+    /// When true the client hides this command from palettes and completion.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hidden: bool,
+    /// When true a client-local command with the same name is overridden by
+    /// this server descriptor.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub overrides_local: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,7 +128,7 @@ pub struct SessionListEntry {
     pub updated_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// Parent session when this session was created as a subagent child.
+    /// Parent session id when this session is a child of another session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
 }
@@ -164,11 +194,12 @@ pub struct SessionTreeResult {
 /// leaf, in chronological order. `next_cursor` is the oldest page entry id
 /// when older projected messages exist and can be passed as `before_entry_id`.
 ///
-/// `child_event_cursor` is the parent runtime's forwarded child-event
-/// sequence for this session when child events are forwarded over the same
-/// connection. A child session event whose `seq` is less than or equal to
-/// this cursor is already represented in `messages` and must not be applied
-/// again. Absent when no child events have been forwarded for the session.
+/// `child_event_cursor` is the connection's forwarded child-session-event
+/// sequence watermark for this session when child events are forwarded over
+/// the same connection. A child session event whose `seq` is less than or
+/// equal to this cursor is already represented in `messages` and must not be
+/// applied again. Absent when no child events have been forwarded for the
+/// session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionHistoryResult {
     pub session_id: String,

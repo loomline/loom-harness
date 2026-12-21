@@ -67,6 +67,65 @@
       },
       "type": "object"
     },
+    "CommandInfo": {
+      "properties": {
+        "argument_hint": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "hidden": {
+          "type": "boolean"
+        },
+        "kind": {
+          "enum": [
+            "extension",
+            "skill",
+            "template",
+            "builtin"
+          ],
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "output_action": {
+          "$ref": "#/definitions/CommandOutputAction"
+        },
+        "overrides_local": {
+          "type": "boolean"
+        },
+        "source": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "CommandListResult": {
+      "properties": {
+        "commands": {
+          "items": {
+            "$ref": "#/definitions/CommandInfo"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "commands"
+      ],
+      "type": "object"
+    },
+    "CommandOutputAction": {
+      "enum": [
+        "display",
+        "submit_to_model"
+      ],
+      "type": "string"
+    },
     "CompactionOutcome": {
       "enum": [
         "compacted",
@@ -750,6 +809,12 @@
           },
           "type": "array"
         },
+        "permission_modes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "retry_events": {
           "type": "boolean"
         },
@@ -1241,6 +1306,18 @@
             "type"
           ],
           "type": "object"
+        },
+        {
+          "properties": {
+            "data": {},
+            "type": {
+              "const": "custom"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -1251,6 +1328,10 @@
         },
         "event_id": {
           "type": "string"
+        },
+        "log_epoch": {
+          "minimum": 0,
+          "type": "integer"
         },
         "seq": {
           "minimum": 0,
@@ -1266,6 +1347,7 @@
       },
       "required": [
         "session_id",
+        "log_epoch",
         "seq",
         "event_id",
         "timestamp",

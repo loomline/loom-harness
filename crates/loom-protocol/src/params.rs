@@ -89,6 +89,10 @@ pub struct ServerCapabilities {
     /// True when the server accepts `ui://` resource declarations.
     #[serde(default, skip_serializing_if = "is_false")]
     pub ui_resources: bool,
+    /// Permission mode names accepted by `session/set_permission_mode`.
+    /// Unknown modes fail closed with invalid params.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permission_modes: Vec<String>,
 }
 
 fn is_false(value: &bool) -> bool {

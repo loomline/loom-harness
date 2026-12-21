@@ -88,7 +88,7 @@ async fn create_runtime(
     }
     let shared = Arc::new(
         RuntimeShared::with_journal_and_usage(
-            session_id,
+            session_id.clone(),
             store,
             state.outbound.clone(),
             state.config.max_journal_events,
@@ -118,13 +118,18 @@ async fn create_runtime(
     backend.set_permission_broker(Some(broker.clone()));
     backend.set_user_input_broker(Some(broker));
     backend.set_user_input_pending_flag(shared.user_input_pending.clone());
+    // The broker always carries the session id for resource scoping; when
+    // host UI capabilities are disabled the client capability set is cleared
+    // during initialize so broker calls fail closed with `ui_unsupported`.
     backend.set_extension_ui_broker(Some(Arc::new(ProtocolExtensionUiBroker::new(
         state.extension_ui.clone(),
+        session_id.clone(),
     ))));
     let runtime = Arc::new(SessionRuntime {
         shared,
         backend: AsyncMutex::new(backend),
         extension_ui: Some(state.extension_ui.clone()),
+        background_tasks: StdMutex::new(Vec::new()),
     });
     let (wake_tx, mut wake_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     let (child_tx, mut child_rx) = tokio::sync::mpsc::unbounded_channel::<SessionEventParams>();
@@ -165,7 +170,7 @@ async fn create_runtime(
     // inside the backend inside the runtime, so dropping the runtime closes the
     // channel and ends this task.
     let weak = Arc::downgrade(&runtime);
-    tokio::spawn(async move {
+    let wake_task = tokio::spawn(async move {
         while wake_rx.recv().await.is_some() {
             let Some(runtime) = weak.upgrade() else {
                 break;
@@ -176,7 +181,7 @@ async fn create_runtime(
     // Child/subagent events are translated per child session and forwarded
     // without registering a runtime or touching the parent's journal.
     let child_weak = Arc::downgrade(&runtime);
-    tokio::spawn(async move {
+    let child_task = tokio::spawn(async move {
         while let Some(params) = child_rx.recv().await {
             let Some(runtime) = child_weak.upgrade() else {
                 break;
@@ -186,6 +191,14 @@ async fn create_runtime(
             shared.send_child_event(params).await;
         }
     });
+    {
+        let mut tasks = runtime
+            .background_tasks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        tasks.push(wake_task);
+        tasks.push(child_task);
+    }
     Ok(runtime)
 }
 
@@ -318,31 +331,21 @@ fn replay_events(
     )
 }
 
-/// True when every seq in `from..=state.seq` is retained either as a
-/// persistent journal event or as a transient event's seq marker.
+/// True when every durable seq in `from..=state.seq` is retained in the
+/// journal. Transient events carry no durable seq of their own, so coverage is
+/// purely over persisted journal events.
 fn covers_contiguously(state: &RuntimeState, from: u64) -> bool {
     let mut expected = from;
-    let mut persistent = state.journal.iter().map(|params| params.seq);
-    let mut transient = state.transient_seqs.iter().copied();
-    let mut next_persistent = persistent.next();
-    let mut next_transient = transient.next();
-    while expected <= state.seq {
-        while next_persistent.is_some_and(|seq| seq < expected) {
-            next_persistent = persistent.next();
+    for params in &state.journal {
+        if params.seq < expected {
+            continue;
         }
-        while next_transient.is_some_and(|seq| seq < expected) {
-            next_transient = transient.next();
-        }
-        if next_persistent == Some(expected) {
-            next_persistent = persistent.next();
-        } else if next_transient == Some(expected) {
-            next_transient = transient.next();
-        } else {
+        if params.seq != expected {
             return false;
         }
         expected += 1;
     }
-    true
+    expected > state.seq
 }
 
 pub(super) async fn subscribe(
@@ -451,6 +454,10 @@ pub(super) async fn unsubscribe(
         .extension_ui
         .close_session(&params.session_id, "unsubscribed")
         .await;
+    {
+        let mut uploads = state.uploads.lock().await;
+        crate::attachments::remove_session_uploads(&mut uploads, &params.session_id);
+    }
     runtime.shared.close_journal();
     to_value(SessionUnsubscribeResult {
         session_id: params.session_id,
@@ -761,6 +768,7 @@ pub(super) async fn resolve_interaction(
     let params: InteractionResolveParams = parse_params(request)?;
     let runtimes: Vec<Arc<SessionRuntime>> =
         state.sessions.lock().await.values().cloned().collect();
+    let mut first_error: Option<loom_core::LoomError> = None;
     for runtime in runtimes {
         match try_resolve_interaction(
             &runtime.shared,
@@ -776,11 +784,170 @@ pub(super) async fn resolve_interaction(
                 });
             }
             Ok(None) => {}
-            Err(error) => return Err(map_loom_error(error, error_codes::INTERNAL_ERROR)),
+            Err(error) => {
+                // One runtime's storage failure must not prevent finding the
+                // interaction on another runtime; keep the first error in case
+                // no runtime matches.
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
         }
+    }
+    if let Some(error) = first_error {
+        return Err(map_loom_error(error, error_codes::INTERNAL_ERROR));
     }
     to_value(InteractionResolveResult {
         interaction_id: params.interaction_id,
         status: InteractionResolveStatus::Unknown,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::{BackendRequest, SteerSink};
+    use crate::server::ServerConfig;
+    use async_trait::async_trait;
+    use loom_artifacts::FileBlobStore;
+    use loom_core::PermissionBroker;
+    use loom_core::{
+        AgentEndReason, AgentEvent, AgentInput, CancellationToken, LoomError, PendingInteraction,
+    };
+    use loom_session::{EntryKind, FileSessionStore};
+
+    struct NullSteer;
+    impl SteerSink for NullSteer {
+        fn steer(&self, _input: AgentInput) {}
+    }
+
+    struct MinimalBackend {
+        session_id: String,
+        store: Arc<dyn SessionStore>,
+    }
+
+    #[async_trait]
+    impl SessionBackend for MinimalBackend {
+        fn session_id(&self) -> String {
+            self.session_id.clone()
+        }
+        fn model(&self) -> Option<String> {
+            None
+        }
+        fn store(&self) -> Arc<dyn SessionStore> {
+            self.store.clone()
+        }
+        fn set_permission_broker(&mut self, _broker: Option<Arc<dyn PermissionBroker>>) {}
+        fn steering_handle(&self) -> Box<dyn SteerSink> {
+            Box::new(NullSteer)
+        }
+        async fn run_turn(
+            &mut self,
+            _input: AgentInput,
+            _cancel: CancellationToken,
+            _on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+        ) -> Result<AgentEndReason, LoomError> {
+            Ok(AgentEndReason::Completed)
+        }
+        async fn compact(&mut self) -> Result<bool, LoomError> {
+            Ok(false)
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_interaction_skips_failing_runtimes_and_finds_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+        let failing_id = store.create().unwrap().id;
+        let matching_id = store.create().unwrap().id;
+        store
+            .append(
+                &matching_id,
+                EntryKind::PendingInteraction {
+                    interaction: PendingInteraction::tool_approval(
+                        "int-1",
+                        "call-1",
+                        "write",
+                        serde_json::json!({}),
+                        None,
+                    ),
+                },
+            )
+            .unwrap();
+
+        let (outbound, _rx) = tokio::sync::mpsc::channel(16);
+        let config = ServerConfig::new(Arc::new(FileBlobStore::for_dir(dir.path().join("blobs"))));
+        let factory: crate::backend::BackendFactory = Arc::new(|_request: BackendRequest| {
+            Err(LoomError::new(loom_core::ErrorKind::Internal, "unused"))
+        });
+        let make_runtime = |state: &Arc<ConnectionState>, id: &str| {
+            let shared = Arc::new(RuntimeShared::new(
+                id.to_string(),
+                store.clone(),
+                state.outbound.clone(),
+                8,
+            ));
+            Arc::new(SessionRuntime {
+                shared,
+                backend: AsyncMutex::new(Box::new(MinimalBackend {
+                    session_id: id.to_string(),
+                    store: store.clone(),
+                })),
+                extension_ui: None,
+                background_tasks: StdMutex::new(Vec::new()),
+            })
+        };
+        let failing = make_runtime(
+            &Arc::new(ConnectionState::new(
+                config.clone(),
+                factory.clone(),
+                outbound.clone(),
+            )),
+            &failing_id,
+        );
+        let matching = make_runtime(
+            &Arc::new(ConnectionState::new(
+                config.clone(),
+                factory.clone(),
+                outbound.clone(),
+            )),
+            &matching_id,
+        );
+        // Corrupt the first session file so its runtime's store load returns a
+        // non-"not found" error; resolution must still try the other runtime.
+        std::fs::write(dir.path().join(format!("{failing_id}.jsonl")), "not json\n").unwrap();
+
+        let mut state = None;
+        for _ in 0..64 {
+            let candidate = Arc::new(ConnectionState::new(
+                config.clone(),
+                factory.clone(),
+                outbound.clone(),
+            ));
+            {
+                let mut sessions = candidate.sessions.lock().await;
+                sessions.insert(failing_id.clone(), failing.clone());
+                sessions.insert(matching_id.clone(), matching.clone());
+                if sessions.keys().next().map(String::as_str) != Some(failing_id.as_str()) {
+                    continue;
+                }
+            }
+            state = Some(candidate);
+            break;
+        }
+        let state = state.expect("ordered state with failing runtime first");
+        let request =
+            Request::new(1, methods::INTERACTION_RESOLVE).with_params(serde_json::json!({
+                "interaction_id": "int-1",
+                "resolution": {"type": "approved"}
+            }));
+        let value = resolve_interaction(&state, &request).await.unwrap();
+        assert_eq!(value["status"], serde_json::json!("resolved"));
+        assert_eq!(value["interaction_id"], serde_json::json!("int-1"));
+        let resolved = store.load(&matching_id).unwrap();
+        assert!(resolved.entries.iter().any(|entry| matches!(
+            &entry.kind,
+            EntryKind::InteractionResolved { interaction_id, .. } if interaction_id == "int-1"
+        )));
+    }
 }

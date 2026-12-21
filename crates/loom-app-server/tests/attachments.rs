@@ -11,6 +11,7 @@ use loom_core::{AgentEvent, ArtifactRef, ContentBlock, MediaKind, MediaSource};
 use serde_json::{Value, json};
 
 fn begin_params(
+    session_id: &str,
     upload_id: &str,
     name: &str,
     mime: &str,
@@ -20,7 +21,7 @@ fn begin_params(
 ) -> Value {
     json!({
         "upload_id": upload_id,
-        "session_id": "session-x",
+        "session_id": session_id,
         "name": name,
         "mime": mime,
         "total_bytes": total_bytes,
@@ -35,56 +36,87 @@ async fn attachment_begin_validation_errors() {
     let (mut client, _handle) = spawn_server(&env);
     client.initialize().await;
     let sha = sha256_hex(b"abc");
+    let session_id = create_session(&mut client).await;
 
     let empty_id = client
         .call_err(
             "attachment/begin",
-            begin_params("  ", "a", "image/png", 3, 1, &sha),
+            begin_params(&session_id, "  ", "a", "image/png", 3, 1, &sha),
         )
         .await;
     assert_eq!(empty_id["code"], -32007);
     let zero_chunks = client
         .call_err(
             "attachment/begin",
-            begin_params("u1", "a", "image/png", 3, 0, &sha),
+            begin_params(&session_id, "u1", "a", "image/png", 3, 0, &sha),
         )
         .await;
     assert_eq!(zero_chunks["code"], -32007);
     let too_many_chunks = client
         .call_err(
             "attachment/begin",
-            begin_params("u1", "a", "image/png", 3, 65, &sha),
+            begin_params(&session_id, "u1", "a", "image/png", 3, 65, &sha),
         )
         .await;
     assert_eq!(too_many_chunks["code"], -32007);
     let too_big = client
         .call_err(
             "attachment/begin",
-            begin_params("u1", "a", "image/png", 20 * 1024 * 1024 + 1, 64, &sha),
+            begin_params(
+                &session_id,
+                "u1",
+                "a",
+                "image/png",
+                20 * 1024 * 1024 + 1,
+                64,
+                &sha,
+            ),
         )
         .await;
     assert_eq!(too_big["code"], -32007);
     let capacity = client
         .call_err(
             "attachment/begin",
-            begin_params("u1", "a", "image/png", 512 * 1024 + 1, 1, &sha),
+            begin_params(&session_id, "u1", "a", "image/png", 512 * 1024 + 1, 1, &sha),
         )
         .await;
     assert_eq!(capacity["code"], -32007);
     let bad_digest = client
         .call_err(
             "attachment/begin",
-            begin_params("u1", "a", "image/png", 3, 1, "abc"),
+            begin_params(&session_id, "u1", "a", "image/png", 3, 1, "abc"),
         )
         .await;
     assert_eq!(bad_digest["code"], -32007);
     let non_hex = client
         .call_err(
             "attachment/begin",
-            begin_params("u1", "a", "image/png", 3, 1, &"z".repeat(64)),
+            begin_params(&session_id, "u1", "a", "image/png", 3, 1, &"z".repeat(64)),
         )
         .await;
     assert_eq!(non_hex["code"], -32007);
+
+    let unknown_session = client
+        .call_err(
+            "attachment/begin",
+            begin_params("missing-session", "u1", "a", "image/png", 3, 1, &sha),
+        )
+        .await;
+    assert_eq!(unknown_session["code"], -32002);
+    let empty_name = client
+        .call_err(
+            "attachment/begin",
+            begin_params(&session_id, "u1", " ", "image/png", 3, 1, &sha),
+        )
+        .await;
+    assert_eq!(empty_name["code"], -32007);
+    let bad_mime = client
+        .call_err(
+            "attachment/begin",
+            begin_params(&session_id, "u1", "a", "png", 3, 1, &sha),
+        )
+        .await;
+    assert_eq!(bad_mime["code"], -32007);
 }
 
 #[tokio::test]
@@ -93,11 +125,12 @@ async fn staging_chunks_commit_idempotency_and_abort() {
     let (mut client, _handle) = spawn_server(&env);
     client.initialize().await;
     let sha = sha256_hex(b"abc");
+    let session_id = create_session(&mut client).await;
 
     let begin = client
         .call(
             "attachment/begin",
-            begin_params("u1", "pic.png", "image/png", 3, 2, &sha),
+            begin_params(&session_id, "u1", "pic.png", "image/png", 3, 2, &sha),
         )
         .await;
     assert_eq!(begin["upload_id"], "u1");
@@ -108,7 +141,15 @@ async fn staging_chunks_commit_idempotency_and_abort() {
     let repeat = client
         .call(
             "attachment/begin",
-            begin_params("u1", "pic.png", "image/png", 3, 2, &sha.to_uppercase()),
+            begin_params(
+                &session_id,
+                "u1",
+                "pic.png",
+                "image/png",
+                3,
+                2,
+                &sha.to_uppercase(),
+            ),
         )
         .await;
     assert_eq!(repeat, begin);
@@ -116,7 +157,7 @@ async fn staging_chunks_commit_idempotency_and_abort() {
     let mismatch = client
         .call_err(
             "attachment/begin",
-            begin_params("u1", "other.png", "image/png", 3, 2, &sha),
+            begin_params(&session_id, "u1", "other.png", "image/png", 3, 2, &sha),
         )
         .await;
     assert_eq!(mismatch["code"], -32007);
@@ -216,7 +257,7 @@ async fn staging_chunks_commit_idempotency_and_abort() {
     let rebegin = client
         .call(
             "attachment/begin",
-            begin_params("u1", "pic.png", "image/png", 3, 2, &sha),
+            begin_params(&session_id, "u1", "pic.png", "image/png", 3, 2, &sha),
         )
         .await;
     assert_eq!(rebegin["state"], "committed");
@@ -246,13 +287,14 @@ async fn commit_checks_assembled_size_and_digest_and_infers_media_kind() {
     let env = TestEnv::new(vec![]);
     let (mut client, _handle) = spawn_server(&env);
     client.initialize().await;
+    let session_id = create_session(&mut client).await;
 
     // Assembled length mismatch.
     let sha_abc = sha256_hex(b"abc");
     client
         .call(
             "attachment/begin",
-            begin_params("u1", "a.png", "image/png", 4, 1, &sha_abc),
+            begin_params(&session_id, "u1", "a.png", "image/png", 4, 1, &sha_abc),
         )
         .await;
     client
@@ -277,7 +319,7 @@ async fn commit_checks_assembled_size_and_digest_and_infers_media_kind() {
     client
         .call(
             "attachment/begin",
-            begin_params("u2", "b.png", "image/png", 4, 1, &wrong_sha),
+            begin_params(&session_id, "u2", "b.png", "image/png", 4, 1, &wrong_sha),
         )
         .await;
     client
@@ -303,7 +345,7 @@ async fn commit_checks_assembled_size_and_digest_and_infers_media_kind() {
         client
             .call(
                 "attachment/begin",
-                begin_params(upload_id, "f", mime, bytes.len(), 1, &sha),
+                begin_params(&session_id, upload_id, "f", mime, bytes.len(), 1, &sha),
             )
             .await;
         client

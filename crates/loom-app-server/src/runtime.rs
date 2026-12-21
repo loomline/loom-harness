@@ -50,6 +50,8 @@ fn now_unix_ms() -> u64 {
 /// the broker).
 pub struct RuntimeShared {
     pub session_id: String,
+    /// Epoch of this runtime's event log; stamped on every emitted event.
+    pub log_epoch: u64,
     pub store: Arc<dyn SessionStore>,
     outbound: mpsc::Sender<Outbound>,
     /// Cancelled when the connection shuts down so a blocked outbound send
@@ -171,7 +173,6 @@ pub fn reconcile_pending_user_messages(
 }
 
 const SESSION_NAME_NAMESPACE: &str = "session";
-const SUBAGENT_NAMESPACE: &str = "subagent";
 
 /// Latest display name recorded on the session's custom metadata entries.
 pub(crate) fn latest_session_name(session: &Session) -> Option<String> {
@@ -188,40 +189,6 @@ pub(crate) fn latest_session_name(session: &Session) -> Option<String> {
         }
     }
     name
-}
-
-/// Parent session id pinned in the child's spawn metadata entry.
-///
-/// The spawn entry is the earliest `Custom("subagent")` record that carries
-/// `parent_session_id` and no `child_session_id`: legacy entries are untagged
-/// and newer entries carry `"record": "child_metadata"`. Later tagged records
-/// (status, nested parent records) share the namespace and must not override
-/// the pinned spawn parent.
-pub(crate) fn latest_parent_session_id(session: &Session) -> Option<String> {
-    session.entries.iter().find_map(|entry| {
-        let EntryKind::Custom {
-            namespace: Some(namespace),
-            data,
-        } = &entry.kind
-        else {
-            return None;
-        };
-        // Parent-side ParentChildRecord entries also name the parent session;
-        // they are identified by `child_session_id`.
-        if namespace != SUBAGENT_NAMESPACE
-            || data.get("child_session_id").is_some()
-            || data.get("parent_session_id").is_none()
-            || data
-                .get("record")
-                .is_some_and(|record| record.as_str() != Some("child_metadata"))
-        {
-            return None;
-        }
-        let value = data
-            .get("parent_session_id")
-            .and_then(serde_json::Value::as_str)?;
-        (value != session.id).then(|| value.to_string())
-    })
 }
 
 /// Latest model recorded on the current branch: a `ModelChange` entry, or the
@@ -256,27 +223,54 @@ pub(crate) fn apply_context_info(
     }
 }
 
-pub(crate) fn projected_store_messages(shared: &RuntimeShared) -> Option<Vec<Message>> {
-    shared
-        .store
-        .load(&shared.session_id)
-        .ok()
-        .and_then(|session| session.project_client().ok())
+/// Client-visible projected messages paired with entry-backed synthetic
+/// messages (projections from non-`Message` entries). Entry-backed pending
+/// wake inputs reconcile against the synthetic set without app-server knowing
+/// host entry conventions.
+pub(crate) fn projected_store_state(
+    session: &Session,
+) -> Result<(Vec<Message>, Vec<Message>), LoomError> {
+    let entries = session.project_client_entries()?;
+    let kinds: HashMap<&str, &EntryKind> = session
+        .entries
+        .iter()
+        .map(|entry| (entry.id.as_str(), &entry.kind))
+        .collect();
+    let mut messages = Vec::with_capacity(entries.len());
+    let mut synthetic = Vec::new();
+    for (entry_id, message) in entries {
+        let entry_backed = entry_id
+            .as_deref()
+            .and_then(|entry_id| kinds.get(entry_id).copied())
+            .is_some_and(|kind| !matches!(kind, EntryKind::Message { .. }));
+        if entry_backed {
+            synthetic.push(message.clone());
+        }
+        messages.push(message);
+    }
+    Ok((messages, synthetic))
 }
 
-/// Persisted entry-projected messages (subagent notifications and extension
-/// inputs) matched one-to-one with entry-backed pending wake inputs.
-pub(crate) fn notification_messages(messages: &[Message]) -> Vec<Message> {
-    messages
+/// Persisted entry-backed projected messages matched one-to-one with
+/// entry-backed pending wake inputs.
+pub(crate) fn notification_messages(
+    session: &Session,
+    entries: &[(Option<String>, Message)],
+) -> Vec<Message> {
+    let kinds: HashMap<&str, &EntryKind> = session
+        .entries
         .iter()
-        .filter(|message| {
-            loom_session::is_subagent_notification_message(message)
-                || message
-                    .provenance
-                    .as_ref()
-                    .is_some_and(|provenance| provenance.kind == "extension_input")
+        .map(|entry| (entry.id.as_str(), &entry.kind))
+        .collect();
+    entries
+        .iter()
+        .filter(|(entry_id, _)| {
+            entry_id
+                .as_deref()
+                .and_then(|entry_id| kinds.get(entry_id).copied())
+                .is_some_and(|kind| !matches!(kind, EntryKind::Message { .. }))
         })
-        .cloned()
+        .map(|(_, message)| message.clone())
         .collect()
 }
 
@@ -286,12 +280,9 @@ pub struct RuntimeState {
     /// for a reloaded session) yields a fresh epoch, which makes clients fall
     /// back to a snapshot instead of a stale cursor.
     pub log_epoch: u64,
+    /// Durable log sequence: incremented only for persisted events.
     pub seq: u64,
     pub journal: VecDeque<SessionEventParams>,
-    /// Seq numbers of transient events retained in the replay window. Their
-    /// payloads are never journaled, but they still advance `seq`, so replay
-    /// coverage must account for them.
-    pub transient_seqs: VecDeque<u64>,
     pub model: Option<String>,
     pub usage: Option<SessionUsageSummary>,
     pub active: Option<ActiveTurnState>,
@@ -391,6 +382,22 @@ pub struct SessionRuntime {
     pub(crate) shared: Arc<RuntimeShared>,
     pub(crate) backend: AsyncMutex<Box<dyn SessionBackend>>,
     pub(crate) extension_ui: Option<Arc<ExtensionUiShared>>,
+    /// Connection-scoped listener tasks owned by this runtime. Shutdown aborts
+    /// them explicitly so no background task outlives the connection.
+    pub(crate) background_tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for SessionRuntime {
+    fn drop(&mut self) {
+        if let Some(extension_ui) = &self.extension_ui {
+            extension_ui.clear_session_resources(&self.shared.session_id);
+        }
+        if let Ok(tasks) = self.background_tasks.get_mut() {
+            for task in tasks.drain(..) {
+                task.abort();
+            }
+        }
+    }
 }
 
 impl RuntimeShared {
@@ -483,6 +490,7 @@ impl RuntimeShared {
     ) -> Self {
         Self {
             session_id,
+            log_epoch,
             store,
             outbound,
             outbound_close: CancellationToken::new(),
@@ -490,7 +498,6 @@ impl RuntimeShared {
                 log_epoch,
                 seq,
                 journal,
-                transient_seqs: VecDeque::new(),
                 model,
                 usage,
                 active: None,
@@ -533,15 +540,16 @@ impl RuntimeShared {
         self.user_input_pending.store(pending, Ordering::SeqCst);
     }
 
-    /// Assigns the next `seq`, records the event in the bounded journal (and
-    /// durable journal file when configured), and enqueues the `session/event`
-    /// notification while holding the state lock. Holding the lock across the
-    /// awaited enqueue keeps seq order, journal order, and outbound order
-    /// identical and applies backpressure without dropping events.
+    /// Assigns the next durable `seq`, records the event in the bounded journal
+    /// (and durable journal file when configured), and enqueues the
+    /// `session/event` notification while holding the state lock. Holding the
+    /// lock across the awaited enqueue keeps seq order, journal order, and
+    /// outbound order identical and applies backpressure without dropping
+    /// events.
     ///
-    /// Transient events (such as `tool_update`) consume a seq number and stream
-    /// live but are never stored in the journal or durable file, so replay
-    /// never emits them.
+    /// Transient events (such as `tool_update`) stream live with the current
+    /// durable `seq` but never advance it, are never stored in the journal or
+    /// durable file, and never count toward replay coverage.
     pub async fn emit(&self, event: SessionEvent) {
         if self.is_deleted() || self.is_unsubscribed() {
             return;
@@ -563,25 +571,20 @@ impl RuntimeShared {
         if let Some(context) = event_context(&event) {
             state.info.context = Some(context.clone());
         }
-        state.seq += 1;
+        let transient = event.is_transient();
+        if !transient {
+            state.seq += 1;
+        }
         let seq = state.seq;
-        let transient = matches!(event, SessionEvent::ToolUpdate { .. });
         let params = SessionEventParams {
             session_id: self.session_id.clone(),
+            log_epoch: state.log_epoch,
             seq,
             event_id: Uuid::new_v4().simple().to_string(),
             timestamp: now_unix_ms(),
             event,
         };
-        if transient {
-            state.transient_seqs.push_back(seq);
-            trim_journal(state, self.max_journal_events);
-            if let Some(journal) = &self.journal {
-                // Keep the durable seq watermark monotonic across restarts
-                // without persisting the transient payload.
-                journal.record_seq(seq);
-            }
-        } else {
+        if !transient {
             state.journal.push_back(params.clone());
             trim_journal(state, self.max_journal_events);
             if let Some(journal) = &self.journal {
@@ -636,6 +639,7 @@ impl RuntimeShared {
         };
         Some(SessionEventParams {
             session_id: child_session_id.to_string(),
+            log_epoch: self.log_epoch,
             seq,
             event_id: Uuid::new_v4().simple().to_string(),
             timestamp: now_unix_ms(),
@@ -778,16 +782,18 @@ impl SessionRuntime {
     pub fn snapshot_locked(&self, state: &mut RuntimeState) -> Result<Snapshot, LoomError> {
         let session = self.shared.store.load(&self.shared.session_id)?;
         let mut entries = session.project_client_entries()?;
+        let entry_snapshot = entries.clone();
         let store_messages: Vec<Message> =
             entries.iter().map(|(_, message)| message.clone()).collect();
         // A synthesized user message_end may have advanced seq before the
         // backend persisted the input. Keep those messages in the snapshot so
         // every message covered by snapshot.seq is present, dropping them once
         // the store projection contains the matching persisted copy.
+        let synthetic = notification_messages(&session, &entry_snapshot);
         let pending = reconcile_pending_user_messages(
             std::mem::take(&mut state.pending_user_messages),
             &store_messages,
-            &notification_messages(&store_messages),
+            &synthetic,
         );
         // Bound persisted transcript messages so snapshots stay small; older
         // pages are fetched through `session/history` using `history_cursor`.
@@ -824,7 +830,7 @@ impl SessionRuntime {
         );
         let mut ui_resources = state.ui_resources.clone();
         if let Some(extension_ui) = &self.extension_ui {
-            ui_resources.extend(extension_ui.ui_resources());
+            ui_resources.extend(extension_ui.ui_resources(&self.shared.session_id));
         }
         ui_resources.sort_by(|left, right| left.uri.cmp(&right.uri));
         ui_resources.dedup_by(|left, right| left.uri == right.uri);
@@ -987,24 +993,11 @@ fn event_context(event: &SessionEvent) -> Option<&ContextUsage> {
     }
 }
 
-/// Evicts the oldest retained events (persistent or transient) so the combined
-/// replay window stays within `max` events.
+/// Evicts the oldest retained durable events so the replay window stays within
+/// `max` events.
 fn trim_journal(state: &mut RuntimeState, max: usize) {
-    while state.journal.len() + state.transient_seqs.len() > max {
-        let drop_persistent = match (
-            state.journal.front().map(|params| params.seq),
-            state.transient_seqs.front().copied(),
-        ) {
-            (Some(persistent), Some(transient)) => persistent <= transient,
-            (Some(_), None) => true,
-            (None, Some(_)) => false,
-            (None, None) => break,
-        };
-        if drop_persistent {
-            state.journal.pop_front();
-        } else {
-            state.transient_seqs.pop_front();
-        }
+    while state.journal.len() > max {
+        state.journal.pop_front();
     }
 }
 

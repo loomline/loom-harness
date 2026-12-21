@@ -28,6 +28,7 @@ async fn extension_state_event_and_snapshot_round_trip() {
     };
     let params = SessionEventParams {
         session_id: "sess-1".to_string(),
+        log_epoch: 1,
         seq: 1,
         event_id: "e1".to_string(),
         timestamp: 42,

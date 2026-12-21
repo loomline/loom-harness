@@ -52,19 +52,65 @@ fn duplicate_and_old_sequences_are_ignored() {
 }
 
 #[test]
-fn gap_is_accepted_and_advances_cursor() {
+fn gap_requires_snapshot_and_does_not_apply_or_advance_cursor() {
     let mut state = new_state();
+    let before = state.info.model.clone();
     let info = info_with_model("after-gap");
-    state.handle_session_event(&event(15, SessionEvent::StateChanged { info }));
-    assert_eq!(state.info.model.as_deref(), Some("after-gap"));
+    assert_eq!(
+        state.handle_session_event(&event(15, SessionEvent::StateChanged { info })),
+        vec![Effect::RefreshSnapshot]
+    );
+    assert_eq!(state.info.model, before);
 
     let info = info_with_model("next");
-    state.handle_session_event(&event(16, SessionEvent::StateChanged { info }));
-    assert_eq!(state.info.model.as_deref(), Some("next"));
+    assert_eq!(
+        state.handle_session_event(&event(16, SessionEvent::StateChanged { info })),
+        vec![Effect::RefreshSnapshot]
+    );
+    assert_eq!(state.info.model, before);
 
-    let info = info_with_model("stale");
-    state.handle_session_event(&event(14, SessionEvent::StateChanged { info }));
-    assert_eq!(state.info.model.as_deref(), Some("next"));
+    // The contiguous event still applies because the cursor did not move.
+    let info = info_with_model("contiguous");
+    state.handle_session_event(&event(11, SessionEvent::StateChanged { info }));
+    assert_eq!(state.info.model.as_deref(), Some("contiguous"));
+}
+
+#[test]
+fn epoch_change_requires_snapshot() {
+    let mut state = new_state();
+    let mut params = event(
+        11,
+        SessionEvent::StateChanged {
+            info: info_with_model("new-epoch"),
+        },
+    );
+    params.log_epoch += 1;
+    assert_eq!(
+        state.handle_session_event(&params),
+        vec![Effect::RefreshSnapshot]
+    );
+}
+
+#[test]
+fn transient_tool_update_applies_without_advancing_cursor() {
+    let mut state = new_state();
+    state.handle_session_event(&event(11, SessionEvent::AgentStart));
+    let mut update = event(
+        11,
+        SessionEvent::ToolUpdate {
+            tool_call_id: "c1".to_string(),
+            tool_name: "bash".to_string(),
+            update: loom_app_client::ToolUpdate::StdoutDelta {
+                delta: "out".to_string(),
+            },
+        },
+    );
+    update.seq = 11;
+    assert!(state.handle_session_event(&update).is_empty());
+    // Durable seq 12 is still contiguous after the transient event.
+    let info = info_with_model("after-transient");
+    state.handle_session_event(&event(12, SessionEvent::StateChanged { info }));
+    assert_eq!(state.info.model.as_deref(), Some("after-transient"));
 }
 
 #[test]

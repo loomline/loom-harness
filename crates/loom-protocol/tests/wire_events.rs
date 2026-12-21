@@ -42,6 +42,7 @@ fn assistant_message_with_media() -> Message {
 fn event_params(event: SessionEvent) -> SessionEventParams {
     SessionEventParams {
         session_id: "s1".into(),
+        log_epoch: 1,
         seq: 7,
         event_id: "e7".into(),
         timestamp: 1_700_000_000_000,

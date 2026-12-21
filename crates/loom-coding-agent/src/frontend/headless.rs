@@ -158,9 +158,12 @@ pub async fn run_headless(
                 return;
             }
             for protocol_event in translator.translate(event) {
-                seq += 1;
+                if !protocol_event.is_transient() {
+                    seq += 1;
+                }
                 let params = SessionEventParams {
                     session_id: session_id.clone(),
+                    log_epoch: 1,
                     seq,
                     event_id: Uuid::new_v4().simple().to_string(),
                     timestamp: now_unix_ms(),

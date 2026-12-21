@@ -4,7 +4,7 @@
 //! Terminal frontends are domain-agnostic and render whatever commands the
 //! server lists; the host session executes them.
 
-use loom_protocol::results::{CommandInfo, CommandKind};
+use loom_protocol::results::{CommandInfo, CommandKind, CommandOutputAction};
 
 use crate::builtin_policy::BuiltinDisableSet;
 
@@ -24,6 +24,7 @@ struct CodingCommand {
     description: &'static str,
     kind: CommandKind,
     hint: Option<&'static str>,
+    output_action: CommandOutputAction,
 }
 
 const CODING_COMMANDS: &[CodingCommand] = &[
@@ -32,24 +33,28 @@ const CODING_COMMANDS: &[CodingCommand] = &[
         description: INIT_DESCRIPTION,
         kind: CommandKind::Template,
         hint: None,
+        output_action: CommandOutputAction::SubmitToModel,
     },
     CodingCommand {
         name: "mode",
         description: MODE_DESCRIPTION,
         kind: CommandKind::Extension,
         hint: Some("[name]"),
+        output_action: CommandOutputAction::Display,
     },
     CodingCommand {
         name: "plan",
         description: PLAN_DESCRIPTION,
         kind: CommandKind::Extension,
         hint: Some("[on|off]"),
+        output_action: CommandOutputAction::Display,
     },
     CodingCommand {
         name: "ext",
         description: EXT_DESCRIPTION,
         kind: CommandKind::Extension,
         hint: Some("list|search|install|remove|update ..."),
+        output_action: CommandOutputAction::Display,
     },
 ];
 
@@ -64,6 +69,9 @@ pub(crate) fn coding_command_infos(disabled: &BuiltinDisableSet) -> Vec<CommandI
             kind: command.kind,
             source: Some("builtin".to_string()),
             argument_hint: command.hint.map(str::to_string),
+            output_action: command.output_action,
+            hidden: false,
+            overrides_local: true,
         })
         .collect()
 }

@@ -293,6 +293,28 @@ mod tests {
     }
 
     #[test]
+    fn session_parent_id_reads_child_metadata_and_ignores_self_reference() {
+        let child = session(vec![custom(
+            "metadata",
+            json!({"parent_session_id": "root", "depth": 1}),
+        )]);
+        assert_eq!(
+            crate::subagent::session_parent_id(&child),
+            Some("root".into())
+        );
+
+        let self_referencing = session(vec![custom(
+            "metadata",
+            json!({"parent_session_id": "child"}),
+        )]);
+        assert_eq!(crate::subagent::session_parent_id(&self_referencing), None);
+        assert_eq!(
+            crate::subagent::session_parent_id(&session(Vec::new())),
+            None
+        );
+    }
+
+    #[test]
     fn child_metadata_rejects_parent_records_and_other_tagged_records() {
         let parent_record = serde_json::to_value(ParentChildRecord {
             parent_session_id: "root".to_string(),

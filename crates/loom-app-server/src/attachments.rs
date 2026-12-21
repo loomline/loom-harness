@@ -17,9 +17,21 @@ use crate::error::storage_error;
 pub const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_ATTACHMENT_CHUNK_BYTES: usize = 512 * 1024;
 pub const MAX_ATTACHMENT_CHUNKS: usize = 64;
+/// Maximum byte length of an attachment display name.
+pub const MAX_ATTACHMENT_NAME_BYTES: usize = 1024;
+/// Maximum byte length of an attachment media type.
+pub const MAX_ATTACHMENT_MIME_BYTES: usize = 255;
+/// Maximum retained upload records (staged or committed) per connection before
+/// the oldest committed records are evicted.
+pub const MAX_TRACKED_UPLOADS: usize = 256;
+
+/// Removes every staged or committed upload belonging to `session_id`.
+pub fn remove_session_uploads(uploads: &mut HashMap<String, Upload>, session_id: &str) {
+    uploads.retain(|_, upload| upload.session_id != session_id);
+}
 
 pub struct Upload {
-    session_id: String,
+    pub(crate) session_id: String,
     name: String,
     mime: String,
     total_bytes: usize,
@@ -97,6 +109,26 @@ pub fn begin(
     if params.upload_id.trim().is_empty() {
         return Err(RpcError::attachment_error("upload_id must not be empty"));
     }
+    if params.session_id.trim().is_empty() {
+        return Err(RpcError::attachment_error("session_id must not be empty"));
+    }
+    if params.name.trim().is_empty() || params.name.len() > MAX_ATTACHMENT_NAME_BYTES {
+        return Err(RpcError::attachment_error(format!(
+            "name must be 1..={MAX_ATTACHMENT_NAME_BYTES} bytes"
+        )));
+    }
+    if params.mime.trim().is_empty()
+        || params.mime.len() > MAX_ATTACHMENT_MIME_BYTES
+        || params
+            .mime
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+        || !params.mime.contains('/')
+    {
+        return Err(RpcError::attachment_error(
+            "mime must be a valid media type",
+        ));
+    }
     if params.total_chunks == 0 || params.total_chunks > MAX_ATTACHMENT_CHUNKS {
         return Err(RpcError::attachment_error(format!(
             "total_chunks must be between 1 and {MAX_ATTACHMENT_CHUNKS}"
@@ -128,6 +160,14 @@ pub fn begin(
             ));
         }
         return Ok(existing.begin_result(&params.upload_id));
+    }
+    if uploads.len() >= MAX_TRACKED_UPLOADS {
+        let evict = uploads
+            .iter()
+            .find(|(_, upload)| upload.committed.is_some())
+            .map(|(id, _)| id.clone())
+            .ok_or_else(|| RpcError::attachment_error("too many active attachment uploads"))?;
+        uploads.remove(&evict);
     }
     let upload = Upload {
         session_id: params.session_id.clone(),
@@ -226,5 +266,87 @@ pub async fn commit(
         kind: media_kind_from_mime(&upload.mime),
     };
     upload.committed = Some(attachment_ref.clone());
+    // The committed blob lives in the blob store; drop the raw staging chunks
+    // so a committed upload does not retain the full payload in memory.
+    upload.chunks.clear();
     Ok(AttachmentCommitResult { attachment_ref })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sha(value: &[u8]) -> String {
+        sha256_hex(value)
+    }
+
+    #[tokio::test]
+    async fn commit_drops_staged_chunks_and_session_cleanup_removes_uploads() {
+        let mut uploads = HashMap::new();
+        let bytes = b"abc";
+        let digest = sha(bytes);
+        begin(
+            &mut uploads,
+            &AttachmentBeginParams {
+                upload_id: "u1".to_string(),
+                session_id: "session-a".to_string(),
+                name: "a.txt".to_string(),
+                mime: "text/plain".to_string(),
+                total_bytes: bytes.len(),
+                total_chunks: 1,
+                sha256: digest.clone(),
+            },
+        )
+        .unwrap();
+        chunk(
+            &mut uploads,
+            &AttachmentChunkParams {
+                upload_id: "u1".to_string(),
+                chunk_index: 0,
+                data_base64: STANDARD.encode(bytes),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            uploads["u1"]
+                .chunks
+                .iter()
+                .filter(|slot| slot.is_some())
+                .count(),
+            1
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let store = loom_artifacts::FileBlobStore::for_dir(dir.path());
+        let committed = commit(&mut uploads, &store, "u1").await.unwrap();
+        assert_eq!(committed.attachment_ref.sha256, digest);
+        assert!(
+            uploads["u1"].chunks.is_empty(),
+            "committed upload must release raw staging chunks"
+        );
+        remove_session_uploads(&mut uploads, "session-a");
+        assert!(uploads.is_empty());
+    }
+
+    #[test]
+    fn begin_validates_attachment_metadata() {
+        let mut uploads = HashMap::new();
+        let digest = sha(b"abc");
+        let mut params = AttachmentBeginParams {
+            upload_id: "u1".to_string(),
+            session_id: "session-a".to_string(),
+            name: "a.txt".to_string(),
+            mime: "text/plain".to_string(),
+            total_bytes: 3,
+            total_chunks: 1,
+            sha256: digest,
+        };
+        params.session_id.clear();
+        assert_eq!(begin(&mut uploads, &params).unwrap_err().code, -32007);
+        params.session_id = "session-a".to_string();
+        params.name = " ".to_string();
+        assert_eq!(begin(&mut uploads, &params).unwrap_err().code, -32007);
+        params.name = "a.txt".to_string();
+        params.mime = "plain".to_string();
+        assert_eq!(begin(&mut uploads, &params).unwrap_err().code, -32007);
+    }
 }

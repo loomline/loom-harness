@@ -9,8 +9,8 @@ use uuid::Uuid;
 use crate::runtime::{
     ActiveTurnState, PauseRequest, PendingUserMessage, QueuedTurn, RuntimeShared, RuntimeState,
     SessionRuntime, apply_context_info, emit_extension_state_updates_locked,
-    emit_ui_descriptor_updates_locked, messages_match, notification_messages,
-    projected_store_messages, reconcile_pending_user_messages,
+    emit_ui_descriptor_updates_locked, messages_match, projected_store_state,
+    reconcile_pending_user_messages,
 };
 use crate::translate::Translator;
 
@@ -53,13 +53,19 @@ pub async fn emit_user_message_locked(
             },
         )
         .await;
-    let projection = projected_store_messages(shared);
+    let store = shared.store.load(&shared.session_id).ok();
+    let projection = store
+        .as_ref()
+        .map(projected_store_state)
+        .transpose()
+        .ok()
+        .flatten();
     let persisted_before = if entry_backed {
         0
     } else {
         projection
-            .as_deref()
-            .map(|messages| {
+            .as_ref()
+            .map(|(messages, _)| {
                 messages
                     .iter()
                     .filter(|candidate| messages_match(candidate, &message))
@@ -67,11 +73,11 @@ pub async fn emit_user_message_locked(
             })
             .unwrap_or(0)
     };
-    if let Some(messages) = projection.as_deref() {
+    if let Some((messages, synthetic)) = projection.as_ref() {
         state.pending_user_messages = reconcile_pending_user_messages(
             std::mem::take(&mut state.pending_user_messages),
             messages,
-            &notification_messages(messages),
+            synthetic,
         );
     }
     state.pending_user_messages.push(PendingUserMessage {
@@ -599,6 +605,7 @@ mod tests {
                 wake_inputs: vec![WakeInput::new(AgentInput::text("wake steer"))],
             })),
             extension_ui: None,
+            background_tasks: std::sync::Mutex::new(Vec::new()),
         });
         let steers = Arc::new(Mutex::new(Vec::new()));
         {
@@ -668,6 +675,7 @@ mod tests {
                 wake_inputs: vec![WakeInput::entry_backed(AgentInput::text(framed))],
             })),
             extension_ui: None,
+            background_tasks: std::sync::Mutex::new(Vec::new()),
         });
         let steers = Arc::new(Mutex::new(Vec::new()));
         {
@@ -722,6 +730,7 @@ mod tests {
                 ],
             })),
             extension_ui: None,
+            background_tasks: std::sync::Mutex::new(Vec::new()),
         });
         let steers = Arc::new(Mutex::new(Vec::new()));
         {

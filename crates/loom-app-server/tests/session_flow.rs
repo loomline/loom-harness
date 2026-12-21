@@ -134,16 +134,22 @@ async fn prompt_streams_translated_events_with_monotonic_seq_and_persists() {
 
     let events = client.until_agent_end().await;
     assert_eq!(events.len(), 21);
-    for (index, params) in events.iter().enumerate() {
+    let mut durable_seq = 0u64;
+    for params in &events {
         assert_eq!(params.session_id, session_id);
-        assert_eq!(
-            params.seq,
-            index as u64 + 1,
-            "seq must be contiguous from 1"
-        );
+        if params.event.is_transient() {
+            assert_eq!(
+                params.seq, durable_seq,
+                "transient events carry the current durable seq"
+            );
+        } else {
+            durable_seq += 1;
+            assert_eq!(params.seq, durable_seq, "durable seq must be contiguous");
+        }
         assert!(!params.event_id.is_empty());
         assert!(params.timestamp > 0);
     }
+    assert_eq!(durable_seq, 20);
     let mut ids: Vec<&str> = events.iter().map(|p| p.event_id.as_str()).collect();
     ids.sort_unstable();
     ids.dedup();
@@ -358,7 +364,7 @@ async fn prompt_streams_translated_events_with_monotonic_seq_and_persists() {
         .await;
     let snapshot = &load["snapshot"];
     assert_eq!(snapshot["session_id"], session_id);
-    assert_eq!(snapshot["seq"], 21);
+    assert_eq!(snapshot["seq"], 20);
     assert_eq!(snapshot["status"], "idle");
     assert!(snapshot.get("active_turn").is_none() || snapshot["active_turn"].is_null());
     assert_eq!(snapshot["info"]["model"], "test-model");
@@ -930,6 +936,10 @@ async fn replay_omits_transient_tool_updates_but_accepts_their_cursor() {
         .find(|params| matches!(params.event, SessionEvent::ToolUpdate { .. }))
         .expect("live tool_update")
         .seq;
+    assert_eq!(
+        update_seq, 7,
+        "transient update carries the last durable seq"
+    );
     let load = client
         .call("session/load", json!({"session_id": session_id}))
         .await;
@@ -951,14 +961,11 @@ async fn replay_omits_transient_tool_updates_but_accepts_their_cursor() {
         "tool_update must not be replayed: {replayed:?}"
     );
     let seqs: Vec<u64> = replayed.iter().map(|params| params.seq).collect();
-    assert_eq!(
-        seqs,
-        (1..=11)
-            .filter(|seq| *seq != update_seq)
-            .collect::<Vec<_>>()
-    );
+    assert_eq!(seqs, (1..=10).collect::<Vec<_>>());
+    assert_eq!(response["snapshot"]["seq"], 10);
 
-    // A cursor that sits on the transient event itself still replays cleanly.
+    // A cursor carrying the transient event's seq is the same durable position
+    // as the preceding persisted event and replays the remaining durable tail.
     let response = client
         .call(
             "session/subscribe",
@@ -968,7 +975,7 @@ async fn replay_omits_transient_tool_updates_but_accepts_their_cursor() {
     assert_eq!(response["replayed"], true);
     let after_update = client.until_agent_end().await;
     let seqs: Vec<u64> = after_update.iter().map(|params| params.seq).collect();
-    assert_eq!(seqs, vec![9, 10, 11]);
+    assert_eq!(seqs, vec![8, 9, 10]);
 }
 
 #[tokio::test]
@@ -1001,23 +1008,33 @@ async fn durable_journal_does_not_persist_tool_updates() {
     drop(client);
     let _ = handle.await;
 
-    // Restarted runtime restores seq from the persisted journal/watermark and
-    // cannot replay across the transient seq gap, falling back to a snapshot.
+    // The durable log restores only persisted seqs: the transient update left
+    // no gap, so replay from zero succeeds without it and the next session
+    // event continues from the durable head.
     env.push_behavior(RunBehavior::Script(tool_update_script()));
     let (mut second, handle) = spawn_server_with(&env, config, 64 * 1024);
     second.initialize().await;
     let load = second
         .call("session/load", json!({"session_id": session_id}))
         .await;
-    assert_eq!(load["snapshot"]["seq"], 11);
+    assert_eq!(load["snapshot"]["seq"], 10);
     let response = second
         .call(
             "session/subscribe",
             json!({"session_id": session_id, "after_seq": 0, "log_epoch": epoch}),
         )
         .await;
-    assert_eq!(response["replayed"], false);
-    assert_eq!(response["snapshot"]["seq"], 11);
+    assert_eq!(response["replayed"], true);
+    let replayed = second.until_agent_end().await;
+    assert_eq!(
+        replayed.iter().map(|params| params.seq).collect::<Vec<_>>(),
+        (1..=10).collect::<Vec<_>>()
+    );
+    assert!(
+        replayed
+            .iter()
+            .all(|params| !matches!(params.event, SessionEvent::ToolUpdate { .. }))
+    );
     second
         .call(
             "session/prompt",
@@ -1025,6 +1042,6 @@ async fn durable_journal_does_not_persist_tool_updates() {
         )
         .await;
     let events = second.until_agent_end().await;
-    assert_eq!(events.first().unwrap().seq, 12);
+    assert_eq!(events.first().unwrap().seq, 11);
     drop(handle);
 }

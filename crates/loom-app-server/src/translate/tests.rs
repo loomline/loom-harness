@@ -64,6 +64,7 @@ fn oversized_multibyte_tool_result_preview_is_byte_bounded() {
 fn serialize_wire_len(event: &SessionEvent) -> usize {
     let params = loom_protocol::SessionEventParams {
         session_id: "session-1".into(),
+        log_epoch: 1,
         seq: 1,
         event_id: "event-1".into(),
         timestamp: 1,
@@ -726,5 +727,38 @@ mod turn_reset_tests {
                 ..
             }
         ));
+    }
+}
+
+mod custom_and_structured_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn custom_agent_events_map_to_generic_protocol_events() {
+        let mut translator = translator();
+        let payload = json!({"kind": "host_progress", "step": 2});
+        let events = translator.translate(&AgentEvent::Custom(payload.clone()));
+        assert_eq!(events, vec![SessionEvent::Custom { data: payload }]);
+    }
+
+    #[test]
+    fn tool_preview_preserves_structured_output() {
+        let mut result = ToolResult::text("x".repeat(TOOL_PREVIEW_BYTES * 3));
+        result.structured_output = Some(json!({"rows": [1, 2, 3]}));
+        let preview = preview_result(&result);
+        assert_eq!(preview.structured_output, result.structured_output);
+
+        let mut translator = translator();
+        let events = translator.translate(&AgentEvent::ToolExecutionEnd {
+            tool_call_id: "c1".to_string(),
+            tool_name: "read".to_string(),
+            result,
+            is_error: false,
+        });
+        let SessionEvent::ToolEnd { result, .. } = &events[0] else {
+            panic!("expected tool_end");
+        };
+        assert_eq!(result.structured_output, Some(json!({"rows": [1, 2, 3]})));
     }
 }

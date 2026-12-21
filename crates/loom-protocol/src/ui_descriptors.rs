@@ -523,7 +523,8 @@ impl ClientUiCapabilities {
 /// Accepts the legacy boolean `extension_ui` flag (true means every descriptor
 /// slot plus render descriptors), or an object under `extension_ui`, `ui`, or
 /// the capabilities root with `slots`, `rich_ui`, and `ui_resources` fields.
-/// Unknown capability fields are ignored. Missing or false yields no support.
+/// Unknown capability fields are ignored. Structured objects fail closed:
+/// omitted fields mean no support rather than inheriting every slot.
 pub fn parse_client_ui_capabilities(
     capabilities: Option<&JsonValue>,
 ) -> Result<ClientUiCapabilities, LoomError> {
@@ -550,7 +551,9 @@ pub fn parse_client_ui_capabilities(
         JsonValue::Bool(false) => Ok(ClientUiCapabilities::none()),
         JsonValue::Bool(true) => Ok(ClientUiCapabilities::all()),
         JsonValue::Object(object) => {
-            let mut caps = ClientUiCapabilities::all();
+            // Structured capability objects default every omitted field to
+            // absent/false; only the legacy boolean form enables all slots.
+            let mut caps = ClientUiCapabilities::none();
             if let Some(slots) = object.get("slots") {
                 let array = slots.as_array().ok_or_else(|| {
                     invalid(

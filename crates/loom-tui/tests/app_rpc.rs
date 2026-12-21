@@ -29,6 +29,7 @@ fn opened_ok(state_id: &str, snapshot: Snapshot) -> RpcOutcome {
 fn event_for(session_id: &str, seq: u64, event: SessionEvent) -> SessionEventParams {
     SessionEventParams {
         session_id: session_id.to_string(),
+        log_epoch: 1,
         seq,
         event_id: format!("evt-{seq}"),
         timestamp: 1_700_000_000_000 + seq,
@@ -79,22 +80,26 @@ fn opened_replaces_state_and_opens_pending_modals() {
     assert!(state.commands.iter().any(|c| c.name == "deploy"));
 
     // Cursor is seeded from the new snapshot.
-    let stale = state.handle_session_event(&event_for(
+    let mut stale_event = event_for(
         "session-9",
         5,
         SessionEvent::AgentEnd {
             reason: loom_core::AgentEndReason::Completed,
         },
-    ));
+    );
+    stale_event.log_epoch = 2;
+    let stale = state.handle_session_event(&stale_event);
     assert!(stale.is_empty());
     assert!(state.running);
-    let fresh = state.handle_session_event(&event_for(
+    let mut fresh_event = event_for(
         "session-9",
         6,
         SessionEvent::AgentEnd {
             reason: loom_core::AgentEndReason::Completed,
         },
-    ));
+    );
+    fresh_event.log_epoch = 2;
+    let fresh = state.handle_session_event(&fresh_event);
     assert_eq!(fresh, vec![Effect::RefreshSnapshot]);
     assert!(!state.running);
 }

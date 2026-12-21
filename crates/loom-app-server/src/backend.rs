@@ -1,10 +1,12 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use async_trait::async_trait;
 use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, LoomError, MediaKind,
-    PendingInteraction, PermissionBroker, PermissionRequest, UserInputBroker,
+    PendingInteraction, PermissionBroker, PermissionMode, PermissionRequest, UserInputBroker,
 };
 use loom_protocol::methods;
 use loom_protocol::results::{CommandInfo, ExtensionInfo, ModelSummary};
@@ -104,6 +106,64 @@ impl WakeInput {
     }
 }
 
+/// Gate deciding whether a registered method is advertised and dispatched for
+/// a connection's capabilities. Hosts can gate custom methods by a named
+/// capability or an arbitrary predicate.
+#[derive(Clone)]
+pub struct MethodGate {
+    predicate: Arc<dyn Fn(&BackendCapabilities) -> bool + Send + Sync>,
+    description: String,
+}
+
+impl MethodGate {
+    /// Gates a method on a named host capability. Built-in capability flag
+    /// names (`attachments`, `extensions`, `ui_descriptors`, and so on) are
+    /// recognized, and any other name checks
+    /// [`BackendCapabilities::host_capabilities`].
+    pub fn capability(name: impl Into<String>) -> Self {
+        let name = name.into();
+        let description = format!("capability:{name}");
+        let capability = name.clone();
+        Self {
+            predicate: Arc::new(move |capabilities| capabilities.has_capability(&capability)),
+            description,
+        }
+    }
+
+    /// Gates a method on a host-provided predicate.
+    pub fn predicate<F>(predicate: F) -> Self
+    where
+        F: Fn(&BackendCapabilities) -> bool + Send + Sync + 'static,
+    {
+        Self {
+            predicate: Arc::new(predicate),
+            description: "predicate".to_string(),
+        }
+    }
+
+    /// True when the method is enabled under `capabilities`.
+    pub fn allows(&self, capabilities: &BackendCapabilities) -> bool {
+        (self.predicate)(capabilities)
+    }
+}
+
+impl fmt::Debug for MethodGate {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_tuple("MethodGate")
+            .field(&self.description)
+            .finish()
+    }
+}
+
+impl PartialEq for MethodGate {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.predicate, &other.predicate)
+    }
+}
+
+impl Eq for MethodGate {}
+
 /// Host capabilities declared for one server connection. The app-server uses
 /// these flags to decide which features and methods it advertises in
 /// `initialize` and whether a method request is accepted. Defaults enable every
@@ -124,6 +184,15 @@ pub struct BackendCapabilities {
     pub ui_resources: bool,
     pub streaming: bool,
     pub media: Vec<MediaKind>,
+    /// Permission mode names accepted by `session/set_permission_mode`.
+    pub permission_modes: Vec<String>,
+    /// Extension host API version reported by `initialize` when extensions are
+    /// enabled.
+    pub api_version: u32,
+    /// Host-defined named capabilities checked by [`MethodGate::capability`].
+    pub host_capabilities: BTreeSet<String>,
+    /// Host-registered gates for custom (or built-in) methods.
+    pub method_gates: BTreeMap<String, MethodGate>,
 }
 
 impl Default for BackendCapabilities {
@@ -148,22 +217,107 @@ impl Default for BackendCapabilities {
                 MediaKind::Video,
                 MediaKind::File,
             ],
+            permission_modes: PermissionMode::BUILTIN_MODES
+                .iter()
+                .map(|mode| (*mode).to_string())
+                .collect(),
+            api_version: loom_protocol::EXTENSION_API_VERSION,
+            host_capabilities: BTreeSet::new(),
+            method_gates: BTreeMap::new(),
         }
     }
 }
 
 impl BackendCapabilities {
+    /// Sets the full list of accepted permission mode names.
+    pub fn with_permission_modes<I, S>(mut self, modes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.permission_modes = modes.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Adds one extra accepted permission mode name when absent.
+    pub fn with_permission_mode(mut self, mode: impl Into<String>) -> Self {
+        let mode = mode.into();
+        if !self.permission_modes.contains(&mode) {
+            self.permission_modes.push(mode);
+        }
+        self
+    }
+
+    /// Sets the advertised extension host API version.
+    pub fn with_api_version(mut self, api_version: u32) -> Self {
+        self.api_version = api_version;
+        self
+    }
+
+    /// Enables one host-defined named capability.
+    pub fn with_host_capability(mut self, capability: impl Into<String>) -> Self {
+        self.host_capabilities.insert(capability.into());
+        self
+    }
+
+    /// Registers a gate for `method`.
+    pub fn with_method_gate(mut self, method: impl Into<String>, gate: MethodGate) -> Self {
+        self.method_gates.insert(method.into(), gate);
+        self
+    }
+
+    /// Registers a named-capability gate for `method`.
+    pub fn with_method_capability(
+        self,
+        method: impl Into<String>,
+        capability: impl Into<String>,
+    ) -> Self {
+        self.with_method_gate(method, MethodGate::capability(capability))
+    }
+
+    /// True when the named capability flag or host-defined capability is
+    /// enabled.
+    pub fn has_capability(&self, name: &str) -> bool {
+        match name {
+            "plan" => self.plan,
+            "commands" => self.commands,
+            "extensions" => self.extensions,
+            "files_search" => self.files_search,
+            "attachments" => self.attachments,
+            "steering" => self.steering,
+            "compaction_events" => self.compaction_events,
+            "retry_events" => self.retry_events,
+            "durable_journal" => self.durable_journal,
+            "ui_descriptors" => self.ui_descriptors,
+            "ui_rich_documents" => self.ui_rich_documents,
+            "ui_resources" => self.ui_resources,
+            "streaming" => self.streaming,
+            _ => self.host_capabilities.contains(name),
+        }
+    }
+
+    /// True when `mode` is in the advertised permission mode list.
+    pub fn allows_permission_mode(&self, mode: &str) -> bool {
+        !mode.trim().is_empty() && self.permission_modes.iter().any(|item| item == mode)
+    }
+
+    /// Extension custom UI documents and descriptor slots are both part of the
+    /// host's extension UI surface.
+    pub fn extension_ui_enabled(&self) -> bool {
+        self.extensions && self.ui_descriptors
+    }
+
     /// Whether `method` is enabled under these capabilities. Feature switches
     /// without a dedicated request method (media, compaction/retry events, UI
     /// documents) are reflected in `initialize` capabilities and prompt
-    /// validation.
+    /// validation. Method-specific host gates are evaluated after the
+    /// built-in feature switches.
     pub fn supports_method(&self, method: &str) -> bool {
-        match method {
+        let enabled = match method {
             methods::SESSION_PLAN => self.plan,
             methods::COMMAND_LIST | methods::COMMAND_RUN => self.commands,
-            methods::EXTENSION_LIST | methods::EXTENSION_RELOAD | methods::EXTENSION_UI_RESOLVE => {
-                self.extensions
-            }
+            methods::EXTENSION_LIST | methods::EXTENSION_RELOAD => self.extensions,
+            methods::EXTENSION_UI_RESOLVE => self.extension_ui_enabled(),
             methods::FILES_SEARCH | methods::FILES_SEARCH_CANCEL => self.files_search,
             methods::ATTACHMENT_BEGIN
             | methods::ATTACHMENT_CHUNK
@@ -171,6 +325,13 @@ impl BackendCapabilities {
             | methods::ATTACHMENT_ABORT
             | methods::ARTIFACT_READ => self.attachments,
             _ => true,
+        };
+        if !enabled {
+            return false;
+        }
+        match self.method_gates.get(method) {
+            Some(gate) => gate.allows(self),
+            None => true,
         }
     }
 }

@@ -73,6 +73,7 @@ async fn connect_pair() -> (AppClient, EventStream, Peer) {
 fn session_event(session_id: &str, seq: u64, event_id: &str, event: SessionEvent) -> Value {
     serde_json::to_value(SessionEventParams {
         session_id: session_id.to_string(),
+        log_epoch: 1,
         seq,
         event_id: event_id.to_string(),
         timestamp: 100 + seq,

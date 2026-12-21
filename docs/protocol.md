@@ -100,7 +100,8 @@ through `parse_client_ui_capabilities`: the legacy boolean
 `"extension_ui": true` enables every descriptor slot plus render descriptors,
 while a structured object under `extension_ui` (or `ui`/root fields as
 described in [Protocol schema](protocol-schema.md)) recognizes `slots`,
-`rich_ui`, and `ui_resources`; absent or false means no extension UI support.
+`rich_ui`, and `ui_resources`; absent, false, or omitted fields in a structured
+object mean no support (fail closed).
 Other capability fields are ignored. `protocol_version` is optional for the
 client and defaults to the current `PROTOCOL_VERSION` (`1`). Any other value
 fails with `-32600` invalid request and
@@ -124,16 +125,19 @@ Result:
     "durable_journal": true,
     "ui_descriptors": ["status", "widget", "header", "footer", "toast", "render"],
     "ui_rich_documents": true,
-    "ui_resources": true
+    "ui_resources": true,
+    "permission_modes": ["default", "accept-edits", "bypass", "dont-ask"]
   },
   "workspace": {"root": "/path/to/workspace", "name": "workspace"}
 }
 ```
 
 - `protocol_version` reports the accepted wire protocol version
-  (`loom_protocol::PROTOCOL_VERSION`). `api_version` reports the extension host
-  API version the server implements (`loom_protocol::EXTENSION_API_VERSION`,
-  currently `1`); older servers that omit it deserialize as `0`.
+  (`loom_protocol::PROTOCOL_VERSION`). `api_version` reports the host's
+  advertised extension API version (`BackendCapabilities::api_version`,
+  defaulting to `loom_protocol::EXTENSION_API_VERSION`) when extensions are
+  enabled, and `0` when extensions are disabled; older servers that omit it
+  deserialize as `0`.
 - `server_info.name` defaults to `loom-app-server` and is configurable on
   `ServerConfig`; `server_info.version` is the crate version.
 - `workspace` is optional (`WorkspaceInfo`): `root` is the workspace path
@@ -147,11 +151,16 @@ Result:
   host capabilities: built-in protocol methods in the
   `loom_protocol::methods::ALL` order (34 methods, including
   `session/set_thinking`, `session/unsubscribe`, `command/list`, `command/run`,
-  `extension/list`, `extension/reload`, `files/search`, `files/search/cancel`,
-  and `extension/ui/resolve`) followed by sorted custom methods registered with
-  `ServerConfig::with_method`. A custom handler with a built-in name replaces
-  the built-in. Methods disabled by `BackendCapabilities` are omitted and
-  requests for them fail with `-32601`.
+  `extension/list`, `extension/reload`, and `extension/ui/resolve`; the
+  optional `files/search` and `files/search/cancel` methods appear only when a
+  workspace is configured) followed by sorted custom methods registered with
+  `ServerConfig::with_method`. Custom methods can carry host capability gates
+  (`ServerConfig::with_method_capability` / `with_gated_method` or
+  `BackendCapabilities::method_gates`); `extension/ui/resolve` requires both
+  the `extensions` and `ui_descriptors` host capabilities. A custom handler
+  with a built-in name replaces the built-in. Methods disabled by
+  `BackendCapabilities` or gated out are omitted and requests for them fail
+  with `-32601`.
 - `durable_journal` is true only when the host capability enables it and the
   host configured a journal directory (`ServerConfig::with_journal_dir`). The
   reference CLI `--app-server` enables it under
@@ -165,7 +174,10 @@ Result:
 - Host capability flags (`ServerConfig::with_capabilities`) also gate the other
   fields: `attachments`, `streaming`, `compaction_events`, and `retry_events`
   reflect their flags; `steering` is `["steer", "follow_up"]` when enabled and
-  empty otherwise; `media` is the connection's configured media kind list.
+  empty otherwise; `media` is the connection's configured media kind list;
+  `permission_modes` lists the accepted `session/set_permission_mode` mode
+  names (built-in modes by default, customizable with
+  `BackendCapabilities::with_permission_mode` / `with_permission_modes`).
 
 ## Sessions
 
@@ -529,20 +541,25 @@ Result:
 {
   "commands": [
     {"name": "review", "description": "Review the diff", "kind": "extension",
-     "source": "review-ext"},
+     "source": "review-ext", "output_action": "display"},
     {"name": "init", "description": "Initialize the workspace", "kind": "template",
-     "argument_hint": "$1"},
+     "argument_hint": "$1", "output_action": "submit_to_model"},
     {"name": "rust-skill", "description": "Rust helper", "kind": "skill",
-     "source": "skills/rust"},
-    {"name": "help", "description": "Built-in", "kind": "builtin"}
+     "source": "skills/rust", "output_action": "submit_to_model"},
+    {"name": "help", "description": "Built-in", "kind": "builtin",
+     "output_action": "display"}
   ]
 }
 ```
 
-- `kind` is one of `extension` (extension-provided command), `skill` (skill
-  trigger), `template` (prompt template), or `builtin` (host built-in).
+- `output_action` is `display` (show the returned text locally) or
+  `submit_to_model` (submit it as a user prompt); clients branch on this field
+  rather than on `kind`.
+- `kind` is an optional hint: `extension`, `skill`, `template`, or `builtin`.
 - `description` defaults to the empty string; `source` and `argument_hint` are
-  optional and omitted when absent.
+  optional and omitted when absent. `hidden: true` hides a descriptor from
+  client palettes while keeping it runnable; `overrides_local: true` lets a
+  server descriptor replace a same-named client-local command.
 - The coding-agent backend reports its built-in extension-registered commands
   through the same listing, for example `mcp` with kind `extension` and source
   `builtin`; `command/run` executes them through the same path as the REPL.
@@ -976,6 +993,7 @@ Every session event is one notification:
   "method": "session/event",
   "params": {
     "session_id": "<id>",
+    "log_epoch": 12345,
     "seq": 42,
     "event_id": "<uuid>",
     "timestamp": 1760000000000,
@@ -984,7 +1002,12 @@ Every session event is one notification:
 }
 ```
 
-- `seq` is monotonic per session within a `log_epoch`; `timestamp` is Unix
+- Every `session/event` params object carries `log_epoch`; `seq` counts only
+  persisted durable events per session within that epoch. Transient
+  `tool_update` events carry the current durable `seq` (not a new number), do
+  not advance it, and are never persisted or counted in replay coverage.
+  Events with no dedicated variant travel as
+  `{ "type": "custom", "data": <host value> }`; `timestamp` is Unix
   milliseconds; `event_id` is a unique id per notification.
 - Events are immutable once emitted.
 
@@ -1010,6 +1033,9 @@ Every session event is one notification:
 | `compaction_end` | `trigger`, `outcome`, optional `error`, `context` | Compaction finished (`compacted`, `skipped`, `failed`); `context` is present when the backend reports usage after a successful manual compaction |
 | `state_changed` | `info` | Visible session metadata changed (see `SessionInfo` below) |
 | `error` | `error`, optional `turn_id` | Runtime error (structured `LoomError`) |
+| `extension_state` | `extension`, `key`, `revision`, `value`, optional `status` | Replayable extension state update |
+| `ui_descriptors` | optional `descriptors`, `render_descriptors` | Full replacement of declarative UI descriptors |
+| `custom` | optional `data` | Opaque host-defined event payload |
 
 `message_delta.delta` is block-indexed:
 
@@ -1029,8 +1055,9 @@ Oversized inline base64 media blocks in `tool_end` and `message_end` are
 replaced by a bounded text placeholder describing the media type and size; the
 session transcript and artifact store keep the full text and media, and the
 optional `truncated` field `{total_bytes, ref}` points to the stored artifact.
-`tool_update` events are transient: they stream live and consume a `seq`, but
-are excluded from the in-memory and durable journals and are never replayed.
+`tool_update` events are transient: they stream live with the current durable
+`seq` (without advancing it), are excluded from the in-memory and durable
+journals, and are never replayed or counted in replay coverage.
 
 For a runtime failure the translator emits `error`, then a closing `turn_end`
 with `reason: "error"` if a turn is open, then `agent_end` with reason `error`.
@@ -1181,7 +1208,11 @@ These are host-library knobs on `ServerConfig`, not wire fields:
   a custom handler with a built-in name replaces the built-in, and handlers
   return `MethodOutcome::Result(Value)` or `MethodOutcome::Responded` when they
   already sent their own response. Custom handlers are advertised after
-  protocol methods in sorted order.
+  protocol methods in sorted order unless a registered capability gate
+  disables them.
+- `session_list_decorator` — optional host hook applied to each stored
+  session when building `session/list` entries (for example to derive
+  `parent_session_id` from host relationship records).
 
 The host binds the coding agent through the `SessionBackend` trait and
 `BackendFactory`: `SessionBackend` exposes `session_id`, `model`, `store`,

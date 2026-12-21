@@ -607,6 +607,7 @@ fn protocol_capability_negotiation_and_type_roundtrips() {
             ui_descriptors: vec!["status".to_string(), "render".to_string()],
             ui_rich_documents: true,
             ui_resources: true,
+            permission_modes: Vec::new(),
         },
         workspace: Some(WorkspaceInfo {
             root: "/workspace".to_string(),
@@ -729,6 +730,7 @@ fn protocol_capability_negotiation_and_type_roundtrips() {
 
     let event_params = SessionEventParams {
         session_id: "session-1".to_string(),
+        log_epoch: 1,
         seq: 3,
         event_id: "evt-3".to_string(),
         timestamp: 1_700_000_000_000,
@@ -748,6 +750,7 @@ fn protocol_capability_negotiation_and_type_roundtrips() {
 
     let ui_event = SessionEventParams {
         session_id: "session-1".to_string(),
+        log_epoch: 1,
         seq: 4,
         event_id: "evt-4".to_string(),
         timestamp: 1_700_000_000_001,

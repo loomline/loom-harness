@@ -67,6 +67,9 @@ fn command_and_extension_results_roundtrip_with_wire_names() {
             kind: CommandKind::Extension,
             source: Some("review-ext".into()),
             argument_hint: None,
+            output_action: CommandOutputAction::Display,
+            hidden: false,
+            overrides_local: false,
         },
         CommandInfo {
             name: "rust-helper".into(),
@@ -74,6 +77,9 @@ fn command_and_extension_results_roundtrip_with_wire_names() {
             kind: CommandKind::Skill,
             source: Some("skills/rust".into()),
             argument_hint: Some("<target>".into()),
+            output_action: CommandOutputAction::SubmitToModel,
+            hidden: false,
+            overrides_local: false,
         },
         CommandInfo {
             name: "init".into(),
@@ -81,6 +87,9 @@ fn command_and_extension_results_roundtrip_with_wire_names() {
             kind: CommandKind::Template,
             source: None,
             argument_hint: Some("$1".into()),
+            output_action: CommandOutputAction::SubmitToModel,
+            hidden: false,
+            overrides_local: false,
         },
         CommandInfo {
             name: "help".into(),
@@ -88,6 +97,9 @@ fn command_and_extension_results_roundtrip_with_wire_names() {
             kind: CommandKind::Builtin,
             source: None,
             argument_hint: None,
+            output_action: CommandOutputAction::Display,
+            hidden: false,
+            overrides_local: false,
         },
     ];
     let list = CommandListResult {
@@ -101,8 +113,20 @@ fn command_and_extension_results_roundtrip_with_wire_names() {
         .map(|command| command["kind"].as_str().unwrap())
         .collect();
     assert_eq!(kinds, vec!["extension", "skill", "template", "builtin"]);
+    let actions: Vec<&str> = value["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|command| command["output_action"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        actions,
+        vec!["display", "submit_to_model", "submit_to_model", "display"]
+    );
     assert!(value["commands"][0].get("argument_hint").is_none());
     assert!(value["commands"][2].get("source").is_none());
+    assert!(value["commands"][0].get("hidden").is_none());
+    assert!(value["commands"][0].get("overrides_local").is_none());
     assert_eq!(value["commands"][1]["argument_hint"], "<target>");
     let decoded: CommandListResult = serde_json::from_value(value).unwrap();
     assert_eq!(decoded, list);

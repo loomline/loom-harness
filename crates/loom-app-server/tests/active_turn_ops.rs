@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use common::{RunBehavior, TestClient, TestEnv, create_session, prompt_params, spawn_server};
 use loom_protocol::SessionEvent;
-use loom_protocol::results::{CommandInfo, CommandKind, ExtensionInfo};
+use loom_protocol::results::{CommandInfo, CommandKind, CommandOutputAction, ExtensionInfo};
 use serde_json::json;
 
 async fn wait_for_message_delta(client: &mut TestClient) {
@@ -25,6 +25,9 @@ async fn readonly_lists_respond_while_turn_awaits_approval() {
         kind: CommandKind::Template,
         source: None,
         argument_hint: None,
+        output_action: CommandOutputAction::SubmitToModel,
+        hidden: false,
+        overrides_local: false,
     }]);
     env.set_extensions(
         7,

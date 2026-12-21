@@ -10,8 +10,8 @@ use loom_core::{ErrorKind, LoomError};
 use loom_protocol::error_codes;
 use loom_protocol::jsonrpc::{Request, RpcError};
 use loom_protocol::params::{
-    EXTENSION_API_VERSION, InitializeParams, InitializeResult, PROTOCOL_VERSION,
-    ServerCapabilities, ServerInfo, StreamingCapabilities,
+    InitializeParams, InitializeResult, PROTOCOL_VERSION, ServerCapabilities, ServerInfo,
+    StreamingCapabilities,
 };
 use loom_protocol::ui_descriptors::UiCapabilitySlot;
 use serde::de::DeserializeOwned;
@@ -69,6 +69,11 @@ pub async fn initialize(state: &ConnectionState, request: &Request) -> Result<Va
     let ui_capabilities =
         loom_protocol::ui_descriptors::parse_client_ui_capabilities(params.capabilities.as_ref())
             .map_err(|error| RpcError::with_error_info(error_codes::INVALID_REQUEST, error))?;
+    let ui_capabilities = if state.config.capabilities.extension_ui_enabled() {
+        ui_capabilities
+    } else {
+        loom_protocol::ui_descriptors::ClientUiCapabilities::none()
+    };
     state.extension_ui.set_capabilities(ui_capabilities);
     state.mark_initialized();
     let capabilities = &state.config.capabilities;
@@ -91,7 +96,11 @@ pub async fn initialize(state: &ConnectionState, request: &Request) -> Result<Va
             version: state.config.server_version.clone(),
         },
         protocol_version: PROTOCOL_VERSION,
-        api_version: EXTENSION_API_VERSION,
+        api_version: if capabilities.extensions {
+            capabilities.api_version
+        } else {
+            0
+        },
         capabilities: ServerCapabilities {
             attachments: capabilities.attachments,
             streaming: StreamingCapabilities {
@@ -109,6 +118,7 @@ pub async fn initialize(state: &ConnectionState, request: &Request) -> Result<Va
             ui_descriptors,
             ui_rich_documents: capabilities.ui_descriptors && capabilities.ui_rich_documents,
             ui_resources: capabilities.ui_descriptors && capabilities.ui_resources,
+            permission_modes: capabilities.permission_modes.clone(),
         },
         workspace: state.config.workspace.clone(),
     };
@@ -121,7 +131,7 @@ pub async fn initialize(state: &ConnectionState, request: &Request) -> Result<Va
 pub async fn dispatch(state: Arc<ConnectionState>, request: Request) {
     let id = request.id.clone();
     let method = request.method.clone();
-    if !state.config.capabilities.supports_method(&method) {
+    if !state.supports_method(&method) {
         state
             .send_error(id, RpcError::method_not_found(&method))
             .await;

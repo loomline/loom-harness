@@ -26,7 +26,7 @@ pub mod turn;
 
 pub use backend::{
     ApprovalRecorder, BackendCapabilities, BackendFactory, BackendRequest, ChildEventSerializer,
-    PlanState, RememberedApproval, SessionBackend, SteerSink, WakeInput,
+    MethodGate, PlanState, RememberedApproval, SessionBackend, SteerSink, WakeInput,
 };
 pub use extension_ui::{
     DEFAULT_EXTENSION_UI_TIMEOUT, ExtensionUiBroker, ExtensionUiHandle, ExtensionUiRequest,
@@ -34,4 +34,4 @@ pub use extension_ui::{
     filter_resources_for_client,
 };
 pub use handlers::{MethodHandler, MethodOutcome};
-pub use server::{ServerConfig, serve};
+pub use server::{ServerConfig, SessionListDecorator, serve};

@@ -101,7 +101,7 @@ capabilities (`InitializeParams`, `InitializeCapabilities`, `ClientInfo`,
 `extension_ui` (or `ui` / root fields for compatibility) and recognizes legacy
 boolean `extension_ui: true` as enabling extension UI. The structured form
 supports `slots` (subset of `status`, `widget`, `header`, `footer`, `toast`,
-`render`), `rich_ui`, and `ui_resources`. The server advertises extension UI
+`render`), `rich_ui`, and `ui_resources`; omitted fields mean no support. The server advertises extension UI
 support through `ServerCapabilities`; absent or false client support rejects
 broker `show` with `-32602` and `details.reason:
 "extension_ui_unsupported"`. Host `BackendCapabilities` can disable UI
@@ -109,7 +109,8 @@ descriptor advertisement and related `ui_rich_documents`/`ui_resources` flags.
 Resource declarations use `ui://<extension>/<path>`
 URIs, CSP HTTPS origins, required `fallback_text`, and permissions from
 `read_session`, `write_session`, `clipboard_read`, `clipboard_write`, and
-`network`.
+`network`. Declarations are session-scoped and cleared when the session
+closes, unsubscribes, deletes, or reloads extensions.
 
 See [app-server protocol](protocol.md) for method behavior and event
 streaming.

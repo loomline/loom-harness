@@ -115,6 +115,7 @@ fn runtime(id: &str, label: &str, client: AppClient) -> ConnectionRuntime {
 fn params(session_id: &str, seq: u64, event: SessionEvent) -> SessionEventParams {
     SessionEventParams {
         session_id: session_id.to_string(),
+        log_epoch: 1,
         seq,
         event_id: format!("evt-{seq}"),
         timestamp: 1_700_000_000_000 + seq,

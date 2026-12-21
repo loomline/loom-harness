@@ -79,6 +79,7 @@ fn initialize_roundtrip_and_capabilities_defaults() {
             ui_descriptors: vec!["status".into(), "render".into()],
             ui_rich_documents: true,
             ui_resources: true,
+            permission_modes: Vec::new(),
         },
         workspace: None,
     };

@@ -62,10 +62,16 @@ async fn initialize_handshake_sequence_and_capabilities() {
     assert_eq!(result["capabilities"]["retry_events"], true);
     assert_eq!(result["capabilities"]["durable_journal"], false);
     assert!(result.get("workspace").is_none());
+    assert_eq!(
+        result["capabilities"]["permission_modes"],
+        json!(["default", "accept-edits", "bypass", "dont-ask"])
+    );
     let methods = result["capabilities"]["methods"]
         .as_array()
         .expect("methods array");
     let method_names: Vec<&str> = methods.iter().filter_map(Value::as_str).collect();
+    assert!(!method_names.contains(&"files/search"));
+    assert!(!method_names.contains(&"files/search/cancel"));
     for expected in [
         "initialize",
         "model/list",
@@ -99,8 +105,6 @@ async fn initialize_handshake_sequence_and_capabilities() {
         "extension/list",
         "extension/reload",
         "extension/ui/resolve",
-        "files/search",
-        "files/search/cancel",
     ] {
         assert!(
             method_names.contains(&expected),

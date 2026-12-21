@@ -175,6 +175,7 @@ async fn session_event_and_snapshot_decode_ui_descriptors_and_resources() {
     };
     let params = SessionEventParams {
         session_id: "sess-1".to_string(),
+        log_epoch: 1,
         seq: 2,
         event_id: "e2".to_string(),
         timestamp: 43,

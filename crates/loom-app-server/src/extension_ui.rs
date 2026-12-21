@@ -17,7 +17,7 @@ use loom_protocol::ui::{
 };
 use loom_protocol::ui_descriptors::{
     ClientUiCapabilities, REASON_UI_UNSUPPORTED, UiDescriptor, UiRenderDescriptor,
-    UiResourceDeclaration, validate_ui_resource_declaration,
+    UiResourceDeclaration, validate_ui_resource_declaration, validate_ui_resources,
 };
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
@@ -168,7 +168,9 @@ pub struct ExtensionUiShared {
     outbound: mpsc::Sender<Outbound>,
     outbound_close: CancellationToken,
     registry: Mutex<Registry>,
-    resources: Mutex<BTreeMap<String, UiResourceDeclaration>>,
+    /// Declared `ui://` resources grouped by session id so declarations never
+    /// leak across sessions and can be dropped on session close/reload.
+    resources: Mutex<BTreeMap<String, BTreeMap<String, UiResourceDeclaration>>>,
 }
 
 impl ExtensionUiShared {
@@ -215,7 +217,12 @@ impl ExtensionUiShared {
         self.capabilities().is_enabled()
     }
 
-    pub fn declare_resource(&self, declaration: UiResourceDeclaration) -> Result<(), LoomError> {
+    /// Declares or replaces a resource for `session_id`.
+    pub fn declare_resource(
+        &self,
+        session_id: &str,
+        declaration: UiResourceDeclaration,
+    ) -> Result<(), LoomError> {
         validate_ui_resource_declaration(&declaration)?;
         if !self.capabilities().supports_resources() {
             return Err(ui_resource_unsupported());
@@ -223,32 +230,60 @@ impl ExtensionUiShared {
         if self.outbound_close.is_cancelled() {
             return Err(LoomError::cancel());
         }
-        self.resources
+        let mut sessions = self
+            .resources
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(declaration.uri.clone(), declaration);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = sessions.entry(session_id.to_string()).or_default();
+        let mut candidate = entry.clone();
+        candidate.insert(declaration.uri.clone(), declaration);
+        let resources: Vec<UiResourceDeclaration> = candidate.values().cloned().collect();
+        validate_ui_resources(&resources)?;
+        *entry = candidate;
         Ok(())
     }
 
-    pub fn withdraw_resource(&self, uri: &str) -> Result<(), LoomError> {
+    /// Withdraws a resource declared by `session_id`.
+    pub fn withdraw_resource(&self, session_id: &str, uri: &str) -> Result<(), LoomError> {
         if !self.capabilities().supports_resources() {
             return Err(ui_resource_unsupported());
         }
-        self.resources
+        let mut sessions = self
+            .resources
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(uri);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = sessions.get_mut(session_id) {
+            entry.remove(uri);
+            if entry.is_empty() {
+                sessions.remove(session_id);
+            }
+        }
         Ok(())
     }
 
-    /// Currently declared resources, sorted by URI.
-    pub fn ui_resources(&self) -> Vec<UiResourceDeclaration> {
+    /// Currently declared resources for `session_id`, sorted by URI.
+    pub fn ui_resources(&self, session_id: &str) -> Vec<UiResourceDeclaration> {
         self.resources
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .values()
-            .cloned()
-            .collect()
+            .get(session_id)
+            .map(|entry| entry.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Drops every declared resource for `session_id`.
+    pub fn clear_session_resources(&self, session_id: &str) {
+        self.resources
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(session_id);
+    }
+
+    fn clear_all_resources(&self) {
+        self.resources
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
     }
 
     fn lock_registry(&self) -> MutexGuard<'_, Registry> {
@@ -331,9 +366,11 @@ impl ExtensionUiShared {
         }
     }
 
-    /// Closes every pending UI request bound to `session_id` (session delete,
-    /// cancel, extension reload). Waiters fail with a cancelled error.
+    /// Closes every pending UI request bound to `session_id` and drops its
+    /// declared resources (session delete, cancel, unsubscribe, extension
+    /// reload). Waiters fail with a cancelled error.
     pub async fn close_session(&self, session_id: &str, reason: &str) {
+        self.clear_session_resources(session_id);
         let target = session_id.to_string();
         let session_ids = {
             let registry = self.lock_registry();
@@ -351,8 +388,10 @@ impl ExtensionUiShared {
             .await;
     }
 
-    /// Closes every pending UI request on the connection.
+    /// Closes every pending UI request on the connection and drops all
+    /// session-scoped resource declarations.
     pub async fn close_all(&self, reason: &str) {
+        self.clear_all_resources();
         self.close_matching(|_| true, reason).await;
     }
 
@@ -533,14 +572,19 @@ impl ExtensionUiShared {
 }
 
 /// Concrete broker constructed by the app-server and installed on each
-/// backend runtime. Delegates to the connection-wide [`ExtensionUiShared`].
+/// backend runtime. Delegates to the connection-wide [`ExtensionUiShared`] and
+/// binds resource declarations to its session.
 pub struct ProtocolExtensionUiBroker {
     shared: Arc<ExtensionUiShared>,
+    session_id: String,
 }
 
 impl ProtocolExtensionUiBroker {
-    pub fn new(shared: Arc<ExtensionUiShared>) -> Self {
-        Self { shared }
+    pub fn new(shared: Arc<ExtensionUiShared>, session_id: impl Into<String>) -> Self {
+        Self {
+            shared,
+            session_id: session_id.into(),
+        }
     }
 }
 
@@ -578,10 +622,10 @@ impl ExtensionUiBroker for ProtocolExtensionUiBroker {
         &self,
         declaration: UiResourceDeclaration,
     ) -> Result<(), LoomError> {
-        self.shared.declare_resource(declaration)
+        self.shared.declare_resource(&self.session_id, declaration)
     }
 
     async fn withdraw_ui_resource(&self, uri: &str) -> Result<(), LoomError> {
-        self.shared.withdraw_resource(uri)
+        self.shared.withdraw_resource(&self.session_id, uri)
     }
 }

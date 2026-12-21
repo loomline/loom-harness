@@ -193,6 +193,7 @@ fn runtime(
 fn event_params(session_id: &str, seq: u64, event: SessionEvent) -> SessionEventParams {
     SessionEventParams {
         session_id: session_id.to_string(),
+        log_epoch: 1,
         seq,
         event_id: format!("evt-{seq}"),
         timestamp: 1_700_000_000_000 + seq,
@@ -373,7 +374,9 @@ async fn resubscribe_sends_cursor_from_tab_state() {
             snapshot("s1", 3, 12, Vec::new()),
         )],
     );
-    shell.handle_connection_event("conn-a", session_event("s1", 13, SessionEvent::AgentStart));
+    let mut epoch_event = event_params("s1", 13, SessionEvent::AgentStart);
+    epoch_event.log_epoch = 3;
+    shell.handle_connection_event("conn-a", ClientEvent::Session(epoch_event));
     shell.handle_connection_event("conn-a", ClientEvent::Disconnected(None));
     let mut requests = shell
         .attach_reconnected("conn-a", new_client.clone())

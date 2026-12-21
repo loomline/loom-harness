@@ -23,11 +23,36 @@ use crate::error::{internal_error, map_loom_error, storage_error};
 use crate::search::{SearchLimits, search_workspace};
 use crate::server::{ActiveSearch, ConnectionState};
 
+async fn session_exists(state: &Arc<ConnectionState>, session_id: &str) -> bool {
+    if session_id.trim().is_empty() {
+        return false;
+    }
+    let sessions = state.sessions.lock().await;
+    if sessions.contains_key(session_id) {
+        return true;
+    }
+    if sessions
+        .values()
+        .any(|runtime| runtime.shared.store.load(session_id).is_ok())
+    {
+        return true;
+    }
+    drop(sessions);
+    state
+        .config
+        .store
+        .as_ref()
+        .is_some_and(|store| store.load(session_id).is_ok())
+}
+
 pub(super) async fn attachment_begin(
     state: &Arc<ConnectionState>,
     request: &Request,
 ) -> Result<Value, RpcError> {
     let params: AttachmentBeginParams = parse_params(request)?;
+    if !session_exists(state, &params.session_id).await {
+        return Err(RpcError::session_not_found(&params.session_id));
+    }
     let mut uploads = state.uploads.lock().await;
     let result = crate::attachments::begin(&mut uploads, &params)?;
     to_value(result)

@@ -22,7 +22,9 @@ use loom_ext::{
 };
 use loom_layout::WorkspaceLayout;
 use loom_packages::PackageValidator;
-use loom_protocol::results::{CommandInfo as ProtocolCommandInfo, CommandKind, ExtensionInfo};
+use loom_protocol::results::{
+    CommandInfo as ProtocolCommandInfo, CommandKind, CommandOutputAction, ExtensionInfo,
+};
 use loom_resources::{ResourceDiscoveryContext, ResourceError, ResourceSet};
 use loom_session::ExtensionStateSnapshot as SessionExtensionStateSnapshot;
 
@@ -603,6 +605,9 @@ impl RuntimeSession {
                 kind: CommandKind::Extension,
                 source: None,
                 argument_hint: None,
+                output_action: CommandOutputAction::Display,
+                hidden: false,
+                overrides_local: false,
             });
         }
         for (name, handler) in &self.hook_config.command_handlers {
@@ -612,6 +617,9 @@ impl RuntimeSession {
                 kind: CommandKind::Extension,
                 source: None,
                 argument_hint: None,
+                output_action: CommandOutputAction::Display,
+                hidden: false,
+                overrides_local: false,
             });
         }
         for skill in &self.resources.skills {
@@ -621,6 +629,9 @@ impl RuntimeSession {
                 kind: CommandKind::Skill,
                 source: Some(format!("skills/{}", skill.name)),
                 argument_hint: None,
+                output_action: CommandOutputAction::SubmitToModel,
+                hidden: false,
+                overrides_local: false,
             });
         }
         for template in &self.resources.templates {
@@ -630,6 +641,9 @@ impl RuntimeSession {
                 kind: CommandKind::Template,
                 source: None,
                 argument_hint: None,
+                output_action: CommandOutputAction::SubmitToModel,
+                hidden: false,
+                overrides_local: false,
             });
         }
         commands.sort_by(|left, right| left.name.cmp(&right.name));

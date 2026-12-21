@@ -287,7 +287,7 @@ impl Translator {
                 error: error.clone(),
                 turn_id: Some(self.turn_id.clone()),
             }],
-            AgentEvent::Custom(_) => Vec::new(),
+            AgentEvent::Custom(data) => vec![SessionEvent::Custom { data: data.clone() }],
         };
         events.extend(translated);
         events
@@ -372,13 +372,14 @@ fn find_truncation(result: &ToolResult) -> Option<TruncatedOutput> {
 
 /// Trims overly large text blocks in a tool result to a head+tail preview so
 /// the `tool_end` frame stays well under the protocol frame limit. Smaller
-/// results are returned unchanged.
+/// results are returned unchanged; machine-readable `structured_output` is
+/// preserved alongside the preview.
 fn preview_result(result: &ToolResult) -> ToolResult {
     ToolResult {
         content: preview_blocks(&result.content, true),
         is_error: result.is_error,
         error: result.error.clone(),
-        structured_output: None,
+        structured_output: result.structured_output.clone(),
     }
 }
 

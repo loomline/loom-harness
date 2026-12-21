@@ -9,11 +9,17 @@ use loom_core::{
     LoomError, Message, PendingInteraction, RetryOutcome, Role, StopReason, ToolResult, Usage,
 };
 
-/// Envelope of the single `session/event` notification. `seq` is per-session
-/// monotonic within `log_epoch`; `timestamp` is Unix milliseconds.
+/// Envelope of the single `session/event` notification. `seq` is the durable
+/// per-session log sequence within `log_epoch`; transient events (see
+/// [`SessionEvent::is_transient`]) carry the current durable sequence and do
+/// not advance it. `timestamp` is Unix milliseconds.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionEventParams {
     pub session_id: String,
+    /// Log epoch of the session event stream; changes when the session log is
+    /// reset or recreated.
+    #[serde(default)]
+    pub log_epoch: u64,
     pub seq: u64,
     pub event_id: String,
     pub timestamp: u64,
@@ -303,4 +309,20 @@ pub enum SessionEvent {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         render_descriptors: Vec<crate::ui_descriptors::UiRenderDescriptor>,
     },
+    /// Opaque host-defined event payload. Hosts use this for events with no
+    /// dedicated protocol variant; clients that do not understand it ignore it
+    /// while still advancing their durable cursor.
+    Custom {
+        #[serde(default)]
+        data: Value,
+    },
+}
+
+impl SessionEvent {
+    /// True when the event is live-only and never persisted or replayed. Its
+    /// envelope `seq` is the current durable log sequence and must not advance
+    /// or count toward replay coverage.
+    pub fn is_transient(&self) -> bool {
+        matches!(self, SessionEvent::ToolUpdate { .. })
+    }
 }

@@ -269,18 +269,34 @@ impl<'de> Deserialize<'de> for Response {
             Some(value) => serde_json::from_value(value).map_err(de::Error::custom)?,
             None => return Err(de::Error::missing_field("id")),
         };
-        match map.remove("error") {
-            Some(Value::Null) | None => {
-                let result = map.remove("result").unwrap_or(Value::Null);
-                Ok(Response::Success { id, result })
-            }
-            Some(error_value) => {
-                let error: RpcError =
-                    serde_json::from_value(error_value).map_err(de::Error::custom)?;
-                Ok(Response::Error { id, error })
-            }
-        }
+        parse_response_fields(id, &mut map).map_err(de::Error::custom)
     }
+}
+
+/// Builds a response from an object's remaining fields. JSON-RPC responses
+/// carry exactly one of a non-null `error` object or a `result` field (which
+/// may itself be null); responses missing both are rejected instead of being
+/// accepted as a success-with-null result.
+fn parse_response_fields(id: RequestId, map: &mut Map<String, Value>) -> Result<Response, String> {
+    let has_result = map.contains_key("result");
+    let error_value = map.remove("error");
+    let has_error = error_value.is_some();
+    if has_error && has_result {
+        return Err("response must carry either result or error, not both".to_string());
+    }
+    if let Some(error_value) = error_value {
+        if error_value.is_null() {
+            return Err("response error must be an object".to_string());
+        }
+        let error: RpcError =
+            serde_json::from_value(error_value).map_err(|error| error.to_string())?;
+        return Ok(Response::Error { id, error });
+    }
+    if has_result {
+        let result = map.remove("result").unwrap_or(Value::Null);
+        return Ok(Response::Success { id, result });
+    }
+    Err("response must carry result or error".to_string())
 }
 
 /// A single parsed wire line.
@@ -394,8 +410,9 @@ pub fn parse_incoming(line: &str) -> Incoming {
         };
     }
 
-    let is_response = map.contains_key("result") || map.contains_key("error");
-    if !is_response {
+    let has_result = map.contains_key("result");
+    let has_error = map.contains_key("error");
+    if !has_result && !has_error {
         return Incoming::Invalid {
             id,
             error: RpcError::invalid_request("message must contain method or result/error"),
@@ -407,18 +424,30 @@ pub fn parse_incoming(line: &str) -> Incoming {
             error: RpcError::invalid_request("response missing id"),
         };
     };
+    if has_result && has_error {
+        return Incoming::Invalid {
+            id: Some(id),
+            error: RpcError::invalid_request("response must carry either result or error"),
+        };
+    }
     match map.remove("error") {
-        Some(Value::Null) | None => {
+        Some(error_value) if !error_value.is_null() => {
+            match serde_json::from_value::<RpcError>(error_value) {
+                Ok(error) => Incoming::Response(Response::Error { id, error }),
+                Err(e) => Incoming::Invalid {
+                    id: Some(id),
+                    error: RpcError::invalid_request(format!("invalid error object: {e}")),
+                },
+            }
+        }
+        Some(_) => Incoming::Invalid {
+            id: Some(id),
+            error: RpcError::invalid_request("response error must be an object"),
+        },
+        None => {
             let result = map.remove("result").unwrap_or(Value::Null);
             Incoming::Response(Response::Success { id, result })
         }
-        Some(error_value) => match serde_json::from_value::<RpcError>(error_value) {
-            Ok(error) => Incoming::Response(Response::Error { id, error }),
-            Err(e) => Incoming::Invalid {
-                id: Some(id),
-                error: RpcError::invalid_request(format!("invalid error object: {e}")),
-            },
-        },
     }
 }
 
@@ -577,6 +606,33 @@ mod tests {
         let error = RpcError::with_error_info(error_codes::UNSUPPORTED_MEDIA, info.clone());
         assert_eq!(error.message, "nope");
         assert_eq!(error.data, Some(info));
+    }
+
+    #[test]
+    fn responses_without_result_or_error_are_rejected() {
+        for bad in [
+            r#"{"jsonrpc":"2.0","id":1}"#,
+            r#"{"jsonrpc":"2.0","id":1,"error":null}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":null,"error":null}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":{"a":1},"error":{"code":-1,"message":"x"}}"#,
+        ] {
+            match parse_incoming(bad) {
+                Incoming::Invalid {
+                    id: Some(RequestId::Number(1)),
+                    error,
+                } => assert_eq!(error.code, error_codes::INVALID_REQUEST, "{bad}"),
+                other => panic!("expected invalid response for {bad}: {other:?}"),
+            }
+            assert!(
+                serde_json::from_str::<Response>(bad).is_err(),
+                "direct Response decode must reject {bad}"
+            );
+        }
+        let null_result = parse_incoming(r#"{"jsonrpc":"2.0","id":1,"result":null}"#);
+        assert_eq!(
+            null_result,
+            Incoming::Response(Response::success(1, Value::Null))
+        );
     }
 
     #[test]

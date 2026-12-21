@@ -338,6 +338,7 @@ fn definitions() -> Value {
                 ),
                 ("ui_rich_documents", boolean()),
                 ("ui_resources", boolean()),
+                ("permission_modes", array(string())),
             ],
         ),
     );
@@ -745,9 +746,17 @@ fn definitions() -> Value {
     add(
         "SessionEventParams",
         object(
-            &["session_id", "seq", "event_id", "timestamp", "event"],
+            &[
+                "session_id",
+                "log_epoch",
+                "seq",
+                "event_id",
+                "timestamp",
+                "event",
+            ],
             vec![
                 ("session_id", string()),
+                ("log_epoch", non_negative_integer()),
                 ("seq", non_negative_integer()),
                 ("event_id", string()),
                 ("timestamp", non_negative_integer()),
@@ -914,7 +923,38 @@ fn definitions() -> Value {
                     ("render_descriptors", array(reference("UiRenderDescriptor"))),
                 ],
             ),
+            event_variant("custom", &[], vec![("data", any())]),
         ]),
+    );
+    add(
+        "CommandOutputAction",
+        enum_strings(&["display", "submit_to_model"]),
+    );
+    add(
+        "CommandInfo",
+        object(
+            &["name"],
+            vec![
+                ("name", string()),
+                ("description", string()),
+                (
+                    "kind",
+                    enum_strings(&["extension", "skill", "template", "builtin"]),
+                ),
+                ("source", string()),
+                ("argument_hint", string()),
+                ("output_action", reference("CommandOutputAction")),
+                ("hidden", boolean()),
+                ("overrides_local", boolean()),
+            ],
+        ),
+    );
+    add(
+        "CommandListResult",
+        object(
+            &["commands"],
+            vec![("commands", array(reference("CommandInfo")))],
+        ),
     );
 
     Value::Object(defs)

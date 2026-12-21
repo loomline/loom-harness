@@ -8,14 +8,14 @@ use loom_artifacts::BlobStore;
 use loom_core::{CancellationToken, ErrorKind, ErrorPhase, LoomError};
 use loom_protocol::jsonrpc::{Incoming, Notification, Request, RequestId, Response, RpcError};
 use loom_protocol::methods;
-use loom_protocol::results::ModelSummary;
-use loom_session::SessionStore;
+use loom_protocol::results::{ModelSummary, SessionListEntry};
+use loom_session::{Session, SessionStore};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::mpsc;
 
 use crate::attachments::Upload;
-use crate::backend::{BackendCapabilities, BackendFactory};
+use crate::backend::{BackendCapabilities, BackendFactory, MethodGate};
 use crate::extension_ui::{DEFAULT_EXTENSION_UI_TIMEOUT, ExtensionUiShared};
 use crate::handlers::{self, MethodHandler, MethodOutcome};
 use crate::runtime::SessionRuntime;
@@ -23,6 +23,11 @@ use crate::runtime::SessionRuntime;
 /// Source of model summaries for `model/list` when no session runtime is
 /// selected.
 pub type ModelListSource = Arc<dyn Fn() -> Vec<ModelSummary> + Send + Sync>;
+
+/// Host hook that enriches `session/list` entries from stored session data.
+/// Hosts use it to supply relationship or metadata fields (for example a
+/// parent session id) without app-server knowing host record conventions.
+pub type SessionListDecorator = Arc<dyn Fn(&Session, &mut SessionListEntry) + Send + Sync>;
 
 /// Server runtime configuration. Defaults are chosen for a single local
 /// client; tests may override capacities and limits.
@@ -60,6 +65,11 @@ pub struct ServerConfig {
     /// default; hosts pass their workspace state directory name (for example
     /// `.loom`) so state files never show up in search results.
     pub ignored_search_names: Vec<String>,
+    /// Optional host hook decorating `session/list` entries from stored
+    /// sessions.
+    pub session_list_decorator: Option<SessionListDecorator>,
+    /// Capability gates registered together with custom method handlers.
+    pub method_gates: std::collections::BTreeMap<String, MethodGate>,
 }
 
 impl ServerConfig {
@@ -80,11 +90,19 @@ impl ServerConfig {
             capabilities: BackendCapabilities::default(),
             method_handlers: HashMap::new(),
             ignored_search_names: Vec::new(),
+            session_list_decorator: None,
+            method_gates: std::collections::BTreeMap::new(),
         }
     }
 
     pub fn with_capabilities(mut self, capabilities: BackendCapabilities) -> Self {
         self.capabilities = capabilities;
+        self
+    }
+
+    /// Sets the extension host API version advertised by `initialize`.
+    pub fn with_api_version(mut self, api_version: u32) -> Self {
+        self.capabilities.api_version = api_version;
         self
     }
 
@@ -96,6 +114,45 @@ impl ServerConfig {
     {
         self.method_handlers
             .insert(name.into(), Arc::new(MethodHandler::new(handler)));
+        self
+    }
+
+    /// Registers a custom method gated by a host capability predicate or
+    /// named gate.
+    pub fn with_gated_method<F, Fut>(
+        mut self,
+        name: impl Into<String>,
+        gate: MethodGate,
+        handler: F,
+    ) -> Self
+    where
+        F: Fn(Arc<ConnectionState>, Request) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<MethodOutcome, RpcError>> + Send + 'static,
+    {
+        let name = name.into();
+        self.method_gates.insert(name.clone(), gate);
+        self.method_handlers
+            .insert(name, Arc::new(MethodHandler::new(handler)));
+        self
+    }
+
+    /// Registers a custom method gated by a named host capability.
+    pub fn with_method_capability<F, Fut>(
+        self,
+        name: impl Into<String>,
+        capability: impl Into<String>,
+        handler: F,
+    ) -> Self
+    where
+        F: Fn(Arc<ConnectionState>, Request) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<MethodOutcome, RpcError>> + Send + 'static,
+    {
+        self.with_gated_method(name, MethodGate::capability(capability), handler)
+    }
+
+    /// Installs the host hook that decorates `session/list` entries.
+    pub fn with_session_list_decorator(mut self, decorator: SessionListDecorator) -> Self {
+        self.session_list_decorator = Some(decorator);
         self
     }
 
@@ -230,24 +287,37 @@ impl ConnectionState {
         self.method_handlers.get(method).cloned()
     }
 
+    /// Whether `method` is enabled by host capabilities and configuration.
+    pub(crate) fn supports_method(&self, method: &str) -> bool {
+        if !self.config.capabilities.supports_method(method) {
+            return false;
+        }
+        if matches!(method, methods::FILES_SEARCH | methods::FILES_SEARCH_CANCEL)
+            && self.config.workspace.is_none()
+        {
+            return false;
+        }
+        if let Some(gate) = self.config.method_gates.get(method) {
+            return gate.allows(&self.config.capabilities);
+        }
+        true
+    }
+
     /// Methods registered on this connection and enabled by capabilities:
     /// protocol methods in `methods::ALL` order followed by sorted custom
     /// method names.
     pub fn advertised_methods(&self) -> Vec<String> {
-        let capabilities = &self.config.capabilities;
         let mut advertised: Vec<String> = methods::ALL
             .iter()
             .filter(|method| {
-                self.method_handlers.contains_key(**method) && capabilities.supports_method(method)
+                self.method_handlers.contains_key(**method) && self.supports_method(method)
             })
             .map(|method| (*method).to_string())
             .collect();
         let mut custom: Vec<String> = self
             .method_handlers
             .keys()
-            .filter(|name| {
-                !methods::ALL.contains(&name.as_str()) && capabilities.supports_method(name)
-            })
+            .filter(|name| !methods::ALL.contains(&name.as_str()) && self.supports_method(name))
             .cloned()
             .collect();
         custom.sort();
@@ -326,7 +396,9 @@ where
 
     let mut reader = BufReader::new(reader);
     let mut read_error: Option<LoomError> = None;
+    let mut request_tasks = tokio::task::JoinSet::new();
     loop {
+        while request_tasks.try_join_next().is_some() {}
         match loom_protocol::read_frame(&mut reader, max_frame_bytes).await {
             Ok(None) => break,
             Ok(Some(frame)) => {
@@ -351,7 +423,7 @@ where
                             handle_incoming_request(state.clone(), request).await;
                         } else {
                             let state = state.clone();
-                            tokio::spawn(async move {
+                            request_tasks.spawn(async move {
                                 handle_incoming_request(state, request).await;
                             });
                         }
@@ -399,6 +471,17 @@ where
     // otherwise deadlock the cancellation cleanup below.
     state.close_outbound();
     shutdown(&state).await;
+    // Wait for in-flight request handlers to observe shutdown, then abort any
+    // task still running so no request work outlives the connection.
+    if tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while request_tasks.join_next().await.is_some() {}
+    })
+    .await
+    .is_err()
+    {
+        request_tasks.abort_all();
+        while request_tasks.join_next().await.is_some() {}
+    }
     drop(state);
     // Give the writer task a bounded window to flush queued frames (e.g. the
     // oversize-frame error) before returning; a stuck writer must not keep
@@ -471,8 +554,16 @@ async fn shutdown(state: &Arc<ConnectionState>) {
             let _ = task.await;
         }
     }
+    let mut background = Vec::new();
     for runtime in runtimes {
         runtime.shared.mark_deleted();
         runtime.shared.close_journal();
+        if let Ok(mut tasks) = runtime.background_tasks.lock() {
+            background.append(&mut tasks);
+        }
+    }
+    for task in background {
+        task.abort();
+        let _ = task.await;
     }
 }

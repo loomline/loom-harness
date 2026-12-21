@@ -35,12 +35,17 @@ pub fn app_server_components(workspace: PathBuf, config: Config) -> (ServerConfi
     let journal_dir = sessions_dir.join("journal");
     let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(sessions_dir));
     let layout = config::workspace_layout(&workspace);
+    let session_list_decorator: loom_app_server::SessionListDecorator =
+        Arc::new(|session, entry| {
+            entry.parent_session_id = crate::subagent::session_parent_id(session);
+        });
     let server_config = ServerConfig::new(Arc::new(FileBlobStore::for_layout(&layout)))
         .with_journal_dir(journal_dir)
         .with_store(store)
         .with_models(models)
         .with_workspace(workspace_info(&workspace))
-        .with_ignored_search_names([layout.state_dir_name()]);
+        .with_ignored_search_names([layout.state_dir_name()])
+        .with_session_list_decorator(session_list_decorator);
     let factory = app_server_factory(workspace, config, None);
     (server_config, factory)
 }

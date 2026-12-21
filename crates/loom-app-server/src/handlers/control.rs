@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use loom_core::{ErrorKind, LoomError, PermissionMode};
+use loom_core::{ErrorKind, LoomError};
 use loom_protocol::SessionPlanState;
 use loom_protocol::error_codes;
 use loom_protocol::jsonrpc::{Request, RpcError};
@@ -23,8 +23,7 @@ use super::session::{get_registered, load_or_get};
 use super::{parse_params, parse_params_or_default, to_value};
 use crate::error::{is_session_not_found, map_loom_error, map_session_error, map_store_error};
 use crate::runtime::{
-    SessionRuntime, apply_context_info, latest_parent_session_id, latest_session_model,
-    latest_session_name,
+    SessionRuntime, apply_context_info, latest_session_model, latest_session_name,
 };
 use crate::server::ConnectionState;
 
@@ -127,7 +126,7 @@ pub(super) async fn session_list(
     let mut sessions = Vec::with_capacity(summaries.len());
     for summary in summaries {
         let session = store.load(&summary.id).map_err(map_store_error)?;
-        sessions.push(SessionListEntry {
+        let mut entry = SessionListEntry {
             session_id: summary.id,
             name: latest_session_name(&session),
             leaf: summary.leaf,
@@ -135,8 +134,12 @@ pub(super) async fn session_list(
             message_count: summary.message_count,
             updated_at: summary.updated_at,
             model: latest_session_model(&session),
-            parent_session_id: latest_parent_session_id(&session),
-        });
+            parent_session_id: None,
+        };
+        if let Some(decorator) = &state.config.session_list_decorator {
+            decorator(&session, &mut entry);
+        }
+        sessions.push(entry);
     }
     sessions.sort_by(|a, b| match (a.updated_at, b.updated_at) {
         (Some(left), Some(right)) => right
@@ -166,19 +169,21 @@ pub(super) async fn session_set_model(
         .await
         .map_err(map_backend_error)?;
     let backend_info = backend.session_info();
+    let backend_model = backend.model();
     let context_window = backend.context_window();
     let context_usage = backend.context_usage();
     drop(backend);
+    let effective_model = backend_info
+        .model
+        .clone()
+        .or(backend_model)
+        .unwrap_or_else(|| params.model.clone());
     {
         let mut runtime_state = runtime.shared.state.lock().await;
-        let model = backend_info
-            .model
-            .clone()
-            .unwrap_or_else(|| params.model.clone());
-        runtime_state.model = Some(model.clone());
+        runtime_state.model = Some(effective_model.clone());
         runtime_state.context_window = context_window;
         let mut info = runtime_state.info.clone();
-        info.model = Some(model);
+        info.model = Some(effective_model.clone());
         apply_context_info(&mut info, context_window, context_usage);
         runtime
             .shared
@@ -187,7 +192,7 @@ pub(super) async fn session_set_model(
     }
     to_value(SessionSetModelResult {
         session_id: runtime.shared.session_id.clone(),
-        model: params.model,
+        model: effective_model,
     })
 }
 
@@ -196,7 +201,11 @@ pub(super) async fn session_set_permission_mode(
     request: &Request,
 ) -> Result<Value, RpcError> {
     let params: SessionSetPermissionModeParams = parse_params(request)?;
-    if !PermissionMode::BUILTIN_MODES.contains(&params.mode.as_str()) {
+    if !state
+        .config
+        .capabilities
+        .allows_permission_mode(&params.mode)
+    {
         return Err(RpcError::invalid_params(format!(
             "unknown permission mode: {}",
             params.mode
@@ -218,12 +227,15 @@ pub(super) async fn session_set_permission_mode(
         .set_permission_mode(&params.mode)
         .await
         .map_err(map_backend_error)?;
-    let backend_mode = backend.session_info().permission_mode;
+    let effective_mode = backend
+        .session_info()
+        .permission_mode
+        .unwrap_or_else(|| params.mode.clone());
     drop(backend);
     {
         let mut runtime_state = runtime.shared.state.lock().await;
         let mut info = runtime_state.info.clone();
-        info.permission_mode = Some(backend_mode.unwrap_or_else(|| params.mode.clone()));
+        info.permission_mode = Some(effective_mode.clone());
         runtime
             .shared
             .update_info_locked(&mut runtime_state, info)
@@ -231,7 +243,7 @@ pub(super) async fn session_set_permission_mode(
     }
     to_value(SessionSetPermissionModeResult {
         session_id: runtime.shared.session_id.clone(),
-        mode: params.mode,
+        mode: effective_mode,
     })
 }
 
@@ -599,6 +611,10 @@ pub(super) async fn session_delete(
         .extension_ui
         .close_session(&params.session_id, "session_deleted")
         .await;
+    {
+        let mut uploads = state.uploads.lock().await;
+        crate::attachments::remove_session_uploads(&mut uploads, &params.session_id);
+    }
     if let Some(runtime) = runtime {
         // Resolve pending interactions while suppression is still off so
         // `interaction_resolved` reaches the client and the turn unblocks.

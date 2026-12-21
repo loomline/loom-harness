@@ -2,7 +2,7 @@
 //! RPC outcomes.
 
 use loom_app_client::{
-    ActiveTurn, ClientError, ClientEvent, CommandKind, ContextUsage, ExtensionListResult,
+    ActiveTurn, ClientError, ClientEvent, CommandOutputAction, ContextUsage, ExtensionListResult,
     PendingInteractions, PromptContent, SessionCursor, SessionEvent, SessionEventParams,
     SessionStatus, Snapshot, StreamingBehavior,
 };
@@ -44,10 +44,11 @@ impl AppState {
 
     /// Apply one session event notification.
     ///
-    /// Events for another session id are ignored. Duplicate sequence numbers
-    /// covered by the cursor are dropped; a sequence gap is accepted and the
-    /// cursor moves past it so the live UI keeps updating until the refresh on
-    /// agent end reconciles session metadata.
+    /// Events for another session id are ignored. Duplicate durable sequence
+    /// numbers covered by the cursor are dropped; transient events apply to
+    /// live state without advancing the durable cursor. A sequence gap or log
+    /// epoch change requests an authoritative snapshot instead of applying the
+    /// out-of-order event.
     pub fn handle_session_event(&mut self, params: &SessionEventParams) -> Vec<Effect> {
         if params.session_id != self.session_id {
             return Vec::new();
@@ -56,9 +57,11 @@ impl AppState {
             match cursor.advance(params) {
                 loom_app_client::CursorAdvance::Ignored
                 | loom_app_client::CursorAdvance::Duplicate => return Vec::new(),
-                loom_app_client::CursorAdvance::Advanced => {}
-                loom_app_client::CursorAdvance::Gap { .. } => {
-                    cursor.seq = params.seq;
+                loom_app_client::CursorAdvance::Advanced
+                | loom_app_client::CursorAdvance::Transient => {}
+                loom_app_client::CursorAdvance::Gap { .. }
+                | loom_app_client::CursorAdvance::EpochChanged { .. } => {
+                    return vec![Effect::RefreshSnapshot];
                 }
             }
         }
@@ -368,15 +371,15 @@ impl AppState {
             RpcOutcome::CommandRun { name, result } => {
                 match result {
                     Ok(output) => {
-                        let kind = self
+                        let action = self
                             .commands
                             .iter()
                             .find(|command| command.name.eq_ignore_ascii_case(&name))
-                            .map(|command| command.kind);
-                        // Skills and prompt templates return prompt text: send
-                        // it as a user turn. Extension and builtin commands
-                        // return output to display.
-                        if matches!(kind, Some(CommandKind::Skill | CommandKind::Template))
+                            .map(|command| command.output_action);
+                        // Commands with an explicit SubmitToModel action return
+                        // prompt text: send it as a user turn. Everything else
+                        // displays output locally.
+                        if action == Some(CommandOutputAction::SubmitToModel)
                             && !output.output.trim().is_empty()
                         {
                             let behavior = if self.running {

@@ -5,9 +5,26 @@ use loom_session::{EntryKind, SessionStore, SubagentNotificationKind};
 use serde_json::json;
 
 #[tokio::test]
-async fn session_list_reports_parent_session_id_from_subagent_metadata() {
+async fn session_list_uses_host_decorator_for_parent_session_id() {
     let env = TestEnv::new(vec![]);
-    let (mut client, _handle) = spawn_server(&env);
+    let decorator: loom_app_server::SessionListDecorator = std::sync::Arc::new(|session, entry| {
+        entry.parent_session_id = session.entries.iter().find_map(|entry| {
+            let EntryKind::Custom {
+                namespace: Some(namespace),
+                data,
+            } = &entry.kind
+            else {
+                return None;
+            };
+            if namespace != "host-relationship" {
+                return None;
+            }
+            let parent = data.get("parent_session_id")?.as_str()?;
+            (parent != session.id).then(|| parent.to_string())
+        });
+    });
+    let config = env.server_config().with_session_list_decorator(decorator);
+    let (mut client, _handle) = common::spawn_server_with(&env, config, 64 * 1024);
     client.initialize().await;
     let parent = create_session(&mut client).await;
     let child = create_session(&mut client).await;
@@ -17,47 +34,8 @@ async fn session_list_reports_parent_session_id_from_subagent_metadata() {
         .append(
             &child,
             EntryKind::Custom {
-                namespace: Some("subagent".to_string()),
-                data: json!({
-                    "parent_session_id": parent,
-                    "parent_entry_id": null,
-                    "mode": "fresh",
-                    "name": "do X",
-                    "worktree": false
-                }),
-            },
-        )
-        .unwrap();
-    // Status records share the namespace but carry no parent id and must not
-    // hide the earlier child metadata.
-    store
-        .append(
-            &child,
-            EntryKind::Custom {
-                namespace: Some("subagent".to_string()),
-                data: json!({
-                    "record": "status",
-                    "child_session_id": child,
-                    "status": "running"
-                }),
-            },
-        )
-        .unwrap();
-
-    // A parent-side ParentChildRecord also carries parent_session_id and must
-    // not mark the parent session as its own child.
-    store
-        .append(
-            &parent,
-            EntryKind::Custom {
-                namespace: Some("subagent".to_string()),
-                data: json!({
-                    "parent_session_id": parent,
-                    "child_session_id": child,
-                    "mode": "fresh",
-                    "name": "do X",
-                    "definition": "default"
-                }),
+                namespace: Some("host-relationship".to_string()),
+                data: json!({"parent_session_id": parent}),
             },
         )
         .unwrap();
@@ -83,76 +61,32 @@ async fn session_list_reports_parent_session_id_from_subagent_metadata() {
 }
 
 #[tokio::test]
-async fn session_list_uses_earliest_child_metadata_and_ignores_other_records() {
+async fn session_list_does_not_hardcode_subagent_relationship_records() {
     let env = TestEnv::new(vec![]);
     let (mut client, _handle) = spawn_server(&env);
     client.initialize().await;
-    let first_parent = create_session(&mut client).await;
-    let second_parent = create_session(&mut client).await;
-    let tagged_child = create_session(&mut client).await;
-    let legacy_child = create_session(&mut client).await;
-    let status_only = create_session(&mut client).await;
-    let store = env.store();
-
-    // Tagged spawn entry pins the parent; later child_metadata, status, and
-    // non-string record entries must not overwrite it.
-    for data in [
-        json!({"record": "child_metadata", "parent_session_id": first_parent, "depth": 1}),
-        json!({"record": "child_metadata", "parent_session_id": second_parent, "depth": 1}),
-        json!({"record": "status", "parent_session_id": second_parent, "status": "running"}),
-        json!({"record": 7, "parent_session_id": second_parent}),
-    ] {
-        store
-            .append(
-                &tagged_child,
-                EntryKind::Custom {
-                    namespace: Some("subagent".to_string()),
-                    data,
-                },
-            )
-            .unwrap();
-    }
-
-    // Legacy untagged entries stay readable and the earliest one wins.
-    for data in [
-        json!({"parent_session_id": first_parent, "mode": "fresh"}),
-        json!({"parent_session_id": second_parent, "mode": "fresh"}),
-    ] {
-        store
-            .append(
-                &legacy_child,
-                EntryKind::Custom {
-                    namespace: Some("subagent".to_string()),
-                    data,
-                },
-            )
-            .unwrap();
-    }
-
-    // Status-only records cannot mark a session as a child.
-    store
+    let parent = create_session(&mut client).await;
+    let child = create_session(&mut client).await;
+    env.store()
         .append(
-            &status_only,
+            &child,
             EntryKind::Custom {
                 namespace: Some("subagent".to_string()),
-                data: json!({"record": "status", "parent_session_id": first_parent}),
+                data: json!({"parent_session_id": parent, "mode": "fresh"}),
             },
         )
         .unwrap();
-
     let listed = client.call("session/list", json!({})).await;
-    let sessions = listed["sessions"].as_array().unwrap();
-    let parent_of = |id: &str| {
-        sessions
-            .iter()
-            .find(|entry| entry["session_id"] == id)
-            .unwrap()
-            .get("parent_session_id")
-            .cloned()
-    };
-    assert_eq!(parent_of(&tagged_child), Some(json!(first_parent)));
-    assert_eq!(parent_of(&legacy_child), Some(json!(first_parent)));
-    assert_eq!(parent_of(&status_only), None);
+    let child_entry = listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["session_id"] == child)
+        .unwrap();
+    assert!(
+        child_entry.get("parent_session_id").is_none(),
+        "host relationship derivation belongs to the host decorator: {child_entry}"
+    );
 }
 
 #[tokio::test]

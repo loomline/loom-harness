@@ -167,6 +167,19 @@ fn client_capabilities_parse_legacy_and_object_forms() {
     assert!(!object.supports_slot(UiSlot::Toast));
     assert!(object.supports_resources());
 
+    let missing_slots = parse_client_ui_capabilities(Some(&json!({
+        "extension_ui": {"rich_ui": true, "ui_resources": true}
+    })))
+    .unwrap();
+    assert!(missing_slots.slots.is_empty());
+    assert!(!missing_slots.supports_render());
+    assert!(missing_slots.supports_resources());
+    assert!(
+        !parse_client_ui_capabilities(Some(&json!({"extension_ui": {"rich_ui": true}})))
+            .unwrap()
+            .supports_resources()
+    );
+
     assert!(parse_client_ui_capabilities(Some(&json!({"extension_ui": "yes"}))).is_err());
     assert!(
         parse_client_ui_capabilities(Some(&json!({"extension_ui": {"slots": ["bogus"]}}))).is_err()

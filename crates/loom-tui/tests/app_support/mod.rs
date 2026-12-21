@@ -2,10 +2,10 @@
 
 use crossterm::event::{KeyCode, KeyModifiers};
 use loom_app_client::{
-    ActiveTurn, AttachmentRef, ClientError, CommandInfo, CommandKind, ContextUsage,
-    InteractionKind, LoomError, ModelSummary, PendingInteraction, RpcError, SessionEvent,
-    SessionEventParams, SessionInfo, SessionListEntry, SessionPlanState, SessionStatus,
-    SessionUsageSummary, Snapshot, SnapshotMessage,
+    ActiveTurn, AttachmentRef, ClientError, CommandInfo, CommandKind, CommandOutputAction,
+    ContextUsage, InteractionKind, LoomError, ModelSummary, PendingInteraction, RpcError,
+    SessionEvent, SessionEventParams, SessionInfo, SessionListEntry, SessionPlanState,
+    SessionStatus, SessionUsageSummary, Snapshot, SnapshotMessage,
 };
 use loom_core::{ArtifactRef, Message};
 pub use loom_tui::Effect;
@@ -179,6 +179,7 @@ pub fn paste(state: &mut AppState, text: &str) -> Vec<Effect> {
 pub fn event(seq: u64, event: SessionEvent) -> SessionEventParams {
     SessionEventParams {
         session_id: SESSION.to_string(),
+        log_epoch: 1,
         seq,
         event_id: format!("evt-{seq}"),
         timestamp: 1_700_000_000_000 + seq,
@@ -247,6 +248,12 @@ pub fn command(name: &str, description: &str, kind: CommandKind) -> CommandInfo 
         kind,
         source: None,
         argument_hint: None,
+        output_action: match kind {
+            CommandKind::Skill | CommandKind::Template => CommandOutputAction::SubmitToModel,
+            _ => CommandOutputAction::Display,
+        },
+        hidden: false,
+        overrides_local: false,
     }
 }
 

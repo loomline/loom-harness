@@ -31,6 +31,13 @@ use loom_runtime::session::SteerHandle;
 use derive::derive_child_context;
 use spawn::{ChildMetadata, child_metadata};
 
+/// Parent session id recorded in a child session's spawn metadata. Hosts use
+/// this through the generic `session/list` decorator hook.
+pub(crate) fn session_parent_id(session: &loom_session::Session) -> Option<String> {
+    let parent = child_metadata(session)?.parent_session_id?;
+    (parent != session.id).then_some(parent)
+}
+
 pub use background::SendMessageOutcome;
 pub(crate) use notifications::status_event_sink;
 pub use notifications::{ADVISORY_WAKE_TURN_LIMIT, SubagentNotifications};

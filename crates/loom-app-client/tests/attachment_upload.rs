@@ -14,6 +14,7 @@ use loom_app_server::{BackendFactory, BackendRequest, ServerConfig, serve};
 use loom_artifacts::BlobStore;
 use loom_core::{ErrorKind, LoomError};
 use loom_protocol::{parse_frame_bytes, read_frame, write_frame};
+use loom_session::{FileSessionStore, SessionStore};
 use serde_json::{Value, json};
 use tokio::io::{BufReader, DuplexStream, ReadHalf, WriteHalf};
 use tokio::time::timeout;
@@ -292,12 +293,15 @@ async fn upload_round_trips_through_real_server() {
     let factory: BackendFactory = Arc::new(|_request: BackendRequest| {
         Err(LoomError::new(ErrorKind::Internal, "backend not used"))
     });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(FileSessionStore::new(dir.path())) as Arc<dyn SessionStore>;
+    let session_id = store.create().expect("session").id;
     let (server_io, client_io) = tokio::io::duplex(2 * 1024 * 1024);
     let (server_reader, server_writer) = tokio::io::split(server_io);
     let server = tokio::spawn(serve(
         server_reader,
         server_writer,
-        ServerConfig::new(blobs.clone()),
+        ServerConfig::new(blobs.clone()).with_store(store),
         factory,
     ));
     let (client, events) = connect_stream(client_io, ClientConfig::new("upload-client", "0.1.0"))
@@ -308,7 +312,7 @@ async fn upload_round_trips_through_real_server() {
 
     let bytes = b"hello attachment";
     let committed = client
-        .upload_attachment("session-1", "note.txt", "text/plain", bytes)
+        .upload_attachment(&session_id, "note.txt", "text/plain", bytes)
         .await
         .expect("upload");
     let attachment = committed.attachment_ref;

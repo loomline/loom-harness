@@ -107,6 +107,7 @@ fn validate_definition(schema: &Value, name: &str, value: &Value) {
 fn event_params(event: SessionEvent) -> Value {
     let params = SessionEventParams {
         session_id: "session-1".to_string(),
+        log_epoch: 1,
         seq: 3,
         event_id: "event-3".to_string(),
         timestamp: 1_700_000_000_000,
@@ -292,6 +293,7 @@ fn initialize_and_envelope_samples_match_definitions() {
             ui_descriptors: vec!["status".to_string(), "render".to_string()],
             ui_rich_documents: true,
             ui_resources: true,
+            permission_modes: Vec::new(),
         },
         workspace: Some(WorkspaceInfo {
             root: "/workspace".to_string(),
@@ -447,6 +449,7 @@ fn session_event_variants_and_samples_match_definitions() {
             vec!["extension", "key", "revision", "value"],
         ),
         ("ui_descriptors", vec![]),
+        ("custom", vec![]),
     ];
     let variants = schema["definitions"]["SessionEvent"]["oneOf"]
         .as_array()
@@ -529,4 +532,42 @@ fn session_event_variants_and_samples_match_definitions() {
         descriptor_event["event"]["render_descriptors"][0]["kind"],
         "entry"
     );
+}
+
+#[test]
+fn command_descriptor_output_action_fields_match_schema() {
+    use loom_protocol::results::{CommandInfo, CommandKind, CommandOutputAction};
+    let schema = protocol_schema();
+    let command = CommandInfo {
+        name: "review".into(),
+        description: "Review code".into(),
+        kind: CommandKind::Template,
+        source: Some("skills/review".into()),
+        argument_hint: Some("[path]".into()),
+        output_action: CommandOutputAction::SubmitToModel,
+        hidden: true,
+        overrides_local: true,
+    };
+    let value = serde_json::to_value(&command).unwrap();
+    assert_eq!(value["output_action"], "submit_to_model");
+    assert_eq!(value["hidden"], true);
+    assert_eq!(value["overrides_local"], true);
+    validate_definition(&schema, "CommandInfo", &value);
+    validate_definition(
+        &schema,
+        "CommandListResult",
+        &serde_json::to_value(loom_protocol::CommandListResult {
+            commands: vec![command],
+        })
+        .unwrap(),
+    );
+    let minimal: CommandInfo = serde_json::from_value(json!({"name": "help"})).unwrap();
+    assert_eq!(minimal.output_action, CommandOutputAction::Display);
+    assert!(!minimal.hidden);
+    assert!(!minimal.overrides_local);
+    assert_eq!(minimal.kind, CommandKind::Extension);
+    let minimal_value = serde_json::to_value(&minimal).unwrap();
+    assert!(minimal_value.get("hidden").is_none());
+    assert!(minimal_value.get("overrides_local").is_none());
+    validate_definition(&schema, "CommandInfo", &minimal_value);
 }

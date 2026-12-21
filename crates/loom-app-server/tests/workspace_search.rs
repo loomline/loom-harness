@@ -265,18 +265,31 @@ async fn invalid_params_and_workspace_state_are_structured_errors() {
         json!({"search_id": "never-started", "cancelled": false})
     );
 
-    // Without configured workspace metadata the request fails with a
-    // structured invalid-state error.
+    // Without configured workspace metadata the optional search methods are
+    // not advertised and requests fail as unknown methods.
     let no_workspace_env = TestEnv::new(vec![]);
     let (mut no_workspace, _handle) = spawn_server(&no_workspace_env);
-    no_workspace.initialize().await;
+    let initialized = no_workspace.initialize().await;
+    let advertised = initialized["capabilities"]["methods"]
+        .as_array()
+        .expect("methods array");
+    assert!(
+        !advertised
+            .iter()
+            .any(|method| method == methods::FILES_SEARCH)
+    );
+    assert!(
+        !advertised
+            .iter()
+            .any(|method| method == methods::FILES_SEARCH_CANCEL)
+    );
     let missing_workspace = no_workspace
         .call_err(
             methods::FILES_SEARCH,
             json!({"search_id": "a", "query": "main"}),
         )
         .await;
-    assert_reason(&missing_workspace, -32003, "workspace_not_configured");
+    assert_eq!(missing_workspace["code"], -32601);
 
     // A workspace root that is missing or not a directory is invalid state.
     let missing_root = ws.path().join("does-not-exist");

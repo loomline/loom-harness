@@ -7,7 +7,7 @@
 //! so server commands are never hidden. The palette only opens while the
 //! composer text is a bare `/name` prefix without whitespace.
 
-use loom_app_client::{CommandInfo, CommandKind};
+use loom_app_client::{CommandInfo, CommandKind, CommandOutputAction};
 
 /// One slash command shown in the palette.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +18,8 @@ pub struct SlashCommand {
     pub description: String,
     /// Origin of the command.
     pub kind: CommandKind,
+    /// Explicit action for `command/run` output.
+    pub output_action: CommandOutputAction,
 }
 
 impl SlashCommand {
@@ -27,6 +29,7 @@ impl SlashCommand {
             name: name.into(),
             description: description.into(),
             kind,
+            output_action: CommandOutputAction::Display,
         }
     }
 
@@ -46,7 +49,9 @@ impl SlashCommand {
 
     /// Build a palette entry from a protocol `CommandInfo`.
     pub fn from_info(info: &CommandInfo) -> Self {
-        Self::new(info.name.clone(), info.description.clone(), info.kind)
+        let mut command = Self::new(info.name.clone(), info.description.clone(), info.kind);
+        command.output_action = info.output_action;
+        command
     }
 }
 

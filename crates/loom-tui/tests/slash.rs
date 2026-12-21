@@ -1,4 +1,4 @@
-use loom_app_client::{CommandInfo, CommandKind};
+use loom_app_client::{CommandInfo, CommandKind, CommandOutputAction};
 use loom_tui::slash::SlashCommand;
 use loom_tui::{SlashInvocation, SlashPalette, builtin_commands, merge_commands, parse_slash};
 
@@ -41,10 +41,14 @@ fn command_constructors_and_protocol_conversion() {
         kind: CommandKind::Skill,
         source: None,
         argument_hint: None,
+        output_action: CommandOutputAction::SubmitToModel,
+        hidden: false,
+        overrides_local: false,
     };
     let converted = SlashCommand::from_info(&info);
     assert_eq!(converted.name, "review");
     assert_eq!(converted.description, "Review changes");
+    assert_eq!(converted.output_action, CommandOutputAction::SubmitToModel);
     assert_eq!(converted.kind, CommandKind::Skill);
 }
 

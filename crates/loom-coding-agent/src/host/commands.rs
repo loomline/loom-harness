@@ -12,7 +12,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use loom_core::{ErrorKind, LoomError, PermissionMode};
 use loom_packages::Consent;
-use loom_protocol::results::{CommandInfo as ProtocolCommandInfo, CommandKind, ExtensionInfo};
+use loom_protocol::results::{
+    CommandInfo as ProtocolCommandInfo, CommandKind, CommandOutputAction, ExtensionInfo,
+};
 use loom_runtime::RuntimeSession;
 use loom_runtime::session::CommandHandler;
 
@@ -383,6 +385,9 @@ pub(crate) fn host_command_infos(
             kind: CommandKind::Extension,
             source: Some(crate::builtins::BUILTIN_SOURCE.to_string()),
             argument_hint: None,
+            output_action: CommandOutputAction::Display,
+            hidden: false,
+            overrides_local: false,
         });
     }
     commands.extend(crate::commands::coding_command_infos(&disabled));
@@ -393,6 +398,9 @@ pub(crate) fn host_command_infos(
             kind: CommandKind::Extension,
             source: None,
             argument_hint: None,
+            output_action: CommandOutputAction::Display,
+            hidden: false,
+            overrides_local: false,
         };
         if let Some(slot) = commands
             .iter_mut()
@@ -411,6 +419,9 @@ pub(crate) fn host_command_infos(
             kind: CommandKind::Skill,
             source: Some(format!("skills/{}", skill.name)),
             argument_hint: None,
+            output_action: CommandOutputAction::SubmitToModel,
+            hidden: false,
+            overrides_local: false,
         });
     }
     for template in &resources.templates {
@@ -420,6 +431,9 @@ pub(crate) fn host_command_infos(
             kind: CommandKind::Template,
             source: None,
             argument_hint: None,
+            output_action: CommandOutputAction::SubmitToModel,
+            hidden: false,
+            overrides_local: false,
         });
     }
     commands.sort_by(|left, right| left.name.cmp(&right.name));

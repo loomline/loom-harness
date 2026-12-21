@@ -2,7 +2,7 @@ mod common;
 
 use common::{RunBehavior, TestEnv, create_session, prompt_params, spawn_server};
 use loom_core::{ErrorKind, LoomError};
-use loom_protocol::results::{CommandInfo, CommandKind, ExtensionInfo};
+use loom_protocol::results::{CommandInfo, CommandKind, CommandOutputAction, ExtensionInfo};
 use serde_json::json;
 
 fn sample_commands() -> Vec<CommandInfo> {
@@ -13,6 +13,9 @@ fn sample_commands() -> Vec<CommandInfo> {
             kind: CommandKind::Extension,
             source: Some("review-ext".into()),
             argument_hint: None,
+            output_action: CommandOutputAction::Display,
+            hidden: false,
+            overrides_local: false,
         },
         CommandInfo {
             name: "init".into(),
@@ -20,6 +23,9 @@ fn sample_commands() -> Vec<CommandInfo> {
             kind: CommandKind::Template,
             source: None,
             argument_hint: Some("$1".into()),
+            output_action: CommandOutputAction::SubmitToModel,
+            hidden: false,
+            overrides_local: false,
         },
         CommandInfo {
             name: "rust-skill".into(),
@@ -27,6 +33,9 @@ fn sample_commands() -> Vec<CommandInfo> {
             kind: CommandKind::Skill,
             source: Some("skills/rust".into()),
             argument_hint: None,
+            output_action: CommandOutputAction::SubmitToModel,
+            hidden: false,
+            overrides_local: false,
         },
     ]
 }
