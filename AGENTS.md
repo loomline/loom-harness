@@ -85,8 +85,8 @@ extensions/            Bundled extension packages (loom-goal), extension test cr
 stubs/                 Lua API stubs (stubs/loom.lua)
 docs/                  protocol.md, protocol-schema.md, lua-api.md, embedding.md, testing-fixtures.md, architecture.md, agents/
 .agents/notes/         Durable design records (see Agent Notes below)
-tools/                 new_agent_note.py, verify_agent_notes.py, check_file_size.py, tests/
-.github/workflows/     checks.yml (Rust checks, Agent Notes, file-size gates)
+tools/                 new_agent_note.py, verify_agent_notes.py, check_file_size.py, check_boundaries.py, tests/
+.github/workflows/     checks.yml (Rust checks, Agent Notes, file-size and boundary gates)
 ```
 
 `loom-coding-agent` is the only application in this workspace and is complete:
@@ -133,6 +133,7 @@ python tools/check_changes.py          # checks matching changed files vs origin
 python tools/check_changes.py --all    # every CI gate across the workspace
 python tools/check_file_size.py        # 1000-line Rust file ratchet
 python tools/check_file_size.py --report   # per-file production/test counts
+python tools/check_boundaries.py       # harness dependency/source boundary gate
 python tools/tui_mux_smoke.py          # optional tmux inline TUI smoke; skips when tmux is absent
 python -m unittest discover -s tools/tests -p 'test_*.py'
 
@@ -144,7 +145,7 @@ python tools/verify_agent_notes.py --seal-archive
 Run only the checks that match the surface you changed: `python
 tools/check_changes.py` selects them from files changed against `origin/main`
 (rustfmt on changed `.rs`, clippy and tests for affected crates, file size,
-agent notes, tool tests) and `--all` runs every CI gate. Before finishing Rust
+boundary checks, agent notes, tool tests) and `--all` runs every CI gate. Before finishing Rust
 changes, the full equivalents are `cargo fmt --all -- --check` and `cargo
 clippy --workspace --all-targets --all-features -- -D warnings`; run focused
 tests while iterating and `cargo test --workspace --all-features` when the
@@ -152,7 +153,7 @@ change crosses crates.
 
 ## CI gates
 
-`.github/workflows/checks.yml` runs four jobs:
+`.github/workflows/checks.yml` runs five jobs:
 
 - `rust`: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, and `cargo test --workspace --all-features`.
 - `platform`: `cargo test -p loom-app-client -p loom-tui --all-features` on macOS and Windows.
@@ -161,6 +162,8 @@ change crosses crates.
 - `file-size`: `python tools/check_file_size.py` and the tool self-tests
   (`python -m unittest discover -s tools/tests -p 'test_*.py'`) — the
   1000-line Rust file-size ratchet.
+- `boundaries`: `python tools/check_boundaries.py` — forbidden dependency
+  edges and coding-agent string/default scans in harness crates.
 
 ## File size
 

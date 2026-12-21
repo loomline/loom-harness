@@ -9,6 +9,8 @@ and then ``HEAD``. Only the checks whose inputs changed are run:
   tests for the affected crates, and the file-size ratchet
 - workspace manifests (``Cargo.toml``, ``Cargo.lock``, ``rustfmt.toml``): the
   workspace-wide clippy and test commands
+- crate/extension changes or ``tools/check_boundaries.py``: the harness
+  boundary checks
 - ``.agents/notes`` or note tooling: ``tools/verify_agent_notes.py``
 - ``tools/``: the tool self-tests
 
@@ -176,6 +178,12 @@ def plan_steps(changed: list[str], root: Path = DEFAULT_ROOT) -> list[Step]:
             Step("file size", [PYTHON, "tools/check_file_size.py"])
         )
 
+    if crate_changed or any(
+        path.startswith("extensions/") or path == "tools/check_boundaries.py"
+        for path in changed
+    ):
+        steps.append(Step("boundaries", [PYTHON, "tools/check_boundaries.py"]))
+
     notes_inputs = (".agents/notes/", "tools/verify_agent_notes.py", "tools/new_agent_note.py")
     if any(path.startswith(notes_inputs) for path in changed):
         steps.append(
@@ -213,6 +221,7 @@ def full_plan() -> list[Step]:
         Step("cargo test", ["cargo", "test", "--workspace", "--all-features"]),
         Step("agent notes", [PYTHON, "tools/verify_agent_notes.py"]),
         Step("file size", [PYTHON, "tools/check_file_size.py"]),
+        Step("boundaries", [PYTHON, "tools/check_boundaries.py"]),
         Step(
             "tool tests",
             [PYTHON, "-m", "unittest", "discover", "-s", "tools/tests", "-p", "test_*.py"],

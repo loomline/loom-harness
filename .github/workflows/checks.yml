@@ -77,3 +77,15 @@ jobs:
         run: python tools/check_file_size.py
       - name: Tool self-tests
         run: python -m unittest discover -s tools/tests -p 'test_*.py'
+
+  # Harness boundary red lines: forbidden dependency edges and source scans.
+  boundaries:
+    name: Harness boundary checks
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Check harness boundaries
+        run: python tools/check_boundaries.py

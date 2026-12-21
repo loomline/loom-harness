@@ -28,7 +28,10 @@ def command_for(steps: list[checks.Step], name: str) -> list[str]:
 class PlanTests(unittest.TestCase):
     def test_rust_file_selects_its_crate(self):
         steps = checks.plan_steps(["crates/loom-core/src/lib.rs"], ROOT)
-        self.assertEqual(names(steps), ["rustfmt", "cargo clippy", "cargo test", "file size"])
+        self.assertEqual(
+            names(steps),
+            ["rustfmt", "cargo clippy", "cargo test", "file size", "boundaries"],
+        )
         self.assertIn("-p", command_for(steps, "cargo clippy"))
         self.assertIn("loom-core", command_for(steps, "cargo clippy"))
         self.assertIn("loom-core", command_for(steps, "cargo test"))
@@ -50,7 +53,7 @@ class PlanTests(unittest.TestCase):
 
     def test_crate_manifest_change_runs_that_crate_without_rustfmt(self):
         steps = checks.plan_steps(["crates/loom-mcp/Cargo.toml"], ROOT)
-        self.assertEqual(names(steps), ["cargo clippy", "cargo test"])
+        self.assertEqual(names(steps), ["cargo clippy", "cargo test", "boundaries"])
         self.assertIn("loom-mcp", command_for(steps, "cargo clippy"))
 
     def test_workspace_manifest_change_runs_workspace_wide(self):
@@ -76,11 +79,28 @@ class PlanTests(unittest.TestCase):
         self.assertIn("tool tests", names(steps))
         self.assertIn("agent notes", names(steps))
 
+    def test_boundary_tool_change_runs_boundaries_gate(self):
+        steps = checks.plan_steps(["tools/check_boundaries.py"], ROOT)
+        self.assertIn("boundaries", names(steps))
+        self.assertIn("tool tests", names(steps))
+
+    def test_extension_change_runs_boundaries_gate(self):
+        steps = checks.plan_steps(["extensions/loom-goal-tests/Cargo.toml"], ROOT)
+        self.assertIn("boundaries", names(steps))
+
     def test_full_plan_matches_ci_gates(self):
         steps = checks.full_plan()
         self.assertEqual(
             names(steps),
-            ["cargo fmt", "cargo clippy", "cargo test", "agent notes", "file size", "tool tests"],
+            [
+                "cargo fmt",
+                "cargo clippy",
+                "cargo test",
+                "agent notes",
+                "file size",
+                "boundaries",
+                "tool tests",
+            ],
         )
         self.assertIn("--workspace", command_for(steps, "cargo clippy"))
         self.assertIn("--all-features", command_for(steps, "cargo test"))
