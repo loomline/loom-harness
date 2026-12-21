@@ -12,22 +12,28 @@ use std::time::Duration;
 use loom_core::{LoomError, Tool, ToolGroup, ToolOrigin};
 use loom_layout::WorkspaceLayout;
 use loom_mcp::{McpClient, OAuthTokenStore};
+use loom_runtime::McpConfig;
 use loom_runtime::McpManager as RuntimeMcpManager;
 
+pub use loom_mcp::load_mcp_file;
 pub use loom_runtime::{
     FileOAuthTokenStore, MCP_CONNECT_TIMEOUT, McpCommandOutcome, McpServerConfig, McpServerState,
-    McpServerStatus, McpSettings, add_user_server, format_statuses, load_mcp_file,
-    remove_user_server, set_user_server_disabled, user_mcp_config_path, validate_server_config,
-    validate_server_names,
+    McpServerStatus, McpSettings, add_user_server, format_statuses, remove_user_server,
+    set_user_server_disabled, validate_server_config, validate_server_names,
 };
 
 fn workspace_layout(workspace: &Path) -> WorkspaceLayout {
     WorkspaceLayout::new(workspace, crate::config::DEFAULT_STATE_DIR_NAME)
 }
 
+/// User MCP config file under the host config directory.
+pub fn user_mcp_config_path(user_config_dir: &Path) -> PathBuf {
+    user_config_dir.join("mcp.json")
+}
+
 /// Project MCP config under the workspace state directory.
 pub fn project_mcp_config_path(workspace: &Path) -> PathBuf {
-    loom_runtime::project_mcp_config_path(&workspace_layout(workspace))
+    workspace_layout(workspace).state_dir().join("mcp.json")
 }
 
 /// Load effective MCP settings: the user file under `user_config_dir` always,
@@ -38,8 +44,9 @@ pub fn load_mcp_config(
     user_config_dir: &Path,
     trust_project: bool,
 ) -> Result<McpSettings, LoomError> {
-    let layout = workspace_layout(workspace).with_config_dir(user_config_dir);
-    loom_runtime::load_mcp_config(&layout, trust_project)
+    let user_path = user_mcp_config_path(user_config_dir);
+    let project_path = project_mcp_config_path(workspace);
+    loom_mcp::load_mcp_config(Some(&user_path), Some(&project_path), trust_project)
 }
 
 /// Owns MCP settings and per-server connections for one coding session.
@@ -100,25 +107,33 @@ impl McpManager {
     ) -> Result<Self, LoomError> {
         let workspace = workspace.into();
         let user_config_dir = user_config_dir.into();
-        let layout = workspace_layout(&workspace).with_config_dir(&user_config_dir);
-        let inner = RuntimeMcpManager::new_with_timeout_and_oauth(
-            layout,
+        let config = McpConfig::paths(
+            Some(user_mcp_config_path(&user_config_dir)),
+            Some(project_mcp_config_path(&workspace)),
             trust_project,
-            connect_timeout,
-            oauth_store,
-        )?;
+        );
+        let oauth_store = oauth_store.or_else(|| {
+            Some(
+                Arc::new(FileOAuthTokenStore::for_config_dir(&user_config_dir))
+                    as Arc<dyn OAuthTokenStore>,
+            )
+        });
+        let inner =
+            RuntimeMcpManager::new_with_timeout_and_oauth(config, connect_timeout, oauth_store)?;
         Ok(Self { inner })
     }
 
     /// Update the user config directory and reload settings from disk.
     pub fn set_user_config_dir(&mut self, dir: PathBuf) -> Result<(), LoomError> {
-        self.inner.set_config_dir(Some(dir))
+        self.inner
+            .set_user_config_path(Some(user_mcp_config_path(&dir)))
     }
 
     pub fn user_config_path(&self) -> PathBuf {
         self.inner
             .user_config_path()
             .expect("coding-agent MCP manager always has a user config dir")
+            .to_path_buf()
     }
 
     pub fn settings(&self) -> &McpSettings {

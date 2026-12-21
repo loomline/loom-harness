@@ -231,6 +231,8 @@ impl SessionServices {
             extensions_disabled: false,
             extension_features,
             package_validator: crate::packages::package_validator(),
+            mcp_config: None,
+            user_input_slot: None,
         };
         let inner = RuntimeSessionServices::new(paths, runtime_options);
         Self {
