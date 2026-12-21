@@ -31,7 +31,10 @@ pub struct RpcExtensionOptions {
     pub manifest: ExtensionManifest,
     pub process: RpcProcessConfig,
     pub extension_id: Option<String>,
-    pub host_capabilities: HostCapabilities,
+    /// Explicit capability override. When absent, `load_rpc_generation` uses
+    /// the host's capabilities and direct registration falls back to standard
+    /// host capabilities.
+    pub host_capabilities: Option<HostCapabilities>,
     pub extension_config: Value,
     /// Parsed manifest config schema. When absent, non-empty config fails
     /// closed because `loom_ext::validate_config` rejects unknown keys.
@@ -51,7 +54,7 @@ impl RpcExtensionOptions {
             manifest,
             process,
             extension_id: None,
-            host_capabilities: HostCapabilities::default(),
+            host_capabilities: None,
             extension_config: Value::Null,
             config_schema: None,
             workspace: None,
@@ -68,7 +71,7 @@ impl RpcExtensionOptions {
     }
 
     pub fn with_host_capabilities(mut self, host_capabilities: HostCapabilities) -> Self {
-        self.host_capabilities = host_capabilities;
+        self.host_capabilities = Some(host_capabilities);
         self
     }
 
@@ -192,7 +195,8 @@ pub async fn register_rpc_extension(
     options.manifest.validate()?;
     options.manifest.check_api_version(EXTENSION_API_VERSION)?;
     options.manifest.check_host_compatibility(HOST_VERSION)?;
-    let grant = CapabilityGrant::from_manifest(&options.manifest, &options.host_capabilities)?;
+    let host_capabilities = options.host_capabilities.clone().unwrap_or_default();
+    let grant = CapabilityGrant::from_manifest(&options.manifest, &host_capabilities)?;
     for token in grant.tokens().iter() {
         api.capabilities().require(token)?;
     }
@@ -227,8 +231,11 @@ pub async fn register_rpc_extension(
 /// extension. The extension id defaults to the manifest name.
 pub async fn load_rpc_generation(
     host: &ExtensionHost,
-    options: RpcExtensionOptions,
+    mut options: RpcExtensionOptions,
 ) -> Result<RpcExtension, LoomError> {
+    if options.host_capabilities.is_none() {
+        options.host_capabilities = Some(host.host_capabilities());
+    }
     let id = options
         .extension_id
         .clone()
@@ -319,6 +326,24 @@ fn validate_initialize(
         return Err(invalid_initialize(
             extension_id,
             "hook descriptors are not supported by this host",
+        ));
+    }
+    if let Some(version) = initialize.protocol_version
+        && version != RPC_PROTOCOL_VERSION
+    {
+        return Err(invalid_initialize(
+            extension_id,
+            format!("unsupported protocol version {version}; host requires {RPC_PROTOCOL_VERSION}"),
+        ));
+    }
+    if let Some(version) = initialize.api_version
+        && version != EXTENSION_API_VERSION
+    {
+        return Err(invalid_initialize(
+            extension_id,
+            format!(
+                "unsupported extension API version {version}; host requires {EXTENSION_API_VERSION}"
+            ),
         ));
     }
     for tool in &initialize.tools {

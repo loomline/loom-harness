@@ -60,6 +60,14 @@ pub struct InitializeResult {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hooks: Vec<Value>,
     pub events: Vec<String>,
+    /// Protocol version accepted by the extension. Absent means the version
+    /// sent in the initialize request is accepted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<u32>,
+    /// Extension API version accepted by the extension. Absent means the
+    /// version sent in the initialize request is accepted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_version: Option<u32>,
 }
 
 /// Tool metadata advertised by an extension during initialization.
@@ -273,6 +281,9 @@ pub struct CommandCallParams {
     pub command: String,
     #[serde(default)]
     pub args: String,
+    /// Correlates `$/cancel` notifications with this command call.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub call_id: String,
 }
 
 /// Result of the host-to-extension `command/call` request.

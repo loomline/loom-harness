@@ -46,6 +46,10 @@ impl RpcTool {
             descriptor.exposure,
             ToolExposure::Deferred | ToolExposure::Hidden
         ));
+        let annotations = descriptor.annotations.unwrap_or_else(|| ToolAnnotations {
+            read_only_hint: descriptor.read_only,
+            ..ToolAnnotations::default()
+        });
         Ok(Self {
             process,
             context,
@@ -61,7 +65,7 @@ impl RpcTool {
             exposure: descriptor.exposure,
             namespace: descriptor.namespace,
             default_active,
-            annotations: descriptor.annotations.unwrap_or_default(),
+            annotations,
             next_call_id: AtomicU64::new(1),
         })
     }

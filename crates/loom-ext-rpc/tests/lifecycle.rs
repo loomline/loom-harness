@@ -1,11 +1,14 @@
 mod common;
 
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use futures::executor::block_on;
 use loom_core::{CancellationToken, ErrorKind, ErrorPhase, ToolContext};
-use loom_ext::ExtensionHost;
+use loom_ext::{
+    CapabilityGrant, ExtensionContext, ExtensionHost, ExtensionId, Generation, GenerationClock,
+};
 use loom_ext_rpc::{
     DEFAULT_SHUTDOWN_GRACE, RpcLimits, RpcProcess, RpcProcessConfig, load_rpc_generation,
     register_rpc_extension,
@@ -55,6 +58,80 @@ fn cancellation_returns_promptly_sends_cancel_and_ignores_late_response() {
     let after = execute_tool(&echo, json!({"text": "after cancel"}), "cancel-2");
     assert!(!after.is_error, "{:?}", after.error);
     assert_eq!(text_content(&after), "after cancel");
+}
+
+#[test]
+fn command_cancellation_sends_cancel_and_returns_promptly() {
+    let (_host, snapshot, _extension) =
+        load("fixture-command-cancel", &["--init-mode", "command-sleep"]);
+    let command = snapshot
+        .find_command("sleep")
+        .expect("sleep command should be registered");
+    let token = CancellationToken::new();
+    let canceller_token = token.clone();
+    let canceller = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(60));
+        canceller_token.cancel();
+    });
+    let context = ExtensionContext::new(
+        ExtensionId::from("fixture-command-cancel"),
+        Generation::ZERO,
+        CapabilityGrant::default(),
+        Arc::new(GenerationClock::new(Generation::ZERO)),
+    )
+    .with_cancel_token(token);
+    let started = Instant::now();
+    let error = block_on(command.handler.execute("5000", &context))
+        .expect_err("cancelled command must fail");
+    let elapsed = started.elapsed();
+    canceller.join().unwrap();
+    assert_eq!(error.kind, ErrorKind::Cancelled);
+    assert!(error.message.contains("cancelled"), "{}", error.message);
+    assert!(elapsed < Duration::from_secs(1), "cancel took {elapsed:?}");
+
+    let cancels: Vec<String> = serde_json::from_str(&run_command(&snapshot, "cancels", ""))
+        .expect("cancels command output");
+    assert_eq!(
+        cancels.len(),
+        1,
+        "child did not receive one $/cancel: {cancels:?}"
+    );
+    assert!(
+        cancels[0].starts_with("rpc-command-sleep-"),
+        "unexpected command call id: {cancels:?}"
+    );
+    assert_eq!(run_command(&snapshot, "ping", ""), "pong");
+}
+
+#[test]
+fn command_cancellation_uses_active_tool_call_token_fallback() {
+    let (_host, snapshot, _extension) = load(
+        "fixture-command-active-cancel",
+        &["--init-mode", "command-sleep"],
+    );
+    let command = snapshot
+        .find_command("sleep")
+        .expect("sleep command should be registered");
+    let token = CancellationToken::new();
+    let canceller_token = token.clone();
+    let canceller = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(60));
+        canceller_token.cancel();
+    });
+    let context = ExtensionContext::new(
+        ExtensionId::from("fixture-command-active-cancel"),
+        Generation::ZERO,
+        CapabilityGrant::default(),
+        Arc::new(GenerationClock::new(Generation::ZERO)),
+    )
+    .with_active_tool_call("nested-command-1", 0, token);
+    let started = Instant::now();
+    let error = block_on(command.handler.execute("5000", &context))
+        .expect_err("cancelled command must fail");
+    let elapsed = started.elapsed();
+    canceller.join().unwrap();
+    assert_eq!(error.kind, ErrorKind::Cancelled);
+    assert!(elapsed < Duration::from_secs(1), "cancel took {elapsed:?}");
 }
 
 #[test]
@@ -289,6 +366,45 @@ fn startup_invalid_initialize_result_is_rejected_and_cleaned_up() {
     let pid = read_pid(&pid_path).expect("fixture pid file");
     assert!(wait_until(Duration::from_secs(2), || !process_alive(pid)));
     assert!(host.current().extensions().is_empty());
+}
+
+#[test]
+fn startup_rejects_mismatched_negotiated_protocol_or_api_version() {
+    for (mode, expected) in [
+        ("protocol-mismatch", "unsupported protocol version 2"),
+        ("api-mismatch", "unsupported extension API version 2"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_path = dir.path().join("fixture.pid");
+        let pid_arg = pid_path.to_string_lossy().into_owned();
+        let host = ExtensionHost::default();
+        let error = block_on(load_rpc_generation(
+            &host,
+            standard_options(
+                &format!("fixture-init-{mode}"),
+                &["--init-mode", mode, "--pid-file", &pid_arg],
+            ),
+        ))
+        .expect_err("mismatched negotiated version must fail load");
+        assert_eq!(error.kind, ErrorKind::Upstream, "mode {mode}");
+        assert_eq!(error.phase, Some(ErrorPhase::Protocol), "mode {mode}");
+        assert!(
+            error.message.contains("invalid initialize result"),
+            "mode {mode}: {}",
+            error.message
+        );
+        assert!(
+            error.message.contains(expected),
+            "mode {mode}: {}",
+            error.message
+        );
+        let pid = read_pid(&pid_path).expect("fixture pid file");
+        assert!(
+            wait_until(Duration::from_secs(2), || !process_alive(pid)),
+            "mode {mode}: child not reaped"
+        );
+        assert!(host.current().extensions().is_empty());
+    }
 }
 
 #[test]

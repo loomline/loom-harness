@@ -290,6 +290,7 @@ pub struct ExtensionContext {
     scope: Option<ExecutionScope>,
     nested_tool_executor: Option<Arc<dyn NestedToolExecutor>>,
     active_tool_call: Option<ActiveToolCall>,
+    cancel_token: Option<loom_core::cancellation::CancellationToken>,
 }
 
 impl ExtensionContext {
@@ -317,6 +318,7 @@ impl ExtensionContext {
             scope: None,
             nested_tool_executor: None,
             active_tool_call: None,
+            cancel_token: None,
         }
     }
 
@@ -391,6 +393,13 @@ impl ExtensionContext {
             depth,
             cancel,
         });
+        self
+    }
+
+    /// Attaches the caller's cancellation token so long-running command
+    /// handlers can stop promptly when the session or request is cancelled.
+    pub fn with_cancel_token(mut self, cancel: loom_core::cancellation::CancellationToken) -> Self {
+        self.cancel_token = Some(cancel);
         self
     }
 
@@ -486,6 +495,10 @@ impl ExtensionContext {
 
     pub fn active_tool_call(&self) -> Option<&ActiveToolCall> {
         self.active_tool_call.as_ref()
+    }
+
+    pub fn cancel_token(&self) -> Option<&loom_core::cancellation::CancellationToken> {
+        self.cancel_token.as_ref()
     }
 
     fn nested_tool_executor_required(&self) -> Result<Arc<dyn NestedToolExecutor>, LoomError> {
@@ -1035,6 +1048,7 @@ impl fmt::Debug for ExtensionContext {
                 &self.nested_tool_executor.is_some(),
             )
             .field("has_active_tool_call", &self.active_tool_call.is_some())
+            .field("has_cancel_token", &self.cancel_token.is_some())
             .finish()
     }
 }

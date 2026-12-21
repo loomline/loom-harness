@@ -33,9 +33,11 @@ not be presented as privilege separation.
 - `process`: `RpcProcessConfig { command, args, env, cwd }`, where `env` is
   merged over the inherited environment;
 - `extension_id`: optional; must match the id registered in `ExtensionApi`;
-- `host_capabilities`: `HostCapabilities` used to grant manifest requirements
-  with `CapabilityGrant::from_manifest`; each granted token must also be
-  present on the `ExtensionApi`;
+- `host_capabilities`: optional explicit `HostCapabilities` used to grant
+  manifest requirements with `CapabilityGrant::from_manifest`. When absent,
+  `load_rpc_generation` negotiates against `host.host_capabilities()` and
+  direct `register_rpc_extension` falls back to standard host capabilities.
+  Each granted token must also be present on the `ExtensionApi`;
 - `extension_config` and optional `config_schema`: validated with
   `validate_config_schema` and `validate_config` before spawning. Non-empty
   config without a schema fails closed because unknown keys are rejected;
@@ -81,15 +83,22 @@ Host to extension:
   `protocol_version: 1`, `api_version`, `extension_id`, `generation` (u64),
   `capabilities` (the manifest's granted tokens), `config`, `workspace`,
   optional `session_id`, optional `scope`. The extension replies with
-  `{ tools, commands, hooks, events }`. Non-empty `hooks` and unknown event
-  kinds are rejected; tool and command descriptors are validated.
+  `{ tools, commands, hooks, events, protocol_version?, api_version? }`.
+  Non-empty `hooks` and unknown event kinds are rejected; tool and command
+  descriptors are validated. When a tool `read_only` is set without explicit
+  `annotations`, the host derives `annotations.read_only_hint` from
+  `read_only`. Absent version fields accept the requested versions; a present
+  version must match the host's `RPC_PROTOCOL_VERSION` /
+  `EXTENSION_API_VERSION`.
 - Request `tool/call` with
   `{ call_id, tool_name, arguments, deadline_ms? }` and result:
   `{ content: string | ContentBlock[] | null, is_error, error?,
   structured_output?, cancelled? }`. `cancelled: true` or a JSON-RPC error
   mapped to cancellation yields a cancelled `ToolResult`.
-- Request `command/call` with `{ command, args }` and result
-  `{ output? }`.
+- Request `command/call` with `{ command, args, call_id? }` and result
+  `{ output? }`. Commands use `ExtensionContext::cancel_token()` (falling back
+  to an active tool call's token) and send `$/cancel` with the command call id
+  when the caller cancels or times out.
 - Notification `$/cancel` with `{ call_id }`.
 - Notification `event` with `{ kind, event }`, where `event` is a tagged
   `loom_ext::ExtensionEvent` and `kind` is its snake-case event name.
@@ -114,6 +123,9 @@ Error mapping:
   notification before returning;
 - host cancellation returns promptly as `ErrorKind::Cancelled`, sends
   `$/cancel`, and ignores a late response for the abandoned request id;
+  dropping a pending request future removes its pending entry, upgrades it to
+  an abandoned id, and sends any supplied cancel notification. The abandoned
+  id set is bounded and evicts the oldest ids;
 - malformed frames, invalid envelopes, wrong ids, and oversized messages are
   `ErrorKind::Upstream` with `ErrorPhase::Protocol` and fail the connection
   closed;
@@ -132,7 +144,7 @@ advertises tools `echo`, `sleep`, `fail`, `crash`, and commands `ping`, `info`,
 `capabilities`, `events`, `cancels`, plus event subscriptions. Options (CLI
 flags or `LOOM_RPC_FIXTURE_*` environment variables):
 
-- `--init-mode normal|fail|exit|hang|malformed|wrong-id|invalid-result`
+- `--init-mode normal|fail|exit|hang|malformed|wrong-id|invalid-result|unknown-event|hooks|invalid-tool|read-only-tool|command-sleep|protocol-mismatch|api-mismatch`
 - `--tool-mode normal|malformed|wrong-id|hang|exit`
 - `--ignore-shutdown`: ignores stdin EOF so shutdown grace and kill are tested
 - `--stdin-stall-ms N`: sleeps N ms before reading stdin

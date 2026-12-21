@@ -207,7 +207,36 @@ fn initialize_result() -> Value {
             {"name": "events", "description": "Return received event notifications"},
             {"name": "cancels", "description": "Return received cancellation call ids"}
         ],
-        "events": ["agent_settled", "session_start", "tool_call_start", "tool_call_end"]
+        "events": ["agent_settled", "session_start", "tool_call_start", "tool_call_end"],
+        "protocol_version": 1,
+        "api_version": 1
+    })
+}
+
+fn command_sleep_result() -> Value {
+    let mut result = initialize_result();
+    if let Some(commands) = result.get_mut("commands").and_then(Value::as_array_mut) {
+        commands.push(json!({"name": "sleep", "description": "Sleep until cancelled"}));
+    }
+    result
+}
+
+fn read_only_tool_result() -> Value {
+    json!({
+        "tools": [
+            {
+                "name": "readonly_probe",
+                "description": "Read-only tool without explicit annotations",
+                "read_only": true
+            },
+            {
+                "name": "write_probe",
+                "description": "Writable tool without explicit annotations",
+                "read_only": false
+            }
+        ],
+        "commands": [],
+        "events": []
     })
 }
 
@@ -312,6 +341,18 @@ fn handle_initialize(shared: &Arc<Shared>, config: &FixtureConfig, id: &Value, p
             &shared.out,
             id,
             json!({"tools": [{"name": "   "}], "commands": [], "events": []}),
+        ),
+        "read-only-tool" => respond_result(&shared.out, id, read_only_tool_result()),
+        "command-sleep" => respond_result(&shared.out, id, command_sleep_result()),
+        "protocol-mismatch" => respond_result(
+            &shared.out,
+            id,
+            json!({"tools": [], "commands": [], "events": [], "protocol_version": 2}),
+        ),
+        "api-mismatch" => respond_result(
+            &shared.out,
+            id,
+            json!({"tools": [], "commands": [], "events": [], "api_version": 2}),
         ),
         _ => respond_result(&shared.out, id, initialize_result()),
     }
@@ -527,6 +568,27 @@ fn handle_command_call(shared: &Arc<Shared>, id: &Value, params: Value) {
                 .clone();
             serde_json::to_string(&cancels).unwrap_or_else(|_| "[]".to_string())
         }
+        "sleep" => {
+            let call_id = params
+                .get("call_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let ms = args.trim().parse::<u64>().unwrap_or(5_000);
+            let signal = Arc::new(CancelSignal {
+                cancelled: Mutex::new(false),
+                ready: Condvar::new(),
+            });
+            shared
+                .cancels
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert(call_id.clone(), Arc::clone(&signal));
+            let shared = Arc::clone(shared);
+            let id = id.clone();
+            thread::spawn(move || command_sleep_worker(shared, id, call_id, ms, signal));
+            return;
+        }
         other => {
             respond_error(
                 &shared.out,
@@ -538,6 +600,46 @@ fn handle_command_call(shared: &Arc<Shared>, id: &Value, params: Value) {
         }
     };
     respond_result(&shared.out, id, json!({ "output": output }));
+}
+
+fn command_sleep_worker(
+    shared: Arc<Shared>,
+    id: Value,
+    call_id: String,
+    ms: u64,
+    signal: Arc<CancelSignal>,
+) {
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(ms);
+    let result = loop {
+        let cancelled = *signal
+            .cancelled
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if cancelled {
+            break Err(());
+        }
+        if Instant::now() >= deadline {
+            break Ok(format!("slept {ms}ms"));
+        }
+        let wait = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(20));
+        let guard = signal
+            .cancelled
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _ = signal.ready.wait_timeout(guard, wait);
+    };
+    match result {
+        Ok(output) => respond_result(&shared.out, &id, json!({ "output": output })),
+        Err(()) => respond_error(&shared.out, &id, CANCELLED_CODE, "cancelled"),
+    }
+    shared
+        .cancels
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .remove(&call_id);
 }
 
 fn handle_notification(shared: &Arc<Shared>, method: &str, params: Value) {

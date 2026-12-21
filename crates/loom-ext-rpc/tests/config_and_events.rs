@@ -197,6 +197,52 @@ fn manifest_requirement_unsupported_by_host_capabilities_fails_before_spawn() {
 }
 
 #[test]
+fn host_capabilities_are_negotiated_when_options_do_not_override() {
+    let requires = [
+        TOOL_REGISTER,
+        COMMAND_REGISTER,
+        EVENT_SUBSCRIBE,
+        "feature:scripting",
+    ];
+    let host = ExtensionHost::new(HostCapabilities::standard().with_features(["scripting"]));
+    let options = options_with_requires("fixture-host-negotiated", &requires, &[]);
+    let extension = block_on(load_rpc_generation(&host, options)).unwrap();
+    let snapshot = host.current();
+    let capabilities: Vec<String> =
+        serde_json::from_str(&run_command(&snapshot, "capabilities", "")).unwrap();
+    let expected: BTreeSet<String> = requires.iter().map(|s| s.to_string()).collect();
+    let actual: BTreeSet<String> = capabilities.into_iter().collect();
+    assert_eq!(actual, expected);
+    assert_eq!(extension.generation(), snapshot.generation());
+}
+
+#[test]
+fn explicit_host_capabilities_override_host_negotiation_before_spawn() {
+    let requires = [
+        TOOL_REGISTER,
+        COMMAND_REGISTER,
+        EVENT_SUBSCRIBE,
+        "feature:scripting",
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let pid_path = dir.path().join("override.pid");
+    let pid_arg = pid_path.to_string_lossy().into_owned();
+    let host = ExtensionHost::new(HostCapabilities::standard().with_features(["scripting"]));
+    let options = options_with_requires(
+        "fixture-host-override",
+        &requires,
+        &["--pid-file", &pid_arg],
+    )
+    .with_host_capabilities(HostCapabilities::standard());
+    let error = block_on(load_rpc_generation(&host, options))
+        .expect_err("explicit restricted capabilities must override host capabilities");
+    assert_eq!(error.kind, ErrorKind::Config);
+    assert!(error.message.contains("feature:scripting"));
+    assert!(!pid_path.exists(), "child should not spawn");
+    assert!(host.current().extensions().is_empty());
+}
+
+#[test]
 fn missing_manifest_capability_for_advertised_commands_fails_closed_and_reaps() {
     let dir = tempfile::tempdir().unwrap();
     let pid_path = dir.path().join("permission.pid");

@@ -5,7 +5,7 @@
 //! process management so it can be driven over in-memory duplex pipes in
 //! tests and over child stdin/stdout in [`crate::process::RpcProcess`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufReader, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -36,11 +36,74 @@ struct PendingRequest {
     sender: oneshot::Sender<Result<Value, LoomError>>,
 }
 
+/// Cap on remembered abandoned request ids. Beyond this the oldest id is
+/// evicted so a child that never answers timed-out or cancelled calls cannot
+/// grow connection state without bound.
+const MAX_ABANDONED_IDS: usize = 1024;
+
+/// Bounded set of request ids whose callers stopped waiting. The eviction
+/// order is insertion order.
+#[derive(Default)]
+struct AbandonedIds {
+    order: VecDeque<RpcId>,
+}
+
+impl AbandonedIds {
+    fn insert(&mut self, id: RpcId) {
+        if self.order.contains(&id) {
+            return;
+        }
+        while self.order.len() >= MAX_ABANDONED_IDS {
+            self.order.pop_front();
+        }
+        self.order.push_back(id);
+    }
+
+    fn remove(&mut self, id: &RpcId) -> bool {
+        if let Some(index) = self.order.iter().position(|existing| existing == id) {
+            self.order.remove(index);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear(&mut self) {
+        self.order.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    #[cfg(test)]
+    fn contains(&self, id: &RpcId) -> bool {
+        self.order.contains(id)
+    }
+}
+
 struct ConnState {
     closed: Option<LoomError>,
     pending: HashMap<u64, PendingRequest>,
-    abandoned: HashSet<RpcId>,
+    abandoned: AbandonedIds,
     progress: HashMap<String, (u64, ToolUpdateSender)>,
+}
+
+/// Cleans up a pending request if its future is dropped before a response,
+/// timeout, or cancellation resolves it.
+struct PendingGuard<'a> {
+    inner: &'a ConnectionInner,
+    id: u64,
+    cancel_notification: Option<&'a (&'a str, Value)>,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        if self.inner.abandon_pending(self.id) {
+            self.inner.send_cancel_best_effort(self.cancel_notification);
+        }
+    }
 }
 
 struct ConnectionInner {
@@ -109,7 +172,7 @@ impl RpcConnection {
             state: Mutex::new(ConnState {
                 closed: None,
                 pending: HashMap::new(),
-                abandoned: HashSet::new(),
+                abandoned: AbandonedIds::default(),
                 progress: HashMap::new(),
             }),
             next_id: AtomicU64::new(1),
@@ -404,6 +467,11 @@ impl ConnectionInner {
             self.remove_pending(id);
             return Err(error);
         }
+        let _pending_guard = PendingGuard {
+            inner: self,
+            id,
+            cancel_notification: cancel_notification.as_ref(),
+        };
         let response = receiver.fuse();
         let delay = Delay::new(timeout).fuse();
         let cancel_future = async {

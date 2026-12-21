@@ -4,11 +4,13 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use futures::FutureExt;
 use futures::executor::block_on;
 use loom_core::{CancellationToken, ErrorKind, ErrorPhase, ToolUpdateSender};
 use serde_json::{Value, json};
 
-use super::RpcConnection;
+use super::{MAX_ABANDONED_IDS, PendingRequest, RpcConnection};
+use crate::protocol::RpcId;
 
 struct PipeState {
     buffer: VecDeque<u8>,
@@ -393,6 +395,112 @@ fn timeout_returns_timeout_and_ignores_late_response() {
     let next = block_on(connection.request("next", json!({}), Duration::from_secs(2))).unwrap();
     assert_eq!(next, json!({"ok": true}));
     peer_thread.join().unwrap();
+    connection.close_input();
+    connection.join_background();
+}
+
+#[test]
+fn dropping_request_future_removes_pending_and_ignores_late_response() {
+    let (connection, mut peer) = duplex(4096);
+    let future = connection.request("one", json!({}), Duration::from_secs(5));
+    assert!(future.now_or_never().is_none());
+    {
+        let state = connection.inner.lock_state();
+        assert!(state.pending.is_empty());
+        assert!(state.abandoned.contains(&RpcId::Number(1)));
+    }
+    let peer_thread = thread::spawn(move || {
+        let first = peer.read_value().unwrap();
+        assert_eq!(first["method"], "one");
+        peer.send(&json!({
+            "jsonrpc": "2.0",
+            "id": first["id"],
+            "result": {"late": true}
+        }));
+        let second = peer.read_value().unwrap();
+        assert_eq!(second["method"], "two");
+        peer.send(&json!({
+            "jsonrpc": "2.0",
+            "id": second["id"],
+            "result": "second"
+        }));
+    });
+    let second = block_on(connection.request("two", json!({}), Duration::from_secs(2))).unwrap();
+    assert_eq!(second, json!("second"));
+    peer_thread.join().unwrap();
+    assert_eq!(connection.inner.lock_state().abandoned.len(), 0);
+    connection.close_input();
+    connection.join_background();
+}
+
+#[test]
+fn dropping_cancellable_request_future_sends_cancel_and_cleans_up() {
+    let (connection, mut peer) = duplex(4096);
+    let token = CancellationToken::new();
+    let future = connection.request_cancellable(
+        "slow",
+        json!({}),
+        Duration::from_secs(5),
+        Some(&token),
+        Some(("$/cancel", json!({"call_id": "drop-1"}))),
+    );
+    assert!(future.now_or_never().is_none());
+    {
+        let state = connection.inner.lock_state();
+        assert!(state.pending.is_empty());
+        assert!(state.abandoned.contains(&RpcId::Number(1)));
+    }
+    let peer_thread = thread::spawn(move || {
+        let request = peer.read_value().unwrap();
+        assert_eq!(request["method"], "slow");
+        let cancel = peer.read_value().unwrap();
+        assert_eq!(cancel["method"], "$/cancel");
+        assert_eq!(cancel["params"]["call_id"], "drop-1");
+        peer.send(&json!({
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "result": {"late": true}
+        }));
+        let next = peer.read_value().unwrap();
+        peer.send(&json!({
+            "jsonrpc": "2.0",
+            "id": next["id"],
+            "result": "ok"
+        }));
+    });
+    let next = block_on(connection.request("next", json!({}), Duration::from_secs(2))).unwrap();
+    assert_eq!(next, json!("ok"));
+    peer_thread.join().unwrap();
+    connection.close_input();
+    connection.join_background();
+}
+
+#[test]
+fn abandoned_ids_are_bounded_and_evict_oldest() {
+    let (connection, peer) = duplex(4096);
+    for id in 0..(MAX_ABANDONED_IDS as u64 + 5) {
+        let (sender, _receiver) = futures::channel::oneshot::channel();
+        connection.inner.lock_state().pending.insert(
+            id,
+            PendingRequest {
+                method: "abandoned".to_string(),
+                sender,
+            },
+        );
+        assert!(connection.inner.abandon_pending(id));
+    }
+    let state = connection.inner.lock_state();
+    assert_eq!(state.abandoned.len(), MAX_ABANDONED_IDS);
+    assert!(!state.abandoned.contains(&RpcId::Number(0)));
+    assert!(!state.abandoned.contains(&RpcId::Number(4)));
+    assert!(state.abandoned.contains(&RpcId::Number(5)));
+    assert!(
+        state
+            .abandoned
+            .contains(&RpcId::Number(MAX_ABANDONED_IDS as u64 + 4))
+    );
+    drop(state);
+    drop(peer);
     connection.close_input();
     connection.join_background();
 }

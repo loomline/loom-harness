@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
-use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -152,24 +152,14 @@ impl RpcProcess {
             ))
         })?;
         let pid = child.id();
-        let stdin = child.stdin.take().ok_or_else(|| {
-            LoomError::new(
-                ErrorKind::Internal,
-                "failed to capture extension process stdin",
-            )
-        })?;
-        let stdout = child.stdout.take().ok_or_else(|| {
-            LoomError::new(
-                ErrorKind::Internal,
-                "failed to capture extension process stdout",
-            )
-        })?;
-        let stderr = child.stderr.take().ok_or_else(|| {
-            LoomError::new(
-                ErrorKind::Internal,
-                "failed to capture extension process stderr",
-            )
-        })?;
+        let (stdin, stdout, stderr) =
+            match take_child_pipes(child.stdin.take(), child.stdout.take(), child.stderr.take()) {
+                Ok(pipes) => pipes,
+                Err(error) => {
+                    kill_and_reap(&mut child);
+                    return Err(error);
+                }
+            };
         let label = config.command.clone();
         let input_closed = Arc::new(AtomicBool::new(false));
         let connection = match RpcConnection::new(
@@ -181,8 +171,7 @@ impl RpcProcess {
         ) {
             Ok(connection) => connection,
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_and_reap(&mut child);
                 return Err(error);
             }
         };
@@ -202,8 +191,7 @@ impl RpcProcess {
         {
             Ok(handle) => handle,
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_and_reap(&mut child);
                 let connection = shared.connection.clone();
                 connection.fail_closed(LoomError::new(
                     ErrorKind::Internal,
@@ -238,8 +226,7 @@ impl RpcProcess {
                     .unwrap_or_else(|error| error.into_inner())
                     .take();
                 if let Some(mut child) = child {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_and_reap(&mut child);
                 }
                 let connection = shared.connection.clone();
                 connection.fail_closed(LoomError::new(
@@ -538,5 +525,61 @@ fn stderr_loop(stderr: ChildStderr, label: String) {
             }
             Err(_) => break,
         }
+    }
+}
+
+fn take_child_pipes(
+    stdin: Option<ChildStdin>,
+    stdout: Option<ChildStdout>,
+    stderr: Option<ChildStderr>,
+) -> Result<(ChildStdin, ChildStdout, ChildStderr), LoomError> {
+    let stdin = require_pipe(stdin, "stdin")?;
+    let stdout = require_pipe(stdout, "stdout")?;
+    let stderr = require_pipe(stderr, "stderr")?;
+    Ok((stdin, stdout, stderr))
+}
+
+fn require_pipe<T>(pipe: Option<T>, name: &str) -> Result<T, LoomError> {
+    pipe.ok_or_else(|| {
+        LoomError::new(
+            ErrorKind::Internal,
+            format!("failed to capture extension process {name}"),
+        )
+    })
+}
+
+fn kill_and_reap(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn require_pipe_reports_missing_pipe_name() {
+        let error = require_pipe(None::<ChildStdin>, "stdin").unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Internal);
+        assert!(error.message.contains("stdin"), "{}", error.message);
+
+        let error = take_child_pipes(None, None, None).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Internal);
+        assert!(error.message.contains("stdin"), "{}", error.message);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_and_reap_terminates_and_reaps_running_child() {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        kill_and_reap(&mut child);
+        let status = child.try_wait().unwrap().expect("child was not reaped");
+        assert!(!status.success());
     }
 }

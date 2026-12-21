@@ -7,8 +7,8 @@ use futures::executor::block_on;
 use loom_core::{
     ErrorKind, ErrorPhase, ExecutionMode, ToolExposure, ToolOrigin, ToolScope, ToolUpdateSender,
 };
-use loom_ext::{EventKind, ExtensionHost};
-use loom_ext_rpc::load_rpc_generation;
+use loom_ext::{EXTENSION_API_VERSION, EventKind, ExtensionHost};
+use loom_ext_rpc::{RPC_PROTOCOL_VERSION, load_rpc_generation};
 use serde_json::json;
 
 use common::{
@@ -24,6 +24,14 @@ fn handshake_registers_typed_tools_commands_events_and_origins() {
     assert_eq!(extension.extension_id().as_str(), "fixture-handshake");
     assert_eq!(extension.initialize_result().tools.len(), 4);
     assert_eq!(extension.initialize_result().commands.len(), 5);
+    assert_eq!(
+        extension.initialize_result().protocol_version,
+        Some(RPC_PROTOCOL_VERSION)
+    );
+    assert_eq!(
+        extension.initialize_result().api_version,
+        Some(EXTENSION_API_VERSION)
+    );
     assert_eq!(extension.registrations().len(), 4 + 5 + 4);
 
     let echo = find_tool(&snapshot, "echo");
@@ -113,6 +121,23 @@ fn handshake_registers_typed_tools_commands_events_and_origins() {
     assert_eq!(run_command(&snapshot, "ping", ""), "pong");
     assert_eq!(run_command(&snapshot, "ping", "hello"), "pong:hello");
     assert!(!extension.has_exited());
+}
+
+#[test]
+fn read_only_descriptor_without_annotations_derives_read_only_hint() {
+    let (_host, snapshot, _extension) = load(
+        "fixture-read-only-annotations",
+        &["--init-mode", "read-only-tool"],
+    );
+    let readonly = find_tool(&snapshot, "readonly_probe");
+    assert!(readonly.is_read_only());
+    let annotations = readonly.annotations();
+    assert!(annotations.read_only_hint);
+    assert!(!annotations.destructive_hint);
+
+    let writable = find_tool(&snapshot, "write_probe");
+    assert!(!writable.is_read_only());
+    assert!(!writable.annotations().read_only_hint);
 }
 
 #[test]
