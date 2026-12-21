@@ -9,7 +9,11 @@ use loom_core::{
     ModelEvent, ModelProvider, ModelRequest, ModelStream, PermissionMode, PromptSection, Tool,
     ToolOrigin,
 };
-use loom_ext::{CommandInfo, ExecutionScope};
+use loom_ext::extension_session::SessionControlRequest;
+use loom_ext::{
+    CommandInfo, ExecutionScope, ExtensionHost, ExtensionManifest, ExtensionSnapshot, Generation,
+    HostCapabilities,
+};
 use loom_runtime::{CommandHandler, RuntimeHooks, SessionExtensionProvider, SimplePlanState};
 use loom_testing::ScriptedProvider;
 use serde_json::json;
@@ -130,6 +134,76 @@ impl SessionExtensionProvider for ExtProvider {
             Ok(None)
         }
     }
+}
+
+fn extension_manifest(name: &str) -> ExtensionManifest {
+    ExtensionManifest {
+        name: name.to_string(),
+        version: "0.1.0".to_string(),
+        api_version: None,
+        entry: "main.lua".to_string(),
+        runtime: None,
+        requires: Vec::new(),
+        sha256: None,
+        description: None,
+        skills: Vec::new(),
+        prompts: Vec::new(),
+        themes: Vec::new(),
+        subagents: Vec::new(),
+        resource_filters: Vec::new(),
+        metadata: Default::default(),
+        host_compat: None,
+        config_schema: None,
+        depends_on: Vec::new(),
+        order: None,
+    }
+}
+
+fn published_snapshot_at(generation: u64) -> Arc<ExtensionSnapshot> {
+    let host = ExtensionHost::new(HostCapabilities::standard());
+    let mut snapshot = None;
+    for _ in 0..generation {
+        let mut builder = host.begin_generation();
+        drop(
+            builder
+                .begin_extension("ext", extension_manifest("ext"))
+                .unwrap(),
+        );
+        snapshot = Some(builder.publish().unwrap());
+    }
+    snapshot.expect("generation must be greater than zero")
+}
+
+#[tokio::test]
+async fn queued_extension_controls_drop_stale_generations_at_apply_time() {
+    let env = TestEnv::new();
+    env.api_keys.insert("CUSTOM_API_KEY", "test-key");
+    let mut config = custom_provider_config("custom", "anthropic", &["model-a"]);
+    config.model = Some("model-a".into());
+    config.permission_mode = Some("bypass".into());
+    let mut session = env.start(config, "model-a", None, RuntimeHooks::new());
+    let runtime = session.extension_runtime();
+    runtime.set_snapshot(Some(published_snapshot_at(1)));
+    runtime.emit_session_control(SessionControlRequest::Shutdown {
+        extension: "ext".to_string(),
+        generation: Generation::new(1),
+    });
+    runtime.set_snapshot(Some(published_snapshot_at(2)));
+    session.process_extension_control_requests().await.unwrap();
+    assert!(
+        !session.extension_runtime().is_shutdown(),
+        "a control issued by the replaced generation must be dropped"
+    );
+
+    runtime.emit_session_control(SessionControlRequest::Shutdown {
+        extension: "ext".to_string(),
+        generation: Generation::new(2),
+    });
+    session.process_extension_control_requests().await.unwrap();
+    assert!(
+        session.extension_runtime().is_shutdown(),
+        "a current enabled generation control still applies"
+    );
 }
 
 #[tokio::test]

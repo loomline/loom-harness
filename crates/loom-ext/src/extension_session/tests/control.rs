@@ -11,7 +11,7 @@ use loom_core::{AgentInput, CancellationToken, ErrorKind};
 
 use crate::extension_session::SessionControlRequest;
 
-use super::default_fixture;
+use super::{default_fixture, published_snapshot_at_generation};
 
 #[test]
 fn is_idle_tracks_turn_and_pending_state() {
@@ -139,45 +139,104 @@ fn control_requests_validate_arguments_and_queue_in_order() {
     assert!(matches!(
         runtime.take_session_control_request(),
         Some(SessionControlRequest::Compact {
+            extension: ref ext,
+            generation: issued,
             instructions: Some(ref text),
-            ..
-        }) if text == "keep decisions"
+        }) if ext == "ext" && issued == generation && text == "keep decisions"
     ));
     assert!(matches!(
         runtime.take_session_control_request(),
         Some(SessionControlRequest::Fork {
-            entry_id: Some(ref id)
-        }) if id == "entry-1"
+            extension: ref ext,
+            generation: issued,
+            entry_id: Some(ref id),
+        }) if ext == "ext" && issued == generation && id == "entry-1"
     ));
     assert!(matches!(
         runtime.take_session_control_request(),
-        Some(SessionControlRequest::SwitchSession { ref session_id })
-            if session_id == "session-2"
+        Some(SessionControlRequest::SwitchSession {
+            extension: ref ext,
+            generation: issued,
+            ref session_id,
+        }) if ext == "ext" && issued == generation && session_id == "session-2"
     ));
     assert!(matches!(
         runtime.take_session_control_request(),
-        Some(SessionControlRequest::NavigateTree { ref entry_id })
-            if entry_id == "entry-2"
+        Some(SessionControlRequest::NavigateTree {
+            extension: ref ext,
+            generation: issued,
+            ref entry_id,
+        }) if ext == "ext" && issued == generation && entry_id == "entry-2"
     ));
     assert!(matches!(
         runtime.take_session_control_request(),
-        Some(SessionControlRequest::Reload)
+        Some(SessionControlRequest::Reload {
+            extension: ref ext,
+            generation: issued,
+        }) if ext == "ext" && issued == generation
     ));
     assert!(matches!(
         runtime.take_session_control_request(),
-        Some(SessionControlRequest::Shutdown)
+        Some(SessionControlRequest::Shutdown {
+            extension: ref ext,
+            generation: issued,
+        }) if ext == "ext" && issued == generation
     ));
     assert!(runtime.take_session_control_request().is_none());
 }
 
 #[test]
-fn reset_for_session_keeps_queued_control_requests() {
+fn reset_for_session_clears_queued_control_requests() {
     let fixture = default_fixture();
     let runtime = &fixture.runtime;
     runtime.reload("ext", fixture.generation).unwrap();
     runtime.reset_for_session();
-    assert!(matches!(
-        runtime.take_session_control_request(),
-        Some(SessionControlRequest::Reload)
-    ));
+    assert!(runtime.take_session_control_request().is_none());
+}
+
+#[test]
+fn applyable_control_drops_stale_generation_and_missing_or_disabled_extensions() {
+    let fixture = default_fixture();
+    let runtime = &fixture.runtime;
+    let first_generation = fixture.generation;
+    runtime.reload("ext", first_generation).unwrap();
+    runtime
+        .fork("ext", first_generation, Some("entry-1"))
+        .unwrap();
+
+    let next = published_snapshot_at_generation(2, &[("ext", &[])]);
+    let second_generation = next.generation();
+    assert_ne!(second_generation, first_generation);
+    runtime.set_snapshot(Some(next));
+
+    // The control issued by generation 1 must drop before any current control.
+    runtime.shutdown("ext", second_generation).unwrap();
+    match runtime.take_applyable_session_control_request() {
+        Some(SessionControlRequest::Shutdown {
+            extension,
+            generation,
+        }) => {
+            assert_eq!(extension, "ext");
+            assert_eq!(generation, second_generation);
+        }
+        other => panic!("expected current shutdown control, got {other:?}"),
+    }
+    assert!(runtime.take_applyable_session_control_request().is_none());
+
+    runtime.reload("ext", second_generation).unwrap();
+    let mut configs = std::collections::BTreeMap::new();
+    configs.insert("ext".to_string(), serde_json::json!({"enabled": false}));
+    runtime.set_configs(configs);
+    assert!(runtime.take_applyable_session_control_request().is_none());
+
+    runtime.set_configs(Default::default());
+    let next = published_snapshot_at_generation(3, &[("other", &[])]);
+    runtime.set_snapshot(Some(next));
+    runtime.reload("ext", second_generation).unwrap_err();
+    // A queued value from an extension missing in the current snapshot drops.
+    runtime.emit_session_control(SessionControlRequest::Reload {
+        extension: "ext".to_string(),
+        generation: Generation::new(3),
+    });
+    assert!(runtime.take_applyable_session_control_request().is_none());
 }

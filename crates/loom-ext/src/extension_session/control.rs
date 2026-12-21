@@ -8,6 +8,10 @@ use loom_core::{CancellationToken, ErrorKind, LoomError};
 use super::{ExtensionRuntime, lock};
 
 /// One validated session control request waiting for the host session.
+///
+/// Every request carries the issuing extension id and generation so hosts can
+/// revalidate it at apply time; a control queued before a reload, disable, or
+/// session reset must not execute against the new state.
 #[derive(Debug, Clone)]
 pub enum SessionControlRequest {
     Compact {
@@ -16,16 +20,52 @@ pub enum SessionControlRequest {
         instructions: Option<String>,
     },
     Fork {
+        extension: String,
+        generation: Generation,
         entry_id: Option<String>,
     },
     SwitchSession {
+        extension: String,
+        generation: Generation,
         session_id: String,
     },
     NavigateTree {
+        extension: String,
+        generation: Generation,
         entry_id: String,
     },
-    Reload,
-    Shutdown,
+    Reload {
+        extension: String,
+        generation: Generation,
+    },
+    Shutdown {
+        extension: String,
+        generation: Generation,
+    },
+}
+
+impl SessionControlRequest {
+    pub fn extension(&self) -> &str {
+        match self {
+            Self::Compact { extension, .. }
+            | Self::Fork { extension, .. }
+            | Self::SwitchSession { extension, .. }
+            | Self::NavigateTree { extension, .. }
+            | Self::Reload { extension, .. }
+            | Self::Shutdown { extension, .. } => extension,
+        }
+    }
+
+    pub fn generation(&self) -> Generation {
+        match self {
+            Self::Compact { generation, .. }
+            | Self::Fork { generation, .. }
+            | Self::SwitchSession { generation, .. }
+            | Self::NavigateTree { generation, .. }
+            | Self::Reload { generation, .. }
+            | Self::Shutdown { generation, .. } => *generation,
+        }
+    }
 }
 
 impl ExtensionRuntime {
@@ -88,6 +128,26 @@ impl ExtensionRuntime {
         lock(&self.inner.session_control_requests).pop_front()
     }
 
+    /// Pops the next queued control whose issuing extension is still loaded,
+    /// enabled, and at the current generation, dropping stale requests. Hosts
+    /// call this at apply time so a control queued before a reload, disable,
+    /// or session reset never executes.
+    pub fn take_applyable_session_control_request(&self) -> Option<SessionControlRequest> {
+        loop {
+            let request = self.take_session_control_request()?;
+            match self.validate_control(request.extension(), request.generation()) {
+                Ok(()) => return Some(request),
+                Err(_) => {
+                    tracing::debug!(
+                        extension = request.extension(),
+                        generation = %request.generation(),
+                        "dropping stale extension session control request"
+                    );
+                }
+            }
+        }
+    }
+
     fn validate_control(&self, extension: &str, generation: Generation) -> Result<(), LoomError> {
         self.validate_loaded_for_job(extension, generation)
     }
@@ -147,6 +207,8 @@ impl SessionControlSink for ExtensionRuntime {
             reject_empty("fork entry_id", entry_id)?;
         }
         self.emit_session_control(SessionControlRequest::Fork {
+            extension: extension.to_string(),
+            generation,
             entry_id: entry_id.map(str::to_string),
         });
         Ok(())
@@ -161,6 +223,8 @@ impl SessionControlSink for ExtensionRuntime {
         self.validate_control(extension, generation)?;
         reject_empty("session_id", session_id)?;
         self.emit_session_control(SessionControlRequest::SwitchSession {
+            extension: extension.to_string(),
+            generation,
             session_id: session_id.to_string(),
         });
         Ok(())
@@ -175,6 +239,8 @@ impl SessionControlSink for ExtensionRuntime {
         self.validate_control(extension, generation)?;
         reject_empty("entry_id", entry_id)?;
         self.emit_session_control(SessionControlRequest::NavigateTree {
+            extension: extension.to_string(),
+            generation,
             entry_id: entry_id.to_string(),
         });
         Ok(())
@@ -182,13 +248,19 @@ impl SessionControlSink for ExtensionRuntime {
 
     fn reload(&self, extension: &str, generation: Generation) -> Result<(), LoomError> {
         self.validate_control(extension, generation)?;
-        self.emit_session_control(SessionControlRequest::Reload);
+        self.emit_session_control(SessionControlRequest::Reload {
+            extension: extension.to_string(),
+            generation,
+        });
         Ok(())
     }
 
     fn shutdown(&self, extension: &str, generation: Generation) -> Result<(), LoomError> {
         self.validate_control(extension, generation)?;
-        self.emit_session_control(SessionControlRequest::Shutdown);
+        self.emit_session_control(SessionControlRequest::Shutdown {
+            extension: extension.to_string(),
+            generation,
+        });
         Ok(())
     }
 }

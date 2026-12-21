@@ -110,7 +110,10 @@ impl CodingSession {
     /// wedge the request queue.
     pub(crate) async fn process_extension_control_requests(&mut self) -> Result<(), LoomError> {
         for _ in 0..MAX_CONTROL_REQUESTS_PER_DRAIN {
-            let Some(request) = self.extension_runtime.take_session_control_request() else {
+            let Some(request) = self
+                .extension_runtime
+                .take_applyable_session_control_request()
+            else {
                 break;
             };
             self.apply_extension_control_request(request).await?;
@@ -140,7 +143,7 @@ impl CodingSession {
                     );
                 }
             }
-            SessionControlRequest::Fork { entry_id } => {
+            SessionControlRequest::Fork { entry_id, .. } => {
                 let target = match entry_id {
                     Some(entry_id) => Some(entry_id),
                     None => match self.load_session() {
@@ -166,16 +169,16 @@ impl CodingSession {
                     );
                 }
             }
-            SessionControlRequest::SwitchSession { session_id } => {
+            SessionControlRequest::SwitchSession { session_id, .. } => {
                 self.switch_session(&session_id)?;
             }
-            SessionControlRequest::NavigateTree { entry_id } => {
+            SessionControlRequest::NavigateTree { entry_id, .. } => {
                 let _ = self.switch_leaf(&entry_id, false).await?;
             }
-            SessionControlRequest::Reload => {
+            SessionControlRequest::Reload { .. } => {
                 self.reload_extensions();
             }
-            SessionControlRequest::Shutdown => {
+            SessionControlRequest::Shutdown { .. } => {
                 self.extension_runtime.set_shutdown();
                 self.extension_runtime.cancel_all_jobs();
                 self.subagent.shutdown();

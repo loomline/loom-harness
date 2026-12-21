@@ -189,13 +189,17 @@ fn is_job_record_entry(entry: &loom_session::SessionEntry) -> bool {
     )
 }
 
-fn active_branch(runtime: &ExtensionRuntime, session_id: &str) -> Option<String> {
-    let session = runtime.inner.store.load(session_id).ok()?;
-    let path = session.current_path().ok()?;
+fn active_branch_from_path(path: &[&loom_session::SessionEntry]) -> Option<String> {
     path.iter()
         .rev()
         .find(|entry| !is_job_record_entry(entry))
         .map(|entry| entry.id.clone())
+}
+
+fn active_branch(runtime: &ExtensionRuntime, session_id: &str) -> Option<String> {
+    let session = runtime.inner.store.load(session_id).ok()?;
+    let path = session.current_path().ok()?;
+    active_branch_from_path(&path)
 }
 
 fn job_visible(runtime: &ExtensionRuntime, info: &JobInfo) -> bool {
@@ -509,10 +513,10 @@ pub(super) fn recover_abandoned(runtime: &ExtensionRuntime) -> Result<(), LoomEr
     let session_id = runtime.session_id();
     let session = runtime.inner.store.load(&session_id)?;
     let path = session.current_path()?;
-    let current_leaf = path
-        .last()
-        .map(|entry| entry.id.clone())
-        .or_else(|| session.leaf.clone());
+    // Idempotency is scoped by the active branch head with job records
+    // excluded. Using the raw last path entry would point at a job record,
+    // so a post-resume submit would compute a different branch and duplicate.
+    let active_branch = active_branch_from_path(&path);
     let mut folded: BTreeMap<String, JobInfo> = BTreeMap::new();
     for entry in &path {
         if let EntryKind::Custom {
@@ -554,7 +558,7 @@ pub(super) fn recover_abandoned(runtime: &ExtensionRuntime) -> Result<(), LoomEr
                 cancelled.status = JobStatus::Cancelled;
                 cancelled.result = None;
                 cancelled.error = None;
-                cancelled.branch = current_leaf.clone();
+                cancelled.branch = active_branch.clone();
                 records.mark_terminal(cancelled.clone());
                 appends.push(cancelled);
             } else {

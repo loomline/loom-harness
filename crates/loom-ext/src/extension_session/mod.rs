@@ -301,11 +301,13 @@ impl ExtensionRuntime {
     }
 
     pub fn set_snapshot(&self, snapshot: Option<Arc<crate::ExtensionSnapshot>>) {
+        let generation = snapshot.as_ref().map(|snapshot| snapshot.generation());
         *self
             .inner
             .snapshot
             .write()
             .unwrap_or_else(|e| e.into_inner()) = snapshot;
+        self.sync_ui_descriptors_snapshot_generation(generation);
     }
 
     pub fn snapshot(&self) -> Option<Arc<crate::ExtensionSnapshot>> {
@@ -546,6 +548,7 @@ impl ExtensionRuntime {
         self.clear_ui_descriptors();
         lock(&self.inner.pending_requests).clear();
         lock(&self.inner.state_updates).clear();
+        lock(&self.inner.session_control_requests).clear();
         self.inner.local_user_pending.store(false, Ordering::SeqCst);
         self.inner.shutdown.store(false, Ordering::SeqCst);
         let _ = extension_jobs::recover_abandoned(self);

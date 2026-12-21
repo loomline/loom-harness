@@ -5,6 +5,7 @@ mod control;
 mod jobs;
 mod nested;
 mod sink;
+mod ui_descriptors;
 
 use std::sync::{Arc, Mutex};
 
@@ -66,6 +67,28 @@ fn build_snapshot(extensions: &[(&str, &[&str])]) -> (Arc<ExtensionSnapshot>, Ge
     let snapshot = builder.finish();
     let generation = snapshot.generation();
     (Arc::new(snapshot), generation)
+}
+
+/// Builds and publishes each generation up to `generation` on one host so the
+/// resulting snapshot carries the requested generation number.
+fn published_snapshot_at_generation(
+    generation: u64,
+    extensions: &[(&str, &[&str])],
+) -> Arc<ExtensionSnapshot> {
+    let host = ExtensionHost::new(HostCapabilities::standard());
+    let mut snapshot = None;
+    for _ in 0..generation {
+        let mut builder = host.begin_generation();
+        for (id, requires) in extensions {
+            drop(
+                builder
+                    .begin_extension(*id, manifest(id, requires))
+                    .unwrap(),
+            );
+        }
+        snapshot = Some(builder.publish().unwrap());
+    }
+    snapshot.expect("generation must be greater than zero")
 }
 
 fn fixture(settings: ExtensionRuntimeSettings) -> TestRuntime {

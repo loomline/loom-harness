@@ -472,6 +472,71 @@ loom.register_command{
 }
 
 #[tokio::test]
+async fn stale_controls_queued_before_reload_are_dropped() {
+    let (_dir, workspace) = make_workspace();
+    let script = r#"
+loom.register_tool{
+  name = "eco_reload_compact_tool",
+  description = "Queue reload then compaction",
+  schema = { type = "object", properties = {} },
+  execute = function(args, ctx)
+    ctx.reload()
+    ctx.compact("STALE_COMPACT")
+    return "queued"
+  end,
+}
+loom.register_command{
+  name = "whoami",
+  description = "Report script version",
+  execute = function(args, ctx)
+    return "__VERSION__"
+  end,
+}
+"#;
+    write_script(
+        &workspace,
+        "stale_controls.lua",
+        &script.replace("__VERSION__", "v1"),
+    );
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_text("one"),
+        assistant_tool_call("call-1", "eco_reload_compact_tool", json!({})),
+        assistant_text("two"),
+        assistant_text("compaction summary must not be requested"),
+    ]));
+    let mut session = session_with_provider(&workspace, compact_config(), provider.clone());
+    assert_eq!(run(&mut session, "first").await, AgentEndReason::Completed);
+    let (generation_before, _) = session.extension_infos();
+    assert_eq!(session.run_command("whoami", "").await.unwrap(), "v1");
+
+    // The tool runs in the v1 generation and queues both controls. The script
+    // file is already v2, so applying the reload advances the generation before
+    // the queued compaction is considered.
+    write_script(
+        &workspace,
+        "stale_controls.lua",
+        &script.replace("__VERSION__", "v2"),
+    );
+    assert_eq!(
+        run(&mut session, "trigger").await,
+        AgentEndReason::Completed
+    );
+    let (generation_after, _) = session.extension_infos();
+    assert!(generation_after > generation_before);
+    assert!(
+        compaction_summaries(&session).is_empty(),
+        "a compaction queued by the replaced generation must not run"
+    );
+    assert_eq!(
+        provider.requests().len(),
+        3,
+        "stale compaction must not request a summarizer call"
+    );
+    assert_eq!(session.run_command("whoami", "").await.unwrap(), "v2");
+    assert!(session.take_extension_errors().is_empty());
+}
+
+#[tokio::test]
 async fn extension_shutdown_control_refuses_later_admission() {
     let (_dir, workspace) = make_workspace();
     write_script(

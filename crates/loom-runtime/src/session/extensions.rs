@@ -90,12 +90,13 @@ pub(crate) fn load_session_extensions(
         });
     };
     let capabilities = host_capabilities(&inputs.resources, inputs.hooks);
-    let layer: PackageLayer = discover_package_layer(
-        inputs.services.layout(),
-        PackageLayerOptions::new(inputs.config.trust_project)
-            .with_base_resources(inputs.resources.as_ref().clone())
-            .with_host_capabilities(capabilities.clone()),
-    );
+    let mut package_options = PackageLayerOptions::new(inputs.config.trust_project)
+        .with_base_resources(inputs.resources.as_ref().clone())
+        .with_host_capabilities(capabilities.clone());
+    if let Some(validator) = inputs.services.package_validator() {
+        package_options = package_options.with_validator(validator);
+    }
+    let layer: PackageLayer = discover_package_layer(inputs.services.layout(), package_options);
     let scope = inputs.scope.clone();
     let request = ExtensionHostRequest::new(
         inputs.services.layout().clone(),
@@ -462,7 +463,10 @@ impl RuntimeSession {
     /// surface their error after draining the queue.
     pub async fn process_extension_control_requests(&mut self) -> Result<(), LoomError> {
         for _ in 0..32 {
-            let Some(request) = self.extension_runtime.take_session_control_request() else {
+            let Some(request) = self
+                .extension_runtime
+                .take_applyable_session_control_request()
+            else {
                 break;
             };
             match request {
@@ -487,7 +491,7 @@ impl RuntimeSession {
                         );
                     }
                 }
-                SessionControlRequest::Fork { entry_id } => {
+                SessionControlRequest::Fork { entry_id, .. } => {
                     let target = match entry_id {
                         Some(entry_id) => Some(entry_id),
                         None => self.load_session().ok().and_then(|session| session.leaf),
@@ -504,16 +508,16 @@ impl RuntimeSession {
                         );
                     }
                 }
-                SessionControlRequest::SwitchSession { session_id } => {
+                SessionControlRequest::SwitchSession { session_id, .. } => {
                     self.switch_session(&session_id)?;
                 }
-                SessionControlRequest::NavigateTree { entry_id } => {
+                SessionControlRequest::NavigateTree { entry_id, .. } => {
                     let _ = self.switch_leaf(&entry_id, false).await?;
                 }
-                SessionControlRequest::Reload => {
+                SessionControlRequest::Reload { .. } => {
                     self.reload_extensions();
                 }
-                SessionControlRequest::Shutdown => {
+                SessionControlRequest::Shutdown { .. } => {
                     self.extension_runtime.set_shutdown();
                     self.extension_runtime.cancel_all_jobs();
                 }
@@ -577,12 +581,13 @@ impl RuntimeSession {
             .config_dir()
             .map(std::path::Path::to_path_buf)
             .unwrap_or_else(|| self.workspace.clone());
-        let layer = discover_package_layer(
-            self.services.layout(),
-            PackageLayerOptions::new(self.config.trust_project)
-                .with_base_resources(base.clone())
-                .with_host_capabilities(host_capabilities(&base, &self.hook_config)),
-        );
+        let mut package_options = PackageLayerOptions::new(self.config.trust_project)
+            .with_base_resources(base.clone())
+            .with_host_capabilities(host_capabilities(&base, &self.hook_config));
+        if let Some(validator) = self.services.package_validator() {
+            package_options = package_options.with_validator(validator);
+        }
+        let layer = discover_package_layer(self.services.layout(), package_options);
         let merged = extensions.merge_resources(
             ResourceMergeOptions::new(base)
                 .with_package_resources(layer.resources)

@@ -705,6 +705,59 @@ async fn idempotency_is_scoped_by_branch_and_terminal_records() {
 }
 
 #[tokio::test]
+async fn idempotency_survives_resume_after_abandoned_job_recovery() {
+    let fixture = default_fixture();
+    let branch = fixture
+        .store
+        .append(
+            &fixture.session,
+            loom_session::EntryKind::Message {
+                message: Message::user("branch"),
+            },
+        )
+        .unwrap();
+    let mut orphan = sample_job_info(
+        &fixture,
+        fixture.generation,
+        "job-orphan",
+        Some(branch.id.clone()),
+    );
+    orphan.idempotency_key = Some("resume-key".to_string());
+    append_custom(
+        fixture.store.as_ref(),
+        &fixture.session,
+        "loom:jobs",
+        durable_job_value(&orphan, None),
+    );
+
+    // A fresh runtime simulates a process restart: construction recovers the
+    // abandoned record before the extension resubmits with the same key.
+    let resumed = ExtensionRuntime::new(
+        fixture.store.clone(),
+        fixture.session_id.clone(),
+        ExtensionRuntimeSettings::default(),
+    );
+    resumed.set_snapshot(Some(fixture.runtime.snapshot().unwrap()));
+    let provider: Arc<dyn ModelProvider> = Arc::new(PendingProvider);
+    set_context(&resumed, provider, ModelParams::default(), None);
+    let mut req = request("after resume");
+    req.idempotency_key = Some("resume-key".to_string());
+    let job_id = resumed
+        .submit_model_complete("ext", fixture.generation, req)
+        .unwrap();
+    assert_eq!(job_id, "job-orphan");
+    assert_eq!(resumed.active_job_count(), 0);
+    let records = job_records(&fixture);
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["job_id"], "job-orphan");
+    assert_eq!(records[0]["status"], "started");
+    assert_eq!(records[1]["job_id"], "job-orphan");
+    assert_eq!(records[1]["status"], "cancelled");
+    assert_eq!(records[1]["reason"], "resumed");
+    assert_eq!(records[1]["branch"], branch.id);
+}
+
+#[tokio::test]
 async fn cancel_all_writes_terminal_records_to_bound_session() {
     let fixture = default_fixture();
     let runtime = &fixture.runtime;
@@ -779,8 +832,6 @@ fn recovery_cancels_abandoned_records_and_hydrates_history() {
         "loom:jobs",
         durable_job_value(&done, None),
     );
-    let leaf_before_recovery = fixture.store.load(&fixture.session).unwrap().leaf.unwrap();
-
     runtime.recover_abandoned_jobs().unwrap();
     let entries = fixture.store.load(&fixture.session).unwrap().entries;
     let durable: Vec<_> = entries
@@ -799,7 +850,7 @@ fn recovery_cancels_abandoned_records_and_hydrates_history() {
         .filter(|record| record["job_id"] == "job-orphan" && record["status"] == "cancelled")
         .collect();
     assert_eq!(cancelled.len(), 1);
-    assert_eq!(cancelled[0]["branch"], leaf_before_recovery);
+    assert_eq!(cancelled[0]["branch"], branch.id);
     assert_eq!(cancelled[0]["reason"], "resumed");
     assert_eq!(
         durable
@@ -814,7 +865,7 @@ fn recovery_cancels_abandoned_records_and_hydrates_history() {
         .unwrap()
         .unwrap();
     assert_eq!(orphan_status.status, JobStatus::Cancelled);
-    assert_eq!(orphan_status.branch, Some(leaf_before_recovery.clone()));
+    assert_eq!(orphan_status.branch, Some(branch.id.clone()));
     assert!(orphan_status.result.is_none());
     let done_status = runtime
         .job_status("ext", generation, "job-done")
