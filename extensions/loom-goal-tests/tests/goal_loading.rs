@@ -200,6 +200,25 @@ loom.register_tool{
 "#,
     )
     .unwrap();
+    let digest = loom_packages::package_tree_digest(&package).unwrap();
+    let mut lockfile = loom_packages::Lockfile::default();
+    lockfile.upsert(loom_packages::LockedPackage {
+        name: "loom-goal".to_string(),
+        version: "9.9.9".to_string(),
+        source: "local:loom-goal".to_string(),
+        resolved: Default::default(),
+        capabilities: Vec::new(),
+        installed_path: Some("loom-goal/9.9.9".to_string()),
+        digest: Some(digest),
+        dependencies: Vec::new(),
+        linked: false,
+        local_path: None,
+        provenance: None,
+        previous: None,
+    });
+    lockfile
+        .save(&ws.join(".loom").join("packages.lock"))
+        .unwrap();
     let provider = provider();
     let mut session = session_with(&ws, provider);
     assert!(
