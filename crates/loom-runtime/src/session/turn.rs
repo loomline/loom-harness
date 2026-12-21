@@ -28,6 +28,20 @@ pub struct SteerHandle {
 }
 
 impl SteerHandle {
+    /// Handle for a host-managed child run whose pending queue and shared
+    /// pending flag are owned by the host.
+    pub fn new(
+        agent: Agent,
+        pending: Arc<Mutex<Vec<AgentInput>>>,
+        pending_flag: Option<Arc<AtomicBool>>,
+    ) -> Self {
+        Self {
+            agent,
+            pending,
+            pending_flag,
+        }
+    }
+
     /// Queue steering input for the running turn. Input reaches the session
     /// log only if the agent actually delivers it as a user message.
     pub fn steer(&self, input: impl Into<AgentInput>) {

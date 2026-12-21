@@ -24,9 +24,9 @@ use loom_subagent::{
 use crate::config::{Config, ResolvedModel, build_catalog, build_subagent_registry};
 use crate::context_files::ContextPromptHook;
 use crate::permission::CodingPermissionSnapshot;
-use crate::session_build::SteerHandle;
 use loom_ext::ExtensionRuntimeHost;
 use loom_ext::extension_session::{ExtensionRuntime, NestedAgentSlot};
+use loom_runtime::session::SteerHandle;
 
 use derive::derive_child_context;
 use spawn::{ChildMetadata, child_metadata};

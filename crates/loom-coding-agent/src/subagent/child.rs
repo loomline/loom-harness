@@ -20,7 +20,8 @@ use loom_subagent::{
 use serde_json::json;
 
 use crate::config::WorktreeCleanup;
-use crate::session_build::{SteerHandle, tool_names_from_definitions};
+use crate::session_build::tool_names_from_definitions;
+use loom_runtime::session::SteerHandle;
 
 use super::derive::{child_runtime_middlewares, derive_child_context};
 use super::notifications::notifications_for_context;
@@ -511,11 +512,11 @@ impl SubagentHost {
             .unwrap_or_else(|error| error.into_inner())
             .insert(
                 child_session_id.to_string(),
-                SteerHandle {
-                    agent: agent.clone(),
-                    pending: pending_steering.clone(),
-                    pending_flag: Some(pending_steering_flag.clone()),
-                },
+                SteerHandle::new(
+                    agent.clone(),
+                    pending_steering.clone(),
+                    Some(pending_steering_flag.clone()),
+                ),
             );
         let mut steer_guard = SteerGuard::new(&self.inner, child_session_id);
 

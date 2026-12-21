@@ -3,8 +3,7 @@ use std::collections::BTreeMap;
 use loom_core::{ErrorKind, ErrorPhase, ModelParams};
 use loom_runtime::{
     EnvKeys, ModelOverride, PermissionRuleConfig, ProviderModelConfig, ProviderSettings,
-    RuntimeConfig, SubagentBudgetSettings, SubagentDefinitionConfig, SubagentSettings,
-    build_catalog, infer_provider_from_id, no_env, resolve_definition_model,
+    RuntimeConfig, build_catalog, infer_provider_from_id, no_env, resolve_definition_model,
     resolve_explicit_model, resolve_model, resolve_requested_model, resolved_thinking,
     try_build_catalog, validate_providers,
 };
@@ -103,14 +102,6 @@ fn config_layers_keep_security_boundaries_untrusted() {
             ..Default::default()
         },
     );
-    overlay.subagents.insert(
-        "helper".into(),
-        SubagentDefinitionConfig {
-            description: "overlay".into(),
-            ..Default::default()
-        },
-    );
-    overlay.subagent.max_turns = Some(3);
     overlay
         .extensions
         .insert("ext".into(), json!({"enabled": true}));
@@ -142,8 +133,6 @@ fn config_layers_keep_security_boundaries_untrusted() {
     assert_eq!(merged.permissions.rules[0].action, "allow");
     assert!(merged.providers.is_empty());
     assert!(merged.models.is_empty());
-    assert!(merged.subagents.is_empty());
-    assert_eq!(merged.subagent.max_turns, None);
     assert!(merged.extensions.is_empty());
     assert_eq!(merged.extension_runtime.max_pending_inputs, None);
     assert_eq!(
@@ -209,14 +198,6 @@ fn config_layers_merge_trusted_project_fields() {
             ..Default::default()
         },
     );
-    overlay.subagents.insert(
-        "helper".into(),
-        SubagentDefinitionConfig {
-            description: "helper".into(),
-            ..Default::default()
-        },
-    );
-    overlay.subagent.max_concurrent = Some(2);
     overlay.extensions.insert(
         "ext".into(),
         json!({"keep": 2, "nested": {"right": true}, "added": "yes"}),
@@ -236,8 +217,6 @@ fn config_layers_merge_trusted_project_fields() {
     assert_eq!(merged.permissions.rules.len(), 1);
     assert_eq!(merged.permissions.rules[0].action, "allow");
     assert_eq!(merged.providers.get("custom").unwrap().kind, "anthropic");
-    assert!(merged.subagents.contains_key("helper"));
-    assert_eq!(merged.subagent.max_concurrent, Some(2));
     assert_eq!(
         merged.extensions.get("ext"),
         Some(
@@ -323,83 +302,6 @@ fn config_permission_rules_and_extension_accessors() {
     );
     assert!(!config.extension_configs().contains_key("enabled"));
     assert!(config.extension_enabled("other", "other"));
-}
-
-#[test]
-fn subagent_settings_validate_and_resolve() {
-    let defaults = SubagentSettings::default();
-    let limits = defaults.resolved();
-    assert_eq!(limits.max_concurrent, 4);
-    assert_eq!(limits.max_turns, 20);
-    assert_eq!(limits.max_depth, 1);
-    assert!(defaults.resolved_budget().is_none());
-    assert!(!defaults.resolved_default_background());
-    assert!(
-        !defaults
-            .resolved_child_session_cleanup()
-            .deletes_on_failure()
-    );
-
-    let settings = SubagentSettings {
-        max_concurrent: Some(2),
-        max_turns: Some(5),
-        max_depth: Some(0),
-        ..Default::default()
-    };
-    assert!(settings.validate().is_err());
-
-    let settings = SubagentSettings {
-        max_concurrent: Some(0),
-        ..Default::default()
-    };
-    assert!(settings.validate().is_err());
-
-    let budget = SubagentBudgetSettings {
-        enabled: Some(true),
-        limit_tokens: None,
-        ..Default::default()
-    };
-    assert!(budget.validate().is_err());
-    let budget = SubagentBudgetSettings {
-        enabled: Some(true),
-        limit_tokens: Some(1_000),
-        reminder_at_remaining_tokens: Some(vec![1_000]),
-        ..Default::default()
-    };
-    assert!(budget.validate().is_err());
-    let budget = SubagentBudgetSettings {
-        enabled: Some(true),
-        limit_tokens: Some(1_000),
-        reminder_at_remaining_tokens: Some(vec![200, 500]),
-        sampling_token_weight: Some(2.0),
-        ..Default::default()
-    };
-    let settings = SubagentSettings {
-        budget: Some(budget),
-        ..Default::default()
-    };
-    settings.validate().unwrap();
-    let resolved = settings.resolved_budget().unwrap();
-    assert_eq!(resolved.limit_tokens, 1_000);
-    assert!(resolved.enforce_limit);
-    assert_eq!(resolved.reminder_at_remaining_tokens, vec![200, 500]);
-    assert_eq!(resolved.sampling_token_weight, 2.0);
-
-    let definition = SubagentDefinitionConfig {
-        description: "desc".into(),
-        prompt: Some("do it".into()),
-        model: Some("custom/custom-model".into()),
-        tools: Some(vec!["read".into()]),
-        disallowed_tools: vec!["bash".into()],
-        permission_mode: Some(loom_core::PermissionMode::new("default")),
-        max_turns: Some(3),
-        timeout_ms: Some(1_500),
-    };
-    let built = definition.to_definition("worker");
-    assert_eq!(built.name, "worker");
-    assert_eq!(built.description, "desc");
-    assert_eq!(built.model.as_deref(), Some("custom/custom-model"));
-    assert_eq!(built.disallowed_tools, vec!["bash".to_string()]);
 }
 
 #[test]

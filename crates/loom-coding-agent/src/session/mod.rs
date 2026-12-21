@@ -95,8 +95,24 @@ impl CodingSession {
 
     /// Refresh the config accessor mirror from the shared host state after a
     /// runtime rebuild or extension/model mutation.
-    pub(super) fn sync_config(&mut self) {
+    pub(crate) fn sync_config(&mut self) {
         self.config = self.host.state().config();
+    }
+
+    pub(crate) fn runtime_backend(&self) -> &loom_runtime::RuntimeSessionBackend {
+        self.host.backend()
+    }
+
+    pub(crate) fn runtime_backend_mut(&mut self) -> &mut loom_runtime::RuntimeSessionBackend {
+        self.host.backend_mut()
+    }
+
+    /// Apply always-allow rules queued by the approval recorder, returning an
+    /// error when the runtime rebuild rejects them.
+    pub(crate) fn apply_pending_approvals_checked(&mut self) -> Result<(), LoomError> {
+        let result = self.host.apply_pending_approval_rules();
+        self.sync_config();
+        result.map(|_| ())
     }
 
     pub fn workspace(&self) -> &Path {
@@ -254,10 +270,7 @@ impl CodingSession {
         added
     }
 
-    pub(crate) fn user_config_path(&self) -> PathBuf {
-        self.host.state().user_config_path()
-    }
-
+    #[cfg(test)]
     pub(crate) fn pending_approval_rules(&self) -> Arc<std::sync::Mutex<Vec<PermissionRule>>> {
         self.host.state().pending_approval_rules()
     }

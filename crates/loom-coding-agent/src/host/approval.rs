@@ -26,7 +26,7 @@ impl RememberedApproval for PermissionRuleMatcher {
 /// a host applies it through [`loom_runtime::RuntimeSession::add_permission_rules`]
 /// without holding a mutable session borrow during approval handling.
 pub struct CodingApprovalRecorder {
-    user_config_path: PathBuf,
+    user_config_path: Arc<Mutex<PathBuf>>,
     pending_rules: Arc<Mutex<Vec<PermissionRule>>>,
 }
 
@@ -36,13 +36,32 @@ impl CodingApprovalRecorder {
         pending_rules: Arc<Mutex<Vec<PermissionRule>>>,
     ) -> Self {
         Self {
-            user_config_path: user_config_path.into(),
+            user_config_path: Arc::new(Mutex::new(user_config_path.into())),
+            pending_rules,
+        }
+    }
+
+    /// Recorder whose config path tracks a shared slot, so a host retargeting
+    /// its user config after construction keeps persisting to the new file.
+    pub(crate) fn with_shared_path(
+        user_config_path: Arc<Mutex<PathBuf>>,
+        pending_rules: Arc<Mutex<Vec<PermissionRule>>>,
+    ) -> Self {
+        Self {
+            user_config_path,
             pending_rules,
         }
     }
 
     pub fn pending_rules(&self) -> Arc<Mutex<Vec<PermissionRule>>> {
         Arc::clone(&self.pending_rules)
+    }
+
+    fn user_config_path(&self) -> PathBuf {
+        self.user_config_path
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 }
 
@@ -71,7 +90,7 @@ impl ApprovalRecorder for CodingApprovalRecorder {
         // Repeated decisions in one runtime must not append duplicate rules to
         // the user config file.
         if !pending.contains(&rule) {
-            config::append_permission_rule(&self.user_config_path, &rule)?;
+            config::append_permission_rule(&self.user_config_path(), &rule)?;
             pending.push(rule.clone());
         }
         drop(pending);

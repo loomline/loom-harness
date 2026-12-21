@@ -1,166 +1,29 @@
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use loom_app_server::{
-    ApprovalRecorder, BackendFactory, BackendRequest, ChildEventSerializer, ExtensionUiBroker,
-    PlanState, RememberedApproval, SessionBackend, SteerSink, WakeInput,
+    ApprovalRecorder, BackendFactory, BackendRequest, PlanState, SessionBackend, SteerSink,
+    WakeInput,
 };
 use loom_core::{
-    AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, InteractionKind,
-    LoomError, ModelProvider, PendingInteraction, PermissionBroker, PermissionMode,
-    PermissionRequest, UserInputBroker,
+    AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, LoomError, ModelProvider,
+    PermissionBroker, UserInputBroker,
 };
-use loom_policy::PermissionRule;
 use loom_protocol::results::{CommandInfo, ExtensionInfo, ModelSummary};
-use loom_protocol::{
-    ContextUsage, ExtensionStateSnapshot, SessionInfo, SessionPlanState, SessionUsageSummary,
-};
+use loom_protocol::{ContextUsage, ExtensionStateSnapshot, SessionInfo, SessionUsageSummary};
 use loom_session::SessionStore;
 
-use crate::config::{self, Config};
-use crate::session::{CodingSession, SteerHandle};
+pub use loom_runtime::model_list_summaries;
 
-struct SessionSteerSink(SteerHandle);
-
-impl SteerSink for SessionSteerSink {
-    fn steer(&self, input: AgentInput) {
-        self.0.steer(input);
-    }
-}
-
-struct PermissionRuleMatcher(PermissionRule);
-
-impl RememberedApproval for PermissionRuleMatcher {
-    fn matches(&self, request: &PermissionRequest) -> bool {
-        self.0.matches(request)
-    }
-}
-
-/// Persists always-allow approvals into the user config and queues the rule
-/// for the next run so the running backend lock is not required to remember
-/// the approval.
-struct CodingApprovalRecorder {
-    user_config_path: PathBuf,
-    pending_rules: Arc<Mutex<Vec<PermissionRule>>>,
-}
-
-impl ApprovalRecorder for CodingApprovalRecorder {
-    fn remember_tool_approval(
-        &self,
-        interaction: &PendingInteraction,
-    ) -> Result<Arc<dyn RememberedApproval>, LoomError> {
-        let InteractionKind::ToolApproval {
-            tool_name,
-            arguments,
-            annotations,
-            ..
-        } = &interaction.kind
-        else {
-            return Err(LoomError::new(
-                ErrorKind::InvalidRequest,
-                "only tool approvals can be remembered",
-            ));
-        };
-        let rule = crate::permission::always_allow_rule(tool_name, arguments, annotations);
-        let mut pending = self
-            .pending_rules
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        // Repeated decisions in one runtime must not append duplicate rules to
-        // the user config file.
-        if !pending.contains(&rule) {
-            config::append_permission_rule(&self.user_config_path, &rule)?;
-            pending.push(rule.clone());
-        }
-        drop(pending);
-        Ok(Arc::new(PermissionRuleMatcher(rule)))
-    }
-}
-
-fn protocol_ui_slot(slot: loom_ext::UiSlot) -> loom_protocol::ui_descriptors::UiSlot {
-    use loom_protocol::ui_descriptors::UiSlot as Wire;
-    match slot {
-        loom_ext::UiSlot::Status => Wire::Status,
-        loom_ext::UiSlot::Widget => Wire::Widget,
-        loom_ext::UiSlot::Header => Wire::Header,
-        loom_ext::UiSlot::Footer => Wire::Footer,
-        loom_ext::UiSlot::Toast => Wire::Toast,
-    }
-}
-
-fn protocol_ui_descriptor(
-    descriptor: loom_ext::UiDescriptor,
-) -> loom_protocol::ui_descriptors::UiDescriptor {
-    use loom_protocol::ui_descriptors::UiDescriptorLevel as WireLevel;
-    loom_protocol::ui_descriptors::UiDescriptor {
-        extension: descriptor.extension,
-        id: descriptor.id,
-        slot: protocol_ui_slot(descriptor.slot),
-        text: descriptor.text,
-        title: descriptor.title,
-        detail: descriptor.detail,
-        level: descriptor.level.map(|level| match level {
-            loom_ext::UiDescriptorLevel::Info => WireLevel::Info,
-            loom_ext::UiDescriptorLevel::Warning => WireLevel::Warning,
-            loom_ext::UiDescriptorLevel::Error => WireLevel::Error,
-            loom_ext::UiDescriptorLevel::Success => WireLevel::Success,
-        }),
-        progress: descriptor.progress.map(|progress| {
-            loom_protocol::ui_descriptors::UiDescriptorProgress {
-                current: progress.current,
-                total: progress.total,
-            }
-        }),
-        custom_type: descriptor.custom_type,
-        ephemeral: descriptor.ephemeral,
-    }
-}
-
-fn protocol_ui_render_descriptor(
-    descriptor: loom_ext::UiRenderDescriptor,
-) -> loom_protocol::ui_descriptors::UiRenderDescriptor {
-    use loom_protocol::ui_descriptors::UiRenderKind as Wire;
-    let kind = match descriptor.kind {
-        loom_ext::UiRenderKind::Message => Wire::Message,
-        loom_ext::UiRenderKind::Entry => Wire::Entry,
-        loom_ext::UiRenderKind::Tool => Wire::Tool,
-    };
-    loom_protocol::ui_descriptors::UiRenderDescriptor {
-        extension: descriptor.extension,
-        kind,
-        custom_type: descriptor.custom_type,
-        fallback_text: descriptor.fallback_text,
-        title: descriptor.title,
-        label: descriptor.label,
-        accent: descriptor.accent,
-        structured_content: descriptor.structured_content,
-    }
-}
-
-fn protocol_ui_state(
-    (descriptors, render_descriptors): (
-        Vec<loom_ext::UiDescriptor>,
-        Vec<loom_ext::UiRenderDescriptor>,
-    ),
-) -> (
-    Vec<loom_protocol::ui_descriptors::UiDescriptor>,
-    Vec<loom_protocol::ui_descriptors::UiRenderDescriptor>,
-) {
-    (
-        descriptors
-            .into_iter()
-            .map(protocol_ui_descriptor)
-            .collect(),
-        render_descriptors
-            .into_iter()
-            .map(protocol_ui_render_descriptor)
-            .collect(),
-    )
-}
+use crate::config::Config;
+use crate::session::CodingSession;
 
 /// Adapts [`CodingSession`] to the app-server's [`SessionBackend`] contract.
+///
+/// Most operations delegate to the coding host's [`loom_runtime::RuntimeSessionBackend`];
+/// only coding-specific commands, pricing, and notification propagation are
+/// added here.
 pub struct CodingSessionBackend {
     session: CodingSession,
 }
@@ -179,43 +42,39 @@ impl CodingSessionBackend {
     }
 }
 
-/// Maps a model catalog to the protocol `model/list` summary shape.
-pub fn model_list_summaries(catalog: &loom_providers::ModelCatalog) -> Vec<ModelSummary> {
-    catalog
-        .iter()
-        .map(|info| ModelSummary {
-            id: info.id.clone(),
-            provider: info.provider.clone(),
-            context_window: info.effective.context_window,
-            max_output_tokens: info.effective.max_output_tokens,
-        })
-        .collect()
-}
-
 #[async_trait]
 impl SessionBackend for CodingSessionBackend {
     fn session_id(&self) -> String {
-        self.session.session_id().to_string()
+        self.session.runtime_backend().session_id()
     }
 
     fn model(&self) -> Option<String> {
-        Some(self.session.model().to_string())
+        self.session.runtime_backend().model()
     }
 
     fn store(&self) -> Arc<dyn SessionStore> {
-        self.session.store()
+        self.session.runtime_backend().store()
     }
 
     fn set_permission_broker(&mut self, broker: Option<Arc<dyn PermissionBroker>>) {
-        self.session.set_permission_broker(broker);
+        self.session
+            .runtime_backend_mut()
+            .set_permission_broker(broker);
     }
 
     fn set_user_input_broker(&mut self, broker: Option<Arc<dyn UserInputBroker>>) {
-        self.session.set_user_input_broker(broker);
+        self.session
+            .runtime_backend_mut()
+            .set_user_input_broker(broker);
     }
 
-    fn set_extension_ui_broker(&mut self, broker: Option<Arc<dyn ExtensionUiBroker>>) {
-        self.session.set_extension_ui_broker(broker);
+    fn set_extension_ui_broker(
+        &mut self,
+        broker: Option<Arc<dyn loom_app_server::ExtensionUiBroker>>,
+    ) {
+        self.session
+            .runtime_backend_mut()
+            .set_extension_ui_broker(broker);
     }
 
     fn set_wake_notifier(&mut self, notifier: Arc<dyn Fn() + Send + Sync>) {
@@ -226,20 +85,27 @@ impl SessionBackend for CodingSessionBackend {
         self.session.set_child_event_sink(sink);
     }
 
-    fn set_child_event_serializer(&mut self, serializer: Arc<dyn ChildEventSerializer>) {
+    fn set_child_event_serializer(
+        &mut self,
+        serializer: Arc<dyn loom_app_server::ChildEventSerializer>,
+    ) {
         self.session.set_child_event_serializer(serializer);
     }
 
     fn take_wake_inputs(&mut self) -> Vec<WakeInput> {
-        self.session.take_wake_inputs()
+        self.session.runtime_backend_mut().take_wake_inputs()
     }
 
-    fn set_user_input_pending_flag(&mut self, flag: Arc<AtomicBool>) {
-        self.session.set_extension_user_input_pending_flag(flag);
+    fn set_user_input_pending_flag(&mut self, flag: Arc<std::sync::atomic::AtomicBool>) {
+        self.session
+            .runtime_backend_mut()
+            .set_user_input_pending_flag(flag);
     }
 
     fn take_extension_state_updates(&mut self) -> Vec<ExtensionStateSnapshot> {
-        self.session.take_extension_state_updates()
+        self.session
+            .runtime_backend_mut()
+            .take_extension_state_updates()
     }
 
     fn client_ui_state(
@@ -248,7 +114,7 @@ impl SessionBackend for CodingSessionBackend {
         Vec<loom_protocol::ui_descriptors::UiDescriptor>,
         Vec<loom_protocol::ui_descriptors::UiRenderDescriptor>,
     ) {
-        protocol_ui_state(self.session.ui_descriptor_state())
+        self.session.runtime_backend().client_ui_state()
     }
 
     fn take_ui_descriptor_updates(
@@ -258,66 +124,46 @@ impl SessionBackend for CodingSessionBackend {
         Vec<loom_protocol::ui_descriptors::UiRenderDescriptor>,
     )> {
         self.session
+            .runtime_backend_mut()
             .take_ui_descriptor_updates()
-            .map(protocol_ui_state)
     }
 
     async fn notify_settled(&mut self, reason: Option<AgentEndReason>, error: Option<LoomError>) {
-        if let Err(control) = self.session.process_extension_control_requests().await {
-            tracing::warn!(
-                error = %control,
-                "extension session control request failed before settled dispatch"
-            );
-        }
-        let trigger = self.session.extension_runtime().last_trigger();
-        let _ = self.session.dispatch_settled(&trigger, reason, error).await;
-        if let Err(control) = self.session.process_extension_control_requests().await {
-            tracing::warn!(
-                error = %control,
-                "extension session control request failed after settled dispatch"
-            );
-        }
+        self.session
+            .runtime_backend_mut()
+            .notify_settled(reason, error)
+            .await;
+        self.session.sync_config();
     }
 
     fn steering_handle(&self) -> Box<dyn SteerSink> {
-        Box::new(SessionSteerSink(self.session.steering_handle()))
+        self.session.runtime_backend().steering_handle()
     }
 
     fn session_info(&self) -> SessionInfo {
-        let mut info = SessionInfo::default();
-        info.model = Some(self.session.model().to_string());
-        info.permission_mode = Some(self.session.permission_mode().as_str().to_string());
-        info.thinking_level = self.session.thinking_level().map(str::to_string);
-        info.plan = Some(SessionPlanState {
-            active: self.session.is_plan_mode(),
-            contents: self.session.plan_contents(),
-        });
-        info
+        self.session.runtime_backend().session_info()
     }
 
     fn context_window(&self) -> Option<u64> {
-        Some(self.session.info().effective.context_window as u64)
+        self.session.runtime_backend().context_window()
     }
 
     fn context_usage(&self) -> Option<ContextUsage> {
-        let session = self.session.load_session().ok()?;
-        let usage = loom_session::latest_usage(&session).ok()??;
-        let context_window = self.context_window()?;
-        Some(ContextUsage {
-            prompt_tokens: usage.prompt_tokens(),
-            context_window,
-        })
+        self.session.runtime_backend().context_usage()
     }
 
     async fn set_thinking_level(&mut self, level: &str) -> Result<(), LoomError> {
-        self.session.set_thinking_level(level)
+        let result = self
+            .session
+            .runtime_backend_mut()
+            .set_thinking_level(level)
+            .await;
+        self.session.sync_config();
+        result
     }
 
     fn approval_recorder(&self) -> Option<Arc<dyn ApprovalRecorder>> {
-        Some(Arc::new(CodingApprovalRecorder {
-            user_config_path: self.session.user_config_path().to_path_buf(),
-            pending_rules: self.session.pending_approval_rules(),
-        }))
+        self.session.runtime_backend().approval_recorder()
     }
 
     async fn run_turn(
@@ -326,11 +172,14 @@ impl SessionBackend for CodingSessionBackend {
         cancel: CancellationToken,
         on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
     ) -> Result<AgentEndReason, LoomError> {
-        // `CodingSession::run_turn` takes a plain `&mut dyn FnMut(&AgentEvent)`;
-        // the wrapper re-borrows each event for the HRTB callback so lifetimes
-        // stay local to this call.
-        let mut forward = |event: &AgentEvent| on_event(event);
-        self.session.run_turn(input, cancel, &mut forward).await
+        self.session.apply_pending_approvals_checked()?;
+        let result = self
+            .session
+            .runtime_backend_mut()
+            .run_turn(input, cancel, on_event)
+            .await;
+        self.session.sync_config();
+        result
     }
 
     async fn run_wake_turn(
@@ -339,93 +188,62 @@ impl SessionBackend for CodingSessionBackend {
         cancel: CancellationToken,
         on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
     ) -> Result<AgentEndReason, LoomError> {
-        let mut forward = |event: &AgentEvent| on_event(event);
-        self.session
-            .run_wake_turn(input, cancel, &mut forward)
-            .await
+        self.session.apply_pending_approvals_checked()?;
+        let result = self
+            .session
+            .runtime_backend_mut()
+            .run_wake_turn(input, cancel, on_event)
+            .await;
+        self.session.sync_config();
+        result
     }
 
     fn reload_extensions(&mut self) -> bool {
-        self.session.reload_extensions()
+        let result = self.session.runtime_backend_mut().reload_extensions();
+        self.session.sync_config();
+        result
     }
 
     async fn compact(&mut self) -> Result<bool, LoomError> {
-        self.session
-            .compact(true)
-            .await
-            .map(|entry| entry.is_some())
+        let result = self.session.runtime_backend_mut().compact().await;
+        self.session.sync_config();
+        result
     }
 
     fn usage_summary(&self) -> Option<SessionUsageSummary> {
-        let report = self.session.cost_report().ok()?;
-        let mut summary = SessionUsageSummary {
-            input_tokens: 0,
-            output_tokens: 0,
-            cache_read_input_tokens: 0,
-            cache_creation_input_tokens: 0,
-            cost_usd: None,
-        };
-        for model in &report.models {
-            summary.input_tokens += model.input_tokens;
-            summary.output_tokens += model.output_tokens;
-            summary.cache_read_input_tokens += model.cache_read_input_tokens;
-            summary.cache_creation_input_tokens += model.cache_creation_input_tokens;
-        }
-        if report.priced {
+        let mut summary = self.session.runtime_backend().usage_summary()?;
+        if let Ok(report) = self.session.cost_report()
+            && report.priced
+        {
             summary.cost_usd = Some(report.total_usd);
         }
         Some(summary)
     }
 
     fn models(&self) -> Vec<ModelSummary> {
-        self.session
-            .model_infos()
-            .into_iter()
-            .map(|info| ModelSummary {
-                id: info.id,
-                provider: info.provider,
-                context_window: info.effective.context_window,
-                max_output_tokens: info.effective.max_output_tokens,
-            })
-            .collect()
+        self.session.runtime_backend().models()
     }
 
     async fn set_model(&mut self, model: &str) -> Result<(), LoomError> {
-        if !self
-            .session
-            .model_infos()
-            .iter()
-            .any(|info| info.id == model)
-        {
-            return Err(LoomError::new(
-                ErrorKind::InvalidRequest,
-                format!("unknown model: {model}"),
-            ));
-        }
-        self.session.switch_model(model)
+        let result = self.session.runtime_backend_mut().set_model(model).await;
+        self.session.sync_config();
+        result
     }
 
     async fn set_permission_mode(&mut self, mode: &str) -> Result<(), LoomError> {
-        if !PermissionMode::BUILTIN_MODES.contains(&mode) {
-            return Err(LoomError::new(
-                ErrorKind::InvalidRequest,
-                format!("unknown permission mode: {mode}"),
-            ));
-        }
-        self.session.set_permission_mode(PermissionMode::new(mode))
+        let result = self
+            .session
+            .runtime_backend_mut()
+            .set_permission_mode(mode)
+            .await;
+        self.session.sync_config();
+        result
     }
 
     async fn fork(&mut self, from_entry_id: Option<String>) -> Result<(), LoomError> {
-        let entry_id = match from_entry_id {
-            Some(entry_id) => entry_id,
-            None => self
-                .session
-                .load_session()?
-                .leaf
-                .ok_or_else(|| LoomError::session("session has no leaf to fork"))?,
-        };
-        self.session.fork(&entry_id).await?;
-        Ok(())
+        let result = self.session.runtime_backend_mut().fork(from_entry_id).await;
+        self.session.sync_config();
+        result
     }
 
     async fn switch_leaf(
@@ -433,7 +251,13 @@ impl SessionBackend for CodingSessionBackend {
         entry_id: &str,
         summarize: bool,
     ) -> Result<Option<String>, LoomError> {
-        self.session.switch_leaf(entry_id, summarize).await
+        let result = self
+            .session
+            .runtime_backend_mut()
+            .switch_leaf(entry_id, summarize)
+            .await;
+        self.session.sync_config();
+        result
     }
 
     async fn list_commands(&mut self, _session_id: &str) -> Result<Vec<CommandInfo>, LoomError> {
@@ -457,13 +281,9 @@ impl SessionBackend for CodingSessionBackend {
     }
 
     async fn plan(&mut self, active: Option<bool>) -> Result<PlanState, LoomError> {
-        if let Some(active) = active {
-            self.session.set_plan_mode(active);
-        }
-        Ok(PlanState {
-            active: self.session.is_plan_mode(),
-            contents: self.session.plan_contents(),
-        })
+        let result = self.session.runtime_backend_mut().plan(active).await;
+        self.session.sync_config();
+        result
     }
 }
 
@@ -582,9 +402,19 @@ fn map_missing_session(error: LoomError) -> LoomError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use loom_core::{PermissionDecision, PermissionRequest, ToolAnnotations};
+    use std::sync::{Arc, Mutex};
+
+    use loom_core::{
+        InteractionKind, PendingInteraction, PermissionDecision, PermissionMode, PermissionRequest,
+        ToolAnnotations,
+    };
+    use loom_policy::PermissionRule;
     use serde_json::json;
     use tempfile::tempdir;
+
+    use crate::config::Config;
+    use crate::host::CodingApprovalRecorder;
+    use crate::session::{CodingSession, SessionOptions};
 
     fn approval_request(tool: &str, arguments: serde_json::Value) -> PermissionRequest {
         PermissionRequest::new(
@@ -601,10 +431,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let config_path = dir.path().join("nested").join("config.toml");
         let pending_rules = Arc::new(Mutex::new(Vec::new()));
-        let recorder = CodingApprovalRecorder {
-            user_config_path: config_path.clone(),
-            pending_rules: pending_rules.clone(),
-        };
+        let recorder = CodingApprovalRecorder::new(config_path.clone(), pending_rules.clone());
         let interaction = PendingInteraction::tool_approval(
             "int-1",
             "call-1",
@@ -643,10 +470,8 @@ mod tests {
         let blocker = dir.path().join("blocker");
         std::fs::write(&blocker, "not a directory").unwrap();
         let pending_rules = Arc::new(Mutex::new(Vec::new()));
-        let recorder = CodingApprovalRecorder {
-            user_config_path: blocker.join("config.toml"),
-            pending_rules: pending_rules.clone(),
-        };
+        let recorder =
+            CodingApprovalRecorder::new(blocker.join("config.toml"), pending_rules.clone());
         let interaction = PendingInteraction::tool_approval(
             "int-1",
             "call-1",
@@ -665,10 +490,10 @@ mod tests {
     #[test]
     fn recorder_rejects_non_tool_interactions() {
         let dir = tempdir().unwrap();
-        let recorder = CodingApprovalRecorder {
-            user_config_path: dir.path().join("config.toml"),
-            pending_rules: Arc::new(Mutex::new(Vec::new())),
-        };
+        let recorder = CodingApprovalRecorder::new(
+            dir.path().join("config.toml"),
+            Arc::new(Mutex::new(Vec::new())),
+        );
         let interaction = PendingInteraction::user_input("int-1", "which file?");
         let error = recorder
             .remember_tool_approval(&interaction)
@@ -723,5 +548,160 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn backend_approval_recorder_drains_before_turns_and_wake_turns() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let config_path = dir.path().join("config.toml");
+        let mut config = Config {
+            model: Some("test-model".to_string()),
+            provider: Some("openai".to_string()),
+            permission_mode: Some("default".to_string()),
+            ..Config::default()
+        };
+        config.models.insert(
+            "test-model".to_string(),
+            crate::config::ModelOverride {
+                provider: Some("openai".to_string()),
+                context_window: None,
+                max_output_tokens: None,
+                ..Default::default()
+            },
+        );
+        let provider = Arc::new(loom_testing::ScriptedProvider::new(vec![
+            vec![loom_core::ModelEvent::Message(
+                loom_core::Message::assistant_text("turn"),
+            )],
+            vec![loom_core::ModelEvent::Message(
+                loom_core::Message::assistant_text("wake"),
+            )],
+        ]));
+        let options = SessionOptions::new().with_config_dir(dir.path().join("config"));
+        let mut session =
+            CodingSession::new_with_options(&workspace, config, provider, options).unwrap();
+        session.set_user_config_path(config_path.clone());
+        let mut backend = CodingSessionBackend::new(session);
+        let recorder = backend.approval_recorder().expect("recorder");
+        let interaction = PendingInteraction::tool_approval(
+            "int-1",
+            "call-1",
+            "write",
+            json!({"path": "src/a.rs"}),
+            None,
+        )
+        .with_tool_annotations(ToolAnnotations::default().with_file_edit_hint(true));
+        recorder.remember_tool_approval(&interaction).unwrap();
+
+        let mut events = Vec::new();
+        backend
+            .run_turn(
+                AgentInput::text("hello"),
+                CancellationToken::new(),
+                &mut |event| events.push(event.clone()),
+            )
+            .await
+            .unwrap();
+        let rule = PermissionRule::new("write", PermissionDecision::allow()).with_path("src/a.rs");
+        assert!(
+            backend.session().permission_rules().contains(&rule),
+            "turn must apply queued approval rules first"
+        );
+        assert!(config_path.exists());
+
+        let interaction2 = PendingInteraction::tool_approval(
+            "int-2",
+            "call-2",
+            "edit",
+            json!({"path": "src/b.rs"}),
+            None,
+        )
+        .with_tool_annotations(ToolAnnotations::default().with_file_edit_hint(true));
+        recorder.remember_tool_approval(&interaction2).unwrap();
+        backend
+            .run_wake_turn(
+                AgentInput::text("wake"),
+                CancellationToken::new(),
+                &mut |event| events.push(event.clone()),
+            )
+            .await
+            .unwrap();
+        let edit_rule =
+            PermissionRule::new("edit", PermissionDecision::allow()).with_path("src/b.rs");
+        assert!(
+            backend.session().permission_rules().contains(&edit_rule),
+            "wake turn must apply queued approval rules first"
+        );
+        assert!(matches!(
+            interaction.kind,
+            InteractionKind::ToolApproval { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn backend_propagates_wake_notifier_and_child_event_sinks_to_notifications() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut config = Config {
+            model: Some("test-model".to_string()),
+            provider: Some("openai".to_string()),
+            ..Config::default()
+        };
+        config.models.insert(
+            "test-model".to_string(),
+            crate::config::ModelOverride {
+                provider: Some("openai".to_string()),
+                context_window: None,
+                max_output_tokens: None,
+                ..Default::default()
+            },
+        );
+        let provider = Arc::new(loom_testing::ScriptedProvider::new(vec![]));
+        let options = SessionOptions::new().with_config_dir(dir.path().join("config"));
+        let session =
+            CodingSession::new_with_options(&workspace, config, provider, options).unwrap();
+        let mut backend = CodingSessionBackend::new(session);
+
+        let wake_hits = Arc::new(AtomicUsize::new(0));
+        let wake_counter = wake_hits.clone();
+        backend.set_wake_notifier(Arc::new(move || {
+            wake_counter.fetch_add(1, Ordering::SeqCst);
+        }));
+        let child_hits = Arc::new(Mutex::new(Vec::new()));
+        let child_sink_hits = child_hits.clone();
+        backend.set_child_event_sink(Arc::new(move |child_id, _event| {
+            child_sink_hits.lock().unwrap().push(child_id);
+        }));
+        let serializer_hits = Arc::new(AtomicUsize::new(0));
+        struct CountingSerializer(Arc<AtomicUsize>);
+        impl loom_app_server::ChildEventSerializer for CountingSerializer {
+            fn serialize(&self, run: &mut dyn FnMut()) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                run();
+            }
+        }
+        backend.set_child_event_serializer(Arc::new(CountingSerializer(serializer_hits.clone())));
+
+        let session_id = backend.session().session_id().to_string();
+        let notifications = backend.session().notifications().clone();
+        notifications
+            .deliver(
+                &session_id,
+                loom_session::SubagentNotificationKind::Completed,
+                "child-1",
+                None,
+                "done",
+            )
+            .unwrap();
+        assert_eq!(wake_hits.load(Ordering::SeqCst), 1);
+        notifications.emit_child_event("child-1", &AgentEvent::AgentStart);
+        assert_eq!(*child_hits.lock().unwrap(), vec!["child-1".to_string()]);
+        notifications.serialize_child_event(|| {});
+        assert_eq!(serializer_hits.load(Ordering::SeqCst), 1);
     }
 }

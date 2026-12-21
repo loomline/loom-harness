@@ -254,12 +254,6 @@ impl Config {
             retry: self.retry.clone(),
             tools: self.tools.clone(),
             media: self.media.clone(),
-            subagent: runtime_subagent_settings(&self.subagent),
-            subagents: self
-                .subagents
-                .iter()
-                .map(|(name, definition)| (name.clone(), runtime_subagent_definition(definition)))
-                .collect(),
             extensions_enabled: self.extensions_enabled,
             extensions: self.extensions.clone(),
             extension_runtime: self.extension_runtime.clone(),
@@ -337,60 +331,6 @@ impl Config {
 
     pub fn project_config_path(cwd: &Path) -> PathBuf {
         workspace_layout(cwd).state_dir().join("config.toml")
-    }
-}
-
-/// Project coding-agent subagent settings onto the runtime layout still owned
-/// by `loom-runtime`; host-only fields such as `max_background_children` are
-/// consumed by coding-agent and intentionally omitted from that config.
-fn runtime_subagent_settings(
-    settings: &loom_subagent::SubagentSettings,
-) -> loom_runtime::SubagentSettings {
-    loom_runtime::SubagentSettings {
-        max_concurrent: settings.max_concurrent,
-        max_turns: settings.max_turns,
-        max_depth: settings.max_depth,
-        timeout_ms: settings.timeout_ms,
-        worktree_cleanup: settings.worktree_cleanup.map(|cleanup| match cleanup {
-            loom_subagent::WorktreeCleanup::Keep => loom_runtime::WorktreeCleanup::Keep,
-            loom_subagent::WorktreeCleanup::CleanOnSuccess => {
-                loom_runtime::WorktreeCleanup::CleanOnSuccess
-            }
-            loom_subagent::WorktreeCleanup::Clean => loom_runtime::WorktreeCleanup::Clean,
-        }),
-        child_session_cleanup: settings.child_session_cleanup.map(|cleanup| match cleanup {
-            loom_subagent::ChildSessionCleanup::Keep => loom_runtime::ChildSessionCleanup::Keep,
-            loom_subagent::ChildSessionCleanup::DeleteOnFailure => {
-                loom_runtime::ChildSessionCleanup::DeleteOnFailure
-            }
-        }),
-        default_background: settings.default_background,
-        budget: settings
-            .budget
-            .as_ref()
-            .map(|budget| loom_runtime::SubagentBudgetSettings {
-                enabled: budget.enabled,
-                enforce_limit: budget.enforce_limit,
-                limit_tokens: budget.limit_tokens,
-                reminder_at_remaining_tokens: budget.reminder_at_remaining_tokens.clone(),
-                sampling_token_weight: budget.sampling_token_weight,
-                prefill_token_weight: budget.prefill_token_weight,
-            }),
-    }
-}
-
-fn runtime_subagent_definition(
-    definition: &loom_subagent::SubagentDefinitionConfig,
-) -> loom_runtime::SubagentDefinitionConfig {
-    loom_runtime::SubagentDefinitionConfig {
-        description: definition.description.clone(),
-        prompt: definition.prompt.clone(),
-        model: definition.model.clone(),
-        tools: definition.tools.clone(),
-        disallowed_tools: definition.disallowed_tools.clone(),
-        permission_mode: definition.permission_mode.clone(),
-        max_turns: definition.max_turns,
-        timeout_ms: definition.timeout_ms,
     }
 }
 

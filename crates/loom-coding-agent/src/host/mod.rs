@@ -20,7 +20,7 @@ use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use loom_app_server::ApprovalRecorder;
+use loom_app_server::{ApprovalRecorder, SessionBackend};
 use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, LoomError, ModelProvider,
     PermissionBroker,
@@ -30,15 +30,15 @@ use loom_providers::ModelCatalog;
 use loom_runtime::mcp::{FileOAuthTokenStore, McpConfig};
 use loom_runtime::session::RuntimeHooks;
 use loom_runtime::{
-    ResolvedModel, RuntimeConfig, RuntimeSession, SessionOptions as RuntimeSessionOptions,
-    SessionPaths,
+    ResolvedModel, RuntimeConfig, RuntimeSession, RuntimeSessionBackend,
+    SessionOptions as RuntimeSessionOptions, SessionPaths,
 };
 use loom_session::{EntryId, EntryKind, Session, SessionEntry, SessionStore, SessionSummary};
 use loom_subagent::{RolloutBudget, SubagentDefinition};
 
 pub use approval::CodingApprovalRecorder;
 pub use extension_policy::CodingExtensionLoadPolicy;
-pub use hooks::{CodingSubagentValidator, validate_runtime_subagent_config};
+pub use hooks::CodingSubagentValidator;
 pub use plan::CodingPlanState;
 pub use rebuild::CodingRebuildHook;
 pub use state::CodingHostState;
@@ -241,7 +241,7 @@ impl PreparedCodingHost {
                 hooks,
             )?;
             state.bind_runtime_session(&session)?;
-            return Ok(CodingHostSession { session, state });
+            return Ok(start_host_session(session, state));
         }
         match RuntimeSession::new(paths, runtime_config, resolved, provider, options, hooks) {
             Ok(session) => {
@@ -249,7 +249,7 @@ impl PreparedCodingHost {
                     let _ = state.store().delete(&session_id);
                     return Err(error);
                 }
-                Ok(CodingHostSession { session, state })
+                Ok(start_host_session(session, state))
             }
             Err(error) => {
                 let _ = state.store().delete(&session_id);
@@ -572,9 +572,18 @@ fn prepare_coding_host(
     built
 }
 
+fn start_host_session(session: RuntimeSession, state: CodingHostState) -> CodingHostSession {
+    let recorder = Arc::new(CodingApprovalRecorder::with_shared_path(
+        state.user_config_path_shared(),
+        state.pending_approval_rules(),
+    ));
+    let backend = RuntimeSessionBackend::new(session).with_approval_recorder(recorder);
+    CodingHostSession { backend, state }
+}
+
 /// Runtime session assembled with coding-agent host state.
 pub struct CodingHostSession {
-    session: RuntimeSession,
+    backend: RuntimeSessionBackend,
     state: CodingHostState,
 }
 
@@ -727,11 +736,19 @@ impl CodingHostSession {
     }
 
     pub fn session(&self) -> &RuntimeSession {
-        &self.session
+        self.backend.session()
     }
 
     pub fn session_mut(&mut self) -> &mut RuntimeSession {
-        &mut self.session
+        self.backend.session_mut()
+    }
+
+    pub(crate) fn backend(&self) -> &RuntimeSessionBackend {
+        &self.backend
+    }
+
+    pub(crate) fn backend_mut(&mut self) -> &mut RuntimeSessionBackend {
+        &mut self.backend
     }
 
     pub fn state(&self) -> &CodingHostState {
@@ -739,18 +756,20 @@ impl CodingHostSession {
     }
 
     pub fn into_session(self) -> RuntimeSession {
-        self.session
+        self.backend.into_session()
     }
 
     pub fn into_parts(self) -> (RuntimeSession, CodingHostState) {
-        (self.session, self.state)
+        (self.backend.into_session(), self.state)
     }
 
     pub fn approval_recorder(&self) -> Arc<dyn ApprovalRecorder> {
-        Arc::new(CodingApprovalRecorder::new(
-            self.state.user_config_path(),
-            self.state.pending_approval_rules(),
-        ))
+        self.backend.approval_recorder().unwrap_or_else(|| {
+            Arc::new(CodingApprovalRecorder::with_shared_path(
+                self.state.user_config_path_shared(),
+                self.state.pending_approval_rules(),
+            ))
+        })
     }
 
     /// Drain always-allow rules recorded by the approval recorder into the
@@ -767,7 +786,11 @@ impl CodingHostSession {
         if rules.is_empty() {
             return Ok(0);
         }
-        match self.session.add_permission_rules(rules.clone()) {
+        match self
+            .backend
+            .session_mut()
+            .add_permission_rules(rules.clone())
+        {
             Ok(added) => Ok(added),
             Err(error) => {
                 let pending_slot = self.state.pending_approval_rules();
@@ -789,16 +812,16 @@ impl CodingHostSession {
         &mut self,
         rule: loom_policy::PermissionRule,
     ) -> Result<(), LoomError> {
-        if self.session.permission_rules().contains(&rule) {
+        if self.backend.session().permission_rules().contains(&rule) {
             return Ok(());
         }
         crate::config::append_permission_rule(&self.state.user_config_path(), &rule)?;
-        self.session.add_permission_rule(rule)?;
+        self.backend.session_mut().add_permission_rule(rule)?;
         Ok(())
     }
 
     pub fn set_wake_notifier(&self, notifier: Arc<dyn Fn() + Send + Sync>) {
-        self.session.set_wake_notifier(notifier.clone());
+        self.session().set_wake_notifier(notifier.clone());
         self.state.notifications().set_waker(Some(notifier));
     }
 
@@ -806,7 +829,7 @@ impl CodingHostSession {
         &self,
         sink: Arc<dyn Fn(String, loom_core::AgentEvent) + Send + Sync>,
     ) {
-        self.session.set_child_event_sink(sink.clone());
+        self.session().set_child_event_sink(sink.clone());
         self.state.notifications().set_child_event_sink(sink);
     }
 
@@ -814,7 +837,8 @@ impl CodingHostSession {
         &self,
         serializer: Arc<dyn loom_app_server::ChildEventSerializer>,
     ) {
-        self.session.set_child_event_serializer(serializer.clone());
+        self.session()
+            .set_child_event_serializer(serializer.clone());
         self.state
             .notifications()
             .set_child_event_serializer(serializer);
@@ -829,7 +853,8 @@ impl CodingHostSession {
         on_event: &mut F,
     ) -> Result<AgentEndReason, LoomError> {
         self.apply_pending_approval_rules()?;
-        self.session.run_turn(input, cancel, on_event).await
+        let session = self.backend.session_mut();
+        session.run_turn(input, cancel, on_event).await
     }
 
     /// Drive one wake turn after applying queued approval rules.
@@ -840,35 +865,31 @@ impl CodingHostSession {
         on_event: &mut F,
     ) -> Result<AgentEndReason, LoomError> {
         self.apply_pending_approval_rules()?;
-        self.session.run_wake_turn(input, cancel, on_event).await
+        let session = self.backend.session_mut();
+        session.run_wake_turn(input, cancel, on_event).await
     }
 
     /// Run a command through extension commands, coding built-in handlers,
     /// `/mcp`, skills, and templates. External extension commands win over
     /// same-named coding built-ins.
     pub async fn run_command(&mut self, name: &str, args: &str) -> Result<String, LoomError> {
-        self.session.reload_extensions();
+        let session = self.backend.session_mut();
+        session.reload_extensions();
         if let Some(output) =
-            commands::run_extension_only_command(&mut self.session, &self.state, name, args).await?
+            commands::run_extension_only_command(session, &self.state, name, args).await?
         {
             return Ok(output);
         }
         let disabled = self.state.disabled_builtins();
-        if let Some(output) = commands::run_host_builtin_command(
-            &mut self.session,
-            &self.state,
-            &disabled,
-            name,
-            args,
-        )
-        .await?
+        if let Some(output) =
+            commands::run_host_builtin_command(session, &self.state, &disabled, name, args).await?
         {
             return Ok(output);
         }
-        if let Some(skill) = self.session.resources().skill(name) {
+        if let Some(skill) = session.resources().skill(name) {
             return Ok(skill.body.clone());
         }
-        if let Some(template) = self.session.resources().template(name) {
+        if let Some(template) = session.resources().template(name) {
             return Ok(template.render_args(args));
         }
         Err(LoomError::new(
@@ -884,23 +905,24 @@ impl CodingHostSession {
         name: &str,
         args: &str,
     ) -> Result<Option<String>, LoomError> {
-        self.session.reload_extensions();
-        commands::run_extension_only_command(&mut self.session, &self.state, name, args).await
+        let session = self.backend.session_mut();
+        session.reload_extensions();
+        commands::run_extension_only_command(session, &self.state, name, args).await
     }
 
     /// Protocol command listing for extensions, coding built-ins, skills, and
     /// templates.
     pub fn command_infos(&self) -> Vec<loom_protocol::results::CommandInfo> {
-        commands::host_command_infos(&self.session, &self.state)
+        commands::host_command_infos(self.backend.session(), &self.state)
     }
 
     /// Loaded built-in and extension metadata and generation.
     pub fn extension_infos(&self) -> (u64, Vec<loom_protocol::results::ExtensionInfo>) {
-        commands::host_extension_infos(&self.session)
+        commands::host_extension_infos(self.backend.session())
     }
 
     pub fn workspace(&self) -> &Path {
-        self.session.workspace()
+        self.backend.session().workspace()
     }
 
     pub fn config(&self) -> Config {
@@ -912,12 +934,12 @@ impl Deref for CodingHostSession {
     type Target = RuntimeSession;
 
     fn deref(&self) -> &Self::Target {
-        &self.session
+        self.backend.session()
     }
 }
 
 impl DerefMut for CodingHostSession {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.session
+        self.backend.session_mut()
     }
 }

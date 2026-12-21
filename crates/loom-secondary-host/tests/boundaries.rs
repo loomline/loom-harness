@@ -23,9 +23,8 @@ fn secondary_host_composes_harness_crates_without_coding_agent() {
         );
     }
     assert!(
-        SECONDARY_HOST_MANIFEST
-            .contains("loom-script = { path = \"../loom-script\", optional = true }"),
-        "loom-script must stay optional for the Lua goal fixture"
+        !SECONDARY_HOST_MANIFEST.contains("loom-script"),
+        "loom-secondary-host must stay harness-only without the Lua script host"
     );
 }
 

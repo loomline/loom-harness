@@ -103,7 +103,7 @@ struct CodingHostInner {
     subagent: SubagentHost,
     pending_approval_rules: Arc<Mutex<Vec<PermissionRule>>>,
     user_input_slot: UserInputSlot,
-    user_config_path: Mutex<PathBuf>,
+    user_config_path: Arc<Mutex<PathBuf>>,
     bundled_goal: bool,
     package_subagents: Mutex<Vec<SubagentDefinition>>,
     package_diagnostics: Mutex<Vec<String>>,
@@ -142,7 +142,7 @@ impl CodingHostState {
                 subagent: init.subagent,
                 pending_approval_rules: init.pending_approval_rules,
                 user_input_slot: init.user_input_slot,
-                user_config_path: Mutex::new(init.user_config_path),
+                user_config_path: Arc::new(Mutex::new(init.user_config_path)),
                 bundled_goal: init.bundled_goal,
                 package_subagents: Mutex::new(init.package_subagents),
                 package_diagnostics: Mutex::new(init.package_diagnostics),
@@ -265,6 +265,10 @@ impl CodingHostState {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
+    }
+
+    pub(crate) fn user_config_path_shared(&self) -> Arc<Mutex<PathBuf>> {
+        Arc::clone(&self.inner.user_config_path)
     }
 
     pub fn set_user_config_path(&self, path: PathBuf) {
@@ -664,29 +668,9 @@ fn builtin_tool_names_from_pairs(
 }
 
 /// Convert runtime config fields back onto a coding config base while keeping
-/// host-only settings (packages, builtins, resources, UI, subagent limits)
+/// host-only settings (packages, builtins, resources, UI, subagent schema)
 /// that the runtime config does not carry.
 pub(crate) fn coding_config_from_runtime(base: &Config, runtime: &RuntimeConfig) -> Config {
-    let subagent = subagent_settings_from_runtime(&runtime.subagent, &base.subagent);
-    let subagents = runtime
-        .subagents
-        .iter()
-        .map(|(name, definition)| {
-            (
-                name.clone(),
-                loom_subagent::SubagentDefinitionConfig {
-                    description: definition.description.clone(),
-                    prompt: definition.prompt.clone(),
-                    model: definition.model.clone(),
-                    tools: definition.tools.clone(),
-                    disallowed_tools: definition.disallowed_tools.clone(),
-                    permission_mode: definition.permission_mode.clone(),
-                    max_turns: definition.max_turns,
-                    timeout_ms: definition.timeout_ms,
-                },
-            )
-        })
-        .collect();
     Config {
         model: runtime.model.clone(),
         provider: runtime.provider.clone(),
@@ -707,51 +691,13 @@ pub(crate) fn coding_config_from_runtime(base: &Config, runtime: &RuntimeConfig)
         retry: runtime.retry.clone(),
         tools: runtime.tools.clone(),
         media: runtime.media.clone(),
-        subagent,
-        subagents,
+        subagent: base.subagent.clone(),
+        subagents: base.subagents.clone(),
         resources: base.resources.clone(),
         ui: base.ui.clone(),
         extensions: runtime.extensions.clone(),
         extensions_enabled: runtime.extensions_enabled,
         extension_runtime: runtime.extension_runtime.clone(),
-    }
-}
-
-fn subagent_settings_from_runtime(
-    runtime: &loom_runtime::SubagentSettings,
-    base: &loom_subagent::SubagentSettings,
-) -> loom_subagent::SubagentSettings {
-    loom_subagent::SubagentSettings {
-        max_concurrent: runtime.max_concurrent,
-        max_turns: runtime.max_turns,
-        max_depth: runtime.max_depth,
-        timeout_ms: runtime.timeout_ms,
-        worktree_cleanup: runtime.worktree_cleanup.map(|cleanup| match cleanup {
-            loom_runtime::WorktreeCleanup::Keep => loom_subagent::WorktreeCleanup::Keep,
-            loom_runtime::WorktreeCleanup::CleanOnSuccess => {
-                loom_subagent::WorktreeCleanup::CleanOnSuccess
-            }
-            loom_runtime::WorktreeCleanup::Clean => loom_subagent::WorktreeCleanup::Clean,
-        }),
-        child_session_cleanup: runtime.child_session_cleanup.map(|cleanup| match cleanup {
-            loom_runtime::ChildSessionCleanup::Keep => loom_subagent::ChildSessionCleanup::Keep,
-            loom_runtime::ChildSessionCleanup::DeleteOnFailure => {
-                loom_subagent::ChildSessionCleanup::DeleteOnFailure
-            }
-        }),
-        default_background: runtime.default_background,
-        max_background_children: base.max_background_children,
-        budget: runtime
-            .budget
-            .as_ref()
-            .map(|budget| loom_subagent::SubagentBudgetSettings {
-                enabled: budget.enabled,
-                enforce_limit: budget.enforce_limit,
-                limit_tokens: budget.limit_tokens,
-                reminder_at_remaining_tokens: budget.reminder_at_remaining_tokens.clone(),
-                sampling_token_weight: budget.sampling_token_weight,
-                prefill_token_weight: budget.prefill_token_weight,
-            }),
     }
 }
 

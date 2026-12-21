@@ -37,12 +37,11 @@ pub use catalog::{
     try_build_catalog_with_base, validate_providers,
 };
 pub use config::{
-    ChildSessionCleanup, CompactionSettings, DEFAULT_MAX_CONTEXT_IMAGES,
-    DEFAULT_READ_MAX_IMAGE_BYTES, FALLBACK_CONTEXT_WINDOW, FALLBACK_MAX_OUTPUT_TOKENS,
-    MediaSettings, ModelOverride, PermissionRuleConfig, PermissionsSettings, ProviderModelConfig,
-    ProviderSettings, RetrySettings, RuntimeConfig, SubagentBudgetSettings,
-    SubagentDefinitionConfig, SubagentSettings, ToolsSettings, WorktreeCleanup, load_config_file,
-    load_config_layers, load_layered_toml, merge_params,
+    CompactionSettings, DEFAULT_MAX_CONTEXT_IMAGES, DEFAULT_READ_MAX_IMAGE_BYTES,
+    FALLBACK_CONTEXT_WINDOW, FALLBACK_MAX_OUTPUT_TOKENS, MediaSettings, ModelOverride,
+    PermissionRuleConfig, PermissionsSettings, ProviderModelConfig, ProviderSettings,
+    RetrySettings, RuntimeConfig, ToolsSettings, load_config_file, load_config_layers,
+    load_layered_toml, merge_params,
 };
 pub use context_files::{
     ContextFileEntry, ContextFilePolicy, ContextFileStrategy, DEFAULT_CONTEXT_MAX_BYTES,

@@ -8,7 +8,6 @@ use loom_coding_agent::CodingSession;
 use loom_coding_agent::config;
 use loom_coding_agent::host::{
     CodingHostAssembly, CodingHostOptions, CodingHostSession, CodingHostState, CodingPlanState,
-    validate_runtime_subagent_config,
 };
 use loom_coding_agent::permission::PlanModeState;
 use loom_core::{
@@ -603,10 +602,11 @@ fn model_config_validator_rejects_unknown_subagent_model() {
             ..Default::default()
         },
     );
-    let runtime_config = config.runtime_config();
     let catalog = config::build_catalog(&config);
     let resolved = config::resolve_model_with_env(&config, &catalog, &|_| None).unwrap();
-    let error = validate_runtime_subagent_config(&runtime_config, &catalog, &resolved).unwrap_err();
+    let error =
+        loom_coding_agent::config::validate_subagent_config(&config, &catalog, &resolved.provider)
+            .unwrap_err();
     assert!(error.message.contains("missing-model"), "{error}");
     let _ = fixture.dir;
 }

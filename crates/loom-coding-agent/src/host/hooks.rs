@@ -161,46 +161,14 @@ impl ShutdownHook for CodingShutdownHook {
 
 /// Validates candidate subagent configuration on construction, model switches,
 /// and extension reloads.
-pub struct CodingSubagentValidator;
+pub struct CodingSubagentValidator {
+    state: CodingHostState,
+}
 
 impl CodingSubagentValidator {
-    pub fn new() -> Self {
-        Self
+    pub fn new(state: CodingHostState) -> Self {
+        Self { state }
     }
-}
-
-impl Default for CodingSubagentValidator {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-fn definition_config_error(name: &str, error: LoomError) -> LoomError {
-    LoomError::config(format!(
-        "invalid subagent definition `{name}`: {}",
-        error.message
-    ))
-}
-
-/// Validate coding subagent settings and definition model references against
-/// the candidate runtime config, catalog, and resolved parent provider.
-pub fn validate_runtime_subagent_config(
-    config: &RuntimeConfig,
-    catalog: &ModelCatalog,
-    resolved: &ResolvedModel,
-) -> Result<(), LoomError> {
-    config.subagent.validate()?;
-    for (name, definition_config) in &config.subagents {
-        let definition = definition_config.to_definition(name);
-        definition
-            .validate()
-            .map_err(|error| definition_config_error(name, error))?;
-        if let Some(reference) = definition.model.as_deref() {
-            loom_runtime::resolve_definition_model(config, catalog, &resolved.provider, reference)
-                .map_err(|error| definition_config_error(name, error))?;
-        }
-    }
-    Ok(())
 }
 
 impl ModelConfigValidator for CodingSubagentValidator {
@@ -210,7 +178,8 @@ impl ModelConfigValidator for CodingSubagentValidator {
         catalog: &ModelCatalog,
         resolved: &ResolvedModel,
     ) -> Result<(), LoomError> {
-        validate_runtime_subagent_config(config, catalog, resolved)
+        let coding_config = super::state::coding_config_from_runtime(&self.state.config(), config);
+        crate::config::validate_subagent_config(&coding_config, catalog, &resolved.provider)
     }
 }
 
@@ -397,7 +366,7 @@ pub(crate) fn build_runtime_hooks(
     hooks.background_input_hook = Some(Arc::new(CodingBackgroundInputHook {
         state: state.clone(),
     }));
-    hooks.model_config_validator = Some(Arc::new(CodingSubagentValidator::new()));
+    hooks.model_config_validator = Some(Arc::new(CodingSubagentValidator::new(state.clone())));
     hooks.extension_load_policy = Some(Arc::new(CodingExtensionLoadPolicy::new(state.clone())));
     hooks.summarizer_budget = state.budget();
     hooks.session_switch_hook = Some(Arc::new(CodingSessionSwitchHook::new(state.clone())));

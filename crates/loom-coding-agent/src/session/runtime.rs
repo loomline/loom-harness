@@ -6,16 +6,11 @@ use std::sync::atomic::AtomicBool;
 
 use loom_app_server::WakeInput;
 use loom_core::{AgentEndReason, LoomError, NestedToolCallRecord};
-use loom_ext::extension_session::ExtensionRuntime;
 use loom_ext::{BackgroundWorkSummary, ExecutionScope};
 
 use super::CodingSession;
 
 impl CodingSession {
-    pub(crate) fn extension_runtime(&self) -> ExtensionRuntime {
-        self.host.session().extension_runtime()
-    }
-
     /// Build the root execution scope for main-agent extension callbacks.
     pub fn main_scope(&self) -> ExecutionScope {
         self.host.session().main_scope()
@@ -105,20 +100,6 @@ impl CodingSession {
             .host
             .session_mut()
             .dispatch_settled(trigger, reason, error)
-            .await;
-        self.sync_config();
-        result
-    }
-
-    /// Drain queued extension session-control requests and apply them in order.
-    /// Session switches and tree navigation propagate errors; compaction and
-    /// fork failures are logged so a single failed background action does not
-    /// wedge the request queue.
-    pub(crate) async fn process_extension_control_requests(&mut self) -> Result<(), LoomError> {
-        let result = self
-            .host
-            .session_mut()
-            .process_extension_control_requests()
             .await;
         self.sync_config();
         result

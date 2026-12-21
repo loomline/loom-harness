@@ -4,7 +4,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use loom_core::{Agent, AgentInput, LoomError, ToolDefinition, ToolGroup};
+use loom_core::{LoomError, ToolDefinition, ToolGroup};
 use loom_resources::ResourceSet;
 #[cfg(test)]
 use loom_runtime::ToolOverlayPolicy;
@@ -105,28 +105,6 @@ pub(crate) fn extension_source_fingerprint_with_base(
 /// layer when both environment variables are unset.
 pub fn config_dir(workspace: &Path) -> PathBuf {
     crate::config::config_dir(workspace)
-}
-
-#[derive(Clone)]
-pub struct SteerHandle {
-    pub(crate) agent: Agent,
-    pub(crate) pending: Arc<Mutex<Vec<AgentInput>>>,
-    pub(crate) pending_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
-}
-
-impl SteerHandle {
-    /// Queue steering input for the running turn.
-    pub fn steer(&self, input: impl Into<AgentInput>) {
-        let input = input.into();
-        self.agent.steer(input.clone());
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(input);
-        if let Some(flag) = &self.pending_flag {
-            flag.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
 }
 
 pub(crate) fn builtin_groups(settings: &config::ToolsSettings) -> Vec<ToolGroup> {
