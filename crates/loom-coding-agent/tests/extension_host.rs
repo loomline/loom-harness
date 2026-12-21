@@ -377,6 +377,23 @@ async fn custom_factory_exposes_tool_hook_middleware_and_command_in_session() {
     )
     .unwrap();
     fs::write(explicit_package.join("main.lua"), "-- explicit package").unwrap();
+    let digest = loom_packages::package_tree_digest(&explicit_package).unwrap();
+    let mut lockfile = loom_packages::Lockfile::default();
+    lockfile.upsert(loom_packages::LockedPackage {
+        name: "explicit".to_string(),
+        version: "1.0.0".to_string(),
+        source: "local:explicit".to_string(),
+        resolved: Default::default(),
+        capabilities: Vec::new(),
+        installed_path: Some("explicit/1.0.0".to_string()),
+        digest: Some(digest),
+        dependencies: Vec::new(),
+        linked: false,
+        local_path: None,
+        provenance: None,
+        previous: None,
+    });
+    lockfile.save(&config_dir.join("packages.lock")).unwrap();
 
     let factory = Arc::new(FakeFactory::new());
     let provider = Arc::new(ScriptedProvider::new(vec![
