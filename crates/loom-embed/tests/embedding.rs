@@ -25,6 +25,13 @@ use serde_json::json;
 use tempfile::tempdir;
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+fn expect_error<T>(result: Result<T, LoomError>, context: &str) -> LoomError {
+    match result {
+        Ok(_) => panic!("expected error: {context}"),
+        Err(error) => error,
+    }
+}
 const STATE_DIR_NAME: &str = ".embed-state";
 
 struct EnvGuard {
@@ -533,37 +540,30 @@ async fn builder_requires_explicit_state_dir_name_on_every_path() {
             Vec::<Vec<ModelEvent>>::new(),
         )));
 
-    let error = builder.session_paths().err().expect("missing state dir");
+    let error = expect_error(builder.session_paths(), "missing state dir");
     assert_eq!(error.kind, loom_embed::ErrorKind::Config);
     assert!(error.message.contains("state_dir_name"), "{error}");
-    let error = builder.build_session().err().expect("missing state dir");
+    let error = expect_error(builder.build_session(), "missing state dir");
     assert_eq!(error.kind, loom_embed::ErrorKind::Config);
-    let error = builder
-        .resume_session("session-1")
-        .err()
-        .expect("missing state dir");
+    let error = expect_error(builder.resume_session("session-1"), "missing state dir");
     assert_eq!(error.kind, loom_embed::ErrorKind::Config);
-    let error = builder.session_factory().err().expect("missing state dir");
+    let error = expect_error(builder.session_factory(), "missing state dir");
     assert_eq!(error.kind, loom_embed::ErrorKind::Config);
-    let error = builder.server_config().err().expect("missing state dir");
+    let error = expect_error(builder.server_config(), "missing state dir");
     assert_eq!(error.kind, loom_embed::ErrorKind::Config);
-    let error = builder
-        .try_server_config()
-        .err()
-        .expect("missing state dir");
+    let error = expect_error(builder.try_server_config(), "missing state dir");
     assert_eq!(error.kind, loom_embed::ErrorKind::Config);
 
     let (server_io, _client_io) = tokio::io::duplex(1024);
     let (reader, writer) = tokio::io::split(server_io);
-    let error = builder
-        .serve_app_server(reader, writer)
-        .await
-        .err()
-        .expect("missing state dir");
+    let error = expect_error(
+        builder.serve_app_server(reader, writer).await,
+        "missing state dir",
+    );
     assert_eq!(error.kind, loom_embed::ErrorKind::Config);
 
     let empty = builder.with_state_dir_name("   ");
-    let error = empty.session_paths().err().expect("empty state dir");
+    let error = expect_error(empty.session_paths(), "empty state dir");
     assert_eq!(error.kind, loom_embed::ErrorKind::Config);
     assert!(error.message.contains("empty"), "{error}");
     assert!(!workspace.join(".loom").exists());
