@@ -1,0 +1,788 @@
+//! Coding-agent host assembly over [`loom_runtime::RuntimeSession`].
+//!
+//! Builds a fully configured runtime session with the coding agent's builtin
+//! tools, prompt assembly, permission/plan policy, compaction/budget/media
+//! middleware, MCP paths, extension host factory, subagent notifications, and
+//! extension load policy. The existing [`crate::CodingSession`] still owns the
+//! parallel stack; this module is the additive convergence slice the next
+//! change wraps.
+
+mod approval;
+mod commands;
+mod extension_policy;
+mod hooks;
+mod plan;
+mod rebuild;
+mod state;
+
+use std::collections::HashSet;
+use std::ops::{Deref, DerefMut};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use loom_app_server::ApprovalRecorder;
+use loom_core::{
+    AgentEndReason, AgentEvent, AgentInput, CancellationToken, LoomError, ModelProvider,
+    PermissionBroker,
+};
+use loom_mcp::OAuthTokenStore;
+use loom_providers::ModelCatalog;
+use loom_runtime::mcp::{FileOAuthTokenStore, McpConfig};
+use loom_runtime::session::RuntimeHooks;
+use loom_runtime::{
+    ResolvedModel, RuntimeConfig, RuntimeSession, SessionOptions as RuntimeSessionOptions,
+    SessionPaths,
+};
+use loom_session::{EntryId, EntryKind, Session, SessionEntry, SessionStore, SessionSummary};
+use loom_subagent::{RolloutBudget, SubagentDefinition};
+
+pub use approval::CodingApprovalRecorder;
+pub use extension_policy::CodingExtensionLoadPolicy;
+pub use hooks::{CodingSubagentValidator, validate_runtime_subagent_config};
+pub use plan::CodingPlanState;
+pub use rebuild::CodingRebuildHook;
+pub use state::CodingHostState;
+
+use crate::config::Config;
+use crate::session::services::{
+    catalog_for_options, options_api_key_store as coding_options_api_key_store,
+};
+use crate::session::{
+    ExtensionHostOption, SessionOptions as CodingSessionOptions, SessionServices,
+};
+use crate::subagent::{
+    ADVISORY_WAKE_TURN_LIMIT, SubagentContext, SubagentHost, SubagentNotifications,
+};
+use hooks::build_runtime_hooks;
+use state::{CodingHostStateInit, disabled_runtime_names};
+
+pub use loom_runtime::services::UserInputSlot;
+
+/// Optional explicit MCP config file paths overriding the coding defaults.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct McpConfigPaths {
+    pub user: Option<PathBuf>,
+    pub project: Option<PathBuf>,
+}
+
+/// Coding host options layered over the existing coding session options.
+#[derive(Clone, Default)]
+pub struct CodingHostOptions {
+    pub session: CodingSessionOptions,
+    /// Shared slot so builtin `ask_user` and runtime/backend brokers share one
+    /// broker handle.
+    pub user_input_slot: Option<UserInputSlot>,
+    pub permission_broker: Option<Arc<dyn PermissionBroker>>,
+    pub mcp_paths: Option<McpConfigPaths>,
+}
+
+impl From<CodingSessionOptions> for CodingHostOptions {
+    fn from(session: CodingSessionOptions) -> Self {
+        Self {
+            session,
+            ..Self::default()
+        }
+    }
+}
+
+impl CodingHostOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_session(session: CodingSessionOptions) -> Self {
+        Self::from(session)
+    }
+
+    pub fn with_user_input_slot(mut self, slot: UserInputSlot) -> Self {
+        self.user_input_slot = Some(slot);
+        self
+    }
+
+    pub fn with_permission_broker(mut self, broker: Arc<dyn PermissionBroker>) -> Self {
+        self.permission_broker = Some(broker);
+        self
+    }
+
+    pub fn with_mcp_paths(mut self, user: Option<PathBuf>, project: Option<PathBuf>) -> Self {
+        self.mcp_paths = Some(McpConfigPaths { user, project });
+        self
+    }
+}
+
+struct PinnedSessionStore {
+    inner: Arc<dyn SessionStore>,
+    pinned: Mutex<Option<Session>>,
+}
+
+impl PinnedSessionStore {
+    fn new(inner: Arc<dyn SessionStore>, pinned: Session) -> Self {
+        Self {
+            inner,
+            pinned: Mutex::new(Some(pinned)),
+        }
+    }
+}
+
+impl SessionStore for PinnedSessionStore {
+    fn create(&self) -> Result<Session, LoomError> {
+        if let Some(session) = self
+            .pinned
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        {
+            return Ok(session);
+        }
+        self.inner.create()
+    }
+
+    fn load(&self, id: &str) -> Result<Session, LoomError> {
+        self.inner.load(id)
+    }
+
+    fn list(&self) -> Result<Vec<SessionSummary>, LoomError> {
+        self.inner.list()
+    }
+
+    fn append(&self, id: &str, kind: EntryKind) -> Result<SessionEntry, LoomError> {
+        self.inner.append(id, kind)
+    }
+
+    fn append_from(
+        &self,
+        id: &str,
+        parent_id: &EntryId,
+        kind: EntryKind,
+    ) -> Result<SessionEntry, LoomError> {
+        self.inner.append_from(id, parent_id, kind)
+    }
+
+    fn set_leaf(&self, id: &str, leaf: &EntryId) -> Result<(), LoomError> {
+        self.inner.set_leaf(id, leaf)
+    }
+
+    fn fork(&self, id: &str, entry_id: &EntryId) -> Result<Session, LoomError> {
+        self.inner.fork(id, entry_id)
+    }
+
+    fn fork_and_append(
+        &self,
+        id: &str,
+        entry_id: &EntryId,
+        kind: EntryKind,
+    ) -> Result<SessionEntry, LoomError> {
+        self.inner.fork_and_append(id, entry_id, kind)
+    }
+
+    fn fork_checked(
+        &self,
+        id: &str,
+        expected_leaf: Option<&EntryId>,
+        entry_id: &EntryId,
+        kind: Option<EntryKind>,
+    ) -> Result<Option<SessionEntry>, LoomError> {
+        self.inner.fork_checked(id, expected_leaf, entry_id, kind)
+    }
+
+    fn append_transaction(
+        &self,
+        id: &str,
+        decide: &mut dyn FnMut(&Session) -> Result<Option<EntryKind>, LoomError>,
+    ) -> Result<Option<SessionEntry>, LoomError> {
+        self.inner.append_transaction(id, decide)
+    }
+
+    fn delete(&self, id: &str) -> Result<(), LoomError> {
+        self.inner.delete(id)
+    }
+}
+
+/// Prepared runtime session inputs plus the coding host state handle.
+pub struct PreparedCodingHost {
+    pub paths: SessionPaths,
+    pub runtime_config: RuntimeConfig,
+    pub resolved: ResolvedModel,
+    pub provider: Option<Arc<dyn ModelProvider>>,
+    pub options: RuntimeSessionOptions,
+    pub hooks: RuntimeHooks,
+    pub state: CodingHostState,
+    pub session_id: String,
+}
+
+impl PreparedCodingHost {
+    /// Construct the runtime session and bind the coding host state to it.
+    pub fn start(self) -> Result<CodingHostSession, LoomError> {
+        let PreparedCodingHost {
+            paths,
+            runtime_config,
+            resolved,
+            provider,
+            options,
+            hooks,
+            state,
+            session_id,
+        } = self;
+        match RuntimeSession::new(paths, runtime_config, resolved, provider, options, hooks) {
+            Ok(session) => {
+                if let Err(error) = state.bind_runtime_session(&session) {
+                    let _ = state.store().delete(&session_id);
+                    return Err(error);
+                }
+                Ok(CodingHostSession { session, state })
+            }
+            Err(error) => {
+                let _ = state.store().delete(&session_id);
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Entry point producing a [`PreparedCodingHost`] from coding config,
+/// resolved model, optional explicit provider, and session options.
+pub struct CodingHostAssembly {
+    workspace: PathBuf,
+    config: Config,
+    catalog: ModelCatalog,
+    resolved: ResolvedModel,
+    provider: Option<Arc<dyn ModelProvider>>,
+    options: CodingHostOptions,
+}
+
+impl CodingHostAssembly {
+    pub fn new(
+        workspace: impl Into<PathBuf>,
+        config: Config,
+        resolved: ResolvedModel,
+        provider: Option<Arc<dyn ModelProvider>>,
+        options: impl Into<CodingHostOptions>,
+    ) -> Self {
+        let options = options.into();
+        let catalog = catalog_for_options(&config, &options.session);
+        Self {
+            workspace: workspace.into(),
+            config,
+            catalog,
+            resolved,
+            provider,
+            options,
+        }
+    }
+
+    pub fn prepare(self) -> Result<PreparedCodingHost, LoomError> {
+        prepare_coding_host(
+            self.workspace,
+            self.config,
+            self.catalog,
+            self.resolved,
+            self.provider,
+            self.options,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_coding_host(
+    workspace: PathBuf,
+    config: Config,
+    catalog: ModelCatalog,
+    mut resolved: ResolvedModel,
+    provider: Option<Arc<dyn ModelProvider>>,
+    options: CodingHostOptions,
+) -> Result<PreparedCodingHost, LoomError> {
+    let permission_mode = crate::config::resolved_permission_mode(&config)?;
+    resolved.params.thinking = crate::config::resolved_thinking(&config)?;
+    crate::config::validate_subagent_config(&config, &catalog, &resolved.provider)?;
+    let services = SessionServices::new(workspace.clone(), options.session.clone());
+    let config_dir = services.config_dir().to_path_buf();
+    let factory = services.extension_host_factory_for(&config);
+    let bundled_goal = services.use_bundled_goal_for(&config);
+    let base_resources = services.load_base_resources(config.trust_project);
+    let (permission_rules, user_config_path, default_input_slot) =
+        crate::session_build::resolve_session_settings(&config, &workspace, &services)?;
+    let user_input_slot = options
+        .user_input_slot
+        .clone()
+        .unwrap_or(default_input_slot);
+    let budget_config = config.subagent.resolved_budget();
+    let budget: Option<Arc<RolloutBudget>> = budget_config
+        .as_ref()
+        .map(|settings| RolloutBudget::new(settings.clone()))
+        .transpose()?;
+
+    let underlying_store = services.session_store();
+    let created = underlying_store.create()?;
+    let session_id = created.id.clone();
+    let pinned_store: Arc<dyn SessionStore> =
+        Arc::new(PinnedSessionStore::new(underlying_store, created));
+
+    let built = (|| -> Result<PreparedCodingHost, LoomError> {
+        let notifications = SubagentNotifications::new(Arc::clone(&pinned_store));
+        if budget_config
+            .as_ref()
+            .is_some_and(|settings| !settings.enforce_limit)
+        {
+            notifications.set_wake_turn_limit(Some(ADVISORY_WAKE_TURN_LIMIT));
+        }
+        let plan = crate::permission::PlanModeState::new(&workspace, &session_id);
+        let disabled = config.disabled_builtins();
+        let context_hook = if disabled.is_hook("context") {
+            None
+        } else {
+            Some(Arc::new(
+                crate::context_files::ContextPromptHook::new(&workspace, &config_dir)
+                    .with_trust_project(config.trust_project),
+            ))
+        };
+        let (package_subagents, package_diagnostics): (Vec<SubagentDefinition>, Vec<String>) =
+            if factory.is_some() && config.extensions_host_enabled() {
+                let layout =
+                    crate::config::workspace_layout_with_config_dir(&workspace, &config_dir);
+                let layer = crate::packages::discover_package_layer_with_base_and_bundled(
+                    &layout,
+                    &config,
+                    &base_resources,
+                    bundled_goal,
+                );
+                (
+                    layer.subagents,
+                    layer
+                        .resources
+                        .errors
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect(),
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
+        let initial_provider = provider
+            .clone()
+            .unwrap_or_else(|| crate::host::state::deferred_provider());
+        let subagent = SubagentHost::new(SubagentContext {
+            workspace: workspace.clone(),
+            services: Some(services.clone()),
+            store: Arc::clone(&pinned_store),
+            provider: initial_provider,
+            provider_name: resolved.provider.clone(),
+            model: resolved.model.clone(),
+            params: resolved.params.clone(),
+            config: config.clone(),
+            session_id: session_id.clone(),
+            permission_snapshot: crate::permission::CodingPermissionSnapshot::new(
+                permission_mode.clone(),
+                permission_rules.clone(),
+                plan.clone(),
+            ),
+            resources: Arc::new(base_resources.clone()),
+            toolkit: loom_core::Toolkit::new(Vec::new(), Vec::new()),
+            hooks: loom_core::HookRegistry::new(),
+            middlewares: Vec::new(),
+            context_hook,
+            provider_resolver: None,
+            notifications: Some(notifications.clone()),
+            budget: budget.clone(),
+            extension_definitions: package_subagents.clone(),
+            model_info: Some(resolved.info.clone()),
+            builtin_tool_names: HashSet::new(),
+            extension_hooks: loom_core::HookRegistry::new(),
+            extension_set: None,
+        })?;
+        let runtime_config = {
+            let mut runtime = config.runtime_config();
+            let (tools, middlewares) = disabled_runtime_names(&disabled);
+            runtime.disabled_tools = tools;
+            runtime.disabled_middlewares = middlewares;
+            runtime
+        };
+        let media_capabilities = resolved.info.effective_capabilities().clone();
+        let tool_groups = hooks::coding_tool_groups(&config);
+        let pending_approval_rules = Arc::new(Mutex::new(Vec::new()));
+        let state = CodingHostState::new(CodingHostStateInit {
+            workspace: workspace.clone(),
+            config: config.clone(),
+            runtime_config: runtime_config.clone(),
+            catalog: catalog.clone(),
+            resolved: resolved.clone(),
+            provider: provider.clone(),
+            provider_override: provider.clone(),
+            services: services.clone(),
+            store: Arc::clone(&pinned_store),
+            session_id: session_id.clone(),
+            plan,
+            budget: budget.clone(),
+            notifications,
+            subagent,
+            pending_approval_rules,
+            user_input_slot: user_input_slot.clone(),
+            user_config_path: user_config_path.clone(),
+            bundled_goal,
+            package_subagents,
+            package_diagnostics,
+            permission_mode,
+            permission_rules,
+            tool_groups,
+            media_capabilities,
+        });
+        let hooks = build_runtime_hooks(
+            &state,
+            &config,
+            options.permission_broker.clone(),
+            &base_resources,
+        )?;
+        let default_mcp_paths = McpConfigPaths {
+            user: Some(crate::mcp::user_mcp_config_path(&config_dir)),
+            project: Some(crate::mcp::project_mcp_config_path(&workspace)),
+        };
+        let mcp_paths = options.mcp_paths.clone().unwrap_or(default_mcp_paths);
+        let oauth_store: Option<Arc<dyn OAuthTokenStore>> =
+            options.session.mcp_oauth_store.clone().or_else(|| {
+                Some(Arc::new(FileOAuthTokenStore::for_config_dir(&config_dir))
+                    as Arc<dyn OAuthTokenStore>)
+            });
+        let extension_features = if cfg!(feature = "scripting") {
+            vec!["scripting".to_string()]
+        } else {
+            Vec::new()
+        };
+        let extensions_disabled = !config.extensions_host_enabled()
+            || matches!(
+                &options.session.extension_host,
+                ExtensionHostOption::Disabled
+            );
+        let extension_host = if extensions_disabled {
+            None
+        } else {
+            factory.clone()
+        };
+        let runtime_options = RuntimeSessionOptions {
+            session_store: Some(pinned_store.clone()),
+            blob_store: options.session.blob_store.clone(),
+            summarizer: options.session.summarizer.clone(),
+            api_key_store: options.session.api_key_store.clone(),
+            mcp_oauth_store: oauth_store,
+            mcp_config: Some(McpConfig::paths(
+                mcp_paths.user.clone(),
+                mcp_paths.project.clone(),
+                config.trust_project,
+            )),
+            config_dir: None,
+            clock: options.session.clock.clone(),
+            model_catalog: options.session.model_catalog.clone(),
+            resource_loader: options.session.resource_loader.clone(),
+            event_sink: options.session.event_sink.clone(),
+            extension_host,
+            extensions_disabled,
+            extension_features,
+            package_validator: crate::packages::package_validator(),
+            user_input_slot: Some(user_input_slot.clone()),
+        };
+        let paths = SessionPaths::new(workspace.clone(), crate::config::DEFAULT_STATE_DIR_NAME)
+            .with_config_dir(config_dir.clone());
+        Ok(PreparedCodingHost {
+            paths,
+            runtime_config,
+            resolved,
+            provider,
+            options: runtime_options,
+            hooks,
+            state,
+            session_id: session_id.clone(),
+        })
+    })();
+
+    if built.is_err() {
+        let _ = pinned_store.delete(&session_id);
+    }
+    built
+}
+
+/// Runtime session assembled with coding-agent host state.
+pub struct CodingHostSession {
+    session: RuntimeSession,
+    state: CodingHostState,
+}
+
+impl CodingHostSession {
+    pub fn new(workspace: impl Into<PathBuf>) -> Result<Self, LoomError> {
+        let workspace = workspace.into();
+        let config = Config::load(&workspace)?;
+        let catalog = crate::config::build_catalog(&config);
+        let resolved = crate::config::resolve_model(&config, &catalog)?;
+        let options = CodingHostOptions::default();
+        let catalog = catalog_for_options(&config, &options.session);
+        Self::from_assembly(workspace, config, resolved, None, options, catalog)
+    }
+
+    pub fn new_with_options(
+        workspace: impl Into<PathBuf>,
+        config: Config,
+        provider: Arc<dyn ModelProvider>,
+        options: impl Into<CodingHostOptions>,
+    ) -> Result<Self, LoomError> {
+        let workspace = workspace.into();
+        let options = options.into();
+        let env_store = coding_options_api_key_store(&options.session);
+        let catalog = catalog_for_options(&config, &options.session);
+        let resolved =
+            crate::session::resolve_explicit_model_with_env(&config, &catalog, &|key| {
+                env_store.get(key)
+            })?;
+        Self::from_assembly(
+            workspace,
+            config,
+            resolved,
+            Some(provider),
+            options,
+            catalog,
+        )
+    }
+
+    pub fn new_with_provider(
+        workspace: impl Into<PathBuf>,
+        config: Config,
+        provider: Arc<dyn ModelProvider>,
+    ) -> Result<Self, LoomError> {
+        let workspace = workspace.into();
+        let catalog = crate::config::build_catalog(&config);
+        let resolved =
+            crate::session::resolve_explicit_model_with_env(&config, &catalog, &|key| {
+                std::env::var(key).ok()
+            })?;
+        let options = CodingHostOptions::default();
+        Self::from_assembly(
+            workspace,
+            config,
+            resolved,
+            Some(provider),
+            options,
+            catalog,
+        )
+    }
+
+    pub fn new_with_provider_and_resolved(
+        workspace: impl Into<PathBuf>,
+        config: Config,
+        resolved: ResolvedModel,
+        provider: Arc<dyn ModelProvider>,
+    ) -> Result<Self, LoomError> {
+        Self::new_with_provider_and_resolved_and_options(
+            workspace,
+            config,
+            resolved,
+            provider,
+            CodingHostOptions::default(),
+        )
+    }
+
+    pub fn new_with_provider_and_resolved_and_options(
+        workspace: impl Into<PathBuf>,
+        config: Config,
+        resolved: ResolvedModel,
+        provider: Arc<dyn ModelProvider>,
+        options: impl Into<CodingHostOptions>,
+    ) -> Result<Self, LoomError> {
+        let workspace = workspace.into();
+        let options = options.into();
+        let catalog = catalog_for_options(&config, &options.session);
+        Self::from_assembly(
+            workspace,
+            config,
+            resolved,
+            Some(provider),
+            options,
+            catalog,
+        )
+    }
+
+    pub fn new_with_config_and_resolved_and_options(
+        workspace: impl Into<PathBuf>,
+        config: Config,
+        resolved: ResolvedModel,
+        options: impl Into<CodingHostOptions>,
+    ) -> Result<Self, LoomError> {
+        let workspace = workspace.into();
+        let options = options.into();
+        let catalog = catalog_for_options(&config, &options.session);
+        Self::from_assembly(workspace, config, resolved, None, options, catalog)
+    }
+
+    fn from_assembly(
+        workspace: PathBuf,
+        config: Config,
+        resolved: ResolvedModel,
+        provider: Option<Arc<dyn ModelProvider>>,
+        options: CodingHostOptions,
+        catalog: ModelCatalog,
+    ) -> Result<Self, LoomError> {
+        let parts = prepare_coding_host(workspace, config, catalog, resolved, provider, options)?;
+        parts.start()
+    }
+
+    pub fn session(&self) -> &RuntimeSession {
+        &self.session
+    }
+
+    pub fn session_mut(&mut self) -> &mut RuntimeSession {
+        &mut self.session
+    }
+
+    pub fn state(&self) -> &CodingHostState {
+        &self.state
+    }
+
+    pub fn into_session(self) -> RuntimeSession {
+        self.session
+    }
+
+    pub fn into_parts(self) -> (RuntimeSession, CodingHostState) {
+        (self.session, self.state)
+    }
+
+    pub fn approval_recorder(&self) -> Arc<dyn ApprovalRecorder> {
+        Arc::new(CodingApprovalRecorder::new(
+            self.state.user_config_path(),
+            self.state.pending_approval_rules(),
+        ))
+    }
+
+    /// Drain always-allow rules recorded by the approval recorder into the
+    /// runtime session's permission policy, rebuilding only when new rules
+    /// were added.
+    pub fn apply_pending_approval_rules(&mut self) -> Result<usize, LoomError> {
+        let pending_slot = self.state.pending_approval_rules();
+        let rules: Vec<_> = {
+            let mut pending = pending_slot
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            std::mem::take(&mut *pending)
+        };
+        if rules.is_empty() {
+            return Ok(0);
+        }
+        match self.session.add_permission_rules(rules.clone()) {
+            Ok(added) => Ok(added),
+            Err(error) => {
+                let pending_slot = self.state.pending_approval_rules();
+                let mut pending = pending_slot
+                    .lock()
+                    .unwrap_or_else(|inner| inner.into_inner());
+                for rule in rules {
+                    if !pending.contains(&rule) {
+                        pending.push(rule);
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Append a permission rule to the user config and runtime policy.
+    pub fn add_permission_rule(
+        &mut self,
+        rule: loom_policy::PermissionRule,
+    ) -> Result<(), LoomError> {
+        if self.session.permission_rules().contains(&rule) {
+            return Ok(());
+        }
+        crate::config::append_permission_rule(self.state.user_config_path(), &rule)?;
+        self.session.add_permission_rule(rule)?;
+        Ok(())
+    }
+
+    pub fn set_wake_notifier(&self, notifier: Arc<dyn Fn() + Send + Sync>) {
+        self.session.set_wake_notifier(notifier.clone());
+        self.state.notifications().set_waker(Some(notifier));
+    }
+
+    pub fn set_child_event_sink(
+        &self,
+        sink: Arc<dyn Fn(String, loom_core::AgentEvent) + Send + Sync>,
+    ) {
+        self.session.set_child_event_sink(sink.clone());
+        self.state.notifications().set_child_event_sink(sink);
+    }
+
+    pub fn set_child_event_serializer(
+        &self,
+        serializer: Arc<dyn loom_app_server::ChildEventSerializer>,
+    ) {
+        self.session.set_child_event_serializer(serializer.clone());
+        self.state
+            .notifications()
+            .set_child_event_serializer(serializer);
+    }
+
+    /// Drive one user turn after applying always-allow approvals queued by the
+    /// approval recorder, matching the coding session turn lifecycle.
+    pub async fn run_turn<F: FnMut(&AgentEvent) + ?Sized>(
+        &mut self,
+        input: impl Into<AgentInput>,
+        cancel: CancellationToken,
+        on_event: &mut F,
+    ) -> Result<AgentEndReason, LoomError> {
+        self.apply_pending_approval_rules()?;
+        self.session.run_turn(input, cancel, on_event).await
+    }
+
+    /// Drive one wake turn after applying queued approval rules.
+    pub async fn run_wake_turn<F: FnMut(&AgentEvent) + ?Sized>(
+        &mut self,
+        input: AgentInput,
+        cancel: CancellationToken,
+        on_event: &mut F,
+    ) -> Result<AgentEndReason, LoomError> {
+        self.apply_pending_approval_rules()?;
+        self.session.run_wake_turn(input, cancel, on_event).await
+    }
+
+    /// Run a command through the coding built-in handlers, extension commands,
+    /// `/mcp`, skills, and templates. External extension commands win over
+    /// same-named coding built-ins.
+    pub async fn run_command(&mut self, name: &str, args: &str) -> Result<String, LoomError> {
+        self.session.reload_extensions();
+        let extension_override = self
+            .session
+            .extension_commands()
+            .iter()
+            .any(|command| command.name == name);
+        if !extension_override {
+            let disabled = self.state.disabled_builtins();
+            if let Some(output) = commands::run_host_builtin_command(
+                &mut self.session,
+                &self.state,
+                &disabled,
+                name,
+                args,
+            )
+            .await?
+            {
+                return Ok(output);
+            }
+        }
+        self.session.run_command(name, args).await
+    }
+
+    pub fn workspace(&self) -> &Path {
+        self.session.workspace()
+    }
+
+    pub fn config(&self) -> Config {
+        self.state.config()
+    }
+}
+
+impl Deref for CodingHostSession {
+    type Target = RuntimeSession;
+
+    fn deref(&self) -> &Self::Target {
+        &self.session
+    }
+}
+
+impl DerefMut for CodingHostSession {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.session
+    }
+}

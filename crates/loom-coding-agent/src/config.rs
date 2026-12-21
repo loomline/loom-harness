@@ -234,7 +234,7 @@ impl Config {
         loom_runtime::load_config_file(path)
     }
 
-    pub(crate) fn runtime_config(&self) -> RuntimeConfig {
+    pub fn runtime_config(&self) -> RuntimeConfig {
         RuntimeConfig {
             model: self.model.clone(),
             provider: self.provider.clone(),

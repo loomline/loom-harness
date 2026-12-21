@@ -128,6 +128,51 @@ impl PlanModeState {
         self.plan_path.starts_with(&self.plan_dir)
             && !path_contains_symlink(&self.workspace, &self.plan_path)
     }
+
+    /// Plan-mode restriction overlay applied on top of a base permission
+    /// decision. Explicit deny/ask rules keep precedence; while active,
+    /// `exit_plan_mode` asks for approval, read-only calls stay allowed, plan
+    /// path writes require confinement, and other mutating calls are denied.
+    pub(crate) fn overlay_permission(
+        &self,
+        base: PermissionDecision,
+        base_has_matching_rule: bool,
+        request: &PermissionRequest,
+    ) -> PermissionDecision {
+        if !self.is_active() {
+            return base;
+        }
+        // Explicit ordered rules from the base policy always win, including
+        // deny/ask. A non-allow decision produced only by the base mode
+        // fallback (for example default mode asking for every write) stays
+        // subject to the plan-mode restriction overlay below.
+        if base_has_matching_rule && !matches!(base, PermissionDecision::Allow) {
+            return base;
+        }
+        if request.tool_name == "exit_plan_mode" {
+            return PermissionDecision::ask("approve plan before leaving plan mode");
+        }
+        if request.is_read_only || request.annotations.read_only_hint {
+            return PermissionDecision::allow();
+        }
+        if request.annotations.file_edit_hint {
+            let Some(raw_path) = request
+                .arguments
+                .get("path")
+                .and_then(|value| value.as_str())
+            else {
+                return PermissionDecision::deny(PLAN_WRITE_DENIED);
+            };
+            if self.allows_write_path(raw_path) {
+                return PermissionDecision::allow();
+            }
+            return PermissionDecision::deny(PLAN_WRITE_DENIED);
+        }
+        PermissionDecision::deny(format!(
+            "plan mode is read-only; tool `{}` is unavailable until the plan is approved",
+            request.tool_name
+        ))
+    }
 }
 
 /// Walk existing components below `workspace` and report any symlink, so a
@@ -171,39 +216,7 @@ fn apply_plan_overlay(
     plan: &PlanModeState,
     request: &PermissionRequest,
 ) -> PermissionDecision {
-    if !plan.is_active() {
-        return base;
-    }
-    // Explicit ordered rules from the base policy always win, including
-    // deny/ask. A non-allow decision produced only by the base mode fallback
-    // (for example default mode asking for every write) stays subject to the
-    // plan-mode restriction overlay below.
-    if base_has_matching_rule && !matches!(base, PermissionDecision::Allow) {
-        return base;
-    }
-    if request.tool_name == "exit_plan_mode" {
-        return PermissionDecision::ask("approve plan before leaving plan mode");
-    }
-    if request.is_read_only || request.annotations.read_only_hint {
-        return PermissionDecision::allow();
-    }
-    if request.annotations.file_edit_hint {
-        let Some(raw_path) = request
-            .arguments
-            .get("path")
-            .and_then(|value| value.as_str())
-        else {
-            return PermissionDecision::deny(PLAN_WRITE_DENIED);
-        };
-        if plan.allows_write_path(raw_path) {
-            return PermissionDecision::allow();
-        }
-        return PermissionDecision::deny(PLAN_WRITE_DENIED);
-    }
-    PermissionDecision::deny(format!(
-        "plan mode is read-only; tool `{}` is unavailable until the plan is approved",
-        request.tool_name
-    ))
+    plan.overlay_permission(base, base_has_matching_rule, request)
 }
 
 /// Coding-agent policy: plan mode is a restriction overlay on the configured

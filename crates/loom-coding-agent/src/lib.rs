@@ -16,6 +16,7 @@ mod extension_host;
 mod extension_ui;
 pub mod extensions;
 pub mod frontend;
+pub mod host;
 pub mod mcp;
 pub mod media;
 pub mod packages;

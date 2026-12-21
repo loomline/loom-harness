@@ -52,6 +52,20 @@ pub(crate) fn host_capabilities(resources: &ResourceSet) -> HostCapabilities {
     capabilities
 }
 
+/// Deterministic directory of the embedded bundled goal package when the
+/// session materializes it; `None` without the `scripting` feature.
+pub(crate) fn bundled_goal_package_dir(config_dir: &Path) -> Option<PathBuf> {
+    #[cfg(feature = "scripting")]
+    {
+        Some(bundled_goal::target_dir(config_dir))
+    }
+    #[cfg(not(feature = "scripting"))]
+    {
+        let _ = config_dir;
+        None
+    }
+}
+
 pub(crate) fn package_validator() -> Option<Arc<dyn PackageValidator>> {
     #[cfg(feature = "scripting")]
     {

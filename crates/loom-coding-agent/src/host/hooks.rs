@@ -1,0 +1,365 @@
+//! Coding-agent [`RuntimeHooks`] implementation for a runtime session.
+//!
+//! Hosts supply text, tools, prompt assembly, permission and compaction policy
+//! through these seams; the runtime owns session persistence, turns, and
+//! extension lifecycle. Every coding-agent behavior is wired through public
+//! runtime seams rather than a parallel session stack.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use loom_artifacts::BlobStore;
+use loom_compaction::CompactionHandler;
+use loom_core::{
+    CancellationToken, CompactionTrigger, HookRegistry, LoomError, Message, Middleware,
+    ModelCallNext, ModelRequest, ModelStream, PermissionBroker, PermissionMode, Tool, ToolOrigin,
+};
+use loom_ext::BackgroundWorkSummary;
+use loom_providers::ModelCatalog;
+use loom_resources::{ResourceSet, SkillTool};
+use loom_runtime::session::{
+    BackgroundInputHook, ModelConfigValidator, PromptContext, ShutdownHook,
+};
+use loom_runtime::{
+    EnvKeys, MiddlewareLayer, MiddlewareSlot, PromptParts, RuntimeConfig, RuntimeHooks,
+    ToolOverlayPolicy,
+};
+
+use crate::budget::BudgetMiddleware;
+use crate::builtin_policy::{BuiltinDisableSet, BuiltinKind};
+use crate::compaction::CodingCompactionHandler;
+use crate::config::{Config, ResolvedModel};
+use crate::context_files::ContextPromptHook;
+use crate::media::MediaMiddleware;
+use crate::permission::PlanModeState;
+use crate::prompt::PlanPromptHook;
+use crate::tools::{
+    AskUserTool, DelegateTool, EnterPlanModeTool, ExitPlanModeTool, SendMessageTool,
+    StopSubagentTool, TimeoutTool,
+};
+
+use super::commands::coding_command_handlers;
+use super::extension_policy::CodingExtensionLoadPolicy;
+use super::plan::CodingPlanState;
+use super::rebuild::CodingRebuildHook;
+use super::state::{CodingHostState, UserInputSlot};
+
+struct CodingHostToolPolicy {
+    disabled: BuiltinDisableSet,
+}
+
+impl ToolOverlayPolicy for CodingHostToolPolicy {
+    fn allow_external(&self, name: &str, _origin: &ToolOrigin) -> bool {
+        crate::builtin_policy::allows_external_registration(BuiltinKind::Tool, name)
+    }
+
+    fn is_disabled(&self, name: &str) -> bool {
+        self.disabled.is_tool(name)
+    }
+}
+
+struct DynamicMediaMiddleware {
+    state: CodingHostState,
+    store: Arc<dyn BlobStore>,
+}
+
+#[async_trait]
+impl Middleware for DynamicMediaMiddleware {
+    async fn model_call(&self, request: ModelRequest, next: ModelCallNext) -> ModelStream {
+        let capabilities = self.state.media_capabilities();
+        let media = MediaMiddleware::new(Arc::clone(&self.store), capabilities);
+        <MediaMiddleware as Middleware>::model_call(&media, request, next).await
+    }
+}
+
+struct DynamicCompactionHandler {
+    state: CodingHostState,
+}
+
+#[async_trait]
+impl CompactionHandler for DynamicCompactionHandler {
+    async fn compact(&self, trigger: CompactionTrigger) -> Result<Option<Vec<Message>>, LoomError> {
+        self.compact_with_cancel(trigger, &CancellationToken::new())
+            .await
+    }
+
+    async fn compact_with_cancel(
+        &self,
+        trigger: CompactionTrigger,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Vec<Message>>, LoomError> {
+        let config = self.state.config();
+        let resolved = self.state.resolved();
+        let provider = self.state.provider_or_deferred();
+        let blob_store = self.state.services().blob_store();
+        let compaction_config = crate::config::compaction_config(&resolved, &config);
+        let summarizer =
+            self.state
+                .services()
+                .summarizer(provider, &resolved, self.state.budget(), None);
+        let handler = CodingCompactionHandler::new(
+            self.state.store(),
+            self.state.session_id(),
+            compaction_config,
+            summarizer,
+            blob_store,
+        );
+        handler.compact_with_cancel(trigger, cancel).await
+    }
+}
+
+struct CodingBackgroundInputHook {
+    state: CodingHostState,
+}
+
+impl BackgroundInputHook for CodingBackgroundInputHook {
+    fn before_user_turn(&self) {
+        let notifications = self.state.notifications();
+        notifications.clear_wake_inputs();
+        notifications.reset_wake_turns();
+    }
+
+    fn before_wake_turn(&self, input: &loom_core::AgentInput) {
+        self.state.notifications().begin_wake_turn(input);
+    }
+
+    fn on_steered(&self, message: &Message) {
+        if loom_session::is_subagent_notification_message(message) {
+            self.state.notifications().release_steered(message);
+        }
+    }
+
+    fn summary(&self) -> BackgroundWorkSummary {
+        BackgroundWorkSummary {
+            active: self.state.subagent().background_active_count(),
+            queued: self.state.notifications().pending_wake_count(),
+        }
+    }
+
+    fn take_wake_inputs(&self) -> Vec<loom_app_server::WakeInput> {
+        self.state.notifications().take_wake_inputs()
+    }
+
+    fn shutdown(&self) {
+        self.state.notifications().clear_wake_inputs();
+    }
+}
+
+struct CodingShutdownHook {
+    state: CodingHostState,
+}
+
+impl ShutdownHook for CodingShutdownHook {
+    fn shutdown(&self) {
+        if let Some(runtime) = self.state.extension_runtime() {
+            runtime.set_shutdown();
+            runtime.cancel_all_jobs();
+        }
+        self.state.subagent().shutdown();
+    }
+}
+
+/// Validates candidate subagent configuration on construction, model switches,
+/// and extension reloads.
+pub struct CodingSubagentValidator;
+
+impl CodingSubagentValidator {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Default for CodingSubagentValidator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn definition_config_error(name: &str, error: LoomError) -> LoomError {
+    LoomError::config(format!(
+        "invalid subagent definition `{name}`: {}",
+        error.message
+    ))
+}
+
+/// Validate coding subagent settings and definition model references against
+/// the candidate runtime config, catalog, and resolved parent provider.
+pub fn validate_runtime_subagent_config(
+    config: &RuntimeConfig,
+    catalog: &ModelCatalog,
+    resolved: &ResolvedModel,
+) -> Result<(), LoomError> {
+    config.subagent.validate()?;
+    for (name, definition_config) in &config.subagents {
+        let definition = definition_config.to_definition(name);
+        definition
+            .validate()
+            .map_err(|error| definition_config_error(name, error))?;
+        if let Some(reference) = definition.model.as_deref() {
+            loom_runtime::resolve_definition_model(config, catalog, &resolved.provider, reference)
+                .map_err(|error| definition_config_error(name, error))?;
+        }
+    }
+    Ok(())
+}
+
+impl ModelConfigValidator for CodingSubagentValidator {
+    fn validate(
+        &self,
+        config: &RuntimeConfig,
+        catalog: &ModelCatalog,
+        resolved: &ResolvedModel,
+    ) -> Result<(), LoomError> {
+        validate_runtime_subagent_config(config, catalog, resolved)
+    }
+}
+
+fn base_tools(
+    state: &CodingHostState,
+    config: &Config,
+    base_resources: &ResourceSet,
+    user_input_slot: &UserInputSlot,
+) -> Vec<Arc<dyn Tool>> {
+    let disabled = config.disabled_builtins();
+    let plan: PlanModeState = state.plan();
+    let mut tools = crate::tools::base_builtin_tools_with_image_limit(
+        state.workspace().to_path_buf(),
+        config.media.resolved_read_max_image_bytes(),
+    );
+    if !disabled.is_tool("enter_plan_mode") {
+        tools.push(Arc::new(EnterPlanModeTool::new(plan.clone())));
+    }
+    if !disabled.is_tool("exit_plan_mode") {
+        tools.push(Arc::new(ExitPlanModeTool::new(plan)));
+    }
+    if !disabled.is_tool("ask_user") {
+        tools.push(Arc::new(AskUserTool::new(Arc::clone(user_input_slot))));
+    }
+    let subagent = state.subagent().clone();
+    if !disabled.is_tool("delegate") {
+        tools.push(Arc::new(DelegateTool::new(subagent.clone())));
+    }
+    if !disabled.is_tool("send_message") {
+        tools.push(Arc::new(SendMessageTool::new(subagent.clone())));
+    }
+    if !disabled.is_tool("stop_subagent") {
+        tools.push(Arc::new(StopSubagentTool::new(subagent)));
+    }
+    if !disabled.is_tool("skill") && !base_resources.skills.is_empty() {
+        tools.push(Arc::new(SkillTool::new(Arc::new(base_resources.clone()))));
+    }
+    if config.tools.default_timeout_ms.is_some() || !config.tools.timeouts.is_empty() {
+        tools = tools
+            .into_iter()
+            .map(|tool| {
+                let timeout = config.tools.resolve_timeout(tool.name());
+                Arc::new(TimeoutTool::new(tool, timeout)) as Arc<dyn Tool>
+            })
+            .collect();
+    }
+    tools
+}
+
+pub(crate) fn coding_tool_groups(config: &Config) -> Vec<loom_core::ToolGroup> {
+    let disabled = config.disabled_builtins();
+    let mut groups = crate::session_build::builtin_groups(&config.tools);
+    for group in &mut groups {
+        group.tools.retain(|name| !disabled.is_tool(name));
+    }
+    groups.retain(|group| !group.tools.is_empty());
+    groups
+}
+
+pub(crate) fn build_runtime_hooks(
+    state: &CodingHostState,
+    config: &Config,
+    permission_broker: Option<Arc<dyn PermissionBroker>>,
+    base_resources: &ResourceSet,
+) -> Result<RuntimeHooks, LoomError> {
+    let disabled = config.disabled_builtins();
+    let plan = state.plan();
+    let user_input_slot = state.user_input_slot();
+    let tools = base_tools(state, config, base_resources, &user_input_slot);
+    let groups = coding_tool_groups(config);
+
+    let prompt_plan = plan.clone();
+    let prompt_config_dir = state.config_dir().to_path_buf();
+    let trust_project = config.trust_project;
+    let workspace = state.workspace().to_path_buf();
+
+    let mut hooks = RuntimeHooks::new();
+    hooks.base_tools = tools;
+    hooks.tool_groups = groups;
+    hooks.tool_policy = Arc::new(CodingHostToolPolicy {
+        disabled: disabled.clone(),
+    });
+    let assembler_config_dir = prompt_config_dir.clone();
+    hooks.prompt_assembler = Some(Arc::new(move |context: &PromptContext<'_>| {
+        let prompt = crate::prompt::system_prompt_for_with_trust_and_config_dir(
+            context.workspace,
+            context.tools,
+            context.resources,
+            &prompt_plan,
+            trust_project,
+            &assembler_config_dir,
+        );
+        PromptParts {
+            extra: prompt.sections,
+            ..PromptParts::default()
+        }
+    }));
+    let mut hook_registry = HookRegistry::new();
+    if !disabled.is_hook("context") {
+        hook_registry.add(Arc::new(
+            ContextPromptHook::new(&workspace, &prompt_config_dir)
+                .with_trust_project(trust_project),
+        ));
+    }
+    if !disabled.is_hook("plan") {
+        hook_registry.add(Arc::new(PlanPromptHook::new(plan.clone())));
+    }
+    hooks.hooks = hook_registry;
+
+    let blob_store = state.services().blob_store();
+    hooks.middlewares.push(MiddlewareLayer::new(
+        MiddlewareSlot::Media,
+        "media",
+        Arc::new(DynamicMediaMiddleware {
+            state: state.clone(),
+            store: blob_store,
+        }),
+    ));
+    if let Some(budget) = state.budget() {
+        hooks.middlewares.push(MiddlewareLayer::new(
+            MiddlewareSlot::Budget,
+            "budget",
+            Arc::new(BudgetMiddleware::new(budget)),
+        ));
+    }
+    hooks.compaction_handler = Some(Arc::new(DynamicCompactionHandler {
+        state: state.clone(),
+    }));
+    hooks.permission_broker = permission_broker;
+    hooks.default_permission_mode = Some(PermissionMode::BYPASS.to_string());
+    hooks.plan_state = Some(Arc::new(CodingPlanState::new(plan)));
+    hooks.command_handlers = coding_command_handlers(state, &disabled);
+    hooks.env_keys = Some(EnvKeys::new("LOOM_MODEL", "LOOM_PROVIDER", "LOOM_BASE_URL"));
+    hooks.background_input_hook = Some(Arc::new(CodingBackgroundInputHook {
+        state: state.clone(),
+    }));
+    hooks.model_config_validator = Some(Arc::new(CodingSubagentValidator::new()));
+    hooks.extension_load_policy = Some(Arc::new(CodingExtensionLoadPolicy::new(state.clone())));
+    hooks
+        .rebuild_hooks
+        .push(Arc::new(CodingRebuildHook::new(state.clone())));
+    hooks.shutdown_hook = Some(Arc::new(CodingShutdownHook {
+        state: state.clone(),
+    }));
+    hooks.capability_tools = crate::builtins::capability_tool_names(base_resources);
+    hooks.resource_filters = crate::config::resource_filters(config)?;
+    let resource_state = state.clone();
+    hooks.resource_policy = Some(Arc::new(move |resources: &mut ResourceSet| {
+        crate::builtin_policy::apply_resource_policy(resources, &resource_state.config());
+    }));
+    Ok(hooks)
+}
