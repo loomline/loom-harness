@@ -130,9 +130,10 @@ frontends.
 - Workspace path derivation lives in `loom-layout::WorkspaceLayout`, which is
   pure data with no filesystem or environment access: `new(workspace_root,
   state_dir_name)` takes the explicit project state directory name,
-  `with_config_dir` adds the user resource root, and methods derive state/user
-  blob, package, extension, skill, prompt, and theme paths. Harness crates
-  accept a layout instead of re-deriving paths:
+  `with_config_dir` adds the user resource root, and methods derive project
+  state blob, package, extension, skill, prompt, and theme paths plus user
+  package, extension, skill, prompt, and theme paths when a config dir is set.
+  Harness crates accept a layout instead of re-deriving paths:
   `ResourceLoader::load(&WorkspaceLayout, project_trusted)` and
   `load_resources`, `FileBlobStore::for_layout`,
   `loom_script::ExtensionOptions::with_script_dirs` and

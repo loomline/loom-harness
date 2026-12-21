@@ -415,9 +415,10 @@ lists tools with guarded cursor pagination, and exposes `McpToolAdapter`,
 remote tools may mutate server state, expose a configurable request timeout
 (default 120 s) as the tool timeout, classify JSON-RPC/transport/HTTP errors,
 map image/audio results to media blocks, and forward `notifications/progress`
-as tool updates. The coding agent wires configured servers from
-`<config dir>/mcp.json` plus trusted `<workspace>/.loom/mcp.json`, exposes
-sanitized, length-bounded `mcp__<server>__<tool>` tools in deferred
+as tool updates. `loom-runtime::mcp` wires configured servers from
+`<config dir>/mcp.json` plus trusted `<workspace>/.loom/mcp.json` (the coding
+agent keeps a facade for its constructors), exposes sanitized, length-bounded
+`mcp__<server>__<tool>` tools in deferred
 `mcp:<server>` groups with a collision-safe `read_resource` tool, connects in
 the background with a 10-second timeout, and stores endpoint-bound OAuth tokens
 in `<config dir>/mcp-auth.json`; `/mcp` lists and edits servers. See

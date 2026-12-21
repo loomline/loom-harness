@@ -50,20 +50,26 @@ behavior.
   errors.
 - Structured decision tables add a `decision` key: `"continue"`, `"modify"`,
   `"deny"` (reason defaults to `"denied by extension"`), or `"ask"` (reason
-  defaults to `"approval required by extension"`). An unknown or non-string
-  decision is recorded as a runtime error and treated as `continue` (or fails
-  closed where the hook contract requires a decision). Legacy return forms stay
-  supported when `decision` is nil: replacement input/messages/model/system/
-  params, `{ deny = ... }`, replacement tool arguments/tool name, tool-result
-  tables and `{ error, content, is_error }`.
+  defaults to `"approval required by extension"`). Malformed decision tables
+  fail closed: an unknown or non-string `decision` returns a hook error, is
+  recorded as a runtime error, and leaves the request, event, or tool call
+  unchanged. Legacy return forms stay supported when `decision` is nil:
+  replacement input/messages/model/system/params, `{ deny = ... }`, replacement
+  tool arguments/tool name, tool-result tables and `{ error, content,
+  is_error }`.
 - `loom.append_entry{ namespace, data }` persists a custom session entry when
   the host configured an `EntrySink`. The namespace defaults to `"extension"`
   and must be non-empty; `data` is required. Missing sinks return a Lua error.
 
 ### Options, capabilities, and entry sink
 
-- `ExtensionOptions { entry_sink, ui_broker, host_capabilities, package_dirs }`
-  with builders; `EntrySink::append_entry(&self, namespace, data) ->
+- `ExtensionOptions` (default `workspace_trusted = false`) carries the
+  `entry_sink`, `ui_broker`, capabilities/host capabilities, `package_dirs`,
+  optional `script_dirs` replacing layout script roots, `workspace_trusted`,
+  callback timeout, extension configs, execution scope/session id/model
+  catalog, and host sinks for runtime input requests, model jobs, session
+  control, bus, cache, UI descriptors, and nested tool execution, with
+  builders; `EntrySink::append_entry(&self, namespace, data) ->
   Result<String, LoomError>` returns the new entry id, and
   `with_ui_broker(Arc<dyn loom_ext::ExtensionUiBroker>)` supplies the host UI
   broker to every Lua extension context.
@@ -76,9 +82,11 @@ behavior.
   closed with `missing requirement: <token>`; unauthorized API calls return
   `Permission`. Loose `*.lua` scripts receive all standard host capabilities,
   including `ui:request`; package manifests must declare it.
-- `ExtensionHost::load` / `load_with_options` wire host-provided sink, UI
-  broker, host capabilities, and package directories; reload preserves the
-  broker. The coding agent supplies a `SessionEntrySink` appending
+- `ExtensionHost::load_with_layout(WorkspaceLayout, ExtensionOptions)` wires
+  the layout and host-provided options; `preview_with_layout` builds a
+  candidate host without publishing it, dispatching lifecycle callbacks, or
+  invoking real host sinks, and reload preserves the configured options. The
+  coding agent supplies a `SessionEntrySink` appending
   `EntryKind::Custom { namespace: Some("extension:{namespace}"), data }`,
   host capabilities listing builtin modes plus `"plan"`, resource skill names,
   feature `"scripting"` only when the `scripting` feature is compiled in, and
@@ -102,10 +110,13 @@ behavior.
 
 ### Manifests and packages
 
-- Extension directories are user `<config_dir>/extensions` then workspace
-  `.loom/extensions`, sorted, skipping symbolic links, plus installed package
-  directories. Loose top-level `*.lua` scripts are user-trusted extensions with
-  synthesized names.
+- Extension directories come from `extension_dirs(layout, workspace_trusted)`:
+  the layout's user `<config_dir>/extensions` when configured, then the project
+  state extensions directory (`.loom/extensions` in the coding agent) only when
+  `workspace_trusted` is true, sorted, skipping symbolic links; non-null
+  `ExtensionOptions::script_dirs` replaces those roots, and installed package
+  directories are appended. Loose top-level `*.lua` scripts are user-trusted
+  extensions with synthesized names.
 - `loom-ext` parses and validates `manifest.toml`: `name`, `version`, optional
   `api_version` range (exact/comparator via `ApiVersionRange`; omitted means
   exact `EXTENSION_API_VERSION = 1`), optional `entry` (default `"main.lua"`),
@@ -130,16 +141,18 @@ behavior.
   `GenerationClock` makes the new generation active for setup/load-time
   registrations and `append_entry`, while callbacks retained from an old
   generation fail with `stale extension generation`. Hosts without an entry
-  sink get `append_entry is not available`.
+  sink fail `append_entry` with ``extension `<id>` has no session entry sink``.
 - Reload runs `session_shutdown(reload)` on the old generation, builds,
   validates, and publishes the new generation, then runs
   `session_start(reload)`; initial load publishes then runs
   `session_start(initial)`. The `Extension` lifecycle is `setup`,
   `session_start`, and `session_shutdown`.
-- Hook decision parsing keeps an explicit `deny`/`ask` fail-closed when its
-  optional `reason` is malformed (the error is recorded and the default reason
-  is used). Legacy `after_tool_call` content tables are checked for key-value
-  pairs rather than Lua `#`, so hash-style tables cannot wipe a tool result.
+- Hook decision parsing fails closed when an explicit `deny`/`ask` carries a
+  malformed non-string, non-null `reason`: parsing returns a hook error
+  containing ``invalid `reason` value``, records a runtime error, and does not
+  use the default reason. Legacy `after_tool_call` content tables are checked
+  for key-value pairs rather than Lua `#`, so hash-style tables cannot wipe a
+  tool result.
 - Extension and package discovery and recursive fingerprinting skip symbolic
   links; a package entry that is a symlink or escapes its package directory is
   rejected with a load error.

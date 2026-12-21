@@ -58,15 +58,20 @@ registration surface as in-process Rust extensions.
   on one OS thread with a current-thread tokio runtime/local set, and JSON
   messages carry the generation id. `loom-core`, `loom-providers`, and
   `loom-session` build and test without the `scripting` feature.
-- Extension directories are `[config_dir/extensions, workspace/.loom/extensions]`
-  in that order (sorted, skipping symbolic links) plus installed package
-  directories; loose top-level `*.lua` files are user-trusted extensions with
-  synthesized names. `loom-ext` validates `manifest.toml` (`name`, `version`,
-  optional `api_version` range, `entry` defaulting to `main.lua`, `requires`,
-  optional `sha256`, `description`, `skills`, `prompts`) and rejects escaping
-  paths; missing capability tokens fail closed with `missing requirement:
-  <token>`. `ExtensionOptions { entry_sink, host_capabilities, package_dirs }`
-  wires host-provided state.
+- Script roots come from `loom_script::extension_dirs(layout,
+  workspace_trusted)`: user `<config_dir>/extensions` when configured, then the
+  project state extensions directory (`.loom/extensions` in the coding agent)
+  only when the workspace is trusted, sorted, skipping symbolic links; explicit
+  `ExtensionOptions::script_dirs` replaces those roots and installed package
+  directories are appended. Loose top-level `*.lua` files are user-trusted
+  extensions with synthesized names. `loom-ext` validates `manifest.toml`
+  (`name`, `version`, optional `api_version` range, `entry` defaulting to
+  `main.lua`, `requires`, optional `sha256`, `description`, `skills`,
+  `prompts`) and rejects escaping paths; missing capability tokens fail closed
+  with `missing requirement: <token>`. `ExtensionOptions` (with builders)
+  carries the entry sink, UI broker, capabilities/host capabilities, package
+  and script directories, workspace trust flag (default `false`), extension
+  configs, and runtime sinks for host-provided state.
 - The global `loom` table provides:
   - `loom.register_tool{ name, description, schema, execute = function(args,
     ctx) ... end }`
@@ -137,9 +142,13 @@ registration surface as in-process Rust extensions.
   and legacy), middleware, decisions, agent input, streaming, system prompt,
   entries, capabilities, resources, package directories, lifecycle, runtime
   errors, stale generations, timeout, and extension packages.
-- `crates/loom-coding-agent/tests/scripting.rs`, `scripting_entries.rs`,
-  `extensions.rs`, and package tests (feature-gated where applicable) cover the
-  coding-agent integration; run with
+- `crates/loom-coding-agent/tests/` scripting and extension suites cover the
+  coding-agent integration: `scripting.rs`, `scripting_entries.rs`,
+  `builtins_scripting.rs`, `extension_ui.rs`, `extension_trust.rs`,
+  `extension_config.rs`, `extension_host.rs`, `extension_runtime_integration.rs`,
+  `extension_runtime_scope.rs`, `extension_runtime_settled.rs`,
+  `extension_runtime_app_server.rs`, `extension_ecosystem_*.rs`, `ext_cli.rs`,
+  `ext_repl.rs`, and `packages.rs` (feature-gated where applicable). Run with
   `cargo test --workspace --all-features` or
   `cargo test -p loom-coding-agent --features scripting`.
 - `cargo test --workspace` builds and passes without the `scripting` feature;

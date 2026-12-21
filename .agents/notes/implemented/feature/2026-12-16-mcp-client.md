@@ -89,10 +89,16 @@ and the browser authorization flow is deferred.
 - `adapt_tools(client, tools)` builds adapters; `select_tools(tools, allow)`
   filters by optional allowed names preserving server order.
 
-### Coding-agent wiring
+### Runtime wiring and coding-agent facade
 
-`crates/loom-coding-agent/src/mcp/` (`mod.rs`, `config.rs`, `manager.rs`,
-`connect.rs`, `commands.rs`) connects discovered servers to the coding session:
+MCP configuration loading, connection management, and `/mcp` commands live in
+`loom-runtime::mcp` (`mod.rs`, `config.rs`, `manager.rs`, `connect.rs`,
+`commands.rs`); `loom-runtime` sessions accept an optional `McpConfig` and OAuth
+store through `SessionServices`. `crates/loom-coding-agent/src/mcp/mod.rs` is a
+thin facade that keeps coding-agent path helpers and constructor signatures,
+re-exports config/status types, and supplies user `<config_dir>/mcp.json` plus
+trusted project `<workspace>/.loom/mcp.json` paths with a default config-dir
+`FileOAuthTokenStore`:
 
 - Configuration is JSON under `{"mcpServers": { "<name>": { ... } }}`; each entry
   sets exactly one of `command` (stdio; optional `args`, `env`) or `url`
@@ -139,7 +145,8 @@ and the browser authorization flow is deferred.
 
 No legacy SSE transport, no connection-pool tuning, and no MCP marketplace.
 The `loom-mcp` crate itself stays app-agnostic; MCP configuration, lifecycle,
-and `/mcp` commands live in the coding agent. The crate has its own HTTP/tokio
+and `/mcp` commands live in `loom-runtime::mcp`, with the coding agent keeping
+a thin facade and built-in extension wiring. The crate has its own HTTP/tokio
 dependencies so `loom-core` stays light.
 
 ## Verification
@@ -151,11 +158,13 @@ dependencies so `loom-core` stays light.
 - `stdio_transport.rs` covers newline-delimited JSON-RPC over a child process.
 - `tool_adapter.rs` covers naming, schema mapping, result conversion, tool
   filtering, and sequential execution metadata. All tests are offline.
-- Coding agent: `crates/loom-coding-agent/tests/mcp_config.rs`,
-  `mcp_manager.rs`, and `mcp_session.rs` cover user/project config loading,
-  trust and override rules, `/mcp` editing commands, connection lifecycle,
-  deferred groups, resource tools, and session rebuild behavior. All tests are
-  offline.
+- Runtime: `crates/loom-runtime/tests/mcp_config.rs`, `mcp_manager.rs`,
+  `mcp_commands.rs`, `mcp_oauth.rs`, and `mcp_session.rs` cover user/project
+  config loading, trust and override rules, `/mcp` editing commands, connection
+  lifecycle, deferred groups, resource tools, and session rebuild behavior.
+  Coding-agent integration tests in
+  `crates/loom-coding-agent/tests/mcp_config.rs`, `mcp_manager.rs`, and
+  `mcp_session.rs` cover the facade. All tests are offline.
 
 ## Alternatives considered
 

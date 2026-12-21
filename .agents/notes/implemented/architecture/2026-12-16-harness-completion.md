@@ -129,11 +129,12 @@ supporting one through nine arguments) and REPL dispatch `/<name> [args]`;
 `/init` sends a fixed prompt asking the model to create or update the workspace
 `AGENTS.md`.
 
-### MCP wiring in the coding agent
+### MCP wiring
 
-The coding agent's `mcp` module loads user `<config_dir>/mcp.json` always and
-project `<workspace>/.loom/mcp.json` only when `trust_project` is enabled, with
-project entries overriding user entries by server name. Each entry sets exactly
+`loom-runtime::mcp` loads user `<config_dir>/mcp.json` always and project
+`<workspace>/.loom/mcp.json` only when `trust_project` is enabled, with project
+entries overriding user entries by server name; the coding agent's `mcp` module
+keeps a facade over it. Each entry sets exactly
 one of `command` (stdio; optional `args`, `env`) or `url` (streamable HTTP;
 optional `headers`) and an optional `disabled` flag. `McpManager` connects in
 the background when a Tokio runtime exists or lazily via `ensure_ready()` with
@@ -433,7 +434,8 @@ now; WASM extension runtimes remain deferred.
 - `cargo test --workspace --all-features` (or
   `cargo test -p loom-coding-agent --features scripting`) covers context files,
   permission rules, `ask_user`, packages/extensions/commands, headless
-  CLI/output, MCP config/manager/session, subagent delegation, custom
+  CLI/output, MCP config/manager/session (runtime and coding-agent suites),
+  subagent delegation, custom
   providers, thinking/cost, config settings, and TUI/PTY flows.
 - `cargo run -p loom-evals -- evals/` runs the committed offline scenarios.
 - `docs/protocol.md` documents the wire surface for clients.

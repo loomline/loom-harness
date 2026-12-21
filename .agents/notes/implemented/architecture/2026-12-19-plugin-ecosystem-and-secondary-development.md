@@ -272,10 +272,12 @@ introduced.
 ### Secondary-development SDK and embedding
 
 - The Rust embedding facade is `loom-embed`. `Embedding::builder(workspace)`
-  injects config/config dir, provider, model catalog, resource loader, session
-  store, blob store, summarizer, API-key/OAuth stores, clock, event sink,
-  extension UI brokers, journal dir, workspace metadata, and extension UI
-  timeout. It builds `EmbeddedSession`, resumes sessions, constructs an
+  requires an explicit state directory name (`with_state_dir_name`; there is
+  no `.loom` default) and injects config/config dir, provider, model catalog,
+  resource loader, session store, blob store, summarizer, API-key/OAuth
+  stores, clock, event sink, extension host choice, extension UI brokers,
+  journal dir, workspace metadata, and extension UI timeout. It builds
+  `EmbeddedSession`, resumes sessions, constructs an
   app-server backend factory and `ServerConfig`, and serves the app-server over
   arbitrary streams. It re-exports composition helpers without owning the
   contracts or hiding crate boundaries. `docs/embedding.md` and
@@ -355,8 +357,11 @@ the layers they need.
 
 - `loom-embed` tests construct a session and app server with injected provider,
   catalog, resource loader, memory stores, UI broker, event sink, auth/token
-  stores, clock, and isolated config dirs; the example alternate app runs with
-  isolated HOME/config and no home writes.
+  stores, clock, and isolated config dirs; builder-level tests in
+  `tests/embedding.rs` assert explicit state-directory names, explicit config
+  roots, no writes under `HOME` or `LOOM_CONFIG_DIR`, and no workspace `.loom`
+  creation, while `tests/extension_host.rs` asserts injectable and disabled
+  extension-host choices. No test invokes the `alternate_app` example binary.
 - `loom-ext-rpc` tests cover handshake, tool/command calls, progress,
   parallel calls, cancellation, timeouts, crash cleanup/reap, malformed
   protocol, capability/config denial, events, stale generations, and Drop

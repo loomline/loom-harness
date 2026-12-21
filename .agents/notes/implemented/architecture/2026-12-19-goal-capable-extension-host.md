@@ -116,10 +116,13 @@ Delivery semantics:
   current work; it is accepted when idle or busy unless another gate refuses
   it.
 
-Refusal codes are structured and stable: `busy`, `no_active_turn`,
-`turn_not_steerable`, `pending_user_input`, `background_work`, `interrupted`,
-`disabled`, `config_limit`, `admission_limit`, `duplicate`, `cancelled`,
-`plan_mode`, `capability_denied`, and `invalid_input`.
+Refusal codes are structured and stable through `InputRefusal`: `busy`,
+`no_active_turn`, `turn_not_steerable`, `pending_user_input`,
+`background_work`, `interrupted`, `disabled`, `config_limit`, `admission_limit`,
+`duplicate`, `cancelled`, `capability_denied`, and `invalid_input`;
+host-specific refusals use `InputRefusal::Host { code, message }`. Plan mode
+refuses extension input with a `Host` refusal whose code is `plan_mode` and
+message is `plan mode blocks extension input`.
 
 Admission gates are owned by the host: extension enabled/config limits,
 active turn/queued user input, pending background subagents or tasks, user
@@ -137,8 +140,10 @@ the durable record of admitted inputs.
 `ExtensionEvent::AgentSettled` plus an actionable `SettledHandler` trait
 returning `Result<Option<RuntimeInputRequest>, LoomError>`. `loom-script`
 exposes it through `loom.on("agent_settled", fn)` and accepts a decision table
-`{ action = "continue", input = { ... } }`; `loom-coding-agent` dispatches it
-at true session idle. The core hook event enum keeps its notification shape.
+`{ action = "continue", input = { ... } }`; `loom-runtime` owns true-idle
+dispatch through `dispatch_settled`/`notify_settled`, used by the app-server
+backend and embedded run wrappers. The core hook event enum keeps its
+notification shape.
 
 `ctx.request_input` immediately returns a `request_id` string; after the
 callback returns, the host processes the request and always emits
@@ -492,17 +497,25 @@ The shipped behavior is covered by deterministic offline tests:
 - `loom-ext` tests cover the new capability tokens, manifest `config_schema`
   validation/injection (including host-owned `enabled` and unknown-key
   fail-closed behavior), runtime/event contracts, scoped dispatch, settled
-  handlers, and model/input sinks.
+  handlers, model/input sinks, and the extension admission gates with their
+  refusal codes in `src/extension_session/tests/admission.rs` (including
+  `InputRefusal::Host { code: "plan_mode", ... }`); refusal serde shapes are
+  covered in `tests/runtime_contracts.rs`.
+- `loom-runtime` tests cover runtime extension input admission and plan-mode
+  refusal (`tests/runtime_extension_runtime.rs`), extension host/session
+  wiring, and extension turn behavior.
 - `loom-script` tests cover Lua tool metadata, `set_state`/`read_entries`/
   `ctx.session.messages`, `ctx.request_input` + flush receipts, `model.complete`
   and `jobs.cancel`, config injection, `agent_settled` continuations,
   `request_context` untrusted provenance, scoped adapters/events, and
   protocol/existing suites.
-- `loom-coding-agent` tests cover extension admission gates and every refusal
-  code, idempotency, interrupt gating, background deferral, plan mode, model
-  jobs/cancellation/usage/budget accounting, scoped main/child adapters and
-  tool hiding, settled dispatch, and TUI PTY end-to-end goal flows
-  (`tests/tui_goal_e2e.rs`).
+- `loom-coding-agent` tests cover a subset of admission/refusal and settled
+  behavior (`tests/extension_runtime_integration.rs`,
+  `extension_runtime_scope.rs`, `extension_runtime_settled.rs`, including the
+  `capability_denied` refusal, and `extension_runtime_app_server.rs`),
+  idempotency, scoped adapters and tool hiding, session/job/UI-descriptor
+  integration (`extension_ecosystem_*.rs`, `extension_ui_descriptors*.rs`),
+  and TUI PTY end-to-end goal flows (`tests/tui_goal_e2e.rs`).
 - `loom-protocol`, `loom-app-server`, `loom-app-client`, and `loom-tui` tests
   cover the `SessionEvent::ExtensionState` wire contract, snapshot replay,
   model-only history filtering, footer status slots, and extension UI modal
