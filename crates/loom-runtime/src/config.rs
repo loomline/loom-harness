@@ -12,7 +12,7 @@ use std::time::Duration;
 use loom_core::{LoomError, ModelParams, PermissionDecision, PermissionMode, RetryConfig};
 use loom_ext::extension_session::ExtensionRuntimeSettings;
 use loom_policy::PermissionRule;
-use loom_providers::{Modality, ModelCapabilities, ModelInfo, ModelPricing};
+use loom_providers::{Modality, ModelCapabilities, ModelInfo, ModelPricing, OpenAiRequestFlavor};
 use loom_session::CompactionConfig;
 
 pub mod loader;
@@ -278,6 +278,11 @@ pub struct ProviderSettings {
     pub api_key_env: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache: Option<bool>,
+    /// OpenAI Chat request-shape override: `auto` (default), `openai`,
+    /// `openai-compatible`, or `deepseek`. Applies to `openai` and
+    /// `openai-compatible` providers; unknown values fail config validation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_flavor: Option<String>,
     #[serde(default)]
     pub models: Vec<ProviderModelConfig>,
 }
@@ -305,7 +310,25 @@ impl ProviderSettings {
                 .clone()
                 .or_else(|| self.api_key_env.clone()),
             prompt_cache: overlay.prompt_cache.or(self.prompt_cache),
+            request_flavor: overlay
+                .request_flavor
+                .clone()
+                .or_else(|| self.request_flavor.clone()),
             models,
+        }
+    }
+
+    /// Resolve the configured OpenAI Chat request flavor; absent means
+    /// [`OpenAiRequestFlavor::Auto`]. Unknown names fail config validation.
+    pub fn resolve_request_flavor(
+        &self,
+        provider_name: &str,
+    ) -> Result<OpenAiRequestFlavor, LoomError> {
+        match self.request_flavor.as_deref() {
+            None => Ok(OpenAiRequestFlavor::Auto),
+            Some(raw) => raw.parse().map_err(|error: LoomError| {
+                LoomError::config(format!("provider `{provider_name}`: {}", error.message))
+            }),
         }
     }
 }

@@ -30,6 +30,7 @@ fn provider_config(kind: &str) -> RuntimeConfig {
             base_url: Some("http://provider.example".into()),
             api_key_env: Some("CUSTOM_API_KEY".into()),
             prompt_cache: None,
+            request_flavor: None,
             models: Vec::new(),
         },
     );
@@ -281,4 +282,33 @@ fn request_header_bridge_reads_live_registry_and_marks_setup_errors() {
     assert!(!error.retryable);
     assert_eq!(error.phase, Some(ErrorPhase::Setup));
     assert!(error.message.contains("header boom"));
+}
+
+#[test]
+fn configured_request_flavor_rejects_unknown_value_at_build() {
+    let keys = MemoryApiKeyStore::new();
+    keys.insert("CUSTOM_API_KEY", "custom-key");
+    let mut config = provider_config("openai");
+    config.providers.get_mut("custom").unwrap().request_flavor = Some("bogus".into());
+
+    let error = build_provider_with_env(
+        &config,
+        &resolved("custom", "m", None),
+        &keys,
+        &env_map(&[]),
+    )
+    .err()
+    .expect("expected error");
+    assert!(error.message.contains("custom"), "{}", error.message);
+    assert!(error.message.contains("bogus"), "{}", error.message);
+
+    config.providers.get_mut("custom").unwrap().request_flavor = Some("deepseek".into());
+    let provider = build_provider_with_env(
+        &config,
+        &resolved("custom", "m", None),
+        &keys,
+        &env_map(&[]),
+    )
+    .unwrap();
+    assert_eq!(provider.name(), "openai");
 }

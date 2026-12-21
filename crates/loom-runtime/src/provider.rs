@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use loom_core::{LoomError, ModelProvider, ProviderHeaderContext};
 use loom_providers::{
-    AnthropicProvider, ApiKeyStore, OpenAiProvider, OpenAiResponsesProvider,
+    AnthropicProvider, ApiKeyStore, OpenAiProvider, OpenAiRequestFlavor, OpenAiResponsesProvider,
     ProviderRequestContext, RequestHeaderHook,
 };
 
@@ -61,6 +61,9 @@ pub struct ProviderBuildOptions<'a> {
     /// Host-chosen env key whose non-empty value overrides a configured
     /// provider `base_url`.
     pub base_url_env_key: Option<&'a str>,
+    /// Explicit OpenAI Chat request-shape override; wins over configured
+    /// `request_flavor`.
+    pub request_flavor: Option<OpenAiRequestFlavor>,
 }
 
 impl<'a> ProviderBuildOptions<'a> {
@@ -70,6 +73,7 @@ impl<'a> ProviderBuildOptions<'a> {
             env,
             header_hook: None,
             base_url_env_key: None,
+            request_flavor: None,
         }
     }
 
@@ -85,6 +89,16 @@ impl<'a> ProviderBuildOptions<'a> {
 
     pub fn with_base_url_env_key_opt(mut self, key: Option<&'a str>) -> Self {
         self.base_url_env_key = key;
+        self
+    }
+
+    pub fn with_request_flavor(mut self, flavor: OpenAiRequestFlavor) -> Self {
+        self.request_flavor = Some(flavor);
+        self
+    }
+
+    pub fn with_request_flavor_opt(mut self, flavor: Option<OpenAiRequestFlavor>) -> Self {
+        self.request_flavor = flavor;
         self
     }
 }
@@ -113,6 +127,7 @@ pub fn build_provider(
 ) -> Result<Arc<dyn ModelProvider>, LoomError> {
     let header_hook = options.header_hook.clone();
     if let Some(settings) = config.providers.get(&resolved.provider) {
+        let configured_flavor = settings.resolve_request_flavor(&resolved.provider)?;
         let effective_prompt_cache = settings
             .prompt_cache
             .or(config.prompt_cache)
@@ -147,7 +162,8 @@ pub fn build_provider(
                 }
                 let key_env = settings.api_key_env.as_deref().unwrap_or("OPENAI_API_KEY");
                 let key = key_value(options.keys, key_env)?;
-                let mut provider = OpenAiProvider::from_api_key(key);
+                let flavor = options.request_flavor.unwrap_or(configured_flavor);
+                let mut provider = OpenAiProvider::from_api_key(key).with_request_flavor(flavor);
                 if let Some(base_url) = base_url {
                     provider = provider.with_base_url(base_url);
                 }
@@ -192,7 +208,8 @@ pub fn build_provider(
             }
             "openai" => {
                 let key = key_value(options.keys, "OPENAI_API_KEY")?;
-                let mut provider = OpenAiProvider::from_api_key(key);
+                let flavor = options.request_flavor.unwrap_or(OpenAiRequestFlavor::Auto);
+                let mut provider = OpenAiProvider::from_api_key(key).with_request_flavor(flavor);
                 if let Some(base_url) = &resolved.base_url {
                     provider = provider.with_base_url(base_url.clone());
                 }

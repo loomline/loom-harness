@@ -1,37 +1,35 @@
 use std::collections::BTreeMap;
 
 use loom_core::{
-    ContentBlock, ErrorKind, LoomError, MediaKind, MediaSource, Message, ModelEvent, ModelProvider,
-    ModelRequest, ModelStream, Role, StopReason, Usage,
+    ContentBlock, ErrorKind, LoomError, Message, ModelEvent, ModelProvider, ModelRequest,
+    ModelStream, Role, StopReason, Usage,
 };
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use tracing::Instrument;
 
 use crate::auth::{AuthStyle, ProviderAuth, apply_headers, request_headers};
 use crate::errors::{SendOutcome, classify_stream_read_error, send_once};
 use crate::hooks::apply_header_hooks;
 use crate::images::{OPENAI_MEDIA_LIMITS, validate_request_media};
-use crate::params::{insert_openai_tool_choice, insert_stop_openai, insert_top_p, merge_extra};
 use crate::shared::{
-    NextOutcome, StreamErrorMeta, join_text_blocks, join_text_blocks_iter, json_f32, json_status,
-    media_kind_label, next_stream_or_cancel, outbound_blocks, provider_error_from_message,
-    reasoning_effort, stream_protocol_error, unsupported_media,
+    NextOutcome, StreamErrorMeta, json_status, next_stream_or_cancel, provider_error_from_message,
+    stream_protocol_error,
 };
 use crate::sse::SseDecoder;
 
+pub use crate::openai_request::{
+    OpenAiRequestFlavor, build_openai_request, build_openai_request_with_flavor,
+};
+use crate::openai_request::{OpenAiRequestShape, build_openai_request_with};
+
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
-/// Chat-completions tool messages are text-only. When a tool result carries
-/// media, the text stays in the tool message and the media moves into an
-/// extra user message appended after the consecutive tool messages.
-const TOOL_MEDIA_REPLACEMENT: &str = "(see attached image)";
-const TOOL_MEDIA_FOLLOWUP_NOTE: &str = "(images attached in the following user message)";
-const TOOL_MEDIA_CAPTION: &str = "(images attached from the preceding tool results)";
 
 #[derive(Clone)]
 pub struct OpenAiProvider {
     client: reqwest::Client,
     auth: ProviderAuth,
     base_url: String,
+    request_flavor: OpenAiRequestFlavor,
     pub(crate) header_hooks: Vec<std::sync::Arc<dyn crate::hooks::RequestHeaderHook>>,
 }
 
@@ -45,6 +43,7 @@ impl OpenAiProvider {
             client: reqwest::Client::new(),
             auth: ProviderAuth::api_key(api_key),
             base_url: DEFAULT_BASE_URL.to_string(),
+            request_flavor: OpenAiRequestFlavor::Auto,
             header_hooks: Vec::new(),
         }
     }
@@ -88,6 +87,18 @@ impl OpenAiProvider {
         self
     }
 
+    /// Select the Chat Completions wire flavor. `Auto` keeps base-url
+    /// inference; explicit flavors let gateways or compatible hosts override
+    /// it.
+    pub fn with_request_flavor(mut self, flavor: OpenAiRequestFlavor) -> Self {
+        self.request_flavor = flavor;
+        self
+    }
+
+    pub fn request_flavor(&self) -> OpenAiRequestFlavor {
+        self.request_flavor
+    }
+
     pub fn base_url(&self) -> &str {
         &self.base_url
     }
@@ -102,6 +113,7 @@ impl ModelProvider for OpenAiProvider {
         let client = self.client.clone();
         let auth = self.auth.clone();
         let base_url = self.base_url.clone();
+        let request_flavor = self.request_flavor;
         let header_hooks = self.header_hooks.clone();
 
         Box::pin(async_stream::stream! {
@@ -119,7 +131,7 @@ impl ModelProvider for OpenAiProvider {
             }
             let body = match build_openai_request_with(
                 &request,
-                OpenAiRequestFlavor::for_base_url(&base_url),
+                OpenAiRequestShape::resolve(request_flavor, &base_url),
             ) {
                 Ok(body) => body,
                 Err(error) => {
@@ -249,353 +261,6 @@ impl ModelProvider for OpenAiProvider {
 
 fn is_terminal_event(event: &ModelEvent) -> bool {
     matches!(event, ModelEvent::Message(_) | ModelEvent::Error(_))
-}
-
-/// Wire differences between OpenAI's own Chat Completions API and generic
-/// OpenAI-compatible endpoints.
-#[derive(Debug, Clone, Copy)]
-struct OpenAiRequestFlavor {
-    /// Reasoning models on OpenAI accept the `developer` role for system
-    /// instructions; most compatible hosts only accept `system`.
-    developer_role: bool,
-    /// OpenAI deprecated `max_tokens` and rejects it on reasoning models, while
-    /// some compatible hosts still only accept `max_tokens`.
-    max_completion_tokens: bool,
-    /// DeepSeek rejects assistant tool-call messages without a
-    /// `reasoning_content` field when reasoning is enabled.
-    requires_reasoning_content: bool,
-}
-
-impl OpenAiRequestFlavor {
-    fn openai() -> Self {
-        Self {
-            developer_role: true,
-            max_completion_tokens: true,
-            requires_reasoning_content: false,
-        }
-    }
-
-    fn for_base_url(base_url: &str) -> Self {
-        let lower = base_url.to_ascii_lowercase();
-        let is_openai = lower.contains("api.openai.com");
-        Self {
-            developer_role: is_openai,
-            max_completion_tokens: is_openai,
-            requires_reasoning_content: lower.contains("deepseek.com"),
-        }
-    }
-}
-
-pub fn build_openai_request(request: &ModelRequest) -> Result<Value, LoomError> {
-    build_openai_request_with(request, OpenAiRequestFlavor::openai())
-}
-
-fn build_openai_request_with(
-    request: &ModelRequest,
-    flavor: OpenAiRequestFlavor,
-) -> Result<Value, LoomError> {
-    let mut body = Map::new();
-    body.insert("model".into(), json!(request.model));
-    body.insert("stream".into(), Value::Bool(true));
-    body.insert("stream_options".into(), json!({"include_usage": true}));
-    if let Some(max_tokens) = request.params.max_tokens {
-        let field = if flavor.max_completion_tokens {
-            "max_completion_tokens"
-        } else {
-            "max_tokens"
-        };
-        body.insert(field.into(), json!(max_tokens));
-    }
-    if let Some(temperature) = request.params.temperature {
-        body.insert("temperature".into(), json_f32(temperature));
-    }
-    insert_top_p(&mut body, request.params.top_p);
-    insert_stop_openai(&mut body, request.params.stop.as_deref());
-    insert_openai_tool_choice(&mut body, request.params.tool_choice.as_ref());
-    let thinking_enabled = request.params.thinking.as_ref().is_some_and(|t| t.enabled);
-    if let Some(thinking) = &request.params.thinking
-        && thinking.enabled
-    {
-        // Chat completions expose a single reasoning-effort lever; derive it
-        // from the configured thinking budget.
-        body.insert(
-            "reasoning_effort".into(),
-            json!(reasoning_effort(thinking.budget_tokens)),
-        );
-    }
-    if let Some(schema) = &request.params.response_schema {
-        // Strict mode is left off so schemas with optional fields stay valid.
-        body.insert(
-            "response_format".into(),
-            json!({
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "response",
-                    "schema": schema,
-                }
-            }),
-        );
-    }
-
-    let mut messages: Vec<Value> = Vec::new();
-    // v2 carries the canonical system prompt in `ModelRequest::system`; it is
-    // prepended as the first message, and legacy `Role::System` entries are
-    // ignored to avoid double-sending it.
-    if let Some(system) = &request.system
-        && !system.is_empty()
-    {
-        let role = if thinking_enabled && flavor.developer_role {
-            "developer"
-        } else {
-            "system"
-        };
-        messages.push(json!({"role": role, "content": system}));
-    }
-    let input = &request.messages;
-    let mut index = 0;
-    while index < input.len() {
-        let message = &input[index];
-        match message.role {
-            Role::System => {
-                index += 1;
-            }
-            Role::User => {
-                let content = openai_user_content(&message.content)?;
-                let empty = match &content {
-                    Value::String(text) => text.is_empty(),
-                    Value::Array(parts) => parts.is_empty(),
-                    _ => false,
-                };
-                if !empty {
-                    messages.push(json!({"role": "user", "content": content}));
-                }
-                index += 1;
-            }
-            Role::Assistant => {
-                let blocks: Vec<&ContentBlock> =
-                    outbound_blocks(message, "openai", &request.model).collect();
-                let content_text = join_text_blocks_iter(blocks.iter().copied(), "\n");
-                let tool_calls: Vec<Value> = blocks
-                    .iter()
-                    .filter_map(|block| match *block {
-                        ContentBlock::ToolCall {
-                            id,
-                            name,
-                            arguments,
-                        } => {
-                            let arguments = serde_json::to_string(arguments)
-                                .unwrap_or_else(|_| "{}".to_string());
-                            Some(json!({
-                                "id": id,
-                                "type": "function",
-                                "function": {
-                                    "name": name,
-                                    "arguments": arguments,
-                                }
-                            }))
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                if content_text.is_empty() && tool_calls.is_empty() {
-                    index += 1;
-                    continue;
-                }
-                let mut object = Map::new();
-                object.insert("role".into(), json!("assistant"));
-                let content_value = if content_text.is_empty() && !tool_calls.is_empty() {
-                    Value::Null
-                } else {
-                    Value::String(content_text)
-                };
-                object.insert("content".into(), content_value);
-                if !tool_calls.is_empty() {
-                    object.insert("tool_calls".into(), Value::Array(tool_calls));
-                }
-                if let Some((field, reasoning)) = openai_reasoning_replay(&blocks) {
-                    object.insert(field, json!(reasoning));
-                } else if flavor.requires_reasoning_content && thinking_enabled {
-                    object.insert("reasoning_content".into(), json!(""));
-                }
-                messages.push(Value::Object(object));
-                index += 1;
-            }
-            Role::Tool => {
-                // Consume all consecutive tool messages so media from every
-                // tool result in the run is collected into one follow-up user
-                // message placed after the last tool message.
-                let mut collected_media = Vec::new();
-                while index < input.len() && input[index].role == Role::Tool {
-                    for block in &input[index].content {
-                        if let ContentBlock::ToolResult {
-                            tool_call_id,
-                            content,
-                            ..
-                        } = block
-                        {
-                            let mapped = map_openai_tool_result(content)?;
-                            messages.push(json!({
-                                "role": "tool",
-                                "tool_call_id": tool_call_id,
-                                "content": mapped.text,
-                            }));
-                            collected_media.extend(mapped.media);
-                        }
-                    }
-                    index += 1;
-                }
-                if !collected_media.is_empty() {
-                    let mut parts = Vec::with_capacity(collected_media.len() + 1);
-                    parts.push(json!({"type": "text", "text": TOOL_MEDIA_CAPTION}));
-                    parts.extend(collected_media);
-                    messages.push(json!({"role": "user", "content": parts}));
-                }
-            }
-        }
-    }
-    body.insert("messages".into(), Value::Array(messages));
-
-    if !request.tools.is_empty() {
-        let tools: Vec<Value> = request
-            .tools
-            .iter()
-            .map(|tool| {
-                json!({
-                    "type": "function",
-                    "function": {
-                        "name": tool.name,
-                        "description": tool.description,
-                        "parameters": tool.parameters,
-                    }
-                })
-            })
-            .collect();
-        body.insert("tools".into(), Value::Array(tools));
-    }
-
-    merge_extra(&mut body, request.params.extra.as_ref());
-
-    Ok(Value::Object(body))
-}
-
-/// Thinking blocks captured from a stream record the field the provider used
-/// (`reasoning_content`, `reasoning`, or `reasoning_text`) as their signature;
-/// replay that text in the same field so reasoning-provider tool turns keep
-/// context. Signatures from other providers are ignored.
-fn openai_reasoning_replay(blocks: &[&ContentBlock]) -> Option<(String, String)> {
-    let mut field: Option<String> = None;
-    let mut texts = Vec::new();
-    for block in blocks {
-        if let ContentBlock::Thinking {
-            thinking,
-            signature: Some(signature),
-        } = *block
-            && matches!(
-                signature.as_str(),
-                "reasoning_content" | "reasoning" | "reasoning_text"
-            )
-            && !thinking.trim().is_empty()
-        {
-            field.get_or_insert_with(|| signature.clone());
-            texts.push(thinking.as_str());
-        }
-    }
-    field.map(|field| (field, texts.join("\n")))
-}
-
-fn openai_user_content(blocks: &[ContentBlock]) -> Result<Value, LoomError> {
-    let all_text = blocks
-        .iter()
-        .all(|block| matches!(block, ContentBlock::Text { .. }));
-    if all_text {
-        return Ok(Value::String(join_text_blocks(blocks, "\n")));
-    }
-    let mut parts = Vec::new();
-    for block in blocks {
-        match block {
-            ContentBlock::Text { text } => {
-                parts.push(json!({"type": "text", "text": text}));
-            }
-            ContentBlock::Hint { hint } => {
-                parts.push(json!({"type": "text", "text": hint}));
-            }
-            ContentBlock::Media {
-                kind,
-                media_type,
-                source,
-                ..
-            } => {
-                parts.push(openai_media_part(*kind, media_type, source)?);
-            }
-            _ => {}
-        }
-    }
-    Ok(Value::Array(parts))
-}
-
-struct OpenAiToolContent {
-    text: String,
-    media: Vec<Value>,
-}
-
-fn map_openai_tool_result(content: &[ContentBlock]) -> Result<OpenAiToolContent, LoomError> {
-    let mut media = Vec::new();
-    collect_openai_media(content, &mut media)?;
-    let raw_text = join_text_blocks(content, "\n");
-    let text = if media.is_empty() {
-        raw_text
-    } else if raw_text.is_empty() {
-        TOOL_MEDIA_REPLACEMENT.to_string()
-    } else {
-        format!("{raw_text}\n{TOOL_MEDIA_FOLLOWUP_NOTE}")
-    };
-    Ok(OpenAiToolContent { text, media })
-}
-
-fn collect_openai_media(blocks: &[ContentBlock], media: &mut Vec<Value>) -> Result<(), LoomError> {
-    for block in blocks {
-        match block {
-            ContentBlock::Media {
-                kind,
-                media_type,
-                source,
-                ..
-            } => media.push(openai_media_part(*kind, media_type, source)?),
-            ContentBlock::ToolResult { content, .. } => {
-                collect_openai_media(content, media)?;
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-fn openai_media_part(
-    kind: MediaKind,
-    media_type: &str,
-    source: &MediaSource,
-) -> Result<Value, LoomError> {
-    if kind != MediaKind::Image {
-        return Err(unsupported_media(format!(
-            "openai does not support {} media ({media_type})",
-            media_kind_label(kind)
-        )));
-    }
-    match source {
-        MediaSource::Base64 { data } => Ok(json!({
-            "type": "image_url",
-            "image_url": {
-                "url": format!("data:{media_type};base64,{}", crate::images::trimmed_base64(data))
-            }
-        })),
-        MediaSource::Url { url } => Ok(json!({
-            "type": "image_url",
-            "image_url": { "url": url }
-        })),
-        MediaSource::Artifact(_) => Err(unsupported_media(format!(
-            "media artifact for {media_type} must be resolved before calling openai"
-        ))),
-    }
 }
 
 #[derive(Debug, Default)]

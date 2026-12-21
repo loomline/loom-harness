@@ -343,6 +343,7 @@ fn existing_override(
 /// and `openai-compatible` providers without a `base_url` fail closed.
 pub fn validate_providers(config: &RuntimeConfig) -> Result<(), LoomError> {
     for (name, settings) in &config.providers {
+        settings.resolve_request_flavor(name)?;
         match settings.kind.trim() {
             "anthropic" | "openai" | "openai-responses" => {}
             "openai-compatible" => {

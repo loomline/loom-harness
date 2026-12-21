@@ -9,6 +9,7 @@ pub mod catalog;
 pub mod hooks;
 pub mod images;
 pub mod openai;
+mod openai_request;
 pub mod openai_responses;
 mod openai_responses_stream;
 pub mod retry_after;
@@ -42,7 +43,9 @@ pub use images::{
     ANTHROPIC_MAX_IMAGE_BYTES, ANTHROPIC_MEDIA_LIMITS, MediaLimits, OPENAI_MAX_IMAGE_BYTES,
     OPENAI_MEDIA_LIMITS, validate_request_images, validate_request_media,
 };
-pub use openai::{OpenAiProvider, build_openai_request};
+pub use openai::{
+    OpenAiProvider, OpenAiRequestFlavor, build_openai_request, build_openai_request_with_flavor,
+};
 pub use openai_responses::{OpenAiResponsesProvider, build_responses_request};
 pub use retry_after::{parse_http_date, parse_retry_after};
 pub use selection::{

@@ -40,6 +40,7 @@ fn custom_provider_config() -> RuntimeConfig {
             base_url: Some("http://localhost:9999".into()),
             api_key_env: Some("CUSTOM_API_KEY".into()),
             prompt_cache: None,
+            request_flavor: None,
             models,
         },
     );
@@ -651,4 +652,51 @@ fn provider_inference_is_prefix_only() {
     assert_eq!(merged.top_p, Some(0.9));
     let map: BTreeMap<&str, ()> = BTreeMap::new();
     assert!(map.is_empty());
+}
+
+#[test]
+fn provider_request_flavor_parses_validates_and_merges() {
+    let mut config: RuntimeConfig = toml::from_str(
+        r#"
+[providers.gateway]
+kind = "openai-compatible"
+base_url = "https://gateway.example/v1"
+request_flavor = "openai"
+"#,
+    )
+    .expect("valid provider config");
+    assert_eq!(
+        config.providers["gateway"].request_flavor.as_deref(),
+        Some("openai")
+    );
+    validate_providers(&config).unwrap();
+
+    let mut overlay = RuntimeConfig::default();
+    overlay.providers.insert(
+        "gateway".into(),
+        ProviderSettings {
+            request_flavor: Some("deepseek".into()),
+            ..Default::default()
+        },
+    );
+    let mut trusted = config.clone();
+    trusted.trust_project = true;
+    let merged = trusted.merged_with(&overlay);
+    assert_eq!(
+        merged.providers["gateway"].request_flavor.as_deref(),
+        Some("deepseek")
+    );
+    assert_eq!(merged.providers["gateway"].kind, "openai-compatible");
+    validate_providers(&merged).unwrap();
+
+    config.providers.get_mut("gateway").unwrap().request_flavor = None;
+    validate_providers(&config).unwrap();
+
+    config.providers.get_mut("gateway").unwrap().request_flavor = Some("auto".into());
+    validate_providers(&config).unwrap();
+
+    config.providers.get_mut("gateway").unwrap().request_flavor = Some("bogus".into());
+    let error = validate_providers(&config).unwrap_err();
+    assert!(error.message.contains("gateway"), "{}", error.message);
+    assert!(error.message.contains("bogus"), "{}", error.message);
 }
