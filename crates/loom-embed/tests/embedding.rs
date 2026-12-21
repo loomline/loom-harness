@@ -25,6 +25,7 @@ use serde_json::json;
 use tempfile::tempdir;
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
+const STATE_DIR_NAME: &str = ".embed-state";
 
 struct EnvGuard {
     _lock: MutexGuard<'static, ()>,
@@ -220,14 +221,14 @@ async fn builder_injects_all_services_and_isolates_environment() {
     let journal = dir.path().join("journal");
     std::fs::create_dir_all(
         workspace
-            .join(".loom")
+            .join(STATE_DIR_NAME)
             .join("skills")
             .join("workspace-skill"),
     )
     .unwrap();
     write_file(
         &workspace
-            .join(".loom")
+            .join(STATE_DIR_NAME)
             .join("skills")
             .join("workspace-skill")
             .join("SKILL.md"),
@@ -271,6 +272,7 @@ async fn builder_injects_all_services_and_isolates_environment() {
 
     let builder = Embedding::builder(&workspace)
         .with_config(config)
+        .with_state_dir_name(STATE_DIR_NAME)
         .with_config_dir(&config_dir)
         .with_provider(provider.clone())
         .with_model_catalog(base_catalog())
@@ -296,6 +298,11 @@ async fn builder_injects_all_services_and_isolates_environment() {
     assert_eq!(session.workspace(), workspace.as_path());
     assert_eq!(store.sessions().len(), 1);
     assert_eq!(session.services().config_dir(), Some(config_dir.as_path()));
+    assert_eq!(
+        session.services().paths().state_dir(),
+        workspace.join(STATE_DIR_NAME)
+    );
+    assert_eq!(session.services().paths().state_dir_name, STATE_DIR_NAME);
     assert_eq!(
         session.services().user_config_path(),
         Some(config_dir.join("config.toml"))
@@ -358,10 +365,11 @@ async fn builder_injects_all_services_and_isolates_environment() {
     assert_eq!(blobs.read(&artifact, 0, 64).await.unwrap(), b"payload");
     assert!(!workspace.join(".loom").join("sessions").exists());
     assert!(!workspace.join(".loom").join("blobs").exists());
+    assert!(!workspace.join(".loom").exists());
     assert!(!home.exists(), "HOME must not be touched");
     assert!(!env_config.exists(), "LOOM_CONFIG_DIR must not be used");
 
-    let server_config = builder.server_config();
+    let server_config = builder.server_config().expect("server config");
     assert_eq!(
         server_config.journal_dir.as_deref(),
         Some(journal.as_path())
@@ -459,6 +467,7 @@ async fn api_key_store_resolves_provider_credentials_without_process_environment
 
     let missing = EmbeddingBuilder::new(&workspace)
         .with_config(config.clone())
+        .with_state_dir_name(STATE_DIR_NAME)
         .with_config_dir(&config_dir)
         .with_model_catalog(catalog.clone())
         .with_session_store(Arc::new(MemorySessionStore::new()))
@@ -470,6 +479,7 @@ async fn api_key_store_resolves_provider_credentials_without_process_environment
     keys.insert("OPENAI_API_KEY", "memory-only-key");
     let session = EmbeddingBuilder::new(&workspace)
         .with_config(config)
+        .with_state_dir_name(STATE_DIR_NAME)
         .with_config_dir(&config_dir)
         .with_model_catalog(catalog)
         .with_session_store(Arc::new(MemorySessionStore::new()))
@@ -488,6 +498,75 @@ async fn api_key_store_resolves_provider_credentials_without_process_environment
     );
     assert!(!home.exists());
     assert!(!env_config.exists());
+    assert!(!workspace.join(".loom").exists());
+}
+
+#[tokio::test]
+async fn builder_requires_explicit_state_dir_name_on_every_path() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    let config_dir = dir.path().join("config");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&config_dir).unwrap();
+
+    let mut catalog = ModelCatalog::new();
+    catalog.insert(ModelInfo::new(
+        "key-model",
+        "openai",
+        capabilities(32_000, 2_048),
+    ));
+    let config = RuntimeConfig {
+        model: Some("key-model".to_string()),
+        provider: Some("openai".to_string()),
+        ..RuntimeConfig::default()
+    };
+    let keys = Arc::new(MemoryApiKeyStore::new());
+    keys.insert("OPENAI_API_KEY", "memory-key");
+    let builder = EmbeddingBuilder::new(&workspace)
+        .with_config(config)
+        .with_config_dir(&config_dir)
+        .with_model_catalog(catalog)
+        .with_session_store(Arc::new(MemorySessionStore::new()))
+        .with_blob_store(Arc::new(MemoryBlobStore::new()))
+        .with_api_key_store(keys)
+        .with_provider(Arc::new(ScriptedProvider::new(
+            Vec::<Vec<ModelEvent>>::new(),
+        )));
+
+    let error = builder.session_paths().err().expect("missing state dir");
+    assert_eq!(error.kind, loom_embed::ErrorKind::Config);
+    assert!(error.message.contains("state_dir_name"), "{error}");
+    let error = builder.build_session().err().expect("missing state dir");
+    assert_eq!(error.kind, loom_embed::ErrorKind::Config);
+    let error = builder
+        .resume_session("session-1")
+        .err()
+        .expect("missing state dir");
+    assert_eq!(error.kind, loom_embed::ErrorKind::Config);
+    let error = builder.session_factory().err().expect("missing state dir");
+    assert_eq!(error.kind, loom_embed::ErrorKind::Config);
+    let error = builder.server_config().err().expect("missing state dir");
+    assert_eq!(error.kind, loom_embed::ErrorKind::Config);
+    let error = builder
+        .try_server_config()
+        .err()
+        .expect("missing state dir");
+    assert_eq!(error.kind, loom_embed::ErrorKind::Config);
+
+    let (server_io, _client_io) = tokio::io::duplex(1024);
+    let (reader, writer) = tokio::io::split(server_io);
+    let error = builder
+        .serve_app_server(reader, writer)
+        .await
+        .err()
+        .expect("missing state dir");
+    assert_eq!(error.kind, loom_embed::ErrorKind::Config);
+
+    let empty = builder.with_state_dir_name("   ");
+    let error = empty.session_paths().err().expect("empty state dir");
+    assert_eq!(error.kind, loom_embed::ErrorKind::Config);
+    assert!(error.message.contains("empty"), "{error}");
+    assert!(!workspace.join(".loom").exists());
 }
 
 #[tokio::test]

@@ -16,6 +16,8 @@ use tempfile::tempdir;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
+const STATE_DIR_NAME: &str = ".embed-state";
+
 #[derive(Default)]
 struct RecordingSink {
     events: Mutex<Vec<AgentEvent>>,
@@ -153,6 +155,7 @@ async fn serve_app_server_uses_injected_stores_catalog_and_event_sink() {
 
     let builder = EmbeddingBuilder::new(&workspace)
         .with_config(config_for("embed-model"))
+        .with_state_dir_name(STATE_DIR_NAME)
         .with_config_dir(&config_dir)
         .with_provider(provider.clone())
         .with_model_catalog(catalog_with("embed-model"))
@@ -261,6 +264,7 @@ async fn serve_app_server_uses_injected_stores_catalog_and_event_sink() {
     );
     assert!(!workspace.join(".loom").join("sessions").exists());
     assert!(!workspace.join(".loom").join("blobs").exists());
+    assert!(!workspace.join(".loom").exists());
 
     harness.stop().await;
 }
@@ -285,6 +289,7 @@ async fn two_embedded_servers_stay_isolated() {
 
     let builder_a = EmbeddingBuilder::new(&workspace_a)
         .with_config(config_for("model-a"))
+        .with_state_dir_name(STATE_DIR_NAME)
         .with_config_dir(&config_dir_a)
         .with_provider(provider_a)
         .with_model_catalog(catalog_with("model-a"))
@@ -293,6 +298,7 @@ async fn two_embedded_servers_stay_isolated() {
         .with_server_info("server-a", "1.0.0");
     let builder_b = EmbeddingBuilder::new(&workspace_b)
         .with_config(config_for("model-b"))
+        .with_state_dir_name(STATE_DIR_NAME)
         .with_config_dir(&config_dir_b)
         .with_provider(provider_b)
         .with_model_catalog(catalog_with("model-b"))

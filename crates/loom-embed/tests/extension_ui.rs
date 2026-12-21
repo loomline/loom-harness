@@ -24,8 +24,10 @@ loom.register_command{
 }
 "#;
 
+const STATE_DIR_NAME: &str = ".embed-state";
+
 fn write_script(workspace: &Path) {
-    let dir = workspace.join(".loom").join("extensions");
+    let dir = workspace.join(STATE_DIR_NAME).join("extensions");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("ui.lua"), UI_SCRIPT).unwrap();
 }
@@ -66,6 +68,7 @@ async fn builder_installs_extension_ui_broker_on_sessions() {
 
     let mut session = EmbeddingBuilder::new(&workspace)
         .with_config(config)
+        .with_state_dir_name(STATE_DIR_NAME)
         .with_config_dir(&config_dir)
         .with_provider(provider)
         .with_model_catalog(catalog)

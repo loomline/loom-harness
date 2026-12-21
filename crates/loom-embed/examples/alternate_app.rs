@@ -4,7 +4,8 @@
 //! reference CLI crate.
 //!
 //! Usage:
-//!   cargo run -p loom-embed --example alternate_app -- [--workspace DIR] [--config-dir DIR] [--state-dir NAME] [--model MODEL] [--offline] "prompt"
+//!   cargo run -p loom-embed --example alternate_app -- --state-dir NAME [--workspace DIR] [--config-dir DIR] [--model MODEL] [--offline] "prompt"
+//! `--state-dir` is required: the facade has no default state directory name.
 //! With no prompt argument the prompt is read from stdin. Without `--offline`
 //! the configured model resolves a provider from the runtime catalog and the
 //! injected/default API key store.
@@ -176,7 +177,7 @@ struct Options {
 fn parse_args() -> Result<Options, LoomError> {
     let mut workspace = None;
     let mut config_dir = None;
-    let mut state_dir = ".loom-host".to_string();
+    let mut state_dir = None;
     let mut model = "claude-sonnet-4-5".to_string();
     let mut offline = false;
     let mut prompt_parts = Vec::new();
@@ -196,9 +197,9 @@ fn parse_args() -> Result<Options, LoomError> {
                 config_dir = Some(PathBuf::from(value));
             }
             "--state-dir" => {
-                state_dir = args.next().ok_or_else(|| {
+                state_dir = Some(args.next().ok_or_else(|| {
                     LoomError::new(ErrorKind::InvalidRequest, "--state-dir requires a name")
-                })?;
+                })?);
             }
             "--model" => {
                 model = args.next().ok_or_else(|| {
@@ -208,7 +209,7 @@ fn parse_args() -> Result<Options, LoomError> {
             "--offline" => offline = true,
             "--help" | "-h" => {
                 println!(
-                    "usage: alternate_app [--workspace DIR] [--config-dir DIR] [--state-dir NAME] [--model MODEL] [--offline] [prompt...]"
+                    "usage: alternate_app --state-dir NAME [--workspace DIR] [--config-dir DIR] [--model MODEL] [--offline] [prompt...]"
                 );
                 std::process::exit(0);
             }
@@ -224,6 +225,12 @@ fn parse_args() -> Result<Options, LoomError> {
             )
         })?,
     };
+    let state_dir = state_dir.ok_or_else(|| {
+        LoomError::new(
+            ErrorKind::InvalidRequest,
+            "--state-dir NAME is required; the embedding facade has no default state directory",
+        )
+    })?;
     let prompt = if prompt_parts.is_empty() {
         let mut buffer = String::new();
         std::io::stdin()
@@ -270,7 +277,7 @@ async fn run() -> Result<(), LoomError> {
         ));
     let mut builder = EmbeddingBuilder::new(&options.workspace)
         .with_config(config)
-        .with_state_dir_name(options.state_dir.clone())
+        .with_state_dir_name(options.state_dir)
         .with_hooks(hooks)
         .with_workspace_info(WorkspaceInfo {
             root: options.workspace.display().to_string(),

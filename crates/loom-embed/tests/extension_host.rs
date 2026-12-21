@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use loom_core::{Message, ModelEvent};
 use loom_embed::{
@@ -42,6 +43,8 @@ fn test_catalog() -> ModelCatalog {
     catalog
 }
 
+const STATE_DIR_NAME: &str = ".embed-state";
+
 fn test_builder(workspace: &std::path::Path) -> EmbeddingBuilder {
     Embedding::builder(workspace)
         .with_config(RuntimeConfig {
@@ -49,6 +52,7 @@ fn test_builder(workspace: &std::path::Path) -> EmbeddingBuilder {
             provider: Some("openai".to_string()),
             ..RuntimeConfig::default()
         })
+        .with_state_dir_name(STATE_DIR_NAME)
         .with_model_catalog(test_catalog())
         .with_session_store(Arc::new(MemorySessionStore::new()))
         .with_blob_store(Arc::new(MemoryBlobStore::new()))
@@ -118,4 +122,54 @@ fn builder_with_explicit_extension_host_option_is_forwarded() {
     ));
     assert!(builder.session_options().extension_host.is_none());
     assert!(builder.build_session().is_ok());
+}
+
+struct CountingValidator {
+    calls: Arc<AtomicUsize>,
+}
+
+impl loom_embed::PackageValidator for CountingValidator {
+    fn validate(
+        &self,
+        _manifest: &loom_ext::ExtensionManifest,
+        _package_dir: &std::path::Path,
+    ) -> loom_packages::PackageResult<()> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[test]
+fn package_validator_defaults_to_lua_with_scripting_and_can_be_overridden() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let builder = test_builder(&workspace);
+    let default = builder.session_options().package_validator;
+
+    #[cfg(feature = "scripting")]
+    assert!(
+        default.is_some(),
+        "scripting feature enables the default Lua package validator"
+    );
+    #[cfg(not(feature = "scripting"))]
+    assert!(
+        default.is_none(),
+        "without scripting there is no default package validator"
+    );
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let overridden = builder
+        .with_package_validator(Arc::new(CountingValidator {
+            calls: Arc::clone(&calls),
+        }))
+        .session_options()
+        .package_validator
+        .expect("explicit validator overrides the default");
+    let manifest =
+        loom_ext::parse_manifest_toml("name = \"pkg\"\nversion = \"1.0.0\"\n").expect("manifest");
+    overridden
+        .validate(&manifest, &workspace)
+        .expect("validator");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }

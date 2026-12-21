@@ -7,7 +7,7 @@ use std::time::Duration;
 use loom_app_server::{BackendFactory, ExtensionUiBroker as HostUiBroker, ServerConfig, serve};
 use loom_artifacts::BlobStore;
 use loom_artifacts::file::FileBlobStore;
-use loom_core::{LoomError, ModelProvider};
+use loom_core::{ErrorKind, LoomError, ModelProvider};
 use loom_ext::{ExtensionHostFactory, ExtensionUiBroker as ExtUiBroker};
 use loom_mcp::OAuthTokenStore;
 use loom_protocol::WorkspaceInfo;
@@ -25,10 +25,6 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::session::EmbeddedSession;
 use crate::ui_bridge::ExtUiBrokerAdapter;
-
-/// Default project state directory name chosen by this facade (not a harness
-/// default; other hosts choose their own `state_dir_name`).
-pub const DEFAULT_STATE_DIR_NAME: &str = ".loom";
 
 /// Session extension host selection for directly built and served sessions.
 #[derive(Clone)]
@@ -68,12 +64,16 @@ fn default_package_validator() -> Option<Arc<dyn PackageValidator>> {
 ///
 /// Every service is injectable. The builder supplies explicit
 /// [`RuntimeConfig`], [`SessionPaths`], [`SessionOptions`], and
-/// [`RuntimeHooks`] to [`loom_runtime`]; it never reads application config
-/// files or process environment unless an injected store or hook does.
+/// [`RuntimeHooks`] to [`loom_runtime`]. It never loads application config
+/// TOML files; hosts parse config and pass it through [`Self::with_config`].
+/// When no [`ApiKeyStore`] is injected, provider credentials and model/provider
+/// environment lookup use `loom-runtime`'s default `EnvApiKeyStore`, which
+/// reads the process environment; inject a store such as
+/// `MemoryApiKeyStore` for process-environment isolation.
 #[derive(Clone)]
 pub struct EmbeddingBuilder {
     workspace: PathBuf,
-    state_dir_name: String,
+    state_dir_name: Option<String>,
     config: Option<RuntimeConfig>,
     config_dir: Option<PathBuf>,
     provider: Option<Arc<dyn ModelProvider>>,
@@ -102,7 +102,7 @@ impl EmbeddingBuilder {
     pub fn new(workspace: impl Into<PathBuf>) -> Self {
         Self {
             workspace: workspace.into(),
-            state_dir_name: DEFAULT_STATE_DIR_NAME.to_string(),
+            state_dir_name: None,
             config: None,
             config_dir: None,
             provider: None,
@@ -132,10 +132,11 @@ impl EmbeddingBuilder {
         &self.workspace
     }
 
-    /// Explicit project state directory name under the workspace root; the
-    /// `.loom` default is this facade's choice, not a runtime assumption.
+    /// Explicit project state directory name under the workspace root. The
+    /// host must supply a non-empty name; there is no facade default and path
+    /// or session construction fails closed with a config error when unset.
     pub fn with_state_dir_name(mut self, name: impl Into<String>) -> Self {
-        self.state_dir_name = name.into();
+        self.state_dir_name = Some(name.into());
         self
     }
 
@@ -277,14 +278,31 @@ impl EmbeddingBuilder {
         self
     }
 
+    fn resolved_state_dir_name(&self) -> Result<&str, LoomError> {
+        let Some(name) = self.state_dir_name.as_deref() else {
+            return Err(LoomError::new(
+                ErrorKind::Config,
+                "state directory name is required; call EmbeddingBuilder::with_state_dir_name",
+            ));
+        };
+        if name.trim().is_empty() {
+            return Err(LoomError::new(
+                ErrorKind::Config,
+                "state directory name must not be empty",
+            ));
+        }
+        Ok(name)
+    }
+
     /// Explicit paths derived from the builder's workspace, state dir name,
-    /// and config directory.
-    pub fn session_paths(&self) -> SessionPaths {
-        let paths = SessionPaths::new(self.workspace.clone(), self.state_dir_name.clone());
-        match &self.config_dir {
+    /// and config directory. Fails closed when no state dir name was supplied.
+    pub fn session_paths(&self) -> Result<SessionPaths, LoomError> {
+        let state_dir_name = self.resolved_state_dir_name()?;
+        let paths = SessionPaths::new(self.workspace.clone(), state_dir_name.to_string());
+        Ok(match &self.config_dir {
             Some(dir) => paths.with_config_dir(dir.clone()),
             None => paths,
-        }
+        })
     }
 
     fn effective_config(&self) -> RuntimeConfig {
@@ -378,7 +396,7 @@ impl EmbeddingBuilder {
         ),
         LoomError,
     > {
-        let paths = self.session_paths();
+        let paths = self.session_paths()?;
         let options = self.session_options();
         let mut config = self.effective_config();
         let base = self.base_catalog(&options);
@@ -442,13 +460,14 @@ impl EmbeddingBuilder {
 
     /// Backend factory for the app-server protocol using the builder's
     /// explicit paths, config, session options, hooks, and provider override.
-    pub fn session_factory(&self) -> BackendFactory {
-        let paths = self.session_paths();
+    /// Fails closed when no state dir name was supplied.
+    pub fn session_factory(&self) -> Result<BackendFactory, LoomError> {
+        let paths = self.session_paths()?;
         let config = self.effective_config();
         let options = self.session_options();
         let hooks = self.hooks.clone();
         let provider = self.provider.clone();
-        Arc::new(move |request| {
+        Ok(Arc::new(move |request| {
             app_server_factory(
                 paths.clone(),
                 config.clone(),
@@ -456,7 +475,7 @@ impl EmbeddingBuilder {
                 hooks.clone(),
                 provider.clone(),
             )(request)
-        })
+        }))
     }
 
     fn workspace_info(&self) -> WorkspaceInfo {
@@ -475,8 +494,8 @@ impl EmbeddingBuilder {
     fn build_server_config(
         &self,
         models: loom_app_server::server::ModelListSource,
-    ) -> ServerConfig {
-        let paths = self.session_paths();
+    ) -> Result<ServerConfig, LoomError> {
+        let paths = self.session_paths()?;
         let layout = paths.layout();
         let blob_store = self
             .blob_store
@@ -504,7 +523,7 @@ impl EmbeddingBuilder {
         if let Some(version) = &self.server_version {
             config.server_version = version.clone();
         }
-        config
+        Ok(config)
     }
 
     fn effective_catalog(&self, config: &RuntimeConfig) -> Result<ModelCatalog, LoomError> {
@@ -516,8 +535,10 @@ impl EmbeddingBuilder {
     }
 
     /// Server configuration for the app-server protocol using configured
-    /// stores, model catalog, workspace metadata, and journal directory.
-    pub fn server_config(&self) -> ServerConfig {
+    /// stores, model catalog, workspace metadata, and journal directory. Fails
+    /// closed when no state dir name was supplied; catalog errors yield an
+    /// empty model list (use [`Self::try_server_config`] to surface them).
+    pub fn server_config(&self) -> Result<ServerConfig, LoomError> {
         let config = self.effective_config();
         let base = self
             .model_catalog
@@ -538,7 +559,7 @@ impl EmbeddingBuilder {
         let catalog = self.effective_catalog(&config)?;
         let summaries = model_list_summaries(&catalog);
         let models: loom_app_server::server::ModelListSource = Arc::new(move || summaries.clone());
-        Ok(self.build_server_config(models))
+        self.build_server_config(models)
     }
 
     /// Serves the app-server protocol over any async byte stream using this
@@ -549,7 +570,7 @@ impl EmbeddingBuilder {
         W: AsyncWrite + Unpin + Send + 'static,
     {
         let config = self.try_server_config()?;
-        let factory = self.session_factory();
+        let factory = self.session_factory()?;
         serve(reader, writer, config, factory).await
     }
 }

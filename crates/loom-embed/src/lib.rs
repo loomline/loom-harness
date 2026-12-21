@@ -16,6 +16,7 @@
 //! };
 //! let mut session = EmbeddingBuilder::new("/path/to/workspace")
 //!     .with_config(config)
+//!     .with_state_dir_name(".my-host")
 //!     .with_config_dir("/path/to/config")
 //!     .with_provider(provider)
 //!     .build_session()?;

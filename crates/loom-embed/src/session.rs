@@ -89,7 +89,9 @@ impl EmbeddedSession {
     }
 
     /// Runs one prompt turn and returns its end reason. Events are delivered to
-    /// the caller callback and to any configured session event sink.
+    /// the caller callback and to any configured session event sink. After the
+    /// turn returns, extension session controls are drained and `agent_settled`
+    /// handlers run, followed by another control drain.
     pub async fn run_prompt(
         &mut self,
         text: impl Into<String>,
@@ -105,8 +107,7 @@ impl EmbeddedSession {
         cancel: CancellationToken,
     ) -> Result<AgentEndReason, LoomError> {
         let mut ignore = |_: &AgentEvent| {};
-        self.session
-            .run_turn(AgentInput::text(text), cancel, &mut ignore)
+        self.run_turn_with_settled(AgentInput::text(text), cancel, &mut ignore)
             .await
     }
 
@@ -134,12 +135,13 @@ impl EmbeddedSession {
     where
         F: FnMut(&AgentEvent) + ?Sized,
     {
-        self.session
-            .run_turn(AgentInput::text(text), cancel, on_event)
+        self.run_turn_with_settled(AgentInput::text(text), cancel, on_event)
             .await
     }
 
-    /// Runs a turn with an explicit input and cancellation token.
+    /// Runs a turn with an explicit input and cancellation token. After the
+    /// turn returns, extension session controls are drained and `agent_settled`
+    /// handlers run, followed by another control drain.
     pub async fn run_turn<F>(
         &mut self,
         input: impl Into<AgentInput>,
@@ -149,7 +151,7 @@ impl EmbeddedSession {
     where
         F: FnMut(&AgentEvent) + ?Sized,
     {
-        self.session.run_turn(input, cancel, on_event).await
+        self.run_turn_with_settled(input, cancel, on_event).await
     }
 
     /// Alias for [`Self::run_turn`] naming the cancellation variant explicitly.
@@ -162,6 +164,43 @@ impl EmbeddedSession {
     where
         F: FnMut(&AgentEvent) + ?Sized,
     {
-        self.run_turn(input, cancel, on_event).await
+        self.run_turn_with_settled(input, cancel, on_event).await
+    }
+
+    async fn run_turn_with_settled<F>(
+        &mut self,
+        input: impl Into<AgentInput>,
+        cancel: CancellationToken,
+        on_event: &mut F,
+    ) -> Result<AgentEndReason, LoomError>
+    where
+        F: FnMut(&AgentEvent) + ?Sized,
+    {
+        let result = self.session.run_turn(input, cancel, on_event).await;
+        let (reason, error) = match &result {
+            Ok(reason) => (Some(reason.clone()), None),
+            Err(error) => (Some(AgentEndReason::Error), Some(error.clone())),
+        };
+        self.drive_settled(reason, error).await;
+        result
+    }
+
+    async fn drive_settled(&mut self, reason: Option<AgentEndReason>, error: Option<LoomError>) {
+        if let Err(control) = self.session.process_extension_control_requests().await {
+            tracing::warn!(
+                error = %control,
+                "extension session control request failed before settled dispatch"
+            );
+        }
+        let trigger = self.session.extension_runtime().last_trigger();
+        if let Err(error) = self.session.dispatch_settled(&trigger, reason, error).await {
+            tracing::warn!(error = %error, "extension settled dispatch failed");
+        }
+        if let Err(control) = self.session.process_extension_control_requests().await {
+            tracing::warn!(
+                error = %control,
+                "extension session control request failed after settled dispatch"
+            );
+        }
     }
 }
