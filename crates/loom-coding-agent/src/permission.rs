@@ -1,7 +1,7 @@
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use loom_core::{PermissionDecision, PermissionMode, PermissionPolicy, PermissionRequest};
 use loom_policy::{
@@ -14,6 +14,10 @@ const PLAN_WRITE_DENIED: &str =
 pub const PLAN_MAX_BYTES: usize = 64 * 1024;
 
 pub(crate) use loom_runtime::always_allow_rule;
+
+fn intern_plan_path(path: PathBuf) -> &'static Path {
+    Box::leak(path.into_boxed_path())
+}
 
 fn absolutize(path: &Path) -> PathBuf {
     if path.is_absolute() {
@@ -55,7 +59,11 @@ pub struct PlanModeState {
     active: Arc<AtomicBool>,
     workspace: PathBuf,
     plan_dir: PathBuf,
-    plan_path: PathBuf,
+    // Plan tools, the prompt hook, and the permission overlay hold clones of
+    // this state across session switches; the path is an interned static so
+    // `plan_path() -> &Path` stays address-stable while the session log id
+    // changes. Retargets are user-driven and each leaked path is tiny.
+    plan_path: Arc<Mutex<&'static Path>>,
 }
 
 impl PlanModeState {
@@ -69,8 +77,23 @@ impl PlanModeState {
             active: Arc::new(AtomicBool::new(false)),
             workspace,
             plan_dir,
-            plan_path,
+            plan_path: Arc::new(Mutex::new(intern_plan_path(plan_path))),
         }
+    }
+
+    /// Point this shared plan state at a new session log id and clear the
+    /// active flag, matching a fresh per-session plan state.
+    pub(crate) fn reset_for_session(&self, session_id: &str) {
+        let path = self.plan_dir.join(format!("{session_id}.md"));
+        let mut slot = self
+            .plan_path
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if *slot != path.as_path() {
+            *slot = intern_plan_path(path);
+        }
+        drop(slot);
+        self.set_active(false);
     }
 
     pub fn is_active(&self) -> bool {
@@ -82,7 +105,10 @@ impl PlanModeState {
     }
 
     pub fn plan_path(&self) -> &Path {
-        &self.plan_path
+        *self
+            .plan_path
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
     }
 
     pub fn plan_dir(&self) -> &Path {
@@ -96,11 +122,11 @@ impl PlanModeState {
         if !self.plan_path_is_confined() {
             return None;
         }
-        let metadata = std::fs::symlink_metadata(&self.plan_path).ok()?;
+        let metadata = std::fs::symlink_metadata(self.plan_path()).ok()?;
         if !metadata.is_file() || metadata.len() > PLAN_MAX_BYTES as u64 {
             return None;
         }
-        let file = std::fs::File::open(&self.plan_path).ok()?;
+        let file = std::fs::File::open(self.plan_path()).ok()?;
         let mut bytes = Vec::new();
         file.take(PLAN_MAX_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
@@ -125,8 +151,8 @@ impl PlanModeState {
 
     /// True when the fixed plan file path has no symlinked component.
     pub fn plan_path_is_confined(&self) -> bool {
-        self.plan_path.starts_with(&self.plan_dir)
-            && !path_contains_symlink(&self.workspace, &self.plan_path)
+        self.plan_path().starts_with(&self.plan_dir)
+            && !path_contains_symlink(&self.workspace, self.plan_path())
     }
 
     /// Plan-mode restriction overlay applied on top of a base permission

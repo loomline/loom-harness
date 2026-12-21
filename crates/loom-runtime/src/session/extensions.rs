@@ -23,7 +23,7 @@ use loom_ext::{
 use loom_layout::WorkspaceLayout;
 use loom_packages::PackageValidator;
 use loom_protocol::results::{CommandInfo as ProtocolCommandInfo, CommandKind, ExtensionInfo};
-use loom_resources::{ResourceDiscoveryContext, ResourceSet};
+use loom_resources::{ResourceDiscoveryContext, ResourceError, ResourceSet};
 use loom_session::ExtensionStateSnapshot as SessionExtensionStateSnapshot;
 
 use crate::extension_ui::{ExtensionUiSlot, SessionExtensionUiBroker};
@@ -110,7 +110,29 @@ pub(crate) fn discover_package_layer_for(
     if let Some(validator) = validator {
         options = options.with_validator(validator);
     }
-    discover_package_layer(layout, options)
+    let mut layer = discover_package_layer(layout, options);
+    for diagnostic in layer.diagnostics.drain(..) {
+        layer
+            .resources
+            .errors
+            .push(ResourceError::new(diagnostic.path, diagnostic.message));
+    }
+    layer
+}
+
+pub(crate) fn append_policy_diagnostics(resources: &mut ResourceSet, hooks: &super::RuntimeHooks) {
+    let Some(policy) = hooks.extension_load_policy.as_ref() else {
+        return;
+    };
+    for error in policy.package_diagnostics() {
+        if !resources
+            .errors
+            .iter()
+            .any(|existing| existing.path == error.path && existing.message == error.message)
+        {
+            resources.errors.push(error);
+        }
+    }
 }
 
 fn resource_discovery_context(
@@ -362,7 +384,7 @@ pub(crate) fn load_session_extensions(
         }
         HostSource::ProviderOnly(_) | HostSource::None => unreachable!("handled above"),
     };
-    let merged = merge_session_resources(
+    let mut merged = merge_session_resources(
         inputs.workspace,
         inputs.config,
         inputs.services.config_dir(),
@@ -371,6 +393,7 @@ pub(crate) fn load_session_extensions(
         layer,
         inputs.hooks,
     );
+    append_policy_diagnostics(&mut merged, inputs.hooks);
     Ok(LoadedSessionExtensions {
         host,
         provider,
@@ -959,13 +982,7 @@ impl RuntimeSession {
     /// Switch the session log targeted by this runtime to another persisted
     /// session id after running extension switch mutation checks.
     pub async fn switch_session(&mut self, session_id: &str) -> Result<(), LoomError> {
-        if session_id.trim().is_empty() {
-            return Err(LoomError::new(
-                ErrorKind::InvalidRequest,
-                "session id must not be empty",
-            ));
-        }
-        self.store.load(session_id)?;
+        self.validate_switch_session(session_id)?;
         if let Some(snapshot) = self.extension_runtime.snapshot() {
             loom_ext::check_session_mutation(
                 snapshot.as_ref(),
@@ -975,9 +992,46 @@ impl RuntimeSession {
             )
             .await?;
         }
+        self.apply_switch_session(session_id)
+    }
+
+    /// Synchronous variant of [`Self::switch_session`] for hosts whose
+    /// extension lifecycle callbacks are synchronous. Only the mutation check
+    /// future runs on a blocking executor; extension lifecycle callbacks stay
+    /// outside it so script hosts may use their own blocking entry points.
+    pub fn switch_session_sync(&mut self, session_id: &str) -> Result<(), LoomError> {
+        self.validate_switch_session(session_id)?;
+        if let Some(snapshot) = self.extension_runtime.snapshot() {
+            futures::executor::block_on(loom_ext::check_session_mutation(
+                snapshot.as_ref(),
+                &loom_ext::SessionMutation::Switch {
+                    target_entry_id: session_id.to_string(),
+                },
+            ))?;
+        }
+        self.apply_switch_session(session_id)
+    }
+
+    fn validate_switch_session(&self, session_id: &str) -> Result<(), LoomError> {
+        if session_id.trim().is_empty() {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                "session id must not be empty",
+            ));
+        }
+        self.store.load(session_id)?;
+        Ok(())
+    }
+
+    fn apply_switch_session(&mut self, session_id: &str) -> Result<(), LoomError> {
         let old_id = self.session_id.clone();
         let old_pending = self.pending_steering.clone();
         let old_trigger = self.extension_runtime.last_trigger();
+        let old_groups = self.activated_groups.clone();
+        let old_toolkit = self.toolkit.clone();
+        if let Some(hook) = &self.hook_config.session_switch_hook {
+            hook.before_switch(&old_id, session_id);
+        }
         self.session_id = session_id.to_string();
         *self
             .session_id_shared
@@ -986,17 +1040,43 @@ impl RuntimeSession {
         self.extension_runtime.reset_for_session();
         self.extension_runtime.set_last_trigger("resume");
         self.extension_runtime.clear_ephemeral_ui_descriptors();
+        self.activated_groups.clear();
+        if let Err(error) = self.rebuild_agent() {
+            self.session_id = old_id.clone();
+            *self
+                .session_id_shared
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = old_id.clone();
+            self.pending_steering = old_pending;
+            self.activated_groups = old_groups;
+            self.toolkit = old_toolkit;
+            self.extension_runtime.reset_for_session();
+            self.extension_runtime.set_last_trigger(old_trigger);
+            if let Some(hook) = &self.hook_config.session_switch_hook {
+                hook.on_rollback(&old_id);
+            }
+            let _ = self.rebuild_agent();
+            self.refresh_extension_scope();
+            return Err(error);
+        }
         if let Some(extensions) = &self.extensions {
             extensions.clear_ephemeral();
             if let Err(error) = extensions.session_start(loom_ext::SessionStartReason::Switch) {
-                self.session_id = old_id;
+                self.session_id = old_id.clone();
                 *self
                     .session_id_shared
                     .lock()
-                    .unwrap_or_else(|error| error.into_inner()) = self.session_id.clone();
+                    .unwrap_or_else(|error| error.into_inner()) = old_id.clone();
                 self.pending_steering = old_pending;
+                self.activated_groups = old_groups;
+                self.toolkit = old_toolkit;
                 self.extension_runtime.reset_for_session();
                 self.extension_runtime.set_last_trigger(old_trigger);
+                if let Some(hook) = &self.hook_config.session_switch_hook {
+                    hook.on_rollback(&old_id);
+                }
+                let _ = self.rebuild_agent();
+                self.refresh_extension_scope();
                 return Err(error);
             }
         }

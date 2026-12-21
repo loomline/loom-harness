@@ -51,12 +51,13 @@ pub use compaction::{RuntimeCompactionHandler, latest_relevant_usage};
 pub use extension::{HostExtensionProvider, SessionExtensionProvider};
 use hooks::PlanState;
 pub use hooks::{
-    CommandHandler, CommandHandlerFn, PlanState as SessionPlanState, PromptAssembler,
-    PromptContext, RuntimeHooks, RuntimeHooks as SessionHooks, SimplePlanState,
+    BaseToolsProvider, CommandHandler, CommandHandlerFn, PlanState as SessionPlanState,
+    PromptAssembler, PromptContext, ProviderPolicy, RuntimeHooks, RuntimeHooks as SessionHooks,
+    SimplePlanState, ToolBuildContext,
 };
 pub use seams::{
     BackgroundInputHook, ExtensionLoadPolicy, ModelConfigValidator, RebuildHook, RebuildView,
-    ShutdownHook, ShutdownHookFn,
+    SessionSwitchHook, ShutdownHook, ShutdownHookFn,
 };
 pub use turn::SteerHandle;
 
@@ -393,6 +394,17 @@ impl RuntimeSession {
 
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    /// Shared session id slot updated on session switches and resets, used by
+    /// host brokers that persist entries for the current session.
+    pub fn session_id_shared(&self) -> Arc<Mutex<String>> {
+        Arc::clone(&self.session_id_shared)
+    }
+
+    /// Resolved model inputs (model id, provider name, params, info).
+    pub fn resolved_model(&self) -> &ResolvedModel {
+        &self.resolved
     }
 
     pub fn workspace(&self) -> &Path {

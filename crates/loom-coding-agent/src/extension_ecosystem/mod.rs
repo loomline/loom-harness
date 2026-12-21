@@ -1,3 +1,4 @@
+#![allow(unused_imports)]
 //! Host implementations of extension ecosystem sinks (event bus and cache).
 
 mod bus;

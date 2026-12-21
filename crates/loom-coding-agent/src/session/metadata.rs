@@ -10,29 +10,27 @@ use super::CodingSession;
 
 impl CodingSession {
     pub fn session_name(&self) -> Result<Option<String>, LoomError> {
-        let session = self.load_session()?;
-        Ok(loom_session::session_name(&session))
+        self.host.session().session_name()
     }
 
     pub fn set_session_name(&self, name: &str) -> Result<String, LoomError> {
-        Ok(loom_session::set_session_name(self.store.as_ref(), &self.session_id, name)?.id)
+        self.host.session().set_session_name(name)
     }
 
     pub fn clear_session_name(&self) -> Result<String, LoomError> {
-        Ok(loom_session::clear_session_name(self.store.as_ref(), &self.session_id)?.id)
+        self.host.session().clear_session_name()
     }
 
     pub fn session_labels(&self) -> Result<Vec<String>, LoomError> {
-        let session = self.load_session()?;
-        Ok(loom_session::session_labels(&session))
+        self.host.session().session_labels()
     }
 
     pub fn add_session_label(&self, label: &str) -> Result<String, LoomError> {
-        Ok(loom_session::add_session_label(self.store.as_ref(), &self.session_id, label)?.id)
+        self.host.session().add_session_label(label)
     }
 
     pub fn remove_session_label(&self, label: &str) -> Result<String, LoomError> {
-        Ok(loom_session::remove_session_label(self.store.as_ref(), &self.session_id, label)?.id)
+        self.host.session().remove_session_label(label)
     }
 
     pub fn session_bookmarks(&self) -> Result<Vec<SessionBookmark>, LoomError> {
@@ -46,8 +44,8 @@ impl CodingSession {
         label: Option<&str>,
     ) -> Result<String, LoomError> {
         Ok(loom_session::set_session_bookmark(
-            self.store.as_ref(),
-            &self.session_id,
+            self.host.session().store().as_ref(),
+            self.session_id(),
             entry_id,
             label,
         )?
@@ -55,15 +53,16 @@ impl CodingSession {
     }
 
     pub fn remove_session_bookmark(&self, entry_id: &str) -> Result<String, LoomError> {
-        Ok(
-            loom_session::remove_session_bookmark(self.store.as_ref(), &self.session_id, entry_id)?
-                .id,
-        )
+        Ok(loom_session::remove_session_bookmark(
+            self.host.session().store().as_ref(),
+            self.session_id(),
+            entry_id,
+        )?
+        .id)
     }
 
     pub fn session_metadata(&self, namespace: &str) -> Result<BTreeMap<String, Value>, LoomError> {
-        let session = self.load_session()?;
-        Ok(loom_session::session_metadata(&session, namespace))
+        self.host.session().session_metadata(namespace)
     }
 
     pub fn set_session_metadata(
@@ -72,23 +71,12 @@ impl CodingSession {
         key: &str,
         value: Value,
     ) -> Result<String, LoomError> {
-        Ok(loom_session::set_session_metadata(
-            self.store.as_ref(),
-            &self.session_id,
-            namespace,
-            key,
-            value,
-        )?
-        .id)
+        self.host
+            .session()
+            .set_session_metadata(namespace, key, value)
     }
 
     pub fn remove_session_metadata(&self, namespace: &str, key: &str) -> Result<String, LoomError> {
-        Ok(loom_session::remove_session_metadata(
-            self.store.as_ref(),
-            &self.session_id,
-            namespace,
-            key,
-        )?
-        .id)
+        self.host.session().remove_session_metadata(namespace, key)
     }
 }

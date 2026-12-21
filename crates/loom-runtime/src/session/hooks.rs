@@ -17,8 +17,9 @@ use loom_core::{
 };
 use loom_ext::{ExecutionScope, ExtensionRuntimeHost};
 use loom_resources::{ResourceFilterSet, ResourceSet};
+use loom_subagent::RolloutBudget;
 
-use crate::catalog::EnvKeys;
+use crate::catalog::{EnvKeys, ResolvedModel};
 use crate::config::RuntimeConfig;
 use crate::context_files::ContextFilePolicy;
 use crate::extensions::ResourcePolicyFn;
@@ -29,7 +30,8 @@ use crate::tools::ToolOverlayPolicy;
 
 use super::extension::{HostExtensionProvider, SessionExtensionProvider};
 use super::seams::{
-    BackgroundInputHook, ExtensionLoadPolicy, ModelConfigValidator, RebuildHook, ShutdownHook,
+    BackgroundInputHook, ExtensionLoadPolicy, ModelConfigValidator, RebuildHook, SessionSwitchHook,
+    ShutdownHook,
 };
 
 /// Host-visible inputs to prompt assembly, evaluated on initial build and on
@@ -45,6 +47,23 @@ pub struct PromptContext<'a> {
 
 /// Callback producing host prompt parts from the current session state.
 pub type PromptAssembler = Arc<dyn Fn(&PromptContext<'_>) -> PromptParts + Send + Sync>;
+
+/// Host-visible inputs available while rebuilding base tools.
+pub struct ToolBuildContext<'a> {
+    pub resources: &'a ResourceSet,
+    pub config: &'a RuntimeConfig,
+    pub resolved: &'a ResolvedModel,
+    pub extension_provider: Option<&'a Arc<dyn SessionExtensionProvider>>,
+    pub extension_host: Option<&'a Arc<dyn ExtensionRuntimeHost>>,
+}
+
+/// Callback producing base tools from candidate session state on every
+/// rebuild.
+pub type BaseToolsProvider = Arc<dyn Fn(&ToolBuildContext<'_>) -> Vec<Arc<dyn Tool>> + Send + Sync>;
+
+/// Host eligibility check for a resolved model whose provider is not supplied
+/// by an extension provider.
+pub type ProviderPolicy = Arc<dyn Fn(&ResolvedModel) -> Result<(), LoomError> + Send + Sync>;
 
 /// Host-owned plan mode state consulted by the permission policy and prompt
 /// assembler.
@@ -146,6 +165,10 @@ where
 #[derive(Clone)]
 pub struct RuntimeHooks {
     pub base_tools: Vec<Arc<dyn Tool>>,
+    /// Host callback producing base tools from the current merged session
+    /// resources, evaluated on every agent rebuild (for example to add or
+    /// remove a skill tool when resource discovery changes).
+    pub base_tools_provider: Option<BaseToolsProvider>,
     pub tool_groups: Vec<ToolGroup>,
     pub tool_policy: Arc<dyn ToolOverlayPolicy>,
     pub prompt_parts: PromptParts,
@@ -156,6 +179,8 @@ pub struct RuntimeHooks {
     pub extra_middlewares: Vec<Arc<dyn Middleware>>,
     pub permission_overlay: Option<Arc<dyn PermissionOverlay>>,
     pub permission_broker: Option<Arc<dyn PermissionBroker>>,
+    /// Host policy checked before building a config-configured provider.
+    pub provider_policy: Option<ProviderPolicy>,
     pub default_permission_mode: Option<String>,
     pub plan_state: Option<Arc<dyn PlanState>>,
     pub extension_provider: Option<Arc<dyn SessionExtensionProvider>>,
@@ -194,12 +219,18 @@ pub struct RuntimeHooks {
     pub resource_filters: ResourceFilterSet,
     /// Optional resource policy run last during session resource merging.
     pub resource_policy: Option<ResourcePolicyFn>,
+    /// Host rollout budget charged by compaction and branch-summary
+    /// summarizer calls.
+    pub summarizer_budget: Option<Arc<RolloutBudget>>,
+    /// Host callbacks when the runtime switches or resets the session log id.
+    pub session_switch_hook: Option<Arc<dyn SessionSwitchHook>>,
 }
 
 impl Default for RuntimeHooks {
     fn default() -> Self {
         Self {
             base_tools: Vec::new(),
+            base_tools_provider: None,
             tool_groups: Vec::new(),
             tool_policy: Arc::new(crate::tools::AllowAllToolPolicy),
             prompt_parts: PromptParts::new(),
@@ -210,6 +241,7 @@ impl Default for RuntimeHooks {
             extra_middlewares: Vec::new(),
             permission_overlay: None,
             permission_broker: None,
+            provider_policy: None,
             default_permission_mode: Some(PermissionMode::DEFAULT.to_string()),
             plan_state: None,
             extension_provider: None,
@@ -228,6 +260,8 @@ impl Default for RuntimeHooks {
             package_dirs: Vec::new(),
             resource_filters: ResourceFilterSet::default(),
             resource_policy: None,
+            summarizer_budget: None,
+            session_switch_hook: None,
         }
     }
 }
@@ -244,6 +278,14 @@ impl RuntimeHooks {
 
     pub fn with_tool(mut self, tool: Arc<dyn Tool>) -> Self {
         self.base_tools.push(tool);
+        self
+    }
+
+    pub fn with_base_tools_provider<F>(mut self, provider: F) -> Self
+    where
+        F: Fn(&ToolBuildContext<'_>) -> Vec<Arc<dyn Tool>> + Send + Sync + 'static,
+    {
+        self.base_tools_provider = Some(Arc::new(provider));
         self
     }
 
@@ -307,6 +349,11 @@ impl RuntimeHooks {
 
     pub fn with_permission_broker(mut self, broker: Arc<dyn PermissionBroker>) -> Self {
         self.permission_broker = Some(broker);
+        self
+    }
+
+    pub fn with_provider_policy(mut self, policy: ProviderPolicy) -> Self {
+        self.provider_policy = Some(policy);
         self
     }
 
@@ -448,6 +495,17 @@ impl RuntimeHooks {
 
     pub fn with_resource_policy(mut self, policy: ResourcePolicyFn) -> Self {
         self.resource_policy = Some(policy);
+        self
+    }
+
+    /// Shared rollout budget charged by summarizer calls.
+    pub fn with_summarizer_budget(mut self, budget: Option<Arc<RolloutBudget>>) -> Self {
+        self.summarizer_budget = budget;
+        self
+    }
+
+    pub fn with_session_switch_hook(mut self, hook: Arc<dyn SessionSwitchHook>) -> Self {
+        self.session_switch_hook = Some(hook);
         self
     }
 }

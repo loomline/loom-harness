@@ -12,10 +12,12 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use loom_core::{ErrorKind, LoomError, PermissionMode};
 use loom_packages::Consent;
+use loom_protocol::results::{CommandInfo as ProtocolCommandInfo, CommandKind, ExtensionInfo};
 use loom_runtime::RuntimeSession;
 use loom_runtime::session::CommandHandler;
 
 use crate::builtin_policy::BuiltinDisableSet;
+use crate::builtins::{BUILTIN_GENERATION, MCP_COMMAND_DESCRIPTION, builtin_extension_infos};
 use crate::commands::{
     EXT_DESCRIPTION, INIT_DESCRIPTION, INIT_PROMPT, MODE_DESCRIPTION, PLAN_DESCRIPTION,
 };
@@ -221,6 +223,39 @@ pub(crate) fn coding_command_handlers(
     handlers
 }
 
+fn extensions_report_for_session(session: &RuntimeSession, state: &CodingHostState) -> String {
+    let (generation, extensions) = host_extension_infos(session);
+    let mut lines = vec![format!("generation: {generation}")];
+    if extensions.is_empty() {
+        lines.push("no extensions loaded".to_string());
+    }
+    for extension in &extensions {
+        let mut header = extension.name.clone();
+        if !extension.version.is_empty() {
+            header.push_str(&format!(" {}", extension.version));
+        }
+        if let Some(api_version) = &extension.api_version {
+            header.push_str(&format!(" (api v{api_version})"));
+        }
+        if let Some(source) = &extension.source {
+            header.push_str(&format!(" — {source}"));
+        }
+        lines.push(header);
+        if !extension.capabilities.is_empty() {
+            lines.push(format!(
+                "  capabilities: {}",
+                extension.capabilities.join(", ")
+            ));
+        }
+        for error in &extension.errors {
+            lines.push(format!("  error: {error}"));
+        }
+    }
+    let _ = state;
+    lines.push("Install, update, or remove packages with `loom ext`.".to_string());
+    lines.join("\n")
+}
+
 /// Execute one coding built-in command against a mutable runtime session,
 /// returning `Ok(None)` when `name` is not a coding built-in or is disabled.
 pub(crate) async fn run_host_builtin_command(
@@ -245,6 +280,12 @@ pub(crate) async fn run_host_builtin_command(
                 };
                 format!("permission mode: {}{suffix}", session.permission_mode())
             } else {
+                if !PermissionMode::BUILTIN_MODES.contains(&arg) {
+                    return Err(LoomError::new(
+                        ErrorKind::InvalidRequest,
+                        format!("unknown permission mode: {arg}"),
+                    ));
+                }
                 session.set_permission_mode(PermissionMode::new(arg))?;
                 format!("permission mode set to {arg}")
             }
@@ -278,7 +319,7 @@ pub(crate) async fn run_host_builtin_command(
             if arg.is_empty() {
                 format!(
                     "{}\n{}",
-                    extensions_report(state),
+                    extensions_report_for_session(session, state),
                     ext_commands::repl_usage()
                 )
             } else if arg.eq_ignore_ascii_case("reload") {
@@ -325,4 +366,98 @@ pub(crate) async fn run_host_builtin_command(
         _ => return Ok(None),
     };
     Ok(Some(output))
+}
+
+/// Protocol command listing with coding built-in command kinds and hints,
+/// external extension overrides, and skills/templates in name order.
+pub(crate) fn host_command_infos(
+    session: &RuntimeSession,
+    state: &CodingHostState,
+) -> Vec<ProtocolCommandInfo> {
+    let disabled = state.disabled_builtins();
+    let mut commands: Vec<ProtocolCommandInfo> = Vec::new();
+    if !disabled.is_command("mcp") {
+        commands.push(ProtocolCommandInfo {
+            name: "mcp".to_string(),
+            description: MCP_COMMAND_DESCRIPTION.to_string(),
+            kind: CommandKind::Extension,
+            source: Some(crate::builtins::BUILTIN_SOURCE.to_string()),
+            argument_hint: None,
+        });
+    }
+    commands.extend(crate::commands::coding_command_infos(&disabled));
+    for command in session.extension_commands() {
+        let info = ProtocolCommandInfo {
+            name: command.name,
+            description: command.description,
+            kind: CommandKind::Extension,
+            source: None,
+            argument_hint: None,
+        };
+        if let Some(slot) = commands
+            .iter_mut()
+            .find(|existing| existing.name == info.name)
+        {
+            *slot = info;
+        } else {
+            commands.push(info);
+        }
+    }
+    let resources = session.resources();
+    for skill in &resources.skills {
+        commands.push(ProtocolCommandInfo {
+            name: skill.name.clone(),
+            description: skill.description.clone(),
+            kind: CommandKind::Skill,
+            source: Some(format!("skills/{}", skill.name)),
+            argument_hint: None,
+        });
+    }
+    for template in &resources.templates {
+        commands.push(ProtocolCommandInfo {
+            name: template.name.clone(),
+            description: template.description.clone().unwrap_or_default(),
+            kind: CommandKind::Template,
+            source: None,
+            argument_hint: None,
+        });
+    }
+    commands.sort_by(|left, right| left.name.cmp(&right.name));
+    commands.dedup_by(|later, first| later.name == first.name);
+    commands
+}
+
+/// Built-in extension metadata followed by external extension metadata.
+pub(crate) fn host_extension_infos(session: &RuntimeSession) -> (u64, Vec<ExtensionInfo>) {
+    let mut infos = builtin_extension_infos();
+    let generation = if session.extension_host().is_some() {
+        let (generation, external) = session.extension_infos();
+        infos.extend(external);
+        generation
+    } else {
+        BUILTIN_GENERATION
+    };
+    (generation, infos)
+}
+
+/// Run only an external extension command or the built-in `/mcp` command.
+pub(crate) async fn run_extension_only_command(
+    session: &mut RuntimeSession,
+    state: &CodingHostState,
+    name: &str,
+    args: &str,
+) -> Result<Option<String>, LoomError> {
+    if let Some(provider) = session.extension_provider()
+        && let Some(output) = provider.run_command(name, args).await?
+    {
+        return Ok(Some(output));
+    }
+    if name == "mcp"
+        && !state.disabled_builtins().is_command("mcp")
+        && session.mcp_manager().is_some()
+    {
+        let outcome = session.handle_mcp_command(args).await?;
+        return Ok(Some(outcome.output));
+    }
+    Ok(None)
 }

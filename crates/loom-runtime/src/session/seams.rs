@@ -10,12 +10,13 @@ use std::sync::Arc;
 
 use loom_app_server::WakeInput;
 use loom_core::{
-    AgentInput, HookRegistry, LoomError, Message, Middleware, SystemPrompt, Tool, ToolOrigin,
+    AgentInput, HookRegistry, LoomError, Message, Middleware, ModelProvider, SystemPrompt, Tool,
+    ToolOrigin, Toolkit,
 };
 use loom_ext::{BackgroundWorkSummary, ExtensionRuntimeHost, ExtensionSnapshot};
 use loom_policy::PermissionRule;
 use loom_providers::ModelCatalog;
-use loom_resources::ResourceSet;
+use loom_resources::{ResourceError, ResourceSet};
 
 use crate::catalog::ResolvedModel;
 use crate::config::RuntimeConfig;
@@ -70,6 +71,12 @@ pub trait ExtensionLoadPolicy: Send + Sync {
         Vec::new()
     }
 
+    /// Extra host package diagnostics (for example host-managed package
+    /// materialization failures) surfaced as session resource errors.
+    fn package_diagnostics(&self) -> Vec<ResourceError> {
+        Vec::new()
+    }
+
     /// Fingerprint of extension sources. A changed fingerprint asks the runtime
     /// to validate a preview snapshot before swapping the live host.
     fn source_fingerprint(&self) -> Option<u64> {
@@ -98,10 +105,12 @@ pub struct RebuildView<'a> {
     pub config: &'a RuntimeConfig,
     pub resolved: &'a ResolvedModel,
     pub catalog: &'a ModelCatalog,
+    pub provider: &'a Arc<dyn ModelProvider>,
     pub permission_mode: &'a loom_core::PermissionMode,
     pub permission_rules: &'a [PermissionRule],
     pub resources: &'a ResourceSet,
     pub tools: &'a [Arc<dyn Tool>],
+    pub toolkit: &'a Toolkit,
     pub tool_origins: &'a HashMap<String, ToolOrigin>,
     pub tools_with_origins: &'a [(Arc<dyn Tool>, ToolOrigin)],
     pub hooks: &'a HookRegistry,
@@ -110,6 +119,18 @@ pub struct RebuildView<'a> {
     pub plan_active: bool,
     pub extension_provider: Option<&'a Arc<dyn SessionExtensionProvider>>,
     pub extension_host: Option<&'a Arc<dyn ExtensionRuntimeHost>>,
+}
+
+/// Host callbacks around runtime session identity switches and resets.
+pub trait SessionSwitchHook: Send + Sync {
+    /// Runs after the candidate session id is selected but before the runtime
+    /// rebuilds agent state for it, so hosts can retarget session-scoped state
+    /// and let rebuild hooks observe the new identity.
+    fn before_switch(&self, _from_session_id: &str, _to_session_id: &str) {}
+
+    /// Runs when a switch or reset failed and the runtime restored
+    /// `restored_session_id`.
+    fn on_rollback(&self, _restored_session_id: &str) {}
 }
 
 /// Host callbacks around every runtime agent rebuild.

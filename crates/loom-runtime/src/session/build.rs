@@ -233,6 +233,9 @@ pub(crate) fn select_provider(
     {
         return Ok(provider);
     }
+    if let Some(policy) = &hooks.provider_policy {
+        policy(resolved)?;
+    }
     let keys = services.api_key_store();
     let env = |key: &str| keys.get(key);
     let header_hook = services.header_hook();
@@ -273,7 +276,7 @@ impl RuntimeSession {
                 let summarizer = self.services.summarizer(
                     Arc::clone(&self.provider),
                     &self.resolved,
-                    None,
+                    self.hook_config.summarizer_budget.clone(),
                     None,
                 );
                 let config = self.config.compaction_config(&self.resolved.info);
@@ -362,11 +365,17 @@ impl RuntimeSession {
             .map(McpManager::tools_with_origins)
             .unwrap_or_default();
         external_tools.extend(extension_tools);
-        let overlay = overlay_tools(
-            self.hook_config.base_tools.clone(),
-            external_tools,
-            &tool_policy,
-        );
+        let base_tools = match &self.hook_config.base_tools_provider {
+            Some(provider) => provider(&super::ToolBuildContext {
+                resources: &self.resources,
+                config: &self.config,
+                resolved: &self.resolved,
+                extension_provider: self.extension_provider.as_ref(),
+                extension_host: self.extension_host.as_ref(),
+            }),
+            None => self.hook_config.base_tools.clone(),
+        };
+        let overlay = overlay_tools(base_tools, external_tools, &tool_policy);
         let tool_origins: HashMap<String, ToolOrigin> = overlay.origins.clone();
         let tools = overlay.tools;
 
@@ -400,8 +409,11 @@ impl RuntimeSession {
                 (Arc::clone(tool), origin)
             })
             .collect();
-        let toolkit =
-            crate::tools::toolkit_with_tool_search_with_origins(tools_with_origins.clone(), groups);
+        let toolkit = crate::tools::toolkit_with_tool_search_with_origins_policy(
+            tools_with_origins.clone(),
+            groups,
+            !self.config.is_tool_disabled("tool_search"),
+        );
         for group in &active_groups {
             let _ = toolkit.activate_group(group);
         }
@@ -478,10 +490,12 @@ impl RuntimeSession {
             config: &self.config,
             resolved: &self.resolved,
             catalog: &self.catalog,
+            provider: &self.provider,
             permission_mode: &self.permission_mode,
             permission_rules: &self.permission_rules,
             resources: &self.resources,
             tools: &tools,
+            toolkit: &toolkit,
             tool_origins: &tool_origins,
             tools_with_origins: &tools_with_origins,
             hooks: &merged_hooks,
@@ -515,10 +529,12 @@ impl RuntimeSession {
             config: &self.config,
             resolved: &self.resolved,
             catalog: &self.catalog,
+            provider: &self.provider,
             permission_mode: &self.permission_mode,
             permission_rules: &self.permission_rules,
             resources: &self.resources,
             tools: &self.tools,
+            toolkit: &self.toolkit,
             tool_origins: &self.tool_origins,
             tools_with_origins: &tools_with_origins,
             hooks: &self.hooks,

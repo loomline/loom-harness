@@ -1,107 +1,51 @@
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use loom_app_server::{ChildEventSerializer, WakeInput};
 use loom_artifacts::BlobStore;
 use loom_core::{
-    Agent, AgentEvent, AgentInput, HookRegistry, LoomError, Message, Middleware, ModelProvider,
-    PermissionBroker, PermissionMode, ThinkingConfig, Tool, ToolDefinition, Toolkit,
-    UserInputBroker,
+    Agent, AgentEvent, LoomError, PermissionBroker, PermissionMode, ThinkingConfig, Tool,
+    ToolDefinition, Toolkit, UserInputBroker,
 };
 use loom_policy::PermissionRule;
 use loom_providers::ModelCatalog;
 use loom_resources::ResourceSet;
-use loom_session::{EntryKind, Session, SessionStore, SessionSummary};
-use loom_subagent::{RolloutBudget, SubagentDefinition};
+use loom_session::{Session, SessionStore, SessionSummary};
+use loom_subagent::RolloutBudget;
 
 use crate::approval::{
     ApprovalRequest, ChannelPermissionBroker, ChannelUserInputBroker, UserInputRequest,
 };
-use tokio::sync::Mutex as AsyncMutex;
-
-use crate::builtins::BuiltinSet;
 use crate::config::{self, Config, ResolvedModel};
 use crate::cost::{CostReport, cost_report_for};
-use crate::extension_ui::{ExtensionUiSlot, extension_ui_slot};
-use crate::extensions::extension_only_hooks;
-use crate::extensions::{
-    Extensions, extension_hooks, extension_middlewares, extension_tools, initial_main_scope,
-    load_session_extensions, merged_subagent_definitions, select_provider_lua,
-};
-use crate::mcp::{McpManager, McpServerStatus};
-use crate::permission::{CodingPermissionSnapshot, PlanModeState};
-use crate::prompt_capture::PromptCapture;
-use crate::session_build::{
-    AgentBuild, AssembledTools, UserInputSlot, append_initial_entries, assemble_tools,
-    rebuild_agent, resolve_session_settings, tool_names_from_definitions,
-};
-use crate::subagent::{
-    ADVISORY_WAKE_TURN_LIMIT, SubagentContext, SubagentHost, SubagentNotifications,
-};
-use builtins::construct_builtins;
-use loom_ext::extension_session::ExtensionRuntime;
+use crate::host::CodingHostSession;
+use crate::mcp::McpServerStatus;
+use crate::subagent::SubagentNotifications;
 
 pub use crate::compaction::{ProviderSummarizer, render_transcript};
 pub use crate::prompt::{build_system_prompt, build_system_prompt_sections};
-
-pub use crate::session_build::{SESSIONS_SUBDIR, SteerHandle, config_dir, sessions_dir};
+pub use crate::session_build::{SESSIONS_SUBDIR, config_dir, sessions_dir};
+pub use loom_runtime::session::SteerHandle;
 pub use services::{
     Clock, ExtensionHostOption, SessionEventSink, SessionOptions, SessionServices, SystemClock,
     session_services,
 };
 
-mod builtins;
 mod construct;
-mod control;
 mod lifecycle;
 mod metadata;
 mod runtime;
 pub mod services;
 mod turn;
 
+/// Coding host session wrapper: generic runtime persistence, turns, and
+/// extension lifecycle with coding-agent tools, prompt, permissions, and
+/// subagent/background policy supplied through runtime hooks.
 pub struct CodingSession {
-    workspace: PathBuf,
+    host: CodingHostSession,
+    /// Mirror of the coding config for the `&Config` accessor; refreshed
+    /// after every mutating host call that can rebuild runtime state.
     config: Config,
-    catalog: ModelCatalog,
-    store: Arc<dyn SessionStore>,
-    services: SessionServices,
-    session_id: String,
-    session_id_shared: Arc<Mutex<String>>,
-    resolved: ResolvedModel,
-    provider: Arc<dyn ModelProvider>,
-    provider_override: Option<Arc<dyn ModelProvider>>,
-    tools: Vec<Arc<dyn Tool>>,
-    builtin_tool_names: HashSet<String>,
-    resources: Arc<ResourceSet>,
-    toolkit: Toolkit,
-    agent: Agent,
-    hooks: HookRegistry,
-    middlewares: Vec<Arc<dyn Middleware>>,
-    pending_steering: Arc<Mutex<Vec<AgentInput>>>,
-    permission_mode: PermissionMode,
-    permission_rules: Vec<PermissionRule>,
-    pending_approval_rules: Arc<Mutex<Vec<PermissionRule>>>,
-    permission_broker: Option<Arc<dyn PermissionBroker>>,
-    user_config_path: PathBuf,
-    user_input_slot: UserInputSlot,
-    extension_ui_slot: ExtensionUiSlot,
-    subagent: SubagentHost,
-    notifications: SubagentNotifications,
-    plan: PlanModeState,
-    builtins: BuiltinSet,
-    mcp: Arc<AsyncMutex<McpManager>>,
-    mcp_dirty: Arc<AtomicBool>,
-    extensions: Extensions,
-    extension_generation_reported: u64,
-    package_dirs: Vec<PathBuf>,
-    package_subagents: Vec<SubagentDefinition>,
-    reported_resource_errors: Vec<String>,
-    prompt_capture: PromptCapture,
-    activated_groups: Vec<String>,
-    budget: Option<Arc<RolloutBudget>>,
-    extension_runtime: ExtensionRuntime,
 }
 
 /// Resolves the model for a frontend request with an injectable environment.
@@ -144,8 +88,19 @@ pub fn resolve_explicit_model_with_env(
 }
 
 impl CodingSession {
+    pub(super) fn from_host(host: CodingHostSession) -> Self {
+        let config = host.state().config();
+        Self { host, config }
+    }
+
+    /// Refresh the config accessor mirror from the shared host state after a
+    /// runtime rebuild or extension/model mutation.
+    pub(super) fn sync_config(&mut self) {
+        self.config = self.host.state().config();
+    }
+
     pub fn workspace(&self) -> &Path {
-        &self.workspace
+        self.host.session().workspace()
     }
 
     pub fn config(&self) -> &Config {
@@ -153,77 +108,76 @@ impl CodingSession {
     }
 
     pub(crate) fn package_manager(&self) -> Result<loom_packages::PackageManager, LoomError> {
-        let base = self.services.load_base_resources(self.config.trust_project);
+        let state = self.host.state();
+        let config = state.config();
+        let base = state.services().load_base_resources(config.trust_project);
         crate::packages::build_package_manager_for_workspace_with_base(
-            &self.workspace,
-            &self.config,
-            self.services.config_dir(),
+            self.workspace(),
+            &config,
+            state.services().config_dir(),
             &base,
         )
     }
 
     pub fn session_id(&self) -> &str {
-        &self.session_id
+        self.host.session().session_id()
     }
 
     /// Shared session store backing this session (used by hosts such as the
     /// app-server to persist interactions and read transcripts).
     pub fn store(&self) -> Arc<dyn SessionStore> {
-        self.store.clone()
+        self.host.session().store()
     }
 
     /// Content-addressed blob store rooted at the workspace layout blob directory.
     pub fn blob_store(&self) -> Arc<dyn BlobStore> {
-        self.services.blob_store()
+        self.host.state().services().blob_store()
     }
 
     /// Resolved services backing this session (including injected stores).
     pub fn services(&self) -> &SessionServices {
-        &self.services
+        self.host.state().services()
     }
 
     pub fn model(&self) -> &str {
-        &self.resolved.model
+        self.host.session().model()
     }
 
     pub fn provider_name(&self) -> &str {
-        &self.resolved.provider
+        self.host.session().provider_name()
     }
 
     pub fn info(&self) -> &loom_providers::ModelInfo {
-        &self.resolved.info
+        self.host.session().info()
     }
 
     /// Configured thinking level name, if one was set through config or
     /// [`Self::set_thinking_level`].
     pub fn thinking_level(&self) -> Option<&str> {
-        self.config.thinking.as_deref()
+        self.host.session().thinking_level()
     }
 
     /// Effective thinking configuration sent on model requests.
     pub fn thinking_config(&self) -> Option<&ThinkingConfig> {
-        self.resolved.params.thinking.as_ref()
+        self.host.session().thinking_config()
     }
 
     /// Switch the session's thinking level, validating the level name and
     /// rebuilding the agent with the resolved (clamped) thinking budget.
     pub fn set_thinking_level(&mut self, level: &str) -> Result<(), LoomError> {
-        let trimmed = level.trim();
-        ThinkingConfig::from_level(trimmed)?;
-        self.config.thinking = Some(trimmed.to_string());
-        self.resolved.params.thinking = config::resolved_thinking(&self.config)?;
-        self.rebuild_current_agent();
-        Ok(())
+        let result = self.host.session_mut().set_thinking_level(level);
+        self.sync_config();
+        result
     }
 
     /// Per-model token totals and estimated cost for the current session path.
     pub fn cost_report(&self) -> Result<CostReport, LoomError> {
         let session = self.load_session()?;
-        cost_report_for(&self.catalog, &session)
+        cost_report_for(self.host.session().model_catalog(), &session)
     }
 
     pub fn permission_mode(&self) -> &PermissionMode {
-        &self.permission_mode
+        self.host.session().permission_mode()
     }
 
     pub fn set_permission_mode(&mut self, mode: PermissionMode) -> Result<(), LoomError> {
@@ -233,38 +187,37 @@ impl CodingSession {
                 format!("unknown permission mode: {mode}"),
             ));
         }
-        self.permission_mode = mode;
-        self.rebuild_current_agent();
-        Ok(())
+        let result = self.host.session_mut().set_permission_mode(mode);
+        self.sync_config();
+        result
     }
 
     pub fn set_permission_broker(&mut self, broker: Option<Arc<dyn PermissionBroker>>) {
-        self.permission_broker = broker;
-        self.rebuild_current_agent();
+        if let Err(error) = self.host.session_mut().set_permission_broker(broker) {
+            tracing::warn!(error = %error, "failed to apply permission broker");
+        }
+        self.sync_config();
     }
 
     pub fn permission_rules(&self) -> &[PermissionRule] {
-        &self.permission_rules
+        self.host.session().permission_rules()
     }
 
     pub fn set_user_config_path(&mut self, path: PathBuf) {
-        self.user_config_path = path;
+        self.host.state().set_user_config_path(path);
     }
 
     /// Point MCP config loading at an explicit user config directory and
     /// reload the manager (used by embedded hosts and tests to avoid env vars).
     pub fn set_user_config_dir(&mut self, dir: PathBuf) -> Result<(), LoomError> {
-        {
-            let mut manager = futures::executor::block_on(self.mcp.lock());
-            manager.set_user_config_dir(dir)?;
-        }
-        let _ = self.rebuild_current();
-        Ok(())
+        let path = crate::mcp::user_mcp_config_path(&dir);
+        let result = self.host.session_mut().set_mcp_user_config_path(Some(path));
+        self.sync_config();
+        result.map(|_| ())
     }
 
     pub fn mcp_statuses(&self) -> Vec<McpServerStatus> {
-        let manager = futures::executor::block_on(self.mcp.lock());
-        manager.statuses()
+        self.host.session().mcp_statuses()
     }
 
     /// Handle `/mcp` commands through the merged command registry and rebuild
@@ -278,45 +231,35 @@ impl CodingSession {
     /// Duplicate rules are a no-op; the in-memory rule list is updated only
     /// after the file write succeeds.
     pub fn add_permission_rule(&mut self, rule: PermissionRule) -> Result<(), LoomError> {
-        if self.permission_rules.contains(&rule) {
-            return Ok(());
-        }
-        config::append_permission_rule(&self.user_config_path, &rule)?;
-        self.permission_rules.push(rule);
-        self.rebuild_current_agent();
-        Ok(())
+        let result = self.host.add_permission_rule(rule);
+        self.sync_config();
+        result
     }
 
     /// Drains rules recorded by the app-server's always-allow approval
     /// recorder into the in-memory permission policy, rebuilding the agent
     /// when any new rule was added.
     pub fn apply_pending_approval_rules(&mut self) -> usize {
-        let rules = {
-            let mut pending = self
-                .pending_approval_rules
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            std::mem::take(&mut *pending)
-        };
-        let mut added = 0;
-        for rule in rules {
-            if !self.permission_rules.contains(&rule) {
-                self.permission_rules.push(rule);
-                added += 1;
+        let added = match self.host.apply_pending_approval_rules() {
+            Ok(added) => added,
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "failed to apply pending approval rules"
+                );
+                0
             }
-        }
-        if added > 0 {
-            self.rebuild_current_agent();
-        }
+        };
+        self.sync_config();
         added
     }
 
-    pub(crate) fn user_config_path(&self) -> &Path {
-        &self.user_config_path
+    pub(crate) fn user_config_path(&self) -> PathBuf {
+        self.host.state().user_config_path()
     }
 
-    pub(crate) fn pending_approval_rules(&self) -> Arc<Mutex<Vec<PermissionRule>>> {
-        self.pending_approval_rules.clone()
+    pub(crate) fn pending_approval_rules(&self) -> Arc<std::sync::Mutex<Vec<PermissionRule>>> {
+        self.host.state().pending_approval_rules()
     }
 
     /// Install a channel-backed broker for interactive approval prompts and
@@ -324,17 +267,16 @@ impl CodingSession {
     pub fn install_interactive_broker(
         &mut self,
     ) -> tokio::sync::mpsc::UnboundedReceiver<ApprovalRequest> {
-        let (broker, rx) =
-            ChannelPermissionBroker::new(self.store.clone(), self.session_id_shared.clone());
+        let (broker, rx) = ChannelPermissionBroker::new(
+            self.host.session().store(),
+            self.host.session().session_id_shared(),
+        );
         self.set_permission_broker(Some(Arc::new(broker)));
         rx
     }
 
     pub fn set_user_input_broker(&mut self, broker: Option<Arc<dyn UserInputBroker>>) {
-        *self
-            .user_input_slot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = broker;
+        self.host.session_mut().set_user_input_broker(broker);
     }
 
     /// Install the host broker used by extension custom UI. The extension
@@ -344,10 +286,7 @@ impl CodingSession {
         &mut self,
         broker: Option<Arc<dyn loom_app_server::ExtensionUiBroker>>,
     ) {
-        *self
-            .extension_ui_slot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = broker;
+        self.host.session_mut().set_extension_ui_broker(broker);
     }
 
     /// Install a channel-backed broker for `ask_user` prompts and return the
@@ -355,70 +294,74 @@ impl CodingSession {
     pub fn install_interactive_user_input(
         &mut self,
     ) -> tokio::sync::mpsc::UnboundedReceiver<UserInputRequest> {
-        let (broker, rx) =
-            ChannelUserInputBroker::new(self.store.clone(), self.session_id_shared.clone());
+        let (broker, rx) = ChannelUserInputBroker::new(
+            self.host.session().store(),
+            self.host.session().session_id_shared(),
+        );
         self.set_user_input_broker(Some(Arc::new(broker)));
         rx
     }
 
     pub fn model_infos(&self) -> Vec<loom_providers::ModelInfo> {
-        self.catalog.iter().cloned().collect()
+        self.host.session().model_infos()
     }
 
     /// Current effective model catalog, including config overlays, virtual
     /// models, declared/effective capabilities, and pricing metadata.
     pub fn model_registry(&self) -> &ModelCatalog {
-        &self.catalog
+        self.host.session().model_catalog()
     }
 
     /// Alias for [`Self::model_registry`] for hosts that resolve models by
     /// catalog name.
     pub fn model_catalog(&self) -> &ModelCatalog {
-        &self.catalog
+        self.host.session().model_catalog()
     }
 
     /// Effective metadata for the currently selected model.
     pub fn model_info(&self) -> &loom_providers::ModelInfo {
-        &self.resolved.info
+        self.host.session().model_info()
     }
 
     pub fn model_info_for(&self, model: &str) -> Option<&loom_providers::ModelInfo> {
-        self.catalog.get(model)
+        self.host.session().model_info_for(model)
     }
 
     pub fn set_plan_mode(&mut self, active: bool) {
-        self.plan.set_active(active);
-        self.extension_runtime.set_plan_mode(active);
-        self.sync_extension_runtime_context();
-        let _ = self.rebuild_current();
+        if let Err(error) = self.host.session_mut().set_plan_mode(active) {
+            tracing::warn!(error = %error, "failed to change plan mode");
+        }
+        self.sync_config();
     }
 
     pub fn is_plan_mode(&self) -> bool {
-        self.plan.is_active()
+        self.host.session().is_plan_mode()
     }
 
     pub fn plan_path(&self) -> &Path {
-        self.plan.plan_path()
+        self.host.state().plan_ref().plan_path()
     }
 
     pub fn plan_contents(&self) -> Option<String> {
-        self.plan.plan_contents()
+        self.host.session().plan_contents()
     }
 
     pub fn agent(&self) -> Agent {
-        self.agent.clone()
+        self.host.session().agent()
     }
 
     pub fn tools(&self) -> &[Arc<dyn Tool>] {
-        &self.tools
+        self.host.session().tools()
     }
 
     pub fn resources(&self) -> &ResourceSet {
-        &self.resources
+        self.host.session().resources()
     }
 
     pub fn resource_errors(&self) -> Vec<String> {
-        self.resources
+        self.host
+            .session()
+            .resources()
             .errors
             .iter()
             .map(ToString::to_string)
@@ -426,99 +369,64 @@ impl CodingSession {
     }
 
     pub fn toolkit(&self) -> &Toolkit {
-        &self.toolkit
+        self.host.session().toolkit()
     }
 
     pub fn active_tool_definitions(&self) -> Vec<ToolDefinition> {
-        self.toolkit.active_definitions()
+        self.host.session().active_tool_definitions()
     }
 
     /// Drain extension diagnostics as formatted strings "source: message".
     /// Reports current extension set load errors once per generation, drained
     /// runtime errors, and resource load errors not yet reported.
     pub fn take_extension_errors(&mut self) -> Vec<String> {
-        let mut errors = Vec::new();
-        if let Some(host) = self.extensions.clone() {
-            let generation = host.generation();
-            if generation != self.extension_generation_reported {
-                for error in host.load_errors() {
-                    errors.push(error.to_string());
-                }
-                self.extension_generation_reported = generation;
-            }
-            for error in host.take_runtime_errors() {
-                errors.push(error.to_string());
-            }
-        }
-        for error in &self.resources.errors {
-            let formatted = error.to_string();
-            if !self.reported_resource_errors.contains(&formatted) {
-                self.reported_resource_errors.push(formatted.clone());
-                errors.push(formatted);
-            }
-        }
-        errors
+        self.host.session_mut().take_extension_errors()
     }
 
     pub fn steering_handle(&self) -> SteerHandle {
-        SteerHandle {
-            agent: self.agent.clone(),
-            pending: self.pending_steering.clone(),
-            pending_flag: Some(self.extension_runtime.local_user_pending_flag()),
-        }
+        self.host.session().steering_handle()
     }
 
     pub fn load_session(&self) -> Result<Session, LoomError> {
-        self.store.load(&self.session_id)
+        self.host.session().load_session()
     }
 
-    pub fn project(&self) -> Result<Vec<Message>, LoomError> {
-        self.load_session()?.project()
+    pub fn project(&self) -> Result<Vec<loom_core::Message>, LoomError> {
+        self.host.session().project()
     }
 
     pub fn sessions(&self) -> Result<Vec<SessionSummary>, LoomError> {
-        self.store.list()
+        self.host.session().store().list()
     }
 
     /// Install the callback invoked when a background child notification is
     /// queued as a wake input.
     pub fn set_wake_notifier(&self, notifier: Arc<dyn Fn() + Send + Sync>) {
-        self.extension_runtime.set_waker(Some(notifier.clone()));
-        self.notifications.set_waker(Some(notifier));
+        self.host.set_wake_notifier(notifier);
     }
 
     /// Install the sink that receives every AgentEvent emitted by a child run,
     /// paired with the child session id.
     pub fn set_child_event_sink(&self, sink: Arc<dyn Fn(String, AgentEvent) + Send + Sync>) {
-        self.notifications.set_child_event_sink(sink);
+        self.host.set_child_event_sink(sink);
     }
 
     /// Install the serializer that runs child message persistence plus event
     /// emission under the server's child-event lock.
     pub fn set_child_event_serializer(&self, serializer: Arc<dyn ChildEventSerializer>) {
-        self.notifications.set_child_event_serializer(serializer);
+        self.host.set_child_event_serializer(serializer);
     }
 
     /// Drain queued background-child wake inputs in delivery order.
     pub fn take_wake_inputs(&self) -> Vec<WakeInput> {
-        self.take_all_wake_inputs()
+        self.host.session().take_wake_inputs()
     }
 
     pub fn budget(&self) -> Option<Arc<RolloutBudget>> {
-        self.budget.clone()
+        self.host.state().budget()
     }
 
     pub fn notifications(&self) -> &SubagentNotifications {
-        &self.notifications
-    }
-}
-
-impl Drop for CodingSession {
-    fn drop(&mut self) {
-        // Dropping the session cancels running background children and model
-        // jobs instead of detaching them with no owner.
-        self.extension_runtime.set_shutdown();
-        self.extension_runtime.cancel_all_jobs();
-        self.subagent.shutdown();
+        self.host.state().notifications()
     }
 }

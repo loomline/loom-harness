@@ -198,6 +198,11 @@ impl SessionStore for PinnedSessionStore {
     }
 }
 
+struct ResumeSpec {
+    session_id: String,
+    honor_persisted_model: bool,
+}
+
 /// Prepared runtime session inputs plus the coding host state handle.
 pub struct PreparedCodingHost {
     pub paths: SessionPaths,
@@ -208,6 +213,7 @@ pub struct PreparedCodingHost {
     pub hooks: RuntimeHooks,
     pub state: CodingHostState,
     pub session_id: String,
+    resume: bool,
 }
 
 impl PreparedCodingHost {
@@ -222,7 +228,21 @@ impl PreparedCodingHost {
             hooks,
             state,
             session_id,
+            resume,
         } = self;
+        if resume {
+            let session = RuntimeSession::resume(
+                paths,
+                runtime_config,
+                resolved,
+                session_id,
+                provider,
+                options,
+                hooks,
+            )?;
+            state.bind_runtime_session(&session)?;
+            return Ok(CodingHostSession { session, state });
+        }
         match RuntimeSession::new(paths, runtime_config, resolved, provider, options, hooks) {
             Ok(session) => {
                 if let Err(error) = state.bind_runtime_session(&session) {
@@ -278,6 +298,7 @@ impl CodingHostAssembly {
             self.resolved,
             self.provider,
             self.options,
+            None,
         )
     }
 }
@@ -285,17 +306,64 @@ impl CodingHostAssembly {
 #[allow(clippy::too_many_arguments)]
 fn prepare_coding_host(
     workspace: PathBuf,
-    config: Config,
+    mut config: Config,
     catalog: ModelCatalog,
     mut resolved: ResolvedModel,
     provider: Option<Arc<dyn ModelProvider>>,
     options: CodingHostOptions,
+    resume: Option<ResumeSpec>,
 ) -> Result<PreparedCodingHost, LoomError> {
     let permission_mode = crate::config::resolved_permission_mode(&config)?;
     resolved.params.thinking = crate::config::resolved_thinking(&config)?;
-    crate::config::validate_subagent_config(&config, &catalog, &resolved.provider)?;
     let services = SessionServices::new(workspace.clone(), options.session.clone());
     let config_dir = services.config_dir().to_path_buf();
+    let underlying_store = services.session_store();
+    if let Some(spec) = &resume {
+        let loaded = underlying_store.load(&spec.session_id)?;
+        // A persisted model change is session state and wins over the
+        // configured default, unless an environment override selects the model
+        // or the recorded model cannot be resolved any more.
+        let api_key_store = services.api_key_store();
+        let env_model_override = api_key_store
+            .get("LOOM_MODEL")
+            .is_some_and(|value| !value.trim().is_empty());
+        if spec.honor_persisted_model && !env_model_override {
+            let persisted = loaded
+                .current_path()?
+                .into_iter()
+                .rev()
+                .find_map(|entry| match &entry.kind {
+                    EntryKind::ModelChange { model, provider } => {
+                        Some((model.clone(), provider.clone()))
+                    }
+                    _ => None,
+                });
+            if let Some((model, provider)) = persisted
+                && !model.trim().is_empty()
+            {
+                let mut temp_config = config.clone();
+                temp_config.model = Some(model);
+                if let Some(provider) = provider {
+                    temp_config.provider = Some(provider);
+                }
+                if let Ok(persisted_resolved) =
+                    crate::config::resolve_model_with_env(&temp_config, &catalog, &|key| {
+                        api_key_store.get(key)
+                    })
+                {
+                    resolved = persisted_resolved;
+                    config.model = Some(resolved.model.clone());
+                    // Keep the config provider in sync so later model switches
+                    // resolve from the persisted provider rather than a stale one.
+                    config.provider = Some(resolved.provider.clone());
+                    // Preserve top-level thinking overrides and budget clamping
+                    // when the persisted resolved model replaces the pre-resume one.
+                    resolved.params.thinking = crate::config::resolved_thinking(&config)?;
+                }
+            }
+        }
+    }
+    crate::config::validate_subagent_config(&config, &catalog, &resolved.provider)?;
     let factory = services.extension_host_factory_for(&config);
     let bundled_goal = services.use_bundled_goal_for(&config);
     let base_resources = services.load_base_resources(config.trust_project);
@@ -311,11 +379,18 @@ fn prepare_coding_host(
         .map(|settings| RolloutBudget::new(settings.clone()))
         .transpose()?;
 
-    let underlying_store = services.session_store();
-    let created = underlying_store.create()?;
-    let session_id = created.id.clone();
-    let pinned_store: Arc<dyn SessionStore> =
-        Arc::new(PinnedSessionStore::new(underlying_store, created));
+    let created_new = resume.is_none();
+    let (pinned_store, session_id): (Arc<dyn SessionStore>, String) = match resume {
+        Some(spec) => (underlying_store, spec.session_id),
+        None => {
+            let created = underlying_store.create()?;
+            let session_id = created.id.clone();
+            (
+                Arc::new(PinnedSessionStore::new(underlying_store, created)),
+                session_id,
+            )
+        }
+    };
 
     let built = (|| -> Result<PreparedCodingHost, LoomError> {
         let notifications = SubagentNotifications::new(Arc::clone(&pinned_store));
@@ -397,7 +472,6 @@ fn prepare_coding_host(
             runtime
         };
         let media_capabilities = resolved.info.effective_capabilities().clone();
-        let tool_groups = hooks::coding_tool_groups(&config);
         let pending_approval_rules = Arc::new(Mutex::new(Vec::new()));
         let state = CodingHostState::new(CodingHostStateInit {
             workspace: workspace.clone(),
@@ -422,7 +496,6 @@ fn prepare_coding_host(
             package_diagnostics,
             permission_mode,
             permission_rules,
-            tool_groups,
             media_capabilities,
         });
         let hooks = build_runtime_hooks(
@@ -489,10 +562,11 @@ fn prepare_coding_host(
             hooks,
             state,
             session_id: session_id.clone(),
+            resume: !created_new,
         })
     })();
 
-    if built.is_err() {
+    if built.is_err() && created_new {
         let _ = pinned_store.delete(&session_id);
     }
     built
@@ -616,7 +690,39 @@ impl CodingHostSession {
         options: CodingHostOptions,
         catalog: ModelCatalog,
     ) -> Result<Self, LoomError> {
-        let parts = prepare_coding_host(workspace, config, catalog, resolved, provider, options)?;
+        let parts = prepare_coding_host(
+            workspace, config, catalog, resolved, provider, options, None,
+        )?;
+        parts.start()
+    }
+
+    /// Resume an existing persisted session with resolved model inputs and an
+    /// optional explicit provider override.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resume_with_resolved_and_options(
+        workspace: impl Into<PathBuf>,
+        config: Config,
+        session_id: &str,
+        resolved: ResolvedModel,
+        provider: Option<Arc<dyn ModelProvider>>,
+        honor_persisted_model: bool,
+        options: impl Into<CodingHostOptions>,
+    ) -> Result<Self, LoomError> {
+        let workspace = workspace.into();
+        let options = options.into();
+        let catalog = catalog_for_options(&config, &options.session);
+        let parts = prepare_coding_host(
+            workspace,
+            config,
+            catalog,
+            resolved,
+            provider,
+            options,
+            Some(ResumeSpec {
+                session_id: session_id.to_string(),
+                honor_persisted_model,
+            }),
+        )?;
         parts.start()
     }
 
@@ -686,7 +792,7 @@ impl CodingHostSession {
         if self.session.permission_rules().contains(&rule) {
             return Ok(());
         }
-        crate::config::append_permission_rule(self.state.user_config_path(), &rule)?;
+        crate::config::append_permission_rule(&self.state.user_config_path(), &rule)?;
         self.session.add_permission_rule(rule)?;
         Ok(())
     }
@@ -737,31 +843,60 @@ impl CodingHostSession {
         self.session.run_wake_turn(input, cancel, on_event).await
     }
 
-    /// Run a command through the coding built-in handlers, extension commands,
+    /// Run a command through extension commands, coding built-in handlers,
     /// `/mcp`, skills, and templates. External extension commands win over
     /// same-named coding built-ins.
     pub async fn run_command(&mut self, name: &str, args: &str) -> Result<String, LoomError> {
         self.session.reload_extensions();
-        let extension_override = self
-            .session
-            .extension_commands()
-            .iter()
-            .any(|command| command.name == name);
-        if !extension_override {
-            let disabled = self.state.disabled_builtins();
-            if let Some(output) = commands::run_host_builtin_command(
-                &mut self.session,
-                &self.state,
-                &disabled,
-                name,
-                args,
-            )
-            .await?
-            {
-                return Ok(output);
-            }
+        if let Some(output) =
+            commands::run_extension_only_command(&mut self.session, &self.state, name, args).await?
+        {
+            return Ok(output);
         }
-        self.session.run_command(name, args).await
+        let disabled = self.state.disabled_builtins();
+        if let Some(output) = commands::run_host_builtin_command(
+            &mut self.session,
+            &self.state,
+            &disabled,
+            name,
+            args,
+        )
+        .await?
+        {
+            return Ok(output);
+        }
+        if let Some(skill) = self.session.resources().skill(name) {
+            return Ok(skill.body.clone());
+        }
+        if let Some(template) = self.session.resources().template(name) {
+            return Ok(template.render_args(args));
+        }
+        Err(LoomError::new(
+            loom_core::ErrorKind::NotFound,
+            format!("unknown command: {name}"),
+        ))
+    }
+
+    /// Run only an external extension command or the built-in `/mcp` command,
+    /// returning `Ok(None)` when neither defines `name`.
+    pub async fn run_extension_command(
+        &mut self,
+        name: &str,
+        args: &str,
+    ) -> Result<Option<String>, LoomError> {
+        self.session.reload_extensions();
+        commands::run_extension_only_command(&mut self.session, &self.state, name, args).await
+    }
+
+    /// Protocol command listing for extensions, coding built-ins, skills, and
+    /// templates.
+    pub fn command_infos(&self) -> Vec<loom_protocol::results::CommandInfo> {
+        commands::host_command_infos(&self.session, &self.state)
+    }
+
+    /// Loaded built-in and extension metadata and generation.
+    pub fn extension_infos(&self) -> (u64, Vec<loom_protocol::results::ExtensionInfo>) {
+        commands::host_extension_infos(&self.session)
     }
 
     pub fn workspace(&self) -> &Path {

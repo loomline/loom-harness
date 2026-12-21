@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use loom_core::{
     ErrorKind, HookRegistry, LoomError, ModelEvent, ModelProvider, ModelRequest, ModelStream,
-    PermissionMode, ToolOrigin, Toolkit,
+    PermissionMode, ToolOrigin,
 };
 use loom_ext::ExtensionRuntimeHost;
 use loom_ext::extension_session::ExtensionRuntime;
@@ -21,7 +21,7 @@ use loom_providers::ModelCapabilities;
 use loom_runtime::RuntimeSession;
 use loom_runtime::catalog::ResolvedModel;
 use loom_runtime::config::RuntimeConfig;
-use loom_runtime::session::RebuildView;
+use loom_runtime::session::{RebuildView, SessionSwitchHook};
 use loom_session::SessionStore;
 use loom_subagent::{RolloutBudget, SubagentDefinition};
 
@@ -82,7 +82,6 @@ pub(crate) struct CodingHostStateInit {
     pub(crate) package_diagnostics: Vec<String>,
     pub(crate) permission_mode: PermissionMode,
     pub(crate) permission_rules: Vec<PermissionRule>,
-    pub(crate) tool_groups: Vec<loom_core::ToolGroup>,
     pub(crate) media_capabilities: ModelCapabilities,
 }
 
@@ -96,14 +95,15 @@ struct CodingHostInner {
     provider_override: Option<Arc<dyn ModelProvider>>,
     services: SessionServices,
     store: Arc<dyn SessionStore>,
-    session_id: String,
+    session_id: Mutex<String>,
     plan: PlanModeState,
+    plan_previous_active: Mutex<Option<bool>>,
     budget: Option<Arc<RolloutBudget>>,
     notifications: SubagentNotifications,
     subagent: SubagentHost,
     pending_approval_rules: Arc<Mutex<Vec<PermissionRule>>>,
     user_input_slot: UserInputSlot,
-    user_config_path: PathBuf,
+    user_config_path: Mutex<PathBuf>,
     bundled_goal: bool,
     package_subagents: Mutex<Vec<SubagentDefinition>>,
     package_diagnostics: Mutex<Vec<String>>,
@@ -111,7 +111,6 @@ struct CodingHostInner {
     extension_host: Mutex<Option<Arc<dyn ExtensionRuntimeHost>>>,
     permission_mode: Mutex<PermissionMode>,
     permission_rules: Mutex<Vec<PermissionRule>>,
-    tool_groups: Mutex<Vec<loom_core::ToolGroup>>,
     media_capabilities: Mutex<ModelCapabilities>,
 }
 
@@ -135,14 +134,15 @@ impl CodingHostState {
                 provider_override: init.provider_override,
                 services: init.services,
                 store: init.store,
-                session_id: init.session_id,
+                session_id: Mutex::new(init.session_id),
                 plan: init.plan,
+                plan_previous_active: Mutex::new(None),
                 budget: init.budget,
                 notifications: init.notifications,
                 subagent: init.subagent,
                 pending_approval_rules: init.pending_approval_rules,
                 user_input_slot: init.user_input_slot,
-                user_config_path: init.user_config_path,
+                user_config_path: Mutex::new(init.user_config_path),
                 bundled_goal: init.bundled_goal,
                 package_subagents: Mutex::new(init.package_subagents),
                 package_diagnostics: Mutex::new(init.package_diagnostics),
@@ -150,7 +150,6 @@ impl CodingHostState {
                 extension_host: Mutex::new(None),
                 permission_mode: Mutex::new(init.permission_mode),
                 permission_rules: Mutex::new(init.permission_rules),
-                tool_groups: Mutex::new(init.tool_groups),
                 media_capabilities: Mutex::new(init.media_capabilities),
             }),
         }
@@ -213,7 +212,19 @@ impl CodingHostState {
     }
 
     pub fn session_id(&self) -> String {
-        self.inner.session_id.clone()
+        self.inner
+            .session_id
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn set_session_id(&self, session_id: &str) {
+        *self
+            .inner
+            .session_id
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = session_id.to_string();
     }
 
     pub fn config_dir(&self) -> &Path {
@@ -222,6 +233,10 @@ impl CodingHostState {
 
     pub fn plan(&self) -> PlanModeState {
         self.inner.plan.clone()
+    }
+
+    pub(crate) fn plan_ref(&self) -> &PlanModeState {
+        &self.inner.plan
     }
 
     pub fn budget(&self) -> Option<Arc<RolloutBudget>> {
@@ -244,8 +259,20 @@ impl CodingHostState {
         Arc::clone(&self.inner.user_input_slot)
     }
 
-    pub fn user_config_path(&self) -> &Path {
-        &self.inner.user_config_path
+    pub fn user_config_path(&self) -> PathBuf {
+        self.inner
+            .user_config_path
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    pub fn set_user_config_path(&self, path: PathBuf) {
+        *self
+            .inner
+            .user_config_path
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = path;
     }
 
     pub fn bundled_goal(&self) -> bool {
@@ -311,14 +338,6 @@ impl CodingHostState {
     pub(crate) fn media_capabilities(&self) -> ModelCapabilities {
         self.inner
             .media_capabilities
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
-    }
-
-    pub(crate) fn tool_groups(&self) -> Vec<loom_core::ToolGroup> {
-        self.inner
-            .tool_groups
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
@@ -454,7 +473,7 @@ impl CodingHostState {
             .inner
             .resolved
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = resolved_from_session(session);
+            .unwrap_or_else(|error| error.into_inner()) = session.resolved_model().clone();
         *self
             .inner
             .permission_mode
@@ -465,11 +484,6 @@ impl CodingHostState {
             .permission_rules
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = session.permission_rules().to_vec();
-        *self
-            .inner
-            .tool_groups
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = session.toolkit().groups().to_vec();
         *self
             .inner
             .media_capabilities
@@ -483,7 +497,7 @@ impl CodingHostState {
         session: &RuntimeSession,
     ) -> Result<(), LoomError> {
         let config = self.config();
-        let resolved = self.resolved();
+        let resolved = session.resolved_model().clone();
         let extension_provider = session.extension_provider();
         let extension_hooks = extension_provider
             .as_ref()
@@ -544,8 +558,7 @@ impl CodingHostState {
             .map(|provider| provider.middlewares())
             .unwrap_or_default();
         let extension_set = view.extension_host.cloned();
-        let toolkit =
-            Toolkit::new_with_origins(view.tools_with_origins.to_vec(), self.tool_groups());
+        let toolkit = view.toolkit.clone();
         let builtin_tool_names = builtin_tool_names_from_pairs(
             view.tools_with_origins
                 .iter()
@@ -555,12 +568,12 @@ impl CodingHostState {
             workspace: self.inner.workspace.clone(),
             services: Some(self.inner.services.clone()),
             store: Arc::clone(&self.inner.store),
-            provider: self.provider_or_deferred(),
+            provider: Arc::clone(view.provider),
             provider_name: view.resolved.provider.clone(),
             model: view.resolved.model.clone(),
             params: view.resolved.params.clone(),
             config,
-            session_id: self.inner.session_id.clone(),
+            session_id: self.session_id(),
             permission_snapshot: CodingPermissionSnapshot::new(
                 view.permission_mode.clone(),
                 view.permission_rules.to_vec(),
@@ -606,6 +619,11 @@ impl CodingHostState {
             .unwrap_or_else(|error| error.into_inner()) = view.resolved.clone();
         *self
             .inner
+            .provider
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(Arc::clone(view.provider));
+        *self
+            .inner
             .permission_mode
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = view.permission_mode.clone();
@@ -643,18 +661,6 @@ fn builtin_tool_names_from_pairs(
         names.insert(BUILTIN_ORIGINS_TRACKED.to_string());
     }
     names
-}
-
-pub(crate) fn resolved_from_session(session: &RuntimeSession) -> ResolvedModel {
-    let mut params = session.config().params.clone();
-    params.thinking = session.thinking_config().cloned();
-    ResolvedModel {
-        model: session.model().to_string(),
-        provider: session.provider_name().to_string(),
-        base_url: session.config().base_url.clone(),
-        params,
-        info: session.model_info().clone(),
-    }
 }
 
 /// Convert runtime config fields back onto a coding config base while keeping
@@ -765,4 +771,50 @@ pub(crate) fn disabled_runtime_names(disabled: &BuiltinDisableSet) -> (Vec<Strin
         }
     }
     (tools, middlewares)
+}
+
+/// Retargets coding host state when the runtime switches or resets the session
+/// log identity.
+pub(crate) struct CodingSessionSwitchHook {
+    state: CodingHostState,
+}
+
+impl CodingSessionSwitchHook {
+    pub(crate) fn new(state: CodingHostState) -> Self {
+        Self { state }
+    }
+}
+
+impl SessionSwitchHook for CodingSessionSwitchHook {
+    fn before_switch(&self, _from_session_id: &str, to_session_id: &str) {
+        let previous_active = self.state.plan_ref().is_active();
+        *self
+            .state
+            .inner
+            .plan_previous_active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(previous_active);
+        self.state.plan_ref().reset_for_session(to_session_id);
+        self.state.set_session_id(to_session_id);
+        self.state
+            .notifications()
+            .set_owner(to_session_id.to_string());
+    }
+
+    fn on_rollback(&self, restored_session_id: &str) {
+        let previous_active = self
+            .state
+            .inner
+            .plan_previous_active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+            .unwrap_or(false);
+        self.state.plan_ref().reset_for_session(restored_session_id);
+        self.state.plan_ref().set_active(previous_active);
+        self.state.set_session_id(restored_session_id);
+        self.state
+            .notifications()
+            .set_owner(restored_session_id.to_string());
+    }
 }

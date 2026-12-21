@@ -189,6 +189,9 @@ impl RuntimeSession {
         let old_id = self.session_id.clone();
         let old_groups = self.activated_groups.clone();
         let old_toolkit = self.toolkit.clone();
+        if let Some(hook) = &self.hook_config.session_switch_hook {
+            hook.before_switch(&old_id, &new_id);
+        }
         self.session_id = new_id.clone();
         *self
             .session_id_shared
@@ -245,6 +248,9 @@ impl RuntimeSession {
             .session_id_shared
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = old_id.to_string();
+        if let Some(hook) = &self.hook_config.session_switch_hook {
+            hook.on_rollback(old_id);
+        }
         self.activated_groups = old_groups;
         self.toolkit = old_toolkit;
         self.refresh_extension_scope();

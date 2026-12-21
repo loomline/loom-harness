@@ -18,7 +18,7 @@ use loom_ext::BackgroundWorkSummary;
 use loom_providers::ModelCatalog;
 use loom_resources::{ResourceSet, SkillTool};
 use loom_runtime::session::{
-    BackgroundInputHook, ModelConfigValidator, PromptContext, ShutdownHook,
+    BackgroundInputHook, ModelConfigValidator, PromptContext, ShutdownHook, ToolBuildContext,
 };
 use loom_runtime::{
     EnvKeys, MiddlewareLayer, MiddlewareSlot, PromptParts, RuntimeConfig, RuntimeHooks,
@@ -42,7 +42,7 @@ use super::commands::coding_command_handlers;
 use super::extension_policy::CodingExtensionLoadPolicy;
 use super::plan::CodingPlanState;
 use super::rebuild::CodingRebuildHook;
-use super::state::{CodingHostState, UserInputSlot};
+use super::state::{CodingHostState, CodingSessionSwitchHook, UserInputSlot};
 
 struct CodingHostToolPolicy {
     disabled: BuiltinDisableSet,
@@ -214,11 +214,39 @@ impl ModelConfigValidator for CodingSubagentValidator {
     }
 }
 
+fn delegate_description_for(
+    state: &CodingHostState,
+    config: &Config,
+    context: &ToolBuildContext<'_>,
+) -> Option<String> {
+    let mut candidate = state.subagent().snapshot()?;
+    candidate.config = super::state::coding_config_from_runtime(config, context.config);
+    candidate.provider_name = context.resolved.provider.clone();
+    candidate.model = context.resolved.model.clone();
+    candidate.params = context.resolved.params.clone();
+    candidate.model_info = Some(context.resolved.info.clone());
+    candidate.resources = Arc::new(context.resources.clone());
+    candidate.extension_definitions = state.merged_extension_definitions(context.extension_host);
+    let catalog = match &candidate.services {
+        Some(services) => services.build_model_catalog(&candidate.config),
+        None => crate::config::build_catalog(&candidate.config),
+    };
+    crate::config::build_subagent_registry(
+        &candidate.config,
+        &catalog,
+        &candidate.provider_name,
+        &candidate.extension_definitions,
+    )
+    .ok()
+    .map(|registry| crate::tools::delegate_description(&registry))
+}
+
 fn base_tools(
     state: &CodingHostState,
     config: &Config,
     base_resources: &ResourceSet,
     user_input_slot: &UserInputSlot,
+    delegate_description: Option<String>,
 ) -> Vec<Arc<dyn Tool>> {
     let disabled = config.disabled_builtins();
     let plan: PlanModeState = state.plan();
@@ -237,7 +265,11 @@ fn base_tools(
     }
     let subagent = state.subagent().clone();
     if !disabled.is_tool("delegate") {
-        tools.push(Arc::new(DelegateTool::new(subagent.clone())));
+        let mut delegate = DelegateTool::new(subagent.clone());
+        if let Some(description) = delegate_description {
+            delegate = delegate.with_description(description);
+        }
+        tools.push(Arc::new(delegate));
     }
     if !disabled.is_tool("send_message") {
         tools.push(Arc::new(SendMessageTool::new(subagent.clone())));
@@ -279,7 +311,6 @@ pub(crate) fn build_runtime_hooks(
     let disabled = config.disabled_builtins();
     let plan = state.plan();
     let user_input_slot = state.user_input_slot();
-    let tools = base_tools(state, config, base_resources, &user_input_slot);
     let groups = coding_tool_groups(config);
 
     let prompt_plan = plan.clone();
@@ -288,7 +319,26 @@ pub(crate) fn build_runtime_hooks(
     let workspace = state.workspace().to_path_buf();
 
     let mut hooks = RuntimeHooks::new();
-    hooks.base_tools = tools;
+    let policy_state = state.clone();
+    hooks.provider_policy = Some(Arc::new(move |resolved: &crate::config::ResolvedModel| {
+        policy_state
+            .config()
+            .disabled_builtins()
+            .ensure_provider_enabled(&resolved.provider)
+    }));
+    let provider_state = state.clone();
+    let provider_config = config.clone();
+    let provider_slot = user_input_slot.clone();
+    hooks.base_tools_provider = Some(Arc::new(move |context: &ToolBuildContext<'_>| {
+        let description = delegate_description_for(&provider_state, &provider_config, context);
+        base_tools(
+            &provider_state,
+            &provider_config,
+            context.resources,
+            &provider_slot,
+            description,
+        )
+    }));
     hooks.tool_groups = groups;
     hooks.tool_policy = Arc::new(CodingHostToolPolicy {
         disabled: disabled.clone(),
@@ -349,6 +399,8 @@ pub(crate) fn build_runtime_hooks(
     }));
     hooks.model_config_validator = Some(Arc::new(CodingSubagentValidator::new()));
     hooks.extension_load_policy = Some(Arc::new(CodingExtensionLoadPolicy::new(state.clone())));
+    hooks.summarizer_budget = state.budget();
+    hooks.session_switch_hook = Some(Arc::new(CodingSessionSwitchHook::new(state.clone())));
     hooks
         .rebuild_hooks
         .push(Arc::new(CodingRebuildHook::new(state.clone())));

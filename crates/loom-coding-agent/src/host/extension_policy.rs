@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use loom_core::LoomError;
 use loom_ext::{ExtensionRuntimeHost, ExtensionSnapshot};
-use loom_resources::ResourceSet;
+use loom_resources::{ResourceError, ResourceSet};
 
 use crate::config;
 use crate::packages;
@@ -69,6 +69,21 @@ impl ExtensionLoadPolicy for CodingExtensionLoadPolicy {
             .dirs
             .into_iter()
             .filter(|dir| *dir == target)
+            .collect()
+    }
+
+    fn package_diagnostics(&self) -> Vec<ResourceError> {
+        let base = self.base_resources();
+        let layer = self.package_layer(&base);
+        let target = packages::bundled_goal_package_dir(self.state.config_dir());
+        layer
+            .resources
+            .errors
+            .into_iter()
+            .filter(|error| {
+                error.message.contains("loom-goal")
+                    || target.as_ref().is_some_and(|target| error.path == *target)
+            })
             .collect()
     }
 

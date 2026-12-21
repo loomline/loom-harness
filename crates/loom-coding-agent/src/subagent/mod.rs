@@ -21,7 +21,7 @@ use loom_subagent::{
     RolloutBudget, SubagentDefinition, SubagentRegistry, SubagentRuntime, TaskSpawner,
 };
 
-use crate::config::{self, Config, ResolvedModel, build_catalog, build_subagent_registry};
+use crate::config::{Config, ResolvedModel, build_catalog, build_subagent_registry};
 use crate::context_files::ContextPromptHook;
 use crate::permission::CodingPermissionSnapshot;
 use crate::session_build::SteerHandle;
@@ -134,7 +134,6 @@ pub(crate) struct HostInner {
     pub(crate) contexts: StdMutex<HostContexts>,
     pub(crate) registry: StdMutex<SubagentRegistry>,
     pub(crate) steers: StdMutex<HashMap<String, SteerHandle>>,
-    extension_source_fingerprint: StdMutex<Option<u64>>,
     pub(crate) background: background_tracker::BackgroundTracker,
     nested_runtime: StdMutex<Option<ExtensionRuntime>>,
     nested_agents: StdMutex<HashMap<String, NestedAgentSlot>>,
@@ -210,32 +209,6 @@ impl SubagentHost {
     pub fn new(context: SubagentContext) -> Result<Self, LoomError> {
         let limits = context.config.subagent.resolved();
         let registry = registry_for_context(&context)?;
-        let config_dir = context
-            .services
-            .as_ref()
-            .map(|services| services.config_dir().to_path_buf())
-            .unwrap_or_else(|| crate::session_build::config_dir(&context.workspace));
-        let base_resources = match &context.services {
-            Some(services) => services.load_base_resources(context.config.trust_project),
-            None => {
-                let layout =
-                    config::workspace_layout_with_config_dir(&context.workspace, &config_dir);
-                loom_resources::load_resources(&layout, context.config.trust_project)
-            }
-        };
-        let include_bundled_goal = match &context.services {
-            Some(services) => services.use_bundled_goal_for(&context.config),
-            None => context.config.extensions_host_enabled(),
-        };
-        let extension_source_fingerprint = Some(
-            crate::session_build::extension_source_fingerprint_with_base(
-                &context.workspace,
-                &context.config,
-                &config_dir,
-                &base_resources,
-                include_bundled_goal,
-            ),
-        );
         let max_background_children = context.config.subagent.resolved_max_background_children();
         let runtime = match &context.budget {
             Some(budget) => SubagentRuntime::with_spawner_and_budget(
@@ -256,7 +229,6 @@ impl SubagentHost {
                 }),
                 registry: StdMutex::new(registry),
                 steers: StdMutex::new(HashMap::new()),
-                extension_source_fingerprint: StdMutex::new(extension_source_fingerprint),
                 background: background_tracker::BackgroundTracker::default(),
                 nested_runtime: StdMutex::new(None),
                 nested_agents: StdMutex::new(HashMap::new()),
@@ -529,22 +501,6 @@ impl SubagentHost {
         *registry_guard = registry;
         contexts_guard.root = context;
         Ok(())
-    }
-
-    pub(crate) fn extension_sources_match(&self, fingerprint: u64) -> bool {
-        self.inner
-            .extension_source_fingerprint
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .is_some_and(|recorded| recorded == fingerprint)
-    }
-
-    pub(crate) fn record_extension_sources(&self, fingerprint: u64) {
-        *self
-            .inner
-            .extension_source_fingerprint
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(fingerprint);
     }
 
     /// Cancel all running background children and refuse future background

@@ -17,7 +17,6 @@ pub use models::{
     resolve_model_with_env, resolved_thinking, resource_filters, try_build_catalog,
     try_build_catalog_with_base,
 };
-pub(crate) use models::{apply_selection_hooks_async, apply_selection_hooks_sync};
 mod keymap;
 mod mouse;
 mod notifications;

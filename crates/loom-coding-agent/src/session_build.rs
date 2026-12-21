@@ -1,31 +1,15 @@
-use std::collections::{HashMap, HashSet};
+#[cfg(test)]
+use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use loom_artifacts::{BlobStore, OutputBudgetConfig, OutputBudgetMiddleware};
-use loom_core::{
-    Agent, AgentInput, HookRegistry, LoomError, Middleware, ModelProvider, PermissionBroker,
-    PermissionMode, RetryMiddleware, SystemPrompt, Tool, ToolDefinition, ToolGroup, ToolOrigin,
-    Toolkit, UserInputBroker,
-};
-use loom_policy::{PermissionRule, PolicyEngine};
+use loom_core::{Agent, AgentInput, LoomError, ToolDefinition, ToolGroup};
 use loom_resources::ResourceSet;
-use loom_runtime::{MiddlewareSlot, MiddlewareStack, ToolOverlayPolicy, overlay_tools};
-use loom_session::{EntryKind, SessionStore, record_prompt_snapshot};
-use loom_subagent::RolloutBudget;
+#[cfg(test)]
+use loom_runtime::ToolOverlayPolicy;
 
-use crate::budget::BudgetMiddleware;
-use crate::config::{self, Config, ResolvedModel};
-use crate::extensions::ExtensionToolSet;
-use crate::media::MediaMiddleware;
-use crate::permission::{CodingPermissionPolicy, PlanModeState};
-use crate::prompt::system_prompt_for_with_trust_and_config_dir;
-use crate::prompt_capture::{
-    ModelRequestCaptureMiddleware, PromptCapture, SystemPromptCaptureMiddleware,
-};
-use crate::tools;
+use crate::config::{self, Config};
 
 pub const SESSIONS_SUBDIR: &str = ".loom/sessions";
 
@@ -68,8 +52,6 @@ fn collect_extension_files(dir: &Path, files: &mut Vec<PathBuf>) {
 /// user and trusted workspace script directories plus the active package
 /// directories. Used to decide whether a reload must be previewed before the
 /// live extension host is mutated.
-/// Fingerprint variant using base resources from an injected resource loader
-/// so package discovery validates capabilities identically to session load.
 pub(crate) fn extension_source_fingerprint_with_base(
     workspace: &Path,
     config: &Config,
@@ -129,7 +111,7 @@ pub fn config_dir(workspace: &Path) -> PathBuf {
 pub struct SteerHandle {
     pub(crate) agent: Agent,
     pub(crate) pending: Arc<Mutex<Vec<AgentInput>>>,
-    pub(crate) pending_flag: Option<Arc<AtomicBool>>,
+    pub(crate) pending_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl SteerHandle {
@@ -142,12 +124,10 @@ impl SteerHandle {
             .unwrap_or_else(|e| e.into_inner())
             .push(input);
         if let Some(flag) = &self.pending_flag {
-            flag.store(true, Ordering::SeqCst);
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     }
 }
-
-pub(crate) type UserInputSlot = Arc<Mutex<Option<Arc<dyn UserInputBroker>>>>;
 
 pub(crate) fn builtin_groups(settings: &config::ToolsSettings) -> Vec<ToolGroup> {
     let active = |name: &str| match &settings.active_groups {
@@ -186,7 +166,14 @@ pub(crate) fn resolve_session_settings(
     config: &Config,
     workspace: &Path,
     services: &crate::session::SessionServices,
-) -> Result<(Vec<PermissionRule>, PathBuf, UserInputSlot), LoomError> {
+) -> Result<
+    (
+        Vec<loom_policy::PermissionRule>,
+        PathBuf,
+        loom_runtime::UserInputSlot,
+    ),
+    LoomError,
+> {
     let _ = workspace;
     let permission_rules = config::permission_rules(config)?;
     config::validate_tool_groups(config)?;
@@ -202,18 +189,20 @@ pub(crate) fn resolve_session_settings(
 
 /// Final session tools with the provenance each registration carries and the
 /// names still owned by the built-in layer.
+#[cfg(test)]
 pub(crate) struct AssembledTools {
-    pub(crate) tools: Vec<Arc<dyn Tool>>,
-    pub(crate) tool_origins: HashMap<String, ToolOrigin>,
+    pub(crate) tools: Vec<Arc<dyn loom_core::Tool>>,
     pub(crate) builtin_tool_names: HashSet<String>,
 }
 
+#[cfg(test)]
 struct CodingToolPolicy<'a> {
     disabled: &'a crate::builtin_policy::BuiltinDisableSet,
 }
 
+#[cfg(test)]
 impl ToolOverlayPolicy for CodingToolPolicy<'_> {
-    fn allow_external(&self, name: &str, origin: &ToolOrigin) -> bool {
+    fn allow_external(&self, name: &str, origin: &loom_core::ToolOrigin) -> bool {
         let _ = origin;
         crate::builtin_policy::allows_external_registration(
             crate::builtin_policy::BuiltinKind::Tool,
@@ -230,29 +219,26 @@ impl ToolOverlayPolicy for CodingToolPolicy<'_> {
 /// built-in layer. Extension and MCP registrations are never reported as
 /// built-in, including when they replace a stock tool name. Origins follow the
 /// winning registration for every tool name.
+#[cfg(test)]
 pub(crate) fn assemble_tools(
     workspace: &Path,
-    extension_tools: ExtensionToolSet,
+    extension_tools: crate::extensions::ExtensionToolSet,
     config: &Config,
 ) -> AssembledTools {
     let disabled = config.disabled_builtins();
-    let base = tools::base_builtin_tools_with_image_limit(
+    let base = crate::tools::base_builtin_tools_with_image_limit(
         workspace.to_path_buf(),
         config.media.resolved_read_max_image_bytes(),
     );
-    // Built-in extension and external tools arrive in merged order; overlay
-    // them onto the base list so a later same-named registration replaces a
-    // replaceable base tool in place and new tools append deterministically.
-    let ExtensionToolSet {
+    let crate::extensions::ExtensionToolSet {
         tools: extension_tools,
         non_builtin_names,
     } = extension_tools;
     let policy = CodingToolPolicy {
         disabled: &disabled,
     };
-    let overlay = overlay_tools(base, extension_tools, &policy);
+    let overlay = loom_runtime::overlay_tools(base, extension_tools, &policy);
     let mut tools = overlay.tools;
-    let tool_origins = overlay.origins;
     let mut builtin_tool_names: HashSet<String> = tools
         .iter()
         .map(|tool| tool.name().to_string())
@@ -269,13 +255,12 @@ pub(crate) fn assemble_tools(
             .into_iter()
             .map(|tool| {
                 let timeout = config.tools.resolve_timeout(tool.name());
-                Arc::new(tools::TimeoutTool::new(tool, timeout)) as Arc<dyn Tool>
+                Arc::new(crate::tools::TimeoutTool::new(tool, timeout)) as Arc<dyn loom_core::Tool>
             })
             .collect();
     }
     AssembledTools {
         tools,
-        tool_origins,
         builtin_tool_names,
     }
 }
@@ -285,211 +270,4 @@ pub(crate) fn tool_names_from_definitions(definitions: &[ToolDefinition]) -> Vec
         .iter()
         .map(|definition| definition.name.clone())
         .collect()
-}
-
-pub(crate) struct AgentBuild<'a> {
-    pub(crate) workspace: &'a Path,
-    pub(crate) provider: &'a Arc<dyn ModelProvider>,
-    pub(crate) resolved: &'a ResolvedModel,
-    pub(crate) tools: &'a [Arc<dyn Tool>],
-    /// Host-stamped provenance for each tool by name; unlisted names default to
-    /// `Builtin`.
-    pub(crate) tool_origins: &'a HashMap<String, ToolOrigin>,
-    /// Extra deferred tool groups (for example one `mcp:<server>` group per
-    /// connected MCP server) appended after the builtin groups.
-    pub(crate) extra_groups: &'a [ToolGroup],
-    pub(crate) resources: &'a Arc<ResourceSet>,
-    pub(crate) hooks: HookRegistry,
-    /// Built-in middlewares registered by the built-in extension layer
-    /// (currently compaction), applied after media/retry and before the
-    /// output-budget middleware.
-    pub(crate) builtin_middlewares: &'a [Arc<dyn Middleware>],
-    /// External extension middlewares in registration order, appended
-    /// innermost after the built-in media/retry/compaction/budget chain.
-    pub(crate) extension_middlewares: &'a [Arc<dyn Middleware>],
-    pub(crate) config: &'a Config,
-    pub(crate) permission_mode: &'a PermissionMode,
-    pub(crate) permission_rules: &'a [PermissionRule],
-    pub(crate) permission_broker: Option<&'a Arc<dyn PermissionBroker>>,
-    pub(crate) plan: &'a PlanModeState,
-    pub(crate) prompt_capture: &'a PromptCapture,
-    /// Tool group names dynamically activated for this session (for example
-    /// via `tool_search`) that must be re-applied on every rebuild.
-    pub(crate) activated_groups: &'a [String],
-    pub(crate) budget: Option<&'a Arc<RolloutBudget>>,
-    pub(crate) blob_store: &'a Arc<dyn BlobStore>,
-    pub(crate) config_dir: &'a Path,
-}
-
-pub(crate) fn rebuild_agent(
-    build: AgentBuild<'_>,
-) -> (Agent, Toolkit, SystemPrompt, Vec<Arc<dyn Middleware>>) {
-    let disabled = build.config.disabled_builtins();
-    let mut groups = builtin_groups(&build.config.tools);
-    for group in &mut groups {
-        group.tools.retain(|name| {
-            // A disabled builtin drops out of its group only when no
-            // extension/package replaced it; replacements keep the grouped
-            // tool active and model-callable.
-            let replaced = build
-                .tool_origins
-                .get(name.as_str())
-                .is_some_and(|origin| origin != &ToolOrigin::Builtin);
-            replaced || !disabled.is_tool(name.as_str())
-        });
-    }
-    groups.retain(|group| !group.tools.is_empty());
-    groups.extend(build.extra_groups.iter().cloned());
-    let tools_with_origins = build
-        .tools
-        .iter()
-        .map(|tool| {
-            let origin = build
-                .tool_origins
-                .get(tool.name())
-                .cloned()
-                .unwrap_or(ToolOrigin::Builtin);
-            (tool.clone(), origin)
-        })
-        .collect();
-    let toolkit = tools::toolkit_with_tool_search_with_origins_policy(
-        tools_with_origins,
-        groups,
-        !disabled.is_tool("tool_search"),
-    );
-    for group in build.activated_groups {
-        let _ = toolkit.activate_group(group);
-    }
-    let definitions = toolkit.active_definitions();
-    let system_prompt = system_prompt_for_with_trust_and_config_dir(
-        build.workspace,
-        &definitions,
-        build.resources,
-        build.plan,
-        build.config.trust_project,
-        build.config_dir,
-    );
-    let middlewares = runtime_middlewares(&build, build.blob_store);
-    let agent = build_agent(&build, toolkit.clone(), system_prompt.clone(), &middlewares);
-    (agent, toolkit, system_prompt, middlewares)
-}
-
-/// Runtime middleware shared by parent and child agents. Prompt-capture
-/// middlewares are parent-only and stay outside this list.
-pub(crate) fn runtime_middlewares(
-    build: &AgentBuild<'_>,
-    blob_store: &Arc<dyn BlobStore>,
-) -> Vec<Arc<dyn Middleware>> {
-    // Middleware order is outermost-first: media resolution/capability gating
-    // runs before retry so those errors are never retried, retry wraps
-    // compaction so a compacted-and-retried call stays inside the retry budget,
-    // and compaction sits closest to the provider.
-    let disabled = build.config.disabled_builtins();
-    let mut stack = MiddlewareStack::new();
-    stack.push(
-        MiddlewareSlot::Media,
-        "media",
-        Arc::new(MediaMiddleware::new(
-            blob_store.clone(),
-            build.resolved.info.effective_capabilities().clone(),
-        )),
-    );
-    stack.push(
-        MiddlewareSlot::Retry,
-        "retry",
-        Arc::new(RetryMiddleware::new(build.config.retry.resolved())),
-    );
-    for middleware in build.builtin_middlewares {
-        stack.push(
-            MiddlewareSlot::Compaction,
-            "compaction",
-            Arc::clone(middleware),
-        );
-    }
-    // Budget sits inside retry and after compaction: compaction replaces the
-    // request messages before the request-only reminder is appended, and
-    // budget errors are marked non-retryable.
-    if let Some(budget) = build.budget {
-        stack.push(
-            MiddlewareSlot::Budget,
-            "budget",
-            Arc::new(BudgetMiddleware::new(Arc::clone(budget))),
-        );
-    }
-    if let Some(max_output_chars) = build.config.output_budget_chars
-        && max_output_chars > 0
-    {
-        stack.push(
-            MiddlewareSlot::OutputBudget,
-            "output_budget",
-            Arc::new(OutputBudgetMiddleware::new(
-                OutputBudgetConfig::new(max_output_chars),
-                Some(blob_store.clone()),
-            )),
-        );
-    }
-    for middleware in build.extension_middlewares {
-        stack.push(
-            MiddlewareSlot::Extension,
-            "extension",
-            Arc::clone(middleware),
-        );
-    }
-    stack.into_middlewares(&|name| disabled.is_middleware(name))
-}
-
-fn build_agent(
-    build: &AgentBuild<'_>,
-    toolkit: Toolkit,
-    system_prompt: SystemPrompt,
-    middlewares: &[Arc<dyn Middleware>],
-) -> Agent {
-    let policy = Arc::new(CodingPermissionPolicy::new(
-        PolicyEngine::with_rules(
-            build.permission_mode.clone(),
-            build.permission_rules.to_vec(),
-        ),
-        build.plan.clone(),
-    ));
-    let mut builder = Agent::builder(build.provider.clone(), build.resolved.model.clone())
-        .toolkit(toolkit)
-        .hooks(build.hooks.clone())
-        .params(build.resolved.params.clone())
-        .system_prompt(system_prompt)
-        .permission_mode(build.permission_mode.clone())
-        .permission_policy(policy)
-        .middleware(Arc::new(SystemPromptCaptureMiddleware::new(
-            build.prompt_capture.clone(),
-        )));
-    for middleware in middlewares {
-        builder = builder.middleware(Arc::clone(middleware));
-    }
-    if let Some(broker) = build.permission_broker {
-        builder = builder.permission_broker(Arc::clone(broker));
-    }
-    builder = builder.middleware(Arc::new(ModelRequestCaptureMiddleware::new(
-        build.prompt_capture.clone(),
-    )));
-    if let Some(max_turns) = build.config.max_turns {
-        builder = builder.max_turns(max_turns);
-    }
-    builder.build()
-}
-
-pub(crate) fn append_initial_entries(
-    store: &dyn SessionStore,
-    session_id: &str,
-    resolved: &ResolvedModel,
-    prompt: &SystemPrompt,
-    tools: &[String],
-) -> Result<(), LoomError> {
-    store.append(
-        session_id,
-        EntryKind::ModelChange {
-            model: resolved.model.clone(),
-            provider: Some(resolved.provider.clone()),
-        },
-    )?;
-    record_prompt_snapshot(store, session_id, &prompt.render(), &prompt.sections, tools)?;
-    Ok(())
 }

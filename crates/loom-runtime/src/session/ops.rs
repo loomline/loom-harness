@@ -320,7 +320,7 @@ impl RuntimeSession {
         let summarizer = self.services.summarizer(
             Arc::clone(&self.provider),
             &self.resolved,
-            None,
+            self.hook_config.summarizer_budget.clone(),
             Some(cancel.clone()),
         );
         let options = CompactionOptions {
@@ -380,7 +380,7 @@ impl RuntimeSession {
         let summarizer = self.services.summarizer(
             Arc::clone(&self.provider),
             &self.resolved,
-            None,
+            self.hook_config.summarizer_budget.clone(),
             Some(cancel),
         );
         let compaction = self.config.compaction_config(&self.resolved.info);
@@ -423,7 +423,7 @@ impl RuntimeSession {
         let summarizer = self.services.summarizer(
             Arc::clone(&self.provider),
             &self.resolved,
-            None,
+            self.hook_config.summarizer_budget.clone(),
             Some(cancel),
         );
         let compaction = self.config.compaction_config(&self.resolved.info);

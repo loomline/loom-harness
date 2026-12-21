@@ -11,8 +11,10 @@ pub mod config;
 pub mod context_files;
 pub mod cost;
 pub mod ext_commands;
+#[allow(dead_code)]
 mod extension_ecosystem;
 mod extension_host;
+#[allow(dead_code)]
 mod extension_ui;
 pub mod extensions;
 pub mod frontend;
@@ -22,6 +24,7 @@ pub mod media;
 pub mod packages;
 pub mod permission;
 pub mod prompt;
+#[allow(dead_code)]
 mod prompt_capture;
 pub mod session;
 mod session_build;

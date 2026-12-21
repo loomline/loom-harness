@@ -16,8 +16,8 @@ use crate::extensions::{PackageLayer, SessionExtensions};
 use super::RuntimeSession;
 use super::build::select_provider;
 use super::extensions::{
-    discover_package_layer_for, extra_package_dirs, host_capabilities, merge_session_resources,
-    model_catalog_json,
+    append_policy_diagnostics, discover_package_layer_for, extra_package_dirs, host_capabilities,
+    merge_session_resources, model_catalog_json,
 };
 
 pub(crate) struct SessionReloadInputs {
@@ -110,7 +110,8 @@ impl RuntimeSession {
         } else {
             false
         };
-        let merged = self.merge_session_resources(inputs.base, inputs.layer);
+        let mut merged = self.merge_session_resources(inputs.base, inputs.layer);
+        append_policy_diagnostics(&mut merged, &self.hook_config);
         if !reloaded && merged == *self.resources {
             return Ok(false);
         }

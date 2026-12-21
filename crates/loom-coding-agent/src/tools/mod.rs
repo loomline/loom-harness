@@ -25,6 +25,7 @@ pub mod write;
 pub use ask_user::AskUserTool;
 pub use bash::BashTool;
 pub use delegate::DelegateTool;
+pub(crate) use delegate::delegate_description;
 pub use edit::EditTool;
 pub use file_lock::with_file_mutation_lock;
 pub use glob_tool::GlobTool;

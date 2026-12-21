@@ -24,7 +24,7 @@ struct DelegateArgs {
     run_in_background: Option<bool>,
 }
 
-fn delegate_description(registry: &SubagentRegistry) -> String {
+pub(crate) fn delegate_description(registry: &SubagentRegistry) -> String {
     let definitions = registry
         .iter()
         .map(|definition| {
@@ -70,6 +70,13 @@ impl DelegateTool {
             parent_session_id: None,
             description,
         }
+    }
+
+    /// Override the cached definition listing when the caller has already
+    /// computed it from the candidate definitions registry for a rebuild.
+    pub fn with_description(mut self, description: String) -> Self {
+        self.description = description;
+        self
     }
 
     /// Record the session id that owns this tool so nested delegations link to
