@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, Read, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -50,6 +50,7 @@ struct ConnectionInner {
     state: Mutex<ConnState>,
     next_id: AtomicU64,
     threads: Mutex<Vec<JoinHandle<()>>>,
+    input_closed: Option<Arc<AtomicBool>>,
 }
 
 enum PendingLookup {
@@ -93,6 +94,7 @@ impl RpcConnection {
         writer: Box<dyn Write + Send>,
         label: impl Into<String>,
         max_message_bytes: usize,
+        input_closed: Option<Arc<AtomicBool>>,
     ) -> Result<Self, LoomError> {
         let max_message_bytes = if max_message_bytes == 0 {
             DEFAULT_MAX_MESSAGE_BYTES
@@ -112,6 +114,7 @@ impl RpcConnection {
             }),
             next_id: AtomicU64::new(1),
             threads: Mutex::new(Vec::new()),
+            input_closed,
         });
         let writer_inner = Arc::clone(&inner);
         let writer_handle = thread::Builder::new()
@@ -264,6 +267,11 @@ fn writer_loop(
             }
             WriterMsg::Close => break,
         }
+    }
+    // Report closure only after the writer (the child's stdin) is dropped.
+    drop(writer);
+    if let Some(flag) = &inner.input_closed {
+        flag.store(true, Ordering::SeqCst);
     }
 }
 

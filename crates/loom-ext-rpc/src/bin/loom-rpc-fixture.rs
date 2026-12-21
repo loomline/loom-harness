@@ -5,7 +5,7 @@
 //! `init-mode` (`normal`, `fail`, `exit`, `hang`, `malformed`, `wrong-id`,
 //! `invalid-result`, `unknown-event`, `hooks`, `invalid-tool`), `tool-mode`
 //! (`normal`, `malformed`, `wrong-id`, `hang`, `exit`), `--ignore-shutdown`,
-//! and `--pid-file`.
+//! `--stdin-stall-ms`, `--shutdown-delay-ms`, and `--pid-file`.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -22,6 +22,8 @@ struct FixtureConfig {
     init_mode: String,
     tool_mode: String,
     ignore_shutdown: bool,
+    stdin_stall_ms: u64,
+    shutdown_delay_ms: u64,
     pid_file: Option<PathBuf>,
 }
 
@@ -48,11 +50,20 @@ fn env_flag(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn env_u64(name: &str) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0)
+}
+
 fn parse_config() -> FixtureConfig {
     let mut config = FixtureConfig {
         init_mode: env_or("LOOM_RPC_FIXTURE_INIT_MODE", "normal"),
         tool_mode: env_or("LOOM_RPC_FIXTURE_TOOL_MODE", "normal"),
         ignore_shutdown: env_flag("LOOM_RPC_FIXTURE_IGNORE_SHUTDOWN"),
+        stdin_stall_ms: env_u64("LOOM_RPC_FIXTURE_STDIN_STALL_MS"),
+        shutdown_delay_ms: env_u64("LOOM_RPC_FIXTURE_SHUTDOWN_DELAY_MS"),
         pid_file: std::env::var("LOOM_RPC_FIXTURE_PID_FILE")
             .ok()
             .map(PathBuf::from),
@@ -71,6 +82,16 @@ fn parse_config() -> FixtureConfig {
                 }
             }
             "--ignore-shutdown" => config.ignore_shutdown = true,
+            "--stdin-stall-ms" => {
+                if let Some(value) = args.next() {
+                    config.stdin_stall_ms = value.parse().unwrap_or(0);
+                }
+            }
+            "--shutdown-delay-ms" => {
+                if let Some(value) = args.next() {
+                    config.shutdown_delay_ms = value.parse().unwrap_or(0);
+                }
+            }
             "--pid-file" => {
                 if let Some(value) = args.next() {
                     config.pid_file = Some(PathBuf::from(value));
@@ -81,6 +102,10 @@ fn parse_config() -> FixtureConfig {
                     config.init_mode = value.to_string();
                 } else if let Some(value) = other.strip_prefix("--tool-mode=") {
                     config.tool_mode = value.to_string();
+                } else if let Some(value) = other.strip_prefix("--stdin-stall-ms=") {
+                    config.stdin_stall_ms = value.parse().unwrap_or(0);
+                } else if let Some(value) = other.strip_prefix("--shutdown-delay-ms=") {
+                    config.shutdown_delay_ms = value.parse().unwrap_or(0);
                 } else if let Some(value) = other.strip_prefix("--pid-file=") {
                     config.pid_file = Some(PathBuf::from(value));
                 }
@@ -194,6 +219,9 @@ fn main() {
     if config.init_mode == "exit" {
         std::process::exit(3);
     }
+    if config.stdin_stall_ms > 0 {
+        thread::sleep(Duration::from_millis(config.stdin_stall_ms));
+    }
     let out = Arc::new(Mutex::new(std::io::stdout()));
     let shared = Arc::new(Shared {
         out: Arc::clone(&out),
@@ -231,6 +259,9 @@ fn main() {
         loop {
             thread::sleep(Duration::from_secs(1));
         }
+    }
+    if config.shutdown_delay_ms > 0 {
+        thread::sleep(Duration::from_millis(config.shutdown_delay_ms));
     }
 }
 

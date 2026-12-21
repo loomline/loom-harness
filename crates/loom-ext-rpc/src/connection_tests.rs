@@ -157,6 +157,7 @@ fn duplex(max_message_bytes: usize) -> (RpcConnection, Peer) {
         }),
         "fixture",
         max_message_bytes,
+        None,
     )
     .unwrap();
     (connection, peer)

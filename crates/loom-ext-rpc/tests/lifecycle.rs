@@ -7,7 +7,8 @@ use futures::executor::block_on;
 use loom_core::{CancellationToken, ErrorKind, ErrorPhase, ToolContext};
 use loom_ext::ExtensionHost;
 use loom_ext_rpc::{
-    RpcLimits, RpcProcess, RpcProcessConfig, load_rpc_generation, register_rpc_extension,
+    DEFAULT_SHUTDOWN_GRACE, RpcLimits, RpcProcess, RpcProcessConfig, load_rpc_generation,
+    register_rpc_extension,
 };
 use serde_json::json;
 
@@ -84,7 +85,7 @@ fn drop_kills_child_that_ignores_shutdown_after_grace_and_reaps() {
     drop(extension);
     let elapsed = started.elapsed();
     assert!(
-        elapsed >= Duration::from_millis(150),
+        elapsed >= DEFAULT_SHUTDOWN_GRACE.saturating_sub(Duration::from_millis(50)),
         "shutdown grace was not honored: {elapsed:?}"
     );
     assert!(
@@ -109,6 +110,62 @@ fn drop_closes_stdin_and_leaves_no_child_behind() {
     assert_eq!(process.exit_code(), Some(0));
     assert!(!process_alive(pid));
     drop(process);
+}
+
+#[test]
+fn shutdown_grace_starts_after_stdin_is_closed() {
+    // The child stalls 500 ms before reading stdin and then takes 1200 ms to
+    // exit after EOF. A frame larger than the pipe buffer keeps the writer
+    // thread blocked until the child drains it, so stdin closes only after the
+    // stall. The 1500 ms grace covers the exit delay from that point, but not
+    // from the moment shutdown was requested.
+    let grace = Duration::from_millis(1500);
+    let limits = RpcLimits {
+        shutdown_grace: grace,
+        ..RpcLimits::default()
+    };
+    let process = RpcProcess::spawn(
+        fixture_config(&["--stdin-stall-ms", "500", "--shutdown-delay-ms", "1200"]),
+        limits,
+    )
+    .unwrap();
+    let pid = process.pid();
+    process
+        .notify(
+            "event",
+            json!({
+                "kind": "session_start",
+                "event": {"type": "session_start"},
+                "padding": "x".repeat(256 * 1024),
+            }),
+        )
+        .unwrap();
+    // Give the writer thread time to block on the unread frame.
+    thread::sleep(Duration::from_millis(50));
+    process.shutdown();
+    assert!(process.has_exited());
+    assert_eq!(process.exit_code(), Some(0));
+    assert!(!process_alive(pid));
+}
+
+#[test]
+fn default_shutdown_grace_waits_for_slow_child_exit() {
+    let process = RpcProcess::spawn(
+        fixture_config(&["--shutdown-delay-ms", "400"]),
+        RpcLimits::default(),
+    )
+    .unwrap();
+    let pid = process.pid();
+    let started = Instant::now();
+    process.shutdown();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(350),
+        "child exit delay was not honored: {elapsed:?}"
+    );
+    assert!(process.has_exited());
+    assert_eq!(process.exit_code(), Some(0));
+    assert!(!process_alive(pid));
 }
 
 #[test]

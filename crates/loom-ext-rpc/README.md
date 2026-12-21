@@ -60,7 +60,7 @@ Entry points:
 - `RpcProcess::spawn(config, limits)` is the lower-level transport handle for
   custom hosts (`request`, `notify`, `shutdown`, `pid`, `exit_status`).
   `RpcLimits` sets `max_message_bytes` (default 1 MiB) and `shutdown_grace`
-  (default 200 ms).
+  (default 1 s, measured after stdin is closed).
 
 All adapter callbacks check `ExtensionContext::ensure_current`; callbacks from
 a replaced generation fail with `stale extension generation`.
@@ -135,6 +135,8 @@ flags or `LOOM_RPC_FIXTURE_*` environment variables):
 - `--init-mode normal|fail|exit|hang|malformed|wrong-id|invalid-result`
 - `--tool-mode normal|malformed|wrong-id|hang|exit`
 - `--ignore-shutdown`: ignores stdin EOF so shutdown grace and kill are tested
+- `--stdin-stall-ms N`: sleeps N ms before reading stdin
+- `--shutdown-delay-ms N`: sleeps N ms after stdin EOF before exiting
 - `--pid-file PATH`: writes the child pid before handling input
 
 Integration tests under `tests/` drive this binary through

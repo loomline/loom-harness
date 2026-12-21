@@ -18,7 +18,7 @@ use crate::connection::{ProgressGuard, RpcConnection};
 use crate::protocol::DEFAULT_MAX_MESSAGE_BYTES;
 
 /// Default time to wait for a child to exit after stdin closes before kill.
-pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_millis(200);
+pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_millis(1000);
 
 /// Launch configuration for one RPC extension process.
 ///
@@ -98,6 +98,7 @@ struct ProcessShared {
     connection: RpcConnection,
     limits: RpcLimits,
     shutdown_requested: AtomicBool,
+    input_closed: Arc<AtomicBool>,
     exit: Mutex<Option<RpcExit>>,
 }
 
@@ -170,11 +171,13 @@ impl RpcProcess {
             )
         })?;
         let label = config.command.clone();
+        let input_closed = Arc::new(AtomicBool::new(false));
         let connection = match RpcConnection::new(
             Box::new(stdout),
             Box::new(stdin),
             label.clone(),
             limits.max_message_bytes,
+            Some(Arc::clone(&input_closed)),
         ) {
             Ok(connection) => connection,
             Err(error) => {
@@ -189,6 +192,7 @@ impl RpcProcess {
             connection,
             limits,
             shutdown_requested: AtomicBool::new(false),
+            input_closed,
             exit: Mutex::new(None),
         });
         let stderr_label = label.clone();
@@ -406,11 +410,22 @@ impl Drop for ProcessInner {
 }
 
 fn supervisor_loop(shared: Arc<ProcessShared>, mut child: Child) {
+    let mut shutdown_started: Option<Instant> = None;
     let mut deadline: Option<Instant> = None;
     loop {
         let shutting_down = shared.shutdown_requested.load(Ordering::SeqCst);
         if shutting_down && deadline.is_none() {
-            deadline = Some(Instant::now() + shared.limits.shutdown_grace);
+            let started = *shutdown_started.get_or_insert_with(Instant::now);
+            if shared.input_closed.load(Ordering::SeqCst) {
+                // The grace period starts only once stdin is actually closed;
+                // starting it when shutdown is requested lets a queued or
+                // blocked writer burn the grace before the child sees EOF.
+                deadline = Some(Instant::now() + shared.limits.shutdown_grace);
+            } else if started.elapsed() >= shared.limits.shutdown_grace {
+                // The writer never released stdin; kill rather than wait past
+                // the grace period indefinitely.
+                deadline = Some(Instant::now());
+            }
         }
         match child.try_wait() {
             Ok(Some(status)) => {
