@@ -5,12 +5,14 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use loom_app_server::{
     ApprovalRecorder, BackendFactory, BackendRequest, ChildEventSerializer, ExtensionUiBroker,
-    PlanState, SessionBackend, SteerSink, WakeInput,
+    PlanState, RememberedApproval, SessionBackend, SteerSink, WakeInput,
 };
 use loom_core::{
-    AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, LoomError, ModelProvider,
-    PermissionBroker, PermissionMode, UserInputBroker,
+    AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, InteractionKind,
+    LoomError, ModelProvider, PendingInteraction, PermissionBroker, PermissionMode,
+    PermissionRequest, UserInputBroker,
 };
+use loom_policy::PermissionRule;
 use loom_protocol::results::{CommandInfo, ExtensionInfo, ModelSummary};
 use loom_protocol::{
     ContextUsage, ExtensionStateSnapshot, SessionInfo, SessionPlanState, SessionUsageSummary,
@@ -126,6 +128,52 @@ pub fn model_list_summaries(catalog: &ModelCatalog) -> Vec<ModelSummary> {
         .collect()
 }
 
+/// Default runtime approval recorder for protocol `approved_always`
+/// resolutions. It builds an annotation-scoped allow rule matcher that the
+/// app-server keeps for the session connection; hosts that persist approvals
+/// across processes inject a different recorder through
+/// [`RuntimeSessionBackend::with_approval_recorder`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RuntimeApprovalRecorder;
+
+impl RuntimeApprovalRecorder {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+struct PermissionRuleApproval {
+    rule: PermissionRule,
+}
+
+impl RememberedApproval for PermissionRuleApproval {
+    fn matches(&self, request: &PermissionRequest) -> bool {
+        self.rule.matches(request)
+    }
+}
+
+impl ApprovalRecorder for RuntimeApprovalRecorder {
+    fn remember_tool_approval(
+        &self,
+        interaction: &PendingInteraction,
+    ) -> Result<Arc<dyn RememberedApproval>, LoomError> {
+        let InteractionKind::ToolApproval {
+            tool_name,
+            arguments,
+            annotations,
+            ..
+        } = &interaction.kind
+        else {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                "only tool approvals can be remembered",
+            ));
+        };
+        let rule = crate::permission::always_allow_rule(tool_name, arguments, annotations);
+        Ok(Arc::new(PermissionRuleApproval { rule }))
+    }
+}
+
 /// Adapts a [`RuntimeSession`] to the app-server [`SessionBackend`] contract.
 pub struct RuntimeSessionBackend {
     session: RuntimeSession,
@@ -136,7 +184,7 @@ impl RuntimeSessionBackend {
     pub fn new(session: RuntimeSession) -> Self {
         Self {
             session,
-            approval_recorder: None,
+            approval_recorder: Some(Arc::new(RuntimeApprovalRecorder::new())),
         }
     }
 
@@ -176,7 +224,9 @@ impl SessionBackend for RuntimeSessionBackend {
         let _ = self.session.set_permission_broker(broker);
     }
 
-    fn set_user_input_broker(&mut self, _broker: Option<Arc<dyn UserInputBroker>>) {}
+    fn set_user_input_broker(&mut self, broker: Option<Arc<dyn UserInputBroker>>) {
+        self.session.set_user_input_broker(broker);
+    }
 
     fn set_extension_ui_broker(&mut self, broker: Option<Arc<dyn ExtensionUiBroker>>) {
         self.session.set_extension_ui_broker(broker);
@@ -186,9 +236,13 @@ impl SessionBackend for RuntimeSessionBackend {
         self.session.set_wake_notifier(notifier);
     }
 
-    fn set_child_event_sink(&mut self, _sink: Arc<dyn Fn(String, AgentEvent) + Send + Sync>) {}
+    fn set_child_event_sink(&mut self, sink: Arc<dyn Fn(String, AgentEvent) + Send + Sync>) {
+        self.session.set_child_event_sink(sink);
+    }
 
-    fn set_child_event_serializer(&mut self, _serializer: Arc<dyn ChildEventSerializer>) {}
+    fn set_child_event_serializer(&mut self, serializer: Arc<dyn ChildEventSerializer>) {
+        self.session.set_child_event_serializer(serializer);
+    }
 
     fn take_wake_inputs(&mut self) -> Vec<WakeInput> {
         self.session.take_wake_inputs()
