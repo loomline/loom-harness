@@ -205,6 +205,66 @@ async fn factory_resolves_requested_model_resumes_and_maps_missing_session() {
 }
 
 #[tokio::test]
+async fn backend_run_wake_turn_delegates_to_session_wake_semantics() {
+    let env = TestEnv::new();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Message(Message::assistant_text("first"))],
+        vec![ModelEvent::Message(Message::assistant_text("wake reply"))],
+    ]));
+    let session = env.start(
+        config_for("embed-model"),
+        "embed-model",
+        Some(provider.clone()),
+        RuntimeHooks::default(),
+    );
+    let mut backend = RuntimeSessionBackend::new(session);
+    let mut events = Vec::new();
+    let reason = backend
+        .run_turn(
+            loom_core::AgentInput::text("start"),
+            CancellationToken::new(),
+            &mut |event| events.push(event.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reason, loom_core::AgentEndReason::Completed);
+
+    events.clear();
+    let reason = backend
+        .run_wake_turn(
+            loom_core::AgentInput::text("wake input"),
+            CancellationToken::new(),
+            &mut |event| events.push(event.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reason, loom_core::AgentEndReason::Completed);
+    assert!(matches!(events.first(), Some(AgentEvent::AgentStart)));
+    assert!(matches!(events.last(), Some(AgentEvent::AgentEnd { .. })));
+
+    let entries = backend.session().load_session().unwrap().entries;
+    let plain_user_messages: Vec<String> = entries
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            loom_session::EntryKind::Message { message }
+                if message.role == loom_core::Role::User =>
+            {
+                message.content.iter().find_map(|block| match block {
+                    loom_core::ContentBlock::Text { text } => Some(text.clone()),
+                    _ => None,
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(plain_user_messages, vec!["start".to_string()]);
+    assert_eq!(
+        backend.session().extension_runtime().last_trigger(),
+        "background"
+    );
+}
+
+#[tokio::test]
 async fn backend_wrapper_exposes_session_and_model_summaries() {
     let env = TestEnv::new();
     let provider: Arc<dyn ModelProvider> = Arc::new(EchoProvider);

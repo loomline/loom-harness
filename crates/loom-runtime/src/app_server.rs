@@ -339,6 +339,18 @@ impl SessionBackend for RuntimeSessionBackend {
         self.session.run_turn(input, cancel, &mut forward).await
     }
 
+    async fn run_wake_turn(
+        &mut self,
+        input: AgentInput,
+        cancel: CancellationToken,
+        on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+    ) -> Result<AgentEndReason, LoomError> {
+        let mut forward = |event: &AgentEvent| on_event(event);
+        self.session
+            .run_wake_turn(input, cancel, &mut forward)
+            .await
+    }
+
     fn reload_extensions(&mut self) -> bool {
         self.session.reload_extensions()
     }
@@ -471,6 +483,48 @@ pub fn app_server_factory_with_default_model(
     provider_override: Option<Arc<dyn ModelProvider>>,
     default_model: &'static str,
 ) -> BackendFactory {
+    build_app_server_factory(
+        paths,
+        config,
+        options,
+        hooks,
+        provider_override,
+        default_model,
+        None,
+    )
+}
+
+/// Backend factory variant that installs a host-supplied approval recorder on
+/// every created backend, for hosts that persist remembered approvals across
+/// sessions or processes instead of using [`RuntimeApprovalRecorder`].
+pub fn app_server_factory_with_approval_recorder(
+    paths: SessionPaths,
+    config: RuntimeConfig,
+    options: SessionOptions,
+    hooks: RuntimeHooks,
+    provider_override: Option<Arc<dyn ModelProvider>>,
+    approval_recorder: Arc<dyn ApprovalRecorder>,
+) -> BackendFactory {
+    build_app_server_factory(
+        paths,
+        config,
+        options,
+        hooks,
+        provider_override,
+        "",
+        Some(approval_recorder),
+    )
+}
+
+fn build_app_server_factory(
+    paths: SessionPaths,
+    config: RuntimeConfig,
+    options: SessionOptions,
+    hooks: RuntimeHooks,
+    provider_override: Option<Arc<dyn ModelProvider>>,
+    default_model: &'static str,
+    approval_recorder: Option<Arc<dyn ApprovalRecorder>>,
+) -> BackendFactory {
     Arc::new(move |request: BackendRequest| {
         let mut session_config = config.clone();
         let services = SessionServices::new(paths.clone(), options.clone());
@@ -522,7 +576,12 @@ pub fn app_server_factory_with_default_model(
             ),
         }
         .map_err(map_missing_session)?;
-        Ok(Box::new(RuntimeSessionBackend::new(session)))
+        let backend = RuntimeSessionBackend::new(session);
+        let backend = match approval_recorder.clone() {
+            Some(recorder) => backend.with_approval_recorder(recorder),
+            None => backend,
+        };
+        Ok(Box::new(backend))
     })
 }
 

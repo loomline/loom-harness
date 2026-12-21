@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use loom_app_server::{
-    ApprovalRecorder, ChildEventSerializer, ServerConfig, SessionBackend, serve,
+    ApprovalRecorder, ChildEventSerializer, RememberedApproval, ServerConfig, SessionBackend, serve,
 };
 use loom_core::{
     AgentEvent, ContentBlock, ErrorKind, InteractionKind, LoomError, Message, ModelEvent,
@@ -15,7 +15,8 @@ use loom_core::{
 use loom_protocol::jsonrpc::Request;
 use loom_protocol::{SessionEvent, SessionEventParams, read_frame, write_frame};
 use loom_runtime::{
-    RuntimeConfig, RuntimeHooks, RuntimeSessionBackend, app_server::RuntimeApprovalRecorder,
+    RuntimeConfig, RuntimeHooks, RuntimeSessionBackend,
+    app_server::{RuntimeApprovalRecorder, app_server_factory_with_approval_recorder},
     app_server_factory,
 };
 use loom_testing::ScriptedProvider;
@@ -54,6 +55,21 @@ impl ChildEventSerializer for CountingSerializer {
     fn serialize(&self, run: &mut dyn FnMut()) {
         self.calls.fetch_add(1, Ordering::SeqCst);
         run();
+    }
+}
+
+#[derive(Default)]
+struct RecordingApprovalRecorder {
+    calls: Mutex<Vec<PendingInteraction>>,
+}
+
+impl ApprovalRecorder for RecordingApprovalRecorder {
+    fn remember_tool_approval(
+        &self,
+        interaction: &PendingInteraction,
+    ) -> Result<Arc<dyn RememberedApproval>, LoomError> {
+        self.calls.lock().unwrap().push(interaction.clone());
+        RuntimeApprovalRecorder::new().remember_tool_approval(interaction)
     }
 }
 
@@ -421,6 +437,87 @@ async fn approved_always_auto_allows_matching_request_through_runtime_backend() 
     assert_eq!(tool_ends.len(), 1);
     assert!(!tool_ends[0].0);
     assert_eq!(provider.requests().len(), 4);
+
+    drop(client);
+    let joined = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+        .await
+        .expect("server shutdown");
+    assert!(joined.unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn factory_injected_approval_recorder_handles_approved_always_resolution() {
+    let env = TestEnv::new();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        tool_call("call-1", "mutate", json!({"path": "a.txt"})),
+        vec![ModelEvent::Message(Message::assistant_text("done"))],
+    ]));
+    let hooks = RuntimeHooks::default().with_tool(Arc::new(TestTool::new("mutate").annotations(
+        ToolAnnotations {
+            file_edit_hint: true,
+            ..ToolAnnotations::default()
+        },
+    )));
+    let recorder = Arc::new(RecordingApprovalRecorder::default());
+    let factory = app_server_factory_with_approval_recorder(
+        env.paths(),
+        approval_config(),
+        env.options(),
+        hooks,
+        Some(provider),
+        recorder.clone(),
+    );
+    let server_config = ServerConfig::new(env.blob.clone());
+    let (server_io, client_io) = tokio::io::duplex(256 * 1024);
+    let (reader, writer) = split(server_io);
+    let handle = tokio::spawn(async move { serve(reader, writer, server_config, factory).await });
+    let mut client = ProtocolClient::new(client_io);
+    client.initialize().await;
+    let created = client.call("session/create", json!({})).await;
+    let session_id = created["session_id"]
+        .as_str()
+        .expect("session id")
+        .to_string();
+
+    client
+        .call(
+            "session/prompt",
+            json!({
+                "session_id": session_id,
+                "content": [{"type": "text", "text": "mutate"}],
+                "streaming_behavior": "follow_up"
+            }),
+        )
+        .await;
+    let interaction = wait_for_pending(&mut client).await;
+    let resolved = client
+        .call(
+            "interaction/resolve",
+            json!({
+                "interaction_id": interaction.id,
+                "resolution": {"type": "approved_always"}
+            }),
+        )
+        .await;
+    assert_eq!(resolved["status"], "resolved");
+    let events = client.until_agent_end().await;
+    let tool_end = events
+        .iter()
+        .find_map(|params| match &params.event {
+            SessionEvent::ToolEnd {
+                is_error, result, ..
+            } => Some((*is_error, result.clone())),
+            _ => None,
+        })
+        .expect("tool_end");
+    assert!(!tool_end.0);
+
+    let calls = recorder.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    let InteractionKind::ToolApproval { tool_name, .. } = &calls[0].kind else {
+        panic!("expected tool approval interaction");
+    };
+    assert_eq!(tool_name, "mutate");
 
     drop(client);
     let joined = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
