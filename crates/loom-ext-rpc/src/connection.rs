@@ -42,10 +42,13 @@ struct PendingRequest {
 const MAX_ABANDONED_IDS: usize = 1024;
 
 /// Bounded set of request ids whose callers stopped waiting. The eviction
-/// order is insertion order.
+/// order is insertion order. Tracks whether any id was evicted so late
+/// responses after overflow warn and continue instead of tearing down a
+/// healthy connection.
 #[derive(Default)]
 struct AbandonedIds {
     order: VecDeque<RpcId>,
+    evicted_any: bool,
 }
 
 impl AbandonedIds {
@@ -55,8 +58,13 @@ impl AbandonedIds {
         }
         while self.order.len() >= MAX_ABANDONED_IDS {
             self.order.pop_front();
+            self.evicted_any = true;
         }
         self.order.push_back(id);
+    }
+
+    fn has_evicted(&self) -> bool {
+        self.evicted_any
     }
 
     fn remove(&mut self, id: &RpcId) -> bool {
@@ -70,6 +78,7 @@ impl AbandonedIds {
 
     fn clear(&mut self) {
         self.order.clear();
+        self.evicted_any = false;
     }
 
     #[cfg(test)]
@@ -120,6 +129,7 @@ enum PendingLookup {
     Found(PendingRequest),
     Abandoned,
     Closed,
+    EvictedUnknown,
     Unknown,
 }
 
@@ -533,6 +543,8 @@ impl ConnectionInner {
                         PendingLookup::Abandoned
                     } else if state.closed.is_some() {
                         PendingLookup::Closed
+                    } else if state.abandoned.has_evicted() {
+                        PendingLookup::EvictedUnknown
                     } else {
                         PendingLookup::Unknown
                     }
@@ -547,6 +559,15 @@ impl ConnectionInner {
                         Ok(())
                     }
                     PendingLookup::Abandoned | PendingLookup::Closed => Ok(()),
+                    PendingLookup::EvictedUnknown => {
+                        tracing::warn!(
+                            target: "loom_ext_rpc",
+                            extension = %self.label,
+                            response_id = %id,
+                            "ignoring unknown JSON-RPC response id after abandoned-id eviction"
+                        );
+                        Ok(())
+                    }
                     PendingLookup::Unknown => Err(LoomError::new(
                         ErrorKind::Upstream,
                         format!("unexpected JSON-RPC response id {id}"),

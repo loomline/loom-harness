@@ -21,6 +21,7 @@ use crate::session_api::{attach_metadata_functions, attach_session_functions};
 use crate::ui::attach_ui_functions;
 
 pub(crate) const CALLBACKS_KEY: &str = "__loom_callbacks";
+pub(crate) const APPEND_ENTRY_KEY: &str = "__loom_append_entry";
 
 /// Runtime errors recorded against one extension generation.
 #[derive(Default)]
@@ -63,14 +64,14 @@ pub(crate) fn callback(lua: &Lua, key: &str) -> LuaResult<Function> {
 }
 
 pub(crate) fn append_entry_function(lua: &Lua) -> LuaResult<Option<Function>> {
-    let loom: Value = lua.globals().get("loom")?;
-    let Value::Table(loom) = loom else {
-        return Ok(None);
-    };
-    loom.get::<Value>("append_entry").map(|value| match value {
-        Value::Function(func) => Some(func),
-        _ => None,
-    })
+    match lua.named_registry_value::<Value>(APPEND_ENTRY_KEY)? {
+        Value::Function(func) => Ok(Some(func)),
+        Value::Nil => Ok(None),
+        other => Err(mlua::Error::RuntimeError(format!(
+            "registry entry `{APPEND_ENTRY_KEY}` is not a function (got {})",
+            other.type_name()
+        ))),
+    }
 }
 
 pub(crate) fn log_function(lua: &Lua) -> LuaResult<Function> {

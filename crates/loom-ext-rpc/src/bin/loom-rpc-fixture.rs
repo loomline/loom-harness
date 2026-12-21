@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+#[path = "v2/mod.rs"]
+mod v2;
+
 const CANCELLED_CODE: i64 = -32800;
 
 struct FixtureConfig {
@@ -241,6 +244,15 @@ fn read_only_tool_result() -> Value {
 }
 
 fn main() {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let v2_enabled = raw_args.iter().any(|arg| arg == "--v2")
+        || std::env::var("LOOM_RPC_MODE")
+            .map(|mode| mode.eq_ignore_ascii_case("v2"))
+            .unwrap_or(false);
+    if v2_enabled {
+        v2::run(&raw_args);
+        return;
+    }
     let config = parse_config();
     if let Some(path) = &config.pid_file {
         let _ = std::fs::write(path, std::process::id().to_string());

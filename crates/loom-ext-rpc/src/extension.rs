@@ -46,6 +46,7 @@ pub struct RpcExtensionOptions {
     pub session_id: Option<String>,
     pub request_timeout: Duration,
     pub startup_timeout: Duration,
+    pub limits: Option<RpcLimits>,
 }
 
 impl RpcExtensionOptions {
@@ -62,6 +63,7 @@ impl RpcExtensionOptions {
             session_id: None,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             startup_timeout: DEFAULT_STARTUP_TIMEOUT,
+            limits: None,
         }
     }
 
@@ -107,6 +109,11 @@ impl RpcExtensionOptions {
 
     pub fn with_startup_timeout(mut self, timeout: Duration) -> Self {
         self.startup_timeout = timeout;
+        self
+    }
+
+    pub fn with_limits(mut self, limits: RpcLimits) -> Self {
+        self.limits = Some(limits);
         self
     }
 }
@@ -195,7 +202,10 @@ pub async fn register_rpc_extension(
     options.manifest.validate()?;
     options.manifest.check_api_version(EXTENSION_API_VERSION)?;
     options.manifest.check_host_compatibility(HOST_VERSION)?;
-    let host_capabilities = options.host_capabilities.clone().unwrap_or_default();
+    let host_capabilities = options
+        .host_capabilities
+        .clone()
+        .unwrap_or_else(|| HostCapabilities::from_set(api.capabilities().tokens().clone()));
     let grant = CapabilityGrant::from_manifest(&options.manifest, &host_capabilities)?;
     for token in grant.tokens().iter() {
         api.capabilities().require(token)?;
@@ -211,7 +221,8 @@ pub async fn register_rpc_extension(
     } else {
         workspace
     };
-    let process = RpcProcess::spawn(options.process.clone(), RpcLimits::default())?;
+    let limits = options.limits.clone().unwrap_or_default();
+    let process = RpcProcess::spawn(options.process.clone(), limits)?;
     match setup_extension(api, &options, &process, &extension_id, &grant, workspace).await {
         Ok((initialize_result, registrations)) => Ok(RpcExtension {
             process,

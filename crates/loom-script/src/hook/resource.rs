@@ -134,6 +134,7 @@ fn array_field(
     match map.get(key) {
         None | Some(JsonValue::Null) => Ok(None),
         Some(JsonValue::Array(items)) => Ok(Some(items.clone())),
+        Some(JsonValue::Object(empty)) if empty.is_empty() => Ok(Some(Vec::new())),
         Some(_) => Err(hook.fail(reg, format!("invalid `{key}`: expected array of tables"))),
     }
 }

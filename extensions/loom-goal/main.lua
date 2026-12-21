@@ -2234,6 +2234,9 @@ loom.register_tool({
   description = "Read the current goal summary and verification timeline",
   scope = "main",
   read_only = true,
+  annotations = {
+    read_only_hint = true,
+  },
   execution_mode = "parallel",
   schema = {
     type = "object",

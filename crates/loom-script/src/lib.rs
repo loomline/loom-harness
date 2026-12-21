@@ -233,7 +233,9 @@ mod event_payload;
 mod generation;
 mod hook;
 mod host;
+pub mod isolated;
 mod jobs_api;
+mod json_api;
 mod lifetimes;
 mod lua_api;
 mod manifest;
@@ -261,6 +263,7 @@ pub use host::{
     DEFAULT_CALLBACK_TIMEOUT, ExtensionCapabilities, ExtensionHost, ExtensionOptions,
     extension_dirs,
 };
+pub use isolated::{LuaAdapterGeneration, LuaRuntimeAdapter};
 pub use loom_ext::{
     CommandHandler, CommandInfo, EntrySink, EventKind, ExtensionManifest, Generation,
     HostCapabilities, RegisteredCommand, RegisteredSkill, RegisteredTemplate,

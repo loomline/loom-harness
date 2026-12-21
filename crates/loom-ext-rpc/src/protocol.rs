@@ -148,7 +148,24 @@ impl ToolDescriptor {
                 ));
             }
         }
+        if let Some(annotations) = &self.annotations
+            && annotations.read_only_hint != self.read_only
+        {
+            return Err(format!(
+                "tool `{}` has inconsistent read-only metadata: read_only={}, annotations.read_only_hint={}",
+                self.name, self.read_only, annotations.read_only_hint
+            ));
+        }
         Ok(())
+    }
+
+    /// Returns declared annotations, deriving `read_only_hint` from `read_only`
+    /// when `annotations` is omitted.
+    pub(crate) fn effective_annotations(&self) -> ToolAnnotations {
+        self.annotations.clone().unwrap_or_else(|| ToolAnnotations {
+            read_only_hint: self.read_only,
+            ..ToolAnnotations::default()
+        })
     }
 }
 
@@ -582,5 +599,47 @@ impl InitializeParams {
             session_id: None,
             scope: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_descriptor_validates_read_only_annotation_consistency() {
+        let base: ToolDescriptor = serde_json::from_value(json!({
+            "name": "probe",
+            "read_only": true
+        }))
+        .unwrap();
+        assert!(base.validate().is_ok());
+        assert!(base.effective_annotations().read_only_hint);
+
+        let consistent: ToolDescriptor = serde_json::from_value(json!({
+            "name": "probe",
+            "read_only": true,
+            "annotations": { "read_only_hint": true }
+        }))
+        .unwrap();
+        assert!(consistent.validate().is_ok());
+
+        let contradictory: ToolDescriptor = serde_json::from_value(json!({
+            "name": "probe",
+            "read_only": true,
+            "annotations": { "read_only_hint": false }
+        }))
+        .unwrap();
+        let err = contradictory.validate().unwrap_err();
+        assert!(err.contains("inconsistent read-only metadata"), "{err}");
+
+        let reverse: ToolDescriptor = serde_json::from_value(json!({
+            "name": "probe",
+            "read_only": false,
+            "annotations": { "read_only_hint": true }
+        }))
+        .unwrap();
+        let err = reverse.validate().unwrap_err();
+        assert!(err.contains("inconsistent read-only metadata"), "{err}");
     }
 }

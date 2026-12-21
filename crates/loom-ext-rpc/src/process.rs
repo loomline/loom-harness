@@ -19,6 +19,11 @@ use crate::protocol::DEFAULT_MAX_MESSAGE_BYTES;
 
 /// Default time to wait for a child to exit after stdin closes before kill.
 pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_millis(1000);
+/// Default cap for one buffered stderr line before excess bytes are discarded.
+pub const DEFAULT_MAX_STDERR_LINE_BYTES: usize = 64 * 1024;
+/// Brief window after `SIGTERM` before escalating to `SIGKILL` on Unix.
+#[cfg(unix)]
+const SIGTERM_GRACE: Duration = Duration::from_millis(100);
 
 /// Launch configuration for one RPC extension process.
 ///
@@ -74,6 +79,7 @@ impl RpcProcessConfig {
 pub struct RpcLimits {
     pub max_message_bytes: usize,
     pub shutdown_grace: Duration,
+    pub max_stderr_line_bytes: usize,
 }
 
 impl Default for RpcLimits {
@@ -81,6 +87,7 @@ impl Default for RpcLimits {
         Self {
             max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
+            max_stderr_line_bytes: DEFAULT_MAX_STDERR_LINE_BYTES,
         }
     }
 }
@@ -145,6 +152,7 @@ impl RpcProcess {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        configure_process_group(&mut command);
         let mut child = command.spawn().map_err(|error| {
             LoomError::config(format!(
                 "failed to spawn RPC extension command `{}`: {error}",
@@ -175,6 +183,7 @@ impl RpcProcess {
                 return Err(error);
             }
         };
+        let max_stderr_line_bytes = limits.max_stderr_line_bytes.max(1);
         let shared = Arc::new(ProcessShared {
             pid,
             label: label.clone(),
@@ -187,7 +196,7 @@ impl RpcProcess {
         let stderr_label = label.clone();
         let stderr_handle = match thread::Builder::new()
             .name("loom-ext-rpc-stderr".to_string())
-            .spawn(move || stderr_loop(stderr, stderr_label))
+            .spawn(move || stderr_loop(stderr, stderr_label, max_stderr_line_bytes))
         {
             Ok(handle) => handle,
             Err(error) => {
@@ -416,12 +425,14 @@ fn supervisor_loop(shared: Arc<ProcessShared>, mut child: Child) {
         }
         match child.try_wait() {
             Ok(Some(status)) => {
+                // Reap any orphaned grandchildren holding inherited stdio FDs.
+                kill_process_group_force(shared.pid);
                 finish_process(&shared, status, shutting_down);
                 return;
             }
             Ok(None) => {}
             Err(error) => {
-                let _ = child.kill();
+                terminate_child_group(&mut child, shared.pid);
                 match child.wait() {
                     Ok(status) => finish_process(&shared, status, shutting_down),
                     Err(wait_error) => {
@@ -450,7 +461,7 @@ fn supervisor_loop(shared: Arc<ProcessShared>, mut child: Child) {
         if let Some(deadline) = deadline
             && Instant::now() >= deadline
         {
-            let _ = child.kill();
+            terminate_child_group(&mut child, shared.pid);
             match child.wait() {
                 Ok(status) => finish_process(&shared, status, true),
                 Err(error) => {
@@ -507,24 +518,79 @@ fn record_exit(shared: &ProcessShared, exit: RpcExit) {
     }
 }
 
-fn stderr_loop(stderr: ChildStderr, label: String) {
+fn stderr_loop(stderr: ChildStderr, label: String, max_line_bytes: usize) {
     let mut reader = BufReader::new(stderr);
     let mut buffer = Vec::new();
     loop {
-        buffer.clear();
-        match reader.read_until(b'\n', &mut buffer) {
-            Ok(0) => break,
-            Ok(_) => {
+        match read_bounded_stderr_line(&mut reader, &mut buffer, max_line_bytes) {
+            Ok(Some(truncated)) => {
                 let line = String::from_utf8_lossy(&buffer);
                 tracing::debug!(
                     target: "loom_ext_rpc",
                     extension = %label,
+                    truncated,
                     stderr = %line.trim_end(),
                     "extension stderr"
                 );
             }
+            Ok(None) => break,
             Err(_) => break,
         }
+    }
+}
+
+/// Reads one stderr line into `buffer`, capping buffered bytes at `max_bytes`
+/// and discarding the remainder until `\n` or EOF. Returns `Ok(Some(truncated))`
+/// for a line, or `Ok(None)` on EOF with no buffered data.
+pub(crate) fn read_bounded_stderr_line<R: BufRead>(
+    reader: &mut R,
+    buffer: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<Option<bool>> {
+    buffer.clear();
+    let cap = max_bytes.max(1);
+    let mut truncated = false;
+    let mut saw_any = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return if saw_any {
+                Ok(Some(truncated))
+            } else {
+                Ok(None)
+            };
+        }
+        saw_any = true;
+        match available.iter().position(|byte| *byte == b'\n') {
+            Some(pos) => {
+                let segment = &available[..=pos];
+                append_capped(buffer, segment, cap, &mut truncated);
+                let consume = pos + 1;
+                reader.consume(consume);
+                return Ok(Some(truncated));
+            }
+            None => {
+                append_capped(buffer, available, cap, &mut truncated);
+                let consume = available.len();
+                reader.consume(consume);
+            }
+        }
+    }
+}
+
+pub(crate) fn append_capped(buffer: &mut Vec<u8>, chunk: &[u8], cap: usize, truncated: &mut bool) {
+    let remaining = cap.saturating_sub(buffer.len());
+    if remaining == 0 {
+        if !chunk.is_empty() {
+            *truncated = true;
+        }
+        return;
+    }
+    if chunk.len() <= remaining {
+        buffer.extend_from_slice(chunk);
+    } else {
+        buffer.extend_from_slice(&chunk[..remaining]);
+        *truncated = true;
     }
 }
 
@@ -549,8 +615,67 @@ fn require_pipe<T>(pipe: Option<T>, name: &str) -> Result<T, LoomError> {
 }
 
 fn kill_and_reap(child: &mut Child) {
-    let _ = child.kill();
+    terminate_child_group(child, child.id());
     let _ = child.wait();
+}
+
+#[cfg(unix)]
+pub(crate) fn configure_process_group(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: setpgid(0, 0) is async-signal-safe and isolates the child and its
+    // descendants in a dedicated process group for clean teardown.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn configure_process_group(_command: &mut Command) {}
+
+#[cfg(unix)]
+pub(crate) fn kill_process_group(pgid: u32, signal: libc::c_int) {
+    if let Ok(pgid) = libc::pid_t::try_from(pgid)
+        && pgid > 0
+    {
+        // SAFETY: pgid is the positive process group id created via setpgid(0, 0).
+        unsafe {
+            libc::killpg(pgid, signal);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn kill_process_group_force(pgid: u32) {
+    kill_process_group(pgid, libc::SIGKILL);
+}
+
+#[cfg(not(unix))]
+fn kill_process_group_force(_pgid: u32) {}
+
+#[cfg(unix)]
+fn terminate_child_group(child: &mut Child, pgid: u32) {
+    kill_process_group(pgid, libc::SIGTERM);
+    let wait_deadline = Instant::now() + SIGTERM_GRACE;
+    while Instant::now() < wait_deadline {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            // Kill any surviving grandchildren holding inherited FDs.
+            kill_process_group(pgid, libc::SIGKILL);
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    kill_process_group(pgid, libc::SIGKILL);
+    let _ = child.kill();
+}
+
+#[cfg(not(unix))]
+fn terminate_child_group(child: &mut Child, _pgid: u32) {
+    let _ = child.kill();
 }
 
 #[cfg(test)]
@@ -581,5 +706,32 @@ mod tests {
         kill_and_reap(&mut child);
         let status = child.try_wait().unwrap().expect("child was not reaped");
         assert!(!status.success());
+    }
+
+    #[test]
+    fn read_bounded_stderr_line_caps_newline_free_flood_and_preserves_next_line() {
+        let mut data = vec![b'A'; 100];
+        data.push(b'\n');
+        data.extend_from_slice(b"next\n");
+        let mut reader = BufReader::new(std::io::Cursor::new(data));
+        let mut buf = Vec::new();
+        let truncated = read_bounded_stderr_line(&mut reader, &mut buf, 16)
+            .unwrap()
+            .expect("first line");
+        assert!(truncated);
+        assert_eq!(buf.len(), 16);
+        assert!(buf.iter().all(|b| *b == b'A'));
+
+        let truncated = read_bounded_stderr_line(&mut reader, &mut buf, 16)
+            .unwrap()
+            .expect("second line");
+        assert!(!truncated);
+        assert_eq!(buf, b"next\n");
+
+        assert!(
+            read_bounded_stderr_line(&mut reader, &mut buf, 16)
+                .unwrap()
+                .is_none()
+        );
     }
 }

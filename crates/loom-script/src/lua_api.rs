@@ -27,9 +27,12 @@ use crate::registrations::{
     HookEvent, MiddlewarePoint, MiddlewareRegistration, RegistrationDescriptor, SetupState,
     ToolRegistration,
 };
-use crate::runtime::CALLBACKS_KEY;
+use crate::runtime::{APPEND_ENTRY_KEY, CALLBACKS_KEY};
 use crate::session_api::parse_append_content;
-use crate::tool_meta::{parse_annotations, parse_default_active, parse_exposure, parse_namespace};
+use crate::tool_meta::{
+    normalize_json_schema_arrays, parse_annotations_with_read_only, parse_default_active,
+    parse_exposure, parse_namespace, validate_tool_schema,
+};
 
 pub(crate) fn reg_err(message: impl Into<String>) -> mlua::Error {
     mlua::Error::RuntimeError(message.into())
@@ -190,20 +193,30 @@ fn default_schema() -> serde_json::Value {
     json!({ "type": "object", "properties": {} })
 }
 
-fn parameters_from_spec(spec: &Table, context: &str) -> LuaResult<serde_json::Value> {
+fn parameters_from_spec(
+    spec: &Table,
+    tool_name: &str,
+    context: &str,
+) -> LuaResult<serde_json::Value> {
     let mut value = field(spec, "schema");
     if matches!(value, Value::Nil) {
         value = field(spec, "parameters");
     }
-    match value {
-        Value::Nil => Ok(default_schema()),
+    let mut schema = match value {
+        Value::Nil => default_schema(),
         value @ Value::Table(_) => lua_to_json(value)
-            .map_err(|error| reg_err(format!("{context}: invalid `schema`: {error}"))),
-        other => Err(reg_err(format!(
-            "{context}: `schema` must be a table, got {}",
-            other.type_name()
-        ))),
-    }
+            .map_err(|error| reg_err(format!("{context}: invalid `schema`: {error}")))?,
+        other => {
+            return Err(reg_err(format!(
+                "{context}: `schema` must be a table, got {}",
+                other.type_name()
+            )));
+        }
+    };
+    normalize_json_schema_arrays(&mut schema);
+    validate_tool_schema(tool_name, &schema)
+        .map_err(|error| reg_err(format!("{context}: {error}")))?;
+    Ok(schema)
 }
 
 fn install_models(lua: &Lua, loom: &Table, state: &Rc<RefCell<SetupState>>) -> LuaResult<()> {
@@ -279,7 +292,7 @@ pub(crate) fn setup_lua(lua: &Lua, state: &Rc<RefCell<SetupState>>) -> LuaResult
         }
         let context = format!("loom.register_tool `{name}`");
         let description = optional_string(&spec, "description", &context)?;
-        let parameters = parameters_from_spec(&spec, &context)?;
+        let parameters = parameters_from_spec(&spec, &name, &context)?;
         let execution_mode = match field(&spec, "execution_mode") {
             Value::Nil => ExecutionMode::Parallel,
             Value::String(mode) => match mode.to_string_lossy().as_str() {
@@ -338,7 +351,7 @@ pub(crate) fn setup_lua(lua: &Lua, state: &Rc<RefCell<SetupState>>) -> LuaResult
         let exposure = parse_exposure(&spec, &context)?;
         let namespace = parse_namespace(&spec, &context)?;
         let default_active = parse_default_active(&spec, &context, exposure)?;
-        let annotations = parse_annotations(&spec, &context)?;
+        let annotations = parse_annotations_with_read_only(&spec, &context, read_only)?;
         let execute = required_function(&spec, "execute", &context)?;
         let callback_key = next_key(&state_ref, "tool", &name);
         store_callback(lua, &callback_key, execute)?;
@@ -690,6 +703,7 @@ pub(crate) fn setup_lua(lua: &Lua, state: &Rc<RefCell<SetupState>>) -> LuaResult
             .append_entry(&namespace, data)
             .map_err(|error| reg_err(error.to_string()))
     })?;
+    lua.set_named_registry_value(APPEND_ENTRY_KEY, append_entry.clone())?;
     loom.set("append_entry", append_entry)?;
 
     let state_ref = Rc::clone(state);
@@ -764,6 +778,7 @@ pub(crate) fn setup_lua(lua: &Lua, state: &Rc<RefCell<SetupState>>) -> LuaResult
     install_lifetimes(lua, &loom, state)?;
     install_bus(lua, &loom, state)?;
     install_jobs(lua, &loom, state)?;
+    crate::json_api::install_json(lua, &loom)?;
     crate::ui::install_ui(lua, &loom, state)?;
 
     lua.globals().set("loom", loom)?;

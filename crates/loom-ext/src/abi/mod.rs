@@ -45,6 +45,8 @@ pub use scope::{AbiExecutionScope, AgentKind, ScopePolicy, validate_capability_t
 pub use service::{
     BusService, CacheService, HostServiceRouter, InputAdmissionPredicate, InputAdmissionService,
     InputDelivery, InputOutcome, InputReceipt, InputRefusal, InputRequest, InputVisibility,
-    JobService, NestedToolService, ServiceCall, ServiceError, ServiceHandler,
-    SessionControlService, SessionLogService, TerminalRefusal, TransientRefusal, UiService,
+    JobService, NestedToolService, SERVICE_BUS, SERVICE_CACHE, SERVICE_INPUT_ADMISSION,
+    SERVICE_JOBS, SERVICE_NESTED_TOOL, SERVICE_SESSION_CONTROL, SERVICE_SESSION_LOG, SERVICE_UI,
+    ServiceCall, ServiceError, ServiceHandler, SessionControlService, SessionLogService,
+    TerminalRefusal, TransientRefusal, UiService,
 };

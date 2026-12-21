@@ -1,0 +1,460 @@
+//! Session-scoped auxiliary job service keyed by `(session_id, job_id)`.
+//!
+//! Prevents cross-session leakage, supports generation- and session-scoped
+//! cancellation (including subagent exit cleanup), verifies `(session_id,
+//! generation)` is still active before delivering completions, and uses a
+//! configurable log namespace defaulting to `"ext:jobs"`.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+
+use async_trait::async_trait;
+use futures::future::BoxFuture;
+use loom_core::CancellationToken;
+use loom_ext::abi::{AbiExecutionScope, JobService, ServiceCall, ServiceError, ServiceHandler};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+/// Default neutral log namespace for extension jobs.
+pub const DEFAULT_JOB_LOG_NAMESPACE: &str = "ext:jobs";
+
+/// Lifecycle status of a tracked job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobStatus {
+    Pending,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl JobStatus {
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Pending | Self::Running)
+    }
+}
+
+/// Snapshot of one job record keyed by `(session_id, job_id)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobRecord {
+    pub job_id: String,
+    pub session_id: String,
+    pub extension_id: String,
+    pub generation: u64,
+    pub namespace: String,
+    pub request: Value,
+    pub status: JobStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Optional async executor backing submitted jobs.
+#[async_trait]
+pub trait JobExecutor: Send + Sync {
+    async fn run(&self, record: JobRecord, cancel: CancellationToken) -> Result<Value, String>;
+}
+
+/// Callback fired when a job completes while its `(session_id, generation)` is still active.
+pub type JobCompletionSink = Arc<dyn Fn(JobRecord) -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// Predicate checking whether `(session_id, generation)` is still active.
+pub type ActiveGenerationCheck = Arc<dyn Fn(&str, u64) -> bool + Send + Sync>;
+
+struct JobEntry {
+    record: JobRecord,
+    cancel: CancellationToken,
+}
+
+/// Session- and generation-isolated [`JobService`].
+pub struct ScopedJobService {
+    log_namespace: String,
+    next_id: AtomicU64,
+    entries: Arc<RwLock<HashMap<(String, String), JobEntry>>>,
+    executor: RwLock<Option<Arc<dyn JobExecutor>>>,
+    completion_sink: Arc<RwLock<Option<JobCompletionSink>>>,
+    generation_check: Arc<RwLock<Option<ActiveGenerationCheck>>>,
+}
+
+impl ScopedJobService {
+    pub fn new() -> Self {
+        Self {
+            log_namespace: DEFAULT_JOB_LOG_NAMESPACE.to_string(),
+            next_id: AtomicU64::new(1),
+            entries: Arc::new(RwLock::new(HashMap::new())),
+            executor: RwLock::new(None),
+            completion_sink: Arc::new(RwLock::new(None)),
+            generation_check: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    pub fn with_log_namespace(mut self, namespace: impl Into<String>) -> Self {
+        self.log_namespace = namespace.into();
+        self
+    }
+
+    pub fn log_namespace(&self) -> &str {
+        &self.log_namespace
+    }
+
+    pub fn set_executor(&self, executor: Arc<dyn JobExecutor>) {
+        *self.executor.write().expect("job executor lock poisoned") = Some(executor);
+    }
+
+    pub fn set_completion_sink(&self, sink: JobCompletionSink) {
+        *self
+            .completion_sink
+            .write()
+            .expect("job completion sink lock poisoned") = Some(sink);
+    }
+
+    pub fn set_active_generation_check(&self, check: ActiveGenerationCheck) {
+        *self
+            .generation_check
+            .write()
+            .expect("job generation check lock poisoned") = Some(check);
+    }
+
+    /// Cancels all active jobs belonging to `generation`.
+    pub async fn cancel_generation(&self, generation: u64) -> usize {
+        let mut cancelled = 0usize;
+        let mut entries = self.entries.write().expect("job entries lock poisoned");
+        for entry in entries.values_mut() {
+            if entry.record.generation == generation && entry.record.status.is_active() {
+                entry.cancel.cancel();
+                entry.record.status = JobStatus::Cancelled;
+                cancelled += 1;
+            }
+        }
+        cancelled
+    }
+
+    /// Cancels all active jobs belonging to `session_id`.
+    pub async fn cancel_session(&self, session_id: &str) -> usize {
+        let mut cancelled = 0usize;
+        let mut entries = self.entries.write().expect("job entries lock poisoned");
+        for ((entry_session, _), entry) in entries.iter_mut() {
+            if entry_session == session_id && entry.record.status.is_active() {
+                entry.cancel.cancel();
+                entry.record.status = JobStatus::Cancelled;
+                cancelled += 1;
+            }
+        }
+        cancelled
+    }
+
+    /// Counts currently active (`Pending` or `Running`) jobs for `session_id`.
+    pub fn active_job_count(&self, session_id: &str) -> usize {
+        self.entries
+            .read()
+            .expect("job entries lock poisoned")
+            .iter()
+            .filter(|((entry_session, _), entry)| {
+                entry_session == session_id && entry.record.status.is_active()
+            })
+            .count()
+    }
+
+    /// Completes a pending/running job manually (useful for host-driven jobs and tests).
+    ///
+    /// Returns `Ok(true)` if the completion was accepted and delivered, or
+    /// `Ok(false)` if the job was already cancelled or its `(session_id,
+    /// generation)` is no longer active.
+    pub async fn complete_job(
+        &self,
+        session_id: &str,
+        job_id: &str,
+        outcome: Result<Value, String>,
+    ) -> Result<bool, ServiceError> {
+        let record = finalize_job(
+            &self.entries,
+            &self.generation_check,
+            session_id,
+            job_id,
+            outcome,
+        );
+        let Some(record) = record else {
+            return Ok(false);
+        };
+        let sink = self
+            .completion_sink
+            .read()
+            .expect("job completion sink lock poisoned")
+            .clone();
+        if let Some(sink) = sink {
+            sink(record).await;
+        }
+        Ok(true)
+    }
+
+    /// Fetches a typed [`JobRecord`] scoped strictly to `session_id`.
+    pub fn get_record(&self, session_id: &str, job_id: &str) -> Option<JobRecord> {
+        self.entries
+            .read()
+            .expect("job entries lock poisoned")
+            .get(&(session_id.to_string(), job_id.to_string()))
+            .map(|entry| entry.record.clone())
+    }
+}
+
+impl Default for ScopedJobService {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn finalize_job(
+    entries: &RwLock<HashMap<(String, String), JobEntry>>,
+    generation_check: &RwLock<Option<ActiveGenerationCheck>>,
+    session_id: &str,
+    job_id: &str,
+    outcome: Result<Value, String>,
+) -> Option<JobRecord> {
+    let key = (session_id.to_string(), job_id.to_string());
+    let generation = {
+        let guard = entries.read().expect("job entries lock poisoned");
+        let entry = guard.get(&key)?;
+        if entry.cancel.is_cancelled() || !entry.record.status.is_active() {
+            return None;
+        }
+        entry.record.generation
+    };
+
+    let still_active = generation_check
+        .read()
+        .expect("job generation check lock poisoned")
+        .as_ref()
+        .is_none_or(|check| check(session_id, generation));
+
+    let mut guard = entries.write().expect("job entries lock poisoned");
+    let entry = guard.get_mut(&key)?;
+    if entry.cancel.is_cancelled() || !entry.record.status.is_active() {
+        return None;
+    }
+    if !still_active {
+        entry.cancel.cancel();
+        entry.record.status = JobStatus::Cancelled;
+        return None;
+    }
+    match outcome {
+        Ok(result) => {
+            entry.record.status = JobStatus::Completed;
+            entry.record.result = Some(result);
+        }
+        Err(error) => {
+            entry.record.status = JobStatus::Failed;
+            entry.record.error = Some(error);
+        }
+    }
+    Some(entry.record.clone())
+}
+
+#[async_trait]
+impl JobService for ScopedJobService {
+    async fn submit_model_job(
+        &self,
+        scope: &AbiExecutionScope,
+        extension_id: &str,
+        generation: u64,
+        request: Value,
+    ) -> Result<String, ServiceError> {
+        let requested_id = request
+            .get("job_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .map(ToOwned::to_owned);
+        let job_id = requested_id
+            .unwrap_or_else(|| format!("job-{}", self.next_id.fetch_add(1, Ordering::Relaxed)));
+        let key = (scope.session_id.clone(), job_id.clone());
+        let cancel = CancellationToken::new();
+        let record = JobRecord {
+            job_id: job_id.clone(),
+            session_id: scope.session_id.clone(),
+            extension_id: extension_id.to_string(),
+            generation,
+            namespace: self.log_namespace.clone(),
+            request,
+            status: JobStatus::Pending,
+            result: None,
+            error: None,
+        };
+
+        {
+            let mut entries = self.entries.write().expect("job entries lock poisoned");
+            if entries.contains_key(&key) {
+                return Err(ServiceError::InvalidParams(format!(
+                    "job `{job_id}` already exists in session `{}`",
+                    scope.session_id
+                )));
+            }
+            entries.insert(
+                key.clone(),
+                JobEntry {
+                    record: record.clone(),
+                    cancel: cancel.clone(),
+                },
+            );
+        }
+
+        let executor = self
+            .executor
+            .read()
+            .expect("job executor lock poisoned")
+            .clone();
+        if let Some(executor) = executor {
+            {
+                let mut entries = self.entries.write().expect("job entries lock poisoned");
+                if let Some(entry) = entries.get_mut(&key)
+                    && !entry.cancel.is_cancelled()
+                {
+                    entry.record.status = JobStatus::Running;
+                }
+            }
+            let entries = self.entries.clone();
+            let generation_check = self.generation_check.clone();
+            let completion_sink = self.completion_sink.clone();
+            let session_id = scope.session_id.clone();
+            let spawned_job_id = job_id.clone();
+            tokio::spawn(async move {
+                let outcome = executor.run(record, cancel).await;
+                if let Some(completed) = finalize_job(
+                    &entries,
+                    &generation_check,
+                    &session_id,
+                    &spawned_job_id,
+                    outcome,
+                ) {
+                    let sink = completion_sink
+                        .read()
+                        .expect("job completion sink lock poisoned")
+                        .clone();
+                    if let Some(sink) = sink {
+                        sink(completed).await;
+                    }
+                }
+            });
+        }
+
+        Ok(job_id)
+    }
+
+    async fn cancel_job(
+        &self,
+        scope: &AbiExecutionScope,
+        extension_id: &str,
+        job_id: &str,
+    ) -> Result<(), ServiceError> {
+        let key = (scope.session_id.clone(), job_id.to_string());
+        let mut entries = self.entries.write().expect("job entries lock poisoned");
+        let Some(entry) = entries.get_mut(&key) else {
+            return Err(ServiceError::NotFound(format!(
+                "job `{job_id}` not found in session `{}`",
+                scope.session_id
+            )));
+        };
+        if entry.record.extension_id != extension_id {
+            return Err(ServiceError::OwnershipViolation(format!(
+                "extension `{extension_id}` cannot cancel job `{job_id}` owned by `{}`",
+                entry.record.extension_id
+            )));
+        }
+        entry.cancel.cancel();
+        if entry.record.status.is_active() {
+            entry.record.status = JobStatus::Cancelled;
+        }
+        Ok(())
+    }
+
+    async fn get_job(
+        &self,
+        scope: &AbiExecutionScope,
+        job_id: &str,
+    ) -> Result<Option<Value>, ServiceError> {
+        let record = self.get_record(&scope.session_id, job_id);
+        match record {
+            Some(record) => serde_json::to_value(record)
+                .map(Some)
+                .map_err(|err| ServiceError::Internal(err.to_string())),
+            None => Ok(None),
+        }
+    }
+
+    async fn list_jobs(&self, scope: &AbiExecutionScope) -> Result<Vec<Value>, ServiceError> {
+        let mut records: Vec<JobRecord> = self
+            .entries
+            .read()
+            .expect("job entries lock poisoned")
+            .iter()
+            .filter(|((entry_session, _), _)| entry_session == &scope.session_id)
+            .map(|(_, entry)| entry.record.clone())
+            .collect();
+        records.sort_by(|a, b| a.job_id.cmp(&b.job_id));
+        records
+            .into_iter()
+            .map(|record| {
+                serde_json::to_value(record).map_err(|err| ServiceError::Internal(err.to_string()))
+            })
+            .collect()
+    }
+}
+
+#[async_trait]
+impl ServiceHandler for ScopedJobService {
+    fn service_name(&self) -> &str {
+        "jobs"
+    }
+
+    fn required_capability(&self, method: &str) -> Option<&str> {
+        match method {
+            "submit_model_job" => Some("jobs:submit"),
+            "cancel_job" => Some("jobs:cancel"),
+            "get_job" | "list_jobs" => Some("jobs:read"),
+            _ => None,
+        }
+    }
+
+    async fn invoke(&self, call: ServiceCall) -> Result<Value, ServiceError> {
+        match call.method.as_str() {
+            "submit_model_job" => {
+                let request = call.params.get("request").cloned().unwrap_or(call.params);
+                let job_id = self
+                    .submit_model_job(&call.scope, &call.extension_id, call.generation, request)
+                    .await?;
+                Ok(json!({ "job_id": job_id, "namespace": self.log_namespace }))
+            }
+            "cancel_job" => {
+                let job_id = call
+                    .params
+                    .get("job_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        ServiceError::InvalidParams("jobs.cancel_job requires `job_id`".into())
+                    })?;
+                self.cancel_job(&call.scope, &call.extension_id, job_id)
+                    .await?;
+                Ok(json!({ "ok": true }))
+            }
+            "get_job" => {
+                let job_id = call
+                    .params
+                    .get("job_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        ServiceError::InvalidParams("jobs.get_job requires `job_id`".into())
+                    })?;
+                let job = self.get_job(&call.scope, job_id).await?;
+                Ok(json!({ "job": job }))
+            }
+            "list_jobs" => {
+                let jobs = self.list_jobs(&call.scope).await?;
+                Ok(json!({ "jobs": jobs }))
+            }
+            other => Err(ServiceError::NotFound(format!(
+                "unknown jobs method `{other}`"
+            ))),
+        }
+    }
+}

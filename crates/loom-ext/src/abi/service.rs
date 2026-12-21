@@ -18,6 +18,16 @@ use serde_json::Value;
 
 use crate::abi::scope::AbiExecutionScope;
 
+/// Canonical standard host service names shared across all runtimes and routers.
+pub const SERVICE_SESSION_LOG: &str = "session_log";
+pub const SERVICE_SESSION_CONTROL: &str = "session_control";
+pub const SERVICE_INPUT_ADMISSION: &str = "input_admission";
+pub const SERVICE_JOBS: &str = "jobs";
+pub const SERVICE_BUS: &str = "bus";
+pub const SERVICE_CACHE: &str = "cache";
+pub const SERVICE_NESTED_TOOL: &str = "nested_tool";
+pub const SERVICE_UI: &str = "ui";
+
 /// Structured invocation routed from an extension to a host service.
 #[derive(Debug, Clone)]
 pub struct ServiceCall {

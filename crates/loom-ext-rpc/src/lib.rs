@@ -33,6 +33,7 @@
 //! [`RpcProcess`] closes stdin, waits the shutdown grace period, then kills and
 //! reaps the child; there is no automatic restart.
 
+pub mod adapter;
 mod codec;
 mod command;
 mod connection;
@@ -42,11 +43,22 @@ mod process;
 mod protocol;
 mod tool;
 
+pub use adapter::{
+    AbiCommandCallParams, AbiCommandDescriptor, AbiInitializeParams, AbiInitializeResult,
+    AbiToolCallParams, DEFAULT_ABI_REQUEST_TIMEOUT_MS, DEFAULT_ABI_STARTUP_TIMEOUT_MS,
+    HookCallParams, HookDecisionResponse, MiddlewareDescriptor, MiddlewareModelCallParams,
+    MiddlewareModelCallResponse, RPC_RUNTIME_KIND, RpcAdapterGeneration, RpcLaunchSpec,
+    RpcLimitsConfig, RpcMethodDescriptor, RpcRuntimeAdapter, SUPPORTED_RPC_HOOKS,
+    ServiceInvokeParams, UNSUPPORTED_RPC_CAPABILITIES,
+};
 pub use extension::{
     DEFAULT_REQUEST_TIMEOUT, DEFAULT_STARTUP_TIMEOUT, RpcExtension, RpcExtensionOptions,
     load_rpc_generation, register_rpc_extension,
 };
-pub use process::{DEFAULT_SHUTDOWN_GRACE, RpcExit, RpcLimits, RpcProcess, RpcProcessConfig};
+pub use process::{
+    DEFAULT_MAX_STDERR_LINE_BYTES, DEFAULT_SHUTDOWN_GRACE, RpcExit, RpcLimits, RpcProcess,
+    RpcProcessConfig,
+};
 pub use protocol::{
     CANCELLED_ERROR_CODE, CancelParams, CommandCallParams, CommandCallResult, CommandDescriptor,
     EventNotificationParams, InitializeParams, InitializeResult, ProgressParams,

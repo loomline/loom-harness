@@ -1,0 +1,685 @@
+//! Registration API surface installed inside each isolated per-extension VM.
+//!
+//! Host-service bridge methods live in [`super::bridge`].
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use loom_core::{ExecutionMode, ToolAnnotations, ToolScope};
+use loom_ext::abi::{CommandOutputMode, HostServiceRouter, ResourceKind, RichCommandSpec};
+use mlua::{Function, Lua, Result as LuaResult, Table, Value};
+use serde_json::{Value as JsonValue, json};
+
+use crate::convert::{field, lua_to_json};
+use crate::isolated::bridge::{install_bus, install_cache, install_session_helpers, install_ui};
+use crate::isolated::vm::ActiveVmCall;
+use crate::json_api::install_json;
+use crate::runtime::CALLBACKS_KEY;
+use crate::tool_meta::{
+    normalize_json_schema_arrays, parse_annotations_with_read_only, parse_default_active,
+    parse_exposure, parse_namespace, validate_tool_schema,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IsolatedHookKind {
+    BeforeToolCall,
+    AfterToolCall,
+    OnSystemPrompt,
+    TransformContext,
+    BeforeProviderRequest,
+}
+
+impl IsolatedHookKind {
+    fn parse(name: &str) -> Option<Self> {
+        match name {
+            "before_tool_call" => Some(Self::BeforeToolCall),
+            "after_tool_call" => Some(Self::AfterToolCall),
+            "on_system_prompt" => Some(Self::OnSystemPrompt),
+            "transform_context" | "context" => Some(Self::TransformContext),
+            "before_provider_request" | "before_model_call" => Some(Self::BeforeProviderRequest),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IsolatedLifecycleKind {
+    SessionStart,
+    SessionShutdown,
+    SessionForked,
+    SessionTreeNavigated,
+    AgentSettled,
+}
+
+impl IsolatedLifecycleKind {
+    fn parse(name: &str) -> Option<Self> {
+        match name {
+            "session_start" => Some(Self::SessionStart),
+            "session_shutdown" => Some(Self::SessionShutdown),
+            "session_forked" => Some(Self::SessionForked),
+            "session_tree_navigated" => Some(Self::SessionTreeNavigated),
+            "agent_settled" => Some(Self::AgentSettled),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IsolatedMiddlewarePoint {
+    ModelCall,
+    ToolCall,
+    Compaction,
+    SystemPrompt,
+}
+
+impl IsolatedMiddlewarePoint {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::ModelCall => "model_call",
+            Self::ToolCall => "tool_call",
+            Self::Compaction => "compaction",
+            Self::SystemPrompt => "system_prompt",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct IsolatedToolSpec {
+    pub(crate) name: String,
+    pub(crate) description: String,
+    pub(crate) parameters: JsonValue,
+    pub(crate) callback_key: String,
+    pub(crate) execution_mode: ExecutionMode,
+    pub(crate) timeout: Option<Duration>,
+    pub(crate) read_only: bool,
+    pub(crate) scope: ToolScope,
+    pub(crate) exposure: loom_core::ToolExposure,
+    pub(crate) namespace: Option<String>,
+    pub(crate) default_active: bool,
+    pub(crate) annotations: ToolAnnotations,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum IsolatedRegistration {
+    Tool(IsolatedToolSpec),
+    Hook {
+        kind: IsolatedHookKind,
+        event_name: String,
+        callback_key: String,
+    },
+    Lifecycle {
+        kind: IsolatedLifecycleKind,
+        callback_key: String,
+    },
+    Bus {
+        topic: String,
+        callback_key: String,
+    },
+    Middleware {
+        id: String,
+        callbacks: Vec<(IsolatedMiddlewarePoint, String)>,
+    },
+    Command {
+        spec: RichCommandSpec,
+        callback_key: String,
+    },
+    Resource {
+        kind: ResourceKind,
+        name: String,
+        content: String,
+        metadata: JsonValue,
+    },
+    Subagent(JsonValue),
+    CustomSlot {
+        slot: String,
+        value: JsonValue,
+    },
+}
+
+pub(crate) struct IsolatedSetupState {
+    pub(crate) extension_id: String,
+    pub(crate) generation: u64,
+    pub(crate) root_dir: Option<PathBuf>,
+    pub(crate) config: JsonValue,
+    pub(crate) callback_timeout: Duration,
+    pub(crate) router: Arc<dyn HostServiceRouter>,
+    pub(crate) active_call: Option<ActiveVmCall>,
+    pub(crate) accepting: bool,
+    pub(crate) next_seq: u64,
+    pub(crate) registrations: Vec<IsolatedRegistration>,
+}
+
+impl IsolatedSetupState {
+    pub(crate) fn new(
+        extension_id: String,
+        generation: u64,
+        root_dir: Option<PathBuf>,
+        config: JsonValue,
+        callback_timeout: Duration,
+        router: Arc<dyn HostServiceRouter>,
+    ) -> Self {
+        Self {
+            extension_id,
+            generation,
+            root_dir,
+            config,
+            callback_timeout,
+            router,
+            active_call: None,
+            accepting: false,
+            next_seq: 0,
+            registrations: Vec::new(),
+        }
+    }
+
+    pub(crate) fn next_key(&mut self, prefix: &str, name: &str) -> String {
+        self.next_seq += 1;
+        format!("{prefix}:{name}:{}", self.next_seq)
+    }
+
+    pub(crate) fn active_call(&self, what: &str) -> LuaResult<ActiveVmCall> {
+        self.active_call
+            .clone()
+            .ok_or_else(|| reg_err(format!("{what}: no active execution context")))
+    }
+
+    pub(crate) fn ensure_accepting(&self, what: &str) -> LuaResult<()> {
+        if self.accepting {
+            Ok(())
+        } else {
+            Err(reg_err(format!(
+                "{what} can only be called while extension scripts are loading"
+            )))
+        }
+    }
+}
+
+pub(crate) fn reg_err(message: impl Into<String>) -> mlua::Error {
+    mlua::Error::RuntimeError(message.into())
+}
+
+pub(crate) fn expect_table(value: Value, context: &str) -> LuaResult<Table> {
+    match value {
+        Value::Table(table) => Ok(table),
+        other => Err(reg_err(format!(
+            "{context}: expected a table argument, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+fn required_string(table: &Table, key: &str, context: &str) -> LuaResult<String> {
+    match field(table, key) {
+        Value::String(s) => Ok(s.to_string_lossy()),
+        Value::Nil => Err(reg_err(format!(
+            "{context}: `{key}` is required and must be a string"
+        ))),
+        other => Err(reg_err(format!(
+            "{context}: `{key}` must be a string, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+pub(crate) fn optional_string(
+    table: &Table,
+    key: &str,
+    context: &str,
+) -> LuaResult<Option<String>> {
+    match field(table, key) {
+        Value::Nil => Ok(None),
+        Value::String(s) => Ok(Some(s.to_string_lossy())),
+        other => Err(reg_err(format!(
+            "{context}: `{key}` must be a string, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+fn optional_bool(table: &Table, key: &str, context: &str) -> LuaResult<bool> {
+    match field(table, key) {
+        Value::Nil => Ok(false),
+        Value::Boolean(b) => Ok(b),
+        other => Err(reg_err(format!(
+            "{context}: `{key}` must be a boolean, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+fn optional_unsigned(table: &Table, key: &str, context: &str) -> LuaResult<Option<u64>> {
+    match field(table, key) {
+        Value::Nil => Ok(None),
+        Value::Integer(value) if value >= 0 => Ok(Some(value as u64)),
+        Value::Number(value) if value >= 0.0 && value.fract() == 0.0 => Ok(Some(value as u64)),
+        Value::Integer(_) | Value::Number(_) => Err(reg_err(format!(
+            "{context}: `{key}` must be a non-negative integer"
+        ))),
+        other => Err(reg_err(format!(
+            "{context}: `{key}` must be a number, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+fn required_function(table: &Table, key: &str, context: &str) -> LuaResult<Function> {
+    match field(table, key) {
+        Value::Function(func) => Ok(func),
+        Value::Nil => Err(reg_err(format!(
+            "{context}: `{key}` is required and must be a function"
+        ))),
+        other => Err(reg_err(format!(
+            "{context}: `{key}` must be a function, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+pub(crate) fn store_callback(lua: &Lua, key: &str, callback: Function) -> LuaResult<()> {
+    let callbacks: Table = lua.named_registry_value(CALLBACKS_KEY)?;
+    callbacks.set(key, callback)
+}
+
+fn parse_output_mode(table: &Table, context: &str) -> LuaResult<CommandOutputMode> {
+    match field(table, "output_mode") {
+        Value::Nil => Ok(CommandOutputMode::Display),
+        Value::String(s) => match s.to_string_lossy().as_str() {
+            "display" => Ok(CommandOutputMode::Display),
+            "submit_to_model" => Ok(CommandOutputMode::SubmitToModel),
+            "silent" => Ok(CommandOutputMode::Silent),
+            other => Err(reg_err(format!(
+                "{context}: `output_mode` must be 'display', 'submit_to_model', or 'silent', got `{other}`"
+            ))),
+        },
+        other => Err(reg_err(format!(
+            "{context}: `output_mode` must be a string, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+/// Installs a fresh per-extension `loom` global table and internal registry
+/// entries inside the isolated VM.
+pub(crate) fn setup_isolated_lua(
+    lua: &Lua,
+    state: &Rc<RefCell<IsolatedSetupState>>,
+) -> LuaResult<()> {
+    let callbacks = lua.create_table()?;
+    lua.set_named_registry_value(CALLBACKS_KEY, callbacks)?;
+
+    let loom = lua.create_table()?;
+    install_json(lua, &loom)?;
+    install_tool_registration(lua, &loom, state)?;
+    install_hook_registration(lua, &loom, state)?;
+    install_command_registration(lua, &loom, state)?;
+    install_middleware_registration(lua, &loom, state)?;
+    install_slot_and_resources(lua, &loom, state)?;
+    install_bus(lua, &loom, state)?;
+    install_cache(lua, &loom, state)?;
+    install_ui(lua, &loom, state)?;
+    install_session_helpers(lua, &loom, state)?;
+
+    lua.globals().set("loom", loom)?;
+    Ok(())
+}
+
+fn install_tool_registration(
+    lua: &Lua,
+    loom: &Table,
+    state: &Rc<RefCell<IsolatedSetupState>>,
+) -> LuaResult<()> {
+    let st = Rc::clone(state);
+    loom.set(
+        "register_tool",
+        lua.create_function(move |lua, arg: Value| -> LuaResult<()> {
+            st.borrow().ensure_accepting("loom.register_tool")?;
+            let spec = expect_table(arg, "loom.register_tool")?;
+            let name = required_string(&spec, "name", "loom.register_tool")?;
+            if name.trim().is_empty() {
+                return Err(reg_err("loom.register_tool: `name` must not be empty"));
+            }
+            let context = format!("loom.register_tool `{name}`");
+            let description = optional_string(&spec, "description", &context)?.unwrap_or_default();
+            let mut schema_val = field(&spec, "schema");
+            if matches!(schema_val, Value::Nil) {
+                schema_val = field(&spec, "parameters");
+            }
+            let mut parameters = match schema_val {
+                Value::Nil => json!({ "type": "object", "properties": {} }),
+                value @ Value::Table(_) => lua_to_json(value)
+                    .map_err(|e| reg_err(format!("{context}: invalid `schema`: {e}")))?,
+                other => {
+                    return Err(reg_err(format!(
+                        "{context}: `schema` must be a table, got {}",
+                        other.type_name()
+                    )));
+                }
+            };
+            normalize_json_schema_arrays(&mut parameters);
+            validate_tool_schema(&name, &parameters)
+                .map_err(|e| reg_err(format!("{context}: {e}")))?;
+
+            let execution_mode = match field(&spec, "execution_mode") {
+                Value::Nil => ExecutionMode::Parallel,
+                Value::String(mode) => match mode.to_string_lossy().as_str() {
+                    "parallel" => ExecutionMode::Parallel,
+                    "sequential" => ExecutionMode::Sequential,
+                    other => {
+                        return Err(reg_err(format!(
+                            "{context}: `execution_mode` must be 'parallel' or 'sequential', got `{other}`"
+                        )));
+                    }
+                },
+                other => {
+                    return Err(reg_err(format!(
+                        "{context}: `execution_mode` must be a string, got {}",
+                        other.type_name()
+                    )));
+                }
+            };
+            let timeout = match optional_unsigned(&spec, "timeout_ms", &context)? {
+                None => None,
+                Some(0) => {
+                    return Err(reg_err(format!(
+                        "{context}: `timeout_ms` must be greater than 0"
+                    )));
+                }
+                Some(ms) => Some(Duration::from_millis(ms)),
+            };
+            let read_only = optional_bool(&spec, "read_only", &context)?;
+            let scope = match field(&spec, "scope") {
+                Value::Nil => ToolScope::All,
+                Value::String(s) => match s.to_string_lossy().as_str() {
+                    "all" => ToolScope::All,
+                    "main" => ToolScope::Main,
+                    other => {
+                        return Err(reg_err(format!(
+                            "{context}: `scope` must be 'all' or 'main', got `{other}`"
+                        )));
+                    }
+                },
+                other => {
+                    return Err(reg_err(format!(
+                        "{context}: `scope` must be a string, got {}",
+                        other.type_name()
+                    )));
+                }
+            };
+            let exposure = parse_exposure(&spec, &context)?;
+            let namespace = parse_namespace(&spec, &context)?;
+            let default_active = parse_default_active(&spec, &context, exposure)?;
+            let annotations = parse_annotations_with_read_only(&spec, &context, read_only)?;
+            let execute = required_function(&spec, "execute", &context)?;
+            let callback_key = st.borrow_mut().next_key("tool", &name);
+            store_callback(lua, &callback_key, execute)?;
+            st.borrow_mut()
+                .registrations
+                .push(IsolatedRegistration::Tool(IsolatedToolSpec {
+                    name,
+                    description,
+                    parameters,
+                    callback_key,
+                    execution_mode,
+                    timeout,
+                    read_only,
+                    scope,
+                    exposure,
+                    namespace,
+                    default_active,
+                    annotations,
+                }));
+            Ok(())
+        })?,
+    )?;
+    Ok(())
+}
+
+fn install_hook_registration(
+    lua: &Lua,
+    loom: &Table,
+    state: &Rc<RefCell<IsolatedSetupState>>,
+) -> LuaResult<()> {
+    let st = Rc::clone(state);
+    loom.set(
+        "on",
+        lua.create_function(move |lua, (event_name, callback): (Value, Value)| {
+            st.borrow().ensure_accepting("loom.on")?;
+            let event_name = match event_name {
+                Value::String(s) => s.to_string_lossy(),
+                other => {
+                    return Err(reg_err(format!(
+                        "loom.on: event name must be a string, got {}",
+                        other.type_name()
+                    )));
+                }
+            };
+            let func = match callback {
+                Value::Function(f) => f,
+                other => {
+                    return Err(reg_err(format!(
+                        "loom.on `{event_name}`: callback must be a function, got {}",
+                        other.type_name()
+                    )));
+                }
+            };
+            if let Some(kind) = IsolatedHookKind::parse(&event_name) {
+                let key = st.borrow_mut().next_key("hook", &event_name);
+                store_callback(lua, &key, func)?;
+                st.borrow_mut()
+                    .registrations
+                    .push(IsolatedRegistration::Hook {
+                        kind,
+                        event_name,
+                        callback_key: key,
+                    });
+                return Ok(());
+            }
+            if let Some(kind) = IsolatedLifecycleKind::parse(&event_name) {
+                let key = st.borrow_mut().next_key("lifecycle", &event_name);
+                store_callback(lua, &key, func)?;
+                st.borrow_mut()
+                    .registrations
+                    .push(IsolatedRegistration::Lifecycle {
+                        kind,
+                        callback_key: key,
+                    });
+                return Ok(());
+            }
+            Err(reg_err(format!(
+                "loom.on: unsupported event `{event_name}`"
+            )))
+        })?,
+    )?;
+    Ok(())
+}
+
+fn install_command_registration(
+    lua: &Lua,
+    loom: &Table,
+    state: &Rc<RefCell<IsolatedSetupState>>,
+) -> LuaResult<()> {
+    let st = Rc::clone(state);
+    loom.set(
+        "register_command",
+        lua.create_function(move |lua, arg: Value| {
+            st.borrow().ensure_accepting("loom.register_command")?;
+            let table = expect_table(arg, "loom.register_command")?;
+            let name = required_string(&table, "name", "loom.register_command")?;
+            if name.trim().is_empty() || name.starts_with('/') {
+                return Err(reg_err(format!(
+                    "loom.register_command `{name}`: invalid command name"
+                )));
+            }
+            let context = format!("loom.register_command `{name}`");
+            let spec = RichCommandSpec {
+                name: name.clone(),
+                description: optional_string(&table, "description", &context)?,
+                argument_hint: optional_string(&table, "argument_hint", &context)?,
+                output_mode: parse_output_mode(&table, &context)?,
+                action: optional_string(&table, "action", &context)?,
+                hidden: optional_bool(&table, "hidden", &context)?,
+                overrides_local: optional_bool(&table, "overrides_local", &context)?,
+            };
+            let execute = required_function(&table, "execute", &context)?;
+            let callback_key = st.borrow_mut().next_key("command", &name);
+            store_callback(lua, &callback_key, execute)?;
+            st.borrow_mut()
+                .registrations
+                .push(IsolatedRegistration::Command { spec, callback_key });
+            Ok(())
+        })?,
+    )?;
+    Ok(())
+}
+
+fn install_middleware_registration(
+    lua: &Lua,
+    loom: &Table,
+    state: &Rc<RefCell<IsolatedSetupState>>,
+) -> LuaResult<()> {
+    let st = Rc::clone(state);
+    loom.set(
+        "register_middleware",
+        lua.create_function(move |lua, arg: Value| {
+            st.borrow().ensure_accepting("loom.register_middleware")?;
+            let spec = expect_table(arg, "loom.register_middleware")?;
+            let explicit_name = optional_string(&spec, "name", "loom.register_middleware")?;
+            let mut callbacks = Vec::new();
+            for point in [
+                IsolatedMiddlewarePoint::ModelCall,
+                IsolatedMiddlewarePoint::ToolCall,
+                IsolatedMiddlewarePoint::Compaction,
+                IsolatedMiddlewarePoint::SystemPrompt,
+            ] {
+                match field(&spec, point.as_str()) {
+                    Value::Nil => {}
+                    Value::Function(func) => {
+                        let key = st.borrow_mut().next_key("mw", point.as_str());
+                        store_callback(lua, &key, func)?;
+                        callbacks.push((point, key));
+                    }
+                    other => {
+                        return Err(reg_err(format!(
+                            "loom.register_middleware: `{}` must be a function, got {}",
+                            point.as_str(),
+                            other.type_name()
+                        )));
+                    }
+                }
+            }
+            if callbacks.is_empty() {
+                return Err(reg_err(
+                    "loom.register_middleware: at least one middleware callback is required",
+                ));
+            }
+            let id = match explicit_name {
+                Some(name) if !name.trim().is_empty() => name,
+                _ => {
+                    let mut st_mut = st.borrow_mut();
+                    st_mut.next_seq += 1;
+                    format!("{}:middleware:{}", st_mut.extension_id, st_mut.next_seq)
+                }
+            };
+            st.borrow_mut()
+                .registrations
+                .push(IsolatedRegistration::Middleware { id, callbacks });
+            Ok(())
+        })?,
+    )?;
+    Ok(())
+}
+
+fn install_slot_and_resources(
+    lua: &Lua,
+    loom: &Table,
+    state: &Rc<RefCell<IsolatedSetupState>>,
+) -> LuaResult<()> {
+    let st = Rc::clone(state);
+    loom.set(
+        "register_slot",
+        lua.create_function(move |_, (slot, value): (Value, Value)| {
+            st.borrow().ensure_accepting("loom.register_slot")?;
+            let slot = match slot {
+                Value::String(s) => s.to_string_lossy(),
+                other => {
+                    return Err(reg_err(format!(
+                        "loom.register_slot: slot name must be a string, got {}",
+                        other.type_name()
+                    )));
+                }
+            };
+            if slot.trim().is_empty() {
+                return Err(reg_err("loom.register_slot: slot name must not be empty"));
+            }
+            let json = lua_to_json(value)
+                .map_err(|e| reg_err(format!("loom.register_slot `{slot}`: {e}")))?;
+            st.borrow_mut()
+                .registrations
+                .push(IsolatedRegistration::CustomSlot { slot, value: json });
+            Ok(())
+        })?,
+    )?;
+
+    let st = Rc::clone(state);
+    loom.set(
+        "register_skill",
+        lua.create_function(move |_, arg: Value| {
+            st.borrow().ensure_accepting("loom.register_skill")?;
+            let spec = expect_table(arg, "loom.register_skill")?;
+            let name = required_string(&spec, "name", "loom.register_skill")?;
+            let description = optional_string(&spec, "description", "loom.register_skill")?;
+            let instructions = required_string(&spec, "instructions", "loom.register_skill")?;
+            st.borrow_mut()
+                .registrations
+                .push(IsolatedRegistration::Resource {
+                    kind: ResourceKind::Skill,
+                    name,
+                    content: instructions,
+                    metadata: json!({ "description": description.unwrap_or_default() }),
+                });
+            Ok(())
+        })?,
+    )?;
+
+    let st = Rc::clone(state);
+    loom.set(
+        "register_template",
+        lua.create_function(move |_, arg: Value| {
+            st.borrow().ensure_accepting("loom.register_template")?;
+            let spec = expect_table(arg, "loom.register_template")?;
+            let name = required_string(&spec, "name", "loom.register_template")?;
+            let description = optional_string(&spec, "description", "loom.register_template")?;
+            let template = required_string(&spec, "template", "loom.register_template")?;
+            st.borrow_mut()
+                .registrations
+                .push(IsolatedRegistration::Resource {
+                    kind: ResourceKind::Prompt,
+                    name,
+                    content: template,
+                    metadata: json!({ "description": description.unwrap_or_default() }),
+                });
+            Ok(())
+        })?,
+    )?;
+
+    let st = Rc::clone(state);
+    loom.set(
+        "register_subagent",
+        lua.create_function(move |_, arg: Value| {
+            st.borrow().ensure_accepting("loom.register_subagent")?;
+            let value =
+                lua_to_json(arg).map_err(|e| reg_err(format!("loom.register_subagent: {e}")))?;
+            if !value.is_object() {
+                return Err(reg_err("loom.register_subagent: expected a table argument"));
+            }
+            st.borrow_mut()
+                .registrations
+                .push(IsolatedRegistration::Subagent(value));
+            Ok(())
+        })?,
+    )?;
+    Ok(())
+}

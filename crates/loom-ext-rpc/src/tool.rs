@@ -46,10 +46,7 @@ impl RpcTool {
             descriptor.exposure,
             ToolExposure::Deferred | ToolExposure::Hidden
         ));
-        let annotations = descriptor.annotations.unwrap_or_else(|| ToolAnnotations {
-            read_only_hint: descriptor.read_only,
-            ..ToolAnnotations::default()
-        });
+        let annotations = descriptor.effective_annotations();
         Ok(Self {
             process,
             context,

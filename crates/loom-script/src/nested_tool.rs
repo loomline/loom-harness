@@ -110,7 +110,10 @@ pub(crate) fn attach_execute_tool(
               (name, args, options): (Value, Value, Option<Value>)|
               -> LuaResult<Value> {
             let tool_name = parse_tool_name(name)?;
-            let arguments = lua_to_json(args).map_err(lua_error)?;
+            let arguments = match lua_to_json(args).map_err(lua_error)? {
+                serde_json::Value::Null => serde_json::json!({}),
+                other => other,
+            };
             let options = match options {
                 Some(options) => parse_options(options)?,
                 None => None,
@@ -120,7 +123,22 @@ pub(crate) fn attach_execute_tool(
             let (reentrant_tx, reentrant_rx) = mpsc::channel::<ReentrantRequest>();
             stack.push(reentrant_tx);
             let _guard = StackGuard(stack);
-            let host_context = context.clone();
+            let child_cancel = match context.active_tool_call() {
+                Some(active) => active.cancel.child_token(),
+                None => context
+                    .cancel_token()
+                    .map(loom_core::CancellationToken::child_token)
+                    .unwrap_or_default(),
+            };
+            let host_context = if let Some(active) = context.active_tool_call() {
+                context.clone().with_active_tool_call(
+                    active.call_id.clone(),
+                    active.depth,
+                    child_cancel.clone(),
+                )
+            } else {
+                context.clone().with_cancel_token(child_cancel.clone())
+            };
             let spawn_tool_name = tool_name.clone();
             let spawned = std::thread::Builder::new()
                 .name("loom-nested-tool".to_string())
@@ -172,6 +190,7 @@ pub(crate) fn attach_execute_tool(
                     Err(TryRecvError::Empty) => {}
                 }
                 if deadline.get().is_some_and(|at| Instant::now() >= at) {
+                    child_cancel.cancel();
                     break Err(timeout_error());
                 }
                 if reentrant_open {
@@ -199,6 +218,7 @@ pub(crate) fn attach_execute_tool(
                     Some(at) => {
                         let now = Instant::now();
                         if now >= at {
+                            child_cancel.cancel();
                             break Err(timeout_error());
                         }
                         (at - now).min(Duration::from_millis(2))

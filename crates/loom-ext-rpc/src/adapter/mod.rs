@@ -1,0 +1,453 @@
+//! Async Tokio [`RuntimeAdapter`] implementation for out-of-process JSON-RPC
+//! extensions.
+
+pub mod config;
+mod contributions;
+pub mod protocol;
+mod transport;
+mod transport_io;
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use loom_core::{ErrorKind, ErrorPhase, LoomError};
+use loom_ext::abi::{
+    ABI_API_VERSION, AbiExecutionScope, AdapterGeneration, AdapterPreview, BusEnvelope,
+    ExtensionContribution, ExtensionContributionSet, ExtensionLoadError, ExtensionLoadSpec,
+    HostServiceRouter, LifecycleEvent, NamedMiddleware, RpcMethodContribution, RuntimeAdapter,
+    ServiceCall, ServiceError, ToolContribution,
+};
+use serde_json::json;
+
+pub use config::{
+    DEFAULT_ABI_REQUEST_TIMEOUT_MS, DEFAULT_ABI_STARTUP_TIMEOUT_MS, RpcLaunchSpec, RpcLimitsConfig,
+    UNSUPPORTED_RPC_CAPABILITIES,
+};
+pub use protocol::{
+    AbiCommandCallParams, AbiCommandDescriptor, AbiInitializeParams, AbiInitializeResult,
+    AbiToolCallParams, HookCallParams, HookDecisionResponse, MiddlewareDescriptor,
+    MiddlewareModelCallParams, MiddlewareModelCallResponse, RpcMethodDescriptor,
+    SUPPORTED_RPC_HOOKS, ServiceInvokeParams,
+};
+
+use config::validate_and_negotiate;
+use contributions::{
+    RpcAbiCommand, RpcAbiHook, RpcAbiMiddleware, RpcAbiServiceHandler, RpcAbiTool,
+};
+use transport::RpcAsyncTransport;
+
+/// Runtime identifier matched against `AbiManifest::runtime`.
+pub const RPC_RUNTIME_KIND: &str = "rpc";
+
+/// Preview-only router that denies every `service/invoke` call so preview
+/// handshakes remain side-effect-free.
+struct PreviewDenyRouter;
+
+#[async_trait]
+impl HostServiceRouter for PreviewDenyRouter {
+    async fn invoke(&self, call: ServiceCall) -> Result<serde_json::Value, ServiceError> {
+        Err(ServiceError::CapabilityDenied {
+            capability: format!("preview:{}:{}", call.service, call.method),
+        })
+    }
+
+    fn supports_service(&self, _service: &str) -> bool {
+        false
+    }
+
+    fn service_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+struct LoadedRpcExtension {
+    extension_id: String,
+    transport: RpcAsyncTransport,
+    bus_topics: BTreeSet<String>,
+}
+
+/// Active generation owned by [`RpcRuntimeAdapter`].
+pub struct RpcAdapterGeneration {
+    generation: u64,
+    contributions: ExtensionContributionSet,
+    load_errors: Vec<ExtensionLoadError>,
+    extensions: Vec<LoadedRpcExtension>,
+}
+
+#[async_trait]
+impl AdapterGeneration for RpcAdapterGeneration {
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn contributions(&self) -> &ExtensionContributionSet {
+        &self.contributions
+    }
+
+    fn load_errors(&self) -> &[ExtensionLoadError] {
+        &self.load_errors
+    }
+
+    async fn dispatch_lifecycle(
+        &self,
+        event: LifecycleEvent,
+        scope: AbiExecutionScope,
+    ) -> Result<(), LoomError> {
+        let mut first_error = None;
+        for ext in &self.extensions {
+            ext.transport.set_active_scope(scope.clone());
+            let params = json!({
+                "event": &event,
+                "scope": &scope,
+            });
+            if let Err(error) = ext.transport.notify("lifecycle/notify", params).await
+                && first_error.is_none()
+            {
+                first_error = Some(LoomError::new(
+                    error.kind,
+                    format!(
+                        "RPC extension `{}` lifecycle/notify failed: {}",
+                        ext.extension_id, error.message
+                    ),
+                ));
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    async fn dispatch_bus(&self, envelope: BusEnvelope) -> Result<(), LoomError> {
+        let mut first_error = None;
+        for ext in &self.extensions {
+            if !matches_bus_topic(&ext.bus_topics, &envelope.topic) {
+                continue;
+            }
+            ext.transport.set_active_scope(envelope.scope.clone());
+            let params = match serde_json::to_value(&envelope) {
+                Ok(value) => value,
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(LoomError::new(
+                            ErrorKind::Internal,
+                            format!("failed to serialize bus envelope: {error}"),
+                        ));
+                    }
+                    continue;
+                }
+            };
+            if let Err(error) = ext.transport.notify("bus/deliver", params).await
+                && first_error.is_none()
+            {
+                first_error = Some(LoomError::new(
+                    error.kind,
+                    format!(
+                        "RPC extension `{}` bus/deliver failed: {}",
+                        ext.extension_id, error.message
+                    ),
+                ));
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    async fn shutdown(&self, grace: Duration) -> Result<(), LoomError> {
+        let futures = self
+            .extensions
+            .iter()
+            .map(|ext| ext.transport.shutdown(grace));
+        let results = futures::future::join_all(futures).await;
+        for result in results {
+            result?;
+        }
+        Ok(())
+    }
+}
+
+fn matches_bus_topic(topics: &BTreeSet<String>, topic: &str) -> bool {
+    topics.contains("*") || topics.contains(topic)
+}
+
+/// Unified async [`RuntimeAdapter`] for out-of-process JSON-RPC extensions.
+#[derive(Debug, Clone)]
+pub struct RpcRuntimeAdapter {
+    default_scope: AbiExecutionScope,
+    workspace: Option<PathBuf>,
+}
+
+impl Default for RpcRuntimeAdapter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RpcRuntimeAdapter {
+    pub fn new() -> Self {
+        Self {
+            default_scope: AbiExecutionScope::root("default"),
+            workspace: None,
+        }
+    }
+
+    pub fn with_default_scope(mut self, scope: AbiExecutionScope) -> Self {
+        self.default_scope = scope;
+        self
+    }
+
+    pub fn with_workspace(mut self, workspace: impl Into<PathBuf>) -> Self {
+        self.workspace = Some(workspace.into());
+        self
+    }
+
+    fn effective_scope(&self, spec: &ExtensionLoadSpec) -> AbiExecutionScope {
+        let mut scope = self.default_scope.clone();
+        if scope.workspace.is_none() {
+            scope.workspace = self.workspace.clone().or_else(|| spec.root_dir.clone());
+        }
+        scope
+    }
+
+    fn workspace_string(&self, spec: &ExtensionLoadSpec, launch: &RpcLaunchSpec) -> String {
+        let path = self
+            .workspace
+            .clone()
+            .or_else(|| launch.resolve_cwd(spec.root_dir.as_deref()))
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let text = path.to_string_lossy().into_owned();
+        if text.is_empty() {
+            ".".to_string()
+        } else {
+            text
+        }
+    }
+
+    async fn initialize_one(
+        &self,
+        generation: u64,
+        spec: &ExtensionLoadSpec,
+        host_capabilities: &BTreeSet<String>,
+        router: Arc<dyn HostServiceRouter>,
+        preview: bool,
+    ) -> Result<(RpcAsyncTransport, ExtensionContribution, BTreeSet<String>), LoomError> {
+        let (launch, granted) = validate_and_negotiate(spec, host_capabilities)?;
+        let scope = self.effective_scope(spec);
+        let workspace = self.workspace_string(spec, &launch);
+        let transport = RpcAsyncTransport::spawn(
+            spec.id.clone(),
+            generation,
+            &launch,
+            spec.root_dir.as_deref(),
+            scope.clone(),
+            router,
+        )?;
+
+        let init_result = async {
+            let init_params = AbiInitializeParams {
+                protocol_version: crate::protocol::RPC_PROTOCOL_VERSION,
+                api_version: ABI_API_VERSION,
+                extension_id: spec.id.clone(),
+                generation,
+                capabilities: granted.iter().cloned().collect(),
+                config: spec.config.clone(),
+                workspace,
+                scope: scope.clone(),
+                preview,
+            };
+            let params_value = serde_json::to_value(&init_params).map_err(|error| {
+                LoomError::new(
+                    ErrorKind::Internal,
+                    format!("failed to serialize initialize params: {error}"),
+                )
+            })?;
+            let response = transport
+                .request(
+                    "initialize",
+                    params_value,
+                    transport.startup_timeout(),
+                    None,
+                    None,
+                )
+                .await?;
+            let parsed: AbiInitializeResult =
+                serde_json::from_value(response).map_err(|error| {
+                    LoomError::new(
+                        ErrorKind::Upstream,
+                        format!(
+                            "RPC extension `{}` returned invalid initialize result: {error}",
+                            spec.id
+                        ),
+                    )
+                    .with_phase(ErrorPhase::Protocol)
+                })?;
+            parsed.validate(&spec.id, &granted)?;
+            let (contribution, bus_topics) = build_contribution(spec, &transport, &scope, parsed)?;
+            contribution.validate()?;
+            Ok::<_, LoomError>((contribution, bus_topics))
+        }
+        .await;
+
+        match init_result {
+            Ok((contribution, bus_topics)) => Ok((transport, contribution, bus_topics)),
+            Err(error) => {
+                let _ = transport.shutdown(launch.limits.shutdown_grace()).await;
+                Err(error)
+            }
+        }
+    }
+}
+
+fn build_contribution(
+    spec: &ExtensionLoadSpec,
+    transport: &RpcAsyncTransport,
+    default_scope: &AbiExecutionScope,
+    init: AbiInitializeResult,
+) -> Result<(ExtensionContribution, BTreeSet<String>), LoomError> {
+    let mut contribution = ExtensionContribution::new(spec.id.clone(), spec.origin.clone());
+    for descriptor in init.tools {
+        let tool =
+            RpcAbiTool::from_descriptor(descriptor, transport.clone(), default_scope.clone())
+                .map_err(|msg| {
+                    LoomError::new(
+                        ErrorKind::Upstream,
+                        format!("RPC extension `{}` invalid tool descriptor: {msg}", spec.id),
+                    )
+                    .with_phase(ErrorPhase::Protocol)
+                })?;
+        contribution
+            .tools
+            .push(ToolContribution::new(spec.origin.clone(), Arc::new(tool)));
+    }
+    for descriptor in init.commands {
+        let command = RpcAbiCommand::new(transport.clone(), descriptor.to_rich_spec());
+        contribution.commands.push(Arc::new(command));
+    }
+    if !init.hooks.is_empty() {
+        let supported: BTreeSet<String> = init.hooks.into_iter().collect();
+        contribution.hooks.push(Arc::new(RpcAbiHook::new(
+            transport.clone(),
+            supported,
+            default_scope.clone(),
+        )));
+    }
+    for descriptor in init.middlewares {
+        let id = descriptor.id().to_string();
+        let middleware =
+            RpcAbiMiddleware::new(id.clone(), transport.clone(), default_scope.clone());
+        contribution
+            .middlewares
+            .push(NamedMiddleware::new(id, Arc::new(middleware)));
+    }
+    for rpc_method in init.rpc_methods {
+        let handler = RpcAbiServiceHandler::new(
+            spec.id.clone(),
+            rpc_method.method.clone(),
+            rpc_method.required_capability.clone(),
+            transport.clone(),
+        );
+        contribution.rpc_methods.push(RpcMethodContribution::new(
+            spec.id.clone(),
+            rpc_method.method,
+            rpc_method.required_capability,
+            Arc::new(handler),
+        ));
+    }
+    for (slot, values) in init.custom_slots {
+        for value in values {
+            contribution.push_custom_slot(slot.clone(), value);
+        }
+    }
+    let bus_topics: BTreeSet<String> = init.bus_topics.into_iter().collect();
+    Ok((contribution, bus_topics))
+}
+
+#[async_trait]
+impl RuntimeAdapter for RpcRuntimeAdapter {
+    fn runtime_kind(&self) -> &str {
+        RPC_RUNTIME_KIND
+    }
+
+    async fn preview(
+        &self,
+        specs: &[ExtensionLoadSpec],
+        host_capabilities: &BTreeSet<String>,
+    ) -> Result<AdapterPreview, LoomError> {
+        let mut preview = AdapterPreview::default();
+        let deny_router: Arc<dyn HostServiceRouter> = Arc::new(PreviewDenyRouter);
+        for spec in specs {
+            match self
+                .initialize_one(0, spec, host_capabilities, Arc::clone(&deny_router), true)
+                .await
+            {
+                Ok((transport, contribution, _bus_topics)) => {
+                    let grace = RpcLaunchSpec::from_load_spec(spec)
+                        .map(|launch| launch.limits.shutdown_grace())
+                        .unwrap_or(crate::process::DEFAULT_SHUTDOWN_GRACE);
+                    let _ = transport.shutdown(grace).await;
+                    preview.contributions.push(contribution);
+                }
+                Err(error) => {
+                    preview.load_errors.push(ExtensionLoadError::new(
+                        spec.id.clone(),
+                        RPC_RUNTIME_KIND,
+                        error.message,
+                    ));
+                }
+            }
+        }
+        Ok(preview)
+    }
+
+    async fn load_generation(
+        &self,
+        generation: u64,
+        specs: &[ExtensionLoadSpec],
+        host_capabilities: &BTreeSet<String>,
+        router: Arc<dyn HostServiceRouter>,
+    ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
+        let mut contributions = ExtensionContributionSet::new();
+        let mut load_errors = Vec::new();
+        let mut extensions = Vec::new();
+        for spec in specs {
+            match self
+                .initialize_one(
+                    generation,
+                    spec,
+                    host_capabilities,
+                    Arc::clone(&router),
+                    false,
+                )
+                .await
+            {
+                Ok((transport, contribution, bus_topics)) => {
+                    contributions.push(contribution);
+                    extensions.push(LoadedRpcExtension {
+                        extension_id: spec.id.clone(),
+                        transport,
+                        bus_topics,
+                    });
+                }
+                Err(error) => {
+                    load_errors.push(ExtensionLoadError::new(
+                        spec.id.clone(),
+                        RPC_RUNTIME_KIND,
+                        error.message,
+                    ));
+                }
+            }
+        }
+        Ok(Box::new(RpcAdapterGeneration {
+            generation,
+            contributions,
+            load_errors,
+            extensions,
+        }))
+    }
+}

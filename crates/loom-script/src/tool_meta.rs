@@ -7,6 +7,59 @@ use crate::convert::field;
 use crate::lua_api::reg_err;
 
 const MAX_NAMESPACE_LEN: usize = 64;
+const SCHEMA_ARRAY_KEYWORDS: &[&str] =
+    &["required", "anyOf", "oneOf", "allOf", "enum", "prefixItems"];
+
+/// Normalizes empty Lua tables (`{}`) that became empty JSON objects in JSON
+/// Schema array keywords into empty JSON arrays (`[]`).
+///
+/// Literal data keywords (`default`, `const`, `examples`) and `enum` element
+/// values are left untouched so object literals remain objects.
+pub(crate) fn normalize_json_schema_arrays(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, child) in map.iter_mut() {
+                if SCHEMA_ARRAY_KEYWORDS.contains(&key.as_str()) {
+                    if let serde_json::Value::Object(empty) = child
+                        && empty.is_empty()
+                    {
+                        *child = serde_json::Value::Array(Vec::new());
+                        continue;
+                    }
+                    if key == "enum" {
+                        continue;
+                    }
+                }
+                if matches!(key.as_str(), "default" | "const" | "examples") {
+                    continue;
+                }
+                normalize_json_schema_arrays(child);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items.iter_mut() {
+                normalize_json_schema_arrays(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Validates a normalized tool JSON Schema at registration time via
+/// `loom_core::validate_tool_arguments` so malformed schemas and external
+/// `$ref`s fail fast on load instead of on first invocation.
+pub(crate) fn validate_tool_schema(
+    tool_name: &str,
+    schema: &serde_json::Value,
+) -> Result<(), String> {
+    if let Err(error) =
+        loom_core::validate_tool_arguments(tool_name, schema, serde_json::Value::Null)
+        && let Some(detail) = error.message.split_once("invalid tool schema: ")
+    {
+        return Err(format!("invalid `schema`: {}", detail.1));
+    }
+    Ok(())
+}
 
 pub(crate) fn parse_exposure(spec: &Table, context: &str) -> LuaResult<ToolExposure> {
     match field(spec, "exposure") {
@@ -118,18 +171,48 @@ fn annotation_path_arg(table: &Table, context: &str) -> LuaResult<Option<String>
     annotation_string_arg(table, "path_arg", context, "path_arg")
 }
 
-pub(crate) fn parse_annotations(spec: &Table, context: &str) -> LuaResult<ToolAnnotations> {
+fn optional_annotation_flag(table: &Table, key: &str, context: &str) -> LuaResult<Option<bool>> {
+    match field(table, key) {
+        Value::Nil => Ok(None),
+        Value::Boolean(value) => Ok(Some(value)),
+        other => Err(reg_err(format!(
+            "{context}: `annotations.{key}` must be a boolean, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+pub(crate) fn parse_annotations_with_read_only(
+    spec: &Table,
+    context: &str,
+    read_only: bool,
+) -> LuaResult<ToolAnnotations> {
     match field(spec, "annotations") {
-        Value::Nil => Ok(ToolAnnotations::default()),
-        Value::Table(table) => Ok(ToolAnnotations {
-            read_only_hint: annotation_flag(&table, "read_only_hint", context)?,
-            destructive_hint: annotation_flag(&table, "destructive_hint", context)?,
-            idempotent_hint: annotation_flag(&table, "idempotent_hint", context)?,
-            open_world_hint: annotation_flag(&table, "open_world_hint", context)?,
-            file_edit_hint: annotation_flag(&table, "file_edit_hint", context)?,
-            shell_command_arg: annotation_shell_command_arg(&table, context)?,
-            path_arg: annotation_path_arg(&table, context)?,
+        Value::Nil => Ok(ToolAnnotations {
+            read_only_hint: read_only,
+            ..ToolAnnotations::default()
         }),
+        Value::Table(table) => {
+            let explicit_hint = optional_annotation_flag(&table, "read_only_hint", context)?;
+            let read_only_hint = match explicit_hint {
+                None => read_only,
+                Some(hint) if hint == read_only => hint,
+                Some(hint) => {
+                    return Err(reg_err(format!(
+                        "{context}: `read_only` ({read_only}) conflicts with `annotations.read_only_hint` ({hint})"
+                    )));
+                }
+            };
+            Ok(ToolAnnotations {
+                read_only_hint,
+                destructive_hint: annotation_flag(&table, "destructive_hint", context)?,
+                idempotent_hint: annotation_flag(&table, "idempotent_hint", context)?,
+                open_world_hint: annotation_flag(&table, "open_world_hint", context)?,
+                file_edit_hint: annotation_flag(&table, "file_edit_hint", context)?,
+                shell_command_arg: annotation_shell_command_arg(&table, context)?,
+                path_arg: annotation_path_arg(&table, context)?,
+            })
+        }
         other => Err(reg_err(format!(
             "{context}: `annotations` must be a table, got {}",
             other.type_name()

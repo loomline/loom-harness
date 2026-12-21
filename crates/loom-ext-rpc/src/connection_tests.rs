@@ -546,3 +546,32 @@ fn log_and_notify_child_messages_are_accepted_without_failing_connection() {
     connection.close_input();
     connection.join_background();
 }
+
+#[test]
+fn late_response_after_eviction_warns_and_keeps_connection_healthy() {
+    let (connection, mut peer) = duplex(4096);
+    for id in 0..(MAX_ABANDONED_IDS as u64 + 2) {
+        let (sender, _receiver) = futures::channel::oneshot::channel();
+        connection.inner.lock_state().pending.insert(
+            id,
+            PendingRequest {
+                method: "abandoned".to_string(),
+                sender,
+            },
+        );
+        assert!(connection.inner.abandon_pending(id));
+    }
+    assert!(connection.inner.lock_state().abandoned.has_evicted());
+
+    let peer_thread = thread::spawn(move || {
+        // Send response for an evicted id before answering the live request.
+        peer.send(&json!({"jsonrpc": "2.0", "id": 0, "result": {"late": true}}));
+        let req = peer.read_value().unwrap();
+        peer.send(&json!({"jsonrpc": "2.0", "id": req["id"], "result": "still-alive"}));
+    });
+    let res = block_on(connection.request("ping", json!({}), Duration::from_secs(2))).unwrap();
+    assert_eq!(res, json!("still-alive"));
+    peer_thread.join().unwrap();
+    connection.close_input();
+    connection.join_background();
+}

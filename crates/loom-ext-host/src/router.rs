@@ -1,0 +1,284 @@
+//! Central host-service dispatch gate enforcing generation staleness,
+//! per-extension capability grants, scope policies, provenance stamping, and
+//! `ui://` resource authority ownership in one place across all runtimes.
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+
+use async_trait::async_trait;
+use loom_ext::abi::{
+    AbiExecutionScope, AgentKind, HostServiceRouter, ScopePolicy, ServiceCall, ServiceError,
+    ServiceHandler,
+};
+use loom_ui_contract::parse_ui_resource_uri;
+use serde_json::{Map, Value};
+
+/// Resolver mapping an execution scope to its fail-closed [`ScopePolicy`].
+pub type ScopePolicyResolver = Arc<dyn Fn(&AbiExecutionScope) -> ScopePolicy + Send + Sync>;
+
+struct RouterGenerationState {
+    generation: u64,
+    extension_grants: HashMap<String, BTreeSet<String>>,
+}
+
+/// Default scope policy: root is unrestricted; subagent and unknown custom
+/// agent kinds fail closed to [`ScopePolicy::subagent_default`].
+fn default_scope_policy(scope: &AbiExecutionScope) -> ScopePolicy {
+    match scope.agent_kind {
+        AgentKind::Root => ScopePolicy::root_unrestricted(),
+        AgentKind::Subagent | AgentKind::Custom(_) => ScopePolicy::subagent_default(),
+    }
+}
+
+/// Single central [`HostServiceRouter`] shared by all runtime adapters.
+pub struct ScopedServiceRouter {
+    generation: AtomicU64,
+    state: RwLock<RouterGenerationState>,
+    services: RwLock<HashMap<String, Arc<dyn ServiceHandler>>>,
+    scope_policy_resolver: RwLock<ScopePolicyResolver>,
+}
+
+impl ScopedServiceRouter {
+    pub fn new() -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            state: RwLock::new(RouterGenerationState {
+                generation: 0,
+                extension_grants: HashMap::new(),
+            }),
+            services: RwLock::new(HashMap::new()),
+            scope_policy_resolver: RwLock::new(Arc::new(default_scope_policy)),
+        }
+    }
+
+    pub fn current_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Atomically commits `generation` and its effective per-extension
+    /// capability grants.
+    pub fn sync_generation(
+        &self,
+        generation: u64,
+        extension_grants: HashMap<String, BTreeSet<String>>,
+    ) {
+        let mut state = self.state.write().expect("router state lock poisoned");
+        state.generation = generation;
+        state.extension_grants = extension_grants;
+        self.generation.store(generation, Ordering::Release);
+    }
+
+    /// Registers a standard or host-defined custom named service handler.
+    pub fn register_service(&self, handler: Arc<dyn ServiceHandler>) {
+        let name = handler.service_name().to_string();
+        self.services
+            .write()
+            .expect("router services lock poisoned")
+            .insert(name, handler);
+    }
+
+    /// Unregisters a service handler by name.
+    pub fn remove_service(&self, name: &str) -> Option<Arc<dyn ServiceHandler>> {
+        self.services
+            .write()
+            .expect("router services lock poisoned")
+            .remove(name)
+    }
+
+    /// Replaces the scope-policy resolver used on every gated service call.
+    pub fn set_scope_policy_resolver(&self, resolver: ScopePolicyResolver) {
+        *self
+            .scope_policy_resolver
+            .write()
+            .expect("router resolver lock poisoned") = resolver;
+    }
+
+    /// Returns whether `extension_id` holds `capability` in the active generation.
+    pub fn has_grant(&self, extension_id: &str, capability: &str) -> bool {
+        self.state
+            .read()
+            .expect("router state lock poisoned")
+            .extension_grants
+            .get(extension_id)
+            .is_some_and(|grants| grants.contains(capability))
+    }
+
+    /// Authoritative provenance stamping for content/input writes.
+    fn stamp_provenance(call: &mut ServiceCall) -> Result<(), ServiceError> {
+        let needs_stamp = (call.service == loom_ext::abi::SERVICE_SESSION_LOG
+            && call.method == "append_content")
+            || (call.service == loom_ext::abi::SERVICE_INPUT_ADMISSION
+                && call.method == "request_input");
+        if !needs_stamp {
+            return Ok(());
+        }
+        let Some(params_obj) = call.params.as_object_mut() else {
+            return Err(ServiceError::InvalidParams(format!(
+                "{}.{} requires a JSON object params payload",
+                call.service, call.method
+            )));
+        };
+        let source = format!("extension:{}", call.extension_id);
+        overwrite_provenance_field(params_obj, &source);
+        if call.service == loom_ext::abi::SERVICE_SESSION_LOG
+            && call.method == "append_content"
+            && let Some(payload_obj) = params_obj.get_mut("payload").and_then(Value::as_object_mut)
+        {
+            overwrite_provenance_field(payload_obj, &source);
+        }
+        Ok(())
+    }
+
+    /// Central `ui://` resource authority ownership enforcement.
+    fn verify_ui_resource_ownership(call: &ServiceCall) -> Result<(), ServiceError> {
+        if call.service != loom_ext::abi::SERVICE_UI
+            || (call.method != "declare_resource" && call.method != "withdraw_resource")
+        {
+            return Ok(());
+        }
+        let uri = if call.method == "declare_resource" {
+            call.params
+                .get("uri")
+                .or_else(|| call.params.get("declaration").and_then(|d| d.get("uri")))
+                .and_then(Value::as_str)
+        } else {
+            call.params.get("uri").and_then(Value::as_str)
+        };
+        let Some(uri) = uri else {
+            return Err(ServiceError::InvalidParams(format!(
+                "ui.{} requires a string `uri` field",
+                call.method
+            )));
+        };
+        let (authority, _path) = parse_ui_resource_uri(uri).map_err(|err| {
+            ServiceError::InvalidParams(format!("invalid ui resource uri: {err}"))
+        })?;
+        if authority != call.extension_id {
+            return Err(ServiceError::OwnershipViolation(format!(
+                "extension `{}` cannot {} ui resource owned by `{authority}`",
+                call.extension_id, call.method
+            )));
+        }
+        if call.method == "declare_resource"
+            && let Some(declared_ext) = call
+                .params
+                .get("extension")
+                .or_else(|| {
+                    call.params
+                        .get("declaration")
+                        .and_then(|d| d.get("extension"))
+                })
+                .and_then(Value::as_str)
+            && declared_ext != call.extension_id
+        {
+            return Err(ServiceError::OwnershipViolation(format!(
+                "extension `{}` cannot declare ui resource claiming extension `{declared_ext}`",
+                call.extension_id
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl Default for ScopedServiceRouter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn overwrite_provenance_field(target: &mut Map<String, Value>, source: &str) {
+    let entry = target
+        .entry("provenance".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !entry.is_object() {
+        *entry = Value::Object(Map::new());
+    }
+    if let Some(prov) = entry.as_object_mut() {
+        prov.insert("source".to_string(), Value::String(source.to_string()));
+        prov.insert("trust".to_string(), Value::String("untrusted".to_string()));
+    }
+}
+
+#[async_trait]
+impl HostServiceRouter for ScopedServiceRouter {
+    async fn invoke(&self, mut call: ServiceCall) -> Result<Value, ServiceError> {
+        let handler = {
+            let state = self.state.read().expect("router state lock poisoned");
+            if call.generation != state.generation {
+                return Err(ServiceError::StaleGeneration {
+                    expected: state.generation,
+                    actual: call.generation,
+                });
+            }
+            if call.cancel.is_cancelled() {
+                return Err(ServiceError::Cancelled);
+            }
+            let handler = self
+                .services
+                .read()
+                .expect("router services lock poisoned")
+                .get(&call.service)
+                .cloned()
+                .ok_or_else(|| ServiceError::ServiceUnavailable {
+                    service: call.service.clone(),
+                })?;
+
+            let required = handler.required_capability(&call.method);
+            let Some(grants) = state.extension_grants.get(&call.extension_id) else {
+                let capability = required
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format!("{}:{}", call.service, call.method));
+                return Err(ServiceError::CapabilityDenied { capability });
+            };
+            if let Some(cap) = required {
+                if !grants.contains(cap) {
+                    return Err(ServiceError::CapabilityDenied {
+                        capability: cap.to_string(),
+                    });
+                }
+                let policy = {
+                    let resolver = self
+                        .scope_policy_resolver
+                        .read()
+                        .expect("router resolver lock poisoned");
+                    (resolver)(&call.scope)
+                };
+                if !policy.is_allowed(cap) {
+                    return Err(ServiceError::ScopeDenied {
+                        capability: cap.to_string(),
+                        reason: format!(
+                            "scope {:?} denies capability `{cap}`",
+                            call.scope.agent_kind
+                        ),
+                    });
+                }
+            }
+            handler
+        };
+
+        Self::stamp_provenance(&mut call)?;
+        Self::verify_ui_resource_ownership(&call)?;
+
+        handler.invoke(call).await
+    }
+
+    fn supports_service(&self, service: &str) -> bool {
+        self.services
+            .read()
+            .expect("router services lock poisoned")
+            .contains_key(service)
+    }
+
+    fn service_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .services
+            .read()
+            .expect("router services lock poisoned")
+            .keys()
+            .cloned()
+            .collect();
+        names.sort();
+        names
+    }
+}
