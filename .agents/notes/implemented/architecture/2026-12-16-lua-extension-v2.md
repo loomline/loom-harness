@@ -120,9 +120,12 @@ behavior.
 - `loom-ext` parses and validates `manifest.toml`: `name`, `version`, optional
   `api_version` range (exact/comparator via `ApiVersionRange`; omitted means
   exact `EXTENSION_API_VERSION = 1`), optional `entry` (default `"main.lua"`),
-  `requires`, optional `sha256`, `description`, `skills`, and `prompts`. Names,
-  versions, relative paths, and 64-hex digests are validated; escaping paths
-  fail validation. Malformed packages are recorded as load errors.
+  optional `runtime` (validated identifier; the Lua loader accepts absent or
+  `"lua"` and refuses any other runtime before entry execution), `requires`,
+  optional `sha256`, `description`, `skills`, `prompts`, themes, subagent
+  files, `resource_filters`, and optional `config_schema`. Names, versions,
+  relative paths, and 64-hex digests are validated; escaping paths fail
+  validation. Malformed packages are recorded as load errors.
 - `loom-packages` installs packages from local directories, git repositories,
   sha256-verified `.tar.gz` archives, or a static registry index into
   `<config_dir>/packages/<name>/<version>` (and trusted project
@@ -142,11 +145,13 @@ behavior.
   registrations and `append_entry`, while callbacks retained from an old
   generation fail with `stale extension generation`. Hosts without an entry
   sink fail `append_entry` with ``extension `<id>` has no session entry sink``.
-- Reload runs `session_shutdown(reload)` on the old generation, builds,
-  validates, and publishes the new generation, then runs
-  `session_start(reload)`; initial load publishes then runs
-  `session_start(initial)`. The `Extension` lifecycle is `setup`,
-  `session_start`, and `session_shutdown`.
+- Reload drains outgoing bus events, runs `session_shutdown(reload)` on the old
+  generation while it is still current, builds, validates, and publishes the
+  new generation under the state lock, swaps `current()` before releasing the
+  lock, and then runs `session_start(reload)` on the new snapshot without
+  holding it; initial load publishes then runs `session_start(initial)`. The
+  `Extension` lifecycle is `setup`, `session_start`, and `session_shutdown`.
+  Nested and reentrant callbacks share the outer callback deadline.
 - Hook decision parsing fails closed when an explicit `deny`/`ask` carries a
   malformed non-string, non-null `reason`: parsing returns a hook error
   containing ``invalid `reason` value``, records a runtime error, and does not
@@ -181,7 +186,9 @@ behavior.
   system prompt, entries, capabilities, resources, package directories,
   lifecycle, runtime errors, stale generations, timeout, extension UI access
   (`extension_ui.rs`: command/tool/hook/event roundtrip, capability/broker/
-  document failures, stale-generation rejection), and extension packages.
+  document failures, stale-generation rejection), side-effect-free preview and
+  reload ordering (`preview_and_reload.rs`), nested callback deadlines
+  (`nested_deadline.rs`), and extension packages.
 - `crates/loom-coding-agent/tests/scripting.rs` and `scripting_entries.rs`
   (both feature-gated) cover the coding-agent integration, and
   `extension_ui.rs` (feature-gated) covers Lua UI requests over a slot-mounted
@@ -235,5 +242,5 @@ while accepting legacy forms avoids breaking existing scripts.
 
 ## Related
 
-[Extension host boundary remediation and secondary-host parity](../../proposed/architecture/2026-12-21-extension-host-boundary-remediation.md)
+[Extension host boundary remediation and secondary-host parity](2026-12-21-extension-host-boundary-remediation.md)
 records audited defects and partial supersession of this note.

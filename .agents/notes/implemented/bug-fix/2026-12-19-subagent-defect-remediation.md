@@ -50,10 +50,11 @@ Concrete failure traces:
 ## Decision
 
 Each class is fixed at its owning layer without changing the recorded design
-decision: `loom-subagent` owns lifecycle and budget invariants,
-`loom-coding-agent` owns child construction and bindings, `loom-session` and
-`loom-app-server` own notification persistence and wake delivery, and
-`loom-tui` owns presentation state.
+decision: `loom-subagent` owns lifecycle, budget, host derivation, settings,
+notification delivery, and child-event forwarding invariants;
+`loom-coding-agent` owns worktree/tool bindings and host wiring, `loom-session`
+and `loom-app-server` own notification persistence and wake delivery, and
+`loom-tui` owns generic presentation state driven by host renderers.
 
 ### Per-parent child context
 
@@ -94,10 +95,11 @@ carries the discriminator. `report_to_parent`, warm resume, cold resume, and
 
 - The canonical frame is `[subagent notification: <kind>]`, optional trimmed
   `child:` and `definition:` header lines (interior whitespace allowed), a
-  blank line, then the verbatim body. The TUI parser consumes headers only in
-  canonical header position, preserves body lines starting with `definition:`
-  or `child:`, keeps the body of malformed frames, and still reads legacy
-  no-blank-line frames.
+  blank line, then the verbatim body. The coding host's
+  `SubagentNotificationRenderer` consumes headers only in canonical header
+  position, preserves body lines starting with `definition:` or `child:`, keeps
+  the body of malformed frames, and still reads legacy no-blank-line frames;
+  `loom-tui` only renders the resulting generic custom transcript item.
 - Entry-backed wake inputs are reconciled against notification entries rather
   than a plain user-message count, so snapshots and `session/history` contain
   each notification at most once and steering skips a second synthetic user
@@ -175,10 +177,10 @@ child worktree.
 
 Finalized inline lines commit at main-area width while the side panel is open;
 hidden side panels below width 80 do not capture scroll keys; mouse selection
-and wheel hit-testing follow the scene's side-panel columns; notification
-cells carry structured `child_session_id` and `definition`; latest-child lookup
-reads only notification and delegate cells; late `ToolUpdate::Progress` does
-not unfinalize terminal tool cells.
+and wheel hit-testing follow the scene's side-panel columns; host-classified
+custom transcript items carry structured `child_session_id` and metadata;
+latest-child lookup reads only custom-item and host tool-renderer cells; late
+`ToolUpdate::Progress` does not unfinalize terminal tool cells.
 
 ## Alternatives considered
 
@@ -240,9 +242,9 @@ limits fail closed.
 Costs and limits: deleting a failed child session under `delete_on_failure`
 leaves the append-only parent-side `ParentChildRecord` pointing at the removed
 session; failed child sessions remain inspectable by default (`keep`).
-Extension reload validation previews a candidate generation before committing,
-with session lifecycle writes discarded; Lua top-level/session-start code may
-still execute during preview. Steered notification inputs release their
+Extension reload validation previews a candidate generation before committing;
+Lua preview uses inert sinks, never publishes, and dispatches no lifecycle
+events. Steered notification inputs release their
 reserved wake slot but are delivered as part of the active turn rather than as
 wake turns. The canonical blank-line frame changes projected notification text
 for new entries; legacy frames remain readable but cannot represent header
@@ -255,7 +257,7 @@ already committed lines when the side panel opens or closes. Project
 ## Verification
 
 Covered by `crates/loom-policy/tests/narrowing.rs`;
-`crates/loom-subagent/tests/{definitions,tool_filter,subagent_runtime,parent_child,background,budget,lifecycle_races,limits_and_timeout,runtime_hardening,runtime_publication,send_input_false_steer}.rs`;
+`crates/loom-subagent/tests/{definitions,tool_filter,subagent_runtime,parent_child,background,budget,lifecycle_races,limits_and_timeout,runtime_hardening,runtime_publication,send_input_false_steer,host_integration,notifications,settings,background_bounds}.rs`;
 `crates/loom-session/tests/subagent_notification.rs`;
 `crates/loom-protocol/tests/{session_list_entry,session_history_wire,wire}.rs`;
 `crates/loom-app-server/tests/{wake,child_events,session_parent}.rs`;

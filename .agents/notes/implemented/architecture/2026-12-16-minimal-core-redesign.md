@@ -42,8 +42,9 @@ Everything else moved to focused crates that depend on core:
 - `loom-structured` — `run_structured<T>` with the `final_answer` tool and text
   fallback (3 attempts).
 - `loom-subagent` — `SubagentRuntime`, bounded limits, child launcher/runner,
-  and subagent contract types. Git worktree behavior stays in the coding-agent
-  `delegate` tool.
+  subagent contract types, host derivation helpers, notification delivery,
+  child-event forwarding, and `[subagent]`/`[subagents.<name>]` settings. Git
+  worktree behavior stays in the coding-agent `delegate` tool.
 - `loom-testing` — `ScriptedProvider` for offline tests.
 - `loom-ext` — extension manifest, API version, capabilities, generation
   registry, host/API/event/context types, and lifecycle.
@@ -122,9 +123,12 @@ attempt per request and classify failures.
 `loom-ext` defines the extension contract:
 
 - `manifest.toml` carries `name`, `version`, optional `api_version` range,
-  `entry` (default `main.lua`), `requires`, `sha256`, `description`, `skills`,
-  and `prompts`; `EXTENSION_API_VERSION = 1`. Invalid names, versions,
-  escaping paths, or bad digests fail validation.
+  `entry` (default `main.lua`), optional `runtime` identifier, `requires`,
+  `sha256`, `description`, `skills`, `prompts`, themes, subagent files,
+  `resource_filters`, and optional `config_schema`; `EXTENSION_API_VERSION = 1`.
+  Invalid names, versions, escaping paths, or bad digests fail validation; the
+  Lua loader accepts only an absent or `"lua"` runtime and refuses other
+  runtimes before entry execution.
 - Capability tokens are explicit (`session:write`, `event:subscribe`,
   `tool:register`, `command:register`, `provider:register`, `hook:register`,
   `middleware:register`, `resource:register`, `skill:register`,
@@ -145,12 +149,15 @@ attempt per request and classify failures.
 
 `loom-script` runs each generation as a dedicated actor: one OS thread owns the
 `!Send` Lua state on a current-thread runtime/local set, and JSON messages
-carry the generation id. Scripts remain trusted code (no sandbox). Reload
-fingerprints regular files, runs `session_shutdown(reload)` on the old
-generation, builds, validates, and publishes the new generation (load-time
-registrations and `append_entry` succeed), then runs `session_start(reload)`.
-Transform hooks and middleware fail closed on runtime errors; notification and
-lifecycle errors are recorded and swallowed. Canonical hook event names
+carry the generation id. Scripts remain trusted code (no sandbox). Preview uses
+the same load path with inert sinks, never publishes, and dispatches no
+lifecycle events. Reload drains outgoing bus events, fingerprints regular
+files, runs `session_shutdown(reload)` while the old generation is current,
+builds and validates the new generation under the lock, swaps `current()` before
+releasing the lock (load-time registrations and `append_entry` succeed), then
+runs `session_start(reload)` without holding it; nested/reentrant callbacks
+share the outer deadline. Transform hooks and middleware fail closed on runtime
+errors; notification and lifecycle errors are recorded and swallowed. Canonical hook event names
 (`transform_context`, `convert_to_llm`, `before_provider_request`, etc.) keep
 legacy aliases. Extension directories are user then workspace
 (`<config_dir>/extensions`, `.loom/extensions`, sorted, symlinks rejected)
@@ -169,7 +176,13 @@ repositories, sha256-verified `.tar.gz` archives, or a static JSON registry
 index (`[packages].registry` in the user config layer). Installed layouts are
 `<config_dir>/packages/<name>/<version>` and, only when trusted,
 `<workspace>/.loom/packages/<name>/<version>`, each scope tracked by a
-deterministic sorted `packages.lock` written atomically. Manifest-bundled
+deterministic sorted `packages.lock` written atomically. Runtime package
+discovery is lockfile-driven: installed trees load only when the lockfile entry
+verifies the tree digest and manifest identity; malformed lockfiles fail closed
+for the scope, and unlocked or tampered directories are skipped with
+diagnostics. `remove`/`unlink_local` validate the dependency graph before
+saving, and `rollback` restores dependencies and provenance and revalidates
+them. Manifest-bundled
 skills and prompts load through `loom-resources::load_package_resources`
 (rejecting symlinks and escapes).
 
@@ -186,24 +199,30 @@ list|search|install|remove|update ... [--project]` and `loom ext ... [--project]
 
 The coding agent moves its default capabilities into a built-in extension layer
 implemented through `loom-ext` (`builtin:*` names, source `"builtin"`): plan
-mode tools/hooks, `ask_user`, `delegate`, `tool_search` injection, MCP wiring
-and commands, compaction middleware, skills, context-file hooks, and related
-metadata. Each agent build or reload reconstructs a fresh immutable built-in
-snapshot so plan state, resources, session ids, and MCP tools cannot go stale
-across new sessions, reloads, or model switches. The base tools stay
-read/write/edit/bash/glob/grep. Built-ins load before Lua/package extensions:
+mode tools/hooks, `ask_user`, `delegate`, `tool_search` metadata, MCP metadata
+and command registration, compaction middleware, skills, context-file hooks,
+and related metadata. The runtime owns the `tool_search` implementation, MCP
+session lifecycle and `/mcp` handler, extension host loading, and the generic
+session loop; the coding agent wires them through `RuntimeHooks` and
+`RuntimeSession` and keeps built-in protocol metadata. Each agent build or
+reload reconstructs fresh immutable state so plan state, resources, session ids,
+and MCP tools cannot go stale across new sessions, reloads, or model switches.
+The base tools stay read/write/edit/bash/glob/grep. Built-ins load before
+Lua/package extensions:
 same-name tools/commands/providers from Lua/package replace built-ins
 deterministically; built-in hooks and middlewares run in established order
 ahead of Lua hooks/middlewares; resource precedence is disk < package-bundled
 < extension-registered.
 
-The library retains the embeddable runtime modules (session/config, tools,
-built-ins, extensions, MCP, packages, permissions, prompt, media, compaction),
-while frontend modules under `frontend/` (`tui`, `repl`, `headless`, `cli`,
-`ext_cli`, `ext_commands`, `render`, `app_server`) and `main.rs` are thin
-frontends. The [TUI frontend and app client](2026-12-17-tui-frontend-and-app-client.md)
+The library keeps coding-specific host wiring (`src/host/**`) over
+`loom_runtime::RuntimeSession`, while frontend modules under `frontend/` (`tui`,
+`repl`, `headless`, `cli`, `ext_cli`, `ext_commands`, `render`, `app_server`)
+and `main.rs` are thin frontends. The
+[TUI frontend and app client](2026-12-17-tui-frontend-and-app-client.md)
 note adds `loom-tui`/`loom-app-client`, the terminal frontend default on a TTY,
-and the `session/set_thinking`/state-metadata/always-allow protocol additions.
+and the `session/set_thinking`/state-metadata/always-allow protocol additions;
+`loom-tui` is generic over server descriptors, `SessionInfo.metadata`, and host
+renderers and depends only on `loom-protocol`/`loom-app-client`.
 `main.rs` parses CLI arguments and dispatches; slash-command headless prompts
 run through the session command path without a model call.
 
@@ -214,16 +233,24 @@ run through the session command path without a model call.
 `files/search/cancel`, `extension/ui/resolve`, `session/unsubscribe`, and (with
 the TUI note) `session/set_thinking`.
 `initialize` results
-include `api_version` alongside `protocol_version`. `command/list` exposes
-`extension`, `skill`, `template`, and `builtin` kinds; `command/run` returns
+include `api_version` alongside `protocol_version`, host capability gates, and
+custom permission mode names. `command/list` descriptors carry `source`,
+`argument_hint`, `output_action` (`display`/`submit_to_model`), optional
+generic `action` kinds, `hidden`, and `overrides_local`; `command/run` returns
 text output; `extension/list` returns the generation plus extension metadata
 and errors; `extension/reload` reports `reloaded`. Command/extension mutations
 require an idle session, while `command/list` and `extension/list` are
-read-only and load on demand. Workspace file search (`files/search`,
+read-only and load on demand. Durable `seq` counts persisted events only,
+transient `tool_update` events carry the current durable `seq` without advancing
+it, and every event carries `log_epoch`. `SessionListEntry.relationship` carries
+generic parent/child relationships from host decorators, `SessionInfo.metadata`
+flows through snapshots/events, and session create/load accept optional `cwd`.
+Workspace file search (`files/search`,
 `files/search/cancel`) is session-free and bounds traversal by entries, depth,
-and time. Extension custom UI uses bounded declarative documents with
-`extension/ui/show`/`update`/`close` notifications and idempotent client
-resolution.
+and time. Extension custom UI uses bounded declarative documents and
+descriptor slots with `extension/ui/show`/`update`/`close` notifications and
+idempotent client resolution; `ui://` resources are session-scoped declaration
+metadata cleared on close/reload with no message channel or rendering.
 
 ### Personal-assistant rationale consolidated
 

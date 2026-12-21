@@ -14,7 +14,7 @@ subsystem record of the
 boundaries below are superseded in part by the
 [minimal core redesign](2026-12-16-minimal-core-redesign.md): compaction
 middleware/estimators now live in `loom-compaction`, output-budget/blob code in
-`loom-artifacts`, and `tool_search` in the coding-agent built-in extension
+`loom-artifacts`, and `tool_search` in `loom-runtime`/the coding-agent built-in metadata
 layer; `CompactionTrigger`/`CompactionOutcome`, compaction events, `ArtifactRef`,
 and `Toolkit` groups stay in `loom-core`.
 
@@ -133,13 +133,14 @@ session data transform:
   results truncated to 2000 characters plus a remaining-character count, and it
   rejects error, cancelled, max-token (truncated), empty, and tool-call
   responses.
-- `CodingSession::run_turn` also proactively calls `needs_compaction_with_usage`
+- `RuntimeSession::run_turn` (with the coding agent's `CodingSession::run_turn`
+  delegating) also proactively calls `needs_compaction_with_usage`
   before a turn and force-compacts when triggered. After compaction it builds
   the request projection and applies `loom_session::microcompact_messages` with
   default settings plus `limit_context_media` before recording the prompt
   snapshot and sending the request; the session log keeps the original entries.
-- The agent builder contributes `CompactionMiddleware` with this handler from
-  the coding agent's built-in extension layer, positioned after media/retry
+- The coding host supplies `CompactionMiddleware` with this handler through
+  `RuntimeHooks` middleware slots, positioned after media/retry
   and before the output-budget middleware and external extension middlewares.
 
 ### Output budget and blob store
@@ -176,16 +177,16 @@ as its `blob_store` and enables output budget truncation when
 - `Toolkit` reports `groups`, `active_tools`, `active_definitions`,
   `is_tool_active`, `active_groups`, group metadata, and activation methods;
   unknown group names return a config-kind `LoomError` (`LoomError::config`).
-- `ToolSearchTool` and `toolkit_with_tool_search` live in the coding agent
-  (`crates/loom-coding-agent/src/tools/tool_search.rs`) and are wired by the
-  built-in extension layer. `ToolSearchTool` uses `ExecutionMode::Sequential`
-  because it mutates shared activation state. It matches the lowercase query as
-  a substring against group name/description and tool name/description,
-  activates matching groups, and reports matched groups and newly activated
-  tools (or available groups when nothing matched). Injection skips an
-  existing `tool_search` tool, so a same-name extension registration wins. The
-  agent snapshots active tools once per tool batch, so new tools appear on the
-  next model turn.
+- `ToolSearchTool` and `toolkit_with_tool_search` live in `loom-runtime`
+  (`crates/loom-runtime/src/tools/tool_search.rs`) and are wired by
+  `RuntimeSession`; the coding agent re-exports them. `ToolSearchTool` uses
+  `ExecutionMode::Sequential` because it mutates shared activation state. It
+  matches the lowercase query as a substring against group name/description and
+  tool name/description, activates matching groups, and reports matched groups
+  and newly activated tools (or available groups when nothing matched).
+  Injection skips an existing `tool_search` tool, so a same-name extension
+  registration wins. The agent snapshots active tools once per tool batch, so
+  new tools appear on the next model turn.
 - The coding agent defines builtin groups `files`, `search`, `shell`, and
   `planning` (default-active unless `[tools].active_groups` names a subset;
   unknown group names are rejected as config errors) and passes the toolkit to

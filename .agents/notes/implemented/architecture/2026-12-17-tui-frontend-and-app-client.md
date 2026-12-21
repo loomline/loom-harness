@@ -33,30 +33,42 @@ requests are multiplexed by id and protocol notifications are delivered through
 `EventStream`. The client covers initialize, session create/load/subscribe/
 resume/delete/fork/plan/rename/prompt/cancel/compact, model/session/command/
 extension queries and mutations, interaction resolution, and bounded chunked
-attachment upload. `SessionCursor` tracks per-session sequence continuity for
-replay, and `PendingInteractions` tracks unresolved approval/user-input
-requests.
+attachment upload. `SessionCursor` tracks per-session durable sequence
+continuity within `log_epoch` (transient events do not advance it; gaps and
+epoch changes require an authoritative snapshot), and `PendingInteractions`
+tracks unresolved approval/user-input requests.
 
 Protocol additions required by the TUI carry types rather than UI state:
-`SessionInfo` in snapshots and `state_changed` events (name, model, permission
-mode, thinking level, plan state, context usage); `ContextUsage` on
-`info.context`, assistant `message_end`, `turn_end`, and successful manual
-`compaction_end`; `session/set_thinking`; `session/list` entries with
-`updated_at` and latest branch `model`, sorted newest first; snapshot
+`SessionInfo` in snapshots and `state_changed` events (optional name, model,
+permission mode, thinking level, plan state, context usage, and host-defined
+`metadata`); `ContextUsage` on `info.context`, assistant `message_end`,
+`turn_end`, and successful manual `compaction_end`; `session/set_thinking`;
+`session/list` entries with `updated_at`, latest branch `model`, and optional
+generic `relationship`, sorted newest first; snapshot
 `SnapshotMessage { entry_id?, message }` with pending synthetic messages
 lacking an entry id; `InteractionKind::UserInput` optional `options` forwarded
 by `ask_user` through `request_user_input_with_options`; and
 `InteractionResolution::ApprovedAlways`, which calls the backend's
 `ApprovalRecorder` before resolving, fails closed when no recorder is present,
 and retains a `RememberedApproval` matcher that auto-allows matching requests
-in the same runtime.
+in the same runtime. Command descriptors carry `output_action`, optional
+generic UI actions, `source`, `argument_hint`, `hidden`, and `overrides_local`
+so the frontend branches on descriptors rather than command kinds.
 
 ### Terminal frontend
 
-`loom-tui` is the coding-agent terminal frontend. It depends on
-`loom-app-client`, `loom-protocol`, and `loom-core`, never on
+`loom-tui` is a generic terminal frontend over the app-server protocol. It
+depends only on `loom-app-client` and `loom-protocol`, never on `loom-core` or
 `loom-coding-agent`; every runtime effect goes through typed client calls, and
-all session state is derived from the initial snapshot and the event stream.
+all session state is derived from the initial subscribe snapshot, server
+descriptors/metadata, and the event stream. Sessions open from the subscribe
+snapshot without requiring `command/list`; optional command/model lists are
+requested only when the server advertises them. Domain commands, footer/status
+slots, thinking options, and transcript items come from server descriptors,
+`SessionInfo.metadata`, and host-registered `ToolRenderer`/
+`TranscriptItemRenderer` registries; coding-specific commands, footer fields,
+thinking levels, branding, and subagent notification parsing live in the
+coding host.
 
 The crate is layered for testability:
 
@@ -132,7 +144,10 @@ reported ahead of a server error, and the terminal is always restored.
 
 - The TUI is another protocol client, so protocol fixes benefit both the TUI
   and external clients; any UI need must be expressed in protocol methods,
-  events, or snapshot metadata rather than reaching into the runtime.
+  events, descriptors, or snapshot metadata rather than reaching into the
+  runtime. Domain commands, footer/status fields, and thinking options are
+  server descriptors or `SessionInfo.metadata`; `loom-tui` embeds no
+  application command list or branding.
 - The protocol grew to 34 methods (extension custom UI adds
   `extension/ui/resolve` with bounded show/update/close notifications, and
   connection-scoped `session/unsubscribe` detaches a session runtime); this
@@ -149,10 +164,11 @@ reported ahead of a server error, and the terminal is always restored.
   to avoid terminal background probes.
 - Test coverage is split: `loom-app-client` tests drive a mock peer over
   in-memory duplex streams; `loom-tui` tests cover render snapshots/TestBackend
-  frames, editor/input, renderers, modal keys, and app state; coding-agent
-  tests include an in-process connect/shutdown test and a `portable-pty` +
-  `vt100` + wiremock end-to-end PTY test for default TUI, `--repl` fallback,
-  model response rendering, and alternate-screen restore.
+  frames, editor/input, renderers, descriptor-driven commands/footer/status
+  slots, thinking options, transcript item renderers, modal keys, and app
+  state; coding-agent tests include an in-process connect/shutdown test and a
+  `portable-pty` + `vt100` + wiremock end-to-end PTY test for default TUI,
+  `--repl` fallback, model response rendering, and alternate-screen restore.
 
 ## Verification
 

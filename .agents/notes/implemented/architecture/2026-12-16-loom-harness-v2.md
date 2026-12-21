@@ -102,8 +102,9 @@ Subsystem details live in:
 - `crates/loom-structured` — `run_structured<T>` with the `final_answer` tool
   and text fallback.
 - `crates/loom-subagent` — bounded `SubagentRuntime`, child launcher/runner
-  contracts, and subagent contract types; git worktrees stay in the coding
-  agent.
+  contracts, subagent contract types, host derivation helpers, notification
+  delivery, child-event forwarding, and `[subagent]` settings; git worktrees
+  stay in the coding agent.
 - `crates/loom-testing` — `ScriptedProvider` for offline tests.
 - `crates/loom-ext` — extension manifest, API version, capability tokens,
   generation registry/host, extension API/context/events, and lifecycle.
@@ -128,37 +129,51 @@ Subsystem details live in:
 - `crates/loom-protocol` — wire-only JSON-RPC 2.0 app-server protocol: envelope,
   LF codec, 34 methods (session, control, interaction, attachment, artifact,
   model catalog, command, extension, file search, extension UI), error codes,
-  params/results, `InitializeResult` with `protocol_version`/`api_version`,
-  snapshot `info`/`messages`/usage summaries, `state_changed`, bounded
-  extension UI documents/notifications, and streaming `SessionEvent` types
-  (depends on `loom-core` contracts only).
+  params/results, `InitializeResult` with `protocol_version`/`api_version`/
+  host capability gates, command descriptors with `output_action` and generic
+  actions, generic session `relationship`, `SessionInfo` with optional
+  `metadata`, snapshot `info`/`messages`/usage summaries, `state_changed`,
+  bounded extension UI documents/descriptors/resources, durable-only `seq` and
+  `log_epoch` event envelopes, and streaming `SessionEvent` types (depends on
+  `loom-core` contracts only).
 - `crates/loom-app-server` — app-server host library: connection/session
   dispatch, event translation/journal/snapshots, permission and user-input
   broker bridge, control-method handlers (`handlers/control.rs`), command and
   extension handlers, bounded workspace file search (`search.rs`, session-free
   and cancellable per connection), durable journal (`journal.rs`), attachment
-  staging, and artifact reads.
+  staging, artifact reads, and tracked request/background task shutdown.
 - `crates/loom-app-client` — typed protocol client over any async duplex stream:
-  multiplexed requests, `EventStream` notifications, `SessionCursor`,
-  `PendingInteractions`, attachment upload, and workspace file search
-  (depends on `loom-core`/`loom-protocol` only).
-- `crates/loom-tui` — coding-agent terminal frontend: terminal engine/input/
-  theme/frame/width, editor/composer, markdown/syntax/diff/tool renderers,
-  transcript/view/modals, app state/effects, and async runner (depends on
-  `loom-app-client`/`loom-protocol`/`loom-core`, never on the coding agent).
-- `crates/loom-policy` — permission rule engine with command/path globs and
-  escaping, dangerous-command heuristic, and guarded tool wrapper.
+  multiplexed requests, `EventStream` notifications, durable `SessionCursor`
+  with gap/epoch snapshot adoption, `PendingInteractions`, attachment upload,
+  and workspace file search (depends on `loom-core`/`loom-protocol` only).
+- `crates/loom-tui` — generic terminal frontend over the app-server protocol:
+  terminal engine/input/theme/frame/width, editor/composer,
+  markdown/syntax/diff/tool renderers, transcript item renderers,
+  descriptor-driven commands/footer/status/thinking, transcript/view/modals,
+  app state/effects, and async runner (depends on
+  `loom-app-client`/`loom-protocol` only, never on `loom-core` or the coding
+  agent).
+- `crates/loom-policy` — permission rule engine with annotation-driven
+  command/path globs and escaping, dangerous-command heuristic, and guarded
+  tool wrapper.
 - `crates/loom-resources` — `SKILL.md` and prompt-template discovery with
   project trust, positional template rendering (`render_args`), package-bundled
   resource loading, plus the `Skill` tool.
 - `crates/loom-mcp` — MCP client for stdio and streamable HTTP with tool
-  adapters, request timeouts, classified errors, and progress forwarding.
-- `crates/loom-coding-agent` — library runtime (session/config, base tools,
-  built-in `builtin:*` extensions through `loom-ext`, extensions/commands,
-  packages with `/ext` and `loom ext`, MCP wiring, subagent delegation, blob
-  store, media middleware, resources, compaction/microcompaction, permissions,
-  model/provider configuration) plus thin TUI (default on a TTY, in-process
-  app server), line REPL, headless `--print`, and `--app-server` frontends.
+  adapters, request timeouts, classified errors, progress forwarding,
+  host-parameterized config loading, and injectable OAuth token stores.
+- `crates/loom-runtime` — generic host foundations and `RuntimeSession`:
+  explicit paths/services/layered TOML config loader, model catalog/provider
+  assembly, context files, prompt/tool/permission/middleware seams, extension
+  host loading with bus/cache sinks and session-turn/control/settled dispatch,
+  MCP lifecycle, `tool_search`, host hook seams, and app-server backend/factory.
+- `crates/loom-coding-agent` — host configuration over `RuntimeSession`
+  (`src/host/**`): coding config/hooks, base tools, built-in `builtin:*`
+  metadata, packages with `/ext` and `loom ext`, MCP conventional paths,
+  subagent host/worktrees, blob store, media middleware, resources,
+  compaction/microcompaction, permissions, model/provider configuration, plus
+  thin TUI (default on a TTY, in-process app server), line REPL, headless
+  `--print`, and `--app-server` frontends.
 - `crates/loom-evals` — offline scenario runner built on `loom-testing`
   (`ScriptedProvider`) with built-in test tools, TOML scenario expectations,
   and the `loom-eval` binary; `evals/` holds shipped scenarios.
@@ -232,8 +247,8 @@ Subsystem details live in:
   tools stream `AgentEvent::ToolExecutionUpdate` progress; `ToolResult` carries
   an optional structured `error`; `streaming_json.rs` parses partial arguments.
 - **Toolkit**: core `ToolGroup`/`Toolkit` expose default-active groups and
-  activation on demand; the `tool_search` meta-tool lives in the coding agent
-  and is wired by its built-in extension layer.
+  activation on demand; `loom-runtime` owns the `tool_search` meta-tool and the
+  coding agent re-exports it.
 - **Output budget and artifacts**: `loom-artifacts` defines
   `OutputBudgetConfig`, `apply_output_budget`, `OutputBudgetMiddleware`,
   `Artifact`, and the `BlobStore` trait to truncate oversized tool results and
@@ -251,12 +266,12 @@ Subsystem details live in:
   support is native where available and falls back to the tool/text path
   otherwise. See [Harness completion](2026-12-16-harness-completion.md).
 - **Sub-agent delegation**: `loom-subagent` ships `SubagentRuntime` with
-  `SubagentLimits { max_concurrent: 4, max_turns: 20 }`, a cancellation-aware
-  semaphore, `ChildAgentRunner`, `ChildSessionLauncher`, and
-  `SubagentOutcome`, plus the subagent contract types; the runtime is
-  single-level and holds the concurrency permit across the child run and
-  lifecycle events. Git worktree behavior stays in the coding-agent `delegate`
-  tool.
+  `SubagentLimits { max_concurrent: 4, max_turns: 20, max_depth: 1 }`, a
+  cancellation-aware semaphore, `ChildAgentRunner`, `ChildSessionLauncher`,
+  `SubagentOutcome`, host derivation/notification/settings helpers, and the
+  subagent contract types; the runtime holds the concurrency permit across the
+  child run and lifecycle events. Git worktree behavior stays in the
+  coding-agent `delegate` tool.
 - **Model params and handoff**: `ModelParams` carries `max_tokens`,
   `temperature`, `thinking`, `response_schema`, `top_p`, `stop`, `tool_choice`,
   and `extra` (merged last); `Message` carries optional `provider`/`model`
@@ -377,11 +392,15 @@ templates as `/<name> [args]`, and provides `/init` to create or update
 ### Lua extension v2
 
 `loom-ext` defines the extension contract: `manifest.toml` (`name`, `version`,
-optional `api_version` range, `entry`, `requires`, `sha256`, `description`,
-`skills`, `prompts`), `EXTENSION_API_VERSION = 1`, explicit capability tokens
+optional `api_version` range, `entry`, optional `runtime` identifier,
+`requires`, `sha256`, `description`, `skills`, `prompts`, themes, subagent
+files, `resource_filters`, and `config_schema`), `EXTENSION_API_VERSION = 1`,
+explicit capability tokens
 (`session:write`, `event:subscribe`, `tool:register`, `command:register`,
 `provider:register`, `hook:register`, `middleware:register`,
-`resource:register`, `skill:register`, `template:register`, `ui:request`),
+`resource:register`, `skill:register`, `template:register`, `ui:request`,
+`turn:request`, `session:read`, `model:call`, `state:write`, `session:control`,
+`cache:read`, `cache:write`, `tool:execute`, `ui:resource`),
 compatibility requirements (`mode:*`, `skill:*`, `feature:*`, `tool:*`) via
 `HostCapabilities`, immutable published generations with
 `stale extension generation` guards, and `setup`/`session_start`/
@@ -396,12 +415,16 @@ legacy aliases, transform hooks (`transform_context`, `convert_to_llm`,
 `append_entry` through an app-provided `EntrySink`, Lua context UI calls
 (`show_ui`, `update_ui`, `close_ui`, `wait_ui`, `request_ui`) over a host UI
 broker bridged through a scoped helper-thread runtime, fail-closed transform/
-middleware errors, and swallowed notification/lifecycle errors. Reload
-fingerprints files, shuts down the old generation, publishes the new one, then
-starts it. Extension directories are user then workspace plus package
-directories; loose top-level `*.lua` files are user-trusted extensions.
-`loom-packages` adds installable packages (local/git/archive/registry) with
-lockfiles and capability consent. See
+middleware errors, and swallowed notification/lifecycle errors. Preview runs
+the same load path with inert sinks, never publishes, and dispatches no
+lifecycle events; manifest `runtime` must be absent or `"lua"`; reload
+fingerprints files, runs old `session_shutdown` while current, builds and
+validates the new generation under the lock, swaps `current()` before releasing
+it, then starts the new generation. Extension directories are user then
+workspace plus package directories; loose top-level `*.lua` files are
+user-trusted extensions. `loom-packages` adds installable packages
+(local/git/archive/registry) with lockfiles and capability consent, and runtime
+discovery is lockfile-driven with tamper diagnostics. See
 [Lua extension v2](2026-12-16-lua-extension-v2.md),
 [Minimal core redesign](2026-12-16-minimal-core-redesign.md), and the original
 [Embedded Lua scripting extension layer](2026-12-16-scripting-extension-layer.md).
@@ -409,15 +432,17 @@ lockfiles and capability consent. See
 ### MCP client
 
 `loom-mcp` speaks JSON-RPC over stdio (newline-delimited) and streamable HTTP
-(session-id propagation, SSE responses, app-owned OAuth token store trait),
-lists tools with guarded cursor pagination, and exposes `McpToolAdapter`,
-`adapt_tools`, and `select_tools`. Adapters execute sequentially because
+(session-id propagation, SSE responses, injectable OAuth token stores and
+fail-closed file store), owns the host-parameterized config loader, lists tools
+with guarded cursor pagination, and exposes `McpToolAdapter`, `adapt_tools`,
+and `select_tools`. Adapters execute sequentially because
 remote tools may mutate server state, expose a configurable request timeout
 (default 120 s) as the tool timeout, classify JSON-RPC/transport/HTTP errors,
 map image/audio results to media blocks, and forward `notifications/progress`
-as tool updates. `loom-runtime::mcp` wires configured servers from
-`<config dir>/mcp.json` plus trusted `<workspace>/.loom/mcp.json` (the coding
-agent keeps a facade for its constructors), exposes sanitized, length-bounded
+as tool updates. `loom-runtime::mcp` owns session lifecycle and `/mcp`
+commands and wires servers from explicit host paths; the coding agent's facade
+supplies `<config dir>/mcp.json` plus trusted `<workspace>/.loom/mcp.json`, and
+the runtime exposes sanitized, length-bounded
 `mcp__<server>__<tool>` tools in deferred
 `mcp:<server>` groups with a collision-safe `read_resource` tool, connects in
 the background with a 10-second timeout, and stores endpoint-bound OAuth tokens
@@ -426,19 +451,21 @@ in `<config dir>/mcp-auth.json`; `/mcp` lists and edits servers. See
 
 ### Coding-agent integration
 
-`loom-coding-agent` wires the v2 surfaces into the `loom` CLI: base tools
-(read/write/edit/bash/glob/grep) plus built-in capabilities registered as
-`builtin:*` extensions through `loom-ext` (plan mode, `ask_user`, `delegate`,
-`tool_search` injection, skills, MCP wiring and the `mcp` command, context-file
-hooks, compaction middleware) and replaceable by same-name third-party
-registrations, tool groups (`files`, `search`, `shell`, `planning`) with
-`[tools] active_groups`, `CodingPermissionPolicy` over `PolicyEngine` with
-plan-mode tightening, user-layer `[[permissions.rules]]` with REPL
-always-allow persistence, config `permission_mode` defaulting to `bypass` when
+`loom-coding-agent` wires the v2 surfaces into the `loom` CLI through
+`src/host/**` hooks over `loom_runtime::RuntimeSession`: base tools
+(read/write/edit/bash/glob/grep) plus built-in capabilities exposed as
+`builtin:*` metadata through `loom-ext` (plan mode, `ask_user`, `delegate`,
+`tool_search`, skills, `mcp`, context-file hooks, compaction middleware) and
+replaceable by same-name third-party registrations, tool groups (`files`,
+`search`, `shell`, `planning`) with `[tools] active_groups`,
+`CodingPermissionPolicy` over `PolicyEngine` with annotation-driven plan-mode
+tightening, user-layer `[[permissions.rules]]` with REPL always-allow
+persistence, config `permission_mode` defaulting to `bypass` when
 omitted, `ChannelPermissionBroker`/`ChannelUserInputBroker` persisting
 pending/resolved interaction entries and the REPL approval/user-input prompts,
 `/mode`, `/plan`, `/model`, `/sessions`, `/fork`, `/compact`, `/thinking`,
-`/cost`, `/mcp`, `/init`, and `/ext` commands, `PlanPromptHook` refreshing the
+`/cost`, `/mcp`, `/init`, and `/ext` commands served as protocol command
+descriptors, `PlanPromptHook` refreshing the
 persisted `.loom/plans/<session>.md` plan section each model call,
 `ContextPromptHook` re-reading instruction files each model call, prompt
 templates and `/init`, prompt snapshots recorded per turn,
@@ -450,10 +477,10 @@ middlewares, `@path` attachments in the REPL, image-returning `Read` and
 streaming `Bash` tools, dynamic thinking levels, prompt caching, cost reports
 and snapshot usage summaries, layered `[retry]`/`[tools]`/`[media]`/
 `[subagent]` settings, custom `[providers.<name>]`/`[models.<id>]` config,
-resources/skills loading with `trust_project`, MCP wiring, subagent delegation
-with fresh child sessions and optional git worktrees, the extension host with
-`SessionEntrySink`, package installs through `/ext` and `loom ext` under
-`<config_dir>/packages` or trusted `.loom/packages`, headless
+resources/skills loading with `trust_project`, MCP config paths, subagent host
+integration with fresh child sessions and optional git worktrees, the runtime
+extension host with `SessionEntrySink`, package installs through `/ext` and
+`loom ext` under `<config_dir>/packages` or trusted `.loom/packages`, headless
 `--print`/`--output-format` (slash commands run through the session command
 path), and `loom --app-server` serving the JSON-RPC protocol over stdio in the
 same workspace. `trust_project`, `permission_mode`, `permissions`, `[ui]`
@@ -462,7 +489,7 @@ the project `.loom/config.toml` layer cannot grant trust, weaken permission
 mode, define permission rules, or set UI theme. `LOOM_CONFIG_DIR` overrides the
 user resource directory (instruction files, skills, prompts, extensions,
 packages, `mcp.json`, `mcp-auth.json`) while the user `config.toml` path stays
-`~/.config/loom/config.toml`. The library keeps the runtime modules; `tui`,
+`~/.config/loom/config.toml`. The library keeps coding host wiring; `tui`,
 `repl`, `headless`, `app_server`, `render`, and `main.rs` are thin frontends.
 See [Permission model](2026-12-16-permission-model.md),
 [Compaction and tool context](2026-12-16-compaction-and-tool-context.md),
@@ -553,8 +580,9 @@ as in v1; heavy or opinionated implementations live in separate crates
 ## Deferred
 
 - Mid-run sub-agent mailbox messaging, team orchestration, and scheduling;
-  shipped delegation is single-level `loom-subagent` runtime with fresh child
-  sessions and optional git worktrees.
+  shipped delegation is bounded `loom-subagent` runtime delegation (default
+  `max_depth = 1`, configurable) with fresh child sessions, background
+  notifications, and optional git worktrees.
 - Durable workflows and task graphs.
 - Hosted package marketplace and richer extension package management; local/
   git/archive/registry-index installs, lockfiles, and capability consent ship

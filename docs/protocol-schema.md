@@ -63,17 +63,19 @@ capabilities (`InitializeParams`, `InitializeCapabilities`, `ClientInfo`,
 - `session/subscribe` accepts optional `after_seq` and `log_epoch` and returns
   `{snapshot, replayed}`. When both cursor fields are supplied, `log_epoch`
   matches the server's current epoch, `after_seq <= seq`, and the retained
-  journal covers `after_seq + 1` contiguously through the current `seq`, the
-  server sets `replayed: true` and sends missed `session/event` notifications
-  after the response under the same lock, so live events cannot interleave.
-  Transient `tool_update` sequence numbers count as covered gaps but are never
-  replayed. Otherwise the server returns a fresh snapshot with
-  `replayed: false` and the client rebuilds state from it.
+  journal covers `after_seq + 1` contiguously through the current durable `seq`,
+  the server sets `replayed: true` and sends missed `session/event`
+  notifications after the response under the same lock, so live events cannot
+  interleave. Durable `seq` counts persisted events only; transient
+  `tool_update` events carry the current durable `seq` without advancing it
+  and never affect replay coverage. Otherwise the server returns a fresh
+  snapshot with `replayed: false`, and the client adopts the snapshot as
+  authoritative even when `replayed: true`.
 - `session/resume` requires both cursor fields and has the same result and
   replay behavior. Pass the `log_epoch` and `seq` from a previous snapshot or a
   durable journal cursor; if replay is impossible the response falls back to a
   fresh snapshot (`replayed: false`).
-- `Snapshot.seq` is monotonic per session within `Snapshot.log_epoch`.
+- `Snapshot.seq` is the durable monotonic per-session sequence within `Snapshot.log_epoch` (persisted events only).
   `Snapshot.messages` holds the newest page of the projected model-visible
   transcript (up to `snapshot_message_limit` persisted entries, compaction
   applied, no `System` entries; pending synthesized user prompts covered by

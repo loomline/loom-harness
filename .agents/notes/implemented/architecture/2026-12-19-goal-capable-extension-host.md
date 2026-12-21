@@ -65,9 +65,10 @@ are proposed separately in
   can be disabled by config, and is not a dependency of harness library crates.
 - Extensions are trusted in-process code. Capability tokens are authorization,
   consent, and attribution boundaries, not a sandbox.
-- Frontends remain protocol clients. `loom-tui` never depends on
-  `loom-coding-agent`; other applications can embed harness crates directly or
-  speak the app-server protocol through `loom-app-client`.
+- Frontends remain protocol clients. `loom-tui` depends only on
+  `loom-protocol` and `loom-app-client`, never on `loom-coding-agent` or
+  `loom-core`; other applications can embed harness crates directly or speak the
+  app-server protocol through `loom-app-client`.
 - `EXTENSION_API_VERSION` stays `1`: the contract is unreleased and additive
   capabilities are gated by capability tokens. Protocol version stays `1` for
   the same reason; new wire events are added in place and validated fail
@@ -340,9 +341,10 @@ continuation guidance.
   replay state from the session log.
 - `session/load`, history replay, and user transcript filtering omit
   `model_only` `ExtensionInput` entries. No goal-specific RPC method is added.
-- The TUI renders extension state entries that carry a `status` in footer or
-  status slots, ordered deterministically by extension and key. Goal detail
-  and verification timelines use the existing modal `UiDocument` flow.
+- The TUI renders extension state entries that carry a `status` in the footer,
+  alongside host footer/status descriptors from `UiDescriptors`, ordered
+  deterministically by extension and key. Goal detail and verification
+  timelines use the existing modal `UiDocument` flow.
 - Add `config_schema = "config.schema.json"` to the extension manifest. The
   host merges user and trusted-project `[extensions.<name>]` config and
   validates non-`enabled` keys against the schema (JSON Schema draft
@@ -518,8 +520,8 @@ The shipped behavior is covered by deterministic offline tests:
   and TUI PTY end-to-end goal flows (`tests/tui_goal_e2e.rs`).
 - `loom-protocol`, `loom-app-server`, `loom-app-client`, and `loom-tui` tests
   cover the `SessionEvent::ExtensionState` wire contract, snapshot replay,
-  model-only history filtering, footer status slots, and extension UI modal
-  behavior, with no goal-specific protocol methods.
+  model-only history filtering, footer rendering of extension states/descriptors,
+  and extension UI modal behavior, with no goal-specific protocol methods.
 
 ## Consequences
 
@@ -551,5 +553,5 @@ The shipped behavior is covered by deterministic offline tests:
 
 ## Related
 
-[Extension host boundary remediation and secondary-host parity](../../proposed/architecture/2026-12-21-extension-host-boundary-remediation.md)
+[Extension host boundary remediation and secondary-host parity](2026-12-21-extension-host-boundary-remediation.md)
 records audited defects and partial supersession of this note.

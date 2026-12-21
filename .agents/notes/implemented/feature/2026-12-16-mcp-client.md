@@ -16,6 +16,16 @@ a subsystem record of the
 `crates/loom-mcp` ships an independent MCP client (no dependency from
 `loom-core`, `loom-session`, or `loom-coding-agent`).
 
+### Configuration loader
+
+`loom-mcp::config` owns the host-parameterized JSON server loader:
+`load_mcp_file` parses and validates one file, and `load_mcp_config(user_path,
+project_path, project_trusted)` merges explicit host-chosen paths; it never
+derives `<config_dir>` or workspace `.loom` paths itself. A missing file yields
+no entries, malformed files, invalid entries, and sanitized namespace
+collisions fail closed, and project entries are neither parsed nor validated
+unless `project_trusted` is true.
+
 ### Transports and protocol
 
 - Protocol version is `"2025-06-18"`. `McpClient::from_transport` performs the
@@ -64,12 +74,16 @@ a subsystem record of the
 
 ### OAuth token store
 
-`OAuthTokenStore` is an app-provided async trait (`load`, `save`, `clear`,
-keyed by server name; default implementations are no-ops). `OAuthToken` carries
-access/refresh tokens, optional expiry, and token type; `OAuthConfig` builds
-the `Authorization` header (default scheme `Bearer`, or the token's
-`token_type`). No credential persistence backend is chosen inside the crate,
-and the browser authorization flow is deferred.
+`OAuthTokenStore` is an async trait (`load`, `save`, `clear`, optional checked
+endpoint-bound variants) keyed by server name; the crate ships
+`MemoryOAuthTokenStore` and `JsonFileOAuthTokenStore`, and hosts can inject
+their own store through `McpConfig`/client construction. `JsonFileOAuthTokenStore`
+persists tokens with endpoint bindings and treats only a missing file as no
+token; corrupt or unreadable token files fail closed as config errors instead
+of looking like an absent token. `OAuthToken` carries access/refresh tokens,
+optional expiry, and token type; `OAuthConfig` builds the `Authorization`
+header (default scheme `Bearer`, or the token's `token_type`). The browser
+authorization flow is deferred.
 
 ### Tools and adapters
 
@@ -91,19 +105,21 @@ and the browser authorization flow is deferred.
 
 ### Runtime wiring and coding-agent facade
 
-MCP configuration loading, connection management, and `/mcp` commands live in
+MCP configuration parsing/loading lives in `loom-mcp::config`; connection
+management, `/mcp` editing commands, and session lifecycle live in
 `loom-runtime::mcp` (`mod.rs`, `config.rs`, `manager.rs`, `connect.rs`,
-`commands.rs`); `loom-runtime` sessions accept an optional `McpConfig` and OAuth
-store through `SessionServices`. `crates/loom-coding-agent/src/mcp/mod.rs` is a
-thin facade that keeps coding-agent path helpers and constructor signatures,
-re-exports config/status types, and supplies user `<config_dir>/mcp.json` plus
-trusted project `<workspace>/.loom/mcp.json` paths with a default config-dir
-`FileOAuthTokenStore`:
+`commands.rs`); `loom-runtime` sessions accept an optional `McpConfig` (explicit
+host paths or injected settings) and OAuth store through `SessionServices`.
+`crates/loom-coding-agent/src/mcp/mod.rs` is a thin facade that keeps
+coding-agent path helpers and constructor signatures, re-exports config/status
+types, and supplies user `<config_dir>/mcp.json` plus trusted project
+`<workspace>/.loom/mcp.json` paths with a default config-dir
+`FileOAuthTokenStore` wrapper over `JsonFileOAuthTokenStore`:
 
 - Configuration is JSON under `{"mcpServers": { "<name>": { ... } }}`; each entry
   sets exactly one of `command` (stdio; optional `args`, `env`) or `url`
-  (streamable HTTP; optional `headers`), plus optional `disabled`. The user
-  file `<config dir>/mcp.json` always loads; the project file
+  (streamable HTTP; optional `headers`), plus optional `disabled`. The coding
+  agent's user file `<config dir>/mcp.json` always loads; the project file
   `<workspace>/.loom/mcp.json` loads only when `trust_project` is enabled, with
   project entries replacing user entries of the same name. Malformed files,
   missing/duplicate transport fields, and non-object shapes are config errors.
@@ -124,11 +140,12 @@ trusted project `<workspace>/.loom/mcp.json` paths with a default config-dir
   `mcp__<server>__read_resource { uri }` whose description previews up to 20
   resources (URI 200 chars, name 100, description 160) under a 4000-character
   cap; a server rejecting `resources/list` simply has no resource tool.
-- `FileOAuthTokenStore` implements `OAuthTokenStore` at
+- `FileOAuthTokenStore` wraps `JsonFileOAuthTokenStore` at
   `<config dir>/mcp-auth.json` and is passed to every HTTP server config, so
   tokens persist across processes; `save` preserves an existing endpoint
-  binding while legacy unbound entries stay hidden from endpoint lookups.
-  Browser OAuth remains out of scope.
+  binding while legacy unbound entries stay hidden from endpoint lookups, and
+  corrupt or unreadable token files fail closed as config errors. Browser OAuth
+  remains out of scope.
 - `/mcp` commands: `/mcp [list]` shows per-server connection state (disabled,
   connecting, connected with tool/resource counts and optional last error,
   failed with error); `/mcp add <name> <json>` adds or replaces a user server;
@@ -138,21 +155,26 @@ trusted project `<workspace>/.loom/mcp.json` paths with a default config-dir
   both layers. User-file edits re-serialize `mcp.json` through a temp file and
   rename, and session tool lists/groups are rebuilt when server state changes.
   The [minimal core redesign](../architecture/2026-12-16-minimal-core-redesign.md)
-  registers this wiring and the `mcp` command through a `builtin:mcp`
-  extension in the coding-agent built-in extension layer.
+  registers the `mcp` built-in metadata in the coding agent, while
+  `loom-runtime`'s `RuntimeSession` owns the MCP lifecycle and `/mcp` command
+  handler.
 
 ### Not included
 
 No legacy SSE transport, no connection-pool tuning, and no MCP marketplace.
-The `loom-mcp` crate itself stays app-agnostic; MCP configuration, lifecycle,
-and `/mcp` commands live in `loom-runtime::mcp`, with the coding agent keeping
-a thin facade and built-in extension wiring. The crate has its own HTTP/tokio
-dependencies so `loom-core` stays light.
+The `loom-mcp` crate itself stays app-agnostic; configuration parsing/loading
+and OAuth stores live in `loom-mcp`, while MCP session lifecycle and `/mcp`
+commands live in `loom-runtime::mcp`, with the coding agent keeping a thin
+facade and built-in metadata. The crate has its own HTTP/tokio dependencies so
+`loom-core` stays light.
 
 ## Verification
 
 - `crates/loom-mcp/tests/client_mock.rs` covers initialize, tool listing
   pagination, calls, and error mapping against a mock transport.
+- `config.rs` covers explicit-path loading, trust gating, merge rules, and
+  fail-closed parse/validation errors; `oauth_store.rs` covers endpoint-bound
+  persistence and fail-closed corrupt token files.
 - `http_transport.rs` (wiremock) covers session-id propagation, SSE response
   parsing, OAuth headers, and HTTP error handling.
 - `stdio_transport.rs` covers newline-delimited JSON-RPC over a child process.
@@ -182,8 +204,10 @@ I/O-free core and lets apps opt in.
 
 **Choose a credential storage backend inside the crate.** Rejected: secret
 persistence is app-specific; the trait lets hosts plug keychains, files, or
-in-memory stores while the client only builds the header. The coding agent's
-`FileOAuthTokenStore` is one such host choice.
+in-memory stores while the client only builds the header. The crate ships
+`MemoryOAuthTokenStore` and `JsonFileOAuthTokenStore` as reusable
+implementations, and the coding-agent/runtime `FileOAuthTokenStore` wraps the
+file store at `<config dir>/mcp-auth.json`.
 
 **Let the project `.loom/mcp.json` load without trust.** Rejected: MCP server
 entries can spawn local commands or contact arbitrary URLs; project servers
@@ -200,7 +224,7 @@ same-name project entries override user entries once trusted.
   later if needed.
 - The client does not manage server lifecycle beyond stdio child kill-on-drop
   or refresh OAuth tokens automatically; those remain host responsibilities.
-  The coding agent's `McpManager` owns background connection, notification-driven
+  `loom-runtime`'s `McpManager` owns background connection, notification-driven
   refreshes, and `/mcp` reloads, while browser OAuth remains out of scope.
 - Coding-agent MCP servers stay deferred tool groups until `tool_search`
   activates them, keeping large server tool lists out of the prompt by default.

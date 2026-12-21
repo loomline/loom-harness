@@ -102,14 +102,21 @@ post-initialize requests are dispatched concurrently. Params
 result `{ server_info: { name, version }, protocol_version: 1, api_version,
 capabilities: { attachments, streaming: { text, thinking, tool_input,
 tool_output }, media: [image, audio, video, file], steering: ["steer",
-"follow_up"], compaction_events, retry_events, methods, durable_journal } }`.
+"follow_up"], compaction_events, retry_events, methods, durable_journal,
+ui_descriptors?, ui_rich_documents?, ui_resources?, permission_modes?,
+approval_recorder? } }`.
 `api_version` is the extension host API version supported by the server
 (absent or zero from older servers that do not host extensions). `methods`
-lists every request method in `loom_protocol::methods::ALL` (34 methods);
-`durable_journal` is true only when `ServerConfig::journal_dir` is set.
-Client `capabilities.extension_ui` is a top-level boolean: `true` enables
-extension custom UI notifications for the connection; absent or false means
-unsupported.
+lists the registered request methods: built-ins in `loom_protocol::methods::ALL`
+order (34 methods) plus sorted custom methods filtered by
+`BackendCapabilities` and host method gates; `durable_journal` is true only
+when `ServerConfig::journal_dir` is set. `permission_modes` advertises accepted
+mode names (including host custom modes), and `approval_recorder` advertises
+whether `approved_always` can persist. `BackendCapabilities` gates built-in
+caps, custom methods (`MethodGate` predicates or named host capabilities), and
+custom permission modes. Client `capabilities.extension_ui` is a top-level
+boolean or `{ slots, rich_ui, ui_resources }` object: `true` enables extension
+custom UI notifications; absent or false means unsupported.
 `PROTOCOL_VERSION` remains 1; added fields/methods are advertised through
 snapshot info and `capabilities.methods` for feature detection. A
 mismatched version returns `-32600 invalid_request` with
@@ -119,10 +126,13 @@ mismatched version returns `-32600 invalid_request` with
 ### Session events
 
 One server notification method, `session/event`, with params
-`{ session_id, seq, event_id, timestamp, event: { type, ... } }` where
-`timestamp` is Unix milliseconds and `event_id` is a protocol-level UUID. The
-protocol owns an 18-variant `SessionEvent` enum decoupled from core `AgentEvent`
-(with core emitting the missing facts). Event types, snake_case:
+`{ session_id, log_epoch, seq, event_id, timestamp, event: { type, ... } }`
+where `timestamp` is Unix milliseconds and `event_id` is a protocol-level UUID.
+`seq` is the durable per-session log sequence within `log_epoch`; it counts
+persisted events only, and transient events carry the current durable `seq`
+without advancing it. The protocol owns an 18-variant `SessionEvent` enum
+decoupled from core `AgentEvent` (with core emitting the missing facts).
+Event types, snake_case:
 
 - lifecycle: `agent_start`, `agent_end { reason }`
 - turn: `turn_start { turn_id, index }`, `turn_end { turn_id, index, usage?, context?, stop_reason?, reason? }`
@@ -156,31 +166,32 @@ assistant `message_end` and `turn_end`; `turn_end.reason` is set only on the
 terminal `turn_end` synthesized when the agent ends without emitting one
 (cancel/error); `agent_end` is synthesized when a backend run returns `Ok`
 without one, and per-turn usage/stop-reason state resets at `turn_start`.
-`tool_update` (`stdout_delta` / `stderr_delta` / `progress`) consumes `seq` and
-streams live but is excluded from in-memory and durable journals and is never
-replayed; unknown tool update payloads fall back to `progress`. Compaction
+`tool_update` (`stdout_delta` / `stderr_delta` / `progress`) is transient: it
+streams live with the current durable `seq` without advancing it, is excluded
+from in-memory and durable journals, and is never replayed or counted in replay
+coverage; unknown tool update payloads fall back to `progress`. Compaction
 trigger includes `manual`.
 
 ### Resume, replay and snapshots
 
 - Each session runtime keeps an in-memory bounded event journal, a `log_epoch`,
-  and a per-session monotonic `seq` starting at 1. `RuntimeShared::emit`
-  assigns `seq`, records the event in the journal, and enqueues the
-  `session/event` notification while holding the state lock across the awaited
-  enqueue, so seq order, journal order, and outbound order stay identical and
-  backpressure is applied without dropping events.
+  and a per-session monotonic durable `seq` starting at 1. `RuntimeShared::emit`
+  assigns `seq` for persisted events (transient events reuse the current `seq`),
+  records the event in the journal, and enqueues the `session/event`
+  notification while holding the state lock across the awaited enqueue, so seq
+  order, journal order, and outbound order stay identical and backpressure is
+  applied without dropping events.
 - `log_epoch` is fixed per session runtime from a process-global counter in
   memory-only hosts; a new runtime after reload or process restart gets a new
   epoch. When `ServerConfig::journal_dir` is set, the journal persists to
-  `<dir>/<session_id>.jsonl` (one `SessionEventParams` per line), the epoch to
-  `<dir>/<session_id>.epoch`, and the highest emitted seq watermark to
-  `<dir>/<session_id>.seq`; a missing or zero epoch file generates a fresh
+  `<dir>/<session_id>.jsonl` (one `SessionEventParams` per line) and the epoch
+  to `<dir>/<session_id>.epoch`; a missing or zero epoch file generates a fresh
   non-zero epoch. A malformed journal line is treated as a truncated tail and
   the valid prefix is rewritten atomically. Appends flush while under
   `max_journal_events`; once the persisted count reaches the bound, each new
   event rewrites the file atomically with the retained tail. Journal write
-  errors are ignored. Opening a journal restores the persisted epoch, the max
-  of journal and watermark `seq`, and the bounded tail.
+  errors are ignored. Opening a journal restores the persisted epoch, the last
+  journaled `seq`, and the bounded tail; transient events are not journaled.
 - `session/unsubscribe { session_id }` removes the connection's runtime
   registration (`unsubscribed: true`) and suppresses later emits from that
   runtime; it is idempotent and connection-scoped, returning `unsubscribed:
@@ -190,32 +201,35 @@ trigger includes `manual`.
   persisted pending interactions unresolved, and closes the runtime journal
   handle without deleting files; a later load/subscribe creates a fresh runtime.
 - `session/subscribe` / `session/resume` with `{ after_seq, log_epoch }` replay
-  missing events after the response when the epoch matches and the journal still
-  covers `after_seq + 1` contiguously through the current `seq`; transient
-  `tool_update` seqs count as covered gaps via markers but are never replayed.
-  A gap, stale epoch, or cursor beyond `seq` yields a fresh snapshot with the
-  runtime's epoch and `replayed: false`. `session/resume` requires both cursor
-  fields; `session/subscribe` accepts them as optional. `session/load` and
-  `session/subscribe` pause an active turn around snapshot construction and
+  missing persisted events after the response when the epoch matches and the
+  journal still covers `after_seq + 1` contiguously through the current `seq`;
+  transient events carry no durable sequence of their own and never affect
+  coverage. A gap, stale epoch, or cursor beyond `seq` yields a fresh snapshot
+  with the runtime's epoch and `replayed: false`. `session/resume` requires both
+  cursor fields; `session/subscribe` accepts them as optional. `session/load`
+  and `session/subscribe` pause an active turn around snapshot construction and
   replay so queued `message_end` events cannot duplicate messages already in the
-  snapshot.
+  snapshot. Clients use `SessionCursor` over durable events and adopt the
+  authoritative snapshot on `Gap` or `EpochChanged`, including when a
+  subscribe response reports `replayed: true`.
 - The JSONL session log remains the single source of truth for transcripts. The
   durable event journal is an opt-in, bounded replay cache derived from emitted
   events; when replay is impossible the snapshot from the session log is the
   fallback.
 - Snapshot: `{ session_id, log_epoch, seq, status: idle | running,
   active_turn?, info: SessionInfo, messages: [{ entry_id?, message }],
-  pending_interactions, usage? }`, where `info` holds name, model, permission
-  mode, thinking level, plan state, and optional context usage; `messages` is
-  the projected model-visible transcript (system-free, post-compaction) and
-  pending synthesized messages have no `entry_id`; and `usage` is the optional
-  `SessionUsageSummary` (input/output/cache-read/cache-creation tokens plus
-  optional `cost_usd`) refreshed from the backend at runtime creation and after
-  each turn.
+  pending_interactions, usage? }`, where `info` holds optional name, model,
+  permission mode, thinking level, plan state, context usage, and host-defined
+  `metadata`; `messages` is the projected model-visible transcript (system-free,
+  post-compaction) and pending synthesized messages have no `entry_id`; and
+  `usage` is the optional `SessionUsageSummary` (input/output/cache-read/
+  cache-creation tokens plus optional `cost_usd`) refreshed from the backend at
+  runtime creation and after each turn. Visible metadata changes emit
+  `state_changed`.
 
 ### Methods
 
-`initialize`, `model/list`, `session/create { model? }`, `session/load`,
+`initialize`, `model/list`, `session/create { model?, cwd? }`, `session/load` (optional `cwd`),
 `session/subscribe`, `session/unsubscribe`, `session/resume`,
 `session/prompt { session_id, content:
 [{ type: "text", text } | { type: "attachment", ... }], streaming_behavior:
@@ -244,14 +258,17 @@ implements them through the default `SessionBackend` hooks:
   empty list.
 - `session/list {}` returns stored session summaries with the latest
   `session`-namespaced custom entry name, leaf, entry/message counts,
-  `updated_at` (Unix ms), and latest branch `model`, sorted newest first then
-  by id; it requires a configured store or a registered runtime's store.
+  `updated_at` (Unix ms), latest branch `model`, and optional generic
+  `relationship: { parent_session_id?, kind? }` populated by the host's
+  `SessionListDecorator`, sorted newest first then by id; it requires a
+  configured store or a registered runtime's store.
 - `session/set_model { session_id, model }`, `session/set_permission_mode
   { session_id, mode }`, and `session/set_thinking { session_id, level }` load
   the session on demand, require an idle session, validate non-empty model /
-  builtin mode (`default`, `accept-edits`, `bypass`, `dont-ask`) / thinking
-  level (empty is `-32602`), and update per-session state; effective values are
-  persisted and advertised through `state_changed`.
+  advertised permission mode (builtin modes plus host `permission_modes`, unknown
+  modes fail closed) / thinking level (empty is `-32602`), and update
+  per-session state; effective values are persisted and advertised through
+  `state_changed`.
 - `session/fork { session_id, from_entry_id? }` requires an idle session and
   returns the resulting `leaf`.
 - `session/plan { session_id, active? }` queries or toggles plan mode and
@@ -280,8 +297,15 @@ an unregistered session returns `session_not_found`. `session/set_model`,
 `SessionBackend` hooks:
 
 - `command/list { session_id }` returns `{ commands: [{ name, description,
-  kind, source?, argument_hint? }] }` where `kind` is `extension`, `skill`,
-  `template`, or `builtin`. It is read-only and loads the session on demand.
+  kind, source?, argument_hint?, output_action, action?, hidden?,
+  overrides_local? }] }` where `kind` is an origin hint (`extension`, `skill`,
+  `template`, or `builtin`). `output_action` is `display` or
+  `submit_to_model`; `action` is an optional generic UI action kind
+  (`pick_model`, `pick_session`, `pick_thinking` with `options`, `pick_fork`,
+  `pick_tree`, `attach`, `show_usage`, `new_session`, `rename_session`,
+  `compact`); `hidden` removes a descriptor from client palettes while keeping
+  it runnable; `overrides_local` lets a server descriptor replace a same-named
+  client-local command. It is read-only and loads the session on demand.
 - `command/run { session_id, name, arguments? }` rejects an empty name,
   requires an idle session (`invalid_state` while a turn is running), and
   returns `{ output }` text from the backend's command path.
@@ -380,16 +404,20 @@ to empty lists in list fields, and each broker call is bridged onto a scoped
 helper OS thread with its own current-thread Tokio runtime and joined so
 synchronous Lua callbacks never block on the actor's current-thread runtime
 (the actor still blocks for the call, bounded by broker wait timeouts; the Lua
-instruction timeout hook cannot preempt it). The coding agent adds a
-`CodingSession` UI broker slot wired through
-`SessionBackend::set_extension_ui_broker` and an always-attached adapter
-implementing `loom_ext::ExtensionUiBroker`: it reads the slot at call time,
-converts UI types via serde JSON, binds session/extension/generation/request
-ids, maps responses and errors, and fails immediately with a structured
-`Config` error when no broker is installed (headless/direct sessions fail
-closed). The app-server installs `ProtocolExtensionUiBroker` after session
-creation, and stale generations fail in the extension context before any
-broker call while reload still closes pending session UI.
+instruction timeout hook cannot preempt it). `loom-runtime` carries the session
+UI broker slot wired through `SessionBackend::set_extension_ui_broker` and an
+always-attached adapter implementing `loom_ext::ExtensionUiBroker`: it reads the
+slot at call time, converts UI types via serde JSON, binds
+session/extension/generation/request ids, maps responses and errors, and fails
+immediately with a structured `Config` error when no broker is installed
+(headless/direct sessions fail closed). The app-server installs
+`ProtocolExtensionUiBroker` after session creation, and stale generations fail
+in the extension context before any broker call while reload still closes
+pending session UI. `ui://` resource declarations are session-scoped metadata
+held by `ExtensionUiShared`, validated and capability-filtered, and cleared on
+session close, unsubscribe, extension reload, delete, and connection shutdown;
+the protocol exposes declarations in snapshots without a message channel or
+client rendering path.
 
 ### Concurrency, prompt, cancel and compaction semantics
 
@@ -542,10 +570,13 @@ a single workspace is simpler; multi-workspace routing stays deferred.
 
 ## Verification
 
-- `crates/loom-protocol/tests/wire.rs`, `commands_wire.rs`, and unit tests
-  round-trip the envelope, params, results (including `InitializeResult`
-  `api_version` and command/extension types), and every `SessionEvent` variant
-  as snake_case JSON; the LF codec enforces frame limits and malformed-input
+- `crates/loom-protocol/tests/wire.rs`, `commands_wire.rs`,
+  `session_list_entry.rs`, `session_history_wire.rs`, `extension_state_wire.rs`,
+  `ui_descriptors.rs`, and unit tests round-trip the envelope, params, results
+  (including `InitializeResult` `api_version`, command descriptors with
+  `output_action`/action/hidden/overrides, session relationship, and
+  extension UI descriptors/resources), and every `SessionEvent` variant as
+  snake_case JSON; the LF codec enforces frame limits and malformed-input
   behavior (invalid UTF-8, batch arrays, blank lines, `RequestId::Null`).
 - `crates/loom-app-server/tests/`: `handshake.rs` (ordering, version, duplicate
   rules, capabilities), `session_flow.rs` (create/prompt/streamed
@@ -596,8 +627,9 @@ a single workspace is simpler; multi-workspace routing stays deferred.
   `--workspace`, `--resume` rejection, headless conflicts); `tui_frontend.rs`
   and `tui_e2e.rs` cover the in-process TUI connection and PTY flows.
 - `loom-core` stays free of I/O and protocol types; `loom-app-server` does not
-  depend on `loom-coding-agent`; `loom-protocol` stays wire-only and
-  `loom-app-client` depends only on `loom-core`/`loom-protocol`.
+  depend on `loom-coding-agent`; `loom-protocol` stays wire-only,
+  `loom-app-client` depends only on `loom-core`/`loom-protocol`, and
+  `loom-tui` depends only on `loom-protocol`/`loom-app-client`.
   `docs/protocol.md` documents the user-facing protocol surface.
 
 ## Deferred

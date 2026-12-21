@@ -56,17 +56,22 @@ Each capability lives at the layer that already owns its concerns:
   session deletion; `loom-resources` owns template rendering and
   package-bundled loading; `loom-providers` owns provider kinds, thinking
   budgets, auth, catalog pricing/refresh, token counters, prompt-cache
-  breakpoints, and native schema mapping; `loom-mcp` stays transport/client
-  only; `loom-structured` owns `run_structured`; `loom-subagent` owns the
-  bounded `SubagentRuntime` and a private async semaphore; `loom-artifacts` and
-  `loom-compaction` own output-budget/blob and compaction middleware pieces;
-  `loom-ext`/`loom-packages`/`loom-script` own extensions and packages;
-  `loom-testing` owns `ScriptedProvider`.
+  breakpoints, and native schema mapping; `loom-mcp` owns the client,
+  host-parameterized config loader, and OAuth stores; `loom-structured` owns
+  `run_structured`; `loom-subagent` owns the bounded `SubagentRuntime`, host
+  derivation helpers, notifications, settings, and a private async semaphore;
+  `loom-artifacts` and `loom-compaction` own output-budget/blob and compaction
+  middleware pieces; `loom-ext`/`loom-packages`/`loom-script` own extensions
+  and packages; `loom-testing` owns `ScriptedProvider`.
 - **App host**: `loom-app-server` implements control/command/extension methods,
   durable journal, replay, and the combined permission/user-input broker.
-- **Coding agent**: wires config layering, context files, MCP lifecycle,
-  built-in extensions, packages, subagents, headless mode, REPL slash commands,
-  and interactive brokers.
+- **Runtime**: `loom-runtime` owns `RuntimeSession`, extension host loading,
+  MCP session lifecycle, layered config loading, bus/cache sinks, `tool_search`,
+  extension UI slot, and app-server backend/factory seams.
+- **Coding agent**: wires config layering over runtime config, context-file
+  policy, MCP config paths, built-in extension metadata, packages, subagents,
+  headless mode, REPL slash commands, and interactive brokers, and wraps
+  `RuntimeSession` through host hooks.
 - **Testing**: `loom-evals` runs TOML scenarios against
   `loom_testing::ScriptedProvider`.
 
@@ -77,10 +82,12 @@ behavior; they introduce no new deployment or gating concept.
 
 `loom-policy::PermissionRule` matches on tool name (`"*"` wildcard allowed)
 plus optional typed matchers: `argument_contains` (substring over serialized
-arguments), `command` (glob over the string `command` argument where `*` and
-`?` cross `/`), and `path` (glob over the string `path` argument after stripping
-a leading `./`, where `*`/`?` stay within a path segment and `**` crosses
-segments). `escape_glob` literalizes metacharacters for generated rules.
+arguments), `command` (glob over the string command argument selected by
+`ToolAnnotations.shell_command_arg`, falling back to `command`, where `*` and
+`?` cross `/`), and `path` (glob over the string path argument selected by
+`ToolAnnotations.path_arg`, falling back to `path`, after stripping a leading
+`./`, where `*`/`?` stay within a path segment and `**` crosses segments).
+`escape_glob` literalizes metacharacters for generated rules.
 `PolicyEngine` applies the first matching rule, then the mode fallback and
 dangerous-command escalation. Coding-agent config adds
 `[[permissions.rules]]` entries (`action` allow/ask/deny, `tool`, optional
@@ -114,15 +121,16 @@ before resolving (failing closed when absent) and retains a
 
 ### Context instruction files and prompt templates
 
-`loom-coding-agent::context_files` builds three request-time prompt sections:
-nearest `SYSTEM.md` (searching workspace ancestors then the user resource
-directory) as `system` and removing the default `role`/`guidelines`; all
-`AGENTS.md` files from the user resource directory plus workspace ancestors
-outermost to innermost as `context`, each prefixed with `# <path>` and combined
-under a 32 KiB cap cut on a char boundary with `\n[context truncated]`; and
-nearest `APPEND_SYSTEM.md` as `system_append`. Symlinks and non-regular files
-are ignored. `ContextPromptHook` (registered through the built-in extension layer)
-re-applies these sections on every model call, so edits apply to a running
+`loom-runtime` loads instruction files through a host-parameterized
+`ContextFilePolicy`; the coding agent supplies the policy that builds three
+request-time prompt sections: nearest `SYSTEM.md` (searching workspace ancestors
+then the user resource directory) as `system` and removing the default
+`role`/`guidelines`; all `AGENTS.md` files from the user resource directory plus
+workspace ancestors outermost to innermost as `context`, each prefixed with
+`# <path>` and combined under a 32 KiB cap cut on a char boundary with
+`\n[context truncated]`; and nearest `APPEND_SYSTEM.md` as `system_append`.
+Symlinks and non-regular files are ignored. `ContextPromptHook` re-applies
+these sections on every model call, so edits apply to a running
 session. Prompt templates add positional argument
 rendering (`render_args`: whitespace-split `$1`..`$9`, `${N}`, `${N:-default}`,
 supporting one through nine arguments) and REPL dispatch `/<name> [args]`;
@@ -131,10 +139,12 @@ supporting one through nine arguments) and REPL dispatch `/<name> [args]`;
 
 ### MCP wiring
 
-`loom-runtime::mcp` loads user `<config_dir>/mcp.json` always and project
-`<workspace>/.loom/mcp.json` only when `trust_project` is enabled, with project
-entries overriding user entries by server name; the coding agent's `mcp` module
-keeps a facade over it. Each entry sets exactly
+`loom-mcp` owns the parameterized config loader over explicit host-chosen
+paths; `loom-runtime::mcp` owns session lifecycle, `/mcp` commands, and
+`McpConfig`, and the coding agent's `mcp` module keeps a facade that supplies
+user `<config_dir>/mcp.json` always and project `<workspace>/.loom/mcp.json`
+only when `trust_project` is enabled, with project entries overriding user
+entries by server name. Each entry sets exactly
 one of `command` (stdio; optional `args`, `env`) or `url` (streamable HTTP;
 optional `headers`) and an optional `disabled` flag. `McpManager` connects in
 the background when a Tokio runtime exists or lazily via `ensure_ready()` with
@@ -143,13 +153,15 @@ a 10 s connect timeout, guards connection panics, and reports
 prefixed `mcp__<server>__<tool>`; each server becomes a deferred `ToolGroup`
 named `mcp:<server>` (`default_active = false`) that `tool_search` activates;
 servers whose `resources/list` succeeds also expose a sequential
-`mcp__<server>__read_resource` synthetic tool (`{uri}`). The MCP wiring and
-`mcp` command are registered as a built-in extension; `/mcp` formats status,
+`mcp__<server>__read_resource` synthetic tool (`{uri}`). `RuntimeSession`
+exposes the `/mcp` command handler and coding-agent built-in metadata
+advertises `mcp`; `/mcp` formats status,
 and `/mcp add|remove|enable|disable|reload` edits the user `mcp.json`
 atomically (temporary file plus rename), with disable/enable copying the
 effective fallback entry when absent. `FileOAuthTokenStore` persists HTTP OAuth
-tokens in `<config_dir>/mcp-auth.json`. A session rebuilds its agent and
-built-in snapshot when MCP tools or groups change.
+tokens in `<config_dir>/mcp-auth.json` and fails closed on corrupt or
+unreadable token files. A session rebuilds its agent and toolkit when MCP
+tools or groups change.
 
 ### Model configuration, caching, thinking, cost, and structured output
 
@@ -198,11 +210,18 @@ connection-scoped `session/unsubscribe` detaches a runtime (34 request methods
 total). `loom-app-server`
 implements them via default `SessionBackend` hooks, requiring idle sessions for
 mutations; session names are persisted as a custom entry in the `session`
-namespace. `initialize` capabilities advertise `methods` (all request methods),
-`api_version`, and `durable_journal`; snapshots include `info: SessionInfo`,
-`messages: Vec<SnapshotMessage>`, and `usage: Option<SessionUsageSummary>`
+namespace. `initialize` capabilities advertise `methods` (built-ins filtered by
+`BackendCapabilities` plus gated custom methods), `api_version`,
+`durable_journal`, host `permission_modes`, and `approval_recorder`; snapshots
+include `info: SessionInfo` (with host `metadata`), `messages:
+Vec<SnapshotMessage>`, and `usage: Option<SessionUsageSummary>`
 refreshed from the backend at runtime creation and after each turn, and visible
-metadata changes emit `state_changed`. The journal is still always kept in memory and
+metadata changes emit `state_changed`. Command descriptors carry
+`output_action`, generic UI actions, `hidden`, and `overrides_local`;
+`session/list` entries carry generic `relationship`; `session/create`/`load`
+accept optional `cwd`. Durable `seq` counts persisted events only; transient
+`tool_update` events carry the current durable `seq` without advancing it, and
+every event carries `log_epoch`. The journal is still always kept in memory and
 bounded by `max_journal_events` (default 4096); when the host configures
 `ServerConfig::with_journal_dir` (the reference CLI `--app-server` enables it
 under `<workspace>/.loom/sessions/journal` alongside the file session store and
@@ -213,9 +232,10 @@ rewrites atomically with the retained tail; a malformed line is treated as a
 truncated tail and the valid prefix is rewritten. Replay via
 `session/subscribe`/`session/resume` happens only when the caller's
 `log_epoch` matches and the journal covers `after_seq + 1` contiguously through
-the current `seq`; otherwise the server returns a fresh snapshot with
+the current durable `seq`; otherwise the server returns a fresh snapshot with
 `replayed: false`. `session/delete` cancels the runtime, resolves pending
-interactions, closes and removes journal files, and deletes the stored session.
+interactions, closes and removes journal files, cleans session uploads, and
+deletes the stored session.
 
 ### Headless mode
 
@@ -239,19 +259,23 @@ configuration/runtime errors or other end reasons, and 2 for CLI usage errors.
 at 1) using a private cancel-aware semaphore, and emits
 `SubAgentEvent::{Started, Completed, Failed}` around
 `ChildSessionLauncher::spawn_child` and `ChildAgentRunner::run_child`; the
-subagent contract types live in `loom-subagent`. The coding agent's `delegate` tool creates a
-fresh child session (no fork mode) persisted in the same store with a
-`subagent`-namespaced custom entry recording parent session/entry, mode, name,
-and worktree flag. The child gets only the read/write/edit/bash/glob/grep
-tools, a prompt section telling it to return a concise final answer and that
-it cannot delegate further, and `bypass` mode with the parent's user permission
-rules as `PolicyEngine` rules; it has no compaction, media, or retry middleware
-and no toolkit groups. The default shares the parent workspace; `worktree:
-true` creates a detached git worktree at `.loom/worktrees/<child_session_id>`,
-keeps it on disk, and appends a `git diff --stat HEAD` summary after
-`git add -A` truncated to 4000 chars. Child progress is forwarded as tool
-updates; cancel, max-turns, and error outcomes become tool errors, and the
-result names the child session id.
+subagent contract types, host derivation helpers, notification delivery,
+settings schema, and child-event forwarding live in `loom-subagent`. The coding
+agent's `delegate` tool creates a fresh child session (no fork mode) persisted
+in the same store with a `subagent`-namespaced `ParentChildRecord` and pinned
+child metadata recording parent session/entry, definition, mode, name, depth,
+and worktree flag. Child context is derived from the immediate parent's
+effective tools, narrowed permission snapshot, workspace/worktree, and resolved
+model, with interactive and depth-limited tools removed; the default shares the
+parent workspace, while `worktree: true` creates a detached git worktree at
+`.loom/worktrees/<child_session_id>`, keeps it according to
+`[subagent] worktree_cleanup`, and records a `git diff --stat HEAD` summary.
+Child progress is forwarded as tool updates; background completion and child
+reports persist schema v2 `SubagentNotification` entries and queue/wake parent
+turns; cancel, max-turns, and error outcomes become tool errors or
+notifications, and the result names the child session id. The
+[subagent definitions record](2026-12-18-subagent-definitions-lifecycle.md)
+records the current control, budget, and lifecycle details.
 
 ### Evals and tracing
 
@@ -307,11 +331,13 @@ and always deriving the schema-carrying `final_answer` tool with a bounded
 validation retry loop works everywhere at the cost of at most three attempts.
 
 **Mid-run mailbox or team orchestration.** Giving subagents mailboxes, mid-run
-steering, recursive delegation, or shared mutable state would add scheduler,
-deadlock, and cost-control complexity. The shipped model is single-level
-bounded delegation with fresh persisted child sessions, parent-provided context
-in the prompt, inherited user permission rules, and no mid-run messaging; the
-parent waits for a final text and optional diff summary.
+steering, or shared mutable state would add scheduler,
+deadlock, and cost-control complexity. The shipped model is bounded delegation
+with fresh persisted child sessions, configurable `max_depth` (default 1),
+parent-provided context derived from the immediate parent, inherited narrowed
+permission rules, and persisted notifications rather than mid-run mailboxes; the
+delegate tool returns a final text or optional diff summary, and background
+children report through notification wake turns.
 
 **Worktrees by default.** Always creating a worktree would force git
 availability and disk copies on every delegation. Sharing the workspace is the
@@ -396,9 +422,9 @@ now; WASM extension runtimes remain deferred.
   may parse fenced or embedded JSON from text when a provider does not call
   `final_answer`.
 - Subagent delegation is bounded and predictable (4 concurrent, 20 turns,
-  single level); child sessions are persisted and discoverable, worktrees and
-  their diff summaries remain on disk until removed manually, and children do
-  not inherit parent conversation history beyond the delegated prompt.
+  `max_depth` default 1); child sessions are persisted and discoverable,
+  worktree retention follows `[subagent] worktree_cleanup`, and child context
+  derives from the immediate parent rather than copying the full transcript.
 - Headless mode is predictable for scripts: fail-closed approvals, exit code
   0/1/2 semantics, line-delimited JSON events with diagnostics on stderr, and
   no interactive prompts.

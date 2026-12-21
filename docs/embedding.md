@@ -73,7 +73,10 @@ and extensions; when unset, user-scope paths are disabled instead of guessing
 `SessionPaths::project_config_path` (`<state_dir>/config.toml`) and
 `SessionPaths::user_config_path` (`<config_dir>/config.toml`) expose them, and `RuntimeConfig::merged_with`
 merges an overlay field by field while trust, permission mode, and permission
-rules always come from the base layer.
+rules always come from the base layer. `loom_runtime::{load_config_file,
+load_config_layers, load_layered_toml}` provide host-parameterized TOML parsing
+and layer loading (paths, default user layer, trust predicate, and merge closure
+stay host-owned).
 
 When no provider/API-key store is injected, credential and model/provider
 environment lookup uses `loom-runtime`'s default `EnvApiKeyStore`, which reads
@@ -104,7 +107,7 @@ services resolve through `loom-runtime` defaults against the explicit paths.
 | `with_config(RuntimeConfig)` | Full runtime config value | `RuntimeConfig::default()` (requires a configured model) |
 | `with_state_dir_name(name)` | Project state directory name under the workspace | Required; no default (path and session APIs return `ErrorKind::Config` when unset or blank) |
 | `with_config_dir(Path)` | Explicit user config/resource/package/MCP/extension root used by the workspace layout | None; user-scope paths are disabled instead of guessing `$HOME` |
-| `with_hooks(RuntimeHooks)` | Host tools, tool groups, policy, prompt parts/assembler, context-file policy, hooks, middleware, permission overlay/broker, plan state, command handlers, compaction opt-in/handler, extension provider/host, env keys | `RuntimeHooks::default()` (empty host seams; automatic session compaction is off) |
+| `with_hooks(RuntimeHooks)` | Host seams: tools/groups/base-tools provider, tool policy, prompt parts/assembler, context-file policy, hooks/middleware, permission overlay/broker, plan state, command handlers, compaction opt-in/handler, extension provider/host/features/package dirs/resource filters/policy, env keys, background-input hook, model/config validator, extension load policy/preview, rebuild/session-switch/shutdown hooks, capability tools, summarizer budget | `RuntimeHooks::default()` (empty host seams; automatic session compaction is off) |
 | `with_provider(Arc<dyn ModelProvider>)` | Model provider override | Built from `RuntimeConfig` providers and the injected API key store |
 | `with_model_catalog(ModelCatalog)` | Base model catalog before `RuntimeConfig` provider models, `models` overrides, and virtual models | `ModelCatalog::builtin()` |
 | `with_resource_loader(Arc<dyn ResourceLoader>)` | Base resource source | `DefaultResourceLoader` (disk discovery) |
@@ -117,6 +120,7 @@ services resolve through `loom-runtime` defaults against the explicit paths.
 | `with_event_sink(Arc<dyn SessionEventSink>)` | Turn event observer | None (caller callback only) |
 | `with_extension_host(ExtensionHostOption)` | Session extension host choice: `Default`, `Disabled`, or `Custom(Arc<dyn ExtensionHostFactory>)` | `Default` (Lua host with `scripting`, otherwise disabled) |
 | `with_extension_host_factory(Arc<dyn ExtensionHostFactory>)` | Injects a custom extension host (`ExtensionHostOption::Custom`) | None |
+| `with_package_validator(Arc<dyn PackageValidator>)` | Package entry validator override | `LuaPackageValidator` with `scripting`, otherwise none |
 | `without_extensions()` | Disables the extension host | Extensions follow `ExtensionHostOption::Default`; `RuntimeConfig.extensions_enabled = Some(false)` disables host-wide |
 | `with_ui_broker(Arc<dyn loom_ext::ExtensionUiBroker>)` | Extension UI broker for directly built sessions | None (extension UI calls fail closed) |
 | `with_host_ui_broker(Arc<dyn loom_app_server::ExtensionUiBroker>)` | Host/protocol UI broker; wins over `with_ui_broker` | Adapts `with_ui_broker` through a serde bridge |
@@ -170,7 +174,14 @@ before consulting the validator.
 `without_extensions()` or `with_extension_host(ExtensionHostOption::Disabled)`
 sets `SessionOptions.extension_host = None` and keeps turns working with no
 extension host loaded. `RuntimeConfig.extensions_enabled = Some(false)`
-disables all extension loading, including injected hosts.
+disables all extension loading, including injected and preloaded hosts;
+disabled sessions construct and call no host or provider. Preloaded hosts
+supplied through `RuntimeHooks::with_extension_host` are first-class and follow
+the same disable switch, package discovery, reload/resource merge, and session
+switch/ephemeral reset paths as factory hosts. Hosts that compose
+`RuntimeSession` directly can share an interactive broker through
+`SessionOptions::with_user_input_slot`; preloaded hosts and hook providers come
+from `RuntimeHooks`.
 
 ### Model catalog
 

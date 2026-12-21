@@ -46,7 +46,9 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
   loom-compaction/     CompactionHandler trait, CompactionMiddleware, token estimators, media token constants
   loom-structured/     run_structured<T> schema loop (final_answer tool + text fallback, 3 attempts)
   loom-subagent/       SubagentRuntime bounded delegation, ChildSessionLauncher/ChildAgentRunner, contract types,
-                       extension-value definition adapter (extension.rs)
+                       extension-value definition adapter (extension.rs), host child-context/permission
+                       derivation helpers (host.rs), notification delivery and child-event forwarding
+                       (notifications.rs), `[subagent]`/`[subagents.<name>]` settings (settings.rs)
   loom-testing/        ScriptedProvider, MemorySessionStore, MemoryBlobStore, MockUiBroker fixtures + conformance tests
   loom-ext/            Extension manifest/jobs/bus/cache/lifecycle/nested-tool/UI-descriptor contracts, generic
                        ExtensionValue registrations, generation registry, host/api, host_runtime trait/factory,
@@ -55,23 +57,30 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
                        static inspect, optional PackageValidator delegation, consent
   loom-script/         Lua extension layer on loom-ext: per-generation actor VM with reentrant nested-tool bridge,
                        hooks/middleware/tools/ecosystem APIs, context UI bridge (ui.rs), behind `scripting`
-  loom-ext-rpc/        Optional out-of-process JSON-RPC 2.0 extension host (language/fault isolation, not a sandbox)
-  loom-acp/            Separate ACP adapter (wire/codec, server, AppClientBackend, CLI wrapper)
-  loom-embed/          Harness-only Rust embedding facade (EmbeddingBuilder, EmbeddedSession, app-server composition; no loom-coding-agent dependency)
+  loom-ext-rpc/        Optional out-of-process JSON-RPC 2.0 extension host (language/fault isolation, not a sandbox;
+                       bounded abandoned ids/command cancellation, capability/version negotiation)
+  loom-acp/            Separate ACP adapter boundary over the app-server client (typed cwd, cursor recovery,
+                       error/extension-UI mapping, approval-gated allow_always)
+  loom-embed/          Harness-only Rust embedding facade over loom-runtime/app-server (EmbeddingBuilder,
+                       EmbeddedSession, app-server composition; explicit state dir required; no loom-coding-agent dependency)
   loom-protocol/       Wire-only JSON-RPC 2.0 app-server protocol (envelope, LF codec, 34 built-in methods plus custom
-                       method registry/capability filtering, error codes,
-                       params/results, SessionEvent, optional SessionInfo plan/metadata, extension UI/descriptors/resources,
-                       schema module, initialize protocol_version/api_version)
-  loom-app-server/     App-server host library (MethodHandler registry and capability negotiation/filtering, dispatch,
-                       runtime snapshots, durable journal, event translation, broker bridge, extension UI broker, attachments,
-                       commands/extensions, bounded workspace file search, handlers/control.rs, search.rs)
-  loom-app-client/     App-server protocol client: typed methods, event stream, extension UI events/resolve, session cursor,
+                       method registry/capability filtering, command descriptors, generic session relationship,
+                       durable seq/log_epoch events, error codes, params/results, SessionEvent, optional SessionInfo
+                       plan/metadata, extension UI/descriptors/session-scoped resources, schema module,
+                       initialize protocol_version/api_version)
+  loom-app-server/     App-server host library (MethodHandler registry and capability negotiation/filtering including
+                       host method gates/permission modes/approval recorder, dispatch, runtime snapshots, durable journal,
+                       event translation, broker bridge, extension UI broker, attachments, commands/extensions,
+                       bounded workspace file search, tracked request/background task shutdown, handlers/control.rs, search.rs)
+  loom-app-client/     App-server protocol client: typed methods, event stream, extension UI events/resolve, durable session cursor,
                        pending interactions, attachment upload (client.rs, events.rs, cursor.rs, interactions.rs, error.rs)
   loom-tui/            Generic terminal frontend over the app-server protocol: terminal engine/drawing, input and keymap,
-                       server-driven domain commands, pluggable tool renderers (`ToolRendererRegistry`), theme, width/wrapping,
-                       editor/composer, markdown and syntax highlighting, diff and tool renderers, transcript cells and
-                       search, fullscreen selection/select-mode/OSC 52 copy, mouse settings, lazy history backfill,
-                       view/footer/modals, app state/effects/modal keys, async runner
+                       descriptor-driven server commands and generic UI actions, metadata/descriptor footer/status slots,
+                       pluggable tool and transcript item renderers (`ToolRendererRegistry`, `TranscriptItemRendererRegistry`),
+                       theme, width/wrapping, editor/composer, markdown and syntax highlighting, diff and tool renderers,
+                       transcript cells and search, fullscreen selection/select-mode/OSC 52 copy, mouse settings, lazy history
+                       backfill, view/footer/modals, app state/effects/modal keys, async runner (depends only on
+                       loom-protocol/loom-app-client, never loom-core)
                        (lib.rs, term.rs, input.rs, theme.rs, frame.rs, width.rs, editor.rs, markdown.rs, highlight.rs,
                        diff.rs, tool.rs, slash.rs, search.rs, selection.rs, mouse.rs, app/, view/, transcript/, run/)
   loom-providers/      Anthropic/OpenAI Chat/OpenAI Responses adapters (single-attempt classified errors, SSE, debug spans),
@@ -80,23 +89,28 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
   loom-session/        JSONL schema v2 store (create/load/list/append/fork/delete) + migration, projection, compaction v2,
                        metadata (names/labels/bookmarks) and ExtensionContent entries, context media budget, prompt snapshots,
                        interactions, usage/totals, microcompact, branch summaries
-  loom-coding-agent/   Reference CLI/library (`loom`): runtime/session/config/built-in extension layer/MCP/packages/media/approval,
-                       built-in base tools (read/write/edit/bash/glob/grep), TUI frontend (in-process app server),
-                       line REPL, headless --print, --app-server, `loom ext`
-  loom-runtime/        Generic host foundations: explicit session paths, injectable services, layered runtime config,
+  loom-coding-agent/   Reference CLI/library (`loom`): host configuration over loom_runtime::RuntimeSession through
+                       src/host/** (config/hooks/commands/extension policy/plan/rebuild/state), built-in base tools
+                       (read/write/edit/bash/glob/grep), built-in extension metadata, packages/`loom ext`, MCP config
+                       paths, subagent worktrees, media/approval, TUI frontend (in-process app server), line REPL,
+                       headless --print, --app-server
+  loom-runtime/        Generic host foundations: explicit session paths, injectable services, layered TOML config loader,
                        model catalog/provider assembly, context file loading, prompt assembly, tool overlay,
-                       middleware ordering, permission policy seams, provider-backed summarizer,
-                       extension package-layer discovery and session extension orchestration, and
-                       generic RuntimeSession (turn persistence/events, model switching, compaction,
-                       branching, metadata, host seams for tools/prompts/hooks/middleware/permission/
-                       plan/extensions), injected extension host request/sink/UI loading,
-                       RuntimeSessionBackend and app_server_factory over SessionBackend
+                       middleware ordering, permission policy seams, provider-backed summarizer, extension package-layer
+                       discovery (lockfile-driven) and session extension orchestration (host loading, bus/cache sinks,
+                       turn/steer/abort/control/settled dispatch), MCP lifecycle with host-parameterized paths,
+                       `tool_search`, host seam traits (background input, model/config validation, extension load
+                       policy/preview, rebuild, session switch, shutdown), and RuntimeSession (turn persistence/events,
+                       model switching, compaction, branching, metadata, selection hooks, user-input slot, child-event
+                       slots, approval recorder factory), RuntimeSessionBackend and app_server_factory over SessionBackend
   loom-secondary-host/ Offline secondary-host fixture crate: runtime sessions, host seams, fake extension host,
-                       goal extension load smoke, manifest boundary assertions (no loom-coding-agent dependency)
+                       goal extension load smoke, manifest boundary assertions (no loom-coding-agent or
+                       loom-script dependency; harness-only without scripting feature)
   loom-policy/         Permission rule engine (command/path globs, escape_glob), dangerous-command heuristic, GuardedTool
   loom-resources/      SKILL.md / prompt / theme discovery with project trust, filters/discovery hooks, ResourceLoader,
                        template render/render_args, SkillTool, manifest-bundled package resources
-  loom-mcp/            MCP client (stdio + streamable HTTP, injectable OAuth token stores incl memory/file, request timeouts, progress, tool adapters)
+  loom-mcp/            MCP client (stdio + streamable HTTP, host-parameterized config loader, injectable/fail-closed
+                       OAuth token stores incl memory/file, request timeouts, progress, tool adapters)
   loom-evals/          Offline eval scenario runner (`loom-eval` binary) with scripted responses, echo/fail test tools, TOML expectations
 evals/                 Shipped eval scenarios (*.toml)
 extensions/            Bundled extension packages (loom-goal: manifest/main.lua/config schema), test package
@@ -110,8 +124,8 @@ docs/protocol.md       User-facing app-server protocol reference
 .agents/notes/         Durable design records (see Agent Notes in AGENTS.md)
 docs/agents/           Skill-facing workflow docs (issue tracker, triage, domain)
 tools/                 new_agent_note.py, verify_agent_notes.py,
-                       check_file_size.py, tests/ (gate self-tests)
-.github/workflows/     checks.yml (Rust checks, Agent Notes, file-size gates)
+                       check_file_size.py, check_boundaries.py, tests/ (gate self-tests)
+.github/workflows/     checks.yml (Rust checks, Agent Notes, file-size and boundary gates)
 ```
 
 `loom-coding-agent` is the only application in this workspace and is complete:
@@ -148,28 +162,41 @@ frontends.
   tools/groups/policy, prompt parts or an assembler, hooks/middleware,
   permission overlay/broker, plan state, compaction handler, command handlers,
   extension access through `SessionExtensionProvider`, and extension hosts
-  through `SessionOptions.extension_host` (`ExtensionHostFactory`). The runtime
-  loads the injected host, builds the generic request (layout, scope, session
-  id, configs, package dirs, trust, model catalog, entry/UI-descriptor/input/
-  model-job/nested-tool/session-control sinks, and the
-  `SessionExtensionUiBroker` slot adapter), merges package/extension
-  resources, enforces mutation checks on fork/tree/switch, and drains queued
-  extension control requests. `loom_runtime::RuntimeSessionBackend` implements
+  through `SessionOptions.extension_host` (`ExtensionHostFactory`) or preloaded
+  via `RuntimeHooks::with_extension_host`. The runtime loads the injected host
+  (host-wide/per-session disable wins over injected and preloaded hosts; raw
+  per-extension config including `enabled` reaches the host intact; preloaded
+  hosts receive package discovery, resource merge/reload, session switch
+  notification, and ephemeral reset), builds the generic request (layout, scope,
+  session id, configs, package dirs, trust, model catalog, entry/UI-descriptor/
+  input/model-job/nested-tool/session-control sinks, runtime-provided bus/cache
+  sinks, and the `SessionExtensionUiBroker` slot adapter), merges
+  package/extension resources, enforces mutation checks on fork/tree/switch, and
+  drains queued extension control requests after extension/generation
+  revalidation. It also owns turn/steer/abort/wake/control/settled dispatch,
+  MCP session lifecycle (with host-parameterized explicit config paths),
+  `tool_search`, layered TOML loading (`load_config_file`/`load_config_layers`/
+  `load_layered_toml`), and host seams for background input, model/config
+  validation, extension load policy/preview, rebuild, session switch, shutdown,
+  model/thinking selection, `base_tools_provider`, `provider_policy`,
+  `summarizer_budget`, user-input slot, child-event sink/serializer, and
+  approval recorder. `RuntimeConfig` carries no subagent or git-worktree schema.
+  `loom_runtime::RuntimeSessionBackend` implements
   `loom_app_server::SessionBackend` over `RuntimeSession`;
   `app_server_factory` creates or resumes sessions from explicit paths,
   config, options, hooks, and an optional provider override. The runtime owns
   JSONL persistence, event forwarding, steering persistence, model switching,
   manual/optional compaction, branching, and metadata; app-specific tools,
   built-ins, UI descriptors, bundled packages, and application prompt text
-  stay in the host. Coding-agent delegates generic foundations to
-  `loom-runtime` through thin facades: MCP config/manager/commands, runtime
-  config mapping and layering, model catalog/resolution and provider assembly,
-  session service defaults, context file loading, prompt part assembly, tool
-  overlay and middleware slot ordering, the annotation-driven always-allow
-  permission helper, and the provider-backed summarizer. Coding-specific
-  policy, prompt text, built-in tools, plan/subagent/session logic, session
-  services overrides, and coding session/backend orchestration remain in
-  `loom-coding-agent`.
+  stay in the host. `loom-coding-agent` is a host configuration over
+  `RuntimeSession`: `src/host/**` supplies coding `RuntimeHooks` (tools, prompt,
+  permissions/plan, compaction/budget/media, commands, extension load policy,
+  rebuild/session-switch/shutdown hooks, user-input slot), MCP conventional
+  paths, and subagent notifications, and wraps `RuntimeSessionBackend` for
+  coding commands/pricing/host descriptors. Coding-specific policy, prompt
+  text, built-in tools, plan/UI metadata, and subagent worktrees stay in
+  `loom-coding-agent`; subagent host derivation, notifications, settings, and
+  bounded background children live in `loom-subagent`.
 - Path layout is explicit: `loom-layout::WorkspaceLayout::new(workspace_root,
   state_dir_name)` carries the application's state directory name and optional
   user config directory; harness crates derive state paths from it and never
@@ -287,16 +314,17 @@ frontends.
 - Permission evaluation is annotation-driven: `PermissionRequest` carries the
   tool's `ToolAnnotations`. Command rules, dangerous-command checks, and the
   coding-agent always-allow rule read the command key from
-  `annotations.shell_command_arg` (falling back to `"command"`); accept-edits
-  auto-allows only tools with `file_edit_hint`; read-only fallback and the
-  plan-mode overlay honor `read_only_hint`; plan mode allows edits under
-  `.loom/plans` through `file_edit_hint` plus the `path` argument and keeps an
-  explicit `Ask` for `exit_plan_mode` while planning. Always-allow scopes a
-  path glob only for `file_edit_hint` tools with a `path` argument and
-  otherwise falls back to a tool-name rule, so custom annotated tools do not
-  need hardcoded names. Pending `InteractionKind::ToolApproval` interactions
-  carry the same annotations (omitted on the wire when default) through
-  brokers so remembered approvals can apply the same scoping.
+  `annotations.shell_command_arg` (falling back to `"command"`); path rules
+  read the path key from `annotations.path_arg` (falling back to `"path"`);
+  accept-edits auto-allows only tools with `file_edit_hint`; read-only fallback
+  and the plan-mode overlay honor `read_only_hint`; plan mode allows edits under
+  `.loom/plans` through `file_edit_hint` plus the annotated path argument and
+  keeps an explicit `Ask` for `exit_plan_mode` while planning. Always-allow
+  scopes a path glob only for `file_edit_hint` tools with an annotated path
+  argument and otherwise falls back to a tool-name rule, so custom annotated
+  tools do not need hardcoded names. Pending `InteractionKind::ToolApproval`
+  interactions carry the same annotations (omitted on the wire when default)
+  through brokers so remembered approvals can apply the same scoping.
 - The JSONL session log is the source of truth. Schema v2 entries migrate v1
   `System` messages to `PromptSnapshot` at load; projection is System-free;
   compaction only changes the model-visible chain, using inclusive
@@ -307,10 +335,11 @@ frontends.
   Overflow errors are classified via `LoomError::is_context_overflow`;
   triggers are `Threshold`, `Overflow`, and `Manual`; the middleware emits
   `CompactionStart`/`CompactionEnd` with outcomes
-  `Compacted`/`Skipped`/`Failed`. The coding agent supplies
-  `CodingCompactionHandler` and re-exports `loom-runtime`'s
-  `ProviderSummarizer`, and contributes `CompactionMiddleware` through its
-  built-in extension layer.
+  `Compacted`/`Skipped`/`Failed`. The coding host supplies
+  `CodingCompactionHandler` through `RuntimeHooks` and re-exports
+  `loom-runtime`'s `ProviderSummarizer`; runtime middleware slots position
+  compaction after media/retry and before output-budget and external extension
+  middlewares.
 - Session compaction planning uses whole turns with `keep_turns` (default 2)
   when the transcript fits within `keep_recent_tokens` (default 20000), and
   otherwise walks backward by token estimate to choose the cut point. Valid
@@ -334,10 +363,11 @@ frontends.
   truncated to 2000 characters plus a remaining-character count, and rejects
   error/cancelled/max-token/tool-call summaries. Compaction planning stays
   system-free in v2; summarization is a plain text completion.
-- Coding-agent `CodingSession::run_turn` applies request-time microcompaction
+- `RuntimeSession::run_turn` applies request-time microcompaction
   (`loom_session::MicroCompactionConfig` defaults keep 2 turns and truncate
   tool-result text over 2000 chars with `\n[truncated]`), the media budget,
-  and prompt snapshot recording before the model call; microcompaction is
+  and prompt snapshot recording before the model call; the coding agent's
+  `CodingSession::run_turn` delegates to it. Microcompaction is
   request-only and never persisted.
 - Structured output lives in `loom-structured` (`run_structured<T>`,
   `MAX_ATTEMPTS = 3`); `ModelParams.response_schema` is sent natively where
@@ -355,7 +385,15 @@ frontends.
   (`ChildSessionMode::Fresh`, `ChildSessionSpec`, `ChildDefinition`-driven
   `SubagentDefinition`/`SubagentRegistry`, `ChildControl`-style
   `send_input`/`stop_child`/`child_status`, `ChildNotification`,
-  `SubAgentEvent`, `ParentChildRecord`) live in `loom-subagent`. Launcher and
+  `SubAgentEvent`, `ParentChildRecord`) live in `loom-subagent`, together with
+  host integration modules: child-context and permission derivation helpers
+  (`host.rs`: `SubagentPermissionSnapshot`, `ParentContext`,
+  `derive_child_context`, `RespondToCoordinatorTool`), notification delivery
+  and child-event forwarding (`notifications.rs`: `SubagentNotifications`,
+  `ChildEventForwarder`), `[subagent]`/`[subagents.<name>]` settings
+  (`settings.rs`: `SubagentSettings`, `WorktreeCleanup`,
+  `ChildSessionCleanup`, `DEFAULT_MAX_BACKGROUND_CHILDREN`), and
+  `[subagent]` extension-value definition adapter. Launcher and
   runner invocations are panic-guarded, and cancellation is checked before
   spawning a child. `ChildSessionMode::Fork`, `AgentMailbox`, and
   `AgentMessage` were removed; fork context copying is not implemented.
@@ -381,11 +419,13 @@ frontends.
   sampling_weight + input * prefill_weight` with loom's cache-exclusive
   `input_tokens`), usage accumulates monotonically across the session tree and
   compaction, exhaustion returns a non-retryable error after the response is
-  recorded, and siblings/spawn are not cancelled or blocked. The coding-agent
-  `delegate` tool selects a definition (default `default`), can run foreground
-  or background, and derives each child's context from the immediate parent's
-  active tools, narrowed permission snapshot, workspace/worktree, and resolved
-  model, removing `ask_user`/plan tools and
+  recorded, and siblings/spawn are not cancelled or blocked. Delegation tool
+  name is host-supplied with `DELEGATE_TOOL_NAME` only as the default; the
+  coding-agent `delegate` tool selects a definition (default `default`), can
+  run foreground or background, and derives each child's context from the
+  immediate parent's active tools, narrowed permission snapshot,
+  workspace/worktree, and resolved model through the `loom-subagent` host
+  helpers, removing `ask_user`/plan tools and
   `delegate`/`send_message`/`stop_subagent` at `max_depth`, then always
   injecting `respond_to_coordinator`; session-bound middleware (media,
   compaction, output-budget) and `ContextPromptHook` are rebuilt per child
@@ -401,17 +441,19 @@ frontends.
   timeout diff summaries and deletes failed or timed-out child sessions when
   `[subagent] child_session_cleanup` is `delete_on_failure` (default `keep`);
   aborted launches roll back the spawned child session and worktree. Background children run in a
-  process-lifetime registry, emit `SubagentNotification` entries (schema v2,
-  projected as synthetic user messages) that queue entry-backed session wake
-  inputs steered or promoted as wake turns by the app-server, support
-  `send_message` (steer running between turns, resume finished, cold-resume
-  persisted children via pinned metadata) and silent `stop_subagent` (both
-  enforcing parent-child ownership), and are cancelled when the parent session
-  unloads. Shared `RolloutBudget` reminders are request-only user messages
-  recomputed per request; advisory mode reserves slots at delivery and caps
-  consecutive notification wake turns at 8. Nested-child notifications append
-  to the immediate parent session log without waking the root runtime, and
-  foreground child reports reach a busy parent only at its next turn boundary.
+  process-lifetime registry with a configurable in-memory cap and prune path
+  (`max_background_children`), emit `SubagentNotification` entries (schema v2,
+  projected as synthetic user messages) through `loom-subagent`'s shared
+  delivery path that queue entry-backed session wake inputs steered or promoted
+  as wake turns by the app-server, support `send_message` (steer running between
+  turns, resume finished, cold-resume persisted children via pinned metadata)
+  and silent `stop_subagent` (both enforcing parent-child ownership), and are
+  cancelled when the parent session unloads. Shared `RolloutBudget` reminders
+  are request-only user messages recomputed per request; advisory mode reserves
+  slots at delivery and caps consecutive notification wake turns at 8.
+  Nested-child notifications append to the immediate parent session log without
+  waking the root runtime, and foreground child reports reach a busy parent
+  only at its next turn boundary.
 - Runtime extensions are defined by `loom-ext`: `manifest.toml` with `name`,
   `version`, optional `api_version` range, `entry` (default `main.lua`),
   optional `runtime` (validated identifier, for example `lua`), `requires`,
@@ -455,7 +497,8 @@ frontends.
   history/snapshots) before delivery; `ExtensionState` entries fold per
   `(extension, key)` with monotonic active-path revision, replay through
   `SessionEvent::ExtensionState`/`Snapshot.extension_states`, and render as TUI
-  footer status. Extension contexts expose scope/config/read APIs
+  footer status entries alongside host footer/status descriptors. Extension
+  contexts expose scope/config/read APIs
   (`ctx.read_entries`, `ctx.session.messages`), untrusted request-only
   `request_context` provenance, typed tool metadata (`execution_mode`,
   `timeout_ms`, `read_only`, `scope`), and tool-less auxiliary `loom.model.complete`
@@ -486,35 +529,50 @@ frontends.
   metadata; `loom-ext::extension_session` owns the generic session wiring
   shared by every host. `loom-script` implements the trait with
   `LoomScriptHostFactory`; `loom-ext` never depends on `loom-script`,
-  `loom-app-server`, or `loom-coding-agent`. Coding-agent sessions select the
-  host through `SessionOptions` (`ExtensionHostOption::{Default, Disabled,
-  Custom}`): `Default` uses the Lua host and bundled `loom-goal` package when
-  the `scripting` feature is enabled and otherwise disables extensions,
-  `Disabled`/`without_extensions` loads no extensions, tools, hooks,
-  middleware, or bundled goal package while turns still run, and `Custom`
-  injects a secondary host factory that receives explicit package directories
-  only (no bundled goal). `[extensions] enabled = false` disables all of these
-  paths. `loom-embed` defines the same `ExtensionHostOption` facade choice and
-  forwards the selected factory through `SessionOptions.extension_host`
-  (its `Default` uses `LoomScriptHostFactory` only under `scripting`; it does
-  not depend on `loom-coding-agent` and installs no bundled goal).
+  `loom-app-server`, or `loom-coding-agent`. `loom-runtime` owns session host
+  loading: `SessionOptions.extension_host` injects a factory, `without_extensions`/
+  `SessionOptions::extensions_disabled` or `RuntimeConfig.extensions_enabled =
+  Some(false)` disables extensions outright (the disable switch wins over
+  injected and preloaded hosts and no host/provider is constructed or called),
+  and raw per-extension config including `enabled` reaches the host intact.
+  Preloaded hosts supplied through `RuntimeHooks::with_extension_host` are
+  first-class: they receive package discovery, resource merge/reload, session
+  switch notification, and ephemeral reset, and a session cannot split across
+  a preloaded host and a factory provider. Coding-agent sessions choose the host
+  through `CodingSession`/`SessionOptions` (`ExtensionHostOption::{Default,
+  Disabled, Custom}`) and inject it into the runtime: `Default` uses the Lua
+  host and bundled `loom-goal` package when `scripting` is enabled and
+  otherwise disables extensions, `Disabled`/`without_extensions` loads no
+  extensions, tools, hooks, middleware, or bundled goal package while turns
+  still run, and `Custom` injects a secondary host factory with explicit
+  package directories only (no bundled goal). `loom-embed` exposes the same
+  `ExtensionHostOption` facade choice and forwards the selected factory
+  through `SessionOptions.extension_host` (`Default` uses
+  `LoomScriptHostFactory` only under `scripting`; it does not depend on
+  `loom-coding-agent` and installs no bundled goal).
 - `loom-runtime::extensions` orchestrates the generic host side of that
   boundary without embedding a script host or application defaults.
   `discover_package_layer` scans installed user and trusted project package
-  roots (plus explicit package dirs), validates manifests statically with an
-  optional injected `PackageValidator`, accepts packages against host
-  capabilities including skills contributed by earlier accepted packages, and
-  returns ordered package dirs, merged bundled resources, package subagent
-  definitions, and diagnostics. `SessionExtensions` wraps an optional
-  `ExtensionHostFactory` and its `ExtensionRuntimeHost`: it forwards the
-  request, exposes scoped tools/hooks/middleware/providers/commands/skills/
-  templates/extension values and adapted subagent definitions, dispatches
-  extension events with `ExecutionScope`, tracks lifecycle and runtime errors
-  for host display, and reloads when package dirs or host state change; with
-  no factory it yields empty views while resource merging still applies base,
-  package, registered, discovery-hook, filter, and optional host policy
-  stages. Hosts own overlay policy when combining these views with their own
-  tools.
+  roots (plus explicit package dirs) using each scope's lockfile as the
+  authority: malformed lockfiles fail closed for the scope, only entries whose
+  installed-tree digest verifies and manifest identity matches load, and
+  unlocked or tampered directories are skipped with diagnostics. It validates
+  manifests statically with an optional injected `PackageValidator`, accepts
+  packages against host capabilities including skills contributed by earlier
+  accepted packages, and returns ordered package dirs, merged bundled
+  resources, package subagent definitions, and diagnostics. `SessionExtensions`
+  wraps an optional `ExtensionHostFactory` and its `ExtensionRuntimeHost`
+  (and preloaded hosts through `from_host`): it forwards the request, exposes
+  scoped tools/hooks/middleware/providers/commands/skills/templates/extension
+  values and adapted subagent definitions, dispatches extension events with
+  `ExecutionScope`, tracks lifecycle and runtime errors for host display, and
+  reloads when package dirs or host state change (a failing preview or rebuild
+  leaves the published host and descriptors intact); with no factory it yields
+  empty views while resource merging still applies base, package, registered,
+  discovery-hook, filter, and optional host policy stages. Runtime-owned
+  `ExtensionBusSink`/`ExtensionCacheSink` provide the ordered bus worker and
+  `<state_dir>/cache/extensions` cache; hosts own overlay policy when combining
+  these views with their own tools.
 - Lua scripts run in `loom-script` (`mlua`) behind the `scripting` cargo
   feature: each generation owns one actor OS thread with a `!Send` Lua state
   and local task set, communicating over JSON actor messages; scripts are
@@ -528,10 +586,15 @@ frontends.
   `ExtensionOptions` can replace script roots with `script_dirs`. Loose
   top-level `*.lua` files are user-trusted synthesized
   extensions. Reload fingerprints
-  regular files, runs `session_shutdown(reload)` on the old generation, builds,
-  validates and publishes the new generation (load-time registrations and
-  `append_entry` succeed on the active generation), then runs
-  `session_start(reload)`. Lua-to-JSON conversion keeps integral floats below
+  regular files, drains outgoing bus events, runs `session_shutdown(reload)` while
+  the old generation is current, builds and validates the new generation under
+  the state lock (load-time registrations and `append_entry` succeed on the
+  active generation), swaps `current()` before releasing the lock, then runs
+  `session_start(reload)` on the new snapshot without holding it. Preview uses
+  the same load path with inert sinks, never publishes, and dispatches no
+  lifecycle events; manifest `runtime` must be absent or `"lua"` before any
+  entry executes, and nested/reentrant callbacks share the outer callback
+  deadline. Lua-to-JSON conversion keeps integral floats below
   2^63 as integers without saturating 2^63 to `i64::MAX`, and rejects table keys
   that collide after stringification instead of overwriting entries. Transform
   hooks and middleware fail closed on runtime errors; notification/lifecycle
@@ -572,16 +635,22 @@ frontends.
   not from the editable lockfile capability list; missing or unreadable
   installs fail closed to an empty grant. Package commits and removals are
   serialized per scope by an in-process lock, and consent is revalidated
-  against current disk state inside the commit lock. Package management never
-  modifies permission rules. Discovery validates installed manifests
-  (api version, requirements, entry containment, sha256) before admitting
-  bundled resources and selects one active version per package (lockfile
-  version, else highest semantic version). `loom-packages` stays
-  language-agnostic: manifest `runtime` is a validated identifier, and an
+  against current disk state inside the commit lock. `remove` and
+  `unlink_local` validate the dependency graph before saving the lockfile, and
+  `rollback` restores `dependencies` and `provenance` from generation metadata
+  and revalidates dependencies and capability baselines; lockfile validation
+  rejects incomplete installed entries and previous-generation selection is
+  deterministic without relying on `read_dir` order. Package management never
+  modifies permission rules. Runtime discovery is lockfile-driven: only
+  lockfile entries whose installed-tree digest verifies and whose manifest
+  identity matches load, and unlocked or tampered directories are skipped with
+  diagnostics. `loom-packages` stays
+  language-agnostic: manifest `runtime` is a validated identifier and unknown
+  runtimes are refused before entry parsing; an
   optional injected `PackageValidator` receives the validated manifest and
   package directory for runtime-specific entry checks
   (`loom_script::LuaPackageValidator` checks Lua syntax without execution,
-  skips packages declaring another runtime, and treats an absent runtime as
+  refuses packages declaring another runtime, and treats an absent runtime as
   `lua`). Capability validation, consent, static inspection, lockfile digests,
   and provenance metadata are trust decisions and attribution records, not a
   sandbox or OS-level confinement; installed extension code runs with host
@@ -605,10 +674,14 @@ frontends.
   write are serialized in-process per canonical path (`with_file_mutation_lock`
   keyed by canonical path or nearest existing ancestor); cross-process OS file
   locking is not implemented.
-- Coding-agent built-in capabilities (plan mode, delegation, `tool_search`, MCP
-  wiring, compaction middleware, and other default surface) are exposed through
-  a built-in extension layer backed by `loom-ext` (`builtin:*` names, source
-  `"builtin"`); the base tools are read/write/edit/bash/glob/grep. Merged with
+- Coding-agent built-in capabilities (plan mode, delegation, `tool_search`
+  metadata, MCP metadata/command registration, compaction middleware, and other
+  default surface) are exposed through a built-in extension metadata layer
+  backed by `loom-ext` (`builtin:*` names, source `"builtin"`); the base tools
+  are read/write/edit/bash/glob/grep. The runtime owns the `tool_search` tool
+  implementation, MCP session lifecycle and `/mcp` handler, extension host
+  loading, and the generic session loop; coding-specific tools, hooks,
+  middleware, and command handlers are wired through `RuntimeHooks`. Merged with
   Lua/package/MCP registrations, later same-name tools/commands/providers
   replace replaceable built-ins deterministically; external tools whose names
   map to a non-replaceable built-in policy entry (for example
@@ -621,12 +694,16 @@ frontends.
   before Lua hooks, built-in
   middlewares keep the established order ahead of Lua middlewares, and resource
   precedence is disk < package-bundled < extension-registered. The library
-  runtime modules are embeddable; frontend modules under `frontend/` (`tui`,
+  exposes coding host assembly (`src/host/**` over `loom_runtime::RuntimeSession`);
+  frontend modules under `frontend/` (`tui`,
   `connections`, `cli_args`, `repl`, `headless`, `cli`, `ext_cli`,
   `ext_commands`, `render`, `app_server`) and `main.rs` are thin frontends over
-  the runtime API. The TUI frontend starts one in-process app server per local
+  the session API. The TUI frontend starts one in-process app server per local
   workspace over a duplex stream with the same `app_server_components` as
-  `--app-server`, connects `loom-app-client`, and also spawns remote
+  `--app-server`, connects `loom-app-client`, registers coding tool and
+  transcript item renderers (`coding_tool_renderers`,
+  `coding_transcript_item_renderers` including `SubagentNotificationRenderer`),
+  and also spawns remote
   `--connect` commands (`sh -c` on Unix, `cmd /C` on Windows) whose stdin and
   stdout carry the app-server protocol with stderr discarded. It awaits or
   aborts in-process server tasks on exit and kills/waits every spawned child so
@@ -662,7 +739,12 @@ frontends.
   tool updates, stream SSE responses incrementally (returning on the matching
   response without waiting for EOF), run a background stdio reader so idle
   notifications arrive, and use the server-negotiated `protocolVersion` on
-  HTTP; OAuth token persistence is an app-provided `OAuthTokenStore`. Closing
+  HTTP. `loom-mcp` owns the host-parameterized config loader
+  (`load_mcp_file`/`load_mcp_config` over explicit user/project paths and a
+  trust flag; it never derives host paths) and injectable OAuth stores:
+  `MemoryOAuthTokenStore` and `JsonFileOAuthTokenStore` with endpoint bindings,
+  where only a missing credential file means no token and corrupt/unreadable
+  files fail closed as config errors. Closing
   or dropping an HTTP connection sends a best-effort 1 s `DELETE` carrying the
   session and protocol headers. HTTP reinitialization runs with isolated
   handshake headers and commits the new session/protocol version only after
@@ -675,9 +757,11 @@ frontends.
   sanitized to `[A-Za-z0-9_]`, capped at 64 characters with an 8-hex sha256
   suffix when shortened, and deterministically disambiguated on sanitized
   collisions; MCP server names are validated against namespace collisions.
-- Coding-agent MCP wiring delegates config loading, connection management, and
-  `/mcp` commands to `loom-runtime`, keeping the coding constructor and status
-  API facade: user `<config_dir>/mcp.json` is always loaded and project
+- `loom-runtime::mcp` owns MCP session lifecycle and `/mcp` commands with
+  host-parameterized explicit config paths (`McpConfig::paths` or injected
+  `McpSettings`); the runtime never derives config paths from a workspace
+  layout. The coding-agent MCP facade supplies its conventional paths: user
+  `<config_dir>/mcp.json` is always loaded and project
   `<workspace>/.loom/mcp.json` only when `trust_project` (project entries
   override user by name); entries set exactly one of `command` (stdio)
   or `url` (streamable HTTP) plus optional `disabled`; non-loopback URLs must
@@ -689,9 +773,9 @@ frontends.
   the background or lazily via `ensure_ready()`; `/mcp
   [list|add|remove|disable|enable|reload]` edits the user `mcp.json`
   atomically, and HTTP OAuth tokens persist in `<config_dir>/mcp-auth.json`
-  (mode 0600 on Unix); `FileOAuthTokenStore::save` preserves an existing
-  endpoint binding and legacy unbound entries are never returned for endpoint
-  lookups.
+  (mode 0600 on Unix) through a checked `FileOAuthTokenStore` wrapper;
+  `save` preserves an existing endpoint binding, corrupt token files fail
+  closed, and legacy unbound entries are never returned for endpoint lookups.
 - Permission rules live in the user config layer only as ordered
   `[[permissions.rules]]` entries (`action`, `tool`, optional `command`/`path`
   globs, `argument_contains`, `reason`); the first matching rule wins, then the
@@ -729,15 +813,19 @@ frontends.
   (`store: false`, `include: ["reasoning.encrypted_content"]`, reasoning
   summary `auto`) and replay stored reasoning items from `Thinking.signature`;
   OpenAI Chat records the reasoning field name in the thinking signature and
-  replays it, uses the `developer` role with thinking enabled and
-  `max_completion_tokens` on the official OpenAI flavor, while compatible
-  custom base URLs keep `system`/`max_tokens` (deepseek.com requests replay
-  `reasoning_content`). Streaming block indices match final content order,
+  replays it, and exposes configurable `request_flavor` (`auto`, `openai`,
+  `openai-compatible`, `deepseek`): the official OpenAI flavor uses the
+  `developer` role with thinking enabled and `max_completion_tokens`, compatible
+  custom base URLs keep `system`/`max_tokens`, and `deepseek` requests replay
+  `reasoning_content`; `[providers.<name>].request_flavor` selects it explicitly
+  and unknown names fail config validation. Streaming block indices match final
+  content order,
   incomplete Responses never execute tool calls, and cancellation interrupts
   header/OAuth refresh and error-body reads.
 - Model configuration is layered: `[providers.<name>]` defines custom backends
   with `kind` `anthropic`, `openai`, `openai-compatible`, or
-  `openai-responses`, optional `base_url`, `api_key_env`, `prompt_cache`, and
+  `openai-responses`, optional `base_url`, `api_key_env`, `prompt_cache`,
+  `request_flavor`, and
   model capability/pricing entries that join the catalog; `[models.<id>]`
   overrides built-ins. `thinking` levels map `off`/`low` (1024)/`medium`
   (4096)/`high` (8192) and clamp the budget below `max_tokens`; prompt caching
@@ -748,9 +836,11 @@ frontends.
 - App-server protocol invariants: strict JSON-RPC 2.0 with snake_case fields
   over LF-only line framing (4 MiB default frame limit, no batches); domain
   error codes `-32001..-32008` with `error.data = LoomError`; runtime failures
-  travel as `session/event` notifications (`{session_id, seq, event_id,
-  timestamp, event}`, monotonic per-session `seq`, in-memory journal +
-  `log_epoch` + snapshot fallback) — never as JSON-RPC error responses.
+  travel as `session/event` notifications (`{session_id, log_epoch, seq,
+  event_id, timestamp, event}` where `seq` counts persisted durable events only
+  and transient `tool_update` events carry the current durable `seq` without
+  advancing it, plus in-memory journal and snapshot fallback) — never as
+  JSON-RPC error responses.
   `loom-protocol` depends only on `loom-core` contracts (+ serde/thiserror and
   optional tokio `io`); `loom-app-server` depends on core/protocol/session, not
   on the coding agent.
@@ -770,25 +860,35 @@ frontends.
   their own response and notifications. Control and command/extension
   mutations go through default `SessionBackend` hooks and require an idle
   session; `command/list`/`extension/list` are read-only and load on demand.
-  `command/list` kinds are `extension`, `skill`, `template`, `builtin`;
-  `command/run` returns text output; `extension/list` returns the generation
+  `command/list` descriptors carry `name`, `description`, origin hint `kind`
+  (`extension`, `skill`, `template`, `builtin`), optional `source` and
+  `argument_hint`, `output_action` (`display` or `submit_to_model`), optional
+  generic `action` (`pick_model`, `pick_session`, `pick_thinking` with options,
+  `pick_fork`, `pick_tree`, `attach`, `show_usage`, `new_session`,
+  `rename_session`, `compact`), `hidden`, and `overrides_local`; clients branch
+  on `output_action`/`action` rather than `kind`. `command/run` returns text
+  output; `extension/list` returns the generation
   and extension metadata/errors; `extension/reload` reports `reloaded`.
   `ServerConfig::with_capabilities(BackendCapabilities)` (defaults enable every
   capability and all four media kinds; `BackendRequest.capabilities` passes the
   connection capabilities to backend factories) selects advertised capabilities
   and dispatchable methods: `supports_method` gates plan, commands, extensions,
-  files search, and attachments/artifact methods, dispatch rejects disabled or
+  files search, and attachments/artifact methods plus host `MethodGate` /
+  named-capability gates on custom methods, dispatch rejects disabled or
   unknown methods with `-32601`, and `initialize` advertises
   `protocol_version` (1), `api_version`
   (`loom_protocol::EXTENSION_API_VERSION`, 1), `capabilities` (attachments,
   streaming flags, media, steering, compaction/retry event flags, `methods` as
   `advertised_methods()`: registered built-ins in `methods::ALL` order plus
-  sorted custom names filtered by capabilities, `durable_journal` only when
-  enabled and a journal directory is configured, `ui_descriptors` slots when
-  enabled, and `ui_rich_documents`/`ui_resources` gated by `ui_descriptors`),
+  sorted custom names filtered by capabilities and gates, `durable_journal` only
+  when enabled and a journal directory is configured, `ui_descriptors` slots
+  when enabled, `ui_rich_documents`/`ui_resources` gated by `ui_descriptors`,
+  host `permission_modes` names, and `approval_recorder`),
   and optional `workspace` (`WorkspaceInfo { root, name? }`, set via
   `ServerConfig::with_workspace`; coding-agent `app_server_components` reports
   the workspace path and directory basename, and unset servers omit the field).
+  `session/create` and `session/load` accept optional `cwd` (passed to the
+  backend factory as `BackendRequest.cwd`).
   Snapshots carry `info: SessionInfo` (`#[non_exhaustive]`, every field
   optional: name, model, permission mode, thinking level, optional `plan:
   SessionPlanState { active, contents? }`, optional context usage, and
@@ -805,7 +905,10 @@ frontends.
   `state_changed`.
   `ContextUsage` rides `info.context`, assistant `message_end`, `turn_end`, and
   successful manual `compaction_end`; `session/list` entries include
-  `updated_at` (Unix ms) and latest branch `model`, sorted newest first.
+  `updated_at` (Unix ms), latest branch `model`, and optional generic
+  `relationship: SessionRelationship { parent_session_id?, kind? }` populated by
+  the host `SessionListDecorator` (coding-agent sets `kind = "subagent"`),
+  sorted newest first.
 - Extension custom UI is server-initiated bounded data: `extension/ui/show`,
   `update`, and `close` notifications carry validated `UiDocument` trees
   (bounded bytes/nodes/depth/text/ids, http(s)-only links, scalar response
@@ -822,6 +925,10 @@ frontends.
   (default 300s), emit `close` with reason `timeout`, and fail with a structured
   timeout error; session cancel/delete, extension reload, and connection shutdown
   close pending requests with `close` notifications and cancelled waiters.
+  `ui://` resource declarations are session-scoped declaration metadata held
+  per session, validated and capability-filtered, and cleared on session close,
+  delete, unsubscribe, extension reload, and connection shutdown; there is no
+  cross-session leakage, message channel, or resource rendering path.
 - Extension-facing custom UI lives in `loom-ext`: `UI_REQUEST = "ui:request"`
   is part of `STANDARD_CAPABILITIES` (loose scripts receive it automatically,
   package manifests must declare it, and package consent treats it like other
@@ -848,8 +955,8 @@ frontends.
   own current-thread runtime and is joined: the actor blocks for the broker call
   (broker wait timeouts bound it, and the Lua callback instruction timeout hook
   cannot preempt a blocked Rust call). `ExtensionOptions::with_ui_broker`
-  propagates the broker and reloads preserve it. The coding agent stores the UI
-  broker in a `CodingSession` slot installed through
+  propagates the broker and reloads preserve it. `loom-runtime` stores the UI
+  broker in a session slot installed through
   `SessionBackend::set_extension_ui_broker`; an always-attached adapter
   implements `loom_ext::ExtensionUiBroker`, reads the slot at call time,
   converts types via serde JSON, binds session/extension/generation/request ids,
@@ -932,22 +1039,25 @@ frontends.
   clean up via a drop guard, and connection shutdown cancels all active
   searches.
 - App-server durable journal is opt-in via `ServerConfig::with_journal_dir`
-  (`<dir>/<session_id>.jsonl` + `<session_id>.epoch` + `<session_id>.seq`,
+  (`<dir>/<session_id>.jsonl` + `<session_id>.epoch`;
   bounded by `max_journal_events` with atomic rewrite, malformed tail truncated
-  and rewritten); the `.seq` watermark preserves the highest emitted seq across
-  restarts when the tail event was transient. `session/subscribe` and
-  `session/resume` replay only when `log_epoch` matches and contiguous seq
-  coverage is retained (transient `tool_update` seqs are streamed live and
-  consume sequence numbers but are excluded from the in-memory and durable
-  journals; replay continuity is tracked with transient markers), otherwise
-  return a fresh snapshot with `replayed: false`. Loading or subscribing pauses
+  and rewritten). Durable `seq` counts persisted journal events only; transient
+  `tool_update` events stream with the current durable `seq` without advancing
+  it and are never journaled or counted in replay coverage. `session/subscribe`
+  and `session/resume` replay only when `log_epoch` matches and contiguous
+  durable seq coverage is retained, otherwise return a fresh snapshot with
+  `replayed: false`; clients treat the subscribe snapshot as authoritative on a
+  gap or epoch change even when `replayed: true`. Loading or subscribing pauses
   an active turn (ack/release pause protocol) before building snapshots and
   replaying so queued `message_end` events cannot duplicate events already in
   the snapshot. `session/delete` sets a deleting tombstone that blocks
-  concurrent reloads and prompts, cancels/awaits the turn task, and removes
-  storage and journal files only on success; shutdown clears queued work,
-  cancels active turns, and awaits/aborts turn tasks with a bounded wait before
-  serving returns. `session/unsubscribe` removes the connection-scoped runtime
+  concurrent reloads and prompts, cancels/awaits the turn task, removes staged
+  session uploads, and removes storage and journal files only on success;
+  request tasks are tracked in a `JoinSet` and background wake/child tasks are
+  drained with bounded awaits before abort on shutdown, and shutdown clears
+  queued work, cancels active turns, and awaits/aborts turn tasks with a
+  bounded wait before serving returns. `session/unsubscribe` removes the
+  connection-scoped runtime
   registration, rejects `-32003` while a turn or compaction is active, marks
   the runtime unsubscribed so later emits are dropped, closes pending
   extension UI with reason `"unsubscribed"`, leaves persisted pending
@@ -956,7 +1066,9 @@ frontends.
   that connection; a later load/subscribe creates a fresh runtime. The
   translator synthesizes `agent_end` when a backend run returns `Ok` without
   one and resets per-turn usage/stop_reason at
-  `turn_start`. The reference CLI `--app-server` enables the journal under
+  `turn_start`, translates `AgentEvent::Custom` to `SessionEvent::Custom`, and
+  preserves `ToolResult.structured_output`. The reference CLI `--app-server`
+  enables the journal under
   `.loom/sessions/journal` together with the file session store and model
   catalog.
 - Frontends: the `loom` binary opens the `loom-tui` terminal UI by default only
@@ -985,7 +1097,8 @@ frontends.
   and fullscreen when no dialog is open and no turn is active. `loom-tui` talks to the
   coding-agent runtime only through `loom-app-client` over the app-server
   protocol (in-process duplex in `loom`) and never depends on
-  `loom-coding-agent`; `loom-protocol` stays wire-only with no client runtime,
+  `loom-coding-agent`; it depends only on `loom-protocol`/`loom-app-client`,
+  never on `loom-core`. `loom-protocol` stays wire-only with no client runtime,
   and `loom-app-client` depends only on `loom-core`/`loom-protocol`. Extension
   custom UI notifications are delivered as typed `ClientEvent::ExtensionUiShow`,
   `ExtensionUiUpdate`, and `ExtensionUiClose` variants with unknown methods
@@ -1082,10 +1195,11 @@ frontends.
   in abortable tasks; quitting cancels retries. On success the fresh client
   replaces the old one for the shell and effect worker and each tab on the
   connection resubscribes with its stored cursor via `session/subscribe`:
-  `replayed` applies buffered replay events to the existing transcript,
-  while a cursor gap applies the returned snapshot (rebuilding pending
-  interactions/modals and preserving the composer) before buffered live
-  events. Events are buffered per tab while that tab is resubscribing; a
+  the returned snapshot is authoritative for the cursor and transcript
+  regardless of `replayed` (rebuilding pending interactions/modals and
+  preserving the composer), and buffered live events apply after it; a cursor
+  gap or epoch change reloads from that snapshot. Events are buffered per tab
+  while that tab is resubscribing; a
   finished tab resumes live events immediately even if sibling tabs are still
   resubscribing. Effects for a disconnected or resubscribing tab fail
   immediately with a protocol error instead of queueing, prompts in flight
@@ -1097,7 +1211,16 @@ frontends.
   (`markdown`, `highlight`, `diff`, `tool`, `slash`, `view`, `transcript`),
   and app logic (`app` state/effects/modal keys, `run` async runner); the
   runner only receives `AppClient` + `EventStream` and drives effects through
-  typed client methods. `loom-app-client::connect_stream` splits a duplex
+  typed client methods. Domain commands and presentation fields are
+  descriptor-driven: server `CommandInfo` descriptors carry `output_action`,
+  optional generic `action` kinds, `hidden`, `overrides_local`, `source`, and
+  `argument_hint`, and the frontend implements only those generic actions plus
+  local terminal controls (`display`, `keymap`, `vim`, `help`, `quit`);
+  footer/status slots, thinking options, and side-panel targets come from
+  `UiDescriptors` and `SessionInfo.metadata` (`footer`, `thinking_levels`,
+  `side_panel`), and host-registered `TranscriptItemRenderer`s classify custom
+  transcript items so the frontend knows no domain notification text.
+  `loom-app-client::connect_stream` splits a duplex
   stream, spawns reader/writer tasks, surfaces protocol errors as
   `ClientError`, exposes `initialize`, session
   create/subscribe/unsubscribe/load/resume, control/command/extension/history
@@ -1105,12 +1228,13 @@ frontends.
   (`files_search`/`files_search_cancel`), interaction resolution, extension UI
   typed events and `extension_ui_resolve`, and attachment upload; callers must
   subscribe with the snapshot cursor before consuming
-  live events. The `/tree` builtin opens the session entry-tree picker over
-  `session/tree` and `session/switch_leaf`: Enter switches the leaf without a
-  summary, `s` switches with a branch summary, and `f` forks at the selected
-  entry; load and switch errors keep the picker open with the error reported,
-  stale session results are ignored, and a successful switch or fork closes
-  the picker and reloads the transcript. `/fork` keeps its fork-point picker.
+  live events. The `pick_tree` server action opens the session entry-tree
+  picker over `session/tree` and `session/switch_leaf`: Enter switches the leaf
+  without a summary, `s` switches with a branch summary, and `f` forks at the
+  selected entry; load and switch errors keep the picker open with the error
+  reported, stale session results are ignored, and a successful switch or fork
+  closes the picker and reloads the transcript. The `pick_fork` action keeps
+  its fork-point picker.
   Fullscreen transcript search maps `Ctrl+F` (`Action::FindInTranscript`)
   globally; inline mode rejects it with a status hint directing the user to
   terminal search, and modal/palette/file-palette keys keep precedence.
@@ -1186,35 +1310,42 @@ frontends.
   queue (default 1024) shared by responses and notifications; the session event
   producer holds its state lock across the awaited enqueue, and the turn task
   stops polling the agent future while awaiting enqueue space.
-- Plan mode is a coding-agent built-in extension capability built from
+- Plan mode is a coding-agent capability built from
   `CodingPermissionPolicy`, `enter_plan_mode`/`exit_plan_mode`, and a persisted
-  `.loom/plans/` file. PA contracts and `loom-pa` are not part of this
+  `.loom/plans/` file, wired through `RuntimeHooks` plan state and tools. PA
+  contracts and `loom-pa` are not part of this
   workspace; personal assistants are a separate project that consumes the
   harness crates.
 
-- Extension ecosystem contracts (`loom-ext`, `loom-script`, `loom-coding-agent`):
+- Extension ecosystem contracts (`loom-ext`, `loom-script`, `loom-runtime`,
+  `loom-coding-agent`):
   session mutation hooks (`session_before_switch/fork/tree`) veto fail-closed
-  and are serialized; guarded session operations (`session:control`) queue and
-  apply at safe points; the inter-extension bus (`event:subscribe`/`event:publish`)
-  is ordered, best-effort, and non-durable; ephemeral state is generation-bound
-  and resets on reload/session change; package cache lives under
-  `.loom/cache/extensions`; host jobs carry `JobInfo` metadata, enforce
-  per-branch idempotency, write durable `loom:jobs` records, cancel on
+  and are serialized by `loom-runtime`; guarded session operations
+  (`session:control`) queue and apply at safe points after extension/generation
+  recheck; the inter-extension bus (`event:subscribe`/`event:publish`)
+  is ordered, best-effort, and non-durable through the runtime `ExtensionBusSink`
+  worker; ephemeral state is generation-bound
+  and resets on reload/session change; the runtime cache sink stores entries
+  under `<state_dir>/cache/extensions` (coding agent: `.loom`); host jobs carry
+  `JobInfo` metadata, enforce per-branch idempotency on a stable branch identity
+  across resume, write durable `loom:jobs` records, cancel on
   reload/disable/fork, and recover abandoned starts on resume.
-- Tool ecosystem (`loom-core`, `loom-script`, `loom-coding-agent`):
+- Tool ecosystem (`loom-core`, `loom-runtime`, `loom-script`, `loom-coding-agent`):
   `ToolExposure`/`ToolAnnotations`/namespace/default_active metadata stays out
   of `ToolDefinition`; `ToolAnnotations` fields (`read_only_hint`,
   `destructive_hint`, `idempotent_hint`, `open_world_hint`, `file_edit_hint`,
   `shell_command_arg`, `path_arg`) travel from `ToolSpec`/`Tool` into `PermissionRequest`,
   approval interactions, permission rules, accept-edits/read-only fallbacks,
   dangerous-command extraction, and coding-agent plan/always-allow decisions as
-  advisory hints enforced by the permission layer (providers never see them).
+  advisory hints enforced by the permission layer (providers never see them);
+  `path_arg` selects path-rule targets with a `path` fallback and is preserved
+  through Lua metadata/hook serialization.
   `ToolLoadout` + `Hook::tool_loadout` compute per-turn
   active/user-visible tools while host ceilings only narrow; `ToolOrigin` is
   host-stamped (`builtin`, `extension:*`, `package:*`, `mcp:*`);
   `builtin_policy::allows_external_registration` blocks external tools from
   replacing or hiding non-replaceable built-ins while replaceable built-ins
-  keep deterministic override behavior; `tool_search`
+  keep deterministic override behavior; runtime-owned `tool_search`
   activates groups/namespaces/deferred tools; typed tool hooks revalidate
   rewrites and support block/replace; `ToolResult.structured_output` is exposed
   separately; nested `ctx.execute_tool` uses bounded depth/records, unique call
@@ -1224,38 +1355,50 @@ frontends.
   render descriptors require plain-text fallbacks and negotiate client slots
   (`extension_ui` bool or `{slots, rich_ui, ui_resources}`); snapshots hydrate
   and `SessionEvent::UiDescriptors` replaces state; optional `ui://` resources
-  validate CSP/permissions/message shape and fall back on unsupported clients;
-  the harness ships no HTML/JS renderer and TUI advertises no rich UI.
+  are session-scoped declaration metadata validated for CSP/permissions and
+  cleared on session close/reload, with no cross-session leakage, message
+  channel, or rendering path; the harness ships no HTML/JS renderer and TUI
+  advertises no rich UI.
 - Model/provider and session/resource extensions: catalog overlays/virtual
   models/introspection live in `loom-providers`; selection and per-request
-  header hooks run fail-closed; API-key/OAuth stores are injectable; provider
-  header hooks reach adapters; `SessionMetadata` (names/labels/bookmarks/generic)
-  and `ExtensionContent` (provenance + visibility) are branch-aware session
-  entries; themes, resource filters (`!`, `+scope:pattern`, `-scope:pattern`),
-  and discovery hooks follow trust/precedence; `SessionOptions` injects stores,
-  summarizer, auth stores, config dir, clock, model catalog, resource loader,
-  event sink, and extension host choice/factory.
+  header hooks run fail-closed through `RuntimeSession`; API-key/OAuth stores
+  are injectable; provider header hooks reach adapters; `SessionMetadata`
+  (names/labels/bookmarks/generic) and `ExtensionContent` (provenance +
+  visibility) are branch-aware session entries; themes, resource filters (`!`,
+  `+scope:pattern`, `-scope:pattern`), and discovery hooks follow
+  trust/precedence; `SessionOptions` injects stores, summarizer, auth stores,
+  explicit MCP config paths/settings, config dir, clock, model catalog, resource
+  loader, event sink, package validator, extension features/host choice, and
+  user-input slot; `RuntimeHooks` supplies host tools/prompts/hooks/permission/
+  plan/extension/policy/selection/rebuild/session-switch/shutdown seams.
 - Packaging and embedding: package manifests validate statically (including
-  optional `runtime` identifier, config schema, resources, and subagent files)
-  and `loom-packages` stays language-agnostic by delegating entry validation to
-  an optional injected `PackageValidator` (`loom-script::LuaPackageValidator`
-  checks Lua entry syntax without execution when `runtime` is absent or `lua`
-  and skips packages declaring another runtime);
-  lockfiles pin deterministic tree digests and declarative dependencies, retain
-  previous generations for rollback, support developer-mode local links, and
-  treat provenance/attestations as digest-bound metadata only (never granting
-  capabilities or bypassing consent); capability tokens, static validation,
-  consent, and provenance are trust decisions and attribution records, not a
-  sandbox or OS-level confinement, and loaded extension code runs with host
-  privileges. `loom-embed` depends only on harness crates (never
-  `loom-coding-agent`) and builds sessions and app-server hosts from injected
-  services (including the extension host choice/factory) without owning
-  contracts; `loom-ext-rpc`
-  is a capability-negotiated subset over a same-user subprocess (proxied tools
-  and commands, one-way event notifications, hooks reserved/rejected) with
-  language/fault isolation, not semantic parity or a security sandbox;
-  `loom-acp` is a separate adapter boundary. Neither is an internal protocol or
-  security sandbox.
+  optional `runtime` identifier, config schema, resources, themes, and subagent
+  files) and `loom-packages` stays language-agnostic by delegating entry
+  validation to an optional injected `PackageValidator`
+  (`loom-script::LuaPackageValidator` checks Lua entry syntax without execution
+  when `runtime` is absent or `lua` and refuses packages declaring another
+  runtime); runtime discovery loads only lockfile entries whose tree digest and
+  manifest identity verify, skips unlocked/tampered directories with
+  diagnostics, and refuses unknown runtimes. Lockfiles pin deterministic tree
+  digests and declarative dependencies, retain previous generations for
+  rollback (validating dependencies/provenance and capability baselines),
+  support developer-mode local links (with dependency checks on remove/unlink),
+  and treat provenance/attestations as digest-bound metadata only (never
+  granting capabilities or bypassing consent); capability tokens, static
+  validation, consent, and provenance are trust decisions and attribution
+  records, not a sandbox or OS-level confinement, and loaded extension code runs
+  with host privileges. `loom-embed` depends only on harness crates (never
+  `loom-coding-agent`), requires an explicit state directory name (no `.loom`
+  default), drives settled dispatch/control draining, and builds sessions and
+  app-server hosts from injected services (including the extension host
+  choice/factory) without owning contracts; `loom-ext-rpc`
+  is a capability-negotiated subset over a same-user subprocess (protocol/API
+  and host capability negotiation, proxied tools and commands with cancellation,
+  bounded abandoned ids, one-way event notifications, hooks reserved/rejected)
+  with language/fault isolation, not semantic parity or a security sandbox;
+  `loom-acp` is a separate adapter boundary with typed `cwd`, cursor recovery,
+  error/extension-UI mapping, and approval-gated `allow_always`. Neither is an
+  internal protocol or security sandbox.
 
 ## Configuration
 
@@ -1272,7 +1415,7 @@ secrets come from env vars (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or
 `top_p`, `stop`, `tool_choice`, `extra`), `thinking`, `prompt_cache`,
 `[models.<id>]`, `[providers.<name>]`, `[permissions]` (user layer only),
 `[retry]`, `[tools]` (`default_timeout_ms`, per-tool `timeouts`,
-`active_groups`), `[media]`, `[subagent]` (`max_concurrent`, `max_turns`, `max_depth`, `timeout_ms`, `default_background`, `worktree_cleanup`, `child_session_cleanup`; project layer `trust_project`-gated), `[subagent.budget]` (`enabled`, `enforce_limit`, `limit_tokens`, `reminder_at_remaining_tokens`, `sampling_token_weight`, `prefill_token_weight`), `[subagents.<name>]` (definition fields, project layer `trust_project`-gated), `[compaction]`, `[packages]`
+`active_groups`), `[media]`, `[subagent]` (`max_concurrent`, `max_turns`, `max_depth`, `timeout_ms`, `default_background`, `max_background_children`, `worktree_cleanup`, `child_session_cleanup`; project layer `trust_project`-gated; schema lives in `loom-subagent::settings`, not `RuntimeConfig`), `[subagent.budget]` (`enabled`, `enforce_limit`, `limit_tokens`, `reminder_at_remaining_tokens`, `sampling_token_weight`, `prefill_token_weight`), `[subagents.<name>]` (definition fields, project layer `trust_project`-gated), `[compaction]`, `[packages]`
 (`registry`, user layer only), `[ui]` (`theme`: `auto`, `dark`, `light`;
 `mode`: `fullscreen`, `inline`, `auto`; `[ui.notifications]` `mode`: `auto`,
 `off`; `condition`: `unfocused`, `always`; `method`: `auto`, `osc777`, `osc9`,
@@ -1371,23 +1514,34 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   trusted code that runs with host privileges. Resource and extension
   discovery reject symbolic links and fingerprint walks never follow them.
   Loose top-level Lua scripts are user-trusted with all host capabilities.
-- Extension generations: the new generation is published before scripts
-  execute, so load-time registrations and `append_entry` succeed; any callback
+- Extension generations: load-time registrations and `append_entry` succeed
+  against the active generation before `session_start` executes; any callback
   or registration holding a stale generation fails with
-  `stale extension generation`. Reload runs old `session_shutdown(reload)`,
-  publishes the new generation, then runs `session_start(reload)`. Transform
+  `stale extension generation`. Preview runs the same load path with inert
+  sinks, never publishes, and dispatches no lifecycle events; manifest
+  `runtime` must be absent or `"lua"`. Reload drains outgoing bus events, runs
+  old `session_shutdown(reload)` while the old generation is current, builds
+  and validates the new generation under the lock, swaps `current()` before
+  releasing the lock, then runs `session_start(reload)` without holding it;
+  nested and reentrant callbacks share the outer callback deadline. Transform
   hooks and middleware errors fail closed; notification/lifecycle errors are
   recorded on the extension and swallowed.
 - Package trust and consent: project packages under `.loom/packages` are only
-  discovered/usable with `trust_project`; fresh installs auto-grant declared
+  discovered/usable with `trust_project`; runtime discovery is lockfile-driven
+  (only entries whose installed-tree digest and manifest identity verify load;
+  malformed lockfiles fail closed for the scope; unlocked/tampered directories
+  are skipped with diagnostics). Fresh installs auto-grant declared
   capabilities after host validation, while install-over-existing/updates that
   add capabilities fail closed unless consent approves exactly the added
-  tokens. CLI `--approve-added-capabilities` accepts only an exact comma list;
+  tokens. `remove`/`unlink_local` validate the dependency graph before saving,
+  and `rollback` restores dependencies/provenance and revalidates them. CLI
+  `--approve-added-capabilities` accepts only an exact comma list;
   package management never edits permission rules. Installed package manifests
   are validated (`name`, `version`, relative paths with no escapes, sha256 hex,
-  optional `runtime` identifier); runtime-specific entry validation is
-  delegated to an optional injected `PackageValidator` and `LuaPackageValidator`
-  performs syntax-only checks for Lua. Consent, static validation, and
+  optional `runtime` identifier); unknown runtimes are refused before entry
+  parsing, runtime-specific entry validation is delegated to an optional
+  injected `PackageValidator` and `LuaPackageValidator` performs syntax-only
+  checks for Lua. Consent, static validation, and
   provenance metadata are trust decisions and attribution records, not a
   sandbox or OS-level confinement; loaded package code runs with host
   privileges.
@@ -1416,8 +1570,10 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   `NotFound` 404, `InvalidRequest` other 4xx, `Upstream` 5xx, overflow
   reclassified when detected).
 - `ToolContext.updates` is optional and `emit_update` is best-effort; tool
-  updates (`stdout_delta`/`stderr_delta`/`progress`) are transient on the wire
-  and never persisted or replayed. Bash coalesces output over ~30 ms windows.
+  updates (`stdout_delta`/`stderr_delta`/`progress`) are transient on the wire:
+  they carry the current durable `seq` without advancing it, are never persisted
+  or replayed, and never count in replay coverage. Bash coalesces output over
+  ~30 ms windows.
 - App-server `tool_end` previews oversized tool text blocks to a 32 KiB
   head+tail (`TOOL_PREVIEW_BYTES`) so a frame stays under the 4 MiB limit; the
   session transcript and artifact store keep the full text, and `truncated` is
@@ -1472,9 +1628,12 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   plus `<session>.epoch`; malformed journal lines are treated as a truncated
   tail and rewritten atomically; once persisted events reach
   `max_journal_events` each record rewrites the bounded tail atomically; journal
-  write errors are ignored. Replay requires matching `log_epoch` and a
-  contiguous journal, otherwise the server returns `replayed: false` with a
-  fresh snapshot.
+  write errors are ignored. Durable `seq` counts persisted events only;
+  transient `tool_update` events carry the current durable `seq` without
+  advancing it and are never journaled. Replay requires matching `log_epoch`
+  and a contiguous durable journal, otherwise the server returns
+  `replayed: false` with a fresh snapshot; clients adopt the snapshot on a gap
+  or epoch change even when `replayed: true`.
 - `session/prompt`, `session/cancel`, and `session/compact` require the session
   to be registered on the connection first (create/load/subscribe/resume);
   `session/unsubscribe` detaches that registration idempotently and rejects
@@ -1543,20 +1702,37 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   are omitted and clients must tolerate unknown fields. `initialize`
   `capabilities.methods` reflects registered handlers filtered by
   `BackendCapabilities` (built-ins in `methods::ALL` order plus sorted custom
-  methods); dispatch returns `-32601` for disabled or unknown methods.
+  methods filtered by host method gates/capabilities); `permission_modes`
+  advertises builtin plus host custom modes (unknown values fail closed) and
+  `approval_recorder` advertises whether `approved_always` can persist;
+  dispatch returns `-32601` for disabled or unknown methods.
+  `SessionListEntry.relationship` carries generic parent/child relationships
+  from the host `SessionListDecorator`; session create/load accept optional
+  `cwd`.
 - `CLAUDE.md` is a symlink to `AGENTS.md` and `.claude` points at `.agents`;
   edit through the real paths.
 - TUI frontend boundaries: `loom-tui` is a generic terminal frontend over the
   app-server protocol; it depends on `loom-protocol` and `loom-app-client`,
-  never on `loom-coding-agent`, and all runtime effects go through app-server
-  methods and the event stream. Domain commands come from the server's
-  `command/list` merged by name with built-in terminal-control commands, and
-  hosts register pluggable `ToolRenderer`s by exact tool name or namespace in
-  `ToolRendererRegistry` with `GenericToolRenderer` fallback so the frontend
-  knows no concrete tool names. The coding-agent TUI entry
+  never on `loom-core` or `loom-coding-agent`, and all runtime effects go
+  through app-server methods and the event stream. Sessions open from the
+  subscribe snapshot without requiring `command/list`; optional `command/list`
+  and `model/list` run only when advertised. Domain commands come from server
+  descriptors (`output_action`, generic `action` kinds, `hidden`,
+  `overrides_local`, `source`, `argument_hint`) merged with the local terminal
+  controls (`display`, `keymap`, `vim`, `help`, `quit`); footer/status slots
+  and thinking options come from `UiDescriptors` and `SessionInfo.metadata`
+  (`footer`, `thinking_levels`, `side_panel`); the crate embeds no coding
+  commands, thinking levels, footer fields, or branding. Hosts register
+  pluggable `ToolRenderer`s by exact tool name or namespace in
+  `ToolRendererRegistry` with `GenericToolRenderer` fallback and
+  `TranscriptItemRenderer`s in `TranscriptItemRendererRegistry` (coding host:
+  `SubagentNotificationRenderer`) so the frontend knows no concrete tool names
+  or subagent notification text. The coding-agent TUI entry
   uses `app_server_components` and an in-process duplex so `--app-server` and
   the TUI share one host setup, including the `initialize` workspace metadata;
-  the TUI client handshake advertises the `extension_ui` capability. Remote
+  the TUI client handshake advertises the `extension_ui` capability. Reconnect
+  treats the resubscribe snapshot as authoritative regardless of `replayed`,
+  applying buffered live events after it. Remote
   `--connect` children are tracked in a child registry, killed before terminal
   entry failures return, and killed/waited on TUI exit; reconnect kills and
   waits for the prior child before spawning a fresh one. Shutdown drops the
@@ -1593,7 +1769,8 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   `open_external_editor` are
   configurable keymap actions included in `/keymap` output. The footer shows
   `NORMAL`, `INSERT`, or `VISUAL` in fullscreen and inline views only while Vim
-  is enabled. `open_external_editor` (`Ctrl+G` default) is a runner lifecycle
+  is enabled; host domain footer segments come from footer descriptors and
+  `SessionInfo.metadata["footer"]`. `open_external_editor` (`Ctrl+G` default) is a runner lifecycle
   effect that restores the terminal, edits a temporary copy of the composer
   text with `$VISUAL`, then `$EDITOR`, else `vi` (simple quoted command
   arguments), and always re-enters the terminal; non-zero exit or I/O failure

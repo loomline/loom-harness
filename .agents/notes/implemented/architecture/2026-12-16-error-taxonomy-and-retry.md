@@ -137,7 +137,8 @@ tokio-free).
   ~30 ms windows (flush at 16 KiB); MCP forwards matching
   `notifications/progress` via `ProgressSink` / `Transport::request_with_progress`
   as `ctx.emit_update({"kind":"progress","data":...})`. Protocol `tool_update`
-  events are transient (not persisted, not replayed).
+  events are transient: they carry the current durable `seq` without advancing
+  it, are never persisted, and are never replayed.
 - Terminal tool output passes through the output budget with artifact storage;
   app-server `tool_end` carries `truncated { total_bytes, ref }` parsed from the
   output-budget note and previews oversized text blocks to 32 KiB head+tail.

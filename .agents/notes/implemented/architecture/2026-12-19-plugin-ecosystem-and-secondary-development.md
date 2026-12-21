@@ -61,9 +61,9 @@ extend into a complete plugin ecosystem and secondary-development contract. The
 harness boundary is unchanged: `loom-core` stays pure contracts and the minimal
 loop; `loom-ext` owns generic extension contracts; `loom-protocol` stays
 wire-only; `loom-app-server` does not depend on `loom-coding-agent`; `loom-tui`
-remains an app-server client; and `loom-coding-agent` remains the reference
-application. No temporary feature flags or parallel compatibility paths are
-introduced.
+remains an app-server client depending only on `loom-protocol`/`loom-app-client`;
+and `loom-coding-agent` remains the reference application. No temporary feature
+flags or parallel compatibility paths are introduced.
 
 ### Extension runtime and trust boundary
 
@@ -74,12 +74,14 @@ introduced.
   delimited JSON-RPC 2.0 over a managed child process that consumes the same
   manifest, API-version, and capability requirements but exposes a
   capability-negotiated subset of the in-process surface, not semantic parity.
-  It proxies tools and commands through `loom_ext::ExtensionApi`, forwards
-  progress updates, sends `$/cancel`, enforces timeouts, fails pending calls on
-  child exit, and reaps/shuts down the child idempotently. Event handlers are
-  one-way notifications only; hook descriptors are reserved and rejected.
-  Same-user subprocesses provide language and fault isolation, not a security
-  sandbox.
+  It negotiates protocol/API versions and host capabilities, proxies tools and
+  commands through `loom_ext::ExtensionApi`, forwards progress updates, sends
+  `$/cancel` for tools and commands, enforces timeouts, bounds and cleans
+  abandoned request ids, keeps `read_only` consistent with tool annotations,
+  kills children on early spawn failure, fails pending calls on child exit, and
+  reaps/shuts down the child idempotently. Event handlers are one-way
+  notifications only; hook descriptors are reserved and rejected. Same-user
+  subprocesses provide language and fault isolation, not a security sandbox.
 - Capability tokens are authorization, consent, and attribution boundaries, not
   confinement. In-process Lua extensions are trusted code that runs with user
   privileges; capability tokens are not a sandbox or OS-level confinement.
@@ -90,24 +92,29 @@ introduced.
 
 - `loom-ext::lifecycle` defines `SessionMutation` and vetoable
   `SessionMutationHandler`s; Lua registers `session_before_switch`,
-  `session_before_fork`, and `session_before_tree` hooks. Coding-agent
+  `session_before_fork`, and `session_before_tree` hooks. `loom-runtime`
   serializes these hooks around session switch, fork, and tree navigation,
-  failing closed on veto, error, or malformed decisions.
+  failing closed on veto, error, or malformed decisions; hosts supply the
+  session identity through `SessionSwitchHook`.
 - Guarded session operations (`is_idle`, `wait_for_idle`, `abort`, `compact`,
   `fork`, `switch_session`, `navigate_tree`, `reload`, `shutdown`) are exposed
   through `loom_ext::SessionControlSink` and Lua context methods, capability-
-  gated by `session:control`. Coding-agent queues controls and applies them at
-  safe points; `compact` accepts custom instructions; session switching resets
-  session-scoped runtime state and emits a `switch` session-start lifecycle.
+  gated by `session:control`. `loom-runtime` queues controls and applies them
+  at safe points after rechecking extension id and generation; `compact`
+  accepts custom instructions; session switching resets session-scoped runtime
+  state and emits a `switch` session-start lifecycle.
 - `loom-ext::bus` implements an ordered, best-effort, non-durable namespaced
-  event bus with `event:subscribe`/`event:publish` capabilities. Coding-agent
-  dispatches through a dedicated ordered worker so Lua publishing cannot
-  deadlock its actor; bus callbacks receive the shared `ExecutionScope`.
+  event bus with `event:subscribe`/`event:publish` capabilities. `loom-runtime`
+  owns the `ExtensionBusSink` worker so Lua publishing cannot deadlock its
+  actor and outgoing events drain before generation advance; bus callbacks
+  receive the shared `ExecutionScope`.
 - Extension data has three lifetimes: durable branch state in the session log
   (`ExtensionInput`, `ExtensionState`, `ExtensionContent`, `SessionMetadata`
   and custom entries), generation-scoped ephemeral state (`loom.ephemeral`,
   cleared on reload and session identity change), and a persistent package
-  cache (`loom.cache` under `.loom/cache/extensions/<extension>/<key>.json`).
+  cache (`loom.cache` under `<state_dir>/cache/extensions/<extension>/<key>.json`;
+  coding-agent state dir `.loom`). `loom-runtime` provides the bus and
+  layout-backed cache sinks.
 - Host-owned jobs implement `JobInfo` (`job_id`, extension id, generation,
   bound session id, branch, purpose, idempotency key, status, result, error),
   `loom.jobs.submit/status/list/cancel`, per-branch idempotency, and a bounded
@@ -138,8 +145,8 @@ introduced.
   `ToolScope` stays host-side on the `Tool` trait.
 - Lua tool registration supports `exposure`, `namespace`, `default_active`,
   `annotations`, and the existing execution/timeout/read-only/scope metadata.
-  Coding-agent `tool_search` covers deferred tools and namespaces and is
-  injected whenever groups or deferred tools exist.
+  `loom-runtime` owns `tool_search` and injects it whenever groups or deferred
+  tools exist; the coding agent re-exports it.
 - `ToolCallPayload` and typed `before_tool_call_typed`/`after_tool_call_typed`/
   `after_tool_call_action` hooks carry the effective spec, origin, namespace,
   exposure, and annotations; rewrites re-resolve and re-validate arguments;
@@ -173,20 +180,24 @@ introduced.
 - `ExtensionContext` and `LoomExtensionHost` expose a capability-gated
   `UiDescriptorSink`; Lua `loom.ui.descriptor`, `remove_descriptor`,
   `render_descriptor`, `remove_render_descriptor`, and `clear_descriptors`
-  write descriptors. Coding-agent stores sorted generation-aware descriptor
-  state, clears it on reload/session change, drops ephemeral descriptors at the
-  next turn start, limits counts, and feeds backend snapshot/event updates.
+  write descriptors. `loom-runtime`'s extension session runtime stores sorted
+  generation-aware descriptor state, clears it on reload/session change and
+  stale generations, drops ephemeral descriptors at the next turn start, limits
+  counts, and feeds backend snapshot/event updates; the coding agent adds host
+  footer descriptors for coding fields.
 - The TUI hydrates descriptors, renders supported slots with level styling,
   sanitization, progress, and plain-text fallbacks, and applies render
   descriptors to extension transcript content without executing structured
-  payloads. The TUI advertises descriptor/render slots only and leaves rich
-  UI/resources off.
+  payloads. Footer/status host fields and generic metadata come from
+  `UiDescriptors` and `SessionInfo.metadata`; the TUI advertises
+  descriptor/render slots only and leaves rich UI/resources off.
 - Rich panels are modeled as optional `ui://` resource declarations with
-  constrained CSP allowlists, declared permissions, bounded JSON-RPC
-  `postMessage` envelopes, and text/structured fallback. The host broker and
-  app-server capability-gate declarations and snapshot state; the harness ships
-  no HTML/JS renderer, and unsupported clients fall back to declarative UI and
-  text.
+  constrained CSP allowlists, declared permissions, and text/structured
+  fallback. The declarations are session-scoped metadata: the host broker and
+  app-server capability-gate declarations, bind them to a session, and clear
+  them on session close and reload so they never leak across sessions. The
+  harness ships no message channel, HTML/JS renderer, or resource rendering
+  host, and unsupported clients fall back to declarative UI and text.
 - Package themes are discovered with the same trust/precedence rules as skills
   and prompts and surface through `ResourceSet::themes`.
 
@@ -199,17 +210,24 @@ introduced.
   chains with catalog validation, and `RequestHeaderHook` support on Anthropic,
   OpenAI Chat, and OpenAI Responses adapters.
 - Coding-agent `[models.*]` supports virtual models and capability/provider/
-  pricing overrides layered over injected base catalogs, exposes catalog
-  introspection, runs Lua `model_select`/`thinking_select` hooks during
-  resolution and `switch_model`, and bridges Lua `provider_headers` hooks into
-  provider request headers through a reloadable registry. Validation fails
-  closed on invalid replacements/headers.
+  pricing overrides layered over injected base catalogs and exposes catalog
+  introspection. `loom-runtime::RuntimeSession` runs Lua
+  `model_select`/`thinking_select` hooks during resolution and `switch_model`,
+  and bridges Lua `provider_headers` hooks into provider request headers
+  through a reloadable registry. Validation fails closed on invalid
+  replacements/headers.
 - Auth/token stores are injectable: `loom-providers::ApiKeyStore`
   (`EnvApiKeyStore`, `MemoryApiKeyStore`, `ChainedApiKeyStore`) and
   `CredentialStore`; `loom-mcp::{MemoryOAuthTokenStore, JsonFileOAuthTokenStore}`
-  reuse the existing `OAuthTokenStore` injection points. Coding-agent sessions
-  use injected API-key and MCP OAuth stores instead of environment/file
-  lookups.
+  reuse the existing `OAuthTokenStore` injection points, and the file store
+  fails closed on corrupt or unreadable token files while treating only a
+  missing file as no token. Coding-agent sessions use injected API-key and MCP
+  OAuth stores instead of environment/file lookups.
+- `loom-mcp` owns the host-parameterized MCP config loader
+  (`load_mcp_config`/`load_mcp_file` over explicit user/project paths and a
+  trust flag) and OAuth stores; `loom-runtime::mcp` owns session lifecycle,
+  connection management, and `/mcp` commands, and the coding agent passes its
+  conventional `<config_dir>/mcp.json` and `.loom/mcp.json` paths.
 - Auxiliary model jobs remain the host-owned path for verifiers, summaries,
   titles, and background completions, preserving model selection, accounting,
   cancellation, and size limits.
@@ -232,10 +250,12 @@ introduced.
   fail-closed error recording. Lua registers `resource_discovery` hooks;
   coding-agent applies config and package filters, loads package themes and
   subagent definitions, and preserves trust gating and precedence.
-- Coding-agent `SessionOptions`/`SessionServices` make session store, blob
-  store, compaction/branch summarizer, API-key store, MCP OAuth store, config
-  directory, clock, model catalog base, resource loader, and per-event sink
-  injectable. Library crates contain no `~/.loom`/HOME path defaults.
+- `loom-runtime`'s `SessionOptions`/`SessionServices` (wrapped by the coding
+  agent's facade) make session store, blob store, compaction/branch summarizer,
+  API-key store, MCP OAuth store, explicit MCP config, config directory, clock,
+  model catalog base, resource loader, per-event sink, package validator,
+  extension features/host choice, and user-input slot injectable. Library crates
+  contain no `~/.loom`/HOME path defaults.
 
 ### Packaging, distribution, and trust
 
@@ -248,14 +268,18 @@ introduced.
   without running them.
 - Lockfiles carry deterministic `sha256:` package tree digests, declarative
   dependencies resolved with cycle detection, linked local paths, provenance
-  records, and a bounded previous `PackageGeneration`. Installs verify tree
-  digests, preserve previous generations for consent-free toggling rollback
-  (`PackageManager::rollback`), and fail closed on missing/cyclic dependencies
-  or tampered installed trees (`Lockfile::verify_installed`).
+  records, and a bounded previous `PackageGeneration`. Runtime package
+  discovery is lockfile-driven: only entries whose installed-tree digest and
+  manifest identity verify load; malformed lockfiles fail closed for the scope
+  and unlocked or tampered directories are skipped with diagnostics.
+  `remove`/`unlink_local` validate the dependency graph before saving, and
+  `rollback` restores dependencies and provenance from generation metadata and
+  revalidates dependencies and capability baselines.
 - `PackageManager::link_local` requires explicit developer mode and project
   trust, validates the package, stores canonical `local:<path>` links without
   copying, applies capability-diff consent, and `unlink_local` removes only the
-  lock entry. Installs/updates over a linked package fail closed until unlinked.
+  lock entry after dependency validation. Installs/updates over a linked
+  package fail closed until unlinked.
 - Provenance support models detached signatures and Sigstore-style attestations
   bound to the package digest under bounded sizes; validation is structural and
   provenance never grants capabilities or bypasses consent. It is documented as
@@ -295,9 +319,11 @@ introduced.
   `extensions/examples/loom-hello` and `extensions/examples/loom-codemode`
   provide example packages beyond `loom-goal`.
 - The ACP adapter is the separate `loom-acp` crate: newline-delimited JSON-RPC
-  ACP types/codec, session/new/load/prompt/cancel/update mapping, permission
-  bridging, an `AppClientBackend` over `loom-app-client`, a `serve_acp` server,
-  and a `loom-acp --app-server-cmd` wrapper. ACP is not the internal protocol.
+  ACP types/codec with typed `cwd`, session/new/load/prompt/cancel/update
+  mapping, cursor-based subscription with snapshot recovery, error and
+  extension-UI mapping, approval-gated `allow_always`, an `AppClientBackend`
+  over `loom-app-client`, a `serve_acp` server, and a
+  `loom-acp --app-server-cmd` wrapper. ACP is not the internal protocol.
 
 ## Alternatives considered
 
@@ -390,11 +416,12 @@ the layers they need.
   branch and write durable records, forks cancel and never inherit running
   jobs, the event bus is intentionally best-effort/non-durable, and ephemeral
   state resets on reload and session identity changes.
-- Rich UI remains declarative and optional. Descriptors and `ui://` resources
-  are modeled, validated, capability-negotiated, and fall back to text; the
-  harness ships no HTML/JS renderer, and the TUI advertises no rich UI
-  capability. Frontends that negotiate rich resources own sandboxing and
-  rendering.
+- Rich UI remains declarative and optional. Descriptors and session-scoped
+  `ui://` resource declarations are modeled, validated, capability-negotiated,
+  and fall back to text; `ui://` resources carry no message channel or
+  rendering, the harness ships no HTML/JS renderer, and the TUI advertises no
+  rich UI capability. Frontends that negotiate rich resources own sandboxing
+  and rendering.
 - Package supply-chain controls trade install convenience for determinism:
   content-addressed lockfiles, declarative dependencies, static validation,
   exact capability-diff consent, rollback generations, and developer-mode local
@@ -415,5 +442,5 @@ the layers they need.
 
 ## Related
 
-[Extension host boundary remediation and secondary-host parity](../../proposed/architecture/2026-12-21-extension-host-boundary-remediation.md)
+[Extension host boundary remediation and secondary-host parity](2026-12-21-extension-host-boundary-remediation.md)
 records audited defects and partial supersession of this note.

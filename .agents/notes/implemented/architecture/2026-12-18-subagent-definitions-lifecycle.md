@@ -16,20 +16,25 @@ implemented or called.
 
 ## Decision
 
-The harness owns generic contracts and invariants; `loom-coding-agent` owns the
-TOML configuration and bundled tools; `loom-tui` owns presentation.
+The harness owns generic contracts and invariants: `loom-subagent` owns
+lifecycle, budget, host derivation helpers, notification delivery, child-event
+forwarding, and the `[subagent]`/`[subagents.<name>]` settings schema;
+`loom-coding-agent` owns TOML wiring, child construction, worktrees, and
+bundled tools; `loom-tui` owns generic presentation and accepts host-registered
+tool and transcript item renderers.
 
 ### Permissions: child is never broader than parent
 
 `loom-policy` provides `PolicySnapshot` and `NarrowedPolicy` (with
 `intersect_decisions`): a child policy is derived from the parent's effective
 coding permission snapshot (`CodingPermissionSnapshot`: base mode, user rules,
-shared live `PlanModeState`). Snapshot evaluation never widens `Ask` to `Allow`
-under bypass, `dont-ask` narrows `Ask` to `Deny`, and the intersection keeps the
-most restrictive decision (`Deny` > `Ask` > `Allow`). Definitions may add a
-narrowing `permission_mode` restriction but cannot widen the parent snapshot.
-Child runs with no approval broker fail closed on `Ask`, and plan mode blocks
-child writes and mutations.
+shared live `PlanModeState`), with generic narrowing composition in
+`loom-subagent::SubagentPermissionSnapshot`. Snapshot evaluation never widens
+`Ask` to `Allow` under bypass, `dont-ask` narrows `Ask` to `Deny`, and the
+intersection keeps the most restrictive decision (`Deny` > `Ask` > `Allow`).
+Definitions may add a narrowing `permission_mode` restriction but cannot widen
+the parent snapshot. Child runs with no approval broker fail closed on `Ask`,
+and plan mode blocks child writes and mutations.
 
 ### Definitions
 
@@ -87,17 +92,20 @@ agents and removed at `max_depth` alongside `delegate`;
 filtering so allow/deny lists cannot remove it, and is absent from root
 toolsets. `CodingSession` drop shuts the host runtime down so unloading a
 session cancels running background children. Child events forward through a
-shared sink with the child session id (translating child user messages); the
-host registry derives each child context from the immediate parent's effective
-tools, narrowed permission snapshot, workspace/worktree, and resolved model,
-rebuilding session/workspace-bound middleware (media, compaction,
-output-budget) and `ContextPromptHook` per child while sharing extension
-middlewares/hooks and retry, then removing `ask_user`, plan tools, and
-depth-limited coordination tools; cold resume rebuilds the pinned ancestor
-chain from root. Per-child finish serialization and shutdown-aware launch
-rollback prevent terminal-event reordering and orphaned sessions. Foreground
-and nested children steer between turns only, so a foreground child's mid-task
-report reaches a busy parent at its next turn boundary.
+shared sink with the child session id (translating child user messages);
+`loom-subagent::host` provides child-context and permission narrowing helpers,
+and the coding-host registry derives each child context from the immediate
+parent's effective tools, narrowed permission snapshot, workspace/worktree, and
+resolved model, rebuilding session/workspace-bound middleware (media,
+compaction, output-budget) and `ContextPromptHook` per child while sharing
+extension middlewares/hooks and retry, then removing `ask_user`, plan tools,
+and depth-limited coordination tools; cold resume rebuilds the pinned ancestor
+chain from root. `loom-subagent::notifications` owns the shared notification
+delivery and child-event forwarding seam. Per-child finish serialization and
+shutdown-aware launch rollback prevent terminal-event reordering and orphaned
+sessions. Foreground and nested children steer between turns only, so a
+foreground child's mid-task report reaches a busy parent at its next turn
+boundary.
 
 ### Notifications and persistence
 
@@ -111,9 +119,10 @@ sessions get a `ParentChildRecord` `Custom("subagent")` entry at spawn;
 status records share the namespace with `{"record":"status",...}`. The canonical frame
 puts the `[subagent notification: <kind>]` line first, optional trimmed
 `child:` and `definition:` lines next (header values may contain interior
-whitespace), then a blank line and the verbatim body; the TUI parser also reads
-legacy frames without the blank line while keeping header-like body lines
-intact. Delivery is
+whitespace), then a blank line and the verbatim body; the coding host's
+`SubagentNotificationRenderer` reads canonical and legacy no-blank-line frames
+while keeping header-like body lines intact, so `loom-tui` never parses domain
+notification text. Delivery is
 one path in `SubagentNotifications::deliver`: append the notification entry to
 the parent session, then only when the parent is the live runtime owner session
 reserve an advisory wake slot under the queue lock and queue the framed
@@ -145,9 +154,11 @@ journaling. `session/history` reads the store directly via `resolve_store_for`
 and never creates a runtime; its additive `SessionHistoryResult.child_event_cursor`
 reports the connection's per-child forwarded-event watermark so the side panel
 can seed its cursor and drop replayed events already covered by history.
-`SessionListEntry` gains optional `parent_session_id` derived from the earliest
-pinned child-metadata entry (discriminator absent or `"child_metadata"`,
-excluding entries carrying `child_session_id`), without changing `PROTOCOL_VERSION`.
+`SessionListEntry` gains optional generic `relationship { parent_session_id?,
+kind? }`; the coding host's `SessionListDecorator` derives the parent from the
+earliest pinned child-metadata entry (discriminator absent or
+`"child_metadata"`, excluding entries carrying `child_session_id`) and sets
+`kind = "subagent"`, without changing `PROTOCOL_VERSION`.
 `stop_subagent` cancels silently with no notification entry; status event
 sinks may still record a failed status.
 
@@ -194,8 +205,10 @@ is `keep` (default) or `delete_on_failure`, deleting the child session on
 Extension/MCP tools reused inside
 a child worktree remain bound to the parent workspace; built-in workspace tools
 are rebound by recorded tool origin. `loom-tui` renders `ToolUpdate::Progress` as a bounded transient
-progress block, renders subagent notification frames as dedicated transcript
-cells in snapshots and live events, and adds a per-tab read-only child side
+progress block, renders host-classified custom transcript items from the
+configured `TranscriptItemRendererRegistry` (the coding host registers
+`SubagentNotificationRenderer`) as dedicated cells in snapshots and live
+events, and adds a per-tab read-only child side
 panel (`Alt+O` default, remappable; `Esc` or toggle closes; scroll actions
 target the panel while open; horizontal split only at width >= 80 with the side
 at 2/5 clamped 24..60). Opening loads history through read-only
@@ -231,7 +244,8 @@ history directly from the store keeps a single writer.
 **Text-prefix synthetic notifications.** Rejected for storage: a dedicated
 entry kind keeps history filtering structural. The projection still emits a
 fixed `[subagent notification: <kind>]` text prefix because protocol events
-carry user messages; TUI presentation recognizes that prefix.
+carry user messages; the coding host's `TranscriptItemRenderer` recognizes
+that prefix so `loom-tui` still renders generic custom items.
 
 **Mid-turn steer for notifications arriving during an active turn.** Rejected:
 the app-server runtime holds the backend lock across a whole turn, so the wake
@@ -267,7 +281,7 @@ ambient).
 ## Verification
 
 Covered by `crates/loom-policy/tests/narrowing.rs`;
-`crates/loom-subagent/tests/{definitions,tool_filter,subagent_runtime,parent_child,background,budget,lifecycle_races,limits_and_timeout,runtime_hardening,runtime_publication,send_input_false_steer}.rs`;
+`crates/loom-subagent/tests/{definitions,tool_filter,subagent_runtime,parent_child,background,budget,lifecycle_races,limits_and_timeout,runtime_hardening,runtime_publication,send_input_false_steer,host_integration,notifications,settings,background_bounds}.rs`;
 `crates/loom-session/tests/subagent_notification.rs`;
 `crates/loom-protocol/tests/{session_list_entry,session_history_wire,wire}.rs`;
 `crates/loom-app-server/tests/{wake,child_events,session_parent}.rs`;

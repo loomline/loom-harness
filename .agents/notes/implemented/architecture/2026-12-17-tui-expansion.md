@@ -49,11 +49,12 @@ OSC sequences, and multiplexers alter passthrough semantics.
 - **Reconnect resumes by cursor, not by blind resend.** A reconnectable
   connection keeps its tabs, retries with exponential backoff, and resubscribes
   each tab with its stored cursor. A contiguous journal replay applies only the
-  missing events; a cursor gap reloads the snapshot (rebuilding pending
-  interactions and preserving the composer). In-flight or submitted prompts
-  are never auto-resent, effects fail immediately while disconnected, and
-  connections owned in-process stay fatal on loss instead of silently
-  restarting.
+  missing durable events; the subscribe snapshot is authoritative for the
+  cursor and transcript regardless of `replayed`, and a cursor gap or epoch
+  change reloads the snapshot (rebuilding pending interactions and preserving
+  the composer). In-flight or submitted prompts are never auto-resent, effects
+  fail immediately while disconnected, and connections owned in-process stay
+  fatal on loss instead of silently restarting.
 - **CLI exposes the model through repeatable flags.** Repeatable `--workspace`
   starts one in-process app-server connection per directory;
   repeatable `--connect <command>` spawns a shell command speaking the
@@ -99,17 +100,21 @@ OSC sequences, and multiplexers alter passthrough semantics.
   server security surface.
 - **Reconnect by resending the last prompt or snapshot-only reload** — rejected
   because a resend can double-execute a turn, and snapshot-only discards
-  fine-grained streaming updates the journal can replay when contiguous.
+  fine-grained streaming updates the journal can replay when contiguous. The
+  shipped reconnect treats the subscribe snapshot as authoritative even when
+  replay events are also returned.
 - **Implicit current-directory connection alongside `--connect`** — rejected
   because explicit connects should define the tab set; users can still add
   `--workspace .` explicitly when they want both.
 
 ## Consequences
 
-- The TUI depends only on `loom-app-client` and the protocol; new features
-  needed server changes first, which keeps remote and in-process behavior
-  identical but makes `loom-tui` changes span protocol/app-server/client when
-  a capability crosses the wire.
+- The TUI depends only on `loom-app-client` and `loom-protocol` (not on
+  `loom-core`); new features need server changes first, which keeps remote and
+  in-process behavior identical but makes `loom-tui` changes span
+  protocol/app-server/client when a capability crosses the wire. Domain
+  commands and presentation fields come from server descriptors and session
+  metadata, not built-in application commands.
 - `session/unsubscribe` remains idle-only, so tab close and leave-running
   detach paths use a watcher instead of forcing cancellation server-side.
 - In-process connection loss is fatal by design; only connections with a

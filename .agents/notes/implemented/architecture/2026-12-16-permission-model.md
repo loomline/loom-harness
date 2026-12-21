@@ -24,7 +24,8 @@ permission gate) and `StopReason::MaxTokens` tool calls that never execute.
 - `PermissionMode` is a string newtype with builtin modes `default`,
   `accept-edits`, `bypass`, and `dont-ask` (`BUILTIN_MODES`); unset config
   defaults to `default` at the type level.
-- `PermissionRequest { call_id, tool_name, arguments, mode, is_read_only }`;
+- `PermissionRequest { call_id, tool_name, arguments, mode, is_read_only,
+  annotations }` (annotations are the resolved tool's `ToolAnnotations`);
   `PermissionDecision` is `Allow`, `Ask { reason }`, or `Deny { reason }`.
 - `PermissionPolicy` is a synchronous `evaluate(&PermissionRequest)` point;
   `PermissionBroker` is an async `request_approval(&PermissionRequest)` point.
@@ -37,9 +38,11 @@ permission gate) and `StopReason::MaxTokens` tool calls that never execute.
   `PendingInteraction::user_input` and `user_input_with_options` build
   user-input queue entries; brokers own pending persistence and must fail
   closed when no client can answer.
-- `Tool` exposes `is_read_only()` (default false) and
-  `is_concurrency_safe()` (default true) so policies can classify calls
-  without inspecting arguments.
+- `Tool` exposes `is_read_only()` (default false),
+  `is_concurrency_safe()` (default true), and advisory `ToolAnnotations`
+  (`read_only_hint`, `destructive_hint`, `idempotent_hint`, `open_world_hint`,
+  `file_edit_hint`, `shell_command_arg`, `path_arg`) so policies can classify
+  calls without inspecting arguments or hardcoding tool names.
 - `HookDecision` is `Continue`, `Deny(String)`, or `Ask(String)`;
   `before_tool_call` may return `Ask`, which routes into the same permission
   path.
@@ -83,20 +86,24 @@ may rewrite the result.
   `with_command`, and `with_path`. `tool` matches by name or `"*"`;
   `argument_contains` is a substring match against serialized JSON arguments;
   every specified matcher must match. `command` is a glob over a string
-  `command` argument (`*` matches any sequence including `/`, `?` one
-  character); `path` is a glob over a string `path` argument after stripping a
-  leading `./` (`*` and `?` stay within one path segment, `**` crosses
-  segments, and `**/` may match zero segments). A request without the required
-  string argument never matches that matcher. The matching glob engine lives in
+  command argument selected by `annotations.shell_command_arg` (falling back to
+  `command`; `*` matches any sequence including `/`, `?` one character);
+  `path` is a glob over a string path argument selected by
+  `annotations.path_arg` (falling back to `path`) after stripping a leading
+  `./` (`*` and `?` stay within one path segment, `**` crosses segments, and
+  `**/` may match zero segments). A request without the required string
+  argument never matches that matcher. The matching glob engine lives in
   `crates/loom-policy/src/glob.rs`, with `escape_glob` escaping `\`, `*`, and
   `?` for literal always-allow rules. The first matching rule wins. Without a
   matching rule, fallback order is: `bypass` allows everything; a dangerous
-  command match asks for approval; read-only tools are allowed; other tools ask
-  for approval unless `dont-ask` turns the request into a denial, or
-  `accept-edits` allows `write`/`edit`/`apply_patch`. Rule fallback `Ask` also
-  maps through the mode (`bypass` allows, `dont-ask` denies).
+  command match asks for approval; read-only tools (including
+  `annotations.read_only_hint`) are allowed; other tools ask for approval
+  unless `dont-ask` turns the request into a denial, or `accept-edits` allows
+  tools with `annotations.file_edit_hint`. Rule fallback `Ask` also maps
+  through the mode (`bypass` allows, `dont-ask` denies).
 - `dangerous_command_reason(arguments)` is a deterministic, dependency-free
-  string/token heuristic. It reads a `command` field or bare string, strips
+  string/token heuristic. It reads the command argument selected by
+  `shell_command_arg` (fallback `command`) or a bare string, strips
   quotes/backticks/semicolons/parentheses/commas, and detects recursive `rm`
   on root/home or system directories, `sudo`, `mkfs`, `dd if=`, fork bombs,
   `curl`/`wget` piped to a shell, writes to raw `/dev/sd*` devices, and
@@ -130,10 +137,11 @@ may rewrite the result.
   `write`/`edit`/`bash` declare `is_concurrency_safe = false`.
 - `CodingPermissionPolicy` wraps a base `PolicyEngine` plus shared per-session
   `PlanModeState`. While plan mode is active: `exit_plan_mode` returns
-  `Ask("approve plan before leaving plan mode")`; read-only tools and
-  `enter_plan_mode`/`skill`/`tool_search` are allowed; `write`/`edit` are
-  allowed only for lexically normalized workspace paths under `.loom/plans`
-  (missing or other paths are denied); all other non-read-only tools are
+  `Ask("approve plan before leaving plan mode")`; read-only tools
+  (`read_only_hint`) and `enter_plan_mode`/`skill`/`tool_search` are allowed;
+  tools with `file_edit_hint` are allowed only for lexically normalized
+  workspace paths under `.loom/plans` selected by `path_arg` (falling back to
+  `path`; missing or other paths are denied); all other non-read-only tools are
   denied. When plan mode is inactive it delegates to the base policy.
 - Plan tools are `enter_plan_mode` (sets the active flag; sequential,
   read-only metadata, not concurrency safe) and `exit_plan_mode` (requires a
@@ -180,12 +188,13 @@ may rewrite the result.
   order; `y`/`yes` answers allow, `a`/`always` answers allow and appends an
   always-allow rule to the user config file via `append_permission_rule`
   (`[[permissions.rules]] action = "allow"`, with `command = escape_glob(...)`
-  for bash and `path = escape_glob(...)` when a path argument exists), and
-  anything else denies; user-input prompts print their prompt and take the next
-  line as the answer; end-of-input denies remaining pending interactions
-  fail-closed; Ctrl-C cancels the turn. `/mode [name]` shows or changes the
-  permission mode (rebuilding the agent); `/plan` prints the current plan path
-  and contents.
+  for `shell_command_arg` tools and `path = escape_glob(...)` for
+  `file_edit_hint` tools with an annotated `path_arg`, otherwise a tool-name
+  rule), and anything else denies; user-input prompts print their prompt and
+  take the next line as the answer; end-of-input denies remaining pending
+  interactions fail-closed; Ctrl-C cancels the turn. `/mode [name]` shows or
+  changes the permission mode (rebuilding the agent); `/plan` prints the
+  current plan path and contents.
 - Permission mode/broker changes rebuild the agent with the new policy while
   keeping the same session, store, and plan state.
 
@@ -209,7 +218,9 @@ may rewrite the result.
   offline.
 - TUI permission surfaces: `loom-tui` modal/picker tests cover approval choices
   and `ask_user` option selection; the coding-agent PTY test covers the real
-  TUI path against the in-process app server.
+  TUI path against the in-process app server. `crates/loom-core/tests/permission.rs`
+  and `crates/loom-policy/tests` also cover annotation-driven command/path
+  selection and plan/always-allow scoping.
 
 ## Alternatives considered
 

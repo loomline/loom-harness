@@ -43,14 +43,17 @@ registration surface as in-process Rust extensions.
   `register_middleware`, `register_skill`, `register_template`, plus
   `append_entry` for host-configured session persistence.
 - Extension packages: `loom-ext` manifest validation (`name`, `version`,
-  `api_version` range, `entry`, `requires`, `sha256`, `skills`, `prompts`) and
-  explicit capability tokens plus `mode:*`/`skill:*`/`feature:*`/`tool:*`
-  host compatibility kinds.
+  `api_version` range, `entry`, optional `runtime` identifier, `requires`,
+  `sha256`, `skills`, `prompts`, themes, subagents, `config_schema`, and
+  `resource_filters`) and explicit capability tokens plus
+  `mode:*`/`skill:*`/`feature:*`/`tool:*` host compatibility kinds. The Lua
+  loader enforces that `runtime` is absent or `"lua"` before entry execution.
 - Package installs: `loom-packages` installs local/git/archive/registry-index
   packages into user or trusted project package directories with lockfiles and
-  capability consent.
-- Deferred: virtual models, MCP registration, TUI renderer registration, WASM
-  extension runtime, and hosted package marketplaces.
+  capability consent; runtime package discovery loads only lockfile-verified
+  installed trees and skips unlocked or tampered directories with diagnostics.
+- Deferred: WASM extension runtime, hosted package marketplaces, and
+  sandboxing of extension scripts.
 
 ### Runtime and API
 
@@ -116,22 +119,28 @@ registration surface as in-process Rust extensions.
   errors are collected, and scripts never panic or crash the host.
 - Scripts are trusted code (as in pi's extensions); there is no sandbox.
 - Reload: the runtime fingerprints regular files (path, content hash, length,
-  mtime), runs `session_shutdown(reload)` on the old generation, builds,
-  validates, and publishes the new generation (load-time registrations and
-  `append_entry` succeed), then runs `session_start(reload)`; initial load
+  mtime), drains outgoing bus events, runs `session_shutdown(reload)` on the
+  old generation while it is still current, builds and validates the new
+  generation under the state lock (load-time registrations and `append_entry`
+  succeed), swaps `current()` before releasing the lock, and then runs
+  `session_start(reload)` on the new snapshot without holding it; initial load
   publishes then runs `session_start(initial)`. `GenerationClock` rejects stale
-  callbacks with `stale extension generation`. Reload happens at REPL input
-  boundaries and manually via `session.reload_extensions()` or the app-server
-  `extension/reload` method.
-- Coding-agent integration: extension tools are appended after built-in tools
-  (same-name extension registrations replace built-ins); extension hooks and
-  middlewares run after built-in ones, Lua-registered commands are reachable
-  from the REPL as `/name` and via `command/run`, extension load/runtime errors
-  are surfaced at startup/input/turn boundaries and in `extension/list`, a
-  Lua-registered provider serves as the model provider when the configured
-  `provider` name matches, and the host wires a session-backed `EntrySink` plus
-  `HostCapabilities` (`mode:*`, `skill:*`, `feature:*`, `tool:*`) and package
-  directories.
+  callbacks with `stale extension generation`. Nested and reentrant callbacks
+  share the outer callback deadline. Preview uses the same load path with inert
+  sinks, never publishes, and dispatches no lifecycle events. Reload happens at
+  REPL input boundaries and manually via `session.reload_extensions()` or the
+  app-server `extension/reload` method.
+- Coding-agent integration: `loom-runtime` loads the extension host, wires
+  bus/cache/entry/input/job/control/UI sinks, and merges extension resources;
+  the coding agent supplies host capabilities (`mode:*`, `skill:*`,
+  `feature:*`, `tool:*`), package directories, and the bundled goal package.
+  Extension tools are appended after built-in tools (same-name extension
+  registrations replace built-ins); extension hooks and middlewares run after
+  built-in ones, Lua-registered commands are reachable from the REPL as `/name`
+  and via `command/run`, extension load/runtime errors are surfaced at
+  startup/input/turn boundaries and in `extension/list`, and a Lua-registered
+  provider serves as the model provider when the configured `provider` name
+  matches.
 
 ## Verification
 
@@ -141,7 +150,8 @@ registration surface as in-process Rust extensions.
 - `crates/loom-script/tests/` covers actors, registrations, hooks (canonical
   and legacy), middleware, decisions, agent input, streaming, system prompt,
   entries, capabilities, resources, package directories, lifecycle, runtime
-  errors, stale generations, timeout, and extension packages.
+  errors, stale generations, timeout, side-effect-free preview and reload
+  ordering, nested callback deadlines, and extension packages.
 - `crates/loom-coding-agent/tests/` scripting and extension suites cover the
   coding-agent integration: `scripting.rs`, `scripting_entries.rs`,
   `builtins_scripting.rs`, `extension_ui.rs`, `extension_trust.rs`,
@@ -158,9 +168,6 @@ registration surface as in-process Rust extensions.
 
 ## Deferred
 
-- Virtual models.
-- MCP registration.
-- TUI renderer registration.
 - Hosted package marketplace and richer dependency resolution (the
   `loom-packages` installer, lockfiles, and capability consent ship).
 - WASM extension runtime.
@@ -223,5 +230,5 @@ flexibility is a stated goal.
 
 ## Related
 
-[Extension host boundary remediation and secondary-host parity](../../proposed/architecture/2026-12-21-extension-host-boundary-remediation.md)
+[Extension host boundary remediation and secondary-host parity](2026-12-21-extension-host-boundary-remediation.md)
 records audited defects and partial supersession of this note.

@@ -177,7 +177,9 @@ Result:
   empty otherwise; `media` is the connection's configured media kind list;
   `permission_modes` lists the accepted `session/set_permission_mode` mode
   names (built-in modes by default, customizable with
-  `BackendCapabilities::with_permission_mode` / `with_permission_modes`).
+  `BackendCapabilities::with_permission_mode` / `with_permission_modes`), and
+  `approval_recorder` is true only when the backend persists `approved_always`
+  approvals.
 
 ## Sessions
 
@@ -194,13 +196,16 @@ not and return `-32002` for an unregistered session.
 
 ### `session/create`
 
-Params: `{}` or `{"model": "claude-sonnet-4-5"}` (`model` optional).
+Params: `{}`, `{"model": "claude-sonnet-4-5"}`, or with an optional workspace
+directory `{"cwd": "/path/to/workspace"}` (`model` and `cwd` optional; `cwd` is
+passed to the backend factory in `BackendRequest`).
 
 Result: `{"session_id": "<id>"}`.
 
 ### `session/load`
 
-Params: `{"session_id": "<id>"}`.
+Params: `{"session_id": "<id>"}` or `{"session_id": "<id>", "cwd": "<path>"}`
+(`cwd` optional, passed to the backend factory).
 
 Result: `{"snapshot": Snapshot}`.
 
@@ -226,8 +231,9 @@ server sets `replayed: true` and sends the missed `session/event` notifications
 after the response, under the same lock so live events cannot interleave with
 the replay. Replay succeeds only when `log_epoch` matches the server's current
 epoch, `after_seq <= seq`, and the retained journal covers `after_seq + 1`
-contiguously through the current `seq`; transient `tool_update` sequence
-numbers count as covered gaps but are never replayed. Otherwise the server
+contiguously through the current durable `seq`; transient `tool_update` events
+carry the current durable `seq` (without advancing it) and never affect replay
+coverage. Otherwise the server
 responds with `replayed: false` and the client must rebuild state from
 `snapshot`. Active turns are paused around snapshot construction and replay the
 same way `session/load` pauses them.
@@ -336,7 +342,9 @@ Result:
 ```
 
 `name` reflects the latest `session`-namespaced custom entry written by
-`session/set_name`. `model` is the latest model on the session's current branch
+`session/set_name`. `relationship` (optional) is a generic
+`{"parent_session_id": "<id>", "kind": "<host kind>"}` populated by the host
+`SessionListDecorator` (the coding agent sets `kind: "subagent"`). `model` is the latest model on the session's current branch
 (most recent `ModelChange` entry, or the model on the latest usage record when
 the session never switched models). `updated_at` is the store-reported last
 modification time in Unix milliseconds. Both fields are optional and omitted
@@ -559,7 +567,12 @@ Result:
 - `description` defaults to the empty string; `source` and `argument_hint` are
   optional and omitted when absent. `hidden: true` hides a descriptor from
   client palettes while keeping it runnable; `overrides_local: true` lets a
-  server descriptor replace a same-named client-local command.
+  server descriptor replace a same-named client-local command. Descriptors may
+  carry an optional generic `action: { kind, options? }` where `kind` is
+  `pick_model`, `pick_session`, `pick_thinking` (with `options` such as
+  thinking levels), `pick_fork`, `pick_tree`, `attach`, `show_usage`,
+  `new_session`, `rename_session`, or `compact`; frontends implement only these
+  generic actions and otherwise run the command through `command/run`.
 - The coding-agent backend reports its built-in extension-registered commands
   through the same listing, for example `mcp` with kind `extension` and source
   `builtin`; `command/run` executes them through the same path as the REPL.
@@ -1155,23 +1168,21 @@ journal is persisted so replay survives process restarts:
 - `<dir>/<session_id>.jsonl` holds one `SessionEventParams` object per line.
 - `<dir>/<session_id>.epoch` holds the session's `log_epoch` (a non-zero u64).
   A missing or zero epoch file generates a fresh epoch.
-- `<dir>/<session_id>.seq` holds the highest emitted `seq` as a watermark,
-  updated when transient events advance `seq` past the persisted journal.
 
-On first use in a session the journal, epoch, and seq files are opened; the
-persisted epoch, the last `seq` (the larger of journal and seq watermark), and
-the bounded event tail are restored. Transient `tool_update` events advance
-`seq` and are recorded only as coverage markers for replay, never as journaled
-events. A malformed line is treated as a truncated tail: parsing stops at the
-first bad line and the valid prefix is rewritten atomically (`.jsonl.tmp` then
-rename). A non-empty file missing its final LF is also rewritten so later
-appends keep one event per line. The file is append-and-flush while under the
-limit; once the persisted count reaches `max_journal_events`, each new event
-rewrites the file atomically with the retained tail. Journal write errors are
-ignored (the in-memory journal remains authoritative for the connection).
-`session/delete` closes the journal and removes the `.jsonl`, `.epoch`, `.seq`,
-and `.tmp` files; `session/unsubscribe` closes the detached runtime's journal
-handle without removing the files.
+On first use in a session the journal and epoch files are opened; the
+persisted epoch, the last journaled `seq`, and the bounded event tail are
+restored. Durable `seq` counts persisted events only; transient `tool_update`
+events carry the current durable `seq` without advancing it and are never
+journaled or counted in replay coverage. A malformed line is treated as a
+truncated tail: parsing stops at the first bad line and the valid prefix is
+rewritten atomically (`.jsonl.tmp` then rename). A non-empty file missing its
+final LF is also rewritten so later appends keep one event per line. The file
+is append-and-flush while under the limit; once the persisted count reaches
+`max_journal_events`, each new event rewrites the file atomically with the
+retained tail. Journal write errors are ignored (the in-memory journal remains
+authoritative for the connection). `session/delete` closes the journal and
+removes the `.jsonl`, `.epoch`, and `.tmp` files; `session/unsubscribe` closes
+the detached runtime's journal handle without removing the files.
 
 Replay via `session/subscribe`/`session/resume` uses `log_epoch` and `after_seq`
 as described above. When the epoch does not match (a new server process
@@ -1211,8 +1222,8 @@ These are host-library knobs on `ServerConfig`, not wire fields:
   protocol methods in sorted order unless a registered capability gate
   disables them.
 - `session_list_decorator` — optional host hook applied to each stored
-  session when building `session/list` entries (for example to derive
-  `parent_session_id` from host relationship records).
+  session when building `session/list` entries (for example to populate
+  `relationship.parent_session_id` and `relationship.kind` from host records).
 
 The host binds the coding agent through the `SessionBackend` trait and
 `BackendFactory`: `SessionBackend` exposes `session_id`, `model`, `store`,
