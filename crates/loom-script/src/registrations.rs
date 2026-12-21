@@ -5,7 +5,9 @@
 //! descriptors after script execution and registers adapters through
 //! `loom_ext::ExtensionApi`.
 
-use std::time::Duration;
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use loom_core::{ExecutionMode, ToolAnnotations, ToolExposure, ToolScope};
 use loom_ext::EventKind;
@@ -188,12 +190,16 @@ pub(crate) struct SetupState {
     pub(crate) registrations: Vec<RegistrationDescriptor>,
     pub(crate) reentrant: crate::reentrant::ReentrantStack,
     pub(crate) model_catalog: Option<JsonValue>,
+    pub(crate) deadline: Rc<Cell<Option<Instant>>>,
+    pub(crate) callback_timeout: Duration,
 }
 
 impl SetupState {
     pub(crate) fn new(
         reentrant: crate::reentrant::ReentrantStack,
         model_catalog: Option<JsonValue>,
+        deadline: Rc<Cell<Option<Instant>>>,
+        callback_timeout: Duration,
     ) -> Self {
         Self {
             active_context: None,
@@ -202,6 +208,8 @@ impl SetupState {
             registrations: Vec::new(),
             reentrant,
             model_catalog,
+            deadline,
+            callback_timeout,
         }
     }
 

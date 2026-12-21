@@ -399,3 +399,70 @@ async fn symlinked_entry_and_directory_loop_are_rejected() {
     // Reload/fingerprint must terminate despite the loop.
     assert!(!host.reload_if_changed());
 }
+
+#[tokio::test]
+async fn manifest_runtime_is_enforced_before_entry_loading() {
+    let dir = tempfile::tempdir().unwrap();
+    write_package(
+        dir.path(),
+        "lua_pkg",
+        "name = \"lua_pkg\"\nversion = \"0.1.0\"\nrequires = [\"tool:register\"]\nruntime = \"lua\"\n",
+        "main.lua",
+        &tool_source("lua_tool", "lua"),
+    );
+    write_package(
+        dir.path(),
+        "default_pkg",
+        "name = \"default_pkg\"\nversion = \"0.1.0\"\nrequires = [\"tool:register\"]\n",
+        "main.lua",
+        &tool_source("default_tool", "default"),
+    );
+    write_package(
+        dir.path(),
+        "python_pkg",
+        "name = \"python_pkg\"\nversion = \"0.1.0\"\nrequires = [\"tool:register\"]\nruntime = \"python\"\n",
+        "main.lua",
+        &tool_source("python_tool", "python"),
+    );
+    write_package(
+        dir.path(),
+        "unknown_pkg",
+        "name = \"unknown_pkg\"\nversion = \"0.1.0\"\nrequires = [\"tool:register\"]\nruntime = \"unknown-runtime\"\n",
+        "main.lua",
+        &tool_source("unknown_tool", "unknown"),
+    );
+
+    let host = load_host(&dir);
+    let set = host.current();
+    let names: Vec<String> = set.tools().iter().map(|t| t.name().to_string()).collect();
+    assert_eq!(
+        names,
+        vec!["default_tool".to_string(), "lua_tool".to_string()]
+    );
+    let errors = set.load_errors();
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(
+        errors.iter().any(|error| {
+            error
+                .message
+                .contains("unsupported package runtime `python`")
+                && error.message.contains("only `lua`")
+        }),
+        "{errors:?}"
+    );
+    assert!(
+        errors.iter().any(|error| {
+            error
+                .message
+                .contains("unsupported package runtime `unknown-runtime`")
+                && error.message.contains("only `lua`")
+        }),
+        "{errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .all(|error| error.source.contains("manifest.toml")),
+        "{errors:?}"
+    );
+}

@@ -1,19 +1,22 @@
 //! Extension host: options, generation loading, lifecycle, and reload
 //! fingerprints.
 //!
-//! Each load publishes a complete `loom_ext::ExtensionSnapshot` generation
-//! backed by one Lua actor thread. Reloads notify the old generation's
-//! `session_shutdown(reload)` handlers while the old generation is still
-//! current, then build and publish the new generation (load-time registrations
-//! and `append_entry` run against the new active generation), and finally
-//! dispatch `session_start(reload)` on the new snapshot. Older snapshots stay
-//! valid for in-flight callers and their actor exits once unreferenced.
+//! Each live load publishes a complete `loom_ext::ExtensionSnapshot`
+//! generation backed by one Lua actor thread. Reloads notify the old
+//! generation's `session_shutdown(reload)` handlers while the old generation
+//! is still current, build and publish the new generation (load-time
+//! registrations and `append_entry` run against the new active generation),
+//! swap `current()` before releasing the state lock, and only then dispatch
+//! `session_start(reload)` on the new snapshot without holding that lock.
+//! Preview uses the same load path with inert sinks and never publishes or
+//! dispatches lifecycle events. Older snapshots stay valid for in-flight
+//! callers and their actor exits once unreferenced.
 
 use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
 use loom_core::LoomError;
@@ -27,8 +30,9 @@ use loom_layout::WorkspaceLayout;
 use serde_json::Value as JsonValue;
 
 use crate::ExtensionSet;
-use crate::generation::build_generation;
+use crate::generation::{BuiltGeneration, build_generation};
 use crate::manifest::{LoadPlanItem, cleaned_extension_configs, discover, fingerprint_files};
+use crate::preview::install_preview_sinks;
 
 /// Capabilities granted to extension packages, used to evaluate manifest
 /// `requires` entries of the form `category:value`.
@@ -373,6 +377,59 @@ fn notify_session_shutdown(
     dispatch_event(snapshot, &ExtensionEvent::SessionShutdown { reason }, scope);
 }
 
+fn host_capabilities_for(options: &ExtensionOptions) -> HostCapabilities {
+    options
+        .host_capabilities
+        .clone()
+        .unwrap_or_else(HostCapabilities::standard)
+        .with_modes(options.capabilities.modes.clone())
+        .with_skills(options.capabilities.skills.clone())
+        .with_features(options.capabilities.features.clone())
+        .with_tools(options.capabilities.tools.clone())
+}
+
+fn build_loom_host(
+    host_capabilities: HostCapabilities,
+    options: &ExtensionOptions,
+) -> LoomExtensionHost {
+    let mut loom_host = LoomExtensionHost::new(host_capabilities);
+    if let Some(sink) = &options.entry_sink {
+        loom_host = loom_host.with_entry_sink(Arc::clone(sink));
+    }
+    if let Some(broker) = &options.ui_broker {
+        loom_host = loom_host.with_ui_broker(Arc::clone(broker));
+    }
+    if let Some(sink) = &options.input_sink {
+        loom_host = loom_host.with_input_sink(Arc::clone(sink));
+    }
+    if let Some(sink) = &options.model_job_sink {
+        loom_host = loom_host.with_model_job_sink(Arc::clone(sink));
+    }
+    if let Some(sink) = &options.session_control_sink {
+        loom_host = loom_host.with_session_control_sink(Arc::clone(sink));
+    }
+    if let Some(sink) = &options.bus_sink {
+        loom_host = loom_host.with_bus_sink(Arc::clone(sink));
+    }
+    if let Some(sink) = &options.cache_sink {
+        loom_host = loom_host.with_cache_sink(Arc::clone(sink));
+    }
+    if let Some(sink) = &options.ui_descriptor_sink {
+        loom_host = loom_host.with_ui_descriptor_sink(Arc::clone(sink));
+    }
+    if let Some(executor) = &options.nested_tool_executor {
+        loom_host = loom_host.with_nested_tool_executor(Arc::clone(executor));
+    }
+    loom_host.with_extension_configs(cleaned_extension_configs(&options.extension_configs))
+}
+
+fn resolve_script_dirs(layout: &WorkspaceLayout, options: &ExtensionOptions) -> Vec<PathBuf> {
+    options
+        .script_dirs
+        .clone()
+        .unwrap_or_else(|| extension_dirs(layout, options.workspace_trusted))
+}
+
 /// Owns the current [`ExtensionSet`] and reloads scripts when files change.
 pub struct ExtensionHost {
     layout: WorkspaceLayout,
@@ -381,6 +438,7 @@ pub struct ExtensionHost {
     extension_configs: BTreeMap<String, JsonValue>,
     model_catalog: Option<JsonValue>,
     loom_host: LoomExtensionHost,
+    reload_lock: Mutex<()>,
     state: RwLock<HostState>,
 }
 
@@ -389,48 +447,9 @@ impl ExtensionHost {
     /// roots come from [`extension_dirs`] unless `options.script_dirs` replaces
     /// them.
     pub fn load_with_layout(layout: WorkspaceLayout, options: ExtensionOptions) -> Self {
-        let host_capabilities = options
-            .host_capabilities
-            .clone()
-            .unwrap_or_else(HostCapabilities::standard)
-            .with_modes(options.capabilities.modes.clone())
-            .with_skills(options.capabilities.skills.clone())
-            .with_features(options.capabilities.features.clone())
-            .with_tools(options.capabilities.tools.clone());
-        let mut loom_host = LoomExtensionHost::new(host_capabilities.clone());
-        if let Some(sink) = &options.entry_sink {
-            loom_host = loom_host.with_entry_sink(Arc::clone(sink));
-        }
-        if let Some(broker) = &options.ui_broker {
-            loom_host = loom_host.with_ui_broker(Arc::clone(broker));
-        }
-        if let Some(sink) = &options.input_sink {
-            loom_host = loom_host.with_input_sink(Arc::clone(sink));
-        }
-        if let Some(sink) = &options.model_job_sink {
-            loom_host = loom_host.with_model_job_sink(Arc::clone(sink));
-        }
-        if let Some(sink) = &options.session_control_sink {
-            loom_host = loom_host.with_session_control_sink(Arc::clone(sink));
-        }
-        if let Some(sink) = &options.bus_sink {
-            loom_host = loom_host.with_bus_sink(Arc::clone(sink));
-        }
-        if let Some(sink) = &options.cache_sink {
-            loom_host = loom_host.with_cache_sink(Arc::clone(sink));
-        }
-        if let Some(sink) = &options.ui_descriptor_sink {
-            loom_host = loom_host.with_ui_descriptor_sink(Arc::clone(sink));
-        }
-        if let Some(executor) = &options.nested_tool_executor {
-            loom_host = loom_host.with_nested_tool_executor(Arc::clone(executor));
-        }
-        loom_host =
-            loom_host.with_extension_configs(cleaned_extension_configs(&options.extension_configs));
-        let script_dirs = options
-            .script_dirs
-            .clone()
-            .unwrap_or_else(|| extension_dirs(&layout, options.workspace_trusted));
+        let host_capabilities = host_capabilities_for(&options);
+        let loom_host = build_loom_host(host_capabilities.clone(), &options);
+        let script_dirs = resolve_script_dirs(&layout, &options);
         let plan = discover(
             &script_dirs,
             &options.package_dirs,
@@ -438,7 +457,14 @@ impl ExtensionHost {
             &options.extension_configs,
         );
         let fingerprint = fingerprint(&fingerprint_files(&script_dirs, &options.package_dirs));
-        let built = build_generation(
+        let BuiltGeneration {
+            snapshot: built_snapshot,
+            actor,
+            metadata,
+            load_errors,
+            sources,
+            bus_subscriptions,
+        } = build_generation(
             &loom_host,
             layout.workspace_root(),
             layout.config_dir(),
@@ -447,32 +473,41 @@ impl ExtensionHost {
             options.scope.clone(),
             options.model_catalog.clone(),
         );
-        let snapshot = Arc::clone(&built.snapshot);
-        let set = Arc::new(ExtensionSet {
-            snapshot: built.snapshot,
-            actor: built.actor,
-            metadata: built.metadata,
-            load_errors: built.load_errors,
-            scope: options.scope.clone(),
-            sources: built.sources,
-        });
-        let initial_session_id = options
-            .session_id
-            .clone()
-            .or_else(|| options.scope.as_ref().map(|scope| scope.session_id.clone()));
-        notify_session_start(
-            &snapshot,
-            SessionStartReason::Initial,
-            initial_session_id.as_deref(),
-            options.scope.as_ref(),
-        );
-        Self {
+        let set = match loom_host.publish(built_snapshot) {
+            Ok(snapshot) => Arc::new(ExtensionSet {
+                snapshot,
+                actor,
+                metadata,
+                load_errors,
+                scope: options.scope.clone(),
+                sources,
+                bus_subscriptions,
+            }),
+            Err(error) => {
+                drop(actor);
+                let message = format!("failed to publish extension generation: {}", error.message);
+                Arc::new(ExtensionSet {
+                    snapshot: loom_host.current(),
+                    actor: None,
+                    metadata: Vec::new(),
+                    load_errors: vec![crate::ExtensionError {
+                        source: "loom".to_string(),
+                        message,
+                    }],
+                    scope: options.scope.clone(),
+                    sources: Vec::new(),
+                    bus_subscriptions: 0,
+                })
+            }
+        };
+        let host = Self {
             layout,
             script_dirs,
             callback_timeout: options.callback_timeout,
             extension_configs: options.extension_configs,
             model_catalog: options.model_catalog,
             loom_host,
+            reload_lock: Mutex::new(()),
             state: RwLock::new(HostState {
                 current: set,
                 fingerprint,
@@ -481,7 +516,47 @@ impl ExtensionHost {
                 session_id: options.session_id,
                 scope: options.scope,
             }),
-        }
+        };
+        let (session_id, scope) = host.lifecycle_scope();
+        let snapshot = host.current().snapshot();
+        notify_session_start(
+            &snapshot,
+            SessionStartReason::Initial,
+            session_id.as_deref(),
+            scope.as_ref(),
+        );
+        host
+    }
+
+    /// Builds a candidate generation for validation without publishing it,
+    /// dispatching lifecycle callbacks, or invoking real host sinks.
+    pub fn preview_with_layout(
+        layout: WorkspaceLayout,
+        mut options: ExtensionOptions,
+    ) -> Arc<ExtensionSnapshot> {
+        install_preview_sinks(&mut options);
+        let host_capabilities = host_capabilities_for(&options);
+        let loom_host = build_loom_host(host_capabilities.clone(), &options);
+        let script_dirs = resolve_script_dirs(&layout, &options);
+        let plan = discover(
+            &script_dirs,
+            &options.package_dirs,
+            &host_capabilities,
+            &options.extension_configs,
+        );
+        let BuiltGeneration {
+            snapshot, actor, ..
+        } = build_generation(
+            &loom_host,
+            layout.workspace_root(),
+            layout.config_dir(),
+            plan,
+            options.callback_timeout,
+            options.scope.clone(),
+            options.model_catalog.clone(),
+        );
+        drop(actor);
+        Arc::new(snapshot)
     }
 
     pub fn current(&self) -> Arc<ExtensionSet> {
@@ -545,34 +620,36 @@ impl ExtensionHost {
     /// Rebuilds and swaps the extension set only when script or resource files
     /// changed.
     pub fn reload_if_changed(&self) -> bool {
-        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        let package_dirs = state.package_dirs.clone();
-        let host_capabilities = state.host_capabilities.clone();
+        let _reload = self.reload_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (package_dirs, host_capabilities, current_fingerprint) = {
+            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+            (
+                state.package_dirs.clone(),
+                state.host_capabilities.clone(),
+                state.fingerprint.clone(),
+            )
+        };
+        let fingerprint = fingerprint(&fingerprint_files(&self.script_dirs, &package_dirs));
+        if current_fingerprint == fingerprint {
+            return false;
+        }
         let plan = discover(
             &self.script_dirs,
             &package_dirs,
             &host_capabilities,
             &self.extension_configs,
         );
-        let fingerprint = fingerprint(&fingerprint_files(&self.script_dirs, &package_dirs));
-        if state.fingerprint == fingerprint {
-            return false;
-        }
-        self.swap_locked(
-            &mut state,
-            plan,
-            fingerprint,
-            package_dirs,
-            host_capabilities,
-        );
+        self.swap(plan, fingerprint, package_dirs, host_capabilities);
         true
     }
 
     /// Unconditionally builds a fresh extension set and swaps it in.
     pub fn reload(&self) -> Arc<ExtensionSet> {
-        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        let package_dirs = state.package_dirs.clone();
-        let host_capabilities = state.host_capabilities.clone();
+        let _reload = self.reload_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (package_dirs, host_capabilities) = {
+            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+            (state.package_dirs.clone(), state.host_capabilities.clone())
+        };
         let plan = discover(
             &self.script_dirs,
             &package_dirs,
@@ -580,28 +657,29 @@ impl ExtensionHost {
             &self.extension_configs,
         );
         let fingerprint = fingerprint(&fingerprint_files(&self.script_dirs, &package_dirs));
-        self.swap_locked(
-            &mut state,
-            plan,
-            fingerprint,
-            package_dirs,
-            host_capabilities,
-        )
+        self.swap(plan, fingerprint, package_dirs, host_capabilities)
     }
 
     /// Rebuilds the host for a changed installed package set while preserving
     /// the documented reload lifecycle: the outgoing generation receives
-    /// `session_shutdown(reload)` while still current, the new generation is
-    /// built and published with the new package directories and host
-    /// capabilities, and finally receives `session_start(reload)`.
+    /// `session_shutdown(reload)` while it is still current, the new generation
+    /// is built and published with the new package directories and host
+    /// capabilities, `current()` swaps before the new generation receives
+    /// `session_start(reload)`, and host getters stay lock-free across
+    /// lifecycle callbacks.
     pub fn reload_with_package_dirs(
         &self,
         package_dirs: Vec<PathBuf>,
         host_capabilities: Option<HostCapabilities>,
     ) -> Arc<ExtensionSet> {
-        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        let host_capabilities =
-            host_capabilities.unwrap_or_else(|| state.host_capabilities.clone());
+        let _reload = self.reload_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let host_capabilities = host_capabilities.unwrap_or_else(|| {
+            self.state
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .host_capabilities
+                .clone()
+        });
         let plan = discover(
             &self.script_dirs,
             &package_dirs,
@@ -609,68 +687,116 @@ impl ExtensionHost {
             &self.extension_configs,
         );
         let fingerprint = fingerprint(&fingerprint_files(&self.script_dirs, &package_dirs));
-        self.swap_locked(
-            &mut state,
-            plan,
-            fingerprint,
-            package_dirs,
-            host_capabilities,
-        )
+        self.swap(plan, fingerprint, package_dirs, host_capabilities)
     }
 
-    fn swap_locked(
+    fn swap(
         &self,
-        state: &mut HostState,
         plan: Vec<LoadPlanItem>,
         fingerprint: Fingerprint,
         package_dirs: Vec<PathBuf>,
         host_capabilities: HostCapabilities,
     ) -> Arc<ExtensionSet> {
-        // Shut down the outgoing generation while it is still current so its
-        // handlers may append session entries.
-        let old_snapshot = Arc::clone(&state.current.snapshot);
+        let (old_snapshot, old_scope, old_capabilities) = {
+            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+            (
+                Arc::clone(&state.current.snapshot),
+                state.scope.clone(),
+                state.host_capabilities.clone(),
+            )
+        };
+        // Shut down the outgoing generation while it is still current and
+        // before advancing the active build generation. Host getters stay
+        // readable because no state lock is held across callbacks.
         notify_session_shutdown(
             &old_snapshot,
             SessionShutdownReason::Reload,
-            state.scope.as_ref(),
+            old_scope.as_ref(),
         );
         // Capability changes for a new package set apply only to the incoming
         // generation, after the outgoing generation finished shutting down.
         self.loom_host
             .set_host_capabilities(host_capabilities.clone());
+        let scope = self
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .scope
+            .clone();
         let built = build_generation(
             &self.loom_host,
             self.layout.workspace_root(),
             self.layout.config_dir(),
             plan,
             self.callback_timeout,
-            state.scope.clone(),
+            scope.clone(),
             self.model_catalog.clone(),
         );
-        let snapshot = Arc::clone(&built.snapshot);
-        let set = Arc::new(ExtensionSet {
-            snapshot: built.snapshot,
-            actor: built.actor,
-            metadata: built.metadata,
-            load_errors: built.load_errors,
-            scope: state.scope.clone(),
-            sources: built.sources,
-        });
-        let session_id = state
-            .session_id
-            .clone()
-            .or_else(|| state.scope.as_ref().map(|scope| scope.session_id.clone()));
-        notify_session_start(
-            &snapshot,
-            SessionStartReason::Reload,
-            session_id.as_deref(),
-            state.scope.as_ref(),
-        );
-        state.current = Arc::clone(&set);
-        state.fingerprint = fingerprint;
-        state.package_dirs = package_dirs;
-        state.host_capabilities = host_capabilities;
-        set
+        let BuiltGeneration {
+            snapshot: built_snapshot,
+            actor,
+            metadata,
+            load_errors,
+            sources,
+            bus_subscriptions,
+        } = built;
+        let published = self.loom_host.publish(built_snapshot);
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        match published {
+            Ok(snapshot) => {
+                let set = Arc::new(ExtensionSet {
+                    snapshot,
+                    actor,
+                    metadata,
+                    load_errors,
+                    scope,
+                    sources,
+                    bus_subscriptions,
+                });
+                let session_id = state
+                    .session_id
+                    .clone()
+                    .or_else(|| state.scope.as_ref().map(|scope| scope.session_id.clone()));
+                let start_scope = state.scope.clone();
+                state.current = Arc::clone(&set);
+                state.fingerprint = fingerprint;
+                state.package_dirs = package_dirs;
+                state.host_capabilities = host_capabilities;
+                drop(state);
+                // Swap is complete before start callbacks run so new
+                // session_start handlers observe the new generation.
+                notify_session_start(
+                    &set.snapshot,
+                    SessionStartReason::Reload,
+                    session_id.as_deref(),
+                    start_scope.as_ref(),
+                );
+                set
+            }
+            Err(error) => {
+                drop(actor);
+                self.loom_host.set_host_capabilities(old_capabilities);
+                let message = format!("failed to publish extension generation: {}", error.message);
+                let old = Arc::clone(&state.current);
+                let mut errors = old.load_errors.clone();
+                errors.push(crate::ExtensionError {
+                    source: "loom".to_string(),
+                    message,
+                });
+                let fallback = Arc::new(ExtensionSet {
+                    snapshot: Arc::clone(&old.snapshot),
+                    actor: old.actor.clone(),
+                    metadata: old.metadata.clone(),
+                    load_errors: errors,
+                    scope: old.scope.clone(),
+                    sources: old.sources.clone(),
+                    bus_subscriptions: old.bus_subscriptions,
+                });
+                state.current = Arc::clone(&fallback);
+                drop(state);
+                fallback
+            }
+        }
     }
 }
 

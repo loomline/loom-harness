@@ -24,11 +24,12 @@ use crate::tool::LuaTool;
 use crate::{ExtensionError, ExtensionInfo};
 
 pub(crate) struct BuiltGeneration {
-    pub(crate) snapshot: Arc<ExtensionSnapshot>,
+    pub(crate) snapshot: ExtensionSnapshot,
     pub(crate) actor: Option<ActorHandle>,
     pub(crate) metadata: Vec<ExtensionInfo>,
     pub(crate) load_errors: Vec<ExtensionError>,
     pub(crate) sources: Vec<ScopedExtensionSource>,
+    pub(crate) bus_subscriptions: usize,
 }
 
 /// Derives stable metadata for a load error detected before a script could be
@@ -79,6 +80,7 @@ pub(crate) fn build_generation(
     let mut load_errors = Vec::new();
     let mut metadata = Vec::new();
     let mut sources: Vec<ScopedExtensionSource> = Vec::new();
+    let mut bus_subscriptions = 0usize;
     let actor = match spawn_actor(
         generation,
         workspace.to_path_buf(),
@@ -385,11 +387,12 @@ pub(crate) fn build_generation(
                                 topic: topic.clone(),
                                 callback_key,
                             });
-                            if let Err(error) = api.subscribe_bus(topic, handler) {
-                                registration_errors.push(ExtensionError {
+                            match api.subscribe_bus(topic, handler) {
+                                Ok(_) => bus_subscriptions += 1,
+                                Err(error) => registration_errors.push(ExtensionError {
                                     source: source.clone(),
                                     message: error.message,
-                                });
+                                }),
                             }
                         }
                     }
@@ -441,21 +444,16 @@ pub(crate) fn build_generation(
         }
     }
 
-    let snapshot = match builder.publish() {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            load_errors.push(ExtensionError {
-                source: "loom".to_string(),
-                message: format!("failed to publish extension generation: {}", error.message),
-            });
-            loom_host.current()
-        }
-    };
+    // Publication belongs to the host so preview and live generation builds
+    // share one side-effect-free construction path. The caller owns the
+    // finished snapshot and either publishes it or drops it with the actor.
+    let snapshot = builder.finish();
     BuiltGeneration {
         snapshot,
         actor,
         metadata,
         load_errors,
         sources,
+        bus_subscriptions,
     }
 }

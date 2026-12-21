@@ -349,3 +349,30 @@ loom.register_tool{
     assert!(output.starts_with("false:"), "{output}");
     assert!(output.contains("no bus sink"), "{output}");
 }
+
+#[tokio::test]
+async fn bus_only_extension_set_is_not_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    write_script(
+        dir.path(),
+        "listener.lua",
+        r#"loom.bus.subscribe("demo/topic", function() end)"#,
+    );
+    let host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(dir.path(), ".loom"),
+        ExtensionOptions::default().with_workspace_trusted(true),
+    );
+    let set = host.current();
+    assert!(set.load_errors().is_empty(), "{:?}", set.load_errors());
+    assert!(
+        !set.is_empty(),
+        "a bus-subscription-only extension set must not report empty"
+    );
+
+    let empty_dir = tempfile::tempdir().unwrap();
+    let empty_host = ExtensionHost::load_with_layout(
+        WorkspaceLayout::new(empty_dir.path(), ".loom"),
+        ExtensionOptions::default().with_workspace_trusted(true),
+    );
+    assert!(empty_host.current().is_empty());
+}

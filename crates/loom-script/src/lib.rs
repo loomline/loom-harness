@@ -84,12 +84,18 @@
 //! grants, and script execution/registration — before publishing it. Reload
 //! first dispatches `session_shutdown(reload)` on the old generation while it is
 //! still current, then builds and publishes the new generation (load-time
-//! registrations and `append_entry` target the new active generation), then
-//! dispatches `session_start(reload)` on the new generation. Initial load
-//! dispatches `session_start(initial)` after publishing. Callers holding an
-//! older [`ExtensionSet`], tool, or hook keep running against that generation's
-//! actor until unreferenced; host-mutating calls and registrations from a stale
-//! generation fail with `stale extension generation`.
+//! registrations and `append_entry` target the new active generation), swaps
+//! `current()` to the new set, and only then dispatches
+//! `session_start(reload)` on the new generation without holding the host state
+//! lock across lifecycle callbacks. Initial load dispatches
+//! `session_start(initial)` after publishing. Manifest `runtime` other than
+//! `lua` is rejected before its entry is read or executed. Preview builds the
+//! same load path against side-effect-free sinks without publishing or
+//! dispatching lifecycle events, so candidate definitions can be validated
+//! before a live swap. Callers holding an older [`ExtensionSet`], tool, or hook
+//! keep running against that generation's actor until unreferenced;
+//! host-mutating calls and registrations from a stale generation fail with
+//! `stale extension generation`.
 //!
 //! # Tool context and results
 //!
@@ -145,9 +151,9 @@
 //! `loom.register_middleware{ name?, model_call, tool_call, compaction,
 //! system_prompt }` registers interception-transform middleware backed by Lua
 //! callbacks; callbacks receive typed tables and return `nil` to pass through or
-//! a replacement table. Errors fail closed (model calls yield an error event,
-//! tool calls and compaction return errors, system-prompt callbacks record the
-//! error and preserve the prompt since the core method has no error channel).
+//! a replacement table. Errors fail closed: model calls yield a single error
+//! event without calling `next`, tool calls return an error result, and
+//! compaction and system-prompt callbacks return an error.
 //! Full onion `next` wrapping is not provided.
 //!
 //! Command `execute(args, ctx)` receives the raw argument string and a context
@@ -233,6 +239,7 @@ mod lua_api;
 mod manifest;
 mod middleware;
 mod nested_tool;
+mod preview;
 mod provider;
 mod reentrant;
 mod registrations;

@@ -500,7 +500,28 @@ fn invoke_reentrant(
     args: Vec<Value>,
     callback_key: &str,
 ) -> Result<LuaReply, String> {
-    let func = callback(lua, callback_key).map_err(|e| e.to_string())?;
+    let (deadline, callback_timeout) = {
+        let state = state.borrow();
+        (Rc::clone(&state.deadline), state.callback_timeout)
+    };
+    let previous_deadline = deadline.get();
+    match previous_deadline {
+        Some(at) if Instant::now() >= at => {
+            return Err(format!(
+                "extension callback timed out after {} ms",
+                callback_timeout.as_millis()
+            ));
+        }
+        Some(_) => {}
+        None => deadline.set(Some(Instant::now() + callback_timeout)),
+    }
+    let func = match callback(lua, callback_key) {
+        Ok(func) => func,
+        Err(error) => {
+            deadline.set(previous_deadline);
+            return Err(error.to_string());
+        }
+    };
     let previous = {
         let mut state = state.borrow_mut();
         state.active_context.replace(context.clone())
@@ -510,6 +531,7 @@ fn invoke_reentrant(
         .map_err(|e| e.to_string())
         .and_then(reply_from_value);
     state.borrow_mut().active_context = previous;
+    deadline.set(previous_deadline);
     result
 }
 
@@ -789,15 +811,17 @@ pub(crate) fn spawn_actor(
             let local = tokio::task::LocalSet::new();
             local.block_on(&runtime, async move {
                 let lua = Lua::new();
+                let deadline: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
                 let state = Rc::new(RefCell::new(SetupState::new(
                     thread_reentrant,
                     model_catalog,
+                    Rc::clone(&deadline),
+                    callback_timeout,
                 )));
                 if let Err(error) = setup_lua(&lua, &state) {
                     let _ = init_tx.send(Err(error.to_string()));
                     return;
                 }
-                let deadline: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
                 let hook_deadline = Rc::clone(&deadline);
                 let timeout_ms = callback_timeout.as_millis();
                 lua.set_hook(

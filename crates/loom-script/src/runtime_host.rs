@@ -75,19 +75,11 @@ impl ExtensionHostFactory for LoomScriptHostFactory {
     }
 
     fn preview(&self, request: &ExtensionHostRequest) -> Result<Arc<ExtensionSnapshot>, LoomError> {
-        let mut options = Self::options(request);
-        // Validation builds a throwaway generation without sink side effects.
-        options.entry_sink = None;
-        options.ui_broker = None;
-        options.input_sink = None;
-        options.model_job_sink = None;
-        options.session_control_sink = None;
-        options.nested_tool_executor = None;
-        options.ui_descriptor_sink = None;
-        options.bus_sink = None;
-        options.cache_sink = None;
-        let host = ExtensionHost::load_with_layout(request.layout.clone(), options);
-        Ok(host.current().snapshot())
+        let options = Self::options(request);
+        Ok(ExtensionHost::preview_with_layout(
+            request.layout.clone(),
+            options,
+        ))
     }
 }
 

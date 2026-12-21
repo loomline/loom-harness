@@ -53,6 +53,7 @@ pub struct ExtensionSet {
     pub(crate) load_errors: Vec<ExtensionError>,
     pub(crate) scope: Option<ExecutionScope>,
     pub(crate) sources: Vec<ScopedExtensionSource>,
+    pub(crate) bus_subscriptions: usize,
 }
 
 impl ExtensionSet {
@@ -193,6 +194,7 @@ impl ExtensionSet {
             && self.snapshot.extension_values().is_empty()
             && self.snapshot.settled_handlers().is_empty()
             && self.snapshot.session_mutation_handlers().is_empty()
+            && self.bus_subscriptions == 0
             && !self.has_event_handlers()
     }
 }

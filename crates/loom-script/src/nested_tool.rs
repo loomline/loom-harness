@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use loom_core::{ErrorKind, LoomError, ToolResult};
 use loom_ext::{ExtensionContext, NestedToolOptions};
@@ -144,7 +144,23 @@ pub(crate) fn attach_execute_tool(
             if let Err(error) = spawned {
                 return Err(lua_error(format!("failed to spawn helper thread: {error}")));
             }
+            let (deadline, callback_timeout) = {
+                let state = state.borrow();
+                (Rc::clone(&state.deadline), state.callback_timeout)
+            };
+            let timeout_error = || {
+                LoomError::new(
+                    ErrorKind::Timeout,
+                    format!(
+                        "extension callback timed out after {} ms",
+                        callback_timeout.as_millis()
+                    ),
+                )
+            };
+            let mut reentrant_open = true;
             let outcome = loop {
+                // A completed nested tool wins even if the callback deadline
+                // just elapsed so its real result is reported.
                 match result_rx.try_recv() {
                     Ok(outcome) => break outcome,
                     Err(TryRecvError::Disconnected) => {
@@ -155,47 +171,66 @@ pub(crate) fn attach_execute_tool(
                     }
                     Err(TryRecvError::Empty) => {}
                 }
-                match reentrant_rx.try_recv() {
-                    Ok(request) => {
-                        handle_reentrant_request(
-                            lua,
-                            &state,
-                            &workspace,
-                            config_dir.as_deref(),
-                            request,
-                        );
-                        continue;
-                    }
-                    Err(TryRecvError::Empty) => {}
-                    Err(TryRecvError::Disconnected) => {
-                        break match result_rx.recv() {
-                            Ok(outcome) => outcome,
-                            Err(_) => Err(LoomError::new(
-                                ErrorKind::Internal,
-                                "nested tool bridge stopped before replying",
-                            )),
-                        };
+                if deadline.get().is_some_and(|at| Instant::now() >= at) {
+                    break Err(timeout_error());
+                }
+                if reentrant_open {
+                    match reentrant_rx.try_recv() {
+                        Ok(request) => {
+                            handle_reentrant_request(
+                                lua,
+                                &state,
+                                &workspace,
+                                config_dir.as_deref(),
+                                request,
+                            );
+                            continue;
+                        }
+                        Err(TryRecvError::Empty) => {}
+                        Err(TryRecvError::Disconnected) => {
+                            reentrant_open = false;
+                        }
                     }
                 }
-                match reentrant_rx.recv_timeout(Duration::from_millis(2)) {
-                    Ok(request) => {
-                        handle_reentrant_request(
-                            lua,
-                            &state,
-                            &workspace,
-                            config_dir.as_deref(),
-                            request,
-                        );
+                // Poll in short slices instead of waiting forever so an outer
+                // callback deadline bounds a stuck nested tool and lets the
+                // actor drain queued reload/shutdown commands.
+                let wait = match deadline.get() {
+                    Some(at) => {
+                        let now = Instant::now();
+                        if now >= at {
+                            break Err(timeout_error());
+                        }
+                        (at - now).min(Duration::from_millis(2))
                     }
-                    Err(RecvTimeoutError::Timeout) => {}
-                    Err(RecvTimeoutError::Disconnected) => {
-                        break match result_rx.recv() {
-                            Ok(outcome) => outcome,
-                            Err(_) => Err(LoomError::new(
+                    None => Duration::from_millis(2),
+                };
+                if reentrant_open {
+                    match reentrant_rx.recv_timeout(wait) {
+                        Ok(request) => {
+                            handle_reentrant_request(
+                                lua,
+                                &state,
+                                &workspace,
+                                config_dir.as_deref(),
+                                request,
+                            );
+                        }
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => {
+                            reentrant_open = false;
+                        }
+                    }
+                } else {
+                    match result_rx.recv_timeout(wait) {
+                        Ok(outcome) => break outcome,
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => {
+                            break Err(LoomError::new(
                                 ErrorKind::Internal,
                                 "nested tool bridge stopped before replying",
-                            )),
-                        };
+                            ));
+                        }
                     }
                 }
             };

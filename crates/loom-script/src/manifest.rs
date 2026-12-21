@@ -321,6 +321,16 @@ fn load_package(
         host_capabilities,
     )
     .map_err(|e| manifest_error(&manifest_path, e.message))?;
+    // The Lua loader must never parse or execute an entry for another runtime.
+    match manifest.runtime.as_deref() {
+        None | Some("lua") => {}
+        Some(runtime) => {
+            return Err(manifest_error(
+                &manifest_path,
+                format!("unsupported package runtime `{runtime}`: only `lua` is supported"),
+            ));
+        }
+    }
 
     let entry_path = resolve_entry_path(package_dir, &manifest.entry)
         .map_err(|message| manifest_error(&manifest_path, message))?;
