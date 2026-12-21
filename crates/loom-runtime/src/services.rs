@@ -16,6 +16,7 @@ use loom_core::{AgentEvent, CancellationToken, HookRegistry, ModelProvider};
 use loom_ext::ExtensionHostFactory;
 use loom_layout::WorkspaceLayout;
 use loom_mcp::OAuthTokenStore;
+use loom_packages::PackageValidator;
 use loom_providers::{ApiKeyStore, EnvApiKeyStore, ModelCatalog, RequestHeaderHook};
 use loom_resources::{DefaultResourceLoader, ResourceLoader, ResourceSet};
 use loom_session::{FileSessionStore, SessionStore, Summarizer};
@@ -86,6 +87,9 @@ pub struct SessionOptions {
     pub event_sink: Option<Arc<dyn SessionEventSink>>,
     /// Injected extension host factory; `None` disables extensions.
     pub extension_host: Option<Arc<dyn ExtensionHostFactory>>,
+    /// Optional static validator for package entry scripts; hosts that
+    /// understand a script runtime inject it (for example the Lua validator).
+    pub package_validator: Option<Arc<dyn PackageValidator>>,
 }
 
 impl SessionOptions {
@@ -161,6 +165,12 @@ impl SessionOptions {
         self.extension_host = None;
         self
     }
+
+    /// Inject the package entry validator used by package discovery.
+    pub fn with_package_validator(mut self, validator: Arc<dyn PackageValidator>) -> Self {
+        self.package_validator = Some(validator);
+        self
+    }
 }
 
 /// Resolve the API key store from options, defaulting to the provider crate's
@@ -192,6 +202,7 @@ pub struct SessionServices {
     resource_loader: Arc<dyn ResourceLoader>,
     event_sink: Option<Arc<dyn SessionEventSink>>,
     extension_host_factory: Option<Arc<dyn ExtensionHostFactory>>,
+    package_validator: Option<Arc<dyn PackageValidator>>,
 }
 
 impl SessionServices {
@@ -234,6 +245,7 @@ impl SessionServices {
                 .unwrap_or_else(|| Arc::new(DefaultResourceLoader::new())),
             event_sink: options.event_sink,
             extension_host_factory: options.extension_host,
+            package_validator: options.package_validator,
         }
     }
 
@@ -241,6 +253,11 @@ impl SessionServices {
     /// disabled.
     pub fn extension_host_factory(&self) -> Option<Arc<dyn ExtensionHostFactory>> {
         self.extension_host_factory.clone()
+    }
+
+    /// Resolved package entry validator, when the host injected one.
+    pub fn package_validator(&self) -> Option<Arc<dyn PackageValidator>> {
+        self.package_validator.clone()
     }
 
     pub fn paths(&self) -> &SessionPaths {

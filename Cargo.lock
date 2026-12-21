@@ -1641,6 +1641,7 @@ dependencies = [
  "loom-core",
  "loom-ext",
  "loom-layout",
+ "loom-subagent",
  "reqwest",
  "ring",
  "semver",

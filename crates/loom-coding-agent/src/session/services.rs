@@ -223,6 +223,7 @@ impl SessionServices {
             resource_loader,
             event_sink,
             extension_host: extension_host_factory,
+            package_validator: crate::packages::package_validator(),
         };
         let inner = RuntimeSessionServices::new(paths, runtime_options);
         Self {

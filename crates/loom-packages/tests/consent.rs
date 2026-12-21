@@ -269,7 +269,7 @@ async fn lockfile_capabilities_are_not_trusted_as_consent_baseline() {
 }
 
 #[tokio::test]
-async fn missing_installed_directory_requires_consent_for_all_capabilities() {
+async fn missing_installed_directory_fails_update_before_mutation() {
     let temp = TempDir::new().unwrap();
     let source = temp.path().join("source/demo");
     write_package(&source, "demo", "1.0.0", &["tool:register"]);
@@ -282,6 +282,8 @@ async fn missing_installed_directory_requires_consent_for_all_capabilities() {
         )
         .await
         .unwrap();
+    let lock_path = temp.path().join("config/packages.lock");
+    let old_lock = fs::read_to_string(&lock_path).unwrap();
     fs::remove_dir_all(package_dir(&temp, "demo", "1.0.0")).unwrap();
     write_package(&source, "demo", "1.1.0", &["tool:register"]);
 
@@ -289,12 +291,10 @@ async fn missing_installed_directory_requires_consent_for_all_capabilities() {
         .update(PackageScope::User, Some("demo"), &Consent::new())
         .await
         .unwrap_err();
-    match error {
-        PackageError::ConsentRequired { added } => {
-            assert_eq!(added, vec!["tool:register".to_string()]);
-        }
-        other => panic!("expected ConsentRequired, got {other:?}"),
-    }
+    assert_eq!(error.kind(), loom_core::ErrorKind::Config);
+    assert!(error.to_string().contains("does not exist"), "{error}");
+    assert!(!package_dir(&temp, "demo", "1.1.0").exists());
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), old_lock);
 }
 
 #[tokio::test]

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{PackageResult, invalid_request, io_error, permission_error};
 use crate::fsutil::remove_path_best_effort;
-use crate::lockfile::{LockedPackage, Lockfile};
+use crate::lockfile::LockedPackage;
 use crate::manager::{PackageManager, installed_consent_baseline, with_scope_lock};
 use crate::package::validate_package;
 use crate::policy::{Consent, check_consent, granted_capabilities};
@@ -90,7 +90,7 @@ impl PackageManager {
         let root = self.root_path(scope).to_path_buf();
         let lockfile_path = self.lockfile_path(scope).to_path_buf();
         with_scope_lock(&lockfile_path, || {
-            let mut lockfile = Lockfile::load(&lockfile_path)?;
+            let lockfile = self.load_verified_lockfile(scope)?;
             let existing = lockfile.get(&entry.name).cloned();
             let baseline = installed_consent_baseline(
                 &root,
@@ -103,8 +103,7 @@ impl PackageManager {
             let mut projected = lockfile.clone();
             projected.upsert(entry.clone());
             self.validate_dependencies_across_scopes(scope, &projected)?;
-            lockfile.upsert(entry.clone());
-            lockfile.save(&lockfile_path)?;
+            projected.save(&lockfile_path)?;
             if let Some(old) = &existing
                 && !old.linked
             {
@@ -120,15 +119,19 @@ impl PackageManager {
         self.ensure_scope(scope)?;
         let lockfile_path = self.lockfile_path(scope).to_path_buf();
         with_scope_lock(&lockfile_path, || {
-            let mut lockfile = Lockfile::load(&lockfile_path)?;
+            let lockfile = self.load_verified_lockfile(scope)?;
             let Some(entry) = lockfile.get(name) else {
                 return Ok(false);
             };
             if !entry.linked {
                 return Ok(false);
             }
-            lockfile.remove(name);
-            lockfile.save(&lockfile_path)?;
+            let mut projected = lockfile.clone();
+            projected.remove(name);
+            // Reject unlinking that leaves other packages with a missing
+            // dependency before saving the lockfile.
+            self.validate_dependencies_across_scopes(scope, &projected)?;
+            projected.save(&lockfile_path)?;
             Ok(true)
         })
     }

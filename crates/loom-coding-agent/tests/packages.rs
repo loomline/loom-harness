@@ -7,7 +7,7 @@ use loom_coding_agent::prompt::build_system_prompt;
 use loom_coding_agent::session::CodingSession;
 use loom_packages::{
     Consent, InstallOptions, LinkOptions, LockedPackage, Lockfile, PackageConfig, PackageManager,
-    PackageScope,
+    PackageScope, package_tree_digest,
 };
 use loom_protocol::results::CommandKind;
 use loom_resources::ResourceSource;
@@ -83,6 +83,31 @@ fn project_manager(workspace: &Path) -> PackageManager {
         .unwrap()
         .with_project_trusted(true);
     PackageManager::new(config)
+}
+
+fn lock_project_package(workspace: &Path, dir: &Path, name: &str, version: &str) {
+    let root = workspace.join(".loom/packages");
+    let relative = dir
+        .strip_prefix(&root)
+        .expect("package dir must live under .loom/packages");
+    let digest = package_tree_digest(dir).unwrap();
+    let lock_path = workspace.join(".loom/packages.lock");
+    let mut lockfile = Lockfile::load(&lock_path).unwrap();
+    lockfile.upsert(LockedPackage {
+        name: name.to_string(),
+        version: version.to_string(),
+        source: format!("local:{}", dir.display()),
+        resolved: Default::default(),
+        capabilities: Vec::new(),
+        installed_path: Some(relative.to_string_lossy().replace('\\', "/")),
+        digest: Some(digest),
+        dependencies: Vec::new(),
+        linked: false,
+        local_path: None,
+        provenance: None,
+        previous: None,
+    });
+    lockfile.save(&lock_path).unwrap();
 }
 
 async fn install_project(workspace: &Path, source: &Path) {
@@ -271,27 +296,25 @@ loom.register_tool{
     );
     assert!(!session.reload_extensions(), "reload is idempotent");
 
-    let installed = workspace.join(".loom/packages/reload-pkg/1.0.0");
     write_file(
-        &installed.join("prompts/reload-prompt.md"),
+        &source.join("prompts/reload-prompt.md"),
         "---\ndescription: Reload prompt\n---\nPrompt v2 $1.\n",
     );
+    write_file(
+        &source.join("skills/reload-skill.md"),
+        "---\nname: reload-skill\ndescription: Reload skill\n---\nSkill v2.\n",
+    );
+    install_project(&workspace, &source).await;
     assert!(session.reload_extensions());
     assert_eq!(
         session.run_command("reload-prompt", "now").await.unwrap(),
         "Prompt v2 now."
     );
-    assert!(!session.reload_extensions());
-
-    write_file(
-        &installed.join("skills/reload-skill.md"),
-        "---\nname: reload-skill\ndescription: Reload skill\n---\nSkill v2.\n",
-    );
-    assert!(session.reload_extensions());
     assert_eq!(
         session.resources().skill("reload-skill").unwrap().body,
         "Skill v2."
     );
+    assert!(!session.reload_extensions());
 
     let removed = project_manager(&workspace)
         .remove(PackageScope::Project, "reload-pkg")
@@ -329,35 +352,44 @@ fn invalid_bundled_resources_and_escapes_are_reported_without_crashing() {
     let dir = tempdir().unwrap();
     let workspace = dir.path().join("ws");
     fs::create_dir_all(&workspace).unwrap();
+    let root = workspace.join(".loom/packages");
 
-    // A valid manifest with one good and several broken bundled paths.
-    let bad = workspace.join(".loom/packages/bad-pkg/1.0.0");
+    let bad_resource = root.join("bad-resource/1.0.0");
     write_file(
-        &bad.join("manifest.toml"),
-        "name = \"bad-pkg\"\nversion = \"1.0.0\"\nskills = [\"skills/ok.md\", \"skills/link.md\", \"skills/missing.md\"]\nprompts = [\"prompts/not-markdown.txt\"]\n",
+        &bad_resource.join("manifest.toml"),
+        "name = \"bad-resource\"\nversion = \"1.0.0\"\nskills = [\"skills/ok.md\", \"skills/missing.md\"]\n",
     );
-    write_file(&bad.join("main.lua"), "");
+    write_file(&bad_resource.join("main.lua"), "");
     write_file(
-        &bad.join("skills/ok.md"),
+        &bad_resource.join("skills/ok.md"),
         "---\nname: ok-skill\ndescription: Ok\n---\nOk body.\n",
     );
-    let outside = dir.path().join("outside.md");
+    lock_project_package(&workspace, &bad_resource, "bad-resource", "1.0.0");
+
+    let bad_prompt = root.join("bad-prompt/1.0.0");
     write_file(
-        &outside,
-        "---\nname: escaped-skill\ndescription: Escaped\n---\nEscaped body.\n",
+        &bad_prompt.join("manifest.toml"),
+        "name = \"bad-prompt\"\nversion = \"1.0.0\"\nprompts = [\"prompts/not-markdown.txt\"]\n",
     );
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&outside, bad.join("skills/link.md")).unwrap();
-    write_file(&bad.join("prompts/not-markdown.txt"), "plain text");
+    write_file(&bad_prompt.join("main.lua"), "");
+    write_file(&bad_prompt.join("prompts/not-markdown.txt"), "plain text");
+    lock_project_package(&workspace, &bad_prompt, "bad-prompt", "1.0.0");
 
     // A manifest with a lexical traversal path is rejected by manifest parsing
     // and skipped during discovery.
-    let traversal = workspace.join(".loom/packages/escape-pkg/1.0.0");
+    let traversal = root.join("escape-pkg/1.0.0");
     write_file(
         &traversal.join("manifest.toml"),
         "name = \"escape-pkg\"\nversion = \"1.0.0\"\nskills = [\"../outside.md\"]\n",
     );
     write_file(&traversal.join("main.lua"), "");
+    lock_project_package(&workspace, &traversal, "escape-pkg", "1.0.0");
+
+    let outside = dir.path().join("outside.md");
+    write_file(
+        &outside,
+        "---\nname: escaped-skill\ndescription: Escaped\n---\nEscaped body.\n",
+    );
 
     #[cfg(unix)]
     {
@@ -372,9 +404,9 @@ fn invalid_bundled_resources_and_escapes_are_reported_without_crashing() {
             &real.join("s.md"),
             "---\nname: linked-skill\ndescription: Linked\n---\nLinked body.\n",
         );
-        symlink(&real, workspace.join(".loom/packages/linked-pkg")).unwrap();
+        symlink(&real, root.join("linked-pkg")).unwrap();
 
-        let manifest_link = workspace.join(".loom/packages/linked-manifest/1.0.0");
+        let manifest_link = root.join("linked-manifest/1.0.0");
         write_file(&manifest_link.join("main.lua"), "");
         symlink(
             real.join("manifest.toml"),
@@ -385,28 +417,23 @@ fn invalid_bundled_resources_and_escapes_are_reported_without_crashing() {
 
     let (mut session, _provider) = session_with(&workspace, test_config(true));
     let resources = session.resources().clone();
-    assert!(resources.skill("ok-skill").is_some());
+    assert!(
+        resources.skill("ok-skill").is_none(),
+        "a package with a broken declared resource is rejected whole"
+    );
     assert!(resources.skill("escaped-skill").is_none());
     assert!(resources.skill("linked-skill").is_none());
-    assert!(resources.skill("ok-skill").is_some());
 
     let errors = session.take_extension_errors();
     let joined = errors.join("\n");
-    assert!(
-        errors.iter().any(|error| error.contains("missing.md")),
-        "{joined}"
-    );
-    assert!(
-        errors
-            .iter()
-            .any(|error| error.contains("bundled prompt must be a markdown file")),
-        "{joined}"
-    );
+    assert!(joined.contains("missing.md"), "{joined}");
+    assert!(joined.contains("not-markdown.txt"), "{joined}");
+    assert!(joined.contains("invalid package manifest"), "{joined}");
+    assert!(joined.contains("unlocked"), "{joined}");
     #[cfg(unix)]
     assert!(
-        errors
-            .iter()
-            .any(|error| error.contains("symbolic links are not allowed")),
+        joined.contains("unlocked package path is not a plain directory")
+            || joined.contains("unlocked package version path is not a plain directory"),
         "{joined}"
     );
     assert!(
@@ -456,6 +483,7 @@ fn invalid_installed_packages_do_not_contribute_resources_or_capabilities() {
         &bad_api.join("s.md"),
         "---\nname: bad-api-skill\ndescription: Bad API\n---\nBody.\n",
     );
+    lock_project_package(&workspace, &bad_api, "bad-api", "1.0.0");
 
     let bad_requirement = root.join("bad-req/1.0.0");
     write_file(
@@ -467,6 +495,7 @@ fn invalid_installed_packages_do_not_contribute_resources_or_capabilities() {
         &bad_requirement.join("s.md"),
         "---\nname: bad-requirement-skill\ndescription: Bad requirement\n---\nBody.\n",
     );
+    lock_project_package(&workspace, &bad_requirement, "bad-req", "1.0.0");
 
     let bad_entry = root.join("bad-entry/1.0.0");
     write_file(
@@ -477,6 +506,7 @@ fn invalid_installed_packages_do_not_contribute_resources_or_capabilities() {
         &bad_entry.join("s.md"),
         "---\nname: bad-entry-skill\ndescription: Missing entry\n---\nBody.\n",
     );
+    lock_project_package(&workspace, &bad_entry, "bad-entry", "1.0.0");
 
     let bad_sha = root.join("bad-sha/1.0.0");
     write_file(
@@ -491,6 +521,7 @@ fn invalid_installed_packages_do_not_contribute_resources_or_capabilities() {
         &bad_sha.join("s.md"),
         "---\nname: bad-sha-skill\ndescription: Bad sha\n---\nBody.\n",
     );
+    lock_project_package(&workspace, &bad_sha, "bad-sha", "1.0.0");
 
     // Invalid packages must not make their bundled skills available as host
     // capabilities to other packages either.
@@ -504,6 +535,7 @@ fn invalid_installed_packages_do_not_contribute_resources_or_capabilities() {
         &uses_shadow.join("s.md"),
         "---\nname: uses-shadow-skill\ndescription: Uses shadow\n---\nBody.\n",
     );
+    lock_project_package(&workspace, &uses_shadow, "uses-shadow", "1.0.0");
 
     let good = root.join("good/1.0.0");
     write_file(
@@ -523,6 +555,7 @@ loom.register_tool{
         &good.join("s.md"),
         "---\nname: good-pkg-skill\ndescription: Good package\n---\nGood body.\n",
     );
+    lock_project_package(&workspace, &good, "good", "1.0.0");
 
     let (mut session, _provider) = session_with(&workspace, test_config(true));
     let resources = session.resources().clone();
@@ -551,7 +584,7 @@ loom.register_tool{
         joined.contains("missing requirement: skill:bad-api-skill"),
         "{joined}"
     );
-    assert!(joined.contains("missing entry script"), "{joined}");
+    assert!(joined.contains("missing.lua"), "{joined}");
     assert!(joined.contains("sha256 mismatch"), "{joined}");
     #[cfg(feature = "scripting")]
     {
@@ -560,20 +593,19 @@ loom.register_tool{
     }
 }
 
-#[test]
-fn installed_package_discovery_selects_one_active_version() {
+#[tokio::test]
+async fn installed_package_discovery_selects_one_active_version() {
     let dir = tempdir().unwrap();
     let workspace = dir.path().join("ws");
     fs::create_dir_all(&workspace).unwrap();
-    let root = workspace.join(".loom/packages");
-
-    let old = root.join("versioned/0.2.0");
-    write_file(
-        &old.join("manifest.toml"),
-        "name = \"versioned\"\nversion = \"0.2.0\"\nrequires = [\"tool:register\"]\nskills = [\"s.md\"]\n",
-    );
-    write_file(
-        &old.join("main.lua"),
+    let source = dir.path().join("source/versioned");
+    write_package_source(
+        &source,
+        "versioned",
+        "0.2.0",
+        &["tool:register"],
+        &["s.md"],
+        &[],
         r#"
 loom.register_tool{
   name = "versioned_tool",
@@ -586,17 +618,18 @@ loom.register_tool{
 "#,
     );
     write_file(
-        &old.join("s.md"),
+        &source.join("s.md"),
         "---\nname: versioned-skill\ndescription: Old\n---\nOld body.\n",
     );
+    install_project(&workspace, &source).await;
 
-    let new = root.join("versioned/0.10.0");
-    write_file(
-        &new.join("manifest.toml"),
-        "name = \"versioned\"\nversion = \"0.10.0\"\nrequires = [\"tool:register\"]\nskills = [\"s.md\"]\n",
-    );
-    write_file(
-        &new.join("main.lua"),
+    write_package_source(
+        &source,
+        "versioned",
+        "0.10.0",
+        &["tool:register"],
+        &["s.md"],
+        &[],
         r#"
 loom.register_tool{
   name = "versioned_tool",
@@ -605,16 +638,31 @@ loom.register_tool{
 "#,
     );
     write_file(
-        &new.join("s.md"),
+        &source.join("s.md"),
         "---\nname: versioned-skill\ndescription: New\n---\nNew body.\n",
     );
+    project_manager(&workspace)
+        .update(PackageScope::Project, Some("versioned"), &Consent::new())
+        .await
+        .unwrap();
+    assert!(
+        workspace
+            .join(".loom/packages/versioned/0.2.0/manifest.toml")
+            .is_file(),
+        "previous generation is retained on disk"
+    );
 
-    let (session, _provider) = session_with(&workspace, test_config(true));
+    let (mut session, _provider) = session_with(&workspace, test_config(true));
     let skill = session
         .resources()
         .skill("versioned-skill")
         .expect("active version skill");
     assert_eq!(skill.body, "New body.");
+    let errors = session.take_extension_errors();
+    assert!(
+        errors.is_empty(),
+        "retained previous generation must not be reported unlocked: {errors:?}"
+    );
     #[cfg(feature = "scripting")]
     {
         let names = tool_names(&session);
@@ -623,56 +671,45 @@ loom.register_tool{
     }
 }
 
-#[test]
-fn lockfile_pins_active_installed_package_version() {
+#[tokio::test]
+async fn lockfile_pins_active_installed_package_version() {
     let dir = tempdir().unwrap();
     let workspace = dir.path().join("ws");
     fs::create_dir_all(&workspace).unwrap();
-    let root = workspace.join(".loom/packages");
+    let source = dir.path().join("source/locked");
+    write_package_source(
+        &source,
+        "locked",
+        "1.0.0",
+        &["tool:register"],
+        &["s.md"],
+        &[],
+        "loom.register_tool{ name = \"locked_tool\", execute = function(args, ctx) return \"1.0.0\" end }\n",
+    );
+    write_file(
+        &source.join("s.md"),
+        "---\nname: locked-skill\ndescription: Locked\n---\nLocked body.\n",
+    );
+    install_project(&workspace, &source).await;
 
-    for (version, description, body, tool) in [
-        ("1.0.0", "Locked", "Locked body.", "locked_tool"),
-        ("2.0.0", "Latest", "Latest body.", "latest_only_tool"),
-    ] {
-        let pkg = root.join(format!("locked/{version}"));
-        write_file(
-            &pkg.join("manifest.toml"),
-            &format!(
-                "name = \"locked\"\nversion = \"{version}\"\nrequires = [\"tool:register\"]\nskills = [\"s.md\"]\n"
-            ),
-        );
-        write_file(
-            &pkg.join("main.lua"),
-            &format!(
-                "loom.register_tool{{ name = \"{tool}\", execute = function(args, ctx) return \"{version}\" end }}\n"
-            ),
-        );
-        write_file(
-            &pkg.join("s.md"),
-            &format!("---\nname: locked-skill\ndescription: {description}\n---\n{body}\n"),
-        );
-    }
+    // A newer version directory that is not in the lockfile is unlocked and
+    // cannot win over the pinned installed version.
+    let newer = workspace.join(".loom/packages/locked/2.0.0");
+    write_package_source(
+        &newer,
+        "locked",
+        "2.0.0",
+        &["tool:register"],
+        &["s.md"],
+        &[],
+        "loom.register_tool{ name = \"latest_only_tool\", execute = function(args, ctx) return \"2.0.0\" end }\n",
+    );
+    write_file(
+        &newer.join("s.md"),
+        "---\nname: locked-skill\ndescription: Latest\n---\nLatest body.\n",
+    );
 
-    let mut lockfile = Lockfile::new();
-    lockfile.upsert(LockedPackage {
-        name: "locked".to_string(),
-        version: "1.0.0".to_string(),
-        source: "local:/tmp/locked".to_string(),
-        resolved: Default::default(),
-        capabilities: Vec::new(),
-        installed_path: None,
-        digest: None,
-        dependencies: Vec::new(),
-        linked: false,
-        local_path: None,
-        provenance: None,
-        previous: None,
-    });
-    lockfile
-        .save(&workspace.join(".loom/packages.lock"))
-        .unwrap();
-
-    let (session, _provider) = session_with(&workspace, test_config(true));
+    let (mut session, _provider) = session_with(&workspace, test_config(true));
     let skill = session
         .resources()
         .skill("locked-skill")
@@ -687,6 +724,57 @@ fn lockfile_pins_active_installed_package_version() {
             "{names:?}"
         );
     }
+    let errors = session.take_extension_errors();
+    let joined = errors.join("\n");
+    assert!(joined.contains("unlocked"), "{joined}");
+    assert!(joined.contains("2.0.0"), "{joined}");
+}
+
+#[tokio::test]
+async fn tampered_installed_package_is_skipped_with_visible_diagnostic() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    fs::create_dir_all(&workspace).unwrap();
+    let source = dir.path().join("source/tamper-pkg");
+    write_package_source(
+        &source,
+        "tamper-pkg",
+        "1.0.0",
+        &["tool:register"],
+        &["s.md"],
+        &[],
+        "-- tamper package\n",
+    );
+    write_file(
+        &source.join("s.md"),
+        "---\nname: tamper-skill\ndescription: Tamper\n---\nTamper body.\n",
+    );
+    install_project(&workspace, &source).await;
+
+    let (mut session, _provider) = session_with(&workspace, test_config(true));
+    assert_eq!(
+        session.resources().skill("tamper-skill").unwrap().body,
+        "Tamper body."
+    );
+
+    let installed = workspace.join(".loom/packages/tamper-pkg/1.0.0");
+    write_file(
+        &installed.join("s.md"),
+        "---\nname: tamper-skill\ndescription: Tamper\n---\nTampered body.\n",
+    );
+    assert!(session.reload_extensions());
+    assert!(session.resources().skill("tamper-skill").is_none());
+    let errors = session.take_extension_errors();
+    let joined = errors.join("\n");
+    assert!(joined.contains("digest mismatch"), "{joined}");
+    assert!(joined.contains("tamper-pkg"), "{joined}");
+
+    // Mutating commands fail on the inconsistent installed tree instead of
+    // overwriting the lockfile.
+    let error = project_manager(&workspace)
+        .remove(PackageScope::Project, "tamper-pkg")
+        .unwrap_err();
+    assert!(error.to_string().contains("digest mismatch"), "{error}");
 }
 
 #[cfg(feature = "scripting")]
@@ -818,7 +906,7 @@ description = "Feature package"
 skills = ["skills/visible.md", "skills/hidden.md"]
 prompts = ["prompts/shown.md", "prompts/dropped.md"]
 themes = ["themes/neon.json"]
-subagents = ["agents/reviewer.json", "agents/lint.toml", "agents/bad.json"]
+subagents = ["agents/reviewer.json", "agents/lint.toml"]
 resource_filters = ["!skills/hidden*", "!prompts/dropped*"]
 "#,
     );
@@ -851,9 +939,19 @@ resource_filters = ["!skills/hidden*", "!prompts/dropped*"]
         &source.join("agents/lint.toml"),
         "name = \"lint\"\ndescription = \"Lint from package\"\nprompt = \"LINT PROMPT\"\n",
     );
-    write_file(&source.join("agents/bad.json"), "{}\n");
-
     install_project(&workspace, &source).await;
+
+    // A package whose subagent definition is invalid is rejected as a whole
+    // with a visible diagnostic.
+    let bad_agent = workspace.join(".loom/packages/bad-agent/1.0.0");
+    write_file(
+        &bad_agent.join("manifest.toml"),
+        "name = \"bad-agent\"\nversion = \"1.0.0\"\nsubagents = [\"agents/bad.json\"]\n",
+    );
+    write_file(&bad_agent.join("main.lua"), "-- bad agent\n");
+    write_file(&bad_agent.join("agents/bad.json"), "{}\n");
+    lock_project_package(&workspace, &bad_agent, "bad-agent", "1.0.0");
+
     let (mut session, _provider) = session_with(&workspace, test_config(true));
     let resources = session.resources().clone();
     assert!(resources.skill("visible-skill").is_some());

@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use loom_ext::validate_capability_token;
+use loom_ext::{ExtensionManifest, validate_capability_token};
 use serde::{Deserialize, Serialize};
 
 use crate::digest::{package_tree_digest, validate_digest_format};
@@ -71,6 +71,10 @@ pub struct PackageGeneration {
     pub digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<PackageProvenance>,
 }
 
 impl PackageGeneration {
@@ -85,6 +89,8 @@ impl PackageGeneration {
                 .installed_path
                 .clone()
                 .or_else(|| Some(package.relative_install_path())),
+            dependencies: package.dependencies.clone(),
+            provenance: package.provenance.clone(),
         }
     }
 
@@ -121,6 +127,89 @@ impl LockedPackage {
             return PathBuf::from(local_path);
         }
         self.installed_dir(scope_root)
+    }
+
+    /// Verifies this entry's installed tree: linked entries must point at an
+    /// existing plain directory, and non-linked entries must have an installed
+    /// directory whose content digest matches the recorded digest.
+    pub fn verify_installed(&self, scope_root: &Path) -> PackageResult<()> {
+        if self.linked {
+            let local_path = self.local_path.as_deref().ok_or_else(|| {
+                config_error(format!(
+                    "linked package `{}` is missing local_path in lockfile",
+                    self.name
+                ))
+            })?;
+            let path = Path::new(local_path);
+            let meta = fs::symlink_metadata(path).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    config_error(format!(
+                        "linked package `{}` local path `{local_path}` does not exist",
+                        self.name
+                    ))
+                } else {
+                    io_error("inspect linked package path", path, error)
+                }
+            })?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(config_error(format!(
+                    "linked package `{}` local path `{local_path}` is not a plain directory",
+                    self.name
+                )));
+            }
+            return Ok(());
+        }
+        if self.installed_path.is_none() {
+            return Err(config_error(format!(
+                "package `{}` is missing installed_path in lockfile",
+                self.name
+            )));
+        }
+        let expected = self.digest.as_deref().ok_or_else(|| {
+            config_error(format!(
+                "package `{}` is missing a digest in lockfile",
+                self.name
+            ))
+        })?;
+        let dir = self.installed_dir(scope_root);
+        let meta = fs::symlink_metadata(&dir).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                config_error(format!(
+                    "installed directory `{}` for package `{}` does not exist",
+                    dir.display(),
+                    self.name
+                ))
+            } else {
+                io_error("inspect installed package directory", &dir, error)
+            }
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(config_error(format!(
+                "installed path `{}` for package `{}` is not a plain directory",
+                dir.display(),
+                self.name
+            )));
+        }
+        let actual = package_tree_digest(&dir)?;
+        if actual != expected {
+            return Err(config_error(format!(
+                "digest mismatch for package `{}`: lockfile records {expected}, installed tree is {actual}",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+
+    /// Checks that the installed package manifest declares the same identity
+    /// (name and version) as this lockfile entry.
+    pub fn verify_manifest_identity(&self, manifest: &ExtensionManifest) -> PackageResult<()> {
+        if manifest.name != self.name || manifest.version != self.version {
+            return Err(config_error(format!(
+                "manifest identity mismatch for package `{}` {}: installed tree declares `{}` {}",
+                self.name, self.version, manifest.name, manifest.version
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -241,6 +330,8 @@ impl Lockfile {
             if let Some(previous) = &mut package.previous {
                 previous.capabilities.sort();
                 previous.capabilities.dedup();
+                previous.dependencies.sort();
+                previous.dependencies.dedup();
             }
         }
     }
@@ -267,70 +358,7 @@ impl Lockfile {
     pub fn verify_installed(&self, scope_root: &Path) -> PackageResult<()> {
         self.validate()?;
         for package in &self.packages {
-            if package.linked {
-                let local_path = package.local_path.as_deref().ok_or_else(|| {
-                    config_error(format!(
-                        "linked package `{}` is missing local_path in lockfile",
-                        package.name
-                    ))
-                })?;
-                let path = Path::new(local_path);
-                let meta = fs::symlink_metadata(path).map_err(|error| {
-                    if error.kind() == std::io::ErrorKind::NotFound {
-                        config_error(format!(
-                            "linked package `{}` local path `{local_path}` does not exist",
-                            package.name
-                        ))
-                    } else {
-                        io_error("inspect linked package path", path, error)
-                    }
-                })?;
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return Err(config_error(format!(
-                        "linked package `{}` local path `{local_path}` is not a plain directory",
-                        package.name
-                    )));
-                }
-            } else {
-                if package.installed_path.is_none() {
-                    return Err(config_error(format!(
-                        "package `{}` is missing installed_path in lockfile",
-                        package.name
-                    )));
-                }
-                let expected = package.digest.as_deref().ok_or_else(|| {
-                    config_error(format!(
-                        "package `{}` is missing a digest in lockfile",
-                        package.name
-                    ))
-                })?;
-                let dir = package.installed_dir(scope_root);
-                let meta = fs::symlink_metadata(&dir).map_err(|error| {
-                    if error.kind() == std::io::ErrorKind::NotFound {
-                        config_error(format!(
-                            "installed directory `{}` for package `{}` does not exist",
-                            dir.display(),
-                            package.name
-                        ))
-                    } else {
-                        io_error("inspect installed package directory", &dir, error)
-                    }
-                })?;
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return Err(config_error(format!(
-                        "installed path `{}` for package `{}` is not a plain directory",
-                        dir.display(),
-                        package.name
-                    )));
-                }
-                let actual = package_tree_digest(&dir)?;
-                if actual != expected {
-                    return Err(config_error(format!(
-                        "digest mismatch for package `{}`: lockfile records {expected}, installed tree is {actual}",
-                        package.name
-                    )));
-                }
-            }
+            package.verify_installed(scope_root)?;
         }
         Ok(())
     }
@@ -466,16 +494,20 @@ fn validate_installed_package(package: &LockedPackage) -> PackageResult<()> {
             package.name
         )));
     }
-    if let Some(digest) = &package.digest {
-        validate_digest_format(digest)
-            .map_err(|error| prefix_error(error, &format!("package `{}` digest", package.name)))?;
-    }
-    if package.installed_path.is_some() && package.digest.is_none() {
+    if package.installed_path.is_none() {
         return Err(config_error(format!(
-            "missing digest for installed package `{}` in lockfile",
+            "missing installed_path for installed package `{}` in lockfile",
             package.name
         )));
     }
+    let digest = package.digest.as_deref().ok_or_else(|| {
+        config_error(format!(
+            "missing digest for installed package `{}` in lockfile",
+            package.name
+        ))
+    })?;
+    validate_digest_format(digest)
+        .map_err(|error| prefix_error(error, &format!("package `{}` digest", package.name)))?;
     Ok(())
 }
 
@@ -499,16 +531,42 @@ fn validate_generation(generation: &PackageGeneration, package_name: &str) -> Pa
             ))
         })?;
     }
-    if let Some(digest) = &generation.digest {
-        validate_digest_format(digest).map_err(|error| {
+    for dependency in &generation.dependencies {
+        if !valid_package_name(dependency) {
+            return Err(config_error(format!(
+                "invalid previous dependency `{dependency}` for package `{package_name}` in lockfile"
+            )));
+        }
+        if dependency == package_name {
+            return Err(config_error(format!(
+                "previous generation of package `{package_name}` must not depend on itself in lockfile"
+            )));
+        }
+    }
+    let digest = generation.digest.as_deref().ok_or_else(|| {
+        config_error(format!(
+            "previous generation of `{package_name}` is missing digest in lockfile"
+        ))
+    })?;
+    validate_digest_format(digest).map_err(|error| {
+        prefix_error(
+            error,
+            &format!("previous generation of `{package_name}` digest"),
+        )
+    })?;
+    let installed_path = generation.installed_path.as_deref().ok_or_else(|| {
+        config_error(format!(
+            "previous generation of `{package_name}` is missing installed_path in lockfile"
+        ))
+    })?;
+    validate_installed_path(installed_path, package_name, &generation.version)?;
+    if let Some(provenance) = &generation.provenance {
+        validate_provenance(provenance, digest).map_err(|error| {
             prefix_error(
                 error,
-                &format!("previous generation of `{package_name}` digest"),
+                &format!("previous generation of `{package_name}` provenance"),
             )
         })?;
-    }
-    if let Some(installed_path) = &generation.installed_path {
-        validate_installed_path(installed_path, package_name, &generation.version)?;
     }
     Ok(())
 }

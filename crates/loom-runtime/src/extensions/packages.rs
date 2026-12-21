@@ -6,7 +6,6 @@
 //! validation delegates language-specific entry checks to an injected
 //! [`PackageValidator`]; `loom-runtime` never embeds a script runtime.
 
-use std::cmp::Ordering;
 use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -147,27 +146,13 @@ struct Candidate {
     subagent_diagnostics: Vec<PackageDiagnostic>,
 }
 
-fn sorted_dir_children(dir: &Path) -> Vec<PathBuf> {
-    let Ok(meta) = fs::symlink_metadata(dir) else {
-        return Vec::new();
-    };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Vec::new();
-    }
+fn sorted_children(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut dirs: Vec<PathBuf> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            fs::symlink_metadata(path)
-                .map(|meta| !meta.file_type().is_symlink() && meta.is_dir())
-                .unwrap_or(false)
-        })
-        .collect();
-    dirs.sort();
-    dirs
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    paths.sort();
+    paths
 }
 
 fn read_installed_manifest(dir: &Path) -> Result<ExtensionManifest, String> {
@@ -183,6 +168,173 @@ fn read_installed_manifest(dir: &Path) -> Result<ExtensionManifest, String> {
     let text = fs::read_to_string(&manifest_path)
         .map_err(|error| format!("failed to read `{}`: {error}", manifest_path.display()))?;
     parse_manifest_toml(&text).map_err(|error| error.message)
+}
+
+/// Scans installed packages for one scope root. The lockfile is authoritative:
+/// malformed lockfiles fail closed for the whole scope, and only entries whose
+/// installed tree digest verifies and whose manifest identity matches are
+/// loaded. Unlocked directories are skipped with diagnostics.
+fn scan_scope_packages(
+    root: &Path,
+    source: ResourceSource,
+    lock_path: &Path,
+) -> (Vec<InstalledPackage>, Vec<PackageDiagnostic>) {
+    let mut packages = Vec::new();
+    let mut diagnostics = Vec::new();
+    let lockfile = match Lockfile::load(lock_path) {
+        Ok(lockfile) => lockfile,
+        Err(error) => {
+            diagnostics.push(PackageDiagnostic {
+                package: None,
+                path: lock_path.to_path_buf(),
+                message: format!("failed to load package lockfile: {error}"),
+            });
+            return (packages, diagnostics);
+        }
+    };
+    let mut allowed_dirs = std::collections::BTreeSet::new();
+    for entry in lockfile.packages() {
+        let dir = entry.effective_dir(root);
+        if let Err(error) = entry.verify_installed(root) {
+            diagnostics.push(PackageDiagnostic {
+                package: Some(entry.name.clone()),
+                path: dir,
+                message: error.to_string(),
+            });
+            continue;
+        }
+        if !entry.linked {
+            allowed_dirs.insert(entry.installed_dir(root));
+        }
+        if let Some(previous) = &entry.previous {
+            allowed_dirs.insert(previous.installed_dir(root, &entry.name));
+        }
+        let manifest = match read_installed_manifest(&dir) {
+            Ok(manifest) => manifest,
+            Err(message) => {
+                diagnostics.push(PackageDiagnostic {
+                    package: Some(entry.name.clone()),
+                    path: dir,
+                    message: format!("invalid package manifest: {message}"),
+                });
+                continue;
+            }
+        };
+        if let Err(error) = entry.verify_manifest_identity(&manifest) {
+            diagnostics.push(PackageDiagnostic {
+                package: Some(entry.name.clone()),
+                path: dir,
+                message: error.to_string(),
+            });
+            continue;
+        }
+        packages.push(InstalledPackage {
+            dir,
+            manifest,
+            source,
+        });
+    }
+
+    let root_meta = match fs::symlink_metadata(root) {
+        Ok(meta) => Some(meta),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            diagnostics.push(PackageDiagnostic {
+                package: None,
+                path: root.to_path_buf(),
+                message: format!("failed to inspect package directory: {error}"),
+            });
+            None
+        }
+    };
+    if root_meta
+        .as_ref()
+        .is_some_and(|meta| meta.file_type().is_symlink() || !meta.is_dir())
+    {
+        diagnostics.push(PackageDiagnostic {
+            package: None,
+            path: root.to_path_buf(),
+            message: "package directory must be a plain directory".to_string(),
+        });
+        return (packages, diagnostics);
+    }
+    if root_meta.is_none() {
+        return (packages, diagnostics);
+    }
+    for package_dir in sorted_children(root) {
+        let meta = match fs::symlink_metadata(&package_dir) {
+            Ok(meta) => meta,
+            Err(error) => {
+                diagnostics.push(PackageDiagnostic {
+                    package: None,
+                    path: package_dir,
+                    message: format!("failed to inspect package path: {error}"),
+                });
+                continue;
+            }
+        };
+        let package_name = package_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_string);
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            diagnostics.push(PackageDiagnostic {
+                package: package_name,
+                path: package_dir,
+                message: "unlocked package path is not a plain directory".to_string(),
+            });
+            continue;
+        }
+        let entry = package_name.as_deref().and_then(|name| lockfile.get(name));
+        if entry.is_some_and(|entry| entry.linked) {
+            diagnostics.push(PackageDiagnostic {
+                package: package_name,
+                path: package_dir,
+                message: "unlocked package directory conflicts with a linked lockfile entry"
+                    .to_string(),
+            });
+            continue;
+        }
+        let version_dirs = sorted_children(&package_dir);
+        if version_dirs.is_empty() {
+            diagnostics.push(PackageDiagnostic {
+                package: package_name,
+                path: package_dir,
+                message: "unlocked package directory is not in the lockfile".to_string(),
+            });
+            continue;
+        }
+        for version_dir in version_dirs {
+            let meta = match fs::symlink_metadata(&version_dir) {
+                Ok(meta) => meta,
+                Err(error) => {
+                    diagnostics.push(PackageDiagnostic {
+                        package: package_name.clone(),
+                        path: version_dir,
+                        message: format!("failed to inspect package version path: {error}"),
+                    });
+                    continue;
+                }
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                diagnostics.push(PackageDiagnostic {
+                    package: package_name.clone(),
+                    path: version_dir,
+                    message: "unlocked package version path is not a plain directory".to_string(),
+                });
+                continue;
+            }
+            if !allowed_dirs.contains(&version_dir) {
+                diagnostics.push(PackageDiagnostic {
+                    package: package_name.clone(),
+                    path: version_dir,
+                    message: "unlocked package version directory is not in the lockfile"
+                        .to_string(),
+                });
+            }
+        }
+    }
+    (packages, diagnostics)
 }
 
 fn scan_installed_packages(
@@ -205,80 +357,17 @@ fn scan_installed_packages(
         ));
     }
     for (root, source, lock_path) in roots {
-        let lockfile = match Lockfile::load(&lock_path) {
-            Ok(lockfile) => lockfile,
-            Err(error) => {
-                diagnostics.push(PackageDiagnostic {
-                    package: None,
-                    path: lock_path.clone(),
-                    message: format!("failed to load package lockfile: {error}"),
-                });
-                Lockfile::default()
-            }
-        };
-        for package_dir in sorted_dir_children(&root) {
-            let Some(package_name) = package_dir
-                .file_name()
-                .and_then(|name| name.to_str())
-                .map(str::to_string)
-            else {
-                continue;
-            };
-            if lockfile
-                .get(&package_name)
-                .is_some_and(|entry| entry.linked)
-            {
-                continue;
-            }
-            let version_dirs = sorted_dir_children(&package_dir);
-            let locked_version = lockfile
-                .get(&package_name)
-                .map(|entry| entry.version.as_str());
-            let Some(version_dir) = select_active_version(&version_dirs, locked_version) else {
-                continue;
-            };
-            match read_installed_manifest(&version_dir) {
-                Ok(manifest) => packages.push(InstalledPackage {
-                    dir: version_dir,
-                    manifest,
-                    source,
-                }),
-                Err(message) => diagnostics.push(PackageDiagnostic {
-                    package: Some(package_name),
-                    path: version_dir,
-                    message: format!("invalid package manifest: {message}"),
-                }),
-            }
-        }
-        // Linked developer packages have no installed version directory; their
-        // lockfile entry points at the local source tree.
-        for entry in lockfile.packages() {
-            if !entry.linked {
-                continue;
-            }
-            let dir = entry.effective_dir(&root);
-            match read_installed_manifest(&dir) {
-                Ok(manifest) => packages.push(InstalledPackage {
-                    dir,
-                    manifest,
-                    source,
-                }),
-                Err(message) => diagnostics.push(PackageDiagnostic {
-                    package: Some(entry.name.clone()),
-                    path: dir,
-                    message: format!("invalid package manifest: {message}"),
-                }),
-            }
-        }
+        let (scope_packages, scope_diagnostics) = scan_scope_packages(&root, source, &lock_path);
+        packages.extend(scope_packages);
+        diagnostics.extend(scope_diagnostics);
     }
     (packages, diagnostics)
 }
 
 /// Scans the layout's user package directory and, when trusted, its project
-/// package directory for `<name>/<version>/manifest.toml` layouts. Symlinks
-/// and invalid manifests are skipped; each package contributes only its active
-/// version (the lockfile entry for the scope when present, otherwise the
-/// highest semantic version).
+/// package directory using each scope's lockfile as the authority. Malformed
+/// lockfiles fail closed for the scope; unlocked or tampered directories are
+/// skipped with diagnostics rather than loaded.
 pub fn discover_installed_packages(
     layout: &WorkspaceLayout,
     project_trusted: bool,
@@ -286,93 +375,13 @@ pub fn discover_installed_packages(
     scan_installed_packages(layout, project_trusted).0
 }
 
-fn select_active_version(
-    version_dirs: &[PathBuf],
-    locked_version: Option<&str>,
-) -> Option<PathBuf> {
-    if let Some(locked) = locked_version
-        && let Some(dir) = version_dirs
-            .iter()
-            .find(|dir| version_dir_name(dir) == locked)
-    {
-        return Some(dir.clone());
-    }
-    version_dirs
-        .iter()
-        .max_by(|left, right| compare_versions(version_dir_name(left), version_dir_name(right)))
-        .cloned()
-}
-
-fn version_dir_name(dir: &Path) -> &str {
-    dir.file_name().and_then(|name| name.to_str()).unwrap_or("")
-}
-
-fn parse_version(value: &str) -> Option<(u64, u64, u64, Vec<String>)> {
-    let core_and_pre = value.split_once('+').map(|(left, _)| left).unwrap_or(value);
-    let (core, prerelease) = match core_and_pre.split_once('-') {
-        Some((core, pre)) => (core, pre.split('.').map(str::to_string).collect()),
-        None => (core_and_pre, Vec::new()),
-    };
-    let mut parts = core.split('.');
-    let major = parse_version_number(parts.next()?)?;
-    let minor = parse_version_number(parts.next()?)?;
-    let patch = parse_version_number(parts.next()?)?;
-    if parts.next().is_some() {
-        return None;
-    }
-    Some((major, minor, patch, prerelease))
-}
-
-fn parse_version_number(part: &str) -> Option<u64> {
-    if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    part.parse().ok()
-}
-
-fn compare_versions(left: &str, right: &str) -> Ordering {
-    match (parse_version(left), parse_version(right)) {
-        (Some((lmajor, lminor, lpatch, lpre)), Some((rmajor, rminor, rpatch, rpre))) => {
-            (lmajor, lminor, lpatch)
-                .cmp(&(rmajor, rminor, rpatch))
-                .then_with(|| compare_prerelease(&lpre, &rpre))
-        }
-        (Some(_), None) => Ordering::Greater,
-        (None, Some(_)) => Ordering::Less,
-        (None, None) => left.cmp(right),
-    }
-}
-
-fn compare_prerelease(left: &[String], right: &[String]) -> Ordering {
-    match (left.is_empty(), right.is_empty()) {
-        (true, true) => Ordering::Equal,
-        (true, false) => Ordering::Greater,
-        (false, true) => Ordering::Less,
-        (false, false) => {
-            for (lpart, rpart) in left.iter().zip(right) {
-                let order = match (is_numeric_identifier(lpart), is_numeric_identifier(rpart)) {
-                    (true, true) => compare_numeric_identifier(lpart, rpart),
-                    (true, false) => Ordering::Less,
-                    (false, true) => Ordering::Greater,
-                    (false, false) => lpart.cmp(rpart),
-                };
-                if order != Ordering::Equal {
-                    return order;
-                }
-            }
-            left.len().cmp(&right.len())
-        }
-    }
-}
-
-fn is_numeric_identifier(value: &str) -> bool {
-    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
-}
-
-fn compare_numeric_identifier(left: &str, right: &str) -> Ordering {
-    let left = left.trim_start_matches('0');
-    let right = right.trim_start_matches('0');
-    left.len().cmp(&right.len()).then_with(|| left.cmp(right))
+/// Like [`discover_installed_packages`], returning load and tamper diagnostics
+/// alongside the verified packages.
+pub fn discover_installed_packages_with_diagnostics(
+    layout: &WorkspaceLayout,
+    project_trusted: bool,
+) -> (Vec<InstalledPackage>, Vec<PackageDiagnostic>) {
+    scan_installed_packages(layout, project_trusted)
 }
 
 /// Runs full static package validation while satisfying the manifest's own
@@ -481,42 +490,12 @@ fn load_package_subagents(
                 continue;
             }
         };
-        let source = match fs::read_to_string(&path) {
-            Ok(source) => source,
-            Err(error) => {
-                diagnostics.push(PackageDiagnostic {
-                    package: Some(package.manifest.name.clone()),
-                    path: path.clone(),
-                    message: format!("failed to read subagent definition: {error}"),
-                });
-                continue;
-            }
-        };
-        let extension = path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .map(|extension| extension.to_ascii_lowercase());
-        let parsed = match extension.as_deref() {
-            Some("json") => serde_json::from_str::<SubagentDefinition>(&source)
-                .map_err(|error| error.to_string()),
-            Some("toml") => {
-                toml::from_str::<SubagentDefinition>(&source).map_err(|error| error.to_string())
-            }
-            _ => Err("subagent definition must be a .json or .toml file".to_string()),
-        };
-        match parsed {
-            Ok(definition) => match definition.validate() {
-                Ok(()) => definitions.push(definition),
-                Err(error) => diagnostics.push(PackageDiagnostic {
-                    package: Some(package.manifest.name.clone()),
-                    path,
-                    message: format!("invalid subagent definition: {}", error.message),
-                }),
-            },
-            Err(message) => diagnostics.push(PackageDiagnostic {
+        match loom_packages::parse_subagent_definition(&path) {
+            Ok(definition) => definitions.push(definition),
+            Err(error) => diagnostics.push(PackageDiagnostic {
                 package: Some(package.manifest.name.clone()),
                 path,
-                message: format!("invalid subagent definition: {message}"),
+                message: error.to_string(),
             }),
         }
     }

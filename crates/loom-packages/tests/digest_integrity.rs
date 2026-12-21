@@ -5,8 +5,8 @@ use std::fs;
 use std::os::unix::fs::symlink;
 
 use loom_packages::{
-    InstallOptions, LockedPackage, Lockfile, PackageManager, PackageScope, ResolvedSource,
-    package_tree_digest,
+    Consent, InstallOptions, LockedPackage, Lockfile, PackageGeneration, PackageManager,
+    PackageScope, ResolvedSource, package_tree_digest,
 };
 use tempfile::TempDir;
 
@@ -131,6 +131,67 @@ async fn install_records_digest_and_verify_installed_detects_tampering() {
     assert!(error.to_string().contains("digest mismatch"), "{error}");
 }
 
+#[tokio::test]
+async fn mutating_operations_fail_on_tampered_installed_tree() {
+    let temp = TempDir::new().unwrap();
+    let source = temp.path().join("source/demo");
+    write_package(&source, "demo", "1.0.0", &["tool:register"]);
+    let manager = PackageManager::new(test_config(temp.path()));
+    manager
+        .install(
+            PackageScope::User,
+            &local_spec(&source),
+            &InstallOptions::new(),
+        )
+        .await
+        .unwrap();
+    write_package(&source, "demo", "1.1.0", &["tool:register"]);
+    manager
+        .update(PackageScope::User, Some("demo"), &Consent::new())
+        .await
+        .unwrap();
+    let installed = temp.path().join("config/packages/demo/1.1.0");
+    let lock_path = temp.path().join("config/packages.lock");
+    let old_lock = fs::read_to_string(&lock_path).unwrap();
+    fs::write(installed.join("main.lua"), "-- tampered\n").unwrap();
+
+    let other = temp.path().join("source/other");
+    write_package(&other, "other", "1.0.0", &["tool:register"]);
+    let install_error = manager
+        .install(
+            PackageScope::User,
+            &local_spec(&other),
+            &InstallOptions::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        install_error.to_string().contains("digest mismatch"),
+        "{install_error}"
+    );
+    let update_error = manager
+        .update(PackageScope::User, Some("demo"), &Consent::new())
+        .await
+        .unwrap_err();
+    assert!(
+        update_error.to_string().contains("digest mismatch"),
+        "{update_error}"
+    );
+    let remove_error = manager.remove(PackageScope::User, "demo").unwrap_err();
+    assert!(
+        remove_error.to_string().contains("digest mismatch"),
+        "{remove_error}"
+    );
+    let rollback_error = manager.rollback(PackageScope::User, "demo").unwrap_err();
+    assert!(
+        rollback_error.to_string().contains("digest mismatch"),
+        "{rollback_error}"
+    );
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), old_lock);
+    assert!(installed.is_dir());
+    assert!(!temp.path().join("config/packages/other").exists());
+}
+
 #[test]
 fn lockfile_rejects_malformed_and_missing_digests_and_malformed_links() {
     let entry = |digest: Option<&str>| LockedPackage {
@@ -158,6 +219,55 @@ fn lockfile_rejects_malformed_and_missing_digests_and_malformed_links() {
     assert!(error.to_string().contains("digest"), "{error}");
     let error = parse(&entry(None)).unwrap_err();
     assert!(error.to_string().contains("missing digest"), "{error}");
+
+    let mut missing_path = entry(Some(&format!("sha256:{}", "a".repeat(64))));
+    missing_path.installed_path = None;
+    let error = parse(&missing_path).unwrap_err();
+    assert!(
+        error.to_string().contains("missing installed_path"),
+        "{error}"
+    );
+    let mut missing_both = missing_path;
+    missing_both.digest = None;
+    let error = parse(&missing_both).unwrap_err();
+    assert!(
+        error.to_string().contains("missing installed_path")
+            || error.to_string().contains("missing digest"),
+        "{error}"
+    );
+
+    let generation_entry = |previous: PackageGeneration| {
+        let mut package = entry(Some(&format!("sha256:{}", "a".repeat(64))));
+        package.previous = Some(Box::new(previous));
+        parse(&package)
+    };
+    let generation = || PackageGeneration {
+        version: "0.9.0".to_string(),
+        source: "local:/tmp/demo".to_string(),
+        resolved: ResolvedSource::default(),
+        capabilities: Vec::new(),
+        digest: Some(format!("sha256:{}", "b".repeat(64))),
+        installed_path: Some("demo/0.9.0".to_string()),
+        dependencies: Vec::new(),
+        provenance: None,
+    };
+    generation_entry(generation()).unwrap();
+    let mut missing_generation_digest = generation();
+    missing_generation_digest.digest = None;
+    let error = generation_entry(missing_generation_digest).unwrap_err();
+    assert!(
+        error.to_string().contains("previous generation")
+            && error.to_string().contains("missing digest"),
+        "{error}"
+    );
+    let mut missing_generation_path = generation();
+    missing_generation_path.installed_path = None;
+    let error = generation_entry(missing_generation_path).unwrap_err();
+    assert!(
+        error.to_string().contains("previous generation")
+            && error.to_string().contains("missing installed_path"),
+        "{error}"
+    );
 
     let linked = |mutate: &dyn Fn(&mut LockedPackage)| {
         let mut package = LockedPackage {

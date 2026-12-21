@@ -171,3 +171,47 @@ async fn provenance_does_not_bypass_capability_consent() {
         .unwrap();
     assert_eq!(manager.list().unwrap()[0].version, "1.1.0");
 }
+
+#[tokio::test]
+async fn update_preserves_provenance_generation_for_rollback() {
+    let temp = TempDir::new().unwrap();
+    let source = temp.path().join("source/demo");
+    write_package(&source, "demo", "1.0.0", &["tool:register"]);
+    let manager = PackageManager::new(test_config(temp.path()));
+    let installed = manager
+        .install(
+            PackageScope::User,
+            &local_spec(&source),
+            &InstallOptions::new(),
+        )
+        .await
+        .unwrap();
+    let package_digest = installed.digest.clone().unwrap();
+    let provenance = sample_provenance(&package_digest);
+
+    let lock_path = temp.path().join("config/packages.lock");
+    let mut document: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
+    document["packages"][0]["provenance"] = serde_json::to_value(&provenance).unwrap();
+    fs::write(
+        &lock_path,
+        serde_json::to_string_pretty(&document).unwrap() + "\n",
+    )
+    .unwrap();
+
+    write_package(&source, "demo", "1.1.0", &["tool:register"]);
+    let updated = manager
+        .update(PackageScope::User, Some("demo"), &Consent::new())
+        .await
+        .unwrap();
+    assert!(updated[0].provenance.is_none());
+    assert_eq!(
+        updated[0].previous.as_ref().unwrap().provenance,
+        Some(provenance.clone())
+    );
+
+    let rolled = manager.rollback(PackageScope::User, "demo").unwrap();
+    assert_eq!(rolled.version, "1.0.0");
+    assert_eq!(rolled.provenance, Some(provenance));
+    assert_eq!(rolled.digest.as_deref(), Some(package_digest.as_str()));
+}

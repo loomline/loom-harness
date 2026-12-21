@@ -54,6 +54,7 @@ pub use extensions::{
     discover_package_layer, merge_resource_sets, merge_resources, merge_resources_blocking,
     package_manager_config,
 };
+pub use loom_packages::PackageValidator;
 pub use mcp::{
     FileOAuthTokenStore, MCP_CONNECT_TIMEOUT, McpCommandOutcome, McpManager, McpServerConfig,
     McpServerState, McpServerStatus, McpSettings, add_user_server, format_statuses,

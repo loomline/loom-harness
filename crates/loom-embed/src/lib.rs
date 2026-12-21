@@ -52,9 +52,9 @@ pub use loom_resources::{
 };
 pub use loom_runtime::SessionEventSink;
 pub use loom_runtime::{
-    Clock, CommandHandler, RuntimeConfig, RuntimeHooks, RuntimeSession, RuntimeSessionBackend,
-    SessionEventSink as EventSink, SessionOptions, SessionPaths, SessionPlanState, SessionServices,
-    SimplePlanState, SystemClock, app_server_factory, build_catalog_with_base,
-    model_list_summaries, options_api_key_store,
+    Clock, CommandHandler, PackageValidator, RuntimeConfig, RuntimeHooks, RuntimeSession,
+    RuntimeSessionBackend, SessionEventSink as EventSink, SessionOptions, SessionPaths,
+    SessionPlanState, SessionServices, SimplePlanState, SystemClock, app_server_factory,
+    build_catalog_with_base, model_list_summaries, options_api_key_store,
 };
 pub use loom_session::{SessionStore, Summarizer};

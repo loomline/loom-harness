@@ -12,7 +12,8 @@ pub mod session;
 
 pub use packages::{
     InstalledPackage, PackageDiagnostic, PackageLayer, PackageLayerOptions, build_package_manager,
-    discover_installed_packages, discover_package_layer, package_manager_config,
+    discover_installed_packages, discover_installed_packages_with_diagnostics,
+    discover_package_layer, package_manager_config,
 };
 pub use resources::{
     ResourceMergeOptions, ResourcePolicyFn, merge_resource_sets, merge_resources,

@@ -187,22 +187,27 @@ fn installed_previous_package(
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return None;
     }
+    let mut versions: Vec<String> = fs::read_dir(&name_dir)
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false))
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+        .collect();
+    versions.sort();
     let mut best: Option<(Version, String)> = None;
     let mut fallback: Option<String> = None;
-    for entry in fs::read_dir(&name_dir).ok()?.flatten() {
-        if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
-            continue;
-        }
-        let Some(version) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        fallback.get_or_insert_with(|| version.clone());
-        if let Ok(parsed) = Version::parse(&version)
-            && best
+    for version in versions {
+        if let Ok(parsed) = Version::parse(&version) {
+            if best
                 .as_ref()
                 .is_none_or(|(best_version, _)| parsed > *best_version)
-        {
-            best = Some((parsed, version));
+            {
+                best = Some((parsed, version));
+            }
+        } else {
+            // Sorted ascending, so the last non-semver name is the
+            // deterministic fallback independent of filesystem order.
+            fallback = Some(version);
         }
     }
     let version = best.map(|(_, version)| version).or(fallback)?;
@@ -384,8 +389,9 @@ impl PackageManager {
         options: &InstallOptions,
     ) -> PackageResult<LockedPackage> {
         self.ensure_scope(scope)?;
-        // Surface a malformed lockfile before touching the filesystem.
-        let _ = Lockfile::load(self.lockfile_path(scope))?;
+        // Surface malformed or inconsistent lockfile state before touching
+        // the filesystem.
+        let _ = self.load_verified_lockfile(scope)?;
         let target = self.resolve_target(source, options).await?;
         self.perform_install(scope, target, &options.consent).await
     }
@@ -396,13 +402,20 @@ impl PackageManager {
         let root = self.root_path(scope).to_path_buf();
         let lockfile_path = self.lockfile_path(scope).to_path_buf();
         with_scope_lock(&lockfile_path, || {
-            let mut lockfile = Lockfile::load(&lockfile_path)?;
+            let lockfile = self.load_verified_lockfile(scope)?;
             let entry = lockfile.get(name).cloned().ok_or_else(|| {
                 not_found(format!(
                     "package `{name}` is not installed in the {} scope",
                     scope.as_str()
                 ))
             })?;
+            let mut projected = lockfile.clone();
+            let removed = projected
+                .remove(name)
+                .expect("lockfile entry checked above");
+            // Reject removal that leaves dependents pointing at a missing
+            // package before moving any directory.
+            self.validate_dependencies_across_scopes(scope, &projected)?;
             let name_dir = root.join(name);
             let backup = if entry.linked {
                 None
@@ -421,8 +434,7 @@ impl PackageManager {
                     }
                 }
             };
-            let removed = lockfile.remove(name).expect("lockfile entry checked above");
-            if let Err(error) = lockfile.save(&lockfile_path) {
+            if let Err(error) = projected.save(&lockfile_path) {
                 if let Some(backup_path) = backup {
                     let _ = fs::rename(&backup_path, &name_dir);
                 }
@@ -450,7 +462,7 @@ impl PackageManager {
         consent: &Consent,
     ) -> PackageResult<Vec<LockedPackage>> {
         self.ensure_scope(scope)?;
-        let lockfile = Lockfile::load(self.lockfile_path(scope))?;
+        let lockfile = self.load_verified_lockfile(scope)?;
         let targets: Vec<LockedPackage> = match name {
             Some(name) => vec![lockfile.get(name).cloned().ok_or_else(|| {
                 not_found(format!(
@@ -505,6 +517,16 @@ impl PackageManager {
             PackageScope::User => &self.config.user_lockfile,
             PackageScope::Project => &self.config.project_lockfile,
         }
+    }
+
+    /// Loads the scope lockfile and verifies every recorded installed tree.
+    /// Mutation and rollback paths use this so inconsistent state (malformed
+    /// entries, missing directories, or tampered trees) fails before any
+    /// filesystem or lockfile change.
+    pub(crate) fn load_verified_lockfile(&self, scope: PackageScope) -> PackageResult<Lockfile> {
+        let lockfile = Lockfile::load(self.lockfile_path(scope))?;
+        lockfile.verify_installed(self.root_path(scope))?;
+        Ok(lockfile)
     }
 
     fn registry_source(&self) -> PackageResult<&RegistrySource> {
@@ -655,7 +677,7 @@ impl PackageManager {
         target: ResolvedTarget,
     ) -> PackageResult<PreparedInstall> {
         let root = self.root_path(scope).to_path_buf();
-        let lockfile = Lockfile::load(self.lockfile_path(scope))?;
+        let lockfile = self.load_verified_lockfile(scope)?;
         fs::create_dir_all(&root).map_err(|error| io_error("create package root", &root, error))?;
         let staging = StagingDir::new_in(&root)?;
         let materialized = materialize(
@@ -733,7 +755,7 @@ impl PackageManager {
         let root = self.root_path(scope).to_path_buf();
         let lockfile_path = self.lockfile_path(scope).to_path_buf();
         with_scope_lock(&lockfile_path, || {
-            let mut lockfile = Lockfile::load(&lockfile_path)?;
+            let mut lockfile = self.load_verified_lockfile(scope)?;
             for item in &prepared {
                 let locked_entry = lockfile.get(&item.name).cloned();
                 if let Some(existing) = &locked_entry
@@ -948,7 +970,7 @@ impl PackageManager {
     }
 }
 
-fn normalized_dependencies(dependencies: &[String]) -> Vec<String> {
+pub(crate) fn normalized_dependencies(dependencies: &[String]) -> Vec<String> {
     let mut normalized: Vec<String> = dependencies.to_vec();
     normalized.sort();
     normalized.dedup();

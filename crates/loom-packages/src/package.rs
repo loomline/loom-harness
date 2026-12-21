@@ -1,10 +1,10 @@
 //! Static validation for package trees.
 //!
-//! Validates manifest shape, host/API compatibility, the entry file path,
-//! checksum, config schema, bundled resource paths, and subagent definition
-//! files without executing package code. Language-specific entry validation
-//! is delegated to an optionally injected [`PackageValidator`]. All checks
-//! fail closed.
+//! Validates manifest shape, host/API compatibility, the declared runtime,
+//! entry file path, checksum, config schema, bundled resource paths, and
+//! subagent definition files without executing package code. Unknown runtimes
+//! are refused before delegating language-specific entry validation to an
+//! optionally injected [`PackageValidator`]. All checks fail closed.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,6 +14,7 @@ use loom_ext::{
     CapabilityGrant, EXTENSION_API_VERSION, ExtensionManifest, HOST_VERSION, HostCapabilities,
     parse_manifest_toml, validate_config_schema,
 };
+use loom_subagent::SubagentDefinition;
 use serde_json::Value;
 
 use crate::error::{PackageResult, config_error, invalid_request, io_error, not_found};
@@ -22,9 +23,10 @@ use crate::fsutil::sha256_file_hex;
 /// Optional host-supplied validation run after structural package checks.
 ///
 /// `loom-packages` owns manifest shape, path, digest, capability, and consent
-/// policy and never interprets the entry runtime. Hosts that load a specific
-/// runtime (for example Lua in `loom-script`) inject a validator to reject
-/// invalid entry files; without one, only structural checks run.
+/// policy and only accepts the supported runtime before delegating. Hosts
+/// that load a specific runtime (for example Lua in `loom-script`) inject a
+/// validator to reject invalid entry files; without one, only structural
+/// checks run.
 pub trait PackageValidator: Send + Sync {
     fn validate(&self, manifest: &ExtensionManifest, package_dir: &Path) -> PackageResult<()>;
 }
@@ -79,6 +81,14 @@ pub(crate) fn validate_package(
     let manifest = parse_manifest_toml(&source)?;
     manifest.check_api_version(EXTENSION_API_VERSION)?;
     manifest.check_host_compatibility(HOST_VERSION)?;
+    if let Some(runtime) = manifest.runtime.as_deref()
+        && runtime != "lua"
+    {
+        return Err(config_error(format!(
+            "package `{}` uses unsupported runtime `{runtime}`; supported runtimes: lua",
+            manifest.name
+        )));
+    }
     let entry_path = root.join(&manifest.entry);
     require_regular_file(
         root,
@@ -169,6 +179,20 @@ fn validate_declared_resources(root: &Path, manifest: &ExtensionManifest) -> Pac
 }
 
 fn validate_subagent_definition(path: &Path, package: &str, relative: &str) -> PackageResult<()> {
+    parse_subagent_definition(path)
+        .map(|_| ())
+        .map_err(|error| {
+            crate::error::prefix_error(
+                error,
+                &format!("package `{package}` subagent definition `{relative}`"),
+            )
+        })
+}
+
+/// Parses and validates one package subagent definition file without
+/// executing package code. The file must be a `.json` object or `.toml` table
+/// matching [`SubagentDefinition`] and pass structural definition validation.
+pub fn parse_subagent_definition(path: &Path) -> PackageResult<SubagentDefinition> {
     let source = fs::read_to_string(path)
         .map_err(|error| io_error("read subagent definition", path, error))?;
     let extension = path
@@ -178,35 +202,36 @@ fn validate_subagent_definition(path: &Path, package: &str, relative: &str) -> P
     match extension.as_deref() {
         Some("json") => {
             let value: Value = serde_json::from_str(&source).map_err(|error| {
-                config_error(format!(
-                    "package `{package}` subagent definition `{relative}` is not valid JSON: {error}"
-                ))
+                config_error(format!("subagent definition is not valid JSON: {error}"))
             })?;
             if !value.is_object() {
-                return Err(config_error(format!(
-                    "package `{package}` subagent definition `{relative}` must be a JSON object"
-                )));
+                return Err(config_error("subagent definition must be a JSON object"));
             }
+            let definition: SubagentDefinition = serde_json::from_value(value)
+                .map_err(|error| config_error(format!("invalid subagent definition: {error}")))?;
+            definition.validate().map_err(|error| {
+                config_error(format!("invalid subagent definition: {}", error.message))
+            })?;
+            Ok(definition)
         }
         Some("toml") => {
             let value: toml::Value = toml::from_str(&source).map_err(|error| {
-                config_error(format!(
-                    "package `{package}` subagent definition `{relative}` is not valid TOML: {error}"
-                ))
+                config_error(format!("subagent definition is not valid TOML: {error}"))
             })?;
             if !value.is_table() {
-                return Err(config_error(format!(
-                    "package `{package}` subagent definition `{relative}` must be a TOML table"
-                )));
+                return Err(config_error("subagent definition must be a TOML table"));
             }
+            let definition: SubagentDefinition = toml::from_str(&source)
+                .map_err(|error| config_error(format!("invalid subagent definition: {error}")))?;
+            definition.validate().map_err(|error| {
+                config_error(format!("invalid subagent definition: {}", error.message))
+            })?;
+            Ok(definition)
         }
-        _ => {
-            return Err(config_error(format!(
-                "package `{package}` subagent definition `{relative}` must be a .json or .toml file"
-            )));
-        }
+        _ => Err(config_error(
+            "subagent definition must be a .json or .toml file",
+        )),
     }
-    Ok(())
 }
 
 fn symlink_metadata_checked(

@@ -4,8 +4,8 @@ use std::fs;
 
 use loom_core::ErrorKind;
 use loom_packages::{
-    Consent, InstallOptions, LockedPackage, Lockfile, PackageError, PackageManager, PackageScope,
-    ResolvedSource,
+    Consent, InstallOptions, LinkOptions, LockedPackage, Lockfile, PackageError, PackageManager,
+    PackageScope, ResolvedSource,
 };
 use tempfile::TempDir;
 
@@ -235,4 +235,135 @@ async fn cross_scope_dependency_cycle_is_rejected() {
             .join("workspace/.loom/packages/projpkg/1.1.0")
             .exists()
     );
+}
+
+#[tokio::test]
+async fn remove_validates_dependency_graph_before_mutating_scope() {
+    let temp = TempDir::new().unwrap();
+    let manager = PackageManager::new(test_config(temp.path()));
+    let base = temp.path().join("source/base");
+    let app = temp.path().join("source/app");
+    write_package(&base, "base", "1.0.0", &[]);
+    write_package_with_dependencies(&app, "app", "1.0.0", &[], &["base"]);
+    manager
+        .install(
+            PackageScope::User,
+            &local_spec(&base),
+            &InstallOptions::new(),
+        )
+        .await
+        .unwrap();
+    manager
+        .install(
+            PackageScope::User,
+            &local_spec(&app),
+            &InstallOptions::new(),
+        )
+        .await
+        .unwrap();
+    let lock_path = temp.path().join("config/packages.lock");
+    let old_lock = fs::read_to_string(&lock_path).unwrap();
+
+    let error = manager.remove(PackageScope::User, "base").unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            PackageError::MissingDependency {
+                package,
+                dependency
+            } if package == "app" && dependency == "base"
+        ),
+        "{error:?}"
+    );
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), old_lock);
+    assert!(temp.path().join("config/packages/base/1.0.0").is_dir());
+    assert_eq!(manager.list().unwrap().len(), 2);
+
+    // Removing the dependent first leaves a valid graph.
+    manager.remove(PackageScope::User, "app").unwrap();
+    manager.remove(PackageScope::User, "base").unwrap();
+    assert!(manager.list().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn remove_rejects_breaking_cross_scope_dependencies() {
+    let temp = TempDir::new().unwrap();
+    let manager = PackageManager::new(test_config(temp.path()).with_project_trusted(true));
+    let base = temp.path().join("source/base");
+    let app = temp.path().join("source/app");
+    write_package(&base, "base", "1.0.0", &[]);
+    write_package_with_dependencies(&app, "app", "1.0.0", &[], &["base"]);
+    manager
+        .install(
+            PackageScope::User,
+            &local_spec(&base),
+            &InstallOptions::new(),
+        )
+        .await
+        .unwrap();
+    manager
+        .install(
+            PackageScope::Project,
+            &local_spec(&app),
+            &InstallOptions::new(),
+        )
+        .await
+        .unwrap();
+    let user_lock = temp.path().join("config/packages.lock");
+    let old_lock = fs::read_to_string(&user_lock).unwrap();
+
+    let error = manager.remove(PackageScope::User, "base").unwrap_err();
+    assert!(matches!(error, PackageError::MissingDependency { .. }));
+    assert_eq!(fs::read_to_string(&user_lock).unwrap(), old_lock);
+    assert!(temp.path().join("config/packages/base/1.0.0").is_dir());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unlink_validates_dependency_graph_before_saving() {
+    let temp = TempDir::new().unwrap();
+    let manager = PackageManager::new(test_config(temp.path()));
+    let base = temp.path().join("source/base");
+    let app = temp.path().join("source/app");
+    write_package(&base, "base", "1.0.0", &[]);
+    write_package_with_dependencies(&app, "app", "1.0.0", &[], &["base"]);
+    manager
+        .link_local(
+            PackageScope::User,
+            "base",
+            &base,
+            &LinkOptions::new().with_developer_mode(true),
+            &Consent::new(),
+        )
+        .unwrap();
+    manager
+        .install(
+            PackageScope::User,
+            &local_spec(&app),
+            &InstallOptions::new(),
+        )
+        .await
+        .unwrap();
+    let lock_path = temp.path().join("config/packages.lock");
+    let old_lock = fs::read_to_string(&lock_path).unwrap();
+
+    let error = manager
+        .unlink_local(PackageScope::User, "base")
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            PackageError::MissingDependency {
+                package,
+                dependency
+            } if package == "app" && dependency == "base"
+        ),
+        "{error:?}"
+    );
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), old_lock);
+    assert!(manager.list().unwrap().iter().any(|p| p.name == "base"));
+
+    manager.remove(PackageScope::User, "app").unwrap();
+    assert!(manager.unlink_local(PackageScope::User, "base").unwrap());
+    assert!(manager.list().unwrap().is_empty());
 }

@@ -134,33 +134,53 @@ fn inspect_entry_point_invokes_injected_validator() {
 }
 
 #[tokio::test]
-async fn no_validator_accepts_non_lua_entry_text() {
+async fn unknown_runtime_is_refused_before_validator_or_install() {
     let temp = TempDir::new().unwrap();
     let source = temp.path().join("source/polyglot");
     write_non_lua_package(&source, "polyglot", "main.py", Some("python"));
-    let manager = PackageManager::new(test_config(temp.path()));
-
-    let inspection = inspect_package(&source, &HostCapabilities::new()).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let validator = RejectingValidator {
+        calls: calls.clone(),
+        expected_name: "polyglot",
+    };
+    let error = inspect_package_with_validator(&source, &HostCapabilities::new(), Some(&validator))
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("unsupported runtime `python`"),
+        "{error}"
+    );
     assert_eq!(
-        inspection.manifest.runtime.as_deref(),
-        Some("python"),
-        "runtime is parsed from the manifest"
+        calls.load(Ordering::SeqCst),
+        0,
+        "unknown runtime must be refused before runtime validation"
     );
 
-    let locked = manager
+    let manager =
+        PackageManager::new(test_config(temp.path())).with_validator(RejectingValidator {
+            calls: calls.clone(),
+            expected_name: "polyglot",
+        });
+    let error = manager
         .install(
             PackageScope::User,
             &local_spec(&source),
             &InstallOptions::new(),
         )
         .await
-        .unwrap();
-    assert_eq!(locked.name, "polyglot");
-    let installed = manager.user_package_dir().join("polyglot").join("1.0.0");
-    assert_eq!(
-        fs::read_to_string(installed.join("main.py")).unwrap(),
-        "def broken(:\n"
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("unsupported runtime `python`"),
+        "{error}"
     );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(!temp.path().join("config/packages/polyglot").exists());
+
+    // The manifest parser still records the declared runtime verbatim so
+    // callers can inspect why it was refused.
+    let manifest =
+        parse_manifest_toml(&fs::read_to_string(source.join("manifest.toml")).unwrap()).unwrap();
+    assert_eq!(manifest.runtime.as_deref(), Some("python"));
+    assert!(inspect_package(&source, &HostCapabilities::new()).is_err());
 }
 
 #[test]

@@ -137,20 +137,10 @@ async fn reinstall_replaces_atomically_and_failed_install_leaves_old_state() {
         vec!["demo"]
     );
 
-    // Fix the source and reinstall; the same version directory is replaced.
+    // Reinstalling the same version from changed source replaces the
+    // installed tree and records the new digest.
     write_package(&source, "demo", "1.0.0", &["tool:register"]);
-    fs::write(
-        installed.join("main.lua"),
-        "-- stale
-",
-    )
-    .unwrap();
-    fs::write(
-        source.join("main.lua"),
-        "-- fresh
-",
-    )
-    .unwrap();
+    fs::write(source.join("main.lua"), "-- fresh\n").unwrap();
     manager
         .install(
             PackageScope::User,
@@ -542,4 +532,33 @@ fn manager_reports_malformed_lockfile_before_mutation() {
         "{ not json"
     );
     assert!(!config_dir.join("packages").exists());
+}
+
+#[tokio::test]
+async fn install_over_non_semver_directories_selects_deterministic_previous() {
+    let temp = TempDir::new().unwrap();
+    let source = temp.path().join("source/demo");
+    write_package(&source, "demo", "2.0.0", &["tool:register"]);
+    let root = temp.path().join("config/packages/demo");
+    for name in ["alpha", "zeta"] {
+        write_package(&root.join(name), "demo", "1.0.0", &["tool:register"]);
+    }
+
+    let manager = manager(&temp);
+    manager
+        .install(
+            PackageScope::User,
+            &local_spec(&source),
+            &InstallOptions::new(),
+        )
+        .await
+        .unwrap();
+    let lockfile = Lockfile::load(&temp.path().join("config/packages.lock")).unwrap();
+    let entry = lockfile.get("demo").unwrap();
+    assert_eq!(entry.version, "2.0.0");
+    let previous = entry.previous.as_ref().expect("previous generation");
+    assert_eq!(
+        previous.version, "zeta",
+        "non-semver directory fallback must not depend on read_dir order"
+    );
 }

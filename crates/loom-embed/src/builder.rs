@@ -16,9 +16,9 @@ use loom_resources::ResourceLoader;
 use loom_runtime::catalog::{EnvKeys, resolve_model};
 use loom_runtime::services::DEFAULT_SESSIONS_SUBDIR;
 use loom_runtime::{
-    ResolvedModel, RuntimeConfig, RuntimeHooks, RuntimeSession, SessionEventSink, SessionOptions,
-    SessionPaths, SessionServices, app_server_factory, apply_persisted_model, model_list_summaries,
-    options_api_key_store, try_build_catalog_with_base,
+    PackageValidator, ResolvedModel, RuntimeConfig, RuntimeHooks, RuntimeSession, SessionEventSink,
+    SessionOptions, SessionPaths, SessionServices, app_server_factory, apply_persisted_model,
+    model_list_summaries, options_api_key_store, try_build_catalog_with_base,
 };
 use loom_session::{FileSessionStore, SessionStore, Summarizer};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -53,6 +53,17 @@ fn default_extension_host_factory() -> Option<Arc<dyn ExtensionHostFactory>> {
     }
 }
 
+fn default_package_validator() -> Option<Arc<dyn PackageValidator>> {
+    #[cfg(feature = "scripting")]
+    {
+        Some(Arc::new(loom_script::LuaPackageValidator::new()))
+    }
+    #[cfg(not(feature = "scripting"))]
+    {
+        None
+    }
+}
+
 /// Builder for an embedded host composed from harness crates.
 ///
 /// Every service is injectable. The builder supplies explicit
@@ -76,6 +87,7 @@ pub struct EmbeddingBuilder {
     clock: Option<Arc<dyn loom_runtime::Clock>>,
     event_sink: Option<Arc<dyn SessionEventSink>>,
     extension_host: Option<ExtensionHostOption>,
+    package_validator: Option<Arc<dyn PackageValidator>>,
     hooks: RuntimeHooks,
     ui_broker: Option<Arc<dyn ExtUiBroker>>,
     host_ui_broker: Option<Arc<dyn HostUiBroker>>,
@@ -104,6 +116,7 @@ impl EmbeddingBuilder {
             clock: None,
             event_sink: None,
             extension_host: None,
+            package_validator: None,
             hooks: RuntimeHooks::default(),
             ui_broker: None,
             host_ui_broker: None,
@@ -215,6 +228,13 @@ impl EmbeddingBuilder {
         self
     }
 
+    /// Overrides the package entry validator. When unset, the bundled Lua
+    /// validator is used if the `scripting` feature is enabled.
+    pub fn with_package_validator(mut self, validator: Arc<dyn PackageValidator>) -> Self {
+        self.package_validator = Some(validator);
+        self
+    }
+
     /// Effective extension host option (defaulting to [`ExtensionHostOption::Default`]).
     pub fn extension_host_option(&self) -> ExtensionHostOption {
         self.extension_host
@@ -309,7 +329,14 @@ impl EmbeddingBuilder {
             ExtensionHostOption::Disabled => None,
             ExtensionHostOption::Custom(factory) => Some(factory),
         };
-        options.with_extension_host(factory)
+        let options = options.with_extension_host(factory);
+        match &self.package_validator {
+            Some(validator) => options.with_package_validator(validator.clone()),
+            None => match default_package_validator() {
+                Some(validator) => options.with_package_validator(validator),
+                None => options,
+            },
+        }
     }
 
     fn base_catalog(&self, options: &SessionOptions) -> ModelCatalog {

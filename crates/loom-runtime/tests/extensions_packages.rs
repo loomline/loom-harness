@@ -5,7 +5,10 @@ use std::sync::{Arc, Mutex};
 use loom_core::LoomError;
 use loom_ext::HostCapabilities;
 use loom_layout::WorkspaceLayout;
-use loom_packages::{InstallOptions, PackageResult, PackageScope, PackageValidator};
+use loom_packages::{
+    InstallOptions, LockedPackage, Lockfile, PackageResult, PackageScope, PackageValidator,
+    package_tree_digest,
+};
 use loom_resources::{ResourceSet, ResourceSource};
 use loom_runtime::extensions::{
     PackageLayerOptions, build_package_manager, discover_installed_packages,
@@ -34,6 +37,58 @@ fn skill_file(name: &str, description: &str, body: &str) -> String {
     format!("---\nname: {name}\ndescription: {description}\n---\n{body}\n")
 }
 
+fn lock_installed_package(
+    layout: &WorkspaceLayout,
+    scope: PackageScope,
+    dir: &Path,
+    name: &str,
+    version: &str,
+) {
+    let (root, lock_path) = match scope {
+        PackageScope::User => (
+            layout.user_packages_dir().unwrap().to_path_buf(),
+            layout.user_packages_lockfile().unwrap().to_path_buf(),
+        ),
+        PackageScope::Project => (layout.packages_dir(), layout.packages_lockfile()),
+    };
+    let relative = dir
+        .strip_prefix(&root)
+        .expect("package dir must live under its scope root");
+    let digest = package_tree_digest(dir).unwrap();
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let mut lockfile = Lockfile::load(&lock_path).unwrap();
+    lockfile.upsert(LockedPackage {
+        name: name.to_string(),
+        version: version.to_string(),
+        source: format!("local:{}", dir.display()),
+        resolved: Default::default(),
+        capabilities: Vec::new(),
+        installed_path: Some(relative.to_string_lossy().replace('\\', "/")),
+        digest: Some(digest),
+        dependencies: Vec::new(),
+        linked: false,
+        local_path: None,
+        provenance: None,
+        previous: None,
+    });
+    lockfile.save(&lock_path).unwrap();
+}
+
+fn write_locked_package(
+    layout: &WorkspaceLayout,
+    scope: PackageScope,
+    dir: &Path,
+    name: &str,
+    version: &str,
+    manifest: &str,
+    main_lua: &str,
+) {
+    write_package(dir, manifest, main_lua);
+    lock_installed_package(layout, scope, dir, name, version);
+}
+
 #[test]
 fn package_layer_discovers_user_and_trusted_project_roots_with_custom_state_dir() {
     let dir = tempdir().unwrap();
@@ -48,6 +103,7 @@ fn package_layer_discovers_user_and_trusted_project_roots_with_custom_state_dir(
         &user_dir.join("skills/user.md"),
         &skill_file("user-skill", "User skill", "User body."),
     );
+    lock_installed_package(&layout, PackageScope::User, &user_dir, "user-pkg", "1.0.0");
 
     let project_dir = layout.packages_dir().join("project-pkg/1.0.0");
     write_package(
@@ -58,6 +114,13 @@ fn package_layer_discovers_user_and_trusted_project_roots_with_custom_state_dir(
     write_file(
         &project_dir.join("skills/project.md"),
         &skill_file("project-skill", "Project skill", "Project body."),
+    );
+    lock_installed_package(
+        &layout,
+        PackageScope::Project,
+        &project_dir,
+        "project-pkg",
+        "1.0.0",
     );
 
     // A package under the default `.loom` state dir must not be discovered
@@ -181,16 +244,39 @@ async fn package_layer_uses_lockfile_and_semver_active_version() {
         locked.resources.skill("versioned-skill").unwrap().body,
         "Installed body."
     );
-    assert!(locked.diagnostics.is_empty(), "{:?}", locked.diagnostics);
 
-    fs::remove_file(layout.packages_lockfile()).unwrap();
-    let highest = discover_package_layer(&layout, PackageLayerOptions::new(true));
-    assert_eq!(highest.dirs, vec![higher_dir]);
-    assert_eq!(
-        highest.resources.skill("versioned-skill").unwrap().body,
-        "Higher body."
+    let messages: Vec<String> = locked
+        .diagnostics
+        .iter()
+        .map(|diagnostic| diagnostic.to_string())
+        .collect();
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.contains("unlocked") && message.contains("0.10.0")),
+        "{messages:?}"
     );
-    assert!(highest.diagnostics.is_empty(), "{:?}", highest.diagnostics);
+    assert!(
+        !messages
+            .iter()
+            .any(|message| message.contains("versioned-skill")),
+        "{messages:?}"
+    );
+
+    // Removing the lockfile leaves both version directories unlocked and
+    // therefore unloaded: the lockfile is the discovery authority.
+    fs::remove_file(layout.packages_lockfile()).unwrap();
+    let unlocked = discover_package_layer(&layout, PackageLayerOptions::new(true));
+    assert!(unlocked.dirs.is_empty(), "{:?}", unlocked.dirs);
+    assert!(unlocked.resources.skill("versioned-skill").is_none());
+    assert!(
+        unlocked
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.message.contains("unlocked")),
+        "{:?}",
+        unlocked.diagnostics
+    );
 }
 
 #[test]
@@ -200,19 +286,36 @@ fn package_layer_rejects_invalid_packages_and_satisfies_capability_fixed_point()
     let root = layout.packages_dir();
 
     let bad_manifest = root.join("bad-manifest/1.0.0");
-    write_package(&bad_manifest, "not = [valid toml\n", "-- bad manifest\n");
+    write_locked_package(
+        &layout,
+        PackageScope::Project,
+        &bad_manifest,
+        "bad-manifest",
+        "1.0.0",
+        "not = [valid toml\n",
+        "-- bad manifest\n",
+    );
 
     let bad_req = root.join("bad-req/1.0.0");
-    write_package(
+    write_locked_package(
+        &layout,
+        PackageScope::Project,
         &bad_req,
+        "bad-req",
+        "1.0.0",
         "name = \"bad-req\"\nversion = \"1.0.0\"\nrequires = [\"tool:missing\"]\n",
         "-- bad req\n",
     );
 
     let bad_entry = root.join("bad-entry/1.0.0");
-    write_file(
-        &bad_entry.join("manifest.toml"),
+    write_locked_package(
+        &layout,
+        PackageScope::Project,
+        &bad_entry,
+        "bad-entry",
+        "1.0.0",
         "name = \"bad-entry\"\nversion = \"1.0.0\"\nentry = \"missing.lua\"\n",
+        "-- stray main\n",
     );
 
     let missing_skill = root.join("d-needs-missing/1.0.0");
@@ -224,6 +327,13 @@ fn package_layer_rejects_invalid_packages_and_satisfies_capability_fixed_point()
     write_file(
         &missing_skill.join("skills/s.md"),
         &skill_file("needs-missing-skill", "Missing", "Should not load."),
+    );
+    lock_installed_package(
+        &layout,
+        PackageScope::Project,
+        &missing_skill,
+        "d-needs-missing",
+        "1.0.0",
     );
 
     // `a-consumer` sorts before its provider; the fixed point must accept it
@@ -237,6 +347,13 @@ fn package_layer_rejects_invalid_packages_and_satisfies_capability_fixed_point()
     write_file(
         &consumer.join("skills/consumer.md"),
         &skill_file("consumer-skill", "Consumer", "Consumer body."),
+    );
+    lock_installed_package(
+        &layout,
+        PackageScope::Project,
+        &consumer,
+        "a-consumer",
+        "1.0.0",
     );
 
     let base_consumer = root.join("e-base-consumer/1.0.0");
@@ -253,6 +370,13 @@ fn package_layer_rejects_invalid_packages_and_satisfies_capability_fixed_point()
             "Base consumer body.",
         ),
     );
+    lock_installed_package(
+        &layout,
+        PackageScope::Project,
+        &base_consumer,
+        "e-base-consumer",
+        "1.0.0",
+    );
 
     let provider = root.join("z-provider/1.0.0");
     write_package(
@@ -263,6 +387,13 @@ fn package_layer_rejects_invalid_packages_and_satisfies_capability_fixed_point()
     write_file(
         &provider.join("skills/provider.md"),
         &skill_file("z-provider-skill", "Provider", "Provider body."),
+    );
+    lock_installed_package(
+        &layout,
+        PackageScope::Project,
+        &provider,
+        "z-provider",
+        "1.0.0",
     );
 
     let mut base = ResourceSet::default();
@@ -450,19 +581,19 @@ fn package_layer_loads_resources_themes_filters_and_subagents() {
     let dir = tempdir().unwrap();
     let layout = layout_in(&dir);
     let package_dir = layout.packages_dir().join("feature-pkg/1.0.0");
-    write_package(
-        &package_dir,
+    write_file(
+        &package_dir.join("manifest.toml"),
         r#"name = "feature-pkg"
 version = "1.0.0"
 description = "Feature package"
 skills = ["skills/visible.md", "skills/hidden.md"]
 prompts = ["prompts/shown.md", "prompts/dropped.md"]
 themes = ["themes/neon.json"]
-subagents = ["agents/reviewer.json", "agents/lint.toml", "agents/bad.json"]
+subagents = ["agents/reviewer.json", "agents/lint.toml"]
 resource_filters = ["!skills/hidden*", "!prompts/dropped*"]
 "#,
-        "-- feature package\n",
     );
+    write_file(&package_dir.join("main.lua"), "-- feature package\n");
     write_file(
         &package_dir.join("skills/visible.md"),
         &skill_file("visible-skill", "Visible", "Visible body."),
@@ -491,7 +622,28 @@ resource_filters = ["!skills/hidden*", "!prompts/dropped*"]
         &package_dir.join("agents/lint.toml"),
         "name = \"lint\"\ndescription = \"Lint from package\"\nprompt = \"LINT PROMPT\"\n",
     );
-    write_file(&package_dir.join("agents/bad.json"), "{}\n");
+    lock_installed_package(
+        &layout,
+        PackageScope::Project,
+        &package_dir,
+        "feature-pkg",
+        "1.0.0",
+    );
+
+    let bad_dir = layout.packages_dir().join("bad-agent/1.0.0");
+    write_package(
+        &bad_dir,
+        "name = \"bad-agent\"\nversion = \"1.0.0\"\nsubagents = [\"agents/bad.json\"]\n",
+        "-- bad agent package\n",
+    );
+    write_file(&bad_dir.join("agents/bad.json"), "{}\n");
+    lock_installed_package(
+        &layout,
+        PackageScope::Project,
+        &bad_dir,
+        "bad-agent",
+        "1.0.0",
+    );
 
     let layer = discover_package_layer(&layout, PackageLayerOptions::new(true));
     assert_eq!(layer.dirs, vec![package_dir]);
@@ -530,5 +682,147 @@ resource_filters = ["!skills/hidden*", "!prompts/dropped*"]
             .any(|diagnostic| diagnostic.message.contains("invalid subagent definition")),
         "{:?}",
         layer.diagnostics
+    );
+}
+
+#[test]
+fn package_layer_skips_tampered_unlocked_and_malformed_lockfile_packages() {
+    let dir = tempdir().unwrap();
+    let layout = layout_in(&dir);
+    let locked = layout.packages_dir().join("locked/1.0.0");
+    write_package(
+        &locked,
+        "name = \"locked\"\nversion = \"1.0.0\"\nskills = [\"s.md\"]\n",
+        "-- locked\n",
+    );
+    write_file(
+        &locked.join("s.md"),
+        &skill_file("locked-skill", "Locked", "Locked body."),
+    );
+    lock_installed_package(&layout, PackageScope::Project, &locked, "locked", "1.0.0");
+    fs::write(locked.join("main.lua"), "-- tampered\n").unwrap();
+    let unlocked = layout.packages_dir().join("unlocked/1.0.0");
+    write_package(
+        &unlocked,
+        "name = \"unlocked\"\nversion = \"1.0.0\"\nskills = [\"s.md\"]\n",
+        "-- unlocked\n",
+    );
+    write_file(
+        &unlocked.join("s.md"),
+        &skill_file("unlocked-skill", "Unlocked", "Unlocked body."),
+    );
+
+    let layer = discover_package_layer(&layout, PackageLayerOptions::new(true));
+    assert!(layer.dirs.is_empty(), "{:?}", layer.dirs);
+    assert!(layer.resources.skill("locked-skill").is_none());
+    assert!(layer.resources.skill("unlocked-skill").is_none());
+    let messages: Vec<String> = layer
+        .diagnostics
+        .iter()
+        .map(|diagnostic| diagnostic.to_string())
+        .collect();
+    let joined = messages.join("\n");
+    assert!(joined.contains("digest mismatch"), "{joined}");
+    assert!(joined.contains("unlocked"), "{joined}");
+
+    // A malformed project lockfile fails closed for that scope without
+    // affecting the user scope or panicking session startup.
+    let user = layout.user_packages_dir().unwrap().join("user-pkg/1.0.0");
+    write_package(
+        &user,
+        "name = \"user-pkg\"\nversion = \"1.0.0\"\nskills = [\"s.md\"]\n",
+        "-- user\n",
+    );
+    write_file(
+        &user.join("s.md"),
+        &skill_file("user-skill", "User", "User body."),
+    );
+    lock_installed_package(&layout, PackageScope::User, &user, "user-pkg", "1.0.0");
+    fs::write(layout.packages_lockfile(), "{ not json").unwrap();
+
+    let layer = discover_package_layer(&layout, PackageLayerOptions::new(true));
+    assert_eq!(layer.dirs, vec![user]);
+    assert!(layer.resources.skill("user-skill").is_some());
+    assert!(layer.resources.skill("locked-skill").is_none());
+    let messages: Vec<String> = layer
+        .diagnostics
+        .iter()
+        .map(|diagnostic| diagnostic.to_string())
+        .collect();
+    let joined = messages.join("\n");
+    assert!(
+        joined.contains("failed to load package lockfile"),
+        "{joined}"
+    );
+}
+
+#[test]
+fn package_layer_rejects_manifest_identity_mismatch_and_unknown_runtime() {
+    let dir = tempdir().unwrap();
+    let layout = layout_in(&dir);
+    let package_dir = layout.packages_dir().join("renamed/1.0.0");
+    write_package(
+        &package_dir,
+        "name = \"other-name\"\nversion = \"1.0.0\"\nskills = [\"s.md\"]\n",
+        "-- renamed\n",
+    );
+    write_file(
+        &package_dir.join("s.md"),
+        &skill_file("renamed-skill", "Renamed", "Renamed body."),
+    );
+    lock_installed_package(
+        &layout,
+        PackageScope::Project,
+        &package_dir,
+        "renamed",
+        "1.0.0",
+    );
+
+    let polyglot = layout.packages_dir().join("polyglot/1.0.0");
+    write_locked_package(
+        &layout,
+        PackageScope::Project,
+        &polyglot,
+        "polyglot",
+        "1.0.0",
+        "name = \"polyglot\"\nversion = \"1.0.0\"\nruntime = \"python\"\nskills = [\"s.md\"]\n",
+        "-- python package\n",
+    );
+    write_file(
+        &polyglot.join("s.md"),
+        &skill_file("polyglot-skill", "Polyglot", "Polyglot body."),
+    );
+    lock_installed_package(
+        &layout,
+        PackageScope::Project,
+        &polyglot,
+        "polyglot",
+        "1.0.0",
+    );
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let validator = Arc::new(RecordingValidator {
+        calls: calls.clone(),
+        reject: false,
+    });
+    let layer = discover_package_layer(
+        &layout,
+        PackageLayerOptions::new(true).with_validator(validator),
+    );
+    assert!(layer.dirs.is_empty(), "{:?}", layer.dirs);
+    let messages: Vec<String> = layer
+        .diagnostics
+        .iter()
+        .map(|diagnostic| diagnostic.to_string())
+        .collect();
+    let joined = messages.join("\n");
+    assert!(joined.contains("manifest identity mismatch"), "{joined}");
+    assert!(joined.contains("unsupported runtime"), "{joined}");
+    assert!(
+        !calls
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains(&"polyglot".to_string()),
+        "unknown runtime must be refused before validator parsing"
     );
 }
