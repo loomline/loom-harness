@@ -1,17 +1,19 @@
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
+use async_trait::async_trait;
 use loom_coding_agent::config::{Config, ModelOverride, SubagentDefinitionConfig};
 use loom_coding_agent::permission::PlanModeState;
 use loom_coding_agent::session::{CodingSession, sessions_dir};
 use loom_coding_agent::{CodingPermissionSnapshot, SubagentContext, SubagentHost};
 use loom_core::{
     AgentEndReason, CancellationToken, ContentBlock, HookRegistry, Message, ModelEvent,
-    ModelParams, ModelProvider, PermissionMode, Role, Toolkit,
+    ModelParams, ModelProvider, PermissionMode, Role, Tool, ToolContext, ToolResult, Toolkit,
 };
 use loom_resources::ResourceSet;
-use loom_session::{FileSessionStore, SessionStore};
-use loom_subagent::SubagentDefinition;
+use loom_session::{EntryKind, FileSessionStore, SessionStore, SubagentNotificationKind};
+use loom_subagent::{ChildSessionMode, ChildSessionSpec, SubagentDefinition};
 use loom_testing::ScriptedProvider;
 use serde_json::json;
 
@@ -401,4 +403,115 @@ async fn switch_model_rejects_definition_invalid_for_new_parent_provider() {
         .switch_model("claude-sonnet-4-5")
         .expect_err("anthropic switch must reject openai-only definition");
     assert!(error.message.contains("gpt-4o"), "{error}");
+}
+
+#[test]
+fn host_runtime_uses_configured_max_background_children() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let default_host = SubagentHost::new(host_context(&workspace, test_config())).unwrap();
+    assert_eq!(
+        default_host.runtime().max_background_children(),
+        loom_subagent::DEFAULT_MAX_BACKGROUND_CHILDREN
+    );
+
+    let mut config = test_config();
+    config.subagent.max_background_children = Some(3);
+    let host = SubagentHost::new(host_context(&workspace, config)).unwrap();
+    assert_eq!(host.runtime().max_background_children(), 3);
+}
+
+struct EchoTool;
+
+#[async_trait]
+impl Tool for EchoTool {
+    fn name(&self) -> &str {
+        "echo"
+    }
+
+    fn description(&self) -> &str {
+        "echo"
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        json!({"type": "object"})
+    }
+
+    async fn execute(&self, _args: serde_json::Value, _ctx: ToolContext) -> ToolResult {
+        ToolResult::text("ok")
+    }
+}
+
+#[tokio::test]
+async fn delegate_background_prunes_finished_children_before_next_delegation() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mut config = test_config();
+    config.subagent.max_background_children = Some(2);
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(sessions_dir(&workspace)));
+    let parent_id = store.create().unwrap().id;
+    let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Message(Message::assistant_text("first"))],
+        vec![ModelEvent::Message(Message::assistant_text("second"))],
+    ]));
+    let mut context = host_context(&workspace, config);
+    context.store = store.clone();
+    context.session_id = parent_id.clone();
+    context.provider = provider;
+    context.toolkit = Toolkit::new(vec![Arc::new(EchoTool)], Vec::new());
+    let host = SubagentHost::new(context).unwrap();
+    let spec = ChildSessionSpec::new(parent_id.clone(), ChildSessionMode::Fresh)
+        .with_definition(host.resolve_definition("default").unwrap());
+
+    let first = host
+        .delegate_background(spec.clone(), "one", false, None)
+        .await
+        .unwrap();
+    wait_for_completed_notifications(&store, &parent_id, 1).await;
+    assert_eq!(host.runtime().background_child_count(), 1);
+
+    let second = host
+        .delegate_background(spec, "two", false, None)
+        .await
+        .unwrap();
+    assert_ne!(first.child_session_id, second.child_session_id);
+    wait_for_completed_notifications(&store, &parent_id, 2).await;
+    // The finished first child was pruned before the second delegation, so
+    // it does not remain tracked alongside the second under the cap.
+    assert_eq!(host.runtime().background_child_count(), 1);
+}
+
+async fn wait_for_completed_notifications(
+    store: &Arc<dyn SessionStore>,
+    session_id: &str,
+    expected: usize,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let completed = store
+            .load(session_id)
+            .unwrap()
+            .entries
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    &entry.kind,
+                    EntryKind::SubagentNotification {
+                        kind: SubagentNotificationKind::Completed,
+                        ..
+                    }
+                )
+            })
+            .count();
+        if completed >= expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected {expected} completed notifications, saw {completed}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }

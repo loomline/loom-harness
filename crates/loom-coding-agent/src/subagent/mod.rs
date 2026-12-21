@@ -236,6 +236,7 @@ impl SubagentHost {
                 include_bundled_goal,
             ),
         );
+        let max_background_children = context.config.subagent.resolved_max_background_children();
         let runtime = match &context.budget {
             Some(budget) => SubagentRuntime::with_spawner_and_budget(
                 limits,
@@ -243,7 +244,8 @@ impl SubagentHost {
                 budget.clone(),
             ),
             None => SubagentRuntime::with_spawner(limits, Arc::new(TokioSpawner)),
-        };
+        }
+        .with_max_background_children(max_background_children);
         Ok(Self {
             inner: Arc::new(HostInner {
                 runtime: Arc::new(runtime),

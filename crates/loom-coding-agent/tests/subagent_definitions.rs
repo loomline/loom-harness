@@ -156,6 +156,7 @@ max_turns = 3
 max_depth = 2
 timeout_ms = 500
 worktree_cleanup = "clean_on_success"
+max_background_children = 6
 
 [subagents.reviewer]
 description = "reviews code"
@@ -181,6 +182,12 @@ timeout_ms = 1000
     assert_eq!(
         parsed.subagent.worktree_cleanup,
         Some(WorktreeCleanup::CleanOnSuccess)
+    );
+    assert_eq!(parsed.subagent.max_background_children, Some(6));
+    assert_eq!(parsed.subagent.resolved_max_background_children(), 6);
+    assert_eq!(
+        SubagentSettings::default().resolved_max_background_children(),
+        64
     );
     assert_eq!(
         SubagentSettings::default().resolved(),
@@ -219,6 +226,7 @@ timeout_ms = 1000
             max_depth: Some(2),
             timeout_ms: Some(500),
             worktree_cleanup: Some(WorktreeCleanup::Clean),
+            max_background_children: Some(8),
             ..SubagentSettings::default()
         },
         ..Config::default()
@@ -227,6 +235,7 @@ timeout_ms = 1000
         subagent: SubagentSettings {
             max_concurrent: Some(1),
             max_depth: Some(3),
+            max_background_children: Some(4),
             ..SubagentSettings::default()
         },
         ..Config::default()
@@ -236,6 +245,7 @@ timeout_ms = 1000
     assert_eq!(merged.subagent.max_turns, Some(5));
     assert_eq!(merged.subagent.max_depth, Some(3));
     assert_eq!(merged.subagent.timeout_ms, Some(500));
+    assert_eq!(merged.subagent.max_background_children, Some(4));
     assert_eq!(
         merged.subagent.worktree_cleanup,
         Some(WorktreeCleanup::Clean)
@@ -252,7 +262,12 @@ fn subagent_config_validation_rejects_invalid_settings_and_definitions() {
         "[subagent]\ntimeout_ms = 0\n",
         "timeout_ms must be at least 1",
     );
-    for field in ["max_concurrent", "max_turns", "max_depth"] {
+    for field in [
+        "max_concurrent",
+        "max_turns",
+        "max_depth",
+        "max_background_children",
+    ] {
         assert_invalid_definition(
             &format!("[subagent]\n{field} = 0\n"),
             &format!("{field} must be at least 1"),
@@ -342,7 +357,12 @@ model = "anthropic/claude-haiku-4-5"
         &format!("{base}[subagent]\ntimeout_ms = 0\n"),
         "timeout_ms must be at least 1",
     );
-    for field in ["max_concurrent", "max_turns", "max_depth"] {
+    for field in [
+        "max_concurrent",
+        "max_turns",
+        "max_depth",
+        "max_background_children",
+    ] {
         assert_load_invalid(
             &format!("{base}[subagent]\n{field} = 0\n"),
             &format!("{field} must be at least 1"),
@@ -367,12 +387,18 @@ fn session_creation_rejects_invalid_subagent_config() {
         (bad_model, "unknown model `missing-model`".to_string()),
         (bad_timeout, "timeout_ms must be at least 1".to_string()),
     ];
-    for field in ["max_concurrent", "max_turns", "max_depth"] {
+    for field in [
+        "max_concurrent",
+        "max_turns",
+        "max_depth",
+        "max_background_children",
+    ] {
         let mut config = test_config();
         match field {
             "max_concurrent" => config.subagent.max_concurrent = Some(0),
             "max_turns" => config.subagent.max_turns = Some(0),
             "max_depth" => config.subagent.max_depth = Some(0),
+            "max_background_children" => config.subagent.max_background_children = Some(0),
             _ => unreachable!(),
         }
         cases.push((config, format!("{field} must be at least 1")));

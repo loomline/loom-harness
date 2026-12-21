@@ -227,6 +227,7 @@ worktree_cleanup = "keep"
             worktree_cleanup: Some(WorktreeCleanup::Clean),
             child_session_cleanup: None,
             default_background: None,
+            max_background_children: None,
             budget: None,
         },
         ..Config::default()
@@ -240,6 +241,7 @@ worktree_cleanup = "keep"
             worktree_cleanup: None,
             child_session_cleanup: None,
             default_background: None,
+            max_background_children: None,
             budget: None,
         },
         ..Config::default()

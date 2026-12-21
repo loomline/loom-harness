@@ -32,6 +32,10 @@ impl SubagentHost {
         worktree: bool,
         progress: Option<SubagentProgress>,
     ) -> Result<BackgroundHandle, LoomError> {
+        // Finished background entries accumulate between delegations; drop the
+        // non-resumable ones before admitting new work. Persisted parent-child
+        // records still allow a later send_message to cold-resume them.
+        self.inner.runtime.prune_background_children();
         let definition = spec.definition.clone();
         let depth = spec.depth;
         let parent_session_id = spec.parent_session_id.clone();

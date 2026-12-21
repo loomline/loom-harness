@@ -14,7 +14,9 @@ use loom_ext::{AgentKind, BackgroundWorkSummary, ExecutionScope, ScopedExtension
 use loom_providers::ModelInfo;
 use loom_session::Summarizer;
 use loom_subagent::{
-    DELEGATE_TOOL_NAME, SubagentDefinition, apply_tool_filter, ensure_toolset_non_empty,
+    ChildDerivationOptions, CoordinatorHandler, DELEGATE_TOOL_NAME, ParentContext,
+    RESPOND_TO_COORDINATOR_TOOL_NAME, RespondToCoordinatorTool, SUBAGENT_EXCLUDED_TOOLS,
+    SubagentDefinition, SubagentPermissionSnapshot, derive_child_context as host_derive_child,
 };
 
 use crate::artifacts::FileBlobStore;
@@ -23,14 +25,18 @@ use crate::compaction::{CodingCompactionHandler, ProviderSummarizer};
 use crate::config;
 use crate::media::MediaMiddleware;
 use crate::tools::{
-    DelegateTool, RESPOND_TO_COORDINATOR_TOOL_NAME, RespondToCoordinatorTool,
-    SEND_MESSAGE_TOOL_NAME, STOP_SUBAGENT_TOOL_NAME, SendMessageTool, StopSubagentTool,
+    DelegateTool, SEND_MESSAGE_TOOL_NAME, STOP_SUBAGENT_TOOL_NAME, SendMessageTool,
+    StopSubagentTool,
 };
 
 use super::{SubagentContext, SubagentHost};
 use crate::session_build::BUILTIN_ORIGINS_TRACKED;
 
-const SUBAGENT_EXCLUDED_TOOLS: [&str; 3] = ["ask_user", "enter_plan_mode", "exit_plan_mode"];
+const HOST_DELEGATION_TOOL_NAMES: [&str; 3] = [
+    DELEGATE_TOOL_NAME,
+    SEND_MESSAGE_TOOL_NAME,
+    STOP_SUBAGENT_TOOL_NAME,
+];
 
 /// Derive a child's effective context from the immediate parent's context.
 /// Filtering, permission narrowing, workspace selection, and model resolution
@@ -249,74 +255,65 @@ pub(crate) fn derive_child_context(
             assembled_pairs.push((tool.clone(), origin.clone()));
         }
     }
-    let mut origin_by_name: HashMap<String, ToolOrigin> = assembled_pairs
-        .iter()
-        .map(|(tool, origin)| (tool.name().to_string(), origin.clone()))
-        .collect();
-    let assembled_tools: Vec<Arc<dyn Tool>> =
-        assembled_pairs.into_iter().map(|(tool, _)| tool).collect();
-    let mut framework_excluded: Vec<&str> = SUBAGENT_EXCLUDED_TOOLS.to_vec();
-    if depth >= max_depth {
-        framework_excluded.extend([SEND_MESSAGE_TOOL_NAME, STOP_SUBAGENT_TOOL_NAME]);
+    // The generic host derivation consumes the parent's active toolkit, so
+    // rebuild it from the coding-agent-adjusted tools and re-activate deferred
+    // entries; children inherit the same active set without adding groups.
+    let parent_toolkit = Toolkit::new_with_origins(assembled_pairs, Vec::new());
+    for (tool, _) in parent_toolkit.all_tools_with_origins() {
+        if tool.exposure() == ToolExposure::Deferred {
+            let _ = parent_toolkit.activate_tool(tool.name());
+        }
     }
-    let child_tools = apply_tool_filter(
-        assembled_tools,
-        definition,
-        depth,
-        max_depth,
-        &framework_excluded,
-    );
-    ensure_toolset_non_empty(definition, &child_tools)?;
-    let mut child_pairs: Vec<(Arc<dyn Tool>, ToolOrigin)> = child_tools
-        .into_iter()
-        .map(|tool| {
-            let origin = origin_by_name
-                .remove(tool.name())
-                .unwrap_or(ToolOrigin::Builtin);
-            (tool, origin)
-        })
-        .collect();
-    // Injected after the definition filter so allowlists cannot remove the
-    // child's only way to report progress to its coordinator.
+    let handler_host = host.clone();
+    let handler_child_id = child_session_id.to_string();
+    let coordinator_handler: CoordinatorHandler =
+        Arc::new(move |text: String| handler_host.report_to_parent(&handler_child_id, &text));
     let respond: Arc<dyn Tool> = wrap_child_tool(
         Arc::new(RespondToCoordinatorTool::new(
-            host.clone(),
-            child_session_id.to_string(),
+            child_session_id,
+            coordinator_handler,
         )),
         &parent.config,
     );
-    child_pairs.push((respond, ToolOrigin::Builtin));
-
-    let child_tool_names: HashSet<String> = child_pairs
-        .iter()
+    let derivation_options = ChildDerivationOptions::default()
+        .with_depth(depth)
+        .with_max_depth(max_depth)
+        .with_framework_excluded(&SUBAGENT_EXCLUDED_TOOLS)
+        .with_delegation_tool_names(&HOST_DELEGATION_TOOL_NAMES);
+    // The generic snapshot mirrors coding-agent's mode and live plan flag for
+    // structural derivation only; the returned policy is discarded because
+    // CodingPermissionSnapshot owns the live plan state and plan-file overlay.
+    let parent_permission = SubagentPermissionSnapshot::new(
+        parent.permission_snapshot.mode().clone(),
+        Vec::new(),
+        parent.permission_snapshot.is_plan_mode(),
+    );
+    let parent_context = ParentContext {
+        session_id: parent.session_id.clone(),
+        permission_snapshot: parent_permission,
+        toolkit: parent_toolkit,
+        hooks: parent.hooks.clone(),
+        middlewares: parent.middlewares.clone(),
+    };
+    let derived = host_derive_child(
+        &parent_context,
+        child_session_id,
+        definition,
+        &derivation_options,
+        respond,
+    )?;
+    let builtin_tool_names: HashSet<String> = derived
+        .toolkit
+        .all_tools_with_origins()
+        .into_iter()
         .map(|(tool, _)| tool.name().to_string())
-        .collect();
-    // The child toolkit exposes the same active set the parent saw; Deferred
-    // metadata survives origin-preserving derivation, so re-activate those
-    // entries explicitly because the child adds no groups.
-    let child_toolkit = Toolkit::new_with_origins(child_pairs, Vec::new());
-    for (tool, _) in child_toolkit.all_tools_with_origins() {
-        if tool.exposure() == ToolExposure::Deferred {
-            let _ = child_toolkit.activate_tool(tool.name());
-        }
-    }
-    let builtin_tool_names: HashSet<String> = child_tool_names
-        .iter()
-        .filter(|name| name.as_str() == RESPOND_TO_COORDINATOR_TOOL_NAME || is_parent_builtin(name))
-        .cloned()
+        .filter(|name| name == RESPOND_TO_COORDINATOR_TOOL_NAME || is_parent_builtin(name))
         .collect();
 
-    let mut hooks = HookRegistry::new();
     let context_hook = parent
         .context_hook
         .as_ref()
         .map(|template| Arc::new(template.for_workspace(&child_workspace)));
-    // `hooks` carries only stateless shared hooks; the workspace-bound context
-    // hook lives in `context_hook` and is rebuilt for each descendant so
-    // ancestor workspaces are never re-applied.
-    for hook in parent.hooks.hooks() {
-        hooks.add(hook.clone());
-    }
     let (extension_hooks, middlewares) = match &child_scoped {
         Some(scoped) => {
             let mut extension_hooks = HookRegistry::new();
@@ -325,7 +322,7 @@ pub(crate) fn derive_child_context(
             }
             (extension_hooks, scoped.middlewares())
         }
-        None => (parent.extension_hooks.clone(), parent.middlewares.clone()),
+        None => (parent.extension_hooks.clone(), derived.middlewares),
     };
 
     Ok(SubagentContext {
@@ -341,9 +338,12 @@ pub(crate) fn derive_child_context(
         session_id: child_session_id.to_string(),
         permission_snapshot,
         resources: parent.resources.clone(),
-        toolkit: child_toolkit,
+        toolkit: derived.toolkit,
         builtin_tool_names,
-        hooks,
+        // `hooks` carries only stateless shared hooks; the workspace-bound
+        // context hook lives in `context_hook` and is rebuilt for each
+        // descendant so ancestor workspaces are never re-applied.
+        hooks: derived.hooks,
         // Only stateless extension middlewares are inherited; child run
         // middlewares are rebuilt from this context's own bindings.
         middlewares,
