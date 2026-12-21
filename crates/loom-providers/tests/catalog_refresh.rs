@@ -240,7 +240,7 @@ async fn refresh_from_url_http_error_returns_error_and_leaves_catalog_unchanged(
         .await;
 
     let mut catalog = ModelCatalog::new();
-    catalog.insert(ModelInfo::new("local", "local", capabilities(1_000)));
+    catalog.insert(ModelInfo::new("local", "local", capabilities(4_000)));
     let before: Vec<ModelInfo> = catalog.iter().cloned().collect();
     let mut cache = CatalogCacheState {
         etag: Some("\"old\"".into()),
@@ -257,6 +257,129 @@ async fn refresh_from_url_http_error_returns_error_and_leaves_catalog_unchanged(
         .await
         .unwrap_err();
     assert_ne!(error.kind, ErrorKind::InvalidRequest);
+    assert_eq!(catalog.iter().cloned().collect::<Vec<_>>(), before);
+    assert_eq!(cache, cache_before);
+    server.verify().await;
+}
+
+#[test]
+fn catalog_insert_and_upsert_reject_invalid_capabilities() {
+    let mut zero = capabilities(4_000);
+    zero.context_window = 0;
+    let mut zero_max = capabilities(4_000);
+    zero_max.max_output_tokens = 0;
+    let mut oversized_max = capabilities(4_000);
+    oversized_max.max_output_tokens = 5_000;
+    let mut negative_pricing = capabilities(4_000);
+    negative_pricing.pricing = Some(loom_providers::ModelPricing {
+        input_per_million: Some(-0.5),
+        ..loom_providers::ModelPricing::default()
+    });
+    let mut non_finite_pricing = capabilities(4_000);
+    non_finite_pricing.pricing = Some(loom_providers::ModelPricing {
+        output_per_million: Some(f64::INFINITY),
+        ..loom_providers::ModelPricing::default()
+    });
+
+    let mut catalog = ModelCatalog::new();
+    for (id, caps) in [
+        ("zero-context", zero),
+        ("zero-max", zero_max),
+        ("oversized-max", oversized_max),
+        ("negative-pricing", negative_pricing),
+        ("non-finite-pricing", non_finite_pricing),
+    ] {
+        let info = ModelInfo::new(id, "custom", caps.clone());
+        catalog.insert(info.clone());
+        assert!(catalog.get(id).is_none(), "{id} must not enter via insert");
+        assert!(catalog.try_insert(info.clone()).is_err(), "{id} try_insert");
+        assert!(catalog.upsert(info.clone()).is_none(), "{id} upsert");
+        assert!(
+            catalog.try_upsert(info).is_err(),
+            "{id} try_upsert must report the error"
+        );
+        assert!(catalog.get(id).is_none(), "{id} must remain absent");
+    }
+
+    let mut invalid_effective = capabilities(4_000);
+    invalid_effective.max_output_tokens = 8_000;
+    let info = ModelInfo::new("effective", "custom", capabilities(4_000))
+        .with_effective(invalid_effective);
+    catalog.insert(info.clone());
+    assert!(catalog.get("effective").is_none());
+    assert!(catalog.try_insert(info).is_err());
+
+    let valid = ModelInfo::new("valid", "custom", capabilities(4_000));
+    catalog.insert(valid.clone());
+    assert_eq!(catalog.get("valid"), Some(&valid));
+}
+
+#[test]
+fn merge_document_skips_invalid_entries_and_try_merge_is_atomic() {
+    let valid = ModelInfo::new("valid", "custom", capabilities(4_000));
+    let invalid = ModelInfo::new("invalid", "custom", capabilities(0));
+    let document = CatalogDocument {
+        models: vec![valid.clone(), invalid.clone()],
+    };
+
+    let mut catalog = ModelCatalog::new();
+    let stats = catalog.merge_document(&document);
+    assert_eq!(
+        stats,
+        CatalogMergeStats {
+            added: 1,
+            replaced: 0
+        }
+    );
+    assert_eq!(catalog.get("valid"), Some(&valid));
+    assert!(catalog.get("invalid").is_none());
+
+    let mut atomic = ModelCatalog::new();
+    let error = atomic.try_merge_document(&document).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Config, "{error:?}");
+    assert!(
+        atomic.is_empty(),
+        "rejected document must not mutate catalog"
+    );
+}
+
+#[tokio::test]
+async fn refresh_from_url_rejects_invalid_capabilities_without_mutation() {
+    let server = MockServer::start().await;
+    let document = CatalogDocument {
+        models: vec![
+            ModelInfo::new("remote-valid", "remote", capabilities(4_000)),
+            ModelInfo::new("remote-invalid", "remote", capabilities(0)),
+        ],
+    };
+    let body = serde_json::to_vec(&document).unwrap();
+    Mock::given(method("GET"))
+        .and(path("/catalog.json"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("etag", "\"bad-caps\"")
+                .set_body_raw(body, "application/json"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut catalog = ModelCatalog::builtin();
+    let before: Vec<ModelInfo> = catalog.iter().cloned().collect();
+    let mut cache = CatalogCacheState {
+        etag: Some("\"old\"".into()),
+        ..CatalogCacheState::default()
+    };
+    let cache_before = cache.clone();
+    let error = catalog
+        .refresh_from_url(
+            &format!("{}/catalog.json", server.uri()),
+            &reqwest::Client::new(),
+            &mut cache,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Config, "{error:?}");
     assert_eq!(catalog.iter().cloned().collect::<Vec<_>>(), before);
     assert_eq!(cache, cache_before);
     server.verify().await;

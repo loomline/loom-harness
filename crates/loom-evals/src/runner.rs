@@ -6,14 +6,86 @@ use loom_core::agent::Agent;
 use loom_core::cancellation::CancellationToken;
 use loom_core::event::{AgentEndReason, AgentEvent};
 use loom_core::message::{ContentBlock, Role};
-use loom_core::permission::PermissionMode;
+use loom_core::permission::{PermissionMode, PermissionPolicy};
 use loom_core::prompt::{PromptSection, SystemPrompt};
 use loom_core::provider::ModelProvider;
+use loom_core::tool::Tool;
 use loom_testing::ScriptedProvider;
 
 use crate::error::EvalError;
 use crate::scenario::Scenario;
 use crate::tools::builtin_tools;
+
+/// Hook that wraps the scenario's [`ScriptedProvider`] before the agent runs;
+/// implementations should delegate to it so request counting stays accurate.
+pub type ProviderSetup = Arc<dyn Fn(Arc<ScriptedProvider>) -> Arc<dyn ModelProvider> + Send + Sync>;
+
+/// Host-supplied execution environment for scenarios. The default reproduces
+/// the standalone `loom-eval` runner: builtin `echo`/`fail` tools,
+/// `eval-model`, bypass permission mode, no host system context, and the
+/// scripted provider unwrapped.
+#[derive(Clone)]
+pub struct ScenarioHost {
+    pub model: String,
+    pub tools: Vec<Arc<dyn Tool>>,
+    pub permission_mode: PermissionMode,
+    pub permission_policy: Option<Arc<dyn PermissionPolicy>>,
+    /// System prompt sections prepended before any scenario `system_prompt`.
+    pub system_context: Vec<PromptSection>,
+    pub provider_setup: Option<ProviderSetup>,
+}
+
+impl Default for ScenarioHost {
+    fn default() -> Self {
+        Self {
+            model: "eval-model".to_string(),
+            tools: builtin_tools(),
+            permission_mode: PermissionMode::new(PermissionMode::BYPASS),
+            permission_policy: None,
+            system_context: Vec::new(),
+            provider_setup: None,
+        }
+    }
+}
+
+impl ScenarioHost {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = model.into();
+        self
+    }
+
+    pub fn with_tools(mut self, tools: impl IntoIterator<Item = Arc<dyn Tool>>) -> Self {
+        self.tools = tools.into_iter().collect();
+        self
+    }
+
+    pub fn with_permission_mode(mut self, permission_mode: PermissionMode) -> Self {
+        self.permission_mode = permission_mode;
+        self
+    }
+
+    pub fn with_permission_policy(mut self, policy: Arc<dyn PermissionPolicy>) -> Self {
+        self.permission_policy = Some(policy);
+        self
+    }
+
+    pub fn with_system_context(
+        mut self,
+        sections: impl IntoIterator<Item = PromptSection>,
+    ) -> Self {
+        self.system_context = sections.into_iter().collect();
+        self
+    }
+
+    pub fn with_provider_setup(mut self, setup: ProviderSetup) -> Self {
+        self.provider_setup = Some(setup);
+        self
+    }
+}
 
 /// Outcome of running one scenario.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,26 +106,43 @@ impl ScenarioResult {
     }
 }
 
-/// Run one in-memory scenario and evaluate its expectations.
+/// Run one in-memory scenario with the default standalone host.
 pub async fn run_scenario(scenario: &Scenario) -> ScenarioResult {
+    run_scenario_with(scenario, &ScenarioHost::default()).await
+}
+
+/// Run one in-memory scenario with a host-supplied execution environment and
+/// evaluate its expectations.
+pub async fn run_scenario_with(scenario: &Scenario, host: &ScenarioHost) -> ScenarioResult {
     let responses = match scenario.to_scripted_responses() {
         Ok(responses) => responses,
         Err(error) => return ScenarioResult::failed(scenario.name.clone(), error.to_string()),
     };
 
     let provider = Arc::new(ScriptedProvider::new(responses));
-    let provider_dyn: Arc<dyn ModelProvider> = provider.clone();
+    let provider_dyn: Arc<dyn ModelProvider> = match &host.provider_setup {
+        Some(setup) => setup(provider.clone()),
+        None => provider.clone(),
+    };
 
-    let mut builder = Agent::builder(provider_dyn, "eval-model")
-        .tools(builtin_tools())
-        .permission_mode(PermissionMode::new(PermissionMode::BYPASS));
-    if let Some(system_prompt) = &scenario.system_prompt {
+    let mut builder = Agent::builder(provider_dyn, host.model.clone())
+        .tools(host.tools.clone())
+        .permission_mode(host.permission_mode.clone());
+    if let Some(policy) = &host.permission_policy {
+        builder = builder.permission_policy(policy.clone());
+    }
+    if !host.system_context.is_empty() || scenario.system_prompt.is_some() {
         let mut prompt = SystemPrompt::new();
-        prompt.push(PromptSection::new(
-            "system",
-            "System",
-            system_prompt.clone(),
-        ));
+        for section in &host.system_context {
+            prompt.push(section.clone());
+        }
+        if let Some(system_prompt) = &scenario.system_prompt {
+            prompt.push(PromptSection::new(
+                "system",
+                "System",
+                system_prompt.clone(),
+            ));
+        }
         builder = builder.system_prompt(prompt);
     }
     if let Some(max_turns) = scenario.max_turns {
@@ -175,13 +264,19 @@ fn end_reason_name(reason: &AgentEndReason) -> &'static str {
 /// files in sorted order. Load/read errors become failed [`ScenarioResult`]s so
 /// callers can report them alongside assertion failures.
 pub async fn run_paths(paths: &[PathBuf]) -> Vec<ScenarioResult> {
+    run_paths_with(paths, &ScenarioHost::default()).await
+}
+
+/// Run every scenario file reachable from `paths` with a host-supplied
+/// execution environment.
+pub async fn run_paths_with(paths: &[PathBuf], host: &ScenarioHost) -> Vec<ScenarioResult> {
     let mut results = Vec::new();
     for path in paths {
         match collect_toml_files(path) {
             Ok(files) => {
                 for file in files {
                     match crate::scenario::load_scenario(&file) {
-                        Ok(scenario) => results.push(run_scenario(&scenario).await),
+                        Ok(scenario) => results.push(run_scenario_with(&scenario, host).await),
                         Err(error) => results.push(ScenarioResult::failed(
                             file.display().to_string(),
                             error.to_string(),

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
@@ -32,6 +32,7 @@ struct State {
     calls: Vec<MockUiCall>,
     documents: BTreeMap<String, UiDocument>,
     handles: BTreeMap<String, ExtensionUiHandle>,
+    closed: BTreeSet<String>,
     pending: BTreeMap<String, UiScript>,
     resources: BTreeMap<String, UiResourceDeclaration>,
     scripts: VecDeque<UiScript>,
@@ -118,7 +119,13 @@ impl MockUiBroker {
     }
 
     pub fn handles(&self) -> Vec<ExtensionUiHandle> {
-        self.lock().handles.values().cloned().collect()
+        let state = self.lock();
+        state
+            .handles
+            .iter()
+            .filter(|(id, _)| !state.closed.contains(*id))
+            .map(|(_, handle)| handle.clone())
+            .collect()
     }
 
     pub fn document(&self, handle: &ExtensionUiHandle) -> Option<UiDocument> {
@@ -179,6 +186,12 @@ impl ExtensionUiBroker for MockUiBroker {
                 format!("unknown ui request: {}", handle.request_id),
             ));
         }
+        if state.closed.contains(&handle.request_id) {
+            return Err(LoomError::new(
+                ErrorKind::NotFound,
+                format!("ui request is closed: {}", handle.request_id),
+            ));
+        }
         state.documents.insert(handle.request_id.clone(), document);
         Ok(())
     }
@@ -196,7 +209,14 @@ impl ExtensionUiBroker for MockUiBroker {
                 format!("unknown ui request: {}", handle.request_id),
             ));
         }
+        if !state.closed.insert(handle.request_id.clone()) {
+            return Err(LoomError::new(
+                ErrorKind::NotFound,
+                format!("ui request is closed: {}", handle.request_id),
+            ));
+        }
         state.documents.remove(&handle.request_id);
+        state.pending.remove(&handle.request_id);
         Ok(())
     }
 
@@ -207,6 +227,12 @@ impl ExtensionUiBroker for MockUiBroker {
             return Err(LoomError::new(
                 ErrorKind::NotFound,
                 format!("unknown ui request: {}", handle.request_id),
+            ));
+        }
+        if state.closed.contains(&handle.request_id) {
+            return Err(LoomError::new(
+                ErrorKind::NotFound,
+                format!("ui request is closed: {}", handle.request_id),
             ));
         }
         match state.pending.get(&handle.request_id) {

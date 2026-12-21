@@ -351,7 +351,7 @@ async fn mock_ui_broker_records_calls_and_tracks_documents() {
     assert_eq!(second.request_id, "ui-2");
     assert_eq!(second.extension, "other");
     assert_eq!(second.generation, 4);
-    assert_eq!(broker.handles().len(), 2);
+    assert_eq!(broker.handles(), vec![second.clone()]);
     let _ = broker.wait(&second).await.unwrap();
 
     let calls = broker.calls();
@@ -455,6 +455,43 @@ async fn mock_ui_broker_rejects_unknown_handles_and_clone_shares_state() {
         assert_eq!(error.kind, ErrorKind::NotFound);
         assert!(error.to_string().contains("unknown ui request: ui-99"));
     }
+}
+
+#[tokio::test]
+async fn mock_ui_broker_close_marks_handle_closed() {
+    let broker = MockUiBroker::new();
+    let handle = broker.show(sample_request("demo", 1, "One")).await.unwrap();
+    broker
+        .close(&handle, Some("done".to_string()))
+        .await
+        .unwrap();
+    assert!(broker.handles().is_empty());
+    assert!(broker.document(&handle).is_none());
+
+    let update_error = broker
+        .update(
+            &handle,
+            UiDocument {
+                title: Some("After close".to_string()),
+                body: Vec::new(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(update_error.kind, ErrorKind::NotFound);
+    assert!(update_error.to_string().contains("ui request is closed"));
+
+    let wait_error = broker.wait(&handle).await.unwrap_err();
+    assert_eq!(wait_error.kind, ErrorKind::NotFound);
+    assert!(wait_error.to_string().contains("ui request is closed"));
+
+    let second_close = broker.close(&handle, None).await.unwrap_err();
+    assert_eq!(second_close.kind, ErrorKind::NotFound);
+    assert!(second_close.to_string().contains("ui request is closed"));
+
+    let next = broker.show(sample_request("demo", 1, "Two")).await.unwrap();
+    assert_eq!(next.request_id, "ui-2");
+    assert_eq!(broker.handles(), vec![next]);
 }
 
 #[tokio::test]

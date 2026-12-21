@@ -10,6 +10,9 @@ mod scenario;
 mod tools;
 
 pub use error::EvalError;
-pub use runner::{ScenarioResult, collect_toml_files, run_paths, run_scenario};
+pub use runner::{
+    ProviderSetup, ScenarioHost, ScenarioResult, collect_toml_files, run_paths, run_paths_with,
+    run_scenario, run_scenario_with,
+};
 pub use scenario::{Expect, ResponseSpec, Scenario, ToolCallSpec, load_scenario, parse_scenario};
 pub use tools::{EchoTool, FailTool, builtin_tools};

@@ -6,7 +6,7 @@ use std::sync::Mutex;
 
 use loom_core::{
     CancellationToken, ExecutionMode, PermissionDecision, PermissionMode, PermissionPolicy,
-    PermissionRequest, Tool, ToolAnnotations, ToolContext, ToolResult,
+    PermissionRequest, Tool, ToolAnnotations, ToolContext, ToolExposure, ToolResult, ToolScope,
 };
 use loom_policy::{GuardedTool, PermissionRule, PolicyEngine};
 use serde_json::{Value, json};
@@ -206,6 +206,98 @@ fn guarded_tool_still_allows_file_edit_annotation_in_accept_edits_mode() {
     );
     let result = block_on_tool(&tool, json!({}));
     assert!(!result.is_error, "{:?}", result.content);
+}
+
+struct MetadataTool {
+    scope: ToolScope,
+    exposure: ToolExposure,
+    namespace: Option<&'static str>,
+    default_active: Option<bool>,
+}
+
+#[async_trait]
+impl Tool for MetadataTool {
+    fn name(&self) -> &str {
+        "metadata"
+    }
+
+    fn description(&self) -> &str {
+        "metadata-bearing tool"
+    }
+
+    fn parameters(&self) -> Value {
+        json!({ "type": "object" })
+    }
+
+    fn scope(&self) -> ToolScope {
+        self.scope
+    }
+
+    fn exposure(&self) -> ToolExposure {
+        self.exposure
+    }
+
+    fn namespace(&self) -> Option<&str> {
+        self.namespace
+    }
+
+    fn default_active(&self) -> bool {
+        self.default_active.unwrap_or(!matches!(
+            self.exposure,
+            ToolExposure::Deferred | ToolExposure::Hidden
+        ))
+    }
+
+    async fn execute(&self, args: Value, _ctx: ToolContext) -> ToolResult {
+        ToolResult::text(format!("metadata: {args}"))
+    }
+}
+
+#[test]
+fn forwards_scope_exposure_namespace_and_default_active_metadata() {
+    let policy: Arc<dyn PermissionPolicy> = Arc::new(FixedPolicy(PermissionDecision::allow()));
+    let cases = [
+        MetadataTool {
+            scope: ToolScope::Main,
+            exposure: ToolExposure::Direct,
+            namespace: None,
+            default_active: None,
+        },
+        MetadataTool {
+            scope: ToolScope::All,
+            exposure: ToolExposure::Deferred,
+            namespace: Some("ext.tools"),
+            default_active: None,
+        },
+        MetadataTool {
+            scope: ToolScope::All,
+            exposure: ToolExposure::Hidden,
+            namespace: Some("internal"),
+            default_active: Some(true),
+        },
+    ];
+
+    for inner in cases {
+        let expected_spec = inner.spec();
+        let expected_scope = inner.scope();
+        let expected_exposure = inner.exposure();
+        let expected_namespace = inner.namespace().map(str::to_string);
+        let expected_active = inner.default_active();
+        let inner: Arc<dyn Tool> = Arc::new(inner);
+        let tool = GuardedTool::new(
+            inner,
+            policy.clone(),
+            PermissionMode::new(PermissionMode::DEFAULT),
+        );
+        assert_eq!(tool.scope(), expected_scope);
+        assert_eq!(tool.exposure(), expected_exposure);
+        assert_eq!(tool.namespace(), expected_namespace.as_deref());
+        assert_eq!(tool.default_active(), expected_active);
+        let spec = tool.spec();
+        assert_eq!(spec.exposure, expected_spec.exposure);
+        assert_eq!(spec.namespace, expected_spec.namespace);
+        assert_eq!(spec.default_active, expected_spec.default_active);
+    }
 }
 
 fn block_on_tool(tool: &GuardedTool, args: Value) -> ToolResult {

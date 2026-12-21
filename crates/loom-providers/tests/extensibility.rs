@@ -321,6 +321,69 @@ fn catalog_overlay_last_duplicate_definition_wins() {
 }
 
 #[test]
+fn catalog_overlay_virtual_base_model_inherits_provider_and_capabilities() {
+    let base_catalog = ModelCatalog::builtin();
+    let base = base_catalog.get("claude-sonnet-4-5").cloned().unwrap();
+    let overlay = ModelCatalogOverlay {
+        removals: vec![],
+        virtual_models: vec![VirtualModelDefinition::inheriting(
+            "sonnet-alias",
+            "claude-sonnet-4-5",
+        )],
+        overrides: vec![],
+    };
+    let catalog = ModelCatalog::from_overlay(&overlay).unwrap();
+    let alias = catalog.get("sonnet-alias").unwrap();
+    assert_eq!(alias.provider, base.provider);
+    assert_eq!(alias.declared, base.declared);
+    assert_eq!(alias.effective, base.declared);
+
+    // Config-defined virtual models resolve inheritance into an explicit
+    // provider and declared capabilities before applying the overlay; direct
+    // overlay inheritance must produce the same entry.
+    let runtime_style = ModelCatalogOverlay {
+        removals: vec![],
+        virtual_models: vec![VirtualModelDefinition {
+            id: "sonnet-alias".into(),
+            provider: base.provider.clone(),
+            base_model: Some("claude-sonnet-4-5".into()),
+            capabilities: base.declared.clone(),
+        }],
+        overrides: vec![],
+    };
+    let runtime_catalog = ModelCatalog::from_overlay(&runtime_style).unwrap();
+    assert_eq!(runtime_catalog.get("sonnet-alias"), Some(alias));
+
+    // Omitted provider/capabilities in serialized overlays inherit as well.
+    let json_overlay: ModelCatalogOverlay = serde_json::from_value(serde_json::json!({
+        "virtual_models": [{"id": "json-alias", "base_model": "claude-sonnet-4-5"}]
+    }))
+    .unwrap();
+    let json_catalog = ModelCatalog::from_overlay(&json_overlay).unwrap();
+    let json_alias = json_catalog.get("json-alias").unwrap();
+    assert_eq!(json_alias.provider, base.provider);
+    assert_eq!(json_alias.declared, base.declared);
+
+    let explicit_overlay = ModelCatalogOverlay {
+        removals: vec![],
+        virtual_models: vec![
+            VirtualModelDefinition::inheriting("explicit", "claude-sonnet-4-5")
+                .with_provider("partner")
+                .with_capabilities(caps(64_000, 8_000)),
+            VirtualModelDefinition::inheriting("chained", "explicit"),
+        ],
+        overrides: vec![],
+    };
+    let catalog = ModelCatalog::from_overlay(&explicit_overlay).unwrap();
+    let explicit = catalog.get("explicit").unwrap();
+    assert_eq!(explicit.provider, "partner");
+    assert_eq!(explicit.declared.context_window, 64_000);
+    let chained = catalog.get("chained").unwrap();
+    assert_eq!(chained.provider, "partner");
+    assert_eq!(chained.declared, explicit.declared);
+}
+
+#[test]
 fn capability_validation_rejects_inconsistent_bounds_and_pricing() {
     assert!(validate_model_capabilities(&caps(1_000, 100)).is_ok());
     let error = validate_model_capabilities(&caps(0, 100)).unwrap_err();

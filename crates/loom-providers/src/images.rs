@@ -13,7 +13,7 @@ const PDF_MEDIA_TYPE: &str = "application/pdf";
 pub struct MediaLimits {
     pub max_image_bytes: usize,
     /// Anthropic accepts base64 PDF documents; the OpenAI chat-completions
-    /// adapter does not accept file media in this phase.
+    /// adapter does not accept file media.
     pub pdf_supported: bool,
 }
 

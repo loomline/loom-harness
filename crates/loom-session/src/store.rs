@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use loom_core::LoomError;
 use uuid::Uuid;
@@ -248,27 +248,28 @@ impl FileSessionStore {
         Self::write_append_buffer(path, &buffer)
     }
 
-    fn session_locks() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<()>>>> {
-        static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    fn session_locks() -> &'static Mutex<HashMap<PathBuf, Weak<Mutex<()>>>> {
+        static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
         LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
+    /// Lock registry shared across store instances pointing at the same path.
+    /// Keys are derived only from explicit paths (never the ambient process
+    /// cwd) and dead weak entries are pruned on every lookup so long-lived
+    /// hosts touching many session directories do not grow the map without
+    /// bound.
     fn session_lock(&self, path: &Path) -> Arc<Mutex<()>> {
-        let absolute = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .map(|cwd| cwd.join(path))
-                .unwrap_or_else(|_| path.to_path_buf())
-        };
-        let key = fs::canonicalize(&absolute).unwrap_or(absolute);
+        let key = lock_key(path);
         let mut locks = Self::session_locks()
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        locks
-            .entry(key)
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(key, Arc::downgrade(&lock));
+        lock
     }
 
     fn read_contents(&self, id: &str) -> Result<(String, bool), LoomError> {
@@ -357,6 +358,48 @@ impl FileSessionStore {
             &[entry.to_json_line(), leaf.to_json_line()],
         )?;
         Ok(entry)
+    }
+}
+
+/// Lock key for an explicit session path without consulting the ambient
+/// process cwd. Relative paths stay relative after lexical normalization;
+/// absolute paths canonicalize when possible so symlinked directories share a
+/// lock, falling back to the lexically normalized path when the file does not
+/// exist yet.
+fn lock_key(path: &Path) -> PathBuf {
+    let normalized = normalize_lock_path(path);
+    if normalized.is_absolute() {
+        fs::canonicalize(&normalized).unwrap_or(normalized)
+    } else {
+        normalized
+    }
+}
+
+fn normalize_lock_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    let absolute = path.is_absolute();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(
+                    normalized.components().next_back(),
+                    Some(Component::Normal(_))
+                ) {
+                    normalized.pop();
+                } else if !absolute {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            Component::RootDir | Component::Prefix(_) | Component::Normal(_) => {
+                normalized.push(component.as_os_str());
+            }
+        }
+    }
+    if normalized.as_os_str().is_empty() && !absolute {
+        PathBuf::from(".")
+    } else {
+        normalized
     }
 }
 
@@ -687,6 +730,59 @@ impl SessionStore for FileSessionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relative_lock_keys_do_not_depend_on_ambient_cwd() {
+        let store = FileSessionStore::new("relative-root/sessions");
+        let path = store.session_path("session-1");
+        assert_eq!(
+            path,
+            PathBuf::from("relative-root/sessions/session-1.jsonl")
+        );
+        assert_eq!(lock_key(&path), path);
+        assert_eq!(
+            lock_key(Path::new("relative-root/sessions/./a/../session-1.jsonl")),
+            path
+        );
+        assert_eq!(
+            lock_key(Path::new("/tmp/../tmp/loom-root/./session-1.jsonl")),
+            PathBuf::from("/tmp/loom-root/session-1.jsonl")
+        );
+    }
+
+    #[test]
+    fn session_lock_is_shared_across_store_instances_and_pruned() {
+        let first = FileSessionStore::new("shared-relative-root");
+        let second = FileSessionStore::new("shared-relative-root");
+        let path = first.session_path("same-session");
+        let left = first.session_lock(&path);
+        let right = second.session_lock(&path);
+        assert!(Arc::ptr_eq(&left, &right));
+        drop(left);
+        drop(right);
+
+        for index in 0..64 {
+            let other = first.session_path(&format!("session-{index}"));
+            let lock = first.session_lock(&other);
+            drop(lock);
+        }
+        let lock = first.session_lock(&first.session_path("final"));
+        let live = FileSessionStore::session_locks()
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|entry| entry.strong_count() > 0)
+            .count();
+        assert_eq!(live, 1, "only the held lock should remain live");
+        drop(lock);
+        let lock = first.session_lock(&first.session_path("final-2"));
+        let registry_len = FileSessionStore::session_locks().lock().unwrap().len();
+        assert_eq!(
+            registry_len, 1,
+            "dead weak entries must be pruned on lookup"
+        );
+        drop(lock);
+    }
 
     #[test]
     fn failed_atomic_write_removes_temp_file() {

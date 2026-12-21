@@ -111,7 +111,7 @@ impl ModelPricing {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ModelCapabilities {
     pub context_window: usize,
     pub max_output_tokens: usize,
@@ -249,13 +249,37 @@ impl ModelCatalog {
         self.models.iter().find(|model| model.id == id)
     }
 
+    /// Insert a model, silently skipping entries whose capabilities fail
+    /// [`validate_model_capabilities`]. Use [`Self::try_insert`] when the
+    /// caller needs the validation error.
     pub fn insert(&mut self, info: ModelInfo) {
-        let _ = self.upsert(info);
+        let _ = self.try_insert(info);
+    }
+
+    /// Validate and insert a model, returning the capability error instead of
+    /// skipping the entry.
+    pub fn try_insert(&mut self, info: ModelInfo) -> Result<(), LoomError> {
+        validate_model_info(&info)?;
+        self.upsert_unchecked(info);
+        Ok(())
     }
 
     /// Insert a model, replacing any existing entry with the same id. Returns
-    /// the previous definition when one was replaced.
+    /// the previous definition when one was replaced. Entries whose
+    /// capabilities are invalid are skipped; use [`Self::try_upsert`] to
+    /// observe the validation error.
     pub fn upsert(&mut self, info: ModelInfo) -> Option<ModelInfo> {
+        self.try_upsert(info).ok().flatten()
+    }
+
+    /// Validate and insert a model, replacing any existing entry with the
+    /// same id.
+    pub fn try_upsert(&mut self, info: ModelInfo) -> Result<Option<ModelInfo>, LoomError> {
+        validate_model_info(&info)?;
+        Ok(self.upsert_unchecked(info))
+    }
+
+    fn upsert_unchecked(&mut self, info: ModelInfo) -> Option<ModelInfo> {
         if let Some(existing) = self.models.iter_mut().find(|model| model.id == info.id) {
             Some(std::mem::replace(existing, info))
         } else {
@@ -338,18 +362,35 @@ impl ModelCatalog {
     /// Merge a catalog document into this catalog. Entries replace existing
     /// definitions with the same id, so a refreshed document overrides builtin
     /// definitions; callers can apply app/config overrides afterwards with
-    /// `insert`.
+    /// `insert`. Entries with invalid capabilities are skipped and excluded
+    /// from the returned counts; use [`Self::try_merge_document`] for an
+    /// all-or-nothing merge that rejects the whole document.
     pub fn merge_document(&mut self, document: &CatalogDocument) -> CatalogMergeStats {
         let mut stats = CatalogMergeStats::default();
         for info in &document.models {
+            if validate_model_info(info).is_err() {
+                continue;
+            }
             if self.models.iter().any(|model| model.id == info.id) {
                 stats.replaced += 1;
             } else {
                 stats.added += 1;
             }
-            self.insert(info.clone());
+            self.upsert_unchecked(info.clone());
         }
         stats
+    }
+
+    /// Validate every model in a document before mutating the catalog. A
+    /// document with any invalid entry is rejected without partial changes.
+    pub fn try_merge_document(
+        &mut self,
+        document: &CatalogDocument,
+    ) -> Result<CatalogMergeStats, LoomError> {
+        for info in &document.models {
+            validate_model_info(info)?;
+        }
+        Ok(self.merge_document(document))
     }
 
     /// Fetch a catalog document over HTTP with conditional GET validators from
@@ -415,7 +456,7 @@ impl ModelCatalog {
             )
             .with_phase(ErrorPhase::Setup)
         })?;
-        let stats = self.merge_document(&document);
+        let stats = self.try_merge_document(&document)?;
         cache_state.etag = etag;
         cache_state.last_modified = last_modified;
         cache_state.fetched_at_ms = Some(now_ms());
@@ -442,6 +483,32 @@ fn now_ms() -> u64 {
 
 fn duration_ms(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn validate_model_info(info: &ModelInfo) -> Result<(), LoomError> {
+    validate_model_capabilities(&info.declared).map_err(|error| {
+        LoomError::new(
+            error.kind,
+            format!(
+                "model `{}` declared capabilities: {}",
+                info.id, error.message
+            ),
+        )
+        .with_retryable(false)
+        .with_phase(ErrorPhase::Setup)
+    })?;
+    validate_model_capabilities(&info.effective).map_err(|error| {
+        LoomError::new(
+            error.kind,
+            format!(
+                "model `{}` effective capabilities: {}",
+                info.id, error.message
+            ),
+        )
+        .with_retryable(false)
+        .with_phase(ErrorPhase::Setup)
+    })?;
+    Ok(())
 }
 
 /// Validate capability invariants shared by provider catalogs and overlays.

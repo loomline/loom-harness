@@ -4,7 +4,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use loom_core::{
     ExecutionMode, PermissionDecision, PermissionMode, PermissionPolicy, PermissionRequest, Tool,
-    ToolAnnotations, ToolContext, ToolResult,
+    ToolAnnotations, ToolContext, ToolExposure, ToolResult, ToolScope,
 };
 
 /// Tool decorator that gates execution through a [`PermissionPolicy`].
@@ -55,6 +55,22 @@ impl Tool for GuardedTool {
 
     fn annotations(&self) -> ToolAnnotations {
         self.inner.annotations()
+    }
+
+    fn scope(&self) -> ToolScope {
+        self.inner.scope()
+    }
+
+    fn exposure(&self) -> ToolExposure {
+        self.inner.exposure()
+    }
+
+    fn namespace(&self) -> Option<&str> {
+        self.inner.namespace()
+    }
+
+    fn default_active(&self) -> bool {
+        self.inner.default_active()
     }
 
     fn is_read_only(&self) -> bool {
