@@ -10,6 +10,12 @@ use std::sync::Arc;
 
 use loom_core::{Tool, ToolOrigin};
 
+pub mod tool_search;
+pub use tool_search::{
+    ToolSearchTool, toolkit_with_tool_search, toolkit_with_tool_search_with_origins,
+    toolkit_with_tool_search_with_origins_policy,
+};
+
 /// Host policy consulted while overlaying external tools onto base tools.
 pub trait ToolOverlayPolicy: Send + Sync {
     /// Whether an external non-builtin registration may be added or replace a
