@@ -102,6 +102,8 @@ pub enum ToolOrigin {
     Extension(String),
     Package(String),
     Mcp(String),
+    /// Host-defined open origin formatted as `custom:<label>`.
+    Custom(String),
 }
 
 impl ToolOrigin {
@@ -116,6 +118,14 @@ impl ToolOrigin {
     pub fn mcp(server: impl Into<String>) -> Self {
         Self::Mcp(server.into())
     }
+
+    pub fn custom(label: impl Into<String>) -> Self {
+        Self::Custom(label.into())
+    }
+
+    pub fn is_builtin(&self) -> bool {
+        matches!(self, Self::Builtin)
+    }
 }
 
 impl fmt::Display for ToolOrigin {
@@ -125,6 +135,7 @@ impl fmt::Display for ToolOrigin {
             Self::Extension(id) => write!(f, "extension:{id}"),
             Self::Package(id) => write!(f, "package:{id}"),
             Self::Mcp(server) => write!(f, "mcp:{server}"),
+            Self::Custom(label) => write!(f, "custom:{label}"),
         }
     }
 }
@@ -146,6 +157,7 @@ impl FromStr for ToolOrigin {
             "extension" => Ok(Self::Extension(id.to_string())),
             "package" => Ok(Self::Package(id.to_string())),
             "mcp" => Ok(Self::Mcp(id.to_string())),
+            "custom" => Ok(Self::Custom(id.to_string())),
             _ => Err(invalid_origin(raw)),
         }
     }
@@ -338,4 +350,47 @@ pub fn parse_tool_args<T: serde::de::DeserializeOwned>(
 
 pub fn schema_for<T: JsonSchema>() -> serde_json::Value {
     serde_json::to_value(schemars::schema_for!(T)).expect("schema serializes to JSON")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_origin_roundtrips_display_from_str_and_serde() {
+        let origin = ToolOrigin::custom("voice");
+        assert_eq!(origin, ToolOrigin::Custom("voice".to_string()));
+        assert_eq!(origin.to_string(), "custom:voice");
+        assert_eq!(ToolOrigin::from_str("custom:voice"), Ok(origin.clone()));
+
+        let json = serde_json::to_value(&origin).unwrap();
+        assert_eq!(json, serde_json::json!("custom:voice"));
+        let decoded: ToolOrigin = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded, origin);
+
+        let namespaced = ToolOrigin::custom("voice:asr");
+        assert_eq!(namespaced.to_string(), "custom:voice:asr");
+        assert_eq!(ToolOrigin::from_str("custom:voice:asr"), Ok(namespaced));
+    }
+
+    #[test]
+    fn empty_or_bare_custom_origin_is_rejected() {
+        for raw in ["custom", "custom:"] {
+            assert!(raw.parse::<ToolOrigin>().is_err(), "must reject {raw:?}");
+            assert!(
+                serde_json::from_value::<ToolOrigin>(serde_json::json!(raw)).is_err(),
+                "serde must reject {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn is_builtin_matches_only_builtin_variant() {
+        assert!(ToolOrigin::Builtin.is_builtin());
+        assert!(!ToolOrigin::extension("ext").is_builtin());
+        assert!(!ToolOrigin::package("pkg").is_builtin());
+        assert!(!ToolOrigin::mcp("server").is_builtin());
+        assert!(!ToolOrigin::custom("voice").is_builtin());
+        assert!(!ToolOrigin::custom("builtin").is_builtin());
+    }
 }

@@ -5,19 +5,27 @@ Two kinds of checks run:
 
 Dependency edges: every ``crates/*/Cargo.toml`` and ``extensions/*/Cargo.toml``
 is parsed across normal, dev, and build dependencies (including target-specific
-tables). Harness crates may not depend on ``loom-coding-agent`` (extension test
-crates may dev-depend); crates with declared forbidden edges (``loom-ext``,
+tables and ``[dependencies.<crate>]`` sub-tables, with ``package =`` renames).
+Harness crates may not depend on ``loom-coding-agent`` (extension test crates
+may dev-depend); crates with declared forbidden edges (``loom-ext``,
+``loom-ext-host``, ``loom-packages``, ``loom-app-server``, ``loom-ext-rpc``,
 ``loom-runtime``, ``loom-embed``) may not take them; ``loom-core`` keeps a
-core-safe dependency allowlist with no I/O crates; ``loom-protocol`` stays
-limited to ``loom-core`` plus a small wire-support allowlist.
+core-safe dependency allowlist with no I/O crates; ``loom-ui-contract`` stays
+pure serde/error types with zero ``loom-core`` or I/O crates; ``loom-protocol``
+stays limited to ``loom-core``, ``loom-ui-contract``, and a small wire-support
+allowlist.
 
 Source scan: non-test production source (``src/``) of crates other than
 ``loom-coding-agent`` may not contain coding-agent state-dir default literals
-(``.loom`` path segments) or coding-agent-specific user-facing strings
-(``loom ext`` command text, ``loom: `` notification titles). Comments and
-inline ``#[cfg(test)]`` modules are ignored; test-only files are skipped.
-Known in-progress violations are recorded in ``SOURCE_ALLOWLIST`` with a
-reason; the list is expected to shrink as remediation lands.
+(``.loom`` path segments), coding-agent-specific user-facing strings
+(``loom ext`` command text, ``loom: `` notification titles), hardcoded job log
+namespaces (``loom:jobs``), ``plan_mode``/``mode:plan`` leaks in
+``loom-ext``/``loom-runtime``/``loom-ext-host``, ``main.lua`` outside
+``loom-script``, or ``builtin:`` origin prefixes in ``loom-ext``/``loom-ext-host``.
+Comments, inline ``#[cfg(test)]`` modules, and test-only files/``tests/``
+subdirectories are skipped. Known in-progress violations are recorded in
+``SOURCE_ALLOWLIST`` with a reason; the list is expected to shrink as
+remediation lands.
 
 Usage:
     python tools/check_boundaries.py [--root DIR]
@@ -49,7 +57,41 @@ DEPENDENCY_KINDS = {
 # dependency kind. Coding-agent edges are handled globally for every non-host
 # crate; the entries here keep the concrete red lines readable.
 FORBIDDEN_EDGES = {
-    "loom-ext": {"loom-script", "loom-app-server", CODING_AGENT},
+    "loom-ext": {
+        "loom-script",
+        "loom-app-server",
+        "loom-packages",
+        "loom-mcp",
+        "loom-providers",
+        "loom-subagent",
+        CODING_AGENT,
+    },
+    "loom-ext-host": {
+        "loom-script",
+        "loom-app-server",
+        "loom-packages",
+        CODING_AGENT,
+    },
+    "loom-packages": {
+        "loom-script",
+        "loom-runtime",
+        "loom-app-server",
+        CODING_AGENT,
+    },
+    "loom-app-server": {
+        "loom-ext",
+        "loom-ext-host",
+        "loom-script",
+        "loom-packages",
+        "loom-runtime",
+        CODING_AGENT,
+    },
+    "loom-ext-rpc": {
+        "loom-script",
+        "loom-runtime",
+        "loom-app-server",
+        CODING_AGENT,
+    },
     "loom-runtime": {"loom-script", CODING_AGENT},
     "loom-embed": {CODING_AGENT},
 }
@@ -85,10 +127,15 @@ CORE_FORBIDDEN_DEPS = frozenset(
     }
 )
 
-# loom-protocol is wire-only: loom-core plus serialization/error support, with
-# optional tokio only for the feature-gated LF codec.
+# loom-ui-contract owns pure UI document/descriptor contracts: no loom-core, no I/O.
+UI_CONTRACT_ALLOWED_DEPS = frozenset({"serde", "serde_json", "thiserror"})
+UI_CONTRACT_ALLOWED_DEV_DEPS = frozenset({"serde_json"})
+
+# loom-protocol is wire-only: loom-core, loom-ui-contract, plus
+# serialization/error support, with optional tokio only for the feature-gated LF
+# codec.
 PROTOCOL_ALLOWED_DEPS = frozenset(
-    {"loom-core", "serde", "serde_json", "thiserror", "tokio"}
+    {"loom-core", "loom-ui-contract", "serde", "serde_json", "thiserror", "tokio"}
 )
 PROTOCOL_ALLOWED_DEV_DEPS = frozenset({"tokio"})
 
@@ -120,18 +167,39 @@ TUI_ALLOWED_DEV_DEPS = frozenset(
     {"insta", "portable-pty", "tempfile", "tokio", "vt100"}
 )
 
-SECTION_RE = re.compile(r"^\[\[?(?P<inner>[^\]]+)\]\]?$")
 DEP_LINE_RE = re.compile(
-    r'^\s*(?:"(?P<quoted>[^"]+)"|(?P<key>[A-Za-z0-9_-]+))'
+    r"""^\s*(?:"(?P<dquoted>[^"]+)"|'(?P<squoted>[^']+)'|(?P<key>[A-Za-z0-9_-]+))"""
     r"(?:\.[A-Za-z0-9_-]+)?\s*="
 )
-PACKAGE_FIELD_RE = re.compile(r'\bpackage\s*=\s*"(?P<package>[^"]+)"')
+PACKAGE_FIELD_RE = re.compile(
+    r"""\bpackage\s*=\s*(?:"(?P<dq>[^"]+)"|'(?P<sq>[^']+)')"""
+)
+PACKAGE_LINE_RE = re.compile(
+    r"""^\s*package\s*=\s*(?:"(?P<dq>[^"]+)"|'(?P<sq>[^']+)')\s*(?:#.*)?$"""
+)
 PACKAGE_NAME_RE = re.compile(r'^\s*name\s*=\s*"(?P<name>[^"]+)"')
 
-# String literal pattern for the source scan.
+# String literal patterns for the source scan.
 STATE_DIR_RE = re.compile(r"(?:^|[/\\])\.loom(?:$|[/\\])")
 LOOM_EXT_RE = re.compile(r"\bloom ext\b")
 NOTIFICATION_TITLE_RE = re.compile(r"(?:^|[\s;])loom: ")
+JOB_LOG_NAMESPACE_RE = re.compile(r"loom:jobs")
+PLAN_MODE_RE = re.compile(r"plan_mode|mode:plan")
+LUA_ENTRY_RE = re.compile(r"main\.lua")
+BUILTIN_PREFIX_RE = re.compile(r"builtin:")
+
+PLAN_MODE_FORBIDDEN_CRATES = frozenset({"loom-ext", "loom-runtime", "loom-ext-host"})
+BUILTIN_PREFIX_FORBIDDEN_CRATES = frozenset({"loom-ext", "loom-ext-host"})
+
+RULE_DETAILS = {
+    "state-dir-default": "coding-agent state-dir literal",
+    "coding-agent-command": "coding-agent CLI text",
+    "coding-agent-notification": "coding-agent notification title",
+    "job-log-namespace": "hardcoded job log namespace",
+    "plan-mode": "coding-agent plan-mode leak",
+    "lua-entry-default": "Lua default entry filename",
+    "builtin-prefix": "hardcoded builtin: origin prefix",
+}
 
 
 @dataclass(frozen=True)
@@ -156,58 +224,213 @@ class AllowlistEntry:
     reason: str
 
 
-# Intentionally empty: no harness crate has a known source-scan exception.
-SOURCE_ALLOWLIST: tuple[AllowlistEntry, ...] = ()
+# Legacy violations slated for removal during the microkernel extension redesign.
+# Entries are phase-tagged and must be removed as each phase lands.
+SOURCE_ALLOWLIST: tuple[AllowlistEntry, ...] = (
+    AllowlistEntry(
+        path="crates/loom-ext/src/extension_session/extension_jobs.rs",
+        rule="job-log-namespace",
+        substring="loom:jobs",
+        reason="legacy loom-ext hardcoded job log namespace slated for removal in Phase 1/2",
+    ),
+    AllowlistEntry(
+        path="crates/loom-ext/src/extension_session/mod.rs",
+        rule="plan-mode",
+        substring="plan_mode",
+        reason="legacy loom-ext plan_mode refusal slated for removal in Phase 1/5",
+    ),
+    AllowlistEntry(
+        path="crates/loom-ext/src/manifest.rs",
+        rule="lua-entry-default",
+        substring="main.lua",
+        reason="legacy loom-ext Lua default entry slated for removal in Phase 1/2",
+    ),
+    AllowlistEntry(
+        path="crates/loom-ext/src/registry.rs",
+        rule="builtin-prefix",
+        substring="builtin:",
+        reason="legacy loom-ext builtin: origin prefix check slated for removal in Phase 1",
+    ),
+    AllowlistEntry(
+        path="crates/loom-runtime/src/session/build.rs",
+        rule="plan-mode",
+        substring="plan_mode",
+        reason="legacy loom-runtime plan_mode host metadata slated for removal in Phase 4/5",
+    ),
+)
 
 
-def _dependency_kind(table: str) -> str | None:
-    if table in DEPENDENCY_KINDS:
-        return DEPENDENCY_KINDS[table]
-    if table.startswith("target."):
-        tail = table.rsplit(".", 1)[-1]
-        return DEPENDENCY_KINDS.get(tail)
+def _extract_section_header(stripped: str) -> str | None:
+    """Return the inner table path of a single-bracket TOML header, or None."""
+    if not stripped.startswith("[") or stripped.startswith("[["):
+        return None
+    quote: str | None = None
+    index = 1
+    length = len(stripped)
+    while index < length:
+        char = stripped[index]
+        if quote is not None:
+            if quote == '"' and char == "\\" and index + 1 < length:
+                index += 2
+                continue
+            if char == quote:
+                quote = None
+            index += 1
+            continue
+        if char in ('"', "'"):
+            quote = char
+            index += 1
+            continue
+        if char == "]":
+            rest = stripped[index + 1 :].lstrip()
+            if rest and not rest.startswith("#"):
+                return None
+            return stripped[1:index].strip()
+        index += 1
     return None
+
+
+def _split_toml_path(table: str) -> list[str] | None:
+    """Split a dotted TOML table path into unquoted segments."""
+    segments: list[str] = []
+    length = len(table)
+    index = 0
+    while index < length:
+        while index < length and table[index].isspace():
+            index += 1
+        if index >= length:
+            return None
+        char = table[index]
+        if char in ('"', "'"):
+            quote = char
+            index += 1
+            chars: list[str] = []
+            closed = False
+            while index < length:
+                current = table[index]
+                if quote == '"' and current == "\\" and index + 1 < length:
+                    chars.append(table[index + 1])
+                    index += 2
+                    continue
+                if current == quote:
+                    closed = True
+                    index += 1
+                    break
+                chars.append(current)
+                index += 1
+            if not closed or not chars:
+                return None
+            segments.append("".join(chars))
+            while index < length and table[index].isspace():
+                index += 1
+        else:
+            start = index
+            while index < length and table[index] not in (".", " ", "\t"):
+                if table[index] in ('"', "'"):
+                    return None
+                index += 1
+            seg = table[start:index]
+            if not seg:
+                return None
+            segments.append(seg)
+            while index < length and table[index].isspace():
+                index += 1
+        if index == length:
+            return segments
+        if table[index] != ".":
+            return None
+        index += 1
+        if index == length:
+            return None
+    return segments or None
+
+
+def _parse_dependency_section(table: str) -> tuple[str, str | None] | None:
+    """Return ``(kind, subtable_key)`` for Cargo dependency tables/sub-tables."""
+    parts = _split_toml_path(table)
+    if not parts:
+        return None
+    if parts[0] in DEPENDENCY_KINDS:
+        if len(parts) == 1:
+            return (DEPENDENCY_KINDS[parts[0]], None)
+        if len(parts) == 2:
+            return (DEPENDENCY_KINDS[parts[0]], parts[1])
+        return None
+    if parts[0] == "target" and len(parts) >= 3 and parts[2] in DEPENDENCY_KINDS:
+        if len(parts) == 3:
+            return (DEPENDENCY_KINDS[parts[2]], None)
+        if len(parts) == 4:
+            return (DEPENDENCY_KINDS[parts[2]], parts[3])
+        return None
+    return None
+
+
+def _package_value(match: re.Match[str]) -> str:
+    return match.group("dq") or match.group("sq")
 
 
 def parse_manifest(path: Path) -> Manifest:
     """Parse package name and dependency edges from a crate manifest."""
     name = path.parent.name
     dependencies: list[Dependency] = []
-    section: str | None = None
     kind: str | None = None
     in_package = False
+    subtable: tuple[str, str, int] | None = None
+    subtable_package: str | None = None
+
+    def flush_subtable() -> None:
+        nonlocal subtable, subtable_package
+        if subtable is not None:
+            key, dep_kind, dep_line = subtable
+            dependencies.append(
+                Dependency(subtable_package or key, dep_kind, dep_line)
+            )
+            subtable = None
+            subtable_package = None
+
     for lineno, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         stripped = raw.strip()
-        if stripped.startswith("#"):
+        if not stripped or stripped.startswith("#"):
             continue
         if stripped.startswith("["):
-            match = SECTION_RE.match(stripped)
-            if match is None:
-                section = None
+            flush_subtable()
+            inner = _extract_section_header(stripped)
+            if inner is None:
                 kind = None
                 in_package = False
                 continue
-            inner = match.group("inner").strip()
-            section = inner
             in_package = inner == "package"
-            kind = None if stripped.startswith("[[") else _dependency_kind(inner)
+            parsed = _parse_dependency_section(inner)
+            if parsed is None:
+                kind = None
+                continue
+            dep_kind, subtable_key = parsed
+            if subtable_key is not None:
+                kind = None
+                subtable = (subtable_key, dep_kind, lineno)
+            else:
+                kind = dep_kind
             continue
         if in_package:
             match = PACKAGE_NAME_RE.match(raw)
             if match is not None:
                 name = match.group("name")
             continue
-        if kind is None:
+        if subtable is not None:
+            match = PACKAGE_LINE_RE.match(raw)
+            if match is not None:
+                subtable_package = _package_value(match)
             continue
-        if stripped.startswith("#") or not stripped:
+        if kind is None:
             continue
         match = DEP_LINE_RE.match(raw)
         if match is None:
             continue
-        key = match.group("quoted") or match.group("key")
+        key = match.group("dquoted") or match.group("squoted") or match.group("key")
         renamed = PACKAGE_FIELD_RE.search(raw)
-        dependency_name = renamed.group("package") if renamed else key
+        dependency_name = _package_value(renamed) if renamed else key
         dependencies.append(Dependency(dependency_name, kind, lineno))
+    flush_subtable()
     return Manifest(name, path.as_posix(), tuple(dependencies))
 
 
@@ -271,6 +494,19 @@ def _dependency_errors(root: Path, manifest_path: Path) -> list[str]:
                 errors.append(
                     f"{location}: loom-core dependency '{dep.name}' "
                     f"({dep.kind}) is not in the core-safe allowlist"
+                )
+        if name == "loom-ui-contract":
+            allowed = (
+                UI_CONTRACT_ALLOWED_DEPS
+                if dep.kind == "normal"
+                else UI_CONTRACT_ALLOWED_DEV_DEPS
+                if dep.kind == "dev"
+                else frozenset()
+            )
+            if dep.name not in allowed:
+                errors.append(
+                    f"{location}: loom-ui-contract dependency '{dep.name}' "
+                    f"({dep.kind}) is not in the UI contract allowlist"
                 )
         if name == "loom-protocol":
             allowed = (
@@ -383,8 +619,12 @@ def string_literals(source: str) -> list[tuple[int, str]]:
     return literals
 
 
-def _is_test_only_source(path: Path) -> bool:
-    return path.name == "tests.rs" or path.name.endswith("_tests.rs")
+def _is_test_only_source(path: Path, src: Path | None = None) -> bool:
+    if path.name == "tests.rs" or path.name.endswith("_tests.rs"):
+        return True
+    if src is not None:
+        return "tests" in path.relative_to(src).parts[:-1]
+    return False
 
 
 def _allowlisted(entry: AllowlistEntry, rel: str, rule: str, content: str) -> bool:
@@ -413,7 +653,7 @@ def _source_errors(root: Path, manifests: list[Manifest]) -> list[str]:
             if not src.is_dir():
                 continue
             for path in sorted(src.rglob("*.rs")):
-                if _is_test_only_source(path):
+                if _is_test_only_source(path, src):
                     continue
                 source = path.read_text(encoding="utf-8")
                 stripped = check_file_size.blank_test_modules(
@@ -421,15 +661,18 @@ def _source_errors(root: Path, manifests: list[Manifest]) -> list[str]:
                 )
                 rel = path.relative_to(root).as_posix()
                 for line, content in string_literals(stripped):
-                    checks = (
+                    checks: list[tuple[str, re.Pattern[str], str]] = [
                         ("state-dir-default", STATE_DIR_RE, content),
                         ("coding-agent-command", LOOM_EXT_RE, content),
-                        (
-                            "coding-agent-notification",
-                            NOTIFICATION_TITLE_RE,
-                            content,
-                        ),
-                    )
+                        ("coding-agent-notification", NOTIFICATION_TITLE_RE, content),
+                        ("job-log-namespace", JOB_LOG_NAMESPACE_RE, content),
+                    ]
+                    if crate_name in PLAN_MODE_FORBIDDEN_CRATES:
+                        checks.append(("plan-mode", PLAN_MODE_RE, content))
+                    if crate_name != "loom-script":
+                        checks.append(("lua-entry-default", LUA_ENTRY_RE, content))
+                    if crate_name in BUILTIN_PREFIX_FORBIDDEN_CRATES:
+                        checks.append(("builtin-prefix", BUILTIN_PREFIX_RE, content))
                     for rule, pattern, literal in checks:
                         if pattern.search(literal) is None:
                             continue
@@ -438,21 +681,10 @@ def _source_errors(root: Path, manifests: list[Manifest]) -> list[str]:
                             for entry in SOURCE_ALLOWLIST
                         ):
                             continue
-                        if rule == "state-dir-default":
-                            detail = (
-                                f"harness crate '{crate_name}' contains a "
-                                f"coding-agent state-dir literal in {literal!r}"
-                            )
-                        elif rule == "coding-agent-command":
-                            detail = (
-                                f"harness crate '{crate_name}' contains "
-                                f"coding-agent CLI text in {literal!r}"
-                            )
-                        else:
-                            detail = (
-                                f"harness crate '{crate_name}' contains a "
-                                f"coding-agent notification title in {literal!r}"
-                            )
+                        detail = (
+                            f"harness crate '{crate_name}' contains "
+                            f"{RULE_DETAILS[rule]} in {literal!r}"
+                        )
                         errors.append(f"{rel}:{line}: {detail}")
     return errors
 

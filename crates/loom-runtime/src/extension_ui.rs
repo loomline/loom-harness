@@ -17,10 +17,8 @@ use loom_app_server::{
 use loom_core::{ErrorKind, LoomError};
 use loom_ext::{
     ExtensionUiBroker as ExtExtensionUiBroker, ExtensionUiHandle, ExtensionUiRequest,
-    ExtensionUiResponse, UiDocument,
+    ExtensionUiResponse, UiDocument, UiResourceDeclaration,
 };
-use loom_protocol::ui::{ExtensionUiResponse as WireResponse, UiDocument as WireDocument};
-use loom_protocol::ui_descriptors::UiResourceDeclaration as WireResourceDeclaration;
 
 /// Shared slot holding the host broker for one session. `None` means no UI
 /// transport is attached (headless, direct session, or before the app-server
@@ -96,37 +94,17 @@ impl SessionExtensionUiBroker {
     }
 }
 
-fn conversion_error(what: &str, error: impl std::fmt::Display) -> LoomError {
-    LoomError::new(
-        ErrorKind::Internal,
-        format!("failed to convert extension UI {what}: {error}"),
-    )
-}
-
-fn to_wire_document(document: UiDocument) -> Result<WireDocument, LoomError> {
-    let value =
-        serde_json::to_value(document).map_err(|error| conversion_error("document", error))?;
-    serde_json::from_value(value).map_err(|error| conversion_error("document", error))
-}
-
-fn from_wire_response(response: WireResponse) -> Result<ExtensionUiResponse, LoomError> {
-    let value =
-        serde_json::to_value(response).map_err(|error| conversion_error("response", error))?;
-    serde_json::from_value(value).map_err(|error| conversion_error("response", error))
-}
-
 #[async_trait]
 impl ExtExtensionUiBroker for SessionExtensionUiBroker {
     async fn show(&self, request: ExtensionUiRequest) -> Result<ExtensionUiHandle, LoomError> {
         let host = self.host()?;
         let session_id = self.session_id();
-        let document = to_wire_document(request.document)?;
         let handle = host
             .show(HostRequest {
                 session_id: session_id.clone(),
                 extension: request.extension.clone(),
                 generation: request.generation,
-                document,
+                document: request.document,
             })
             .await?;
         if handle.session_id != session_id
@@ -159,7 +137,7 @@ impl ExtExtensionUiBroker for SessionExtensionUiBroker {
     ) -> Result<(), LoomError> {
         let host = self.host()?;
         let host_handle = self.host_handle(handle);
-        host.update(&host_handle, to_wire_document(document)?).await
+        host.update(&host_handle, document).await
     }
 
     async fn close(
@@ -179,19 +157,12 @@ impl ExtExtensionUiBroker for SessionExtensionUiBroker {
         let host_handle = self.host_handle(handle);
         let result = host.wait(&host_handle).await;
         self.forget_handle(handle);
-        from_wire_response(result?)
+        result
     }
 
-    async fn declare_resource(
-        &self,
-        declaration: loom_ext::UiResourceDeclaration,
-    ) -> Result<(), LoomError> {
+    async fn declare_resource(&self, declaration: UiResourceDeclaration) -> Result<(), LoomError> {
         let host = self.host()?;
-        let value = serde_json::to_value(declaration)
-            .map_err(|error| conversion_error("resource declaration", error))?;
-        let wire: WireResourceDeclaration = serde_json::from_value(value)
-            .map_err(|error| conversion_error("resource declaration", error))?;
-        host.declare_ui_resource(wire).await
+        host.declare_ui_resource(declaration).await
     }
 
     async fn withdraw_resource(&self, uri: &str) -> Result<(), LoomError> {
@@ -203,14 +174,13 @@ impl ExtExtensionUiBroker for SessionExtensionUiBroker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use loom_ext::UiNode;
-    use loom_protocol::ui::{ExtensionUiAction as WireAction, UiDocument as WireUiDocument};
+    use loom_ext::{ExtensionUiAction, UiNode};
     use serde_json::json;
 
     #[derive(Default)]
     struct HostBrokerLog {
         shows: Vec<HostRequest>,
-        updates: Vec<(HostHandle, WireUiDocument)>,
+        updates: Vec<(HostHandle, UiDocument)>,
         closes: Vec<(HostHandle, Option<String>)>,
         waits: Vec<HostHandle>,
     }
@@ -245,11 +215,7 @@ mod tests {
             Ok(handle)
         }
 
-        async fn update(
-            &self,
-            handle: &HostHandle,
-            document: WireUiDocument,
-        ) -> Result<(), LoomError> {
+        async fn update(&self, handle: &HostHandle, document: UiDocument) -> Result<(), LoomError> {
             self.log
                 .lock()
                 .unwrap()
@@ -271,13 +237,13 @@ mod tests {
             Ok(())
         }
 
-        async fn wait(&self, handle: &HostHandle) -> Result<WireResponse, LoomError> {
+        async fn wait(&self, handle: &HostHandle) -> Result<ExtensionUiResponse, LoomError> {
             self.log.lock().unwrap().waits.push(handle.clone());
             if let Some(error) = &self.wait_error {
                 return Err(error.clone());
             }
-            Ok(WireResponse {
-                action: WireAction::Submitted,
+            Ok(ExtensionUiResponse {
+                action: ExtensionUiAction::Submitted,
                 values: [("target".to_string(), json!("prod"))]
                     .into_iter()
                     .collect(),
@@ -384,13 +350,7 @@ mod tests {
                 session_id: "s-1".to_string(),
                 extension: "ext".to_string(),
                 generation: 3,
-                document: WireUiDocument {
-                    title: Some("Deploy".to_string()),
-                    body: vec![loom_protocol::ui::UiNode::Text {
-                        text: "target".to_string(),
-                        link: None,
-                    }],
-                },
+                document: document(),
             }
         );
         let expected_handle = HostHandle {

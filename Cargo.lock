@@ -1569,6 +1569,7 @@ dependencies = [
  "loom-resources",
  "loom-session",
  "loom-testing",
+ "loom-ui-contract",
  "serde",
  "serde_json",
  "tempfile",
@@ -1674,6 +1675,7 @@ name = "loom-protocol"
 version = "0.1.0"
 dependencies = [
  "loom-core",
+ "loom-ui-contract",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -1864,6 +1866,15 @@ dependencies = [
  "unicode-segmentation",
  "unicode-width 0.2.3",
  "vt100",
+]
+
+[[package]]
+name = "loom-ui-contract"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

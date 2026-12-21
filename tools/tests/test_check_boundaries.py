@@ -273,6 +273,173 @@ class DependencyEdgeTests(unittest.TestCase):
             self.fx.errors(),
         )
 
+    def test_subtable_dependency_detected(self):
+        self.fx.write_crate(
+            "loom-ext",
+            extra_sections='[dependencies.loom-script]\npath = "../loom-script"',
+        )
+        errors = self.fx.errors()
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("'loom-script'", errors[0])
+        self.assertIn("(normal dependency)", errors[0])
+
+    def test_quoted_subtable_dependency_detected(self):
+        self.fx.write_crate(
+            "loom-ext",
+            extra_sections=(
+                '[dependencies."loom-script"]\npath = "../loom-script"\n\n'
+                "[dev-dependencies.'loom-app-server']\n"
+                'path = "../loom-app-server"\n\n'
+                '[build-dependencies."loom-packages"]\n'
+                'path = "../loom-packages"'
+            ),
+        )
+        errors = self.fx.errors()
+        self.assertTrue(any("'loom-script'" in e and "normal" in e for e in errors), errors)
+        self.assertTrue(any("'loom-app-server'" in e and "dev" in e for e in errors), errors)
+        self.assertTrue(any("'loom-packages'" in e and "build" in e for e in errors), errors)
+
+    def test_target_subtable_dependency_detected(self):
+        self.fx.write_crate(
+            "loom-ext",
+            extra_sections=(
+                "[target.'cfg(unix)'.dependencies.loom-coding-agent]\n"
+                'path = "../loom-coding-agent"\n\n'
+                "[target.'cfg(windows)'.dev-dependencies.\"loom-script\"]\n"
+                'path = "../loom-script"\n\n'
+                "[target.x86_64-unknown-linux-gnu.build-dependencies.loom-packages]\n"
+                'path = "../loom-packages"'
+            ),
+        )
+        errors = self.fx.errors()
+        self.assertTrue(any("loom-coding-agent" in e and "normal" in e for e in errors), errors)
+        self.assertTrue(any("'loom-script'" in e and "dev" in e for e in errors), errors)
+        self.assertTrue(any("'loom-packages'" in e and "build" in e for e in errors), errors)
+
+    def test_renamed_subtable_dependency_uses_package_name(self):
+        self.fx.write_crate(
+            "loom-ext",
+            extra_sections=(
+                "[dependencies.alias]\n"
+                'package = "loom-coding-agent"\n'
+                'path = "../loom-coding-agent"\n\n'
+                "[dev-dependencies.other]\n"
+                "package = 'loom-app-server'\n"
+                'version = "0.1.0"'
+            ),
+        )
+        manifest = boundaries.parse_manifest(self.root / "crates/loom-ext/Cargo.toml")
+        self.assertEqual(
+            [(d.name, d.kind) for d in manifest.dependencies],
+            [("loom-coding-agent", "normal"), ("loom-app-server", "dev")],
+        )
+        errors = self.fx.errors()
+        self.assertEqual(len(errors), 2, errors)
+        self.assertTrue(any("loom-coding-agent" in e for e in errors), errors)
+        self.assertTrue(any("'loom-app-server'" in e for e in errors), errors)
+
+    def test_nested_subtable_and_non_dependency_sections_ignored(self):
+        self.fx.write_crate(
+            "loom-ext",
+            extra_sections=(
+                "[dependencies.serde]\n"
+                'version = "1"\n\n'
+                "[dependencies.serde.features]\n"
+                'loom-script = "ignored"\n\n'
+                "[target.'cfg(unix)'.dependencies.serde.meta]\n"
+                'loom-coding-agent = "ignored"\n\n'
+                "[workspace.dependencies.loom-script]\n"
+                'path = "../loom-script"\n\n'
+                "[package.metadata.dependencies.loom-coding-agent]\n"
+                'path = "../loom-coding-agent"'
+            ),
+        )
+        manifest = boundaries.parse_manifest(self.root / "crates/loom-ext/Cargo.toml")
+        self.assertEqual([(d.name, d.kind) for d in manifest.dependencies], [("serde", "normal")])
+        self.assertEqual(self.fx.errors(), [])
+
+    def test_subtable_header_with_trailing_comment(self):
+        self.fx.write_crate(
+            "loom-ext",
+            extra_sections='[dependencies.loom-script] # forbidden\npath = "../loom-script"',
+        )
+        errors = self.fx.errors()
+        self.assertTrue(any("'loom-script'" in e for e in errors), errors)
+
+    def test_loom_ui_contract_allowlist(self):
+        self.fx.write_crate(
+            "loom-ui-contract",
+            normal='serde = "1"\nserde_json = "1"\nthiserror = "2"',
+            dev='serde_json = "1"',
+        )
+        self.assertEqual(self.fx.errors(), [])
+
+    def test_loom_ui_contract_rejects_loom_core_and_tokio(self):
+        self.fx.write_crate(
+            "loom-ui-contract",
+            normal='loom-core = { path = "../loom-core" }\ntokio = "1"',
+            dev='tokio = "1"',
+            build='serde = "1"',
+        )
+        errors = self.fx.errors()
+        self.assertTrue(any("'loom-core'" in e and "UI contract allowlist" in e for e in errors), errors)
+        self.assertTrue(any("'tokio'" in e and "(normal)" in e for e in errors), errors)
+        self.assertTrue(any("'tokio'" in e and "(dev)" in e for e in errors), errors)
+        self.assertTrue(any("'serde'" in e and "(build)" in e for e in errors), errors)
+
+    def test_loom_protocol_allows_loom_ui_contract(self):
+        self.fx.write_crate(
+            "loom-protocol",
+            normal='loom-ui-contract = { path = "../loom-ui-contract" }\nserde = "1"',
+        )
+        self.assertEqual(self.fx.errors(), [])
+
+    def test_expanded_forbidden_edges(self):
+        cases = [
+            ("loom-ext", "loom-packages"),
+            ("loom-ext", "loom-mcp"),
+            ("loom-ext", "loom-providers"),
+            ("loom-ext", "loom-subagent"),
+            ("loom-ext-host", "loom-script"),
+            ("loom-ext-host", "loom-app-server"),
+            ("loom-ext-host", "loom-packages"),
+            ("loom-ext-host", "loom-coding-agent"),
+            ("loom-packages", "loom-script"),
+            ("loom-packages", "loom-runtime"),
+            ("loom-packages", "loom-app-server"),
+            ("loom-app-server", "loom-ext"),
+            ("loom-app-server", "loom-ext-host"),
+            ("loom-app-server", "loom-script"),
+            ("loom-app-server", "loom-packages"),
+            ("loom-app-server", "loom-runtime"),
+            ("loom-ext-rpc", "loom-script"),
+            ("loom-ext-rpc", "loom-runtime"),
+            ("loom-ext-rpc", "loom-app-server"),
+        ]
+        for crate, dep in cases:
+            with self.subTest(crate=crate, dep=dep):
+                tmp = tempfile.TemporaryDirectory()
+                try:
+                    fx = Fixture(Path(tmp.name))
+                    fx.write_crate(crate, normal=f'{dep} = {{ path = "../{dep}" }}')
+                    errors = fx.errors()
+                    self.assertTrue(
+                        any(dep in e for e in errors),
+                        f"expected {crate} -> {dep} to fail, got {errors}",
+                    )
+                finally:
+                    tmp.cleanup()
+
+    def test_allowed_edges_for_new_boundary_crates_pass(self):
+        self.fx.write_crate("loom-packages", normal='loom-ext = { path = "../loom-ext" }')
+        self.fx.write_crate(
+            "loom-app-server",
+            normal='loom-protocol = { path = "../loom-protocol" }',
+        )
+        self.fx.write_crate("loom-ext-rpc", normal='loom-ext = { path = "../loom-ext" }')
+        self.fx.write_crate("loom-ext-host", normal='loom-ext = { path = "../loom-ext" }')
+        self.assertEqual(self.fx.errors(), [])
+
 
 class SourceScanTests(unittest.TestCase):
     def setUp(self):
@@ -414,6 +581,107 @@ class SourceScanTests(unittest.TestCase):
         )
         with mock.patch.object(boundaries, "SOURCE_ALLOWLIST", (entry,)):
             self.assertTrue(self.fx.errors())
+
+    def test_job_log_namespace_fails_in_harness_crate(self):
+        self.fx.write_source(
+            "crates/loom-ext/src/lib.rs",
+            'pub const NS: &str = "loom:jobs";\n',
+        )
+        errors = self.fx.errors()
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("job log namespace", errors[0])
+
+    def test_plan_mode_fails_only_in_restricted_crates(self):
+        for crate in ("loom-ext", "loom-runtime", "loom-ext-host"):
+            with self.subTest(crate=crate):
+                self.fx.write_crate(crate)
+                self.fx.write_source(
+                    f"crates/{crate}/src/lib.rs",
+                    'pub const A: &str = "plan_mode";\npub const B: &str = "mode:plan";\n',
+                )
+        self.fx.write_crate("loom-subagent")
+        self.fx.write_source(
+            "crates/loom-subagent/src/lib.rs",
+            'pub const A: &str = "plan_mode";\npub const B: &str = "mode:plan";\n',
+        )
+        errors = self.fx.errors()
+        for crate in ("loom-ext", "loom-runtime", "loom-ext-host"):
+            self.assertTrue(
+                any(f"crates/{crate}/src/lib.rs:1:" in e and "plan-mode" in e for e in errors),
+                errors,
+            )
+            self.assertTrue(
+                any(f"crates/{crate}/src/lib.rs:2:" in e and "plan-mode" in e for e in errors),
+                errors,
+            )
+        self.assertFalse(any("loom-subagent" in e for e in errors), errors)
+
+    def test_main_lua_fails_outside_loom_script_and_coding_agent(self):
+        self.fx.write_source(
+            "crates/loom-ext/src/lib.rs",
+            'pub const ENTRY: &str = "main.lua";\n',
+        )
+        self.fx.write_crate("loom-packages")
+        self.fx.write_source(
+            "crates/loom-packages/src/lib.rs",
+            'pub const ENTRY: &str = "main.lua";\n',
+        )
+        self.fx.write_crate("loom-script")
+        self.fx.write_source(
+            "crates/loom-script/src/lib.rs",
+            'pub const ENTRY: &str = "main.lua";\n',
+        )
+        self.fx.write_crate("loom-coding-agent")
+        self.fx.write_source(
+            "crates/loom-coding-agent/src/lib.rs",
+            'pub const ENTRY: &str = "main.lua";\n',
+        )
+        errors = self.fx.errors()
+        self.assertTrue(any("crates/loom-ext/src/lib.rs:1:" in e and "Lua default entry" in e for e in errors), errors)
+        self.assertTrue(any("crates/loom-packages/src/lib.rs:1:" in e and "Lua default entry" in e for e in errors), errors)
+        self.assertFalse(any("loom-script" in e for e in errors), errors)
+        self.assertFalse(any("loom-coding-agent" in e for e in errors), errors)
+
+    def test_builtin_prefix_fails_in_ext_and_ext_host(self):
+        self.fx.write_source(
+            "crates/loom-ext/src/lib.rs",
+            'pub const PREFIX: &str = "builtin:";\n',
+        )
+        self.fx.write_crate("loom-ext-host")
+        self.fx.write_source(
+            "crates/loom-ext-host/src/lib.rs",
+            'pub const PREFIX: &str = "builtin:";\n',
+        )
+        self.fx.write_crate("loom-script")
+        self.fx.write_source(
+            "crates/loom-script/src/lib.rs",
+            'pub const PREFIX: &str = "builtin:";\n',
+        )
+        errors = self.fx.errors()
+        self.assertTrue(any("crates/loom-ext/src/lib.rs:1:" in e and "builtin:" in e for e in errors), errors)
+        self.assertTrue(any("crates/loom-ext-host/src/lib.rs:1:" in e and "builtin:" in e for e in errors), errors)
+        self.assertFalse(any("loom-script" in e for e in errors), errors)
+
+    def test_src_tests_subdir_is_ignored(self):
+        self.fx.write_source(
+            "crates/loom-ext/src/feature/tests/helper.rs",
+            'pub const NS: &str = "loom:jobs";\npub const M: &str = "plan_mode";\n',
+        )
+        self.assertEqual(self.fx.errors(), [])
+
+    def test_allowlisted_new_rule_passes(self):
+        self.fx.write_source(
+            "crates/loom-ext/src/lib.rs",
+            'pub const NS: &str = "loom:jobs";\n',
+        )
+        entry = boundaries.AllowlistEntry(
+            path="crates/loom-ext/src/lib.rs",
+            rule="job-log-namespace",
+            substring="loom:jobs",
+            reason="legacy code slated for removal",
+        )
+        with mock.patch.object(boundaries, "SOURCE_ALLOWLIST", (entry,)):
+            self.assertEqual(self.fx.errors(), [])
 
 
 class CliTests(unittest.TestCase):

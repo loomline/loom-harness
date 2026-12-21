@@ -1,0 +1,358 @@
+//! Extension contribution descriptors and open host-defined slots.
+//!
+//! All runtimes emit the same [`ExtensionContribution`] structure regardless of
+//! whether they are native Rust, scripting VMs, or out-of-process RPC plugins.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use loom_core::{CancellationToken, Hook, LoomError, Middleware, ModelProvider, Tool, ToolOrigin};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::abi::origin::ExtensionOrigin;
+use crate::abi::scope::AbiExecutionScope;
+use crate::abi::service::ServiceHandler;
+
+/// Validates that a tool's `is_read_only()` agrees with its declarative
+/// `annotations().read_only_hint`.
+pub fn validate_tool_read_only_consistency(tool: &dyn Tool) -> Result<(), LoomError> {
+    let is_read_only = tool.is_read_only();
+    let hint = tool.annotations().read_only_hint;
+    if is_read_only != hint {
+        return Err(LoomError::config(format!(
+            "tool `{}` has inconsistent read-only metadata: is_read_only()={is_read_only}, annotations().read_only_hint={hint}",
+            tool.name()
+        )));
+    }
+    Ok(())
+}
+
+/// Tool paired with the explicit origin of the extension that contributed it.
+#[derive(Clone)]
+pub struct ToolContribution {
+    pub origin: ExtensionOrigin,
+    pub tool: Arc<dyn Tool>,
+}
+
+impl ToolContribution {
+    pub fn new(origin: ExtensionOrigin, tool: Arc<dyn Tool>) -> Self {
+        Self { origin, tool }
+    }
+
+    pub fn to_tool_origin(&self) -> ToolOrigin {
+        self.origin.to_tool_origin()
+    }
+}
+
+/// Middleware carrying an explicit stable identifier for policy targeting.
+#[derive(Clone)]
+pub struct NamedMiddleware {
+    pub id: String,
+    pub middleware: Arc<dyn Middleware>,
+}
+
+impl NamedMiddleware {
+    pub fn new(id: impl Into<String>, middleware: Arc<dyn Middleware>) -> Self {
+        Self {
+            id: id.into(),
+            middleware,
+        }
+    }
+}
+
+/// How a frontend should handle a command's returned output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandOutputMode {
+    #[default]
+    Display,
+    SubmitToModel,
+    Silent,
+}
+
+/// Rich descriptor metadata for a contributed slash command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RichCommandSpec {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argument_hint: Option<String>,
+    #[serde(default)]
+    pub output_mode: CommandOutputMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub overrides_local: bool,
+}
+
+impl RichCommandSpec {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            description: None,
+            argument_hint: None,
+            output_mode: CommandOutputMode::Display,
+            action: None,
+            hidden: false,
+            overrides_local: false,
+        }
+    }
+}
+
+/// Context passed into an [`AbiCommand::execute`] invocation.
+#[derive(Debug, Clone)]
+pub struct CommandContext {
+    pub scope: AbiExecutionScope,
+    pub cancel: CancellationToken,
+}
+
+/// Result produced by an [`AbiCommand::execute`] invocation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandOutcome {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_mode: Option<CommandOutputMode>,
+}
+
+/// Async slash command contributed by an extension.
+#[async_trait]
+pub trait AbiCommand: Send + Sync {
+    fn spec(&self) -> RichCommandSpec;
+
+    async fn execute(&self, args: &str, ctx: CommandContext) -> Result<CommandOutcome, LoomError>;
+}
+
+/// Model provider contribution plus optional catalog model descriptors.
+#[derive(Clone)]
+pub struct ProviderContribution {
+    pub name: String,
+    pub provider: Arc<dyn ModelProvider>,
+    pub catalog_models: Vec<Value>,
+}
+
+impl ProviderContribution {
+    pub fn new(name: impl Into<String>, provider: Arc<dyn ModelProvider>) -> Self {
+        Self {
+            name: name.into(),
+            provider,
+            catalog_models: Vec::new(),
+        }
+    }
+
+    pub fn with_catalog_models(mut self, catalog_models: Vec<Value>) -> Self {
+        self.catalog_models = catalog_models;
+        self
+    }
+}
+
+/// Category of a lightweight resource descriptor (without coupling to resource I/O).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceKind {
+    Skill,
+    Prompt,
+    Theme,
+    Custom(String),
+}
+
+/// Plain descriptor for a skill, prompt, theme, or host-defined resource.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourceContribution {
+    pub kind: ResourceKind,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(default = "empty_metadata")]
+    pub metadata: Value,
+}
+
+fn empty_metadata() -> Value {
+    Value::Null
+}
+
+/// Namespaced RPC method exposed by an extension (`ext/<extension_id>/<method>`).
+#[derive(Clone)]
+pub struct RpcMethodContribution {
+    pub extension_id: String,
+    pub method: String,
+    pub required_capability: Option<String>,
+    pub handler: Arc<dyn ServiceHandler>,
+}
+
+impl RpcMethodContribution {
+    pub fn new(
+        extension_id: impl Into<String>,
+        method: impl Into<String>,
+        required_capability: Option<String>,
+        handler: Arc<dyn ServiceHandler>,
+    ) -> Self {
+        Self {
+            extension_id: extension_id.into(),
+            method: method.into(),
+            required_capability,
+            handler,
+        }
+    }
+
+    pub fn qualified_name(&self) -> String {
+        format!("ext/{}/{}", self.extension_id, self.method)
+    }
+}
+
+/// Contributions registered by a single extension instance.
+#[derive(Clone)]
+pub struct ExtensionContribution {
+    pub extension_id: String,
+    pub origin: ExtensionOrigin,
+    pub tools: Vec<ToolContribution>,
+    pub hooks: Vec<Arc<dyn Hook>>,
+    pub middlewares: Vec<NamedMiddleware>,
+    pub commands: Vec<Arc<dyn AbiCommand>>,
+    pub providers: Vec<ProviderContribution>,
+    pub resources: Vec<ResourceContribution>,
+    pub subagents: Vec<Value>,
+    pub rpc_methods: Vec<RpcMethodContribution>,
+    pub custom_slots: BTreeMap<String, Vec<Value>>,
+}
+
+impl ExtensionContribution {
+    pub fn new(extension_id: impl Into<String>, origin: ExtensionOrigin) -> Self {
+        Self {
+            extension_id: extension_id.into(),
+            origin,
+            tools: Vec::new(),
+            hooks: Vec::new(),
+            middlewares: Vec::new(),
+            commands: Vec::new(),
+            providers: Vec::new(),
+            resources: Vec::new(),
+            subagents: Vec::new(),
+            rpc_methods: Vec::new(),
+            custom_slots: BTreeMap::new(),
+        }
+    }
+
+    /// Appends one JSON payload into an open host-defined contribution slot.
+    pub fn push_custom_slot(&mut self, slot: impl Into<String>, value: Value) {
+        self.custom_slots
+            .entry(slot.into())
+            .or_default()
+            .push(value);
+    }
+
+    /// Validates contribution invariants before committing a generation.
+    pub fn validate(&self) -> Result<(), LoomError> {
+        for contribution in &self.tools {
+            validate_tool_read_only_consistency(contribution.tool.as_ref())?;
+        }
+        for middleware in &self.middlewares {
+            if middleware.id.trim().is_empty() {
+                return Err(LoomError::config(format!(
+                    "extension `{}` registered a middleware with an empty id",
+                    self.extension_id
+                )));
+            }
+        }
+        for command in &self.commands {
+            if command.spec().name.trim().is_empty() {
+                return Err(LoomError::config(format!(
+                    "extension `{}` registered a command with an empty name",
+                    self.extension_id
+                )));
+            }
+        }
+        for rpc in &self.rpc_methods {
+            if rpc.method.trim().is_empty() {
+                return Err(LoomError::config(format!(
+                    "extension `{}` registered an RPC method with an empty name",
+                    self.extension_id
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Ordered collection of contributions produced by an adapter or generation.
+#[derive(Clone, Default)]
+pub struct ExtensionContributionSet {
+    pub entries: Vec<ExtensionContribution>,
+}
+
+impl ExtensionContributionSet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, contribution: ExtensionContribution) {
+        self.entries.push(contribution);
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        self.entries.extend(other.entries);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn validate(&self) -> Result<(), LoomError> {
+        for entry in &self.entries {
+            entry.validate()?;
+        }
+        Ok(())
+    }
+
+    pub fn tools(&self) -> impl Iterator<Item = &ToolContribution> {
+        self.entries.iter().flat_map(|entry| entry.tools.iter())
+    }
+
+    pub fn hooks(&self) -> impl Iterator<Item = &Arc<dyn Hook>> {
+        self.entries.iter().flat_map(|entry| entry.hooks.iter())
+    }
+
+    pub fn middlewares(&self) -> impl Iterator<Item = &NamedMiddleware> {
+        self.entries
+            .iter()
+            .flat_map(|entry| entry.middlewares.iter())
+    }
+
+    pub fn commands(&self) -> impl Iterator<Item = &Arc<dyn AbiCommand>> {
+        self.entries.iter().flat_map(|entry| entry.commands.iter())
+    }
+
+    pub fn providers(&self) -> impl Iterator<Item = &ProviderContribution> {
+        self.entries.iter().flat_map(|entry| entry.providers.iter())
+    }
+
+    pub fn resources(&self) -> impl Iterator<Item = &ResourceContribution> {
+        self.entries.iter().flat_map(|entry| entry.resources.iter())
+    }
+
+    pub fn subagents(&self) -> impl Iterator<Item = &Value> {
+        self.entries.iter().flat_map(|entry| entry.subagents.iter())
+    }
+
+    pub fn rpc_methods(&self) -> impl Iterator<Item = &RpcMethodContribution> {
+        self.entries
+            .iter()
+            .flat_map(|entry| entry.rpc_methods.iter())
+    }
+
+    pub fn custom_slot(&self, slot: &str) -> Vec<&Value> {
+        self.entries
+            .iter()
+            .filter_map(|entry| entry.custom_slots.get(slot))
+            .flatten()
+            .collect()
+    }
+}

@@ -9,6 +9,7 @@ io = ["dep:tokio"]
 
 [dependencies]
 loom-core = { path = "../loom-core" }
+loom-ui-contract = { path = "../loom-ui-contract" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

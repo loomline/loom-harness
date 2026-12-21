@@ -146,10 +146,20 @@ fn client_capabilities_parse_legacy_and_object_forms() {
     );
     let legacy = parse_client_ui_capabilities(Some(&json!({"extension_ui": true}))).unwrap();
     assert_eq!(legacy.slots, UiCapabilitySlot::ALL.into_iter().collect());
+    assert!(legacy.modals);
     assert!(!legacy.rich_ui);
     assert!(!legacy.ui_resources);
     assert!(legacy.supports_slot(UiSlot::Toast));
     assert!(legacy.supports_render());
+    assert!(legacy.supports_interactive_modal());
+
+    let unsupported = ui_unsupported("rich ui disabled");
+    assert_eq!(unsupported.kind, loom_core::ErrorKind::InvalidRequest);
+    assert_eq!(unsupported.message, "rich ui disabled");
+    assert_eq!(
+        unsupported.details,
+        Some(json!({"reason": REASON_UI_UNSUPPORTED}))
+    );
 
     let object = parse_client_ui_capabilities(Some(&json!({
         "extension_ui": {

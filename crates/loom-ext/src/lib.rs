@@ -58,6 +58,7 @@
 //! helpers so core fail-closed semantics (first non-`Continue` hook decision
 //! wins) remain authoritative.
 
+pub mod abi;
 mod api;
 mod bus;
 mod cache;

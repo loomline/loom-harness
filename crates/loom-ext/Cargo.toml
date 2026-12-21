@@ -8,6 +8,7 @@ loom-core = { path = "../loom-core" }
 loom-layout = { path = "../loom-layout" }
 loom-resources = { path = "../loom-resources" }
 loom-session = { path = "../loom-session" }
+loom-ui-contract = { path = "../loom-ui-contract" }
 async-trait = "0.1"
 jsonschema = { version = "0.66", default-features = false }
 serde = { version = "1", features = ["derive"] }

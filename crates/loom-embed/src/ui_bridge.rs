@@ -3,8 +3,9 @@
 //!
 //! The runtime session translates extension UI calls to the host-facing broker
 //! trait; embedded hosts usually implement the simpler extension-facing trait
-//! (for example `loom_testing::MockUiBroker`). The two document/response types
-//! share the same JSON wire shape, so this bridge converts through serde.
+//! (for example `loom_testing::MockUiBroker`). Both traits share the unified
+//! `loom-ui-contract` document, response, and resource types, so this bridge
+//! forwards them directly without serde round-trips.
 
 use std::sync::{Arc, Mutex};
 
@@ -13,35 +14,11 @@ use loom_app_server::{
     ExtensionUiBroker as HostBroker, ExtensionUiHandle as HostHandle,
     ExtensionUiRequest as HostRequest,
 };
-use loom_core::{ErrorKind, LoomError};
+use loom_core::LoomError;
 use loom_ext::{
     ExtensionUiBroker as ExtBroker, ExtensionUiHandle, ExtensionUiRequest, ExtensionUiResponse,
     UiDocument, UiResourceDeclaration,
 };
-use loom_protocol::ui::{ExtensionUiResponse as WireResponse, UiDocument as WireDocument};
-use loom_protocol::ui_descriptors::UiResourceDeclaration as WireResourceDeclaration;
-
-fn conversion_error(what: &str, error: impl std::fmt::Display) -> LoomError {
-    LoomError::new(
-        ErrorKind::Internal,
-        format!("failed to convert extension UI {what}: {error}"),
-    )
-}
-
-fn wire_to_ext_document(document: WireDocument) -> Result<UiDocument, LoomError> {
-    let value = serde_json::to_value(document).map_err(|e| conversion_error("document", e))?;
-    serde_json::from_value(value).map_err(|e| conversion_error("document", e))
-}
-
-fn ext_to_wire_document(document: UiDocument) -> Result<WireDocument, LoomError> {
-    let value = serde_json::to_value(document).map_err(|e| conversion_error("document", e))?;
-    serde_json::from_value(value).map_err(|e| conversion_error("document", e))
-}
-
-fn ext_to_wire_response(response: ExtensionUiResponse) -> Result<WireResponse, LoomError> {
-    let value = serde_json::to_value(response).map_err(|e| conversion_error("response", e))?;
-    serde_json::from_value(value).map_err(|e| conversion_error("response", e))
-}
 
 fn ext_handle(handle: &HostHandle) -> ExtensionUiHandle {
     ExtensionUiHandle {
@@ -81,13 +58,12 @@ impl ExtUiBrokerAdapter {
 impl HostBroker for ExtUiBrokerAdapter {
     async fn show(&self, request: HostRequest) -> Result<HostHandle, LoomError> {
         let session_id = request.session_id;
-        let document = wire_to_ext_document(request.document)?;
         let handle = self
             .inner
             .show(ExtensionUiRequest {
                 extension: request.extension,
                 generation: request.generation,
-                document,
+                document: request.document,
             })
             .await?;
         self.lock().push((session_id.clone(), handle.clone()));
@@ -99,11 +75,9 @@ impl HostBroker for ExtUiBrokerAdapter {
         })
     }
 
-    async fn update(&self, handle: &HostHandle, document: WireDocument) -> Result<(), LoomError> {
+    async fn update(&self, handle: &HostHandle, document: UiDocument) -> Result<(), LoomError> {
         let handle = ext_handle(handle);
-        self.inner
-            .update(&handle, wire_to_ext_document(document)?)
-            .await
+        self.inner.update(&handle, document).await
     }
 
     async fn close(&self, handle: &HostHandle, reason: Option<String>) -> Result<(), LoomError> {
@@ -113,11 +87,11 @@ impl HostBroker for ExtUiBrokerAdapter {
         result
     }
 
-    async fn wait(&self, handle: &HostHandle) -> Result<WireResponse, LoomError> {
+    async fn wait(&self, handle: &HostHandle) -> Result<ExtensionUiResponse, LoomError> {
         let handle = ext_handle(handle);
         let result = self.inner.wait(&handle).await;
         self.forget(&handle.request_id);
-        ext_to_wire_response(result?)
+        result
     }
 
     async fn close_session(&self, session_id: &str, reason: &str) {
@@ -136,12 +110,8 @@ impl HostBroker for ExtUiBrokerAdapter {
 
     async fn declare_ui_resource(
         &self,
-        declaration: WireResourceDeclaration,
+        declaration: UiResourceDeclaration,
     ) -> Result<(), LoomError> {
-        let value = serde_json::to_value(declaration)
-            .map_err(|e| conversion_error("resource declaration", e))?;
-        let declaration: UiResourceDeclaration = serde_json::from_value(value)
-            .map_err(|e| conversion_error("resource declaration", e))?;
         self.inner.declare_resource(declaration).await
     }
 
@@ -151,7 +121,8 @@ impl HostBroker for ExtUiBrokerAdapter {
 }
 
 /// Converts an extension UI document to the wire shape for hosts that need
-/// both representations.
-pub fn ext_document_to_wire(document: UiDocument) -> Result<WireDocument, LoomError> {
-    ext_to_wire_document(document)
+/// both representations. Both share the same `loom-ui-contract` type, so this
+/// is an infallible identity function kept for caller compatibility.
+pub fn ext_document_to_wire(document: UiDocument) -> Result<UiDocument, LoomError> {
+    Ok(document)
 }
