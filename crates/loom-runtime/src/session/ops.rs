@@ -162,6 +162,12 @@ impl RuntimeSession {
         for (name, handler) in &self.hook_config.command_handlers {
             push(name.clone(), handler.description().to_string());
         }
+        if self.mcp.is_some() {
+            push(
+                "mcp".to_string(),
+                crate::mcp::MCP_COMMAND_DESCRIPTION.to_string(),
+            );
+        }
         for skill in &self.resources.skills {
             push(skill.name.clone(), skill.description.clone());
         }
@@ -189,8 +195,8 @@ impl RuntimeSession {
         errors
     }
 
-    /// Run an extension command, host command handler, skill body, or prompt
-    /// template. Unknown names return `ErrorKind::NotFound`.
+    /// Run an extension command, host command handler, built-in `/mcp`, skill
+    /// body, or prompt template. Unknown names return `ErrorKind::NotFound`.
     pub async fn run_command(&mut self, name: &str, args: &str) -> Result<String, LoomError> {
         self.reload_extensions();
         if let Some(provider) = &self.extension_provider
@@ -200,6 +206,9 @@ impl RuntimeSession {
         }
         if let Some(handler) = self.hook_config.command_handlers.get(name) {
             return handler.handle(args).await;
+        }
+        if name == "mcp" && self.mcp.is_some() {
+            return Ok(self.handle_mcp_command(args).await?.output);
         }
         if let Some(skill) = self.resources.skill(name) {
             return Ok(skill.body.clone());
@@ -211,6 +220,25 @@ impl RuntimeSession {
             ErrorKind::NotFound,
             format!("unknown command: {name}"),
         ))
+    }
+
+    /// Handle `/mcp [list|add|remove|disable|enable|reload]` for this session
+    /// and rebuild the agent when the tool set changes.
+    pub async fn handle_mcp_command(
+        &mut self,
+        arg: &str,
+    ) -> Result<crate::mcp::McpCommandOutcome, LoomError> {
+        let Some(manager) = self.mcp.as_mut() else {
+            return Err(LoomError::new(
+                ErrorKind::NotFound,
+                "MCP is not configured for this session",
+            ));
+        };
+        let outcome = manager.handle_command(arg).await?;
+        if outcome.changed {
+            self.rebuild_agent()?;
+        }
+        Ok(outcome)
     }
 
     pub async fn compact(&mut self, force: bool) -> Result<Option<SessionEntry>, LoomError> {

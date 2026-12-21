@@ -56,10 +56,10 @@ pub use extensions::{
 };
 pub use loom_packages::PackageValidator;
 pub use mcp::{
-    FileOAuthTokenStore, MCP_CONNECT_TIMEOUT, McpCommandOutcome, McpManager, McpServerConfig,
-    McpServerState, McpServerStatus, McpSettings, add_user_server, format_statuses,
-    load_mcp_config, load_mcp_file, project_mcp_config_path, remove_user_server,
-    set_user_server_disabled, user_mcp_config_path, validate_server_config, validate_server_names,
+    FileOAuthTokenStore, MCP_COMMAND_DESCRIPTION, MCP_CONNECT_TIMEOUT, McpCommandOutcome,
+    McpConfig, McpManager, McpServerConfig, McpServerState, McpServerStatus, McpSettings,
+    add_user_server, format_statuses, load_mcp_config, load_mcp_file, remove_user_server,
+    set_user_server_disabled, validate_server_config, validate_server_names,
 };
 pub use middleware::{MiddlewareLayer, MiddlewareSlot, MiddlewareStack, order_middlewares};
 pub use paths::SessionPaths;

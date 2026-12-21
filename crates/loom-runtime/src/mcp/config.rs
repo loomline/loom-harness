@@ -1,233 +1,157 @@
-//! `mcp.json` loading/editing and the file-backed OAuth token store.
+//! Host-parameterized MCP configuration, file editing helpers, and the
+//! file-backed OAuth token store.
+//!
+//! Server entry types, validation, and layered file loading delegate to
+//! `loom_mcp`; the runtime adds explicit-path editing for `/mcp add|remove|
+//! disable|enable` and a checked file token store wrapper.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use loom_core::LoomError;
-use loom_layout::WorkspaceLayout;
-use loom_mcp::{OAuthToken, OAuthTokenStore};
-use serde::{Deserialize, Serialize};
+use loom_mcp::{JsonFileOAuthTokenStore, OAuthToken, OAuthTokenStore};
 use serde_json::{Map, Value};
+
+pub use loom_mcp::{
+    McpServerConfig, McpSettings, load_mcp_file, validate_server_config, validate_server_names,
+};
 
 const AUTH_FILE_NAME: &str = "mcp-auth.json";
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-fn is_false(value: &bool) -> bool {
-    !*value
-}
 
 pub(crate) fn config_error(message: impl Into<String>) -> LoomError {
     LoomError::config(message)
 }
 
-/// One server entry from `mcp.json`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct McpServerConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub command: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub args: Vec<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub env: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub headers: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub disabled: bool,
+/// Host-supplied MCP configuration for a runtime session or manager.
+///
+/// File-backed configs read the explicit host paths; injected settings bypass
+/// files entirely. A manager is created only when the host supplies a config
+/// with at least one source, so absence of MCP options means no MCP activity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpConfig {
+    /// Read optional user and project config files. The project file is read
+    /// only when `project_trusted` is true.
+    Paths {
+        user_config_path: Option<PathBuf>,
+        project_config_path: Option<PathBuf>,
+        project_trusted: bool,
+    },
+    /// Use already-parsed server definitions without touching config files.
+    Settings(McpSettings),
 }
 
-impl McpServerConfig {
-    pub fn command(
-        command: impl Into<String>,
-        args: impl IntoIterator<Item = impl Into<String>>,
+impl McpConfig {
+    pub fn paths(
+        user_config_path: Option<PathBuf>,
+        project_config_path: Option<PathBuf>,
+        project_trusted: bool,
     ) -> Self {
-        Self {
-            command: Some(command.into()),
-            args: args.into_iter().map(Into::into).collect(),
-            ..Self::default()
+        Self::Paths {
+            user_config_path,
+            project_config_path,
+            project_trusted,
         }
     }
 
-    pub fn url(url: impl Into<String>) -> Self {
-        Self {
-            url: Some(url.into()),
-            ..Self::default()
+    pub fn settings(settings: McpSettings) -> Self {
+        Self::Settings(settings)
+    }
+
+    /// True when this config names at least one file source or injects
+    /// settings; an empty path pair configures nothing.
+    pub fn has_sources(&self) -> bool {
+        match self {
+            Self::Paths {
+                user_config_path,
+                project_config_path,
+                ..
+            } => user_config_path.is_some() || project_config_path.is_some(),
+            Self::Settings(_) => true,
+        }
+    }
+
+    pub fn user_config_path(&self) -> Option<&Path> {
+        match self {
+            Self::Paths {
+                user_config_path, ..
+            } => user_config_path.as_deref(),
+            Self::Settings(_) => None,
+        }
+    }
+
+    pub fn project_config_path(&self) -> Option<&Path> {
+        match self {
+            Self::Paths {
+                project_config_path,
+                ..
+            } => project_config_path.as_deref(),
+            Self::Settings(_) => None,
+        }
+    }
+
+    pub fn project_trusted(&self) -> bool {
+        match self {
+            Self::Paths {
+                project_trusted, ..
+            } => *project_trusted,
+            Self::Settings(_) => false,
+        }
+    }
+
+    pub fn hint_path(&self) -> Option<&Path> {
+        self.user_config_path()
+            .or_else(|| self.project_config_path())
+    }
+
+    pub(crate) fn with_user_config_path(&self, path: Option<PathBuf>) -> Self {
+        match self {
+            Self::Paths {
+                project_config_path,
+                project_trusted,
+                ..
+            } => Self::Paths {
+                user_config_path: path,
+                project_config_path: project_config_path.clone(),
+                project_trusted: *project_trusted,
+            },
+            Self::Settings(settings) => Self::Settings(settings.clone()),
+        }
+    }
+
+    /// Load and validate effective settings. Missing files yield empty
+    /// settings; malformed files, invalid entries, namespace collisions, and
+    /// invalid injected settings fail closed.
+    pub fn load(&self) -> Result<McpSettings, LoomError> {
+        match self {
+            Self::Paths {
+                user_config_path,
+                project_config_path,
+                project_trusted,
+            } => load_mcp_config(
+                user_config_path.as_deref(),
+                project_config_path.as_deref(),
+                *project_trusted,
+            ),
+            Self::Settings(settings) => {
+                let path = Path::new("<injected MCP settings>");
+                for (name, config) in &settings.servers {
+                    validate_server_config(path, name, config)?;
+                }
+                validate_server_names(settings)?;
+                Ok(settings.clone())
+            }
         }
     }
 }
 
-/// Effective MCP configuration after merging the user and project layers.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct McpSettings {
-    pub servers: BTreeMap<String, McpServerConfig>,
-}
-
-pub fn user_mcp_config_path(user_config_dir: &Path) -> PathBuf {
-    user_config_dir.join("mcp.json")
-}
-
-/// Project MCP config under the host-chosen state directory. The state
-/// directory name comes from the explicit layout, never an implicit default.
-pub fn project_mcp_config_path(layout: &WorkspaceLayout) -> PathBuf {
-    layout.state_dir().join("mcp.json")
-}
-
-fn has_non_empty(value: &Option<String>) -> bool {
-    value.as_deref().is_some_and(|text| !text.trim().is_empty())
-}
-
-fn url_host(authority: &str) -> Option<String> {
-    let hostport = authority.rsplit('@').next().unwrap_or(authority);
-    if let Some(rest) = hostport.strip_prefix('[') {
-        let end = rest.find(']')?;
-        return Some(format!("[{}]", rest[..end].to_ascii_lowercase()));
-    }
-    let host = hostport.split(':').next().unwrap_or("");
-    if host.is_empty() {
-        return None;
-    }
-    Some(host.to_ascii_lowercase())
-}
-
-/// MCP servers receive OAuth bearer tokens from the store, so plain HTTP is
-/// only accepted on loopback hosts for local development and tests.
-fn validate_server_url(path: &Path, name: &str, url: &str) -> Result<(), LoomError> {
-    let trimmed = url.trim();
-    let Some((scheme, rest)) = trimmed.split_once("://") else {
-        return Err(config_error(format!(
-            "MCP server `{name}` in `{}` has invalid url `{trimmed}`: expected https or loopback http",
-            path.display()
-        )));
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = url_host(authority).ok_or_else(|| {
-        config_error(format!(
-            "MCP server `{name}` in `{}` has invalid url `{trimmed}`: missing host",
-            path.display()
-        ))
-    })?;
-    if scheme.eq_ignore_ascii_case("https") {
-        return Ok(());
-    }
-    if scheme.eq_ignore_ascii_case("http")
-        && matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]" | "::1")
-    {
-        return Ok(());
-    }
-    Err(config_error(format!(
-        "MCP server `{name}` in `{}` url `{trimmed}` must use https, or http only on localhost, 127.0.0.1, or [::1]",
-        path.display()
-    )))
-}
-
-/// Validate one server entry: exactly one of `command` or `url` must be set,
-/// and `url` entries must use HTTPS or loopback HTTP.
-pub fn validate_server_names(settings: &McpSettings) -> Result<(), LoomError> {
-    let mut seen: BTreeMap<String, &str> = BTreeMap::new();
-    for name in settings.servers.keys() {
-        let namespace = loom_mcp::mcp_namespace(name);
-        if let Some(existing) = seen.insert(namespace.clone(), name.as_str())
-            && existing != name.as_str()
-        {
-            return Err(config_error(format!(
-                "MCP servers `{existing}` and `{name}` collide in tool namespace `{namespace}`"
-            )));
-        }
-    }
-    Ok(())
-}
-
-pub fn validate_server_config(
-    path: &Path,
-    name: &str,
-    config: &McpServerConfig,
-) -> Result<(), LoomError> {
-    match (has_non_empty(&config.command), has_non_empty(&config.url)) {
-        (false, false) => Err(config_error(format!(
-            "MCP server `{name}` in `{}` must define either `command` or `url`",
-            path.display()
-        ))),
-        (true, true) => Err(config_error(format!(
-            "MCP server `{name}` in `{}` must define only one of `command` or `url`",
-            path.display()
-        ))),
-        (true, false) => Ok(()),
-        (false, true) => validate_server_url(path, name, config.url.as_deref().unwrap_or_default()),
-    }
-}
-
-/// Load one `mcp.json` file. Missing files return `Ok(None)`.
-pub fn load_mcp_file(path: &Path) -> Result<Option<McpSettings>, LoomError> {
-    let contents = match std::fs::read_to_string(path) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(config_error(format!(
-                "failed to read MCP config `{}`: {error}",
-                path.display()
-            )));
-        }
-    };
-    let root: Value = serde_json::from_str(&contents).map_err(|error| {
-        config_error(format!(
-            "failed to parse MCP config `{}`: {error}",
-            path.display()
-        ))
-    })?;
-    let object = root.as_object().ok_or_else(|| {
-        config_error(format!(
-            "invalid MCP config `{}`: expected a JSON object",
-            path.display()
-        ))
-    })?;
-    let servers_value = match object.get("mcpServers") {
-        None | Some(Value::Null) => return Ok(Some(McpSettings::default())),
-        Some(value) => value,
-    };
-    let servers_object = servers_value.as_object().ok_or_else(|| {
-        config_error(format!(
-            "invalid MCP config `{}`: `mcpServers` must be an object",
-            path.display()
-        ))
-    })?;
-    let mut servers = BTreeMap::new();
-    for (name, value) in servers_object {
-        let config: McpServerConfig = serde_json::from_value(value.clone()).map_err(|error| {
-            config_error(format!(
-                "invalid MCP server `{name}` in `{}`: {error}",
-                path.display()
-            ))
-        })?;
-        validate_server_config(path, name, &config)?;
-        servers.insert(name.clone(), config);
-    }
-    let settings = McpSettings { servers };
-    validate_server_names(&settings)?;
-    Ok(Some(settings))
-}
-
-/// Load effective MCP settings from the explicit layout: the user file under
-/// `layout.config_dir()` when one was supplied, and the project file under the
-/// layout's state directory only when `project_trusted` is true. Project
-/// entries replace user entries with the same name.
+/// Load effective MCP settings from explicit host-chosen config paths.
 pub fn load_mcp_config(
-    layout: &WorkspaceLayout,
+    user_config_path: Option<&Path>,
+    project_config_path: Option<&Path>,
     project_trusted: bool,
 ) -> Result<McpSettings, LoomError> {
-    let mut settings = match layout.config_dir() {
-        Some(dir) => load_mcp_file(&user_mcp_config_path(dir))?.unwrap_or_default(),
-        None => McpSettings::default(),
-    };
-    if project_trusted && let Some(project) = load_mcp_file(&project_mcp_config_path(layout))? {
-        for (name, config) in project.servers {
-            settings.servers.insert(name, config);
-        }
-    }
-    validate_server_names(&settings)?;
-    Ok(settings)
+    loom_mcp::load_mcp_config(user_config_path, project_config_path, project_trusted)
 }
 
 fn load_document(path: &Path) -> Result<Map<String, Value>, LoomError> {
@@ -274,27 +198,7 @@ fn servers_object_mut<'a>(
     })
 }
 
-#[cfg(unix)]
-fn write_private_file(path: &Path, contents: &str, mode: u32) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(path)?;
-    file.write_all(contents.as_bytes())?;
-    file.flush()?;
-    file.set_permissions(std::fs::Permissions::from_mode(mode))?;
-    Ok(())
-}
-
-fn write_document_with_mode(
-    path: &Path,
-    document: &Map<String, Value>,
-    mode: Option<u32>,
-) -> Result<(), LoomError> {
+fn write_document(path: &Path, document: &Map<String, Value>) -> Result<(), LoomError> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -308,7 +212,7 @@ fn write_document_with_mode(
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
-        .unwrap_or("mcp.json");
+        .unwrap_or("mcp-config.json");
     let sequence = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
     let temp = parent.join(format!(
         ".{file_name}.tmp-{}-{sequence}",
@@ -317,12 +221,7 @@ fn write_document_with_mode(
     let mut contents = serde_json::to_string_pretty(&Value::Object(document.clone()))
         .map_err(|error| config_error(format!("failed to serialize MCP config: {error}")))?;
     contents.push('\n');
-    let write_result = match mode {
-        #[cfg(unix)]
-        Some(mode) => write_private_file(&temp, &contents, mode),
-        _ => std::fs::write(&temp, contents),
-    };
-    write_result.map_err(|error| {
+    std::fs::write(&temp, contents).map_err(|error| {
         config_error(format!(
             "failed to write MCP config temp file `{}`: {error}",
             temp.display()
@@ -338,12 +237,8 @@ fn write_document_with_mode(
     Ok(())
 }
 
-fn write_document(path: &Path, document: &Map<String, Value>) -> Result<(), LoomError> {
-    write_document_with_mode(path, document, None)
-}
-
-/// Add or replace one server in the user `mcp.json`. Returns true when an
-/// existing entry was replaced.
+/// Add or replace one server in a host-chosen user config file. Returns true
+/// when an existing entry was replaced.
 pub fn add_user_server(
     path: &Path,
     name: &str,
@@ -374,7 +269,8 @@ pub fn add_user_server(
     Ok(replaced)
 }
 
-/// Remove one server from the user `mcp.json`. Returns true when it existed.
+/// Remove one server from a host-chosen user config file. Returns true when
+/// it existed.
 pub fn remove_user_server(path: &Path, name: &str) -> Result<bool, LoomError> {
     if !path.exists() {
         return Ok(false);
@@ -390,10 +286,10 @@ pub fn remove_user_server(path: &Path, name: &str) -> Result<bool, LoomError> {
     Ok(existed)
 }
 
-/// Set or clear `disabled` on a user `mcp.json` entry. When the server is not
-/// yet in the user file, `fallback` (for example the effective project entry)
-/// is copied into the user file so the toggle can take effect; returns true
-/// when a new user entry was created.
+/// Set or clear `disabled` on a user config entry. When the server is not yet
+/// in the user file, `fallback` (for example the effective project entry) is
+/// copied into the user file so the toggle can take effect; returns true when
+/// a new user entry was created.
 pub fn set_user_server_disabled(
     path: &Path,
     name: &str,
@@ -434,54 +330,20 @@ pub fn set_user_server_disabled(
     Ok(created)
 }
 
-/// File-backed OAuth token store at `<config_dir>/mcp-auth.json`.
+/// Checked file-backed OAuth token store wrapper over
+/// [`loom_mcp::JsonFileOAuthTokenStore`].
+///
+/// `load_checked` and `load_for_endpoint_checked` forward to the underlying
+/// store so corrupt or unreadable token files surface as config errors instead
+/// of looking like an absent token.
 pub struct FileOAuthTokenStore {
-    path: PathBuf,
-    lock: Mutex<()>,
-}
-
-/// Each stored entry keeps the token fields at the top level and, when saved
-/// through `save_for_endpoint`, binds it to the server URL that issued it so a
-/// same-named project override cannot reuse the token for another endpoint.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredToken {
-    access_token: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    refresh_token: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    expires_at: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    token_type: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    endpoint: Option<String>,
-}
-
-impl StoredToken {
-    fn new(token: &OAuthToken, endpoint: Option<String>) -> Self {
-        Self {
-            access_token: token.access_token.clone(),
-            refresh_token: token.refresh_token.clone(),
-            expires_at: token.expires_at,
-            token_type: token.token_type.clone(),
-            endpoint,
-        }
-    }
-
-    fn into_token(self) -> OAuthToken {
-        OAuthToken {
-            access_token: self.access_token,
-            refresh_token: self.refresh_token,
-            expires_at: self.expires_at,
-            token_type: self.token_type,
-        }
-    }
+    inner: JsonFileOAuthTokenStore,
 }
 
 impl FileOAuthTokenStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
-            path: path.into(),
-            lock: Mutex::new(()),
+            inner: JsonFileOAuthTokenStore::new(path),
         }
     }
 
@@ -490,63 +352,37 @@ impl FileOAuthTokenStore {
     }
 
     pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    fn read_tokens(&self) -> Result<BTreeMap<String, StoredToken>, LoomError> {
-        let document = load_document(&self.path)?;
-        let mut tokens = BTreeMap::new();
-        for (server, value) in document {
-            let token: StoredToken = serde_json::from_value(value).map_err(|error| {
-                config_error(format!(
-                    "invalid MCP auth token for `{server}` in `{}`: {error}",
-                    self.path.display()
-                ))
-            })?;
-            tokens.insert(server, token);
-        }
-        Ok(tokens)
-    }
-
-    fn write_tokens(&self, tokens: &BTreeMap<String, StoredToken>) -> Result<(), LoomError> {
-        let mut document = Map::new();
-        for (server, token) in tokens {
-            let value = serde_json::to_value(token)
-                .map_err(|error| config_error(format!("failed to serialize MCP token: {error}")))?;
-            document.insert(server.clone(), value);
-        }
-        write_document_with_mode(&self.path, &document, Some(0o600))
+        self.inner.path()
     }
 }
 
 impl OAuthTokenStore for FileOAuthTokenStore {
     fn load(&self, server: &str) -> Option<OAuthToken> {
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.read_tokens()
-            .ok()?
-            .remove(server)
-            .map(StoredToken::into_token)
+        self.inner.load(server)
+    }
+
+    fn load_checked(&self, server: &str) -> Result<Option<OAuthToken>, LoomError> {
+        self.inner.load_checked(server)
     }
 
     fn save(&self, server: &str, token: &OAuthToken) -> Result<(), LoomError> {
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut tokens = self.read_tokens()?;
-        // Preserve an existing endpoint binding so a refresh that uses the
-        // base `save` method keeps the token visible to `load_for_endpoint`.
-        let endpoint = tokens
-            .get(server)
-            .and_then(|existing| existing.endpoint.clone());
-        tokens.insert(server.to_string(), StoredToken::new(token, endpoint));
-        self.write_tokens(&tokens)
+        self.inner.save(server, token)
+    }
+
+    fn clear(&self, server: &str) -> Result<(), LoomError> {
+        self.inner.clear(server)
     }
 
     fn load_for_endpoint(&self, server: &str, endpoint: &str) -> Option<OAuthToken> {
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let stored = self.read_tokens().ok()?.remove(server)?;
-        if stored.endpoint.as_deref() != Some(endpoint) {
-            return None;
-        }
-        Some(stored.into_token())
+        self.inner.load_for_endpoint(server, endpoint)
+    }
+
+    fn load_for_endpoint_checked(
+        &self,
+        server: &str,
+        endpoint: &str,
+    ) -> Result<Option<OAuthToken>, LoomError> {
+        self.inner.load_for_endpoint_checked(server, endpoint)
     }
 
     fn save_for_endpoint(
@@ -555,21 +391,6 @@ impl OAuthTokenStore for FileOAuthTokenStore {
         endpoint: &str,
         token: &OAuthToken,
     ) -> Result<(), LoomError> {
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut tokens = self.read_tokens()?;
-        tokens.insert(
-            server.to_string(),
-            StoredToken::new(token, Some(endpoint.to_string())),
-        );
-        self.write_tokens(&tokens)
-    }
-
-    fn clear(&self, server: &str) -> Result<(), LoomError> {
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut tokens = self.read_tokens()?;
-        if tokens.remove(server).is_some() {
-            self.write_tokens(&tokens)?;
-        }
-        Ok(())
+        self.inner.save_for_endpoint(server, endpoint, token)
     }
 }

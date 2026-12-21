@@ -17,6 +17,7 @@ use loom_policy::PolicyEngine;
 use crate::catalog::ResolvedModel;
 use crate::config::RuntimeConfig;
 use crate::context_files::load_context_files;
+use crate::mcp::McpManager;
 use crate::middleware::{MiddlewareLayer, MiddlewareSlot, order_middlewares};
 use crate::permission::PermissionOverlay;
 use crate::prompt::{PromptParts, build_prompt};
@@ -322,6 +323,15 @@ impl RuntimeSession {
 
     pub(crate) fn rebuild_agent(&mut self) -> Result<(), LoomError> {
         self.refresh_extension_scope();
+        // Hosts may activate groups directly on the shared toolkit between
+        // rebuilds; carry those activations into the rebuilt toolkit.
+        let mut active_groups = std::mem::take(&mut self.activated_groups);
+        for group in self.toolkit.active_groups() {
+            if !active_groups.contains(&group) {
+                active_groups.push(group);
+            }
+        }
+        self.activated_groups = active_groups;
         let extension_provider = self.extension_provider.clone();
         let extension_tools = extension_provider
             .as_ref()
@@ -346,15 +356,21 @@ impl RuntimeSession {
             inner: self.hook_config.tool_policy.as_ref(),
             config: &self.config,
         };
+        let mut external_tools = self
+            .mcp
+            .as_ref()
+            .map(McpManager::tools_with_origins)
+            .unwrap_or_default();
+        external_tools.extend(extension_tools);
         let overlay = overlay_tools(
             self.hook_config.base_tools.clone(),
-            extension_tools,
+            external_tools,
             &tool_policy,
         );
         let tool_origins: HashMap<String, ToolOrigin> = overlay.origins.clone();
         let tools = overlay.tools;
 
-        let groups: Vec<ToolGroup> = self
+        let mut groups: Vec<ToolGroup> = self
             .hook_config
             .tool_groups
             .iter()
@@ -366,6 +382,14 @@ impl RuntimeSession {
                 group
             })
             .collect();
+        if let Some(mcp) = &self.mcp {
+            for mut group in mcp.groups().iter().cloned() {
+                if let Some(active) = &self.config.tools.active_groups {
+                    group.default_active = active.iter().any(|name| name == &group.name);
+                }
+                groups.push(group);
+            }
+        }
         let tools_with_origins: Vec<(Arc<dyn Tool>, ToolOrigin)> = tools
             .iter()
             .map(|tool| {

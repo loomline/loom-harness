@@ -25,6 +25,7 @@ use loom_subagent::RolloutBudget;
 
 use crate::catalog::{ResolvedModel, build_catalog_with_base};
 use crate::config::RuntimeConfig;
+use crate::mcp::{McpConfig, McpSettings};
 use crate::paths::SessionPaths;
 use crate::provider::RequestHeaderBridge;
 use crate::summarizer::ProviderSummarizer;
@@ -76,6 +77,9 @@ pub struct SessionOptions {
     pub summarizer: Option<Arc<dyn Summarizer>>,
     pub api_key_store: Option<Arc<dyn ApiKeyStore>>,
     pub mcp_oauth_store: Option<Arc<dyn OAuthTokenStore>>,
+    /// Host-supplied MCP configuration. `None` disables MCP entirely: no
+    /// manager is created and no server connections or background tasks start.
+    pub mcp_config: Option<McpConfig>,
     /// Explicit user config directory; overrides `SessionPaths::config_dir`.
     pub config_dir: Option<PathBuf>,
     pub clock: Option<Arc<dyn Clock>>,
@@ -126,6 +130,34 @@ impl SessionOptions {
 
     pub fn with_mcp_oauth_store(mut self, store: Arc<dyn OAuthTokenStore>) -> Self {
         self.mcp_oauth_store = Some(store);
+        self
+    }
+
+    /// Supply MCP config from explicit host-chosen paths. The project path is
+    /// read only when `project_trusted` is true.
+    pub fn with_mcp_config_paths(
+        mut self,
+        user_config_path: Option<PathBuf>,
+        project_config_path: Option<PathBuf>,
+        project_trusted: bool,
+    ) -> Self {
+        self.mcp_config = Some(McpConfig::paths(
+            user_config_path,
+            project_config_path,
+            project_trusted,
+        ));
+        self
+    }
+
+    /// Supply already-parsed MCP server settings without touching files.
+    pub fn with_mcp_settings(mut self, settings: McpSettings) -> Self {
+        self.mcp_config = Some(McpConfig::settings(settings));
+        self
+    }
+
+    /// Supply a host-constructed MCP config.
+    pub fn with_mcp_config(mut self, config: McpConfig) -> Self {
+        self.mcp_config = Some(config);
         self
     }
 
@@ -223,6 +255,7 @@ pub struct SessionServices {
     summarizer: Option<Arc<dyn Summarizer>>,
     api_key_store: Arc<dyn ApiKeyStore>,
     mcp_oauth_store: Option<Arc<dyn OAuthTokenStore>>,
+    mcp_config: Option<McpConfig>,
     clock: Arc<dyn Clock>,
     header_hooks: Arc<Mutex<HookRegistry>>,
     base_catalog: ModelCatalog,
@@ -270,6 +303,7 @@ impl SessionServices {
             summarizer: options.summarizer,
             api_key_store,
             mcp_oauth_store: options.mcp_oauth_store,
+            mcp_config: options.mcp_config,
             clock: options
                 .clock
                 .unwrap_or_else(|| Arc::new(SystemClock::new())),
@@ -355,6 +389,11 @@ impl SessionServices {
 
     pub fn mcp_oauth_store(&self) -> Option<Arc<dyn OAuthTokenStore>> {
         self.mcp_oauth_store.clone()
+    }
+
+    /// Host-supplied MCP configuration, when one was configured.
+    pub fn mcp_config(&self) -> Option<&McpConfig> {
+        self.mcp_config.as_ref()
     }
 
     pub fn injected_summarizer(&self) -> Option<Arc<dyn Summarizer>> {

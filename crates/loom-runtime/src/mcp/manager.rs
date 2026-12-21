@@ -1,24 +1,20 @@
 //! MCP connection lifecycle, background list-change listeners, and readiness.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use loom_core::error::{ErrorKind, ErrorPhase};
-use loom_core::{LoomError, Tool, ToolGroup, ToolOrigin};
-use loom_layout::WorkspaceLayout;
+use loom_core::{CancellationToken, LoomError, Tool, ToolGroup, ToolOrigin};
 use loom_mcp::{McpClient, OAuthTokenStore, ServerNotification};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-use super::config::{
-    FileOAuthTokenStore, McpServerConfig, McpSettings, load_mcp_config, project_mcp_config_path,
-    user_mcp_config_path,
-};
+use super::config::{McpConfig, McpServerConfig, McpSettings, config_error};
 use super::connect::{DiscoveredServer, ServerSetup, discover_server, guarded_connect};
-use super::{McpServerState, McpServerStatus, format_statuses};
+use super::{McpServerState, McpServerStatus, format_statuses_with_hint};
 
 /// Upper bound for connecting one MCP server and listing its tools/resources.
 pub const MCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -38,10 +34,9 @@ struct ListenerHandle {
     handle: JoinHandle<()>,
 }
 
-/// Owns MCP settings and per-server connections for one workspace layout.
+/// Owns MCP settings and per-server connections for one host-supplied config.
 pub struct McpManager {
-    layout: WorkspaceLayout,
-    project_trusted: bool,
+    config: McpConfig,
     connect_timeout: Duration,
     oauth_store: Option<Arc<dyn OAuthTokenStore>>,
     settings: McpSettings,
@@ -161,41 +156,36 @@ async fn listen_for_refreshes(
 }
 
 impl McpManager {
-    pub fn new(layout: WorkspaceLayout, project_trusted: bool) -> Result<Self, LoomError> {
-        Self::new_with_timeout(layout, project_trusted, MCP_CONNECT_TIMEOUT)
+    pub fn new(config: McpConfig) -> Result<Self, LoomError> {
+        Self::new_with_timeout(config, MCP_CONNECT_TIMEOUT)
     }
 
     pub fn new_with_timeout(
-        layout: WorkspaceLayout,
-        project_trusted: bool,
+        config: McpConfig,
         connect_timeout: Duration,
     ) -> Result<Self, LoomError> {
-        Self::new_with_timeout_and_oauth(layout, project_trusted, connect_timeout, None)
+        Self::new_with_timeout_and_oauth(config, connect_timeout, None)
     }
 
     /// Builder for hosts that inject an OAuth token store (for example a
-    /// memory-backed store in embedded sessions). Without an injected store,
-    /// HTTP servers read tokens from `<config_dir>/mcp-auth.json` when the
-    /// layout has a config directory.
+    /// memory-backed store in embedded sessions). The runtime never derives a
+    /// token file path from layout defaults; hosts supply a store explicitly.
     pub fn new_with_oauth_store(
-        layout: WorkspaceLayout,
-        project_trusted: bool,
+        config: McpConfig,
         oauth_store: Option<Arc<dyn OAuthTokenStore>>,
     ) -> Result<Self, LoomError> {
-        Self::new_with_timeout_and_oauth(layout, project_trusted, MCP_CONNECT_TIMEOUT, oauth_store)
+        Self::new_with_timeout_and_oauth(config, MCP_CONNECT_TIMEOUT, oauth_store)
     }
 
     pub fn new_with_timeout_and_oauth(
-        layout: WorkspaceLayout,
-        project_trusted: bool,
+        config: McpConfig,
         connect_timeout: Duration,
         oauth_store: Option<Arc<dyn OAuthTokenStore>>,
     ) -> Result<Self, LoomError> {
-        let settings = load_mcp_config(&layout, project_trusted)?;
+        let settings = config.load()?;
         let (refresh_tx, refresh_rx) = unbounded_channel();
         let mut manager = Self {
-            layout,
-            project_trusted,
+            config,
             connect_timeout,
             oauth_store,
             settings: McpSettings::default(),
@@ -215,14 +205,6 @@ impl McpManager {
         Ok(manager)
     }
 
-    fn resolved_oauth_store(&self) -> Option<Arc<dyn OAuthTokenStore>> {
-        self.oauth_store.clone().or_else(|| {
-            self.layout.config_dir().map(|dir| {
-                Arc::new(FileOAuthTokenStore::for_config_dir(dir)) as Arc<dyn OAuthTokenStore>
-            })
-        })
-    }
-
     fn abort_pending(&mut self) {
         for (_, handle) in std::mem::take(&mut self.pending) {
             handle.abort();
@@ -235,57 +217,84 @@ impl McpManager {
         }
     }
 
-    fn replace_settings(&mut self, settings: McpSettings) {
+    fn drain_refresh_channel(&mut self) {
+        while self.refresh_rx.try_recv().is_ok() {}
+    }
+
+    fn reset_states_to_pending(&mut self) {
+        self.state.clear();
+        for name in self.settings.servers.keys() {
+            self.state.insert(name.clone(), McpServerState::Pending);
+        }
+    }
+
+    /// Tear down all in-flight and established MCP connections, clear
+    /// discovered tools/groups, and reset configured servers to `Pending`.
+    fn teardown_connections(&mut self) {
         self.abort_pending();
         self.abort_listeners();
-        while self.refresh_rx.try_recv().is_ok() {}
-        self.settings = settings;
-        self.state.clear();
+        self.drain_refresh_channel();
         close_clients_detached(std::mem::take(&mut self.clients).into_values());
         self.server_tools.clear();
         self.server_groups.clear();
         self.last_errors.clear();
         self.tools.clear();
         self.groups.clear();
-        for name in self.settings.servers.keys() {
-            self.state.insert(name.clone(), McpServerState::Pending);
-        }
+        self.reset_states_to_pending();
+    }
+
+    /// Cancel MCP connection work and close connected clients. Configured
+    /// servers return to `Pending`; a later [`Self::ensure_ready`] reconnects.
+    pub fn cancel(&mut self) {
+        self.teardown_connections();
+    }
+
+    /// Shut down MCP connections and background tasks. Idempotent; called when
+    /// a session is dropped or explicitly shut down.
+    pub fn shutdown(&mut self) {
+        self.teardown_connections();
+    }
+
+    fn replace_settings(&mut self, settings: McpSettings) {
+        self.teardown_connections();
+        self.settings = settings;
+        self.reset_states_to_pending();
         self.start_background();
     }
 
-    /// Replace the user config directory and reload settings from disk.
-    pub fn set_config_dir(&mut self, config_dir: Option<PathBuf>) -> Result<(), LoomError> {
-        let mut layout =
-            WorkspaceLayout::new(self.layout.workspace_root(), self.layout.state_dir_name());
-        if let Some(dir) = config_dir {
-            layout = layout.with_config_dir(dir);
+    /// Replace the user config file path and reload settings from disk.
+    pub fn set_user_config_path(&mut self, path: Option<PathBuf>) -> Result<(), LoomError> {
+        if !matches!(self.config, McpConfig::Paths { .. }) {
+            return Err(config_error(
+                "MCP settings are injected; a user config path cannot be set",
+            ));
         }
-        let settings = load_mcp_config(&layout, self.project_trusted)?;
-        self.layout = layout;
+        let next_config = self.config.with_user_config_path(path);
+        let settings = next_config.load()?;
+        self.config = next_config;
         self.replace_settings(settings);
         Ok(())
     }
 
-    pub fn layout(&self) -> &WorkspaceLayout {
-        &self.layout
+    pub fn config(&self) -> &McpConfig {
+        &self.config
     }
 
     pub fn project_trusted(&self) -> bool {
-        self.project_trusted
+        self.config.project_trusted()
     }
 
-    pub fn project_config_path(&self) -> PathBuf {
-        project_mcp_config_path(&self.layout)
+    pub fn project_config_path(&self) -> Option<&Path> {
+        self.config.project_config_path()
     }
 
-    /// User `mcp.json` path when the layout supplies a config directory.
-    pub fn user_config_path(&self) -> Option<PathBuf> {
-        self.layout.config_dir().map(user_mcp_config_path)
+    /// User MCP config file path when the host supplied one.
+    pub fn user_config_path(&self) -> Option<&Path> {
+        self.config.user_config_path()
     }
 
-    fn config_hint_path(&self) -> PathBuf {
-        self.user_config_path()
-            .unwrap_or_else(|| self.project_config_path())
+    pub fn config_hint_path(&self) -> Option<&Path> {
+        self.config.hint_path()
     }
 
     pub fn settings(&self) -> &McpSettings {
@@ -335,10 +344,9 @@ impl McpManager {
     }
 
     /// Render server statuses as lines. An empty configuration points at the
-    /// user `mcp.json` path (or the project path when no user directory was
-    /// configured) so the hint is actionable.
+    /// host-supplied config path when one is configured.
     pub fn status_text(&self) -> String {
-        format_statuses(&self.statuses(), &self.config_hint_path())
+        format_statuses_with_hint(&self.statuses(), self.config.hint_path())
     }
 
     /// Spawn concurrent connection tasks when a Tokio runtime is already
@@ -360,7 +368,7 @@ impl McpManager {
             .collect();
         for (name, config) in entries {
             let task_name = name.clone();
-            let oauth_store = self.resolved_oauth_store();
+            let oauth_store = self.oauth_store.clone();
             let timeout = self.connect_timeout;
             let join = handle.spawn(async move {
                 guarded_connect(task_name, config, timeout, oauth_store).await
@@ -373,10 +381,35 @@ impl McpManager {
     /// notification-driven refreshes and incorporate their results. Returns
     /// true when new tools, resources, or groups became available.
     pub async fn ensure_ready(&mut self) -> bool {
+        self.ensure_ready_with_cancel(&CancellationToken::new())
+            .await
+    }
+
+    /// Cancellable variant of [`Self::ensure_ready`]. When `cancel` fires, the
+    /// wait stops promptly, in-flight connection tasks are aborted, and
+    /// unfinished servers stay `Pending` for a later attempt. Cancellation is
+    /// bounded by the per-server connect timeout otherwise.
+    pub async fn ensure_ready_with_cancel(&mut self, cancel: &CancellationToken) -> bool {
         let mut changed = false;
+        if cancel.is_cancelled() {
+            self.abort_pending();
+            return false;
+        }
         let pending = std::mem::take(&mut self.pending);
-        for (name, join) in pending {
-            let result = match join.await {
+        let mut pending = pending.into_iter();
+        while let Some((name, mut join)) = pending.next() {
+            let result = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    join.abort();
+                    for (_, remaining) in pending {
+                        remaining.abort();
+                    }
+                    return changed;
+                }
+                result = &mut join => result,
+            };
+            let result = match result {
                 Ok(result) => result,
                 Err(error) => Err(LoomError::new(
                     ErrorKind::Internal,
@@ -397,7 +430,7 @@ impl McpManager {
             .map(|(name, config)| (name.clone(), config.clone()))
             .collect();
         if !remaining.is_empty() {
-            let oauth_store = self.resolved_oauth_store();
+            let oauth_store = self.oauth_store.clone();
             let timeout = self.connect_timeout;
             let futures = remaining.into_iter().map(|(name, config)| {
                 let oauth_store = oauth_store.clone();
@@ -407,12 +440,24 @@ impl McpManager {
                     (name, result)
                 }
             });
-            let results = futures::future::join_all(futures.into_iter().collect::<Vec<_>>()).await;
+            let futures: Vec<_> = futures.collect();
+            let results = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return changed,
+                results = futures::future::join_all(futures) => results,
+            };
             for (name, result) in results {
                 changed |= self.apply_outcome(name, result);
             }
         }
-        self.sync_listeners().await;
+        let synced = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => false,
+            _ = self.sync_listeners() => true,
+        };
+        if !synced {
+            return changed;
+        }
         changed |= self.drain_refresh_outcomes();
         changed
     }
@@ -559,10 +604,15 @@ impl McpManager {
         }
     }
 
-    /// Reload settings from the explicit config paths, replacing connections
-    /// and tools with freshly loaded servers.
+    /// Reload settings from the host-supplied config paths, replacing
+    /// connections and tools with freshly loaded servers.
     pub fn reload(&mut self) -> Result<(), LoomError> {
-        let settings = load_mcp_config(&self.layout, self.project_trusted)?;
+        if !matches!(self.config, McpConfig::Paths { .. }) {
+            return Err(config_error(
+                "MCP settings are injected; config files cannot be reloaded",
+            ));
+        }
+        let settings = self.config.load()?;
         self.replace_settings(settings);
         Ok(())
     }
@@ -570,8 +620,6 @@ impl McpManager {
 
 impl Drop for McpManager {
     fn drop(&mut self) {
-        self.abort_pending();
-        self.abort_listeners();
-        close_clients_detached(std::mem::take(&mut self.clients).into_values());
+        self.teardown_connections();
     }
 }

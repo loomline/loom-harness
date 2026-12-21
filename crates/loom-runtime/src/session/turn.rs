@@ -133,6 +133,13 @@ impl RuntimeSession {
     ) -> Result<AgentEndReason, LoomError> {
         let mut turn_guard = self.extension_runtime.begin_turn_guard(cancel.clone());
         self.refresh_extension_scope();
+        let mcp_changed = match &mut self.mcp {
+            Some(manager) => manager.ensure_ready_with_cancel(&cancel).await,
+            None => false,
+        };
+        if mcp_changed {
+            self.rebuild_agent()?;
+        }
         if self.compaction_enabled() {
             let compaction_config = self.config.compaction_config(&self.resolved.info);
             let session = self.load_session()?;

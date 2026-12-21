@@ -2,8 +2,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use loom_core::{CancellationToken, ExecutionMode, ToolContext};
-use loom_layout::WorkspaceLayout;
-use loom_runtime::mcp::{McpManager, McpServerState, user_mcp_config_path};
+use loom_runtime::mcp::{McpConfig, McpManager, McpServerState};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
@@ -40,13 +39,25 @@ fn fixture() -> Fixture {
 }
 
 impl Fixture {
-    fn layout(&self) -> WorkspaceLayout {
-        WorkspaceLayout::new(&self.workspace, "host-state").with_config_dir(&self.user_dir)
+    fn user_config_path(&self) -> PathBuf {
+        self.user_dir.join("mcp.json")
+    }
+
+    fn project_config_path(&self) -> PathBuf {
+        self.workspace.join("host-state").join("mcp.json")
+    }
+
+    fn config(&self, project_trusted: bool) -> McpConfig {
+        McpConfig::paths(
+            Some(self.user_config_path()),
+            Some(self.project_config_path()),
+            project_trusted,
+        )
     }
 
     fn write_fake_config(&self) {
         write_json(
-            &user_mcp_config_path(&self.user_dir),
+            &self.user_config_path(),
             &json!({"mcpServers": {"fake": fake_server_entry(&self.script)}}),
         );
     }
@@ -82,7 +93,7 @@ async fn manager_connects_discovers_tools_groups_and_resources() {
     let f = fixture();
     f.write_fake_config();
     let mut manager =
-        McpManager::new_with_timeout(f.layout(), false, Duration::from_secs(5)).unwrap();
+        McpManager::new_with_timeout(f.config(false), Duration::from_secs(5)).unwrap();
     let changed = manager.ensure_ready().await;
     assert!(changed, "first connect must report new tools");
     assert!(
@@ -202,7 +213,7 @@ async fn manager_connects_discovers_tools_groups_and_resources() {
 async fn failing_server_is_recorded_without_breaking_healthy_server() {
     let f = fixture();
     write_json(
-        &user_mcp_config_path(&f.user_dir),
+        &f.user_config_path(),
         &json!({
             "mcpServers": {
                 "broken": {"command": "/nonexistent/loom-mcp-server-binary"},
@@ -211,7 +222,7 @@ async fn failing_server_is_recorded_without_breaking_healthy_server() {
         }),
     );
     let mut manager =
-        McpManager::new_with_timeout(f.layout(), false, Duration::from_secs(5)).unwrap();
+        McpManager::new_with_timeout(f.config(false), Duration::from_secs(5)).unwrap();
     let changed = manager.ensure_ready().await;
     assert!(changed, "healthy server still contributes tools");
     let statuses = manager.statuses();
@@ -246,7 +257,7 @@ async fn failing_server_is_recorded_without_breaking_healthy_server() {
 async fn tools_list_changed_notification_refreshes_tools_before_next_turn() {
     let f = fixture();
     write_json(
-        &user_mcp_config_path(&f.user_dir),
+        &f.user_config_path(),
         &json!({
             "mcpServers": {
                 "fake": {
@@ -258,7 +269,7 @@ async fn tools_list_changed_notification_refreshes_tools_before_next_turn() {
         }),
     );
     let mut manager =
-        McpManager::new_with_timeout(f.layout(), false, Duration::from_secs(5)).unwrap();
+        McpManager::new_with_timeout(f.config(false), Duration::from_secs(5)).unwrap();
     assert!(manager.ensure_ready().await);
     let names: Vec<String> = manager
         .tools()
@@ -322,7 +333,7 @@ async fn tools_list_changed_notification_refreshes_tools_before_next_turn() {
 async fn resource_list_failure_keeps_server_connected_without_resource_tool() {
     let f = fixture();
     write_json(
-        &user_mcp_config_path(&f.user_dir),
+        &f.user_config_path(),
         &json!({
             "mcpServers": {
                 "fake": {
@@ -334,7 +345,7 @@ async fn resource_list_failure_keeps_server_connected_without_resource_tool() {
         }),
     );
     let mut manager =
-        McpManager::new_with_timeout(f.layout(), false, Duration::from_secs(5)).unwrap();
+        McpManager::new_with_timeout(f.config(false), Duration::from_secs(5)).unwrap();
     assert!(manager.ensure_ready().await);
     let status = &manager.statuses()[0];
     assert_eq!(
@@ -359,7 +370,7 @@ async fn resource_list_failure_keeps_server_connected_without_resource_tool() {
 async fn manager_sanitizes_bounds_and_deduplicates_mcp_tool_names() {
     let f = fixture();
     write_json(
-        &user_mcp_config_path(&f.user_dir),
+        &f.user_config_path(),
         &json!({
             "mcpServers": {
                 "fake": {
@@ -371,7 +382,7 @@ async fn manager_sanitizes_bounds_and_deduplicates_mcp_tool_names() {
         }),
     );
     let mut manager =
-        McpManager::new_with_timeout(f.layout(), false, Duration::from_secs(5)).unwrap();
+        McpManager::new_with_timeout(f.config(false), Duration::from_secs(5)).unwrap();
     manager.ensure_ready().await;
 
     let names: Vec<String> = manager
@@ -407,7 +418,7 @@ async fn hung_server_connect_is_bounded_by_timeout_constant() {
     let sleeper = f.user_dir.join("sleepy_mcp.py");
     std::fs::write(&sleeper, "import time\ntime.sleep(30)\n").unwrap();
     write_json(
-        &user_mcp_config_path(&f.user_dir),
+        &f.user_config_path(),
         &json!({
             "mcpServers": {
                 "sleepy": {
@@ -419,7 +430,7 @@ async fn hung_server_connect_is_bounded_by_timeout_constant() {
     );
     assert!(loom_runtime::mcp::MCP_CONNECT_TIMEOUT >= Duration::from_secs(5));
     let mut manager =
-        McpManager::new_with_timeout(f.layout(), false, Duration::from_millis(200)).unwrap();
+        McpManager::new_with_timeout(f.config(false), Duration::from_millis(200)).unwrap();
     let started = Instant::now();
     assert!(!manager.ensure_ready().await);
     assert!(
@@ -436,10 +447,74 @@ async fn hung_server_connect_is_bounded_by_timeout_constant() {
 }
 
 #[tokio::test]
+async fn ensure_ready_with_cancel_stops_waiting_and_leaves_server_pending() {
+    let f = fixture();
+    let sleeper = f.user_dir.join("sleepy_mcp.py");
+    std::fs::write(&sleeper, "import time\ntime.sleep(30)\n").unwrap();
+    write_json(
+        &f.user_config_path(),
+        &json!({
+            "mcpServers": {
+                "sleepy": {
+                    "command": "python3",
+                    "args": [sleeper.to_string_lossy()]
+                }
+            }
+        }),
+    );
+    let mut manager =
+        McpManager::new_with_timeout(f.config(false), Duration::from_secs(5)).unwrap();
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+    let trigger_handle = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        trigger.cancel();
+    });
+    let started = Instant::now();
+    let changed = manager.ensure_ready_with_cancel(&cancel).await;
+    trigger_handle.await.unwrap();
+    assert!(!changed);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "cancelled readiness wait took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(manager.statuses()[0].state, McpServerState::Pending);
+    assert!(manager.tools().is_empty());
+    assert!(manager.client("sleepy").is_none());
+}
+
+#[tokio::test]
+async fn shutdown_clears_connections_tools_and_statuses() {
+    let f = fixture();
+    f.write_fake_config();
+    let mut manager =
+        McpManager::new_with_timeout(f.config(false), Duration::from_secs(5)).unwrap();
+    assert!(manager.ensure_ready().await);
+    assert!(manager.client("fake").is_some());
+    assert!(!manager.tools().is_empty());
+    assert!(!manager.groups().is_empty());
+
+    manager.shutdown();
+    assert!(manager.client("fake").is_none());
+    assert!(manager.tools().is_empty());
+    assert!(manager.groups().is_empty());
+    assert_eq!(manager.statuses()[0].state, McpServerState::Pending);
+    // Idempotent.
+    manager.cancel();
+    assert_eq!(manager.statuses()[0].state, McpServerState::Pending);
+    // A later ensure_ready reconnects after teardown.
+    assert!(manager.ensure_ready().await);
+    assert!(manager.client("fake").is_some());
+    assert_eq!(manager.tools().len(), 3);
+    manager.shutdown();
+}
+
+#[tokio::test]
 async fn manager_rejects_servers_with_colliding_tool_namespaces() {
     let f = fixture();
     write_json(
-        &user_mcp_config_path(&f.user_dir),
+        &f.user_config_path(),
         &json!({
             "mcpServers": {
                 "a-b": fake_server_entry(&f.script),
@@ -447,7 +522,7 @@ async fn manager_rejects_servers_with_colliding_tool_namespaces() {
             }
         }),
     );
-    let err = match McpManager::new_with_timeout(f.layout(), false, Duration::from_secs(5)) {
+    let err = match McpManager::new_with_timeout(f.config(false), Duration::from_secs(5)) {
         Ok(_) => panic!("expected namespace collision to be rejected"),
         Err(err) => err,
     };
@@ -459,12 +534,12 @@ async fn reload_replaces_settings_connections_and_tools() {
     let f = fixture();
     f.write_fake_config();
     let mut manager =
-        McpManager::new_with_timeout(f.layout(), false, Duration::from_secs(5)).unwrap();
+        McpManager::new_with_timeout(f.config(false), Duration::from_secs(5)).unwrap();
     assert!(manager.ensure_ready().await);
     assert_eq!(manager.tools().len(), 3);
 
     write_json(
-        &user_mcp_config_path(&f.user_dir),
+        &f.user_config_path(),
         &json!({
             "mcpServers": {
                 "fake": {
@@ -494,10 +569,10 @@ async fn reload_replaces_settings_connections_and_tools() {
 async fn reload_rejects_malformed_config_and_keeps_previous_settings() {
     let f = fixture();
     f.write_fake_config();
-    let mut manager = McpManager::new(f.layout(), false).unwrap();
+    let mut manager = McpManager::new(f.config(false)).unwrap();
     assert_eq!(manager.statuses().len(), 1);
 
-    std::fs::write(user_mcp_config_path(&f.user_dir), "{not json").unwrap();
+    std::fs::write(f.user_config_path(), "{not json").unwrap();
     let error = manager.reload().unwrap_err();
     assert_eq!(error.kind, loom_core::ErrorKind::Config);
     assert_eq!(manager.statuses().len(), 1);

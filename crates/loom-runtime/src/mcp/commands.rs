@@ -59,11 +59,23 @@ impl McpManager {
         if !self.project_trusted() {
             return Ok(None);
         }
-        let path = self.project_config_path();
+        let Some(path) = self.project_config_path() else {
+            return Ok(None);
+        };
+        let path = path.to_path_buf();
         match load_mcp_file(&path)? {
             Some(settings) if settings.servers.contains_key(name) => Ok(Some(path)),
             _ => Ok(None),
         }
+    }
+
+    fn ensure_file_backed(&self) -> Result<(), LoomError> {
+        if matches!(self.config(), crate::mcp::McpConfig::Settings(_)) {
+            return Err(config_error(
+                "MCP settings are injected; file-backed /mcp commands are unavailable",
+            ));
+        }
+        Ok(())
     }
 
     /// Handle `/mcp [list|add|remove|disable|enable|reload]`.
@@ -85,14 +97,11 @@ impl McpManager {
                 self.reload()?;
                 let _ = self.ensure_ready().await;
                 let hint = self
-                    .user_config_path()
-                    .unwrap_or_else(|| self.project_config_path());
+                    .config_hint_path()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "configured MCP sources".to_string());
                 Ok(McpCommandOutcome {
-                    output: format!(
-                        "reloaded MCP servers from {}\n{}",
-                        hint.display(),
-                        self.status_text()
-                    ),
+                    output: format!("reloaded MCP servers from {hint}\n{}", self.status_text()),
                     changed: true,
                 })
             }
@@ -115,13 +124,14 @@ impl McpManager {
         let config: McpServerConfig = serde_json::from_str(json).map_err(|error| {
             config_error(format!("invalid MCP server `{name}` config: {error}"))
         })?;
+        self.ensure_file_backed()?;
         if let Some(project_path) = self.project_server_path(name)? {
             return Err(config_error(format!(
                 "MCP server `{name}` is defined in project config `{}`; edit or remove it there",
                 project_path.display()
             )));
         }
-        let Some(path) = self.user_config_path() else {
+        let Some(path) = self.user_config_path().map(Path::to_path_buf) else {
             return Err(config_error(format!(
                 "no user config directory configured; cannot add MCP server `{name}`"
             )));
@@ -152,10 +162,11 @@ impl McpManager {
         if name.is_empty() {
             return Err(config_error("usage: /mcp remove <name>"));
         }
+        self.ensure_file_backed()?;
         if !self.settings().servers.contains_key(name) {
             return Err(config_error(format!("unknown MCP server: {name}")));
         }
-        let Some(path) = self.user_config_path() else {
+        let Some(path) = self.user_config_path().map(Path::to_path_buf) else {
             return Ok(McpCommandOutcome {
                 output: format!(
                     "MCP server `{name}` is defined in project config, not in user config; nothing removed"
@@ -198,13 +209,17 @@ impl McpManager {
         let Some(effective) = self.settings().servers.get(name).cloned() else {
             return Err(config_error(format!("unknown MCP server: {name}")));
         };
+        self.ensure_file_backed()?;
         let path = match self.project_server_path(name)? {
             Some(path) => path,
-            None => self.user_config_path().ok_or_else(|| {
-                config_error(format!(
-                    "no user config directory configured; cannot modify MCP server `{name}`"
-                ))
-            })?,
+            None => self
+                .user_config_path()
+                .map(Path::to_path_buf)
+                .ok_or_else(|| {
+                    config_error(format!(
+                        "no user config directory configured; cannot modify MCP server `{name}`"
+                    ))
+                })?,
         };
         let previous = config_snapshot(&path)?;
         set_user_server_disabled(&path, name, disabled, Some(&effective))?;

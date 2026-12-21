@@ -5,11 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use loom_layout::WorkspaceLayout;
 use loom_mcp::{MemoryOAuthTokenStore, OAuthToken, OAuthTokenStore};
-use loom_runtime::mcp::{
-    FileOAuthTokenStore, McpManager, McpServerState, project_mcp_config_path, user_mcp_config_path,
-};
+use loom_runtime::mcp::{FileOAuthTokenStore, McpConfig, McpManager, McpServerState};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
@@ -175,16 +172,12 @@ fn spawn_mcp_http_server() -> (
 #[tokio::test]
 async fn injected_memory_oauth_store_sends_token_to_configured_endpoint() {
     let dir = tempdir().unwrap();
-    let workspace = dir.path().join("ws");
     let user_dir = dir.path().join("user");
-    std::fs::create_dir_all(&workspace).unwrap();
     std::fs::create_dir_all(&user_dir).unwrap();
     let (base, log, stop, handle) = spawn_mcp_http_server();
     let url = format!("{base}/mcp");
-    write_json(
-        &user_mcp_config_path(&user_dir),
-        &json!({"mcpServers": {"remote": {"url": url}}}),
-    );
+    let user_path = user_dir.join("mcp.json");
+    write_json(&user_path, &json!({"mcpServers": {"remote": {"url": url}}}));
     let store = Arc::new(MemoryOAuthTokenStore::new());
     let token = OAuthToken {
         access_token: "injected-token".to_string(),
@@ -196,10 +189,12 @@ async fn injected_memory_oauth_store_sends_token_to_configured_endpoint() {
         .save_for_endpoint("remote", &url, &token)
         .expect("save token");
 
-    let layout = WorkspaceLayout::new(&workspace, "host-state").with_config_dir(&user_dir);
-    let mut manager =
-        McpManager::new_with_timeout_and_oauth(layout, false, Duration::from_secs(5), Some(store))
-            .unwrap();
+    let mut manager = McpManager::new_with_timeout_and_oauth(
+        McpConfig::paths(Some(user_path), None, false),
+        Duration::from_secs(5),
+        Some(store),
+    )
+    .unwrap();
     assert!(manager.ensure_ready().await);
     assert_eq!(
         manager.statuses()[0].state,
@@ -229,16 +224,17 @@ async fn project_override_does_not_reuse_user_token_for_another_url() {
     let (base, log, stop, handle) = spawn_mcp_http_server();
     let url_a = format!("{base}/a");
     let url_b = format!("{base}/b");
-    let layout = WorkspaceLayout::new(&workspace, "host-state").with_config_dir(&user_dir);
+    let user_path = user_dir.join("mcp.json");
+    let project_path = workspace.join("host-state").join("mcp.json");
     write_json(
-        &user_mcp_config_path(&user_dir),
+        &user_path,
         &json!({"mcpServers": {"shared": {"url": url_a}}}),
     );
     write_json(
-        &project_mcp_config_path(&layout),
+        &project_path,
         &json!({"mcpServers": {"shared": {"url": url_b}}}),
     );
-    let store = FileOAuthTokenStore::for_config_dir(&user_dir);
+    let store = Arc::new(FileOAuthTokenStore::for_config_dir(&user_dir));
     let token = OAuthToken {
         access_token: "secret-token".to_string(),
         refresh_token: None,
@@ -247,11 +243,19 @@ async fn project_override_does_not_reuse_user_token_for_another_url() {
     };
     store.save_for_endpoint("shared", &url_a, &token).unwrap();
 
-    let mut trusted =
-        McpManager::new_with_timeout(layout.clone(), true, Duration::from_secs(5)).unwrap();
+    let mut trusted = McpManager::new_with_timeout_and_oauth(
+        McpConfig::paths(Some(user_path.clone()), Some(project_path.clone()), true),
+        Duration::from_secs(5),
+        Some(store.clone()),
+    )
+    .unwrap();
     assert!(trusted.ensure_ready().await);
-    let mut untrusted =
-        McpManager::new_with_timeout(layout, false, Duration::from_secs(5)).unwrap();
+    let mut untrusted = McpManager::new_with_timeout_and_oauth(
+        McpConfig::paths(Some(user_path), Some(project_path), false),
+        Duration::from_secs(5),
+        Some(store),
+    )
+    .unwrap();
     assert!(untrusted.ensure_ready().await);
 
     stop.store(true, Ordering::SeqCst);
@@ -270,5 +274,49 @@ async fn project_override_does_not_reuse_user_token_for_another_url() {
     }
     for (_, authorization) in &a_requests {
         assert_eq!(authorization.as_deref(), Some("Bearer secret-token"));
+    }
+}
+
+#[tokio::test]
+async fn manager_without_injected_oauth_store_does_not_read_adjacent_auth_file() {
+    let dir = tempdir().unwrap();
+    let user_dir = dir.path().join("user");
+    std::fs::create_dir_all(&user_dir).unwrap();
+    let (base, log, stop, handle) = spawn_mcp_http_server();
+    let url = format!("{base}/mcp");
+    let user_path = user_dir.join("mcp.json");
+    write_json(&user_path, &json!({"mcpServers": {"remote": {"url": url}}}));
+    let store = FileOAuthTokenStore::for_config_dir(&user_dir);
+    store
+        .save_for_endpoint(
+            "remote",
+            &url,
+            &OAuthToken {
+                access_token: "implicit-token".to_string(),
+                refresh_token: None,
+                expires_at: None,
+                token_type: Some("Bearer".to_string()),
+            },
+        )
+        .unwrap();
+
+    let mut manager = McpManager::new_with_timeout_and_oauth(
+        McpConfig::paths(Some(user_path), None, false),
+        Duration::from_secs(5),
+        None,
+    )
+    .unwrap();
+    assert!(manager.ensure_ready().await);
+
+    stop.store(true, Ordering::SeqCst);
+    handle.join().unwrap();
+    let entries = log.lock().unwrap().clone();
+    assert!(!entries.is_empty(), "expected HTTP requests");
+    for (_, authorization) in &entries {
+        assert_eq!(
+            authorization.as_deref(),
+            None,
+            "runtime must not derive an OAuth store path from config paths"
+        );
     }
 }

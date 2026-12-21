@@ -37,6 +37,7 @@ use loom_session::{
 use crate::catalog::{ResolvedModel, resolved_thinking, try_build_catalog_with_base};
 use crate::config::RuntimeConfig;
 use crate::extension_ui::ExtensionUiSlot;
+use crate::mcp::{McpManager, McpServerStatus};
 use crate::paths::SessionPaths;
 use crate::services::{SessionOptions, SessionServices};
 
@@ -111,6 +112,7 @@ pub struct RuntimeSession {
     pub(crate) extension_errors: Vec<String>,
     pub(crate) reported_resource_errors: HashSet<String>,
     pub(crate) activated_groups: Vec<String>,
+    pub(crate) mcp: Option<McpManager>,
 }
 
 impl RuntimeSession {
@@ -259,6 +261,13 @@ impl RuntimeSession {
                 &hooks,
             )?,
         };
+        let mcp = match services.mcp_config().filter(|config| config.has_sources()) {
+            Some(config) => Some(McpManager::new_with_oauth_store(
+                config.clone(),
+                services.mcp_oauth_store(),
+            )?),
+            None => None,
+        };
         let agent = Agent::builder(Arc::clone(&provider), resolved.model.clone()).build();
         let permission_broker = hooks.permission_broker.clone();
         let plan_state = hooks.plan_state.clone();
@@ -300,6 +309,7 @@ impl RuntimeSession {
             extension_errors: Vec::new(),
             reported_resource_errors: HashSet::new(),
             activated_groups: Vec::new(),
+            mcp,
         };
         session.rebuild_agent()?;
         if initial_entries {
@@ -489,6 +499,33 @@ impl RuntimeSession {
                 .is_some_and(|plan| plan.is_active()),
             context_usage: self.context_usage()?,
         })
+    }
+
+    /// Configured MCP manager, or `None` when the host supplied no MCP config.
+    pub fn mcp_manager(&self) -> Option<&McpManager> {
+        self.mcp.as_ref()
+    }
+
+    /// Current MCP server statuses; empty when MCP is not configured.
+    pub fn mcp_statuses(&self) -> Vec<McpServerStatus> {
+        self.mcp
+            .as_ref()
+            .map(McpManager::statuses)
+            .unwrap_or_default()
+    }
+
+    /// Cancel in-flight MCP work and close MCP connections. Idempotent and
+    /// called automatically when the session is dropped.
+    pub fn shutdown(&mut self) {
+        if let Some(mcp) = &mut self.mcp {
+            mcp.shutdown();
+        }
+    }
+}
+
+impl Drop for RuntimeSession {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 

@@ -1,13 +1,13 @@
-//! Generic MCP server configuration, connection management, and `/mcp`
-//! commands.
+//! Host-parameterized MCP server configuration, connection management, and
+//! `/mcp` commands.
 //!
-//! User servers live in `<config_dir>/mcp.json` when the host supplied a
-//! config directory, and project servers in `<state_dir>/mcp.json` under the
-//! explicit [`loom_layout::WorkspaceLayout`] only when `project_trusted` is
-//! true. Project entries replace user entries with the same name. The
-//! effective `disabled` flag skips connecting that server. Tools are exposed as
-//! `mcp__<server>__<tool>` so servers with identical tool names never collide;
-//! the one exception is the synthetic resource tool
+//! Hosts supply explicit user/project config file paths and a project trust
+//! decision, or inject already-parsed [`McpSettings`]; the runtime never
+//! derives config paths from a workspace layout. When project config is
+//! supplied with `project_trusted`, project entries replace user entries with
+//! the same name. The effective `disabled` flag skips connecting that server.
+//! Tools are exposed as `mcp__<server>__<tool>` so servers with identical tool
+//! names never collide; the one exception is the synthetic resource tool
 //! `mcp__<server>__read_resource`, which shares a namespace with a remote tool
 //! of the same name on the same server.
 //!
@@ -25,11 +25,15 @@ mod manager;
 use std::path::Path;
 
 pub use config::{
-    FileOAuthTokenStore, McpServerConfig, McpSettings, add_user_server, load_mcp_config,
-    load_mcp_file, project_mcp_config_path, remove_user_server, set_user_server_disabled,
-    user_mcp_config_path, validate_server_config, validate_server_names,
+    FileOAuthTokenStore, McpConfig, McpServerConfig, McpSettings, add_user_server, load_mcp_config,
+    load_mcp_file, remove_user_server, set_user_server_disabled, validate_server_config,
+    validate_server_names,
 };
 pub use manager::{MCP_CONNECT_TIMEOUT, McpManager};
+
+/// Description advertised by hosts that expose the built-in `/mcp` command.
+pub const MCP_COMMAND_DESCRIPTION: &str =
+    "Inspect and manage MCP servers: list, add, remove, disable, enable, reload";
 
 /// Connection state for one configured server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,11 +64,24 @@ pub struct McpCommandOutcome {
 
 /// Render status rows; shared with the `/mcp` handler.
 pub fn format_statuses(statuses: &[McpServerStatus], config_path: &Path) -> String {
+    format_statuses_with_hint(statuses, Some(config_path))
+}
+
+pub(crate) fn format_statuses_with_hint(
+    statuses: &[McpServerStatus],
+    config_path: Option<&Path>,
+) -> String {
     if statuses.is_empty() {
-        return format!(
-            "no MCP servers configured; add servers under `mcpServers` in {}",
-            config_path.display()
-        );
+        return match config_path {
+            Some(path) => format!(
+                "no MCP servers configured; add servers under `mcpServers` in {}",
+                path.display()
+            ),
+            None => {
+                "no MCP servers configured; add servers under `mcpServers` in the host MCP config"
+                    .to_string()
+            }
+        };
     }
     statuses
         .iter()

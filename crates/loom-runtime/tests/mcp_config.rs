@@ -1,13 +1,12 @@
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use loom_core::ErrorKind;
-use loom_layout::WorkspaceLayout;
 use loom_mcp::{OAuthToken, OAuthTokenStore};
 use loom_runtime::mcp::{
-    FileOAuthTokenStore, McpManager, McpServerConfig, McpServerState, add_user_server,
-    load_mcp_config, load_mcp_file, project_mcp_config_path, remove_user_server,
-    set_user_server_disabled, user_mcp_config_path, validate_server_config,
+    FileOAuthTokenStore, McpConfig, McpManager, McpServerConfig, McpServerState, McpSettings,
+    add_user_server, load_mcp_config, load_mcp_file, remove_user_server, set_user_server_disabled,
+    validate_server_config,
 };
 use serde_json::{Value, json};
 use tempfile::tempdir;
@@ -19,12 +18,12 @@ fn write_json(path: &Path, value: &Value) {
     std::fs::write(path, serde_json::to_string_pretty(value).unwrap()).unwrap();
 }
 
-fn layout(workspace: &Path, user_dir: Option<&Path>) -> WorkspaceLayout {
-    let mut layout = WorkspaceLayout::new(workspace, "host-state");
-    if let Some(user_dir) = user_dir {
-        layout = layout.with_config_dir(user_dir);
-    }
-    layout
+fn user_config_path(dir: &Path) -> PathBuf {
+    dir.join("mcp.json")
+}
+
+fn project_config_path(workspace: &Path) -> PathBuf {
+    workspace.join("host-state").join("mcp.json")
 }
 
 fn command_config(command: &str) -> McpServerConfig {
@@ -42,22 +41,22 @@ fn command_config(command: &str) -> McpServerConfig {
 fn missing_files_yield_no_servers() {
     let dir = tempdir().unwrap();
     let workspace = dir.path().join("ws");
-    std::fs::create_dir_all(&workspace).unwrap();
-    let settings =
-        load_mcp_config(&layout(&workspace, Some(&dir.path().join("user"))), true).unwrap();
+    let user = user_config_path(&dir.path().join("user"));
+    let project = project_config_path(&workspace);
+    let settings = load_mcp_config(Some(&user), Some(&project), true).unwrap();
     assert!(settings.servers.is_empty());
     assert_eq!(
         load_mcp_file(&dir.path().join("absent.json")).unwrap(),
         None
     );
-    let no_user = load_mcp_config(&layout(&workspace, None), true).unwrap();
+    let no_user = load_mcp_config(None, Some(&project), true).unwrap();
     assert!(no_user.servers.is_empty());
 }
 
 #[test]
 fn loads_stdio_and_http_entries_with_fields() {
     let dir = tempdir().unwrap();
-    let path = user_mcp_config_path(dir.path());
+    let path = user_config_path(dir.path());
     write_json(
         &path,
         &json!({
@@ -101,8 +100,9 @@ fn user_and_project_merge_with_project_precedence_only_when_trusted() {
     let workspace = dir.path().join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
     let user_dir = dir.path().join("user");
+    let user_path = user_config_path(&user_dir);
     write_json(
-        &user_mcp_config_path(&user_dir),
+        &user_path,
         &json!({
             "mcpServers": {
                 "shared": {"command": "user-shared"},
@@ -111,13 +111,9 @@ fn user_and_project_merge_with_project_precedence_only_when_trusted() {
             }
         }),
     );
-    let layout = layout(&workspace, Some(&user_dir));
-    assert_eq!(
-        project_mcp_config_path(&layout),
-        workspace.join("host-state").join("mcp.json")
-    );
+    let project_path = project_config_path(&workspace);
     write_json(
-        &project_mcp_config_path(&layout),
+        &project_path,
         &json!({
             "mcpServers": {
                 "shared": {"url": "https://project.invalid/mcp"},
@@ -126,13 +122,13 @@ fn user_and_project_merge_with_project_precedence_only_when_trusted() {
             }
         }),
     );
-    // A default `.loom` directory is not the configured state directory.
+    // A default `.loom` directory is not one of the host-supplied paths.
     write_json(
         &workspace.join(".loom").join("mcp.json"),
         &json!({"mcpServers": {"wrong-dir": {"command": "must-not-load"}}}),
     );
 
-    let untrusted = load_mcp_config(&layout, false).unwrap();
+    let untrusted = load_mcp_config(Some(&user_path), Some(&project_path), false).unwrap();
     assert_eq!(untrusted.servers.len(), 3);
     assert_eq!(
         untrusted.servers["shared"].command.as_deref(),
@@ -141,7 +137,7 @@ fn user_and_project_merge_with_project_precedence_only_when_trusted() {
     assert!(!untrusted.servers.contains_key("project-only"));
     assert!(!untrusted.servers.contains_key("wrong-dir"));
 
-    let trusted = load_mcp_config(&layout, true).unwrap();
+    let trusted = load_mcp_config(Some(&user_path), Some(&project_path), true).unwrap();
     assert_eq!(trusted.servers.len(), 4);
     assert_eq!(
         trusted.servers["shared"].url.as_deref(),
@@ -163,7 +159,7 @@ fn user_and_project_merge_with_project_precedence_only_when_trusted() {
 #[test]
 fn malformed_files_and_entries_fail_with_path_and_name() {
     let dir = tempdir().unwrap();
-    let path = user_mcp_config_path(dir.path());
+    let path = user_config_path(dir.path());
 
     std::fs::write(&path, "{not json").unwrap();
     let error = load_mcp_file(&path).unwrap_err();
@@ -203,13 +199,10 @@ fn malformed_files_and_entries_fail_with_path_and_name() {
 #[test]
 fn entry_requires_exactly_one_of_command_or_url() {
     let dir = tempdir().unwrap();
-    let path = user_mcp_config_path(dir.path());
-    let workspace = dir.path().join("ws");
-    std::fs::create_dir_all(&workspace).unwrap();
-    let layout = layout(&workspace, Some(dir.path()));
+    let path = user_config_path(dir.path());
 
     write_json(&path, &json!({"mcpServers": {"neither": {"args": ["x"]}}}));
-    let error = load_mcp_config(&layout, false).unwrap_err();
+    let error = load_mcp_config(Some(&path), None, false).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Config);
     assert!(error.message.contains("neither"));
     assert!(error.message.contains(&path.display().to_string()));
@@ -217,7 +210,7 @@ fn entry_requires_exactly_one_of_command_or_url() {
     assert!(error.message.contains("url"));
 
     write_json(&path, &json!({"mcpServers": {"blank": {"command": "  "}}}));
-    let error = load_mcp_config(&layout, false).unwrap_err();
+    let error = load_mcp_config(Some(&path), None, false).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Config);
     assert!(error.message.contains("blank"));
 
@@ -225,7 +218,7 @@ fn entry_requires_exactly_one_of_command_or_url() {
         &path,
         &json!({"mcpServers": {"both": {"command": "x", "url": "https://a"}}}),
     );
-    let error = load_mcp_config(&layout, false).unwrap_err();
+    let error = load_mcp_config(Some(&path), None, false).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Config);
     assert!(error.message.contains("both"));
 
@@ -238,7 +231,7 @@ fn entry_requires_exactly_one_of_command_or_url() {
 #[test]
 fn add_replace_remove_user_servers_preserves_other_content() {
     let dir = tempdir().unwrap();
-    let path = dir.path().join("nested").join("mcp.json");
+    let path = dir.path().join("nested").join("host-mcp.json");
     write_json(
         &path,
         &json!({
@@ -288,7 +281,7 @@ fn add_replace_remove_user_servers_preserves_other_content() {
 #[test]
 fn add_creates_missing_directory_and_remove_missing_file_is_noop() {
     let dir = tempdir().unwrap();
-    let path = dir.path().join("deep").join("config").join("mcp.json");
+    let path = dir.path().join("deep").join("config").join("host-mcp.json");
     assert!(!remove_user_server(&path, "anything").unwrap());
     assert!(!add_user_server(&path, "one", &command_config("one-bin")).unwrap());
     assert!(path.exists());
@@ -299,7 +292,7 @@ fn add_creates_missing_directory_and_remove_missing_file_is_noop() {
 #[test]
 fn disable_enable_edit_user_file_and_copy_project_fallback() {
     let dir = tempdir().unwrap();
-    let path = user_mcp_config_path(dir.path());
+    let path = user_config_path(dir.path());
     write_json(
         &path,
         &json!({"mcpServers": {"demo": {"command": "demo-bin"}}}),
@@ -337,11 +330,9 @@ fn disable_enable_edit_user_file_and_copy_project_fallback() {
 #[test]
 fn manager_rejects_malformed_config_at_construction() {
     let dir = tempdir().unwrap();
-    let workspace = dir.path().join("ws");
-    std::fs::create_dir_all(&workspace).unwrap();
-    let path = user_mcp_config_path(dir.path());
+    let path = user_config_path(dir.path());
     std::fs::write(&path, "[]").unwrap();
-    let error = match McpManager::new(layout(&workspace, Some(dir.path())), false) {
+    let error = match McpManager::new(McpConfig::paths(Some(path.clone()), None, false)) {
         Ok(_) => panic!("malformed config must fail construction"),
         Err(error) => error,
     };
@@ -353,38 +344,38 @@ fn manager_rejects_malformed_config_at_construction() {
 fn manager_with_no_servers_reports_empty_state() {
     let dir = tempdir().unwrap();
     let workspace = dir.path().join("ws");
-    std::fs::create_dir_all(&workspace).unwrap();
-    let manager = McpManager::new(layout(&workspace, Some(dir.path())), false).unwrap();
+    let user_path = user_config_path(dir.path());
+    let project_path = project_config_path(&workspace);
+    let manager = McpManager::new(McpConfig::paths(
+        Some(user_path.clone()),
+        Some(project_path.clone()),
+        false,
+    ))
+    .unwrap();
     assert!(manager.settings().servers.is_empty());
     assert!(manager.tools().is_empty());
     assert!(manager.groups().is_empty());
     assert!(manager.statuses().is_empty());
     let text = manager.status_text();
     assert!(text.contains("no MCP servers configured"), "{text}");
-    assert!(
-        text.contains(&user_mcp_config_path(dir.path()).display().to_string()),
-        "{text}"
-    );
-    assert_eq!(
-        manager.project_config_path(),
-        workspace.join("host-state").join("mcp.json")
-    );
-    assert_eq!(
-        manager.user_config_path(),
-        Some(user_mcp_config_path(dir.path()))
-    );
+    assert!(text.contains(&user_path.display().to_string()), "{text}");
+    assert_eq!(manager.project_config_path(), Some(project_path.as_path()));
+    assert_eq!(manager.user_config_path(), Some(user_path.as_path()));
 }
 
 #[test]
 fn manager_status_lists_disabled_servers_without_connecting() {
     let dir = tempdir().unwrap();
-    let workspace = dir.path().join("ws");
-    std::fs::create_dir_all(&workspace).unwrap();
     write_json(
-        &user_mcp_config_path(dir.path()),
+        &user_config_path(dir.path()),
         &json!({"mcpServers": {"off": {"command": "never-runs", "disabled": true}}}),
     );
-    let manager = McpManager::new(layout(&workspace, Some(dir.path())), false).unwrap();
+    let manager = McpManager::new(McpConfig::paths(
+        Some(user_config_path(dir.path())),
+        None,
+        false,
+    ))
+    .unwrap();
     assert_eq!(manager.statuses().len(), 1);
     assert!(manager.statuses()[0].disabled);
     assert_eq!(manager.statuses()[0].state, McpServerState::Pending);
@@ -395,59 +386,115 @@ fn manager_status_lists_disabled_servers_without_connecting() {
 fn manager_reads_project_config_without_user_config_dir() {
     let dir = tempdir().unwrap();
     let workspace = dir.path().join("ws");
-    std::fs::create_dir_all(&workspace).unwrap();
-    let layout = layout(&workspace, None);
+    let project_path = project_config_path(&workspace);
     write_json(
-        &project_mcp_config_path(&layout),
+        &project_path,
         &json!({"mcpServers": {"off": {"command": "never-runs", "disabled": true}}}),
     );
-    let manager = McpManager::new(layout.clone(), true).unwrap();
+    let manager =
+        McpManager::new(McpConfig::paths(None, Some(project_path.clone()), true)).unwrap();
     assert!(manager.settings().servers.contains_key("off"));
     assert_eq!(manager.user_config_path(), None);
     assert_eq!(manager.status_text(), "off: disabled");
 
-    let untrusted = McpManager::new(layout, false).unwrap();
+    let untrusted =
+        McpManager::new(McpConfig::paths(None, Some(project_path.clone()), false)).unwrap();
     assert!(untrusted.settings().servers.is_empty());
     let text = untrusted.status_text();
-    assert!(
-        text.contains(
-            &project_mcp_config_path(manager.layout())
-                .display()
-                .to_string()
-        ),
-        "{text}"
-    );
+    assert!(text.contains(&project_path.display().to_string()), "{text}");
 }
 
 #[test]
-fn set_config_dir_reloads_settings() {
+fn set_user_config_path_reloads_settings() {
     let dir = tempdir().unwrap();
-    let workspace = dir.path().join("ws");
-    std::fs::create_dir_all(&workspace).unwrap();
     let user_dir = dir.path().join("user");
+    let user_path = user_config_path(&user_dir);
     write_json(
-        &user_mcp_config_path(&user_dir),
+        &user_path,
         &json!({"mcpServers": {"off": {"command": "never-runs", "disabled": true}}}),
     );
-    let mut manager = McpManager::new(layout(&workspace, None), false).unwrap();
+    let mut manager = McpManager::new(McpConfig::paths(None, None, false)).unwrap();
     assert!(manager.statuses().is_empty());
-    manager.set_config_dir(Some(user_dir.clone())).unwrap();
+    manager
+        .set_user_config_path(Some(user_path.clone()))
+        .unwrap();
     assert_eq!(manager.statuses().len(), 1);
-    assert_eq!(
-        manager.user_config_path(),
-        Some(user_mcp_config_path(&user_dir))
-    );
-    manager.set_config_dir(None).unwrap();
+    assert_eq!(manager.user_config_path(), Some(user_path.as_path()));
+    manager.set_user_config_path(None).unwrap();
     assert!(manager.statuses().is_empty());
+}
+
+#[test]
+fn manager_uses_host_chosen_config_file_paths() {
+    let dir = tempdir().unwrap();
+    let user_path = dir.path().join("custom-user-config.json");
+    let project_path = dir.path().join("custom-project-config.json");
+    write_json(
+        &user_path,
+        &json!({"mcpServers": {"user-off": {"command": "never-runs", "disabled": true}}}),
+    );
+    write_json(
+        &project_path,
+        &json!({"mcpServers": {"project-off": {"command": "never-runs", "disabled": true}}}),
+    );
+    let manager = McpManager::new(McpConfig::paths(
+        Some(user_path.clone()),
+        Some(project_path.clone()),
+        true,
+    ))
+    .unwrap();
+    let names: Vec<String> = manager
+        .statuses()
+        .into_iter()
+        .map(|status| status.name)
+        .collect();
+    assert_eq!(
+        names,
+        vec!["project-off".to_string(), "user-off".to_string()]
+    );
+    assert_eq!(manager.user_config_path(), Some(user_path.as_path()));
+    assert_eq!(manager.project_config_path(), Some(project_path.as_path()));
+}
+
+#[test]
+fn injected_settings_validate_and_cannot_reload_files() {
+    let settings = McpSettings {
+        servers: BTreeMap::from([(
+            "off".to_string(),
+            McpServerConfig {
+                command: Some("never-runs".to_string()),
+                disabled: true,
+                ..McpServerConfig::default()
+            },
+        )]),
+    };
+    let mut manager = McpManager::new(McpConfig::settings(settings)).unwrap();
+    assert_eq!(manager.statuses().len(), 1);
+    assert_eq!(manager.user_config_path(), None);
+    assert_eq!(manager.project_config_path(), None);
+    assert_eq!(manager.status_text(), "off: disabled");
+    let reload_error = manager.reload().unwrap_err();
+    assert_eq!(reload_error.kind, ErrorKind::Config);
+    assert!(reload_error.message.contains("injected"), "{reload_error}");
+    let path_error = manager.set_user_config_path(None).unwrap_err();
+    assert_eq!(path_error.kind, ErrorKind::Config);
+    assert!(path_error.message.contains("injected"), "{path_error}");
+
+    let invalid = McpSettings {
+        servers: BTreeMap::from([("bad".to_string(), McpServerConfig::default())]),
+    };
+    let error = match McpManager::new(McpConfig::settings(invalid)) {
+        Ok(_) => panic!("invalid injected settings must fail construction"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind, ErrorKind::Config);
+    assert!(error.message.contains("bad"), "{error}");
 }
 
 #[test]
 fn mcp_url_requires_https_or_loopback_http() {
     let dir = tempdir().unwrap();
-    let workspace = dir.path().join("ws");
-    std::fs::create_dir_all(&workspace).unwrap();
-    let layout = layout(&workspace, Some(dir.path()));
-    let path = user_mcp_config_path(dir.path());
+    let path = user_config_path(dir.path());
     for bad in [
         "http://example.com/mcp",
         "http://localhost.evil.com/mcp",
@@ -456,7 +503,7 @@ fn mcp_url_requires_https_or_loopback_http() {
         "not-a-url",
     ] {
         write_json(&path, &json!({"mcpServers": {"bad": {"url": bad}}}));
-        let error = load_mcp_config(&layout, false).unwrap_err();
+        let error = load_mcp_config(Some(&path), None, false).unwrap_err();
         assert_eq!(error.kind, ErrorKind::Config, "url {bad}");
         assert!(error.message.contains("bad"), "{}", error.message);
         assert!(
@@ -473,7 +520,7 @@ fn mcp_url_requires_https_or_loopback_http() {
     ] {
         write_json(&path, &json!({"mcpServers": {"good": {"url": good}}}));
         assert!(
-            load_mcp_config(&layout, false).is_ok(),
+            load_mcp_config(Some(&path), None, false).is_ok(),
             "url {good} should be accepted"
         );
     }
@@ -501,6 +548,7 @@ fn file_oauth_token_store_roundtrips_binds_endpoint_and_clears() {
     let store = FileOAuthTokenStore::for_config_dir(dir.path());
     assert_eq!(store.path(), dir.path().join("mcp-auth.json"));
     assert_eq!(store.load("srv"), None);
+    assert_eq!(store.load_checked("srv").unwrap(), None);
 
     let token = OAuthToken {
         access_token: "access-1".to_string(),
@@ -546,6 +594,12 @@ fn file_oauth_token_store_roundtrips_binds_endpoint_and_clears() {
 
     std::fs::write(store.path(), "{bad").unwrap();
     assert_eq!(store.load("other"), None);
+    let checked_error = store.load_checked("other").unwrap_err();
+    assert_eq!(checked_error.kind, ErrorKind::Config);
+    let endpoint_error = store
+        .load_for_endpoint_checked("other", "https://a.example/mcp")
+        .unwrap_err();
+    assert_eq!(endpoint_error.kind, ErrorKind::Config);
     let error = store.save("other", &token).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Config);
 }
@@ -580,16 +634,5 @@ fn file_oauth_token_store_writes_private_file_permissions() {
     assert_eq!(
         mode, 0o600,
         "rewritten mcp-auth.json must be private, got {mode:o}"
-    );
-}
-
-#[test]
-fn layout_state_dir_name_is_used_for_project_config_operations() {
-    let dir = tempdir().unwrap();
-    let workspace = dir.path().join("ws");
-    let custom = WorkspaceLayout::new(&workspace, ".host-mcp-state");
-    assert_eq!(
-        project_mcp_config_path(&custom),
-        workspace.join(".host-mcp-state").join("mcp.json")
     );
 }
