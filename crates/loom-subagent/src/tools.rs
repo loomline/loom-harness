@@ -23,6 +23,27 @@ pub fn apply_tool_filter(
     max_depth: usize,
     framework_excluded: &[&str],
 ) -> Vec<Arc<dyn Tool>> {
+    apply_tool_filter_with_delegation_names(
+        tools,
+        definition,
+        depth,
+        max_depth,
+        framework_excluded,
+        &[DELEGATE_TOOL_NAME],
+    )
+}
+
+/// Like [`apply_tool_filter`], but the host supplies every tool name that
+/// delegates or controls child agents. Those names are removed at
+/// `depth >= max_depth`; all other filtering semantics stay identical.
+pub fn apply_tool_filter_with_delegation_names(
+    tools: Vec<Arc<dyn Tool>>,
+    definition: &SubagentDefinition,
+    depth: usize,
+    max_depth: usize,
+    framework_excluded: &[&str],
+    delegation_tool_names: &[&str],
+) -> Vec<Arc<dyn Tool>> {
     tools
         .into_iter()
         .filter(|tool| {
@@ -30,7 +51,7 @@ pub fn apply_tool_filter(
             if framework_excluded.contains(&name) {
                 return false;
             }
-            if depth >= max_depth && name == DELEGATE_TOOL_NAME {
+            if depth >= max_depth && delegation_tool_names.contains(&name) {
                 return false;
             }
             if definition

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,6 +18,7 @@ use crate::contracts::{
 use crate::definition::SubagentDefinition;
 use crate::runner::{ChildAgentRunner, ChildRunResult, ChildRunSpec, SubagentProgress};
 use crate::semaphore::{Semaphore, acquire_cancellable};
+use crate::settings::DEFAULT_MAX_BACKGROUND_CHILDREN;
 
 mod background;
 
@@ -101,6 +102,7 @@ struct RuntimeInner {
     spawner: Option<Arc<dyn TaskSpawner>>,
     budget: Option<Arc<RolloutBudget>>,
     children: Mutex<HashMap<String, BackgroundChild>>,
+    max_background_children: AtomicUsize,
     shutdown: AtomicBool,
     shutdown_cancel: CancellationToken,
 }
@@ -126,6 +128,8 @@ struct BackgroundChild {
     cancel: Option<CancellationToken>,
     setup: BackgroundChildRun,
     pending_resumes: VecDeque<String>,
+    /// Registered only for cold resume; retained until the first resume runs.
+    resumable: bool,
 }
 
 enum BackgroundAttempt {
@@ -177,10 +181,38 @@ impl SubagentRuntime {
                 spawner,
                 budget,
                 children: Mutex::new(HashMap::new()),
+                max_background_children: AtomicUsize::new(DEFAULT_MAX_BACKGROUND_CHILDREN),
                 shutdown: AtomicBool::new(false),
                 shutdown_cancel: CancellationToken::new(),
             }),
         }
+    }
+
+    /// Cap the number of tracked in-memory background children. Admission
+    /// prunes finished entries first; active, unwinding, pending-resume, and
+    /// registered resumable entries count toward the cap.
+    pub fn with_max_background_children(self, max: usize) -> Self {
+        self.inner
+            .max_background_children
+            .store(max, Ordering::SeqCst);
+        self
+    }
+
+    pub fn max_background_children(&self) -> usize {
+        self.inner.max_background_children.load(Ordering::SeqCst)
+    }
+
+    /// Number of tracked background children, including finished entries not
+    /// yet pruned.
+    pub fn background_child_count(&self) -> usize {
+        self.inner.lock_children().len()
+    }
+
+    /// Remove finished, non-resumable background children that are not active
+    /// or waiting to resume. Returns how many entries were removed.
+    pub fn prune_background_children(&self) -> usize {
+        let mut children = self.inner.lock_children();
+        RuntimeInner::prune_children_locked(&mut children)
     }
 
     pub fn limits(&self) -> &SubagentLimits {
@@ -402,6 +434,7 @@ impl SubagentRuntime {
         notification_sink: ChildNotificationSink,
     ) -> Result<BackgroundHandle, LoomError> {
         validate_limits(&self.inner.limits)?;
+        validate_background_cap(self.max_background_children())?;
         if prompt.trim().is_empty() {
             return Err(LoomError::new(
                 ErrorKind::InvalidRequest,
@@ -418,6 +451,7 @@ impl SubagentRuntime {
             .spawner
             .clone()
             .ok_or_else(spawner_missing_error)?;
+        self.inner.check_background_capacity()?;
         let max_turns = definition.max_turns.unwrap_or(self.inner.limits.max_turns);
         let timeout_ms = definition.timeout_ms;
         let permit = acquire_cancellable(&self.inner.semaphore, &self.inner.shutdown_cancel)
@@ -464,20 +498,27 @@ impl SubagentRuntime {
                     format!("background child session `{child_session_id}` is already tracked"),
                 ))
             } else {
-                children.insert(
-                    child_session_id.clone(),
-                    BackgroundChild {
-                        state: ChildState::Running,
-                        run_id: 1,
-                        run_seq: 1,
-                        stop_requested: false,
-                        finishing: false,
-                        cancel: Some(cancel.clone()),
-                        setup: setup.clone(),
-                        pending_resumes: VecDeque::new(),
-                    },
-                );
-                None
+                let cap = self.inner.max_background_children.load(Ordering::SeqCst);
+                match RuntimeInner::reserve_child_slot(&mut children, cap) {
+                    Err(error) => Some(error),
+                    Ok(()) => {
+                        children.insert(
+                            child_session_id.clone(),
+                            BackgroundChild {
+                                state: ChildState::Running,
+                                run_id: 1,
+                                run_seq: 1,
+                                stop_requested: false,
+                                finishing: false,
+                                cancel: Some(cancel.clone()),
+                                setup: setup.clone(),
+                                pending_resumes: VecDeque::new(),
+                                resumable: false,
+                            },
+                        );
+                        None
+                    }
+                }
             }
         };
         if let Some(error) = rollback {
@@ -534,6 +575,7 @@ impl SubagentRuntime {
         notification_sink: ChildNotificationSink,
     ) -> Result<(), LoomError> {
         validate_limits(&self.inner.limits)?;
+        validate_background_cap(self.max_background_children())?;
         if child_session_id.trim().is_empty() {
             return Err(LoomError::new(
                 ErrorKind::InvalidRequest,
@@ -582,6 +624,8 @@ impl SubagentRuntime {
                 format!("background child session `{child_session_id}` is already tracked"),
             ));
         }
+        let cap = self.inner.max_background_children.load(Ordering::SeqCst);
+        RuntimeInner::reserve_child_slot(&mut children, cap)?;
         children.insert(
             child_session_id.to_string(),
             BackgroundChild {
@@ -593,6 +637,7 @@ impl SubagentRuntime {
                 cancel: None,
                 setup,
                 pending_resumes: VecDeque::new(),
+                resumable: true,
             },
         );
         Ok(())
@@ -762,6 +807,7 @@ impl SubagentRuntime {
         child.state = ChildState::Running;
         child.stop_requested = false;
         child.cancel = Some(cancel.clone());
+        child.resumable = false;
         Ok(SendAction::Resume {
             setup: Box::new(child.setup.clone()),
             run_id,
@@ -833,6 +879,35 @@ impl RuntimeInner {
         self.children.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn check_background_capacity(&self) -> Result<(), LoomError> {
+        let cap = self.max_background_children.load(Ordering::SeqCst);
+        validate_background_cap(cap)?;
+        let mut children = self.lock_children();
+        Self::reserve_child_slot(&mut children, cap)
+    }
+
+    /// Make room under the children lock only when the cap is reached, so
+    /// finished children stay resumable until space is actually needed.
+    fn reserve_child_slot(
+        children: &mut HashMap<String, BackgroundChild>,
+        cap: usize,
+    ) -> Result<(), LoomError> {
+        if children.len() < cap {
+            return Ok(());
+        }
+        Self::prune_children_locked(children);
+        if children.len() >= cap {
+            return Err(background_limit_error(cap));
+        }
+        Ok(())
+    }
+
+    fn prune_children_locked(children: &mut HashMap<String, BackgroundChild>) -> usize {
+        let before = children.len();
+        children.retain(|_, child| !is_prunable(child));
+        before - children.len()
+    }
+
     fn cancel_all_background(&self) {
         let tokens = {
             let mut children = self.lock_children();
@@ -856,6 +931,17 @@ impl RuntimeInner {
     }
 }
 
+fn is_prunable(child: &BackgroundChild) -> bool {
+    !child.resumable
+        && matches!(
+            child.state,
+            ChildState::Completed | ChildState::Failed | ChildState::Stopped
+        )
+        && child.cancel.is_none()
+        && !child.finishing
+        && child.pending_resumes.is_empty()
+}
+
 fn validate_limits(limits: &SubagentLimits) -> Result<(), LoomError> {
     for (name, value) in [
         ("max_concurrent", limits.max_concurrent),
@@ -870,6 +956,23 @@ fn validate_limits(limits: &SubagentLimits) -> Result<(), LoomError> {
         }
     }
     Ok(())
+}
+
+fn validate_background_cap(cap: usize) -> Result<(), LoomError> {
+    if cap == 0 {
+        return Err(LoomError::new(
+            ErrorKind::Config,
+            "subagent max_background_children must be at least 1",
+        ));
+    }
+    Ok(())
+}
+
+fn background_limit_error(cap: usize) -> LoomError {
+    LoomError::new(
+        ErrorKind::InvalidRequest,
+        format!("background child limit {cap} reached"),
+    )
 }
 
 fn validate_depth(limits: &SubagentLimits, depth: usize) -> Result<(), LoomError> {

@@ -9,8 +9,11 @@ futures = "0.3"
 futures-timer.workspace = true
 loom-core = { path = "../loom-core" }
 loom-ext = { path = "../loom-ext" }
+loom-policy = { path = "../loom-policy" }
+loom-session = { path = "../loom-session" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [dev-dependencies]
+tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }

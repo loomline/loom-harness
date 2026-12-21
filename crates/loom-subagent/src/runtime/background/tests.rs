@@ -132,6 +132,7 @@ fn stale_run_id_completion_is_silent_and_leaves_tracked_child_untouched() {
             cancel: None,
             setup: setup.clone(),
             pending_resumes: Default::default(),
+            resumable: false,
         },
     );
     let run = BackgroundRun::new(runtime.inner.clone(), "child-1".to_string(), 1, setup, None);

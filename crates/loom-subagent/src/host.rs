@@ -1,0 +1,401 @@
+//! Host-side child-context derivation helpers.
+//!
+//! Hosts compose these helpers to build a delegated child's permission
+//! snapshot, toolset, hooks, and middleware stack from the immediate parent's
+//! effective state without depending on an application-specific subagent host.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use loom_core::{
+    ErrorKind, ExecutionMode, HookRegistry, LoomError, Middleware, PermissionDecision,
+    PermissionMode, PermissionPolicy, PermissionRequest, Tool, ToolContext, ToolExposure,
+    ToolOrigin, ToolResult, ToolScope, Toolkit, parse_tool_args,
+};
+use loom_policy::{
+    NarrowedPolicy, PermissionRule, PolicyEngine, PolicySnapshot, intersect_decisions,
+};
+
+use crate::definition::SubagentDefinition;
+use crate::tools::{
+    DELEGATE_TOOL_NAME, apply_tool_filter_with_delegation_names, ensure_toolset_non_empty,
+};
+
+/// Name of the child-only tool that reports messages to its coordinator.
+pub const RESPOND_TO_COORDINATOR_TOOL_NAME: &str = "respond_to_coordinator";
+
+/// Interactive or recursive tools removed from child toolsets by default.
+pub const SUBAGENT_EXCLUDED_TOOLS: [&str; 3] = ["ask_user", "enter_plan_mode", "exit_plan_mode"];
+
+const DEFAULT_DELEGATION_TOOL_NAMES: [&str; 1] = [DELEGATE_TOOL_NAME];
+
+/// Generic sink invoked when a child reports to its coordinator.
+pub type CoordinatorHandler = Arc<dyn Fn(String) -> Result<(), LoomError> + Send + Sync>;
+
+#[derive(Debug, Deserialize)]
+struct RespondArgs {
+    #[serde(default)]
+    summary: String,
+    message: String,
+}
+
+/// Child-only tool that forwards a report through the host-supplied handler.
+pub struct RespondToCoordinatorTool {
+    child_session_id: String,
+    handler: CoordinatorHandler,
+}
+
+impl RespondToCoordinatorTool {
+    pub fn new(child_session_id: impl Into<String>, handler: CoordinatorHandler) -> Self {
+        Self {
+            child_session_id: child_session_id.into(),
+            handler,
+        }
+    }
+
+    pub fn child_session_id(&self) -> &str {
+        &self.child_session_id
+    }
+}
+
+#[async_trait]
+impl Tool for RespondToCoordinatorTool {
+    fn name(&self) -> &str {
+        RESPOND_TO_COORDINATOR_TOOL_NAME
+    }
+
+    fn description(&self) -> &str {
+        "Send a message to the coordinator/parent session that delegated this task."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "summary": {
+                    "type": "string",
+                    "description": "Short summary placed before the message."
+                },
+                "message": {
+                    "type": "string",
+                    "description": "Message text delivered to the coordinator."
+                }
+            },
+            "required": ["summary", "message"]
+        })
+    }
+
+    fn execution_mode(&self) -> ExecutionMode {
+        ExecutionMode::Sequential
+    }
+
+    fn is_read_only(&self) -> bool {
+        false
+    }
+
+    fn is_concurrency_safe(&self) -> bool {
+        false
+    }
+
+    async fn execute(&self, args: Value, _ctx: ToolContext) -> ToolResult {
+        let args = match parse_tool_args::<RespondArgs>(args) {
+            Ok(args) => args,
+            Err(err) => return err,
+        };
+        let text = if args.summary.trim().is_empty() {
+            args.message
+        } else {
+            format!("{}\n{}", args.summary, args.message)
+        };
+        match (self.handler)(text) {
+            Ok(()) => ToolResult::text("reported to parent"),
+            Err(error) => ToolResult::with_error(error.clone(), error.to_string()),
+        }
+    }
+}
+
+fn mode_restrictiveness(mode: &PermissionMode) -> u8 {
+    match mode.as_str() {
+        PermissionMode::BYPASS => 0,
+        PermissionMode::ACCEPT_EDITS => 1,
+        PermissionMode::DEFAULT => 2,
+        PermissionMode::DONT_ASK => 3,
+        // Unknown modes fail closed when composing effective metadata.
+        _ => 3,
+    }
+}
+
+fn apply_plan_overlay(
+    base: PermissionDecision,
+    base_has_matching_rule: bool,
+    plan_mode: bool,
+    request: &PermissionRequest,
+) -> PermissionDecision {
+    if !plan_mode {
+        return base;
+    }
+    // Explicit ordered rules always win, including deny/ask. A non-allow
+    // decision from the mode fallback stays subject to the plan restriction.
+    if base_has_matching_rule && !matches!(base, PermissionDecision::Allow) {
+        return base;
+    }
+    if request.tool_name == "exit_plan_mode" {
+        return PermissionDecision::ask("approve plan before leaving plan mode");
+    }
+    if request.is_read_only || request.annotations.read_only_hint {
+        return PermissionDecision::allow();
+    }
+    PermissionDecision::deny(format!(
+        "plan mode is read-only; tool `{}` is unavailable until the plan is approved",
+        request.tool_name
+    ))
+}
+
+/// Immutable parent permission snapshot that children narrow from.
+///
+/// The base snapshot never widens an explicit `Ask` into `Allow`; plan mode
+/// is a restriction overlay that propagates to every descendant.
+#[derive(Clone)]
+pub struct SubagentPermissionSnapshot {
+    base: PolicySnapshot,
+    mode: PermissionMode,
+    plan_mode: bool,
+    restrictions: Vec<Arc<dyn PermissionPolicy>>,
+}
+
+impl SubagentPermissionSnapshot {
+    pub fn new(mode: PermissionMode, rules: Vec<PermissionRule>, plan_mode: bool) -> Self {
+        let base = PolicySnapshot::new(mode, rules);
+        let mode = base.mode().clone();
+        Self {
+            base,
+            mode,
+            plan_mode,
+            restrictions: Vec::new(),
+        }
+    }
+
+    pub fn mode(&self) -> &PermissionMode {
+        &self.mode
+    }
+
+    pub fn is_plan_mode(&self) -> bool {
+        self.plan_mode
+    }
+
+    /// Narrow this snapshot for a child definition's permission mode. The
+    /// restriction keeps the parent's explicit rules so user allow rules
+    /// survive, while intersecting with the parent snapshot prevents widening.
+    pub fn narrowed_by_mode(&self, mode: Option<&PermissionMode>) -> Self {
+        let mut narrowed = self.clone();
+        let Some(mode) = mode else {
+            return narrowed;
+        };
+        narrowed
+            .restrictions
+            .push(Arc::new(PolicyEngine::with_rules(
+                mode.clone(),
+                self.base.rules().to_vec(),
+            )));
+        if mode_restrictiveness(mode) > mode_restrictiveness(&self.mode) {
+            narrowed.mode = mode.clone();
+        }
+        narrowed
+    }
+
+    /// Derive a child policy intersectable with an extra restriction.
+    pub fn narrowed(&self, restriction: Option<Arc<dyn PermissionPolicy>>) -> NarrowedPolicy {
+        NarrowedPolicy::new(Arc::new(self.clone()), restriction)
+    }
+
+    pub fn policy(&self) -> Arc<dyn PermissionPolicy> {
+        Arc::new(self.clone())
+    }
+
+    /// Host metadata keys for scoped extension execution contexts.
+    pub fn metadata(&self) -> BTreeMap<String, Value> {
+        BTreeMap::from([
+            (
+                "permission_mode".to_string(),
+                Value::String(self.mode.as_str().to_string()),
+            ),
+            ("plan_mode".to_string(), Value::Bool(self.plan_mode)),
+        ])
+    }
+}
+
+impl PermissionPolicy for SubagentPermissionSnapshot {
+    fn evaluate(&self, request: &PermissionRequest) -> PermissionDecision {
+        let base = self.base.evaluate(request);
+        let mut decision = apply_plan_overlay(
+            base,
+            self.base.has_matching_rule(request),
+            self.plan_mode,
+            request,
+        );
+        for restriction in &self.restrictions {
+            decision = intersect_decisions(decision, restriction.evaluate(request));
+        }
+        decision
+    }
+}
+
+/// Parent state a child is derived from.
+pub struct ParentContext {
+    pub session_id: String,
+    pub permission_snapshot: SubagentPermissionSnapshot,
+    pub toolkit: Toolkit,
+    pub hooks: HookRegistry,
+    pub middlewares: Vec<Arc<dyn Middleware>>,
+}
+
+impl ParentContext {
+    pub fn new(
+        session_id: impl Into<String>,
+        permission_snapshot: SubagentPermissionSnapshot,
+    ) -> Self {
+        Self {
+            session_id: session_id.into(),
+            permission_snapshot,
+            toolkit: Toolkit::new(Vec::new(), Vec::new()),
+            hooks: HookRegistry::new(),
+            middlewares: Vec::new(),
+        }
+    }
+}
+
+/// Depth and tool-filter policy applied when deriving a child context.
+pub struct ChildDerivationOptions<'a> {
+    pub depth: usize,
+    pub max_depth: usize,
+    pub framework_excluded: &'a [&'a str],
+    pub delegation_tool_names: &'a [&'a str],
+}
+
+impl Default for ChildDerivationOptions<'_> {
+    fn default() -> Self {
+        Self {
+            depth: 1,
+            max_depth: 1,
+            framework_excluded: SUBAGENT_EXCLUDED_TOOLS.as_slice(),
+            delegation_tool_names: DEFAULT_DELEGATION_TOOL_NAMES.as_slice(),
+        }
+    }
+}
+
+impl<'a> ChildDerivationOptions<'a> {
+    pub fn with_depth(mut self, depth: usize) -> Self {
+        self.depth = depth;
+        self
+    }
+
+    pub fn with_max_depth(mut self, max_depth: usize) -> Self {
+        self.max_depth = max_depth;
+        self
+    }
+
+    pub fn with_framework_excluded(mut self, names: &'a [&'a str]) -> Self {
+        self.framework_excluded = names;
+        self
+    }
+
+    pub fn with_delegation_tool_names(mut self, names: &'a [&'a str]) -> Self {
+        self.delegation_tool_names = names;
+        self
+    }
+}
+
+/// Effective child context produced by derivation.
+pub struct DerivedChildContext {
+    pub session_id: String,
+    pub parent_session_id: String,
+    pub permission_snapshot: SubagentPermissionSnapshot,
+    pub toolkit: Toolkit,
+    pub hooks: HookRegistry,
+    pub middlewares: Vec<Arc<dyn Middleware>>,
+}
+
+impl DerivedChildContext {
+    pub fn permission_policy(&self) -> Arc<dyn PermissionPolicy> {
+        self.permission_snapshot.policy()
+    }
+}
+
+/// Derive a child's effective context from the immediate parent's effective
+/// state. Main-scoped tools and any existing coordinator tool are dropped, the
+/// definition filter is applied with host-supplied delegation tool names, and
+/// the child's responder is injected last so it cannot be filtered away.
+pub fn derive_child_context(
+    parent: &ParentContext,
+    child_session_id: &str,
+    definition: &SubagentDefinition,
+    options: &ChildDerivationOptions<'_>,
+    responder: Arc<dyn Tool>,
+) -> Result<DerivedChildContext, LoomError> {
+    if responder.name() != RESPOND_TO_COORDINATOR_TOOL_NAME {
+        return Err(LoomError::new(
+            ErrorKind::InvalidRequest,
+            format!(
+                "child responder must be named `{RESPOND_TO_COORDINATOR_TOOL_NAME}`; got `{}`",
+                responder.name()
+            ),
+        ));
+    }
+    let permission_snapshot = parent
+        .permission_snapshot
+        .narrowed_by_mode(definition.permission_mode.as_ref());
+    let parent_tools = parent.toolkit.active_tools_with_origins();
+    let mut origin_by_name: HashMap<String, ToolOrigin> = HashMap::new();
+    let mut candidate_tools: Vec<Arc<dyn Tool>> = Vec::with_capacity(parent_tools.len());
+    for (tool, origin) in parent_tools {
+        let name = tool.name();
+        if tool.scope() == ToolScope::Main || name == RESPOND_TO_COORDINATOR_TOOL_NAME {
+            continue;
+        }
+        origin_by_name.insert(name.to_string(), origin);
+        candidate_tools.push(tool);
+    }
+    let filtered = apply_tool_filter_with_delegation_names(
+        candidate_tools,
+        definition,
+        options.depth,
+        options.max_depth,
+        options.framework_excluded,
+        options.delegation_tool_names,
+    );
+    ensure_toolset_non_empty(definition, &filtered)?;
+    let mut child_pairs: Vec<(Arc<dyn Tool>, ToolOrigin)> = filtered
+        .into_iter()
+        .map(|tool| {
+            let origin = origin_by_name
+                .remove(tool.name())
+                .unwrap_or(ToolOrigin::Builtin);
+            (tool, origin)
+        })
+        .collect();
+    // Injected after the definition filter so allowlists cannot remove the
+    // child's only way to report progress to its coordinator.
+    child_pairs.push((responder, ToolOrigin::Builtin));
+    let toolkit = Toolkit::new_with_origins(child_pairs, Vec::new());
+    for (tool, _) in toolkit.all_tools_with_origins() {
+        if tool.exposure() == ToolExposure::Deferred {
+            let _ = toolkit.activate_tool(tool.name());
+        }
+    }
+    let mut hooks = HookRegistry::new();
+    for hook in parent.hooks.hooks() {
+        hooks.add(hook.clone());
+    }
+    Ok(DerivedChildContext {
+        session_id: child_session_id.to_string(),
+        parent_session_id: parent.session_id.clone(),
+        permission_snapshot,
+        toolkit,
+        hooks,
+        middlewares: parent.middlewares.clone(),
+    })
+}

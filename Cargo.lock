@@ -1530,6 +1530,7 @@ dependencies = [
  "loom-ext",
  "loom-layout",
  "loom-mcp",
+ "loom-packages",
  "loom-protocol",
  "loom-providers",
  "loom-resources",
@@ -1540,6 +1541,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1814,8 +1816,11 @@ dependencies = [
  "futures-timer",
  "loom-core",
  "loom-ext",
+ "loom-policy",
+ "loom-session",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

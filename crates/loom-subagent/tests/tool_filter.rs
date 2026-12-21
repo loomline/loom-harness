@@ -4,7 +4,10 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use loom_core::{ErrorKind, Tool, ToolContext, ToolResult};
-use loom_subagent::{SubagentDefinition, apply_tool_filter, ensure_toolset_non_empty};
+use loom_subagent::{
+    SubagentDefinition, apply_tool_filter, apply_tool_filter_with_delegation_names,
+    ensure_toolset_non_empty,
+};
 
 struct NamedTool {
     name: String,
@@ -137,4 +140,68 @@ fn empty_toolset_is_detectable_with_definition_name() {
 
     let non_empty = tools(&["read"]);
     assert!(ensure_toolset_non_empty(&definition, &non_empty).is_ok());
+}
+
+#[test]
+fn host_supplied_delegation_names_are_removed_only_at_max_depth() {
+    let names_to_drop = ["delegate", "send_message", "stop_subagent"];
+    let source = tools(&["read", "delegate", "send_message", "stop_subagent", "write"]);
+    let definition = SubagentDefinition::named("worker");
+
+    let below =
+        apply_tool_filter_with_delegation_names(source, &definition, 1, 2, &[], &names_to_drop);
+    assert_eq!(
+        names(&below),
+        vec!["read", "delegate", "send_message", "stop_subagent", "write"]
+    );
+
+    let at_limit = apply_tool_filter_with_delegation_names(
+        tools(&["read", "delegate", "send_message", "stop_subagent", "write"]),
+        &definition,
+        2,
+        2,
+        &[],
+        &names_to_drop,
+    );
+    assert_eq!(names(&at_limit), vec!["read", "write"]);
+}
+
+#[test]
+fn host_supplied_delegation_names_keep_other_filter_semantics() {
+    let source = tools(&["read", "custom_delegate", "ask_user", "bash"]);
+    let definition = SubagentDefinition::named("worker")
+        .with_tools(vec![
+            "read".to_string(),
+            "custom_delegate".to_string(),
+            "ask_user".to_string(),
+        ])
+        .with_disallowed_tools(vec!["bash".to_string()]);
+
+    let filtered = apply_tool_filter_with_delegation_names(
+        source,
+        &definition,
+        1,
+        1,
+        &["ask_user"],
+        &["custom_delegate"],
+    );
+    assert_eq!(names(&filtered), vec!["read"]);
+
+    let below = apply_tool_filter_with_delegation_names(
+        tools(&["read", "custom_delegate"]),
+        &definition,
+        1,
+        2,
+        &["ask_user"],
+        &["custom_delegate"],
+    );
+    assert_eq!(names(&below), vec!["read", "custom_delegate"]);
+}
+
+#[test]
+fn default_filter_only_treats_the_default_delegate_name_as_recursive() {
+    let source = tools(&["read", "delegate", "custom_delegate"]);
+    let definition = SubagentDefinition::named("worker");
+    let filtered = apply_tool_filter(source, &definition, 1, 1, &[]);
+    assert_eq!(names(&filtered), vec!["read", "custom_delegate"]);
 }
