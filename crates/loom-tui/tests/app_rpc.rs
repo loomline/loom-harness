@@ -23,6 +23,7 @@ fn opened_ok(state_id: &str, snapshot: Snapshot) -> RpcOutcome {
         snapshot: Box::new(snapshot),
         commands: vec![command("deploy", "Deploy the app", CommandKind::Extension)],
         models: models(),
+        capabilities: test_capabilities(),
     }))
 }
 
@@ -84,7 +85,7 @@ fn opened_replaces_state_and_opens_pending_modals() {
         "session-9",
         5,
         SessionEvent::AgentEnd {
-            reason: loom_core::AgentEndReason::Completed,
+            reason: loom_app_client::AgentEndReason::Completed,
         },
     );
     stale_event.log_epoch = 2;
@@ -95,7 +96,7 @@ fn opened_replaces_state_and_opens_pending_modals() {
         "session-9",
         6,
         SessionEvent::AgentEnd {
-            reason: loom_core::AgentEndReason::Completed,
+            reason: loom_app_client::AgentEndReason::Completed,
         },
     );
     fresh_event.log_epoch = 2;

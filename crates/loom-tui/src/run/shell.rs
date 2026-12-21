@@ -229,6 +229,25 @@ impl Shell {
         !self.detach_watchers.is_empty()
     }
 
+    /// Session ids that should receive `session/unsubscribe` on shutdown:
+    /// every open tab plus still-busy detached watchers, deduplicated.
+    pub(crate) fn session_cleanup_targets(&self) -> Vec<(String, String)> {
+        let mut targets = Vec::new();
+        for tab in &self.tabs {
+            let key = (tab.connection_id.clone(), tab.state.session_id.clone());
+            if !targets.contains(&key) {
+                targets.push(key);
+            }
+        }
+        for (connection_id, session_id) in self.detach_watchers.keys() {
+            let key = (connection_id.clone(), session_id.clone());
+            if !targets.contains(&key) {
+                targets.push(key);
+            }
+        }
+        targets
+    }
+
     /// Return unsubscribe tasks for watchers whose retry is due.
     pub(crate) fn due_watcher_tasks(&mut self) -> Vec<UnsubscribeTask> {
         let connected: BTreeMap<String, bool> = self
@@ -632,8 +651,14 @@ pub(crate) fn build_state_from_opened(
         snapshot,
         commands,
         models,
+        capabilities,
     } = opened;
-    let mut state = AppState::from_snapshot(&snapshot);
+    let mut state = AppState::from_snapshot_with_renderers(
+        &snapshot,
+        options.tool_renderers.clone(),
+        options.item_renderers.clone(),
+    );
+    state.set_capabilities(capabilities);
     if let Some(workspace) = workspace {
         state.set_workspace(workspace);
     }

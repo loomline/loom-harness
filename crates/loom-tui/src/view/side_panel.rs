@@ -1,4 +1,4 @@
-//! Split layout and composition for the read-only subagent side panel.
+//! Split layout and composition for the read-only side panel.
 
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -158,7 +158,7 @@ fn header_line(session_id: &str, width: usize, theme: &Theme) -> Line<'static> {
         return Line::default();
     }
     let id = sanitize_text(session_id).replace('\n', " ");
-    let title = format!("subagent {}", id.trim());
+    let title = format!("session {}", id.trim());
     let hint_width = display_width(CLOSE_HINT);
     if width > hint_width + 8 {
         let title = truncate_to_width(&title, width - hint_width - 1).to_string();

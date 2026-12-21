@@ -67,7 +67,13 @@ pub(crate) fn compose_inline_live(
         super::ui_descriptors::slot_line(state, UiSlot::Header, width as usize, theme);
     let widget_line =
         super::ui_descriptors::slot_line(state, UiSlot::Widget, width as usize, theme);
-    let descriptor_rows = u16::from(header_line.is_some()) + u16::from(widget_line.is_some());
+    let status_line =
+        super::ui_descriptors::slot_line(state, UiSlot::Status, width as usize, theme);
+    let toast_line = super::ui_descriptors::slot_line(state, UiSlot::Toast, width as usize, theme);
+    let descriptor_rows = u16::from(header_line.is_some())
+        + u16::from(widget_line.is_some())
+        + u16::from(status_line.is_some())
+        + u16::from(toast_line.is_some());
     let has_attachments = !state.attachments.is_empty();
     let has_tab_bar = tab_bar_visible(state);
     let options = state.render_options();
@@ -162,6 +168,16 @@ pub(crate) fn compose_inline_live(
         Paragraph::new(vec![line])
             .style(theme.base)
             .render(Rect::new(0, descriptor_top, width, 1), &mut buffer);
+        descriptor_top += 1;
+    }
+    for line in [status_line, toast_line].into_iter().flatten() {
+        if descriptor_top >= live_height {
+            break;
+        }
+        Paragraph::new(vec![line])
+            .style(theme.base)
+            .render(Rect::new(0, descriptor_top, width, 1), &mut buffer);
+        descriptor_top += 1;
     }
     if let Some(rect) = layout.tab_bar
         && let Some(line) = tab_bar_line(state, rect.width as usize, theme)

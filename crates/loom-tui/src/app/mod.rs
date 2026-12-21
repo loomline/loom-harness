@@ -11,13 +11,13 @@
 //!
 //! | Effect | Client calls | Outcome |
 //! | --- | --- | --- |
-//! | `OpenSession` | `session/create` or `session/load` + `session/subscribe`, then `command/list`, `model/list` | `RpcOutcome::Opened` |
+//! | `OpenSession` | `session/create` or `session/subscribe`, then advertised `command/list` and `model/list` (optional calls degrade to empty lists) | `RpcOutcome::Opened` |
 //! | `OpenSessionInNewTab` | shell-owned: open or focus a tab on the owning connection | none |
 //! | `CloseTab` | shell-owned: close the owning tab after confirmation | none |
 //! | `ReloadTranscript` | `session/load` for the current session | `RpcOutcome::Reloaded` |
 //! | `RefreshSnapshot` | `session/load` for the current session | `RpcOutcome::Refreshed` |
 //! | `LoadHistory` | `session/history` for the current session before `before_entry_id` | `RpcOutcome::History` |
-//! | `LoadSubagentHistory` | `session/history` for the child session with a bounded limit | `RpcOutcome::SubagentHistory` |
+//! | `LoadSubagentHistory` | `session/history` for the related child session with a bounded limit | `RpcOutcome::SubagentHistory` |
 //! | `Prompt` | `session/prompt` | `RpcOutcome::Prompt` |
 //! | `Cancel` / `Compact` | `session/cancel` / `session/compact` | `RpcOutcome::Mutation` |
 //! | `SetModel` / `SetThinking` / `SetPermissionMode` / `SetPlan` / `Rename` | matching `session/*` mutation | `RpcOutcome::Mutation` |
@@ -60,7 +60,7 @@ pub use extension_ui::{
 };
 pub use modals::{
     ApprovalChoice, CloseTabChoice, MODAL_SCROLL_PAGE, Modal, ModalStack, PickerMode,
-    THINKING_LEVELS, filter_models, filter_sessions, modal_for_interaction,
+    filter_models, filter_sessions, modal_for_interaction,
 };
 pub use shell::{TabBarState, TabSummary};
 pub use side_panel::{SUBAGENT_HISTORY_LIMIT, SidePanelStatus, SubagentSidePanel};

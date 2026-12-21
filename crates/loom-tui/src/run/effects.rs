@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use loom_app_client::methods;
 use loom_app_client::{AppClient, ClientError};
 
 use crate::app::{Effect, OpenedSession, RpcOutcome, SUBAGENT_HISTORY_LIMIT, SessionTarget};
@@ -10,8 +11,9 @@ use crate::app::{Effect, OpenedSession, RpcOutcome, SUBAGENT_HISTORY_LIMIT, Sess
 ///
 /// New sessions are created with `session/create` and then subscribed with
 /// `session/subscribe`; resumed sessions are subscribed directly. Both paths
-/// read the initial snapshot from the subscribe response, then fetch the
-/// session's command list and model list.
+/// read the initial snapshot from the subscribe response. Optional
+/// `command/list` and `model/list` calls run only when the server advertised
+/// them, and capability-disabled or failed listings degrade to empty lists
 pub(crate) async fn open_session(
     client: &AppClient,
     target: &SessionTarget,
@@ -25,13 +27,31 @@ pub(crate) async fn open_session(
     };
     let snapshot = subscribed.snapshot;
     let session_id = snapshot.session_id.clone();
-    let commands = client.command_list(&session_id).await?.commands;
-    let models = client.model_list(Some(&session_id)).await?.models;
+    let capabilities = client.server_capabilities().unwrap_or_default();
+    let commands = if capabilities.supports_method(methods::COMMAND_LIST) {
+        client
+            .command_list(&session_id)
+            .await
+            .map(|result| result.commands)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let models = if capabilities.supports_method(methods::MODEL_LIST) {
+        client
+            .model_list(Some(&session_id))
+            .await
+            .map(|result| result.models)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     Ok(OpenedSession {
         session_id,
         snapshot: Box::new(snapshot),
         commands,
         models,
+        capabilities,
     })
 }
 

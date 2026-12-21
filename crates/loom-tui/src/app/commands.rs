@@ -3,7 +3,8 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use loom_protocol::{PromptContent, StreamingBehavior};
+use loom_app_client::methods;
+use loom_app_client::{CommandAction, CommandActionKind, PromptContent, StreamingBehavior};
 
 use crate::editor::Composer;
 use crate::keymap_config::keymap_report;
@@ -11,7 +12,7 @@ use crate::slash::{SlashCommand, parse_slash};
 use crate::term::TerminalMode;
 
 use super::effects::{Effect, ForkChoice, SessionTarget};
-use super::modals::{Modal, PickerMode, THINKING_LEVELS};
+use super::modals::{Modal, PickerMode};
 use super::state::AppState;
 
 impl AppState {
@@ -76,62 +77,46 @@ impl AppState {
 
     fn dispatch_slash(&mut self, original_name: &str, arguments: &str) -> Vec<Effect> {
         let name = original_name.to_ascii_lowercase();
-        // Server-provided commands take precedence over local UI commands so a
-        // host can override a local name without the command being hidden.
-        if let Some(server_name) = self
+        let visible = self
+            .commands
+            .iter()
+            .find(|command| command.name.eq_ignore_ascii_case(&name))
+            .cloned();
+        if let Some(command) = visible {
+            if let Some(action) = command.action.clone() {
+                return self.dispatch_action(
+                    &command.name,
+                    &action,
+                    command.argument_hint.as_deref(),
+                    arguments,
+                );
+            }
+            if !command.local {
+                return vec![Effect::RunCommand {
+                    name: command.name,
+                    arguments: arguments.to_string(),
+                }];
+            }
+        } else if let Some(server) = self
             .server_commands
             .iter()
             .find(|command| command.name.eq_ignore_ascii_case(&name))
-            .map(|command| command.name.clone())
+            .cloned()
         {
+            if let Some(action) = server.action.clone() {
+                return self.dispatch_action(
+                    &server.name,
+                    &action,
+                    server.argument_hint.as_deref(),
+                    arguments,
+                );
+            }
             return vec![Effect::RunCommand {
-                name: server_name,
+                name: server.name,
                 arguments: arguments.to_string(),
             }];
         }
         match name.as_str() {
-            "quit" => {
-                self.quit = true;
-                vec![Effect::Quit]
-            }
-            "model" => {
-                if !arguments.is_empty() {
-                    return vec![Effect::SetModel(arguments.to_string())];
-                }
-                let current = self.info.model.clone();
-                let selected = current
-                    .as_ref()
-                    .and_then(|model| self.models.iter().position(|entry| &entry.id == model))
-                    .unwrap_or(0);
-                let mut effects = Vec::new();
-                if self.models.is_empty() {
-                    effects.push(Effect::LoadModels);
-                }
-                self.modals.push(Modal::ModelPicker {
-                    models: self.models.clone(),
-                    selected,
-                    filter: Composer::new(),
-                    current,
-                });
-                effects
-            }
-            "thinking" => {
-                if !arguments.is_empty() {
-                    return vec![Effect::SetThinking(arguments.to_string())];
-                }
-                let current = self.info.thinking_level.clone();
-                let selected = current
-                    .as_deref()
-                    .and_then(|level| {
-                        THINKING_LEVELS
-                            .iter()
-                            .position(|candidate| candidate.eq_ignore_ascii_case(level))
-                    })
-                    .unwrap_or(0);
-                self.modals
-                    .push(Modal::ThinkingPicker { current, selected });
-                Vec::new()
-            }
             "display" => {
                 let trimmed = arguments.trim();
                 let requested = if trimmed.is_empty() {
@@ -149,73 +134,6 @@ impl AppState {
                             .push_error("usage: /display [fullscreen|inline]".to_string());
                         Vec::new()
                     }
-                }
-            }
-            "sessions" => {
-                self.modals.push(Modal::SessionPicker {
-                    entries: Vec::new(),
-                    filter: Composer::new(),
-                    selected: 0,
-                    mode: PickerMode::Browse,
-                    current_session: Some(self.session_id.clone()),
-                });
-                vec![Effect::LoadSessions]
-            }
-            "new" => vec![Effect::OpenSession {
-                target: SessionTarget::New { model: None },
-            }],
-            "rename" => {
-                let trimmed = arguments.trim();
-                if trimmed.is_empty() {
-                    self.transcript
-                        .push_error("usage: /rename <name>".to_string());
-                    Vec::new()
-                } else {
-                    vec![Effect::Rename {
-                        session_id: self.session_id.clone(),
-                        name: trimmed.to_string(),
-                    }]
-                }
-            }
-            "fork" => {
-                if arguments.is_empty() {
-                    self.open_fork_picker();
-                    Vec::new()
-                } else {
-                    vec![Effect::Fork(Some(arguments.to_string()))]
-                }
-            }
-            // `/tree` uses the entry-tree picker; `/fork` keeps its fork-point
-            // picker for choosing a fork target from snapshot user messages.
-            "tree" => {
-                if arguments.trim().is_empty() {
-                    self.modals.push(Modal::TreePicker {
-                        tree: None,
-                        selected: 0,
-                        collapsed: BTreeSet::new(),
-                        error: None,
-                    });
-                    vec![Effect::LoadTree]
-                } else {
-                    self.transcript.push_error("usage: /tree".to_string());
-                    Vec::new()
-                }
-            }
-            "compact" => vec![Effect::Compact],
-            "cost" => {
-                self.open_info("Cost".to_string(), self.cost_report_text());
-                Vec::new()
-            }
-            "attach" => {
-                let trimmed = arguments.trim();
-                if trimmed.is_empty() {
-                    self.transcript
-                        .push_error("usage: /attach <path>".to_string());
-                    Vec::new()
-                } else {
-                    vec![Effect::AttachFile {
-                        path: PathBuf::from(trimmed),
-                    }]
                 }
             }
             "keymap" => {
@@ -243,12 +161,166 @@ impl AppState {
                 self.open_help();
                 Vec::new()
             }
+            "quit" => {
+                self.quit = true;
+                vec![Effect::Quit]
+            }
             _ => {
                 self.transcript
                     .push_error(format!("unknown command: /{original_name}"));
                 Vec::new()
             }
         }
+    }
+
+    fn dispatch_action(
+        &mut self,
+        name: &str,
+        action: &CommandAction,
+        hint: Option<&str>,
+        arguments: &str,
+    ) -> Vec<Effect> {
+        let usage = |hint: Option<&str>| match hint {
+            Some(hint) if !hint.is_empty() => format!("usage: /{name} {hint}"),
+            _ => format!("usage: /{name}"),
+        };
+        let trimmed = arguments.trim();
+        match action.kind {
+            CommandActionKind::PickModel => {
+                if !trimmed.is_empty() {
+                    return vec![Effect::SetModel(trimmed.to_string())];
+                }
+                let current = self.info.model.clone();
+                let selected = current
+                    .as_ref()
+                    .and_then(|model| self.models.iter().position(|entry| &entry.id == model))
+                    .unwrap_or(0);
+                let mut effects = Vec::new();
+                if self.models.is_empty() && self.method_supported(methods::MODEL_LIST) {
+                    effects.push(Effect::LoadModels);
+                }
+                self.modals.push(Modal::ModelPicker {
+                    models: self.models.clone(),
+                    selected,
+                    filter: Composer::new(),
+                    current,
+                });
+                effects
+            }
+            CommandActionKind::PickSession => {
+                self.modals.push(Modal::SessionPicker {
+                    entries: Vec::new(),
+                    filter: Composer::new(),
+                    selected: 0,
+                    mode: PickerMode::Browse,
+                    current_session: Some(self.session_id.clone()),
+                });
+                if self.method_supported(methods::SESSION_LIST) {
+                    vec![Effect::LoadSessions]
+                } else {
+                    Vec::new()
+                }
+            }
+            CommandActionKind::PickThinking => {
+                if !trimmed.is_empty() {
+                    return vec![Effect::SetThinking(trimmed.to_string())];
+                }
+                let options = self.thinking_options(action);
+                let current = self.info.thinking_level.clone();
+                let selected = current
+                    .as_deref()
+                    .and_then(|level| {
+                        options
+                            .iter()
+                            .position(|candidate| candidate.eq_ignore_ascii_case(level))
+                    })
+                    .unwrap_or(0);
+                self.modals.push(Modal::ThinkingPicker {
+                    current,
+                    selected,
+                    options,
+                });
+                Vec::new()
+            }
+            CommandActionKind::PickFork => {
+                if trimmed.is_empty() {
+                    self.open_fork_picker();
+                    Vec::new()
+                } else {
+                    vec![Effect::Fork(Some(trimmed.to_string()))]
+                }
+            }
+            CommandActionKind::PickTree => {
+                if trimmed.is_empty() {
+                    self.modals.push(Modal::TreePicker {
+                        tree: None,
+                        selected: 0,
+                        collapsed: BTreeSet::new(),
+                        error: None,
+                    });
+                    if self.method_supported(methods::SESSION_TREE) {
+                        vec![Effect::LoadTree]
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    self.transcript.push_error(usage(hint));
+                    Vec::new()
+                }
+            }
+            CommandActionKind::Attach => {
+                if trimmed.is_empty() {
+                    self.transcript.push_error(usage(hint));
+                    Vec::new()
+                } else {
+                    vec![Effect::AttachFile {
+                        path: PathBuf::from(trimmed),
+                    }]
+                }
+            }
+            CommandActionKind::ShowUsage => {
+                self.open_info("Usage".to_string(), self.usage_report_text());
+                Vec::new()
+            }
+            CommandActionKind::NewSession => vec![Effect::OpenSession {
+                target: SessionTarget::New { model: None },
+            }],
+            CommandActionKind::RenameSession => {
+                if trimmed.is_empty() {
+                    self.transcript.push_error(usage(hint));
+                    Vec::new()
+                } else {
+                    vec![Effect::Rename {
+                        session_id: self.session_id.clone(),
+                        name: trimmed.to_string(),
+                    }]
+                }
+            }
+            CommandActionKind::Compact => vec![Effect::Compact],
+            _ => {
+                self.transcript
+                    .push_error(format!("unsupported command action: /{name}"));
+                Vec::new()
+            }
+        }
+    }
+
+    fn thinking_options(&self, action: &CommandAction) -> Vec<String> {
+        if !action.options.is_empty() {
+            return action.options.clone();
+        }
+        self.info
+            .metadata
+            .get("thinking_levels")
+            .and_then(serde_json::Value::as_array)
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn open_fork_picker(&mut self) {
@@ -276,15 +348,14 @@ impl AppState {
         });
     }
 
-    fn cost_report_text(&self) -> String {
+    fn usage_report_text(&self) -> String {
         let mut lines = vec![format!("session: {}", self.session_id)];
         if let Some(name) = &self.info.name {
             lines.push(format!("name: {name}"));
         }
-        lines.push(format!(
-            "model: {}",
-            self.info.model.as_deref().unwrap_or("unknown")
-        ));
+        if let Some(model) = &self.info.model {
+            lines.push(format!("model: {model}"));
+        }
         if let Some(usage) = &self.usage {
             lines.push(format!("input tokens: {}", usage.input_tokens));
             lines.push(format!("output tokens: {}", usage.output_tokens));
@@ -323,7 +394,7 @@ fn help_text(commands: &[SlashCommand]) -> String {
   Ctrl+D         Quit\n\
   Ctrl+Z         Undo input; suspend when input is empty\n\
   Ctrl+O         Toggle expanded tool output\n\
-  Alt+O          Toggle subagent side panel\n\
+  Alt+O          Toggle side panel\n\
   Ctrl+T         Toggle thinking blocks\n\
   Ctrl+F         Search transcript (fullscreen)\n\
   Ctrl+N         New tab on the active connection\n\
@@ -344,10 +415,14 @@ Vim mode (enabled with /vim or [ui] vim = true):\n\
 Slash commands:\n",
     );
     for command in commands {
-        out.push_str(&format!(
-            "  /{:<14} {}\n",
-            command.name, command.description
-        ));
+        if command.hidden {
+            continue;
+        }
+        let name = match command.argument_hint.as_deref() {
+            Some(hint) if !hint.is_empty() => format!("{} {}", command.name, hint),
+            _ => command.name.clone(),
+        };
+        out.push_str(&format!("  /{:<14} {}\n", name, command.description));
     }
     out.trim_end().to_string()
 }

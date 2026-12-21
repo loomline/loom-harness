@@ -1,5 +1,5 @@
+use loom_app_client::Message;
 use loom_app_client::{Snapshot, SnapshotMessage};
-use loom_core::Message;
 
 use super::inline::compose_inline_live;
 use crate::app::{AppState, SidePanelStatus, SubagentSidePanel};
@@ -56,7 +56,7 @@ fn inline_live_renders_split_side_panel_when_wide_enough() {
     let mut state = state_with_panel();
     let text = live_text(&mut state, 100, 20);
     assert!(text.contains("parent inline marker"), "{text}");
-    assert!(text.contains("subagent child-inline"), "{text}");
+    assert!(text.contains("session child-inline"), "{text}");
     assert!(text.contains("esc close"), "{text}");
     assert!(text.contains("child inline output"), "{text}");
     assert!(text.contains('│'), "{text}");
@@ -67,7 +67,7 @@ fn inline_live_hides_side_panel_on_narrow_viewport_but_keeps_state() {
     let mut state = state_with_panel();
     let text = live_text(&mut state, 60, 20);
     assert!(text.contains("parent inline marker"), "{text}");
-    assert!(!text.contains("subagent child-inline"), "{text}");
+    assert!(!text.contains("session child-inline"), "{text}");
     assert!(!text.contains("child inline output"), "{text}");
     assert!(state.side_panel.is_some());
 }

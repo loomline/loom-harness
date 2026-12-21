@@ -2,11 +2,11 @@ mod app_support;
 
 use app_support::*;
 use crossterm::event::KeyCode;
+use loom_app_client::{ContentBlock, Message};
 use loom_app_client::{
     InteractionKind, PendingInteraction, SessionEvent, SessionListEntry, SessionTreeNode,
     SessionTreeResult, SessionUsageSummary,
 };
-use loom_core::{ContentBlock, Message};
 use loom_tui::app::modal_for_interaction;
 use loom_tui::{
     Activity, AppState, AttachmentChip, Composer, ForkChoice, Modal, PickerMode, Theme,
@@ -193,7 +193,12 @@ fn slash_palette_snapshot() {
     let text = render_snapshot(&mut state, 80, 20);
     assert!(text.contains("Commands"));
     assert!(text.contains("/model  Show or switch the model"));
-    assert!(text.contains("Compaction") || text.contains("Compact the conversation context"));
+    assert!(
+        state.palette.commands().iter().any(|command| command
+            .description
+            .contains("Compact the conversation context")),
+        "server-provided descriptors populate the palette"
+    );
     assert!(text.contains("› "));
     insta::assert_snapshot!("slash_palette", text);
 }
@@ -302,7 +307,7 @@ fn rich_entry(
         message_count,
         updated_at,
         model: model.map(str::to_string),
-        parent_session_id: None,
+        relationship: None,
     }
 }
 
@@ -404,6 +409,10 @@ fn picker_modals_snapshot() {
     let mut thinking = with_modal(Modal::ThinkingPicker {
         current: Some("off".to_string()),
         selected: 2,
+        options: ["off", "low", "medium", "high"]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
     });
     let text = render_snapshot(&mut thinking, 80, 12);
     assert!(text.contains("Thinking"));
@@ -413,7 +422,7 @@ fn picker_modals_snapshot() {
     insta::assert_snapshot!("thinking_picker", text);
 
     let mut permission = with_modal(Modal::PermissionModePicker {
-        modes: loom_core::PermissionMode::BUILTIN_MODES
+        modes: loom_app_client::PermissionMode::BUILTIN_MODES
             .iter()
             .map(|mode| mode.to_string())
             .collect(),
@@ -731,6 +740,10 @@ fn tiny_terminals_never_panic_for_any_modal() {
         Modal::ThinkingPicker {
             current: Some("off".to_string()),
             selected: 1,
+            options: ["off", "low", "medium", "high"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
         },
         Modal::PermissionModePicker {
             modes: vec!["default".to_string(), "bypass".to_string()],

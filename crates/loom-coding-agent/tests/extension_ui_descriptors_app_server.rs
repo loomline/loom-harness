@@ -68,6 +68,29 @@ async fn run_command(client: &mut Client, session_id: &str, name: &str) -> Value
         .await
 }
 
+fn without_host_descriptors(descriptors: &[UiDescriptor]) -> Vec<UiDescriptor> {
+    descriptors
+        .iter()
+        .filter(|descriptor| descriptor.extension != "host")
+        .cloned()
+        .collect()
+}
+
+fn snapshot_ui_descriptors(snapshot: &Value) -> Value {
+    let filtered = snapshot
+        .get("ui_descriptors")
+        .and_then(Value::as_array)
+        .map(|descriptors| {
+            descriptors
+                .iter()
+                .filter(|descriptor| descriptor["extension"] != "host")
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Value::Array(filtered)
+}
+
 async fn next_ui_descriptors(client: &mut Client) -> (Vec<UiDescriptor>, Vec<UiRenderDescriptor>) {
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
@@ -77,7 +100,7 @@ async fn next_ui_descriptors(client: &mut Client) -> (Vec<UiDescriptor>, Vec<UiR
                 render_descriptors,
             } = params.event
             {
-                return (descriptors, render_descriptors);
+                return (without_host_descriptors(&descriptors), render_descriptors);
             }
         }
     })
@@ -104,7 +127,10 @@ fn latest_ui_descriptors(
         SessionEvent::UiDescriptors {
             descriptors,
             render_descriptors,
-        } => Some((descriptors.clone(), render_descriptors.clone())),
+        } => Some((
+            without_host_descriptors(descriptors),
+            render_descriptors.clone(),
+        )),
         _ => None,
     })
 }
@@ -199,7 +225,7 @@ async fn snapshot_hydrates_descriptors_and_filters_by_client_capabilities() {
     let session_id = create_session(&mut client).await;
     let snapshot = load_snapshot(&mut client, &session_id).await;
     assert_eq!(
-        snapshot["ui_descriptors"],
+        snapshot_ui_descriptors(&snapshot),
         json!([footer.clone(), status.clone()])
     );
     assert_eq!(snapshot["ui_render_descriptors"], json!([card.clone()]));
@@ -214,7 +240,7 @@ async fn snapshot_hydrates_descriptors_and_filters_by_client_capabilities() {
     .await;
     let session_id = create_session(&mut client).await;
     let snapshot = load_snapshot(&mut client, &session_id).await;
-    assert_eq!(snapshot["ui_descriptors"], json!([footer.clone()]));
+    assert_eq!(snapshot_ui_descriptors(&snapshot), json!([footer.clone()]));
     assert!(
         snapshot.get("ui_render_descriptors").is_none(),
         "{snapshot}"
@@ -228,7 +254,7 @@ async fn snapshot_hydrates_descriptors_and_filters_by_client_capabilities() {
     .await;
     let session_id = create_session(&mut client).await;
     let snapshot = load_snapshot(&mut client, &session_id).await;
-    assert_eq!(snapshot["ui_descriptors"], json!([footer]));
+    assert_eq!(snapshot_ui_descriptors(&snapshot), json!([footer]));
     assert_eq!(snapshot["ui_render_descriptors"], json!([card]));
 }
 
@@ -355,7 +381,7 @@ async fn command_descriptor_mutations_emit_live_events_and_update_snapshots() {
     let descriptor_json = serde_json::to_value(&descriptors).unwrap();
     let render_json = serde_json::to_value(&renders).unwrap();
     let snapshot = load_snapshot(&mut client, &session_id).await;
-    assert_eq!(snapshot["ui_descriptors"], descriptor_json);
+    assert_eq!(snapshot_ui_descriptors(&snapshot), descriptor_json);
     assert_eq!(snapshot["ui_render_descriptors"], render_json);
 
     assert_eq!(
@@ -370,7 +396,7 @@ async fn command_descriptor_mutations_emit_live_events_and_update_snapshots() {
     assert_eq!(renders.len(), 1);
     let snapshot = load_snapshot(&mut client, &session_id).await;
     assert_eq!(
-        snapshot["ui_descriptors"],
+        snapshot_ui_descriptors(&snapshot),
         serde_json::to_value(&descriptors).unwrap()
     );
 
@@ -384,7 +410,7 @@ async fn command_descriptor_mutations_emit_live_events_and_update_snapshots() {
     assert!(renders.is_empty());
     let snapshot = load_snapshot(&mut client, &session_id).await;
     assert_eq!(
-        snapshot["ui_descriptors"],
+        snapshot_ui_descriptors(&snapshot),
         serde_json::to_value(&descriptors).unwrap()
     );
     assert!(
@@ -400,7 +426,13 @@ async fn command_descriptor_mutations_emit_live_events_and_update_snapshots() {
     assert!(descriptors.is_empty());
     assert!(renders.is_empty());
     let snapshot = load_snapshot(&mut client, &session_id).await;
-    assert!(snapshot.get("ui_descriptors").is_none(), "{snapshot}");
+    assert!(
+        snapshot_ui_descriptors(&snapshot)
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{snapshot}"
+    );
     assert!(
         snapshot.get("ui_render_descriptors").is_none(),
         "{snapshot}"
@@ -431,7 +463,7 @@ async fn live_events_and_snapshots_filter_by_client_capabilities() {
     assert!(renders.is_empty());
     let snapshot = load_snapshot(&mut client, &session_id).await;
     assert_eq!(
-        snapshot["ui_descriptors"],
+        snapshot_ui_descriptors(&snapshot),
         serde_json::to_value(&descriptors).unwrap()
     );
     assert!(
@@ -449,7 +481,13 @@ async fn live_events_and_snapshots_filter_by_client_capabilities() {
     );
     tokio::time::sleep(Duration::from_millis(50)).await;
     let snapshot = load_snapshot(&mut client, &session_id).await;
-    assert!(snapshot.get("ui_descriptors").is_none(), "{snapshot}");
+    assert!(
+        snapshot_ui_descriptors(&snapshot)
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{snapshot}"
+    );
     assert!(
         snapshot.get("ui_render_descriptors").is_none(),
         "{snapshot}"
@@ -578,7 +616,7 @@ async fn extension_reload_clears_old_descriptors_and_emits_empty_update() {
     assert_eq!(descriptors[0].id, "old");
     let snapshot = load_snapshot(&mut client, &session_id).await;
     assert_eq!(
-        snapshot["ui_descriptors"],
+        snapshot_ui_descriptors(&snapshot),
         serde_json::to_value(&descriptors).unwrap()
     );
 
@@ -591,7 +629,13 @@ async fn extension_reload_clears_old_descriptors_and_emits_empty_update() {
     assert!(descriptors.is_empty());
     assert!(renders.is_empty());
     let snapshot = load_snapshot(&mut client, &session_id).await;
-    assert!(snapshot.get("ui_descriptors").is_none(), "{snapshot}");
+    assert!(
+        snapshot_ui_descriptors(&snapshot)
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{snapshot}"
+    );
     assert!(
         snapshot.get("ui_render_descriptors").is_none(),
         "{snapshot}"
@@ -648,7 +692,7 @@ async fn tool_set_ephemeral_descriptor_emits_event_and_clears_on_next_prompt() {
     assert!(renders.is_empty());
     let snapshot = load_snapshot(&mut client, &session_id).await;
     assert_eq!(
-        snapshot["ui_descriptors"],
+        snapshot_ui_descriptors(&snapshot),
         serde_json::to_value(&descriptors).unwrap()
     );
 
@@ -666,5 +710,11 @@ async fn tool_set_ephemeral_descriptor_emits_event_and_clears_on_next_prompt() {
     assert!(descriptors.is_empty());
     assert!(renders.is_empty());
     let snapshot = wait_idle(&mut client, &session_id).await;
-    assert!(snapshot.get("ui_descriptors").is_none(), "{snapshot}");
+    assert!(
+        snapshot_ui_descriptors(&snapshot)
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{snapshot}"
+    );
 }

@@ -234,6 +234,7 @@ pub(super) async fn load_or_get(
     let backend = (state.factory)(BackendRequest {
         session_id: Some(session_id.to_string()),
         model: None,
+        cwd: None,
         capabilities: state.config.capabilities.clone(),
     })
     .map_err(map_session_error)?;
@@ -253,6 +254,7 @@ pub(super) async fn create(
     let backend = (state.factory)(BackendRequest {
         session_id: None,
         model: params.model,
+        cwd: params.cwd,
         capabilities: state.config.capabilities.clone(),
     })
     .map_err(|error| map_loom_error(error, error_codes::INTERNAL_ERROR))?;

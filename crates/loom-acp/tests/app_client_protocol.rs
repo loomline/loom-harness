@@ -94,6 +94,28 @@ async fn session_create_and_load_forward_and_validate_cwd() {
 }
 
 #[tokio::test]
+async fn approval_recorder_capability_auto_enables_allow_always_with_builder_override() {
+    let (backend, server) = connect_fake_backend(|request| {
+        if request["method"] == "initialize" {
+            let mut result = initialize_result(None);
+            result["capabilities"]["approval_recorder"] = json!(true);
+            result_reply(&request, result)
+        } else {
+            default_reply(&request)
+        }
+    })
+    .await;
+    assert!(backend.supports_always_allow());
+    let overridden = backend.with_always_allow(false);
+    assert!(!overridden.supports_always_allow());
+    finish(overridden, server).await;
+
+    let (backend, server) = connect_fake_backend(|request| default_reply(&request)).await;
+    assert!(!backend.supports_always_allow());
+    finish(backend, server).await;
+}
+
+#[tokio::test]
 async fn shutdown_cancels_and_unsubscribes_registered_sessions() {
     let (backend, server) = connect_fake_backend(|request| default_reply(&request)).await;
     backend.create_session("/tmp").await.unwrap();

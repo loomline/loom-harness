@@ -42,16 +42,16 @@ pub use loom_protocol::params::{
 pub use loom_protocol::results::{
     ActiveTurn, ArtifactReadResult, AttachmentAbortResult, AttachmentBeginResult,
     AttachmentBeginState, AttachmentChunkResult, AttachmentCommitResult, AttachmentRef,
-    CancelStatus, CommandInfo, CommandKind, CommandListResult, CommandOutputAction,
-    CommandRunResult, CompactStatus, ExtensionInfo, ExtensionListResult, ExtensionReloadResult,
-    FileSearchCancelResult, FileSearchMatch, FileSearchResult, InteractionResolveResult,
-    InteractionResolveStatus, ModelListResult, ModelSummary, SNAPSHOT_MESSAGE_LIMIT,
-    SessionCancelResult, SessionCompactResult, SessionDeleteResult, SessionForkResult,
-    SessionHistoryResult, SessionIdResult, SessionListEntry, SessionListResult, SessionLoadResult,
-    SessionPlanResult, SessionPromptResult, SessionSetModelResult, SessionSetNameResult,
-    SessionSetPermissionModeResult, SessionSetThinkingResult, SessionStatus,
-    SessionSubscribeResult, SessionSwitchLeafResult, SessionTreeNode, SessionTreeResult,
-    SessionUnsubscribeResult, Snapshot, SnapshotMessage,
+    CancelStatus, CommandAction, CommandActionKind, CommandInfo, CommandKind, CommandListResult,
+    CommandOutputAction, CommandRunResult, CompactStatus, ExtensionInfo, ExtensionListResult,
+    ExtensionReloadResult, FileSearchCancelResult, FileSearchMatch, FileSearchResult,
+    InteractionResolveResult, InteractionResolveStatus, ModelListResult, ModelSummary,
+    SNAPSHOT_MESSAGE_LIMIT, SessionCancelResult, SessionCompactResult, SessionDeleteResult,
+    SessionForkResult, SessionHistoryResult, SessionIdResult, SessionListEntry, SessionListResult,
+    SessionLoadResult, SessionPlanResult, SessionPromptResult, SessionRelationship,
+    SessionSetModelResult, SessionSetNameResult, SessionSetPermissionModeResult,
+    SessionSetThinkingResult, SessionStatus, SessionSubscribeResult, SessionSwitchLeafResult,
+    SessionTreeNode, SessionTreeResult, SessionUnsubscribeResult, Snapshot, SnapshotMessage,
 };
 pub use loom_protocol::ui::{
     ExtensionUiAction, ExtensionUiCloseParams, ExtensionUiResolveParams, ExtensionUiResolveResult,
@@ -75,5 +75,8 @@ pub use loom_protocol::ui_descriptors::{
 pub use loom_protocol::{DEFAULT_MAX_FRAME_BYTES, RpcError, error_codes, methods};
 
 pub use loom_core::{
-    ArtifactRef, InteractionKind, InteractionResolution, LoomError, MediaKind, PendingInteraction,
+    AgentEndReason, ArtifactRef, CompactionOutcome, CompactionTrigger, ContentBlock, ContextTrust,
+    ErrorKind, InteractionKind, InteractionResolution, LoomError, MediaKind, MediaSource, Message,
+    MessageProvenance, PendingInteraction, PermissionMode, RetryOutcome, Role, StopReason,
+    ToolResult, Usage,
 };

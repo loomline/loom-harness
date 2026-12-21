@@ -9,10 +9,8 @@ use async_trait::async_trait;
 use loom_app_client::{
     AppClient, ClientConfig, ClientError, ClientEvent, CursorAdvance, EventStream,
     ExtensionUiAction, ExtensionUiShowParams, ExtensionUiUpdateParams, PromptContent,
-    SessionCursor, SessionEventParams, SessionIdResult, SessionLoadResult, StreamingBehavior,
-    error_codes, methods,
+    SessionCursor, SessionEventParams, SessionIdResult, StreamingBehavior, error_codes,
 };
-use serde_json::json;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -185,11 +183,12 @@ impl AppClientBackend {
             .workspace
             .map(|workspace| workspace.root)
             .filter(|root| !root.trim().is_empty());
+        let approval_recorder = result.capabilities.approval_recorder;
         Ok(Self::from_parts_with_workspace(
             client,
             events,
             workspace_root,
-            false,
+            approval_recorder,
         ))
     }
 
@@ -216,9 +215,9 @@ impl AppClientBackend {
         }
     }
 
-    /// Enables the `allow_always` permission option. Only set this when the
-    /// connected app-server session backend can record remembered approvals;
-    /// the protocol does not yet advertise an approval-recorder capability.
+    /// Overrides the `allow_always` permission option. By default the option
+    /// follows the server's advertised `approval_recorder` capability; hosts
+    /// can still force it on or off through this builder.
     pub fn with_always_allow(mut self, supported: bool) -> Self {
         self.always_allow = supported;
         self
@@ -399,17 +398,11 @@ fn prompt_content(blocks: Vec<AcpPromptBlock>) -> Result<Vec<PromptContent>, Acp
 impl AcpBackend for AppClientBackend {
     async fn create_session(&self, cwd: &str) -> Result<String, AcpError> {
         self.validate_cwd(cwd)?;
-        // The app-client typed wrapper has no `cwd` parameter yet; sending it
-        // forward-compatibly lets the app-server honor it once the protocol
-        // adds the field while current servers ignore the unknown parameter.
-        let value = self
+        let result: SessionIdResult = self
             .client
-            .request_raw(methods::SESSION_CREATE, Some(json!({ "cwd": cwd })))
+            .session_create_in_cwd(None, Some(cwd))
             .await
             .map_err(map_client_error)?;
-        let result: SessionIdResult = serde_json::from_value(value).map_err(|error| {
-            AcpError::backend(format!("invalid session/create result: {error}"))
-        })?;
         self.shared.track_session(&result.session_id);
         Ok(result.session_id)
     }
@@ -425,19 +418,8 @@ impl AcpBackend for AppClientBackend {
         if let Some(cwd) = cwd {
             self.validate_cwd(cwd)?;
         }
-        let params = match cwd {
-            Some(cwd) => json!({ "session_id": session_id, "cwd": cwd }),
-            None => json!({ "session_id": session_id }),
-        };
-        match self
-            .client
-            .request_raw(methods::SESSION_LOAD, Some(params))
-            .await
-        {
-            Ok(value) => {
-                let result: SessionLoadResult = serde_json::from_value(value).map_err(|error| {
-                    AcpError::backend(format!("invalid session/load result: {error}"))
-                })?;
+        match self.client.session_load_in_cwd(session_id, cwd).await {
+            Ok(result) => {
                 self.shared.track_session(session_id);
                 self.shared
                     .store_cursor(&SessionCursor::from_snapshot(&result.snapshot));

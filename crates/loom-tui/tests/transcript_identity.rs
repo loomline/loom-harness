@@ -1,7 +1,7 @@
 mod common;
 mod transcript_support;
 
-use loom_core::{Message, Role, ToolResult};
+use loom_app_client::{Message, Role, ToolResult};
 use loom_tui::{NoticeLevel, RenderOptions, Theme, ToolStatus, Transcript};
 use transcript_support::*;
 

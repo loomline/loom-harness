@@ -115,7 +115,8 @@ pub async fn run_tui_frontend_with(launch: TuiLaunch) -> Result<(), LoomError> {
         .with_keymap(settings.keymap)
         .with_vim(settings.vim)
         .with_mouse(settings.mouse)
-        .with_tool_renderers(crate::frontend::tool_renderers::coding_tool_renderers());
+        .with_tool_renderers(crate::frontend::tool_renderers::coding_tool_renderers())
+        .with_item_renderers(crate::frontend::tool_renderers::coding_transcript_item_renderers());
     if !initial_workspace.is_empty() {
         options = options.with_workspace(initial_workspace);
     }

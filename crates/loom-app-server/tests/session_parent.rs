@@ -8,7 +8,7 @@ use serde_json::json;
 async fn session_list_uses_host_decorator_for_parent_session_id() {
     let env = TestEnv::new(vec![]);
     let decorator: loom_app_server::SessionListDecorator = std::sync::Arc::new(|session, entry| {
-        entry.parent_session_id = session.entries.iter().find_map(|entry| {
+        entry.relationship = session.entries.iter().find_map(|entry| {
             let EntryKind::Custom {
                 namespace: Some(namespace),
                 data,
@@ -20,7 +20,10 @@ async fn session_list_uses_host_decorator_for_parent_session_id() {
                 return None;
             }
             let parent = data.get("parent_session_id")?.as_str()?;
-            (parent != session.id).then(|| parent.to_string())
+            (parent != session.id).then(|| loom_protocol::SessionRelationship {
+                parent_session_id: Some(parent.to_string()),
+                kind: None,
+            })
         });
     });
     let config = env.server_config().with_session_list_decorator(decorator);
@@ -47,15 +50,15 @@ async fn session_list_uses_host_decorator_for_parent_session_id() {
         .iter()
         .find(|entry| entry["session_id"] == child)
         .unwrap();
-    assert_eq!(child_entry["parent_session_id"], parent);
+    assert_eq!(child_entry["relationship"]["parent_session_id"], parent);
     for id in [&parent, &ordinary] {
         let entry = sessions
             .iter()
             .find(|entry| entry["session_id"] == *id)
             .unwrap();
         assert!(
-            entry.get("parent_session_id").is_none(),
-            "ordinary session must omit parent_session_id: {entry}"
+            entry.get("relationship").is_none(),
+            "ordinary session must omit relationship: {entry}"
         );
     }
 }
@@ -84,7 +87,7 @@ async fn session_list_does_not_hardcode_subagent_relationship_records() {
         .find(|entry| entry["session_id"] == child)
         .unwrap();
     assert!(
-        child_entry.get("parent_session_id").is_none(),
+        child_entry.get("relationship").is_none(),
         "host relationship derivation belongs to the host decorator: {child_entry}"
     );
 }

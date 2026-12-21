@@ -14,10 +14,7 @@ fn builtin_commands_are_unique_ordered_and_described() {
     let commands = builtin_commands();
     assert_eq!(
         names(&commands),
-        [
-            "model", "new", "sessions", "rename", "fork", "tree", "compact", "display", "thinking",
-            "cost", "attach", "keymap", "vim", "help", "quit",
-        ]
+        ["display", "keymap", "vim", "help", "quit"]
     );
     let mut sorted = names(&commands);
     sorted.sort_unstable();
@@ -42,6 +39,7 @@ fn command_constructors_and_protocol_conversion() {
         source: None,
         argument_hint: None,
         output_action: CommandOutputAction::SubmitToModel,
+        action: None,
         hidden: false,
         overrides_local: false,
     };
@@ -53,24 +51,41 @@ fn command_constructors_and_protocol_conversion() {
 }
 
 #[test]
-fn merge_replaces_in_place_and_appends_new_commands() {
+fn merge_adds_replaces_overrides_and_hides_as_declared() {
     let builtins = vec![
-        SlashCommand::builtin("model", "Show or switch the model"),
-        SlashCommand::builtin("new", "Start a new session"),
+        SlashCommand::builtin("display", "Show display mode"),
         SlashCommand::builtin("quit", "Exit the application"),
     ];
+    let mut overriding =
+        SlashCommand::server("display", "Server display control", CommandKind::Extension);
+    overriding.overrides_local = true;
+    let mut hidden = SlashCommand::server("quit", "", CommandKind::Extension);
+    hidden.hidden = true;
     let server = vec![
         SlashCommand::server("model", "Server model picker", CommandKind::Extension),
-        SlashCommand::server("deploy", "Deploy the app", CommandKind::Extension),
+        overriding,
         SlashCommand::server("review", "Review code", CommandKind::Skill),
+        SlashCommand::server("deploy", "Deploy the app", CommandKind::Extension),
+        hidden,
     ];
     let merged = merge_commands(builtins, server);
-    assert_eq!(names(&merged), ["model", "new", "quit", "deploy", "review"]);
-    assert_eq!(merged[0].description, "Server model picker");
+    assert_eq!(names(&merged), ["display", "model", "review", "deploy"]);
+    assert_eq!(merged[0].description, "Server display control");
     assert_eq!(merged[0].kind, CommandKind::Extension);
-    assert_eq!(merged[1].description, "Start a new session");
-    assert_eq!(merged[3].kind, CommandKind::Extension);
-    assert_eq!(merged[4].kind, CommandKind::Skill);
+    assert_eq!(merged[2].kind, CommandKind::Skill);
+
+    // A same-name server descriptor without overrides_local keeps the local
+    // entry; hidden descriptors hide the local entry and never appear.
+    let kept = merge_commands(
+        vec![SlashCommand::builtin("display", "local")],
+        vec![SlashCommand::server(
+            "display",
+            "server",
+            CommandKind::Extension,
+        )],
+    );
+    assert_eq!(names(&kept), ["display"]);
+    assert_eq!(kept[0].description, "local");
 
     // A later server command with an existing name replaces in place.
     let merged = merge_commands(
@@ -98,11 +113,11 @@ fn palette_activation_requires_bare_leading_slash() {
     assert_eq!(palette.query(), "");
     assert_eq!(palette.matches().len(), builtin_commands().len());
     assert_eq!(palette.selected_index(), 0);
-    assert_eq!(palette.selected().unwrap().name, "model");
+    assert_eq!(palette.selected().unwrap().name, "display");
 
-    palette.update_from_input("/mod");
+    palette.update_from_input("/disp");
     assert!(palette.is_active());
-    assert_eq!(palette.query(), "mod");
+    assert_eq!(palette.query(), "disp");
 
     // Leading whitespace, whitespace after the name, or no slash closes it.
     for text in [
@@ -171,7 +186,7 @@ fn palette_selection_wraps_and_resets_on_query_change() {
     assert_eq!(palette.selected_index(), 0);
     palette.move_selection(2);
     assert_eq!(palette.selected_index(), 2);
-    assert_eq!(palette.selected().unwrap().name, "sessions");
+    assert_eq!(palette.selected().unwrap().name, "vim");
 
     // The local command list no longer includes coding-agent domain commands.
     assert!(
@@ -185,9 +200,9 @@ fn palette_selection_wraps_and_resets_on_query_change() {
     assert_eq!(palette.selected_index(), 2);
 
     // Query change resets selection to 0.
-    palette.update_from_input("/s");
+    palette.update_from_input("/h");
     assert_eq!(palette.selected_index(), 0);
-    assert_eq!(palette.selected().unwrap().name, "sessions");
+    assert_eq!(palette.selected().unwrap().name, "help");
 
     // Wrap works with negative delta larger than the list.
     palette.move_selection(-10);
@@ -204,21 +219,21 @@ fn palette_selection_wraps_and_resets_on_query_change() {
 fn palette_complete_reset_and_set_commands() {
     let mut palette = SlashPalette::new();
     palette.set_commands(builtin_commands());
-    palette.update_from_input("/mo");
-    assert_eq!(palette.selected().unwrap().name, "model");
-    assert_eq!(palette.complete().as_deref(), Some("/model "));
+    palette.update_from_input("/di");
+    assert_eq!(palette.selected().unwrap().name, "display");
+    assert_eq!(palette.complete().as_deref(), Some("/display "));
 
     // Replacing commands while active re-filters the open query.
     palette.set_commands(vec![SlashCommand::server(
-        "modx",
+        "dispx",
         "Replacement",
         CommandKind::Extension,
     )]);
     assert!(palette.is_active());
-    assert_eq!(palette.query(), "mo");
-    assert_eq!(names(palette.matches()), ["modx"]);
+    assert_eq!(palette.query(), "di");
+    assert_eq!(names(palette.matches()), ["dispx"]);
     assert_eq!(palette.selected_index(), 0);
-    assert_eq!(palette.complete().as_deref(), Some("/modx "));
+    assert_eq!(palette.complete().as_deref(), Some("/dispx "));
 
     palette.reset();
     assert!(!palette.is_active());
@@ -227,7 +242,7 @@ fn palette_complete_reset_and_set_commands() {
     assert_eq!(palette.complete(), None);
     // reset keeps the registry.
     palette.update_from_input("/");
-    assert_eq!(names(palette.matches()), ["modx"]);
+    assert_eq!(names(palette.matches()), ["dispx"]);
     assert_eq!(palette.commands().len(), 1);
 }
 

@@ -8,7 +8,7 @@
 
 use std::collections::BTreeSet;
 
-use loom_core::{AgentEndReason, InteractionKind};
+use loom_app_client::{AgentEndReason, InteractionKind};
 use serde::{Deserialize, Serialize};
 
 use crate::term::{CapabilityProfile, Multiplexer, NotificationMethod};
@@ -156,7 +156,7 @@ impl NotificationPassthrough {
 }
 
 /// Complete notification settings for the terminal UI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NotificationSettings {
     /// Overall mode; `off` disables notifications and focus reporting.
@@ -167,6 +167,10 @@ pub struct NotificationSettings {
     pub method: NotificationMethodSetting,
     /// Multiplexer passthrough selection.
     pub passthrough: NotificationPassthrough,
+    /// Optional host-supplied title prefix; titles are `pipe(label)` when set
+    /// and just the label otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_prefix: Option<String>,
 }
 
 impl NotificationSettings {
@@ -196,6 +200,12 @@ impl NotificationSettings {
     /// Set the multiplexer passthrough setting.
     pub fn with_passthrough(mut self, passthrough: NotificationPassthrough) -> Self {
         self.passthrough = passthrough;
+        self
+    }
+
+    /// Set the host-supplied notification title prefix.
+    pub fn with_title_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.title_prefix = Some(prefix.into());
         self
     }
 }
@@ -242,7 +252,7 @@ pub fn resolve_notifications(
         profile.focus_reporting = false;
         profile.passthrough = false;
         return ResolvedNotifications {
-            settings: *settings,
+            settings: settings.clone(),
             profile,
             method: None,
             focus_reporting: false,
@@ -267,7 +277,7 @@ pub fn resolve_notifications(
     let method = profile.notification_method();
     let focus_reporting = profile.focus_reporting;
     ResolvedNotifications {
-        settings: *settings,
+        settings: settings.clone(),
         profile,
         method,
         focus_reporting,
@@ -444,7 +454,7 @@ impl NotificationPolicy {
 
     /// Current settings.
     pub fn settings(&self) -> NotificationSettings {
-        self.settings
+        self.settings.clone()
     }
 
     /// Replace the settings, preserving dedupe state.
@@ -494,7 +504,10 @@ impl NotificationPolicy {
                 self.notified_runs.insert(*run);
             }
         }
-        let title = format!("loom: {}", context.label());
+        let title = match self.settings.title_prefix.as_deref() {
+            Some(prefix) if !prefix.trim().is_empty() => format!("{prefix}: {}", context.label()),
+            _ => context.label().to_string(),
+        };
         let body = if context.workspace.is_empty() {
             reason
         } else {

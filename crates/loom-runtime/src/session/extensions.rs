@@ -606,6 +606,7 @@ impl RuntimeSession {
                 source: None,
                 argument_hint: None,
                 output_action: CommandOutputAction::Display,
+                action: None,
                 hidden: false,
                 overrides_local: false,
             });
@@ -618,6 +619,7 @@ impl RuntimeSession {
                 source: None,
                 argument_hint: None,
                 output_action: CommandOutputAction::Display,
+                action: None,
                 hidden: false,
                 overrides_local: false,
             });
@@ -630,6 +632,7 @@ impl RuntimeSession {
                 source: Some(format!("skills/{}", skill.name)),
                 argument_hint: None,
                 output_action: CommandOutputAction::SubmitToModel,
+                action: None,
                 hidden: false,
                 overrides_local: false,
             });
@@ -642,6 +645,7 @@ impl RuntimeSession {
                 source: None,
                 argument_hint: None,
                 output_action: CommandOutputAction::SubmitToModel,
+                action: None,
                 hidden: false,
                 overrides_local: false,
             });

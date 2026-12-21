@@ -50,6 +50,69 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// Generic terminal UI affordance attached to a server command descriptor.
+///
+/// Frontends implement only these generic actions; hosts map their own
+/// shortcuts onto them. Descriptors without an action run server-side through
+/// `command/run`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+#[serde(rename_all = "snake_case")]
+pub enum CommandActionKind {
+    /// Open or apply a model selection.
+    PickModel,
+    /// Open the session picker.
+    PickSession,
+    /// Open or apply a thinking-level selection.
+    PickThinking,
+    /// Open or apply a fork-point selection.
+    PickFork,
+    /// Browse the session entry tree.
+    PickTree,
+    /// Attach a local file path to the next prompt.
+    Attach,
+    /// Show a session usage summary.
+    ShowUsage,
+    /// Start a new session.
+    NewSession,
+    /// Rename the current session.
+    RenameSession,
+    /// Compact the session context.
+    Compact,
+}
+
+/// Optional generic UI action descriptor carried by a [`CommandInfo`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandAction {
+    /// Generic UI action kind.
+    pub kind: CommandActionKind,
+    /// Generic option values (for example thinking levels for `pick_thinking`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+}
+
+impl CommandAction {
+    /// Create an action with no options.
+    pub fn new(kind: CommandActionKind) -> Self {
+        Self {
+            kind,
+            options: Vec::new(),
+        }
+    }
+
+    /// Create an action carrying option values.
+    pub fn with_options<I, S>(kind: CommandActionKind, options: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            kind,
+            options: options.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
 /// One command, trigger, or prompt template exposed by a session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandInfo {
@@ -67,6 +130,9 @@ pub struct CommandInfo {
     /// What the client does with `command/run` output for this command.
     #[serde(default)]
     pub output_action: CommandOutputAction,
+    /// Optional generic UI action implemented by the frontend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<CommandAction>,
     /// When true the client hides this command from palettes and completion.
     #[serde(default, skip_serializing_if = "is_false")]
     pub hidden: bool,
@@ -114,6 +180,17 @@ pub struct ExtensionReloadResult {
     pub reloaded: bool,
 }
 
+/// Generic relationship between one session and another session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRelationship {
+    /// Parent session id when this session is a child of another session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    /// Optional host-defined relationship kind (for example `subagent`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionListEntry {
     pub session_id: String,
@@ -128,9 +205,9 @@ pub struct SessionListEntry {
     pub updated_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// Parent session id when this session is a child of another session.
+    /// Generic parent/child relationship when this session belongs to another.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_session_id: Option<String>,
+    pub relationship: Option<SessionRelationship>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

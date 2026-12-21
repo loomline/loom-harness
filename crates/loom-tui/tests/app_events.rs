@@ -1,11 +1,11 @@
 mod app_support;
 
 use app_support::*;
+use loom_app_client::{AgentEndReason, CompactionOutcome, CompactionTrigger, RetryOutcome, Role};
 use loom_app_client::{
     ClientEvent, ContextUsage, InteractionResolution, MessageDelta, RpcError, SessionEvent,
     SessionInfo,
 };
-use loom_core::{AgentEndReason, CompactionOutcome, CompactionTrigger, RetryOutcome, Role};
 use loom_tui::{Activity, Effect, Modal};
 
 fn context(prompt: u64, window: u64) -> ContextUsage {
@@ -58,14 +58,14 @@ fn gap_requires_snapshot_and_does_not_apply_or_advance_cursor() {
     let info = info_with_model("after-gap");
     assert_eq!(
         state.handle_session_event(&event(15, SessionEvent::StateChanged { info })),
-        vec![Effect::RefreshSnapshot]
+        vec![Effect::ReloadTranscript]
     );
     assert_eq!(state.info.model, before);
 
     let info = info_with_model("next");
     assert_eq!(
         state.handle_session_event(&event(16, SessionEvent::StateChanged { info })),
-        vec![Effect::RefreshSnapshot]
+        vec![Effect::ReloadTranscript]
     );
     assert_eq!(state.info.model, before);
 
@@ -87,7 +87,7 @@ fn epoch_change_requires_snapshot() {
     params.log_epoch += 1;
     assert_eq!(
         state.handle_session_event(&params),
-        vec![Effect::RefreshSnapshot]
+        vec![Effect::ReloadTranscript]
     );
 }
 

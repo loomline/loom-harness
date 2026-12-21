@@ -77,15 +77,12 @@ pub(crate) fn slot_line(
     Some(Line::from(truncate_spans(&spans, width)))
 }
 
-/// Segments for footer, status, and toast descriptors in deterministic
-/// `(extension, id)` order.
+/// Segments for footer-slot descriptors in deterministic `(extension, id)`
+/// order. Status and toast descriptors render in their own slot rows.
 pub(crate) fn footer_descriptor_segments(state: &AppState, theme: &Theme) -> Vec<(String, Style)> {
     let mut segments = Vec::new();
     for descriptor in state.ui_descriptors.values() {
-        if !matches!(
-            descriptor.slot,
-            UiSlot::Footer | UiSlot::Status | UiSlot::Toast
-        ) {
+        if descriptor.slot != UiSlot::Footer {
             continue;
         }
         let label = descriptor_label(descriptor);

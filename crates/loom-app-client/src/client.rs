@@ -157,6 +157,7 @@ struct State {
     pending: HashMap<i64, oneshot::Sender<Result<Value, ClientError>>>,
     writer_tx: Option<mpsc::UnboundedSender<String>>,
     disconnected: bool,
+    server_capabilities: Option<loom_protocol::ServerCapabilities>,
 }
 
 pub(crate) struct Inner {
@@ -275,7 +276,17 @@ impl AppClient {
             protocol_version: self.inner.config.protocol_version,
             capabilities,
         };
-        self.request_typed(methods::INITIALIZE, Some(&params)).await
+        let result: InitializeResult = self
+            .request_typed(methods::INITIALIZE, Some(&params))
+            .await?;
+        lock_state(&self.inner.state).server_capabilities = Some(result.capabilities.clone());
+        Ok(result)
+    }
+
+    /// Negotiated server capabilities cached from the last successful
+    /// `initialize`, or `None` before initialization.
+    pub fn server_capabilities(&self) -> Option<loom_protocol::ServerCapabilities> {
+        lock_state(&self.inner.state).server_capabilities.clone()
     }
 
     /// Sends an arbitrary request and returns the raw JSON result.
@@ -364,7 +375,10 @@ impl AppClient {
             Some(model) => {
                 self.request_typed(
                     methods::SESSION_CREATE,
-                    Some(&SessionCreateParams { model: Some(model) }),
+                    Some(&SessionCreateParams {
+                        model: Some(model),
+                        cwd: None,
+                    }),
                 )
                 .await
             }
@@ -378,11 +392,44 @@ impl AppClient {
         }
     }
 
+    /// Create a session scoped to an explicit workspace directory.
+    pub async fn session_create_in_cwd(
+        &self,
+        model: Option<String>,
+        cwd: Option<&str>,
+    ) -> Result<SessionIdResult, ClientError> {
+        self.request_typed(
+            methods::SESSION_CREATE,
+            Some(&SessionCreateParams {
+                model,
+                cwd: cwd.map(str::to_string),
+            }),
+        )
+        .await
+    }
+
     pub async fn session_load(&self, session_id: &str) -> Result<SessionLoadResult, ClientError> {
         self.request_typed(
             methods::SESSION_LOAD,
             Some(&SessionLoadParams {
                 session_id: session_id.to_string(),
+                cwd: None,
+            }),
+        )
+        .await
+    }
+
+    /// Load a session with an optional expected workspace directory.
+    pub async fn session_load_in_cwd(
+        &self,
+        session_id: &str,
+        cwd: Option<&str>,
+    ) -> Result<SessionLoadResult, ClientError> {
+        self.request_typed(
+            methods::SESSION_LOAD,
+            Some(&SessionLoadParams {
+                session_id: session_id.to_string(),
+                cwd: cwd.map(str::to_string),
             }),
         )
         .await
@@ -875,6 +922,7 @@ where
             pending: HashMap::new(),
             writer_tx: Some(writer_tx),
             disconnected: false,
+            server_capabilities: None,
         }),
         shutdown: CancellationToken::new(),
         tasks: Mutex::new(Vec::new()),

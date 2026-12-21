@@ -2,9 +2,13 @@
 //! registry and the app-server `command/*` methods.
 //!
 //! Terminal frontends are domain-agnostic and render whatever commands the
-//! server lists; the host session executes them.
+//! server lists; the host session executes them. UI-oriented shortcuts carry a
+//! generic action descriptor so frontends without coding names still offer the
+//! same affordances.
 
-use loom_protocol::results::{CommandInfo, CommandKind, CommandOutputAction};
+use loom_protocol::results::{
+    CommandAction, CommandActionKind, CommandInfo, CommandKind, CommandOutputAction,
+};
 
 use crate::builtin_policy::BuiltinDisableSet;
 
@@ -13,11 +17,23 @@ pub const INIT_PROMPT: &str = "Inspect this workspace with the available tools a
 AGENTS.md at the workspace root. Describe the build, test, and lint commands, the architecture and \
 layout, coding conventions, and known gotchas. Keep it concise and only document what you verified \
 from the repository.";
+/// Thinking levels advertised by the coding agent.
+pub const THINKING_LEVELS: &[&str] = &["off", "low", "medium", "high"];
 
 pub(crate) const INIT_DESCRIPTION: &str = "Ask the model to create or update AGENTS.md";
 pub(crate) const MODE_DESCRIPTION: &str = "Show or set the permission mode";
 pub(crate) const PLAN_DESCRIPTION: &str = "Show the plan or toggle plan mode";
 pub(crate) const EXT_DESCRIPTION: &str = "Manage extension packages";
+pub(crate) const MODEL_DESCRIPTION: &str = "Show or switch the model";
+pub(crate) const NEW_DESCRIPTION: &str = "Start a new session";
+pub(crate) const SESSIONS_DESCRIPTION: &str = "List, resume, rename, or delete sessions";
+pub(crate) const RENAME_DESCRIPTION: &str = "Rename the current session";
+pub(crate) const FORK_DESCRIPTION: &str = "Fork the session at an entry";
+pub(crate) const TREE_DESCRIPTION: &str = "Browse the session tree and switch branches";
+pub(crate) const COMPACT_DESCRIPTION: &str = "Compact the conversation context";
+pub(crate) const THINKING_DESCRIPTION: &str = "Show or set the thinking level";
+pub(crate) const COST_DESCRIPTION: &str = "Show token usage and estimated cost";
+pub(crate) const ATTACH_DESCRIPTION: &str = "Attach a file path to the next prompt";
 
 struct CodingCommand {
     name: &'static str,
@@ -25,43 +41,137 @@ struct CodingCommand {
     kind: CommandKind,
     hint: Option<&'static str>,
     output_action: CommandOutputAction,
+    action: Option<CommandAction>,
 }
 
-const CODING_COMMANDS: &[CodingCommand] = &[
-    CodingCommand {
-        name: "init",
-        description: INIT_DESCRIPTION,
-        kind: CommandKind::Template,
-        hint: None,
-        output_action: CommandOutputAction::SubmitToModel,
-    },
-    CodingCommand {
-        name: "mode",
-        description: MODE_DESCRIPTION,
-        kind: CommandKind::Extension,
-        hint: Some("[name]"),
-        output_action: CommandOutputAction::Display,
-    },
-    CodingCommand {
-        name: "plan",
-        description: PLAN_DESCRIPTION,
-        kind: CommandKind::Extension,
-        hint: Some("[on|off]"),
-        output_action: CommandOutputAction::Display,
-    },
-    CodingCommand {
-        name: "ext",
-        description: EXT_DESCRIPTION,
-        kind: CommandKind::Extension,
-        hint: Some("list|search|install|remove|update ..."),
-        output_action: CommandOutputAction::Display,
-    },
-];
+fn action(kind: CommandActionKind) -> Option<CommandAction> {
+    Some(CommandAction::new(kind))
+}
+
+fn coding_commands() -> Vec<CodingCommand> {
+    vec![
+        CodingCommand {
+            name: "init",
+            description: INIT_DESCRIPTION,
+            kind: CommandKind::Template,
+            hint: None,
+            output_action: CommandOutputAction::SubmitToModel,
+            action: None,
+        },
+        CodingCommand {
+            name: "mode",
+            description: MODE_DESCRIPTION,
+            kind: CommandKind::Extension,
+            hint: Some("[name]"),
+            output_action: CommandOutputAction::Display,
+            action: None,
+        },
+        CodingCommand {
+            name: "plan",
+            description: PLAN_DESCRIPTION,
+            kind: CommandKind::Extension,
+            hint: Some("[on|off]"),
+            output_action: CommandOutputAction::Display,
+            action: None,
+        },
+        CodingCommand {
+            name: "ext",
+            description: EXT_DESCRIPTION,
+            kind: CommandKind::Extension,
+            hint: Some("list|search|install|remove|update ..."),
+            output_action: CommandOutputAction::Display,
+            action: None,
+        },
+        CodingCommand {
+            name: "model",
+            description: MODEL_DESCRIPTION,
+            kind: CommandKind::Extension,
+            hint: Some("[id]"),
+            output_action: CommandOutputAction::Display,
+            action: action(CommandActionKind::PickModel),
+        },
+        CodingCommand {
+            name: "new",
+            description: NEW_DESCRIPTION,
+            kind: CommandKind::Extension,
+            hint: None,
+            output_action: CommandOutputAction::Display,
+            action: action(CommandActionKind::NewSession),
+        },
+        CodingCommand {
+            name: "sessions",
+            description: SESSIONS_DESCRIPTION,
+            kind: CommandKind::Extension,
+            hint: None,
+            output_action: CommandOutputAction::Display,
+            action: action(CommandActionKind::PickSession),
+        },
+        CodingCommand {
+            name: "rename",
+            description: RENAME_DESCRIPTION,
+            kind: CommandKind::Extension,
+            hint: Some("<name>"),
+            output_action: CommandOutputAction::Display,
+            action: action(CommandActionKind::RenameSession),
+        },
+        CodingCommand {
+            name: "fork",
+            description: FORK_DESCRIPTION,
+            kind: CommandKind::Extension,
+            hint: Some("[entry-id]"),
+            output_action: CommandOutputAction::Display,
+            action: action(CommandActionKind::PickFork),
+        },
+        CodingCommand {
+            name: "tree",
+            description: TREE_DESCRIPTION,
+            kind: CommandKind::Extension,
+            hint: None,
+            output_action: CommandOutputAction::Display,
+            action: action(CommandActionKind::PickTree),
+        },
+        CodingCommand {
+            name: "compact",
+            description: COMPACT_DESCRIPTION,
+            kind: CommandKind::Extension,
+            hint: None,
+            output_action: CommandOutputAction::Display,
+            action: action(CommandActionKind::Compact),
+        },
+        CodingCommand {
+            name: "thinking",
+            description: THINKING_DESCRIPTION,
+            kind: CommandKind::Extension,
+            hint: Some("[level]"),
+            output_action: CommandOutputAction::Display,
+            action: Some(CommandAction::with_options(
+                CommandActionKind::PickThinking,
+                THINKING_LEVELS.iter().copied(),
+            )),
+        },
+        CodingCommand {
+            name: "cost",
+            description: COST_DESCRIPTION,
+            kind: CommandKind::Extension,
+            hint: None,
+            output_action: CommandOutputAction::Display,
+            action: action(CommandActionKind::ShowUsage),
+        },
+        CodingCommand {
+            name: "attach",
+            description: ATTACH_DESCRIPTION,
+            kind: CommandKind::Extension,
+            hint: Some("<path>"),
+            output_action: CommandOutputAction::Display,
+            action: action(CommandActionKind::Attach),
+        },
+    ]
+}
 
 /// Protocol listing for enabled coding-agent built-in commands.
 pub(crate) fn coding_command_infos(disabled: &BuiltinDisableSet) -> Vec<CommandInfo> {
-    CODING_COMMANDS
-        .iter()
+    coding_commands()
+        .into_iter()
         .filter(|command| !disabled.is_command(command.name))
         .map(|command| CommandInfo {
             name: command.name.to_string(),
@@ -70,6 +180,7 @@ pub(crate) fn coding_command_infos(disabled: &BuiltinDisableSet) -> Vec<CommandI
             source: Some("builtin".to_string()),
             argument_hint: command.hint.map(str::to_string),
             output_action: command.output_action,
+            action: command.action,
             hidden: false,
             overrides_local: true,
         })

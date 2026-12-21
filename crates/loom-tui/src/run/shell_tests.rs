@@ -1,12 +1,12 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
+use loom_app_client::{AgentEndReason, Message, Role};
 use loom_app_client::{
     AppClient, ClientConfig, ClientError, ClientEvent, EventStream, InteractionKind,
     PendingInteraction, RpcError, SessionEvent, SessionEventParams, SessionInfo, SessionStatus,
     SessionUnsubscribeResult, Snapshot, connect_stream, error_codes,
 };
-use loom_core::{AgentEndReason, Message, Role};
 use loom_protocol::{parse_frame_bytes, read_frame, write_frame};
 use serde_json::{Value, json};
 use tokio::io::{BufReader, DuplexStream, ReadHalf, WriteHalf};
@@ -682,4 +682,64 @@ async fn run_tui_shell_rejects_empty_and_duplicate_connections() {
         .expect_err("duplicate ids must fail");
     assert!(error.to_string().contains("duplicate connection id"));
     assert!(error.to_string().contains("dup"));
+}
+
+#[tokio::test]
+async fn shutdown_cleanup_targets_include_open_tabs_and_detached_watchers() {
+    let (client, _events, _peer) = connect_pair().await;
+    let mut shell = Shell::new(
+        vec![runtime("conn-a", "conn-a", client)],
+        vec![tab(1, "conn-a", "s-open", Some("open"))],
+    );
+    shell.install_watcher("conn-a".to_string(), "s-watcher".to_string());
+    let mut targets = shell.session_cleanup_targets();
+    targets.sort();
+    assert_eq!(
+        targets,
+        vec![
+            ("conn-a".to_string(), "s-open".to_string()),
+            ("conn-a".to_string(), "s-watcher".to_string()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn shutdown_resolves_pending_extension_ui_and_unsubscribes_sessions() {
+    let (client, _events, mut peer) = connect_pair().await;
+    let clients = std::collections::HashMap::from([("conn-a".to_string(), client)]);
+    let task = tokio::spawn(async move {
+        super::shell_loop::resolve_shutdown_requests(
+            clients,
+            vec![("conn-a".to_string(), "s-a".to_string(), "req-1".to_string())],
+            vec![("conn-a".to_string(), "s-a".to_string())],
+        )
+        .await;
+    });
+
+    let mut methods = Vec::new();
+    for _ in 0..2 {
+        let request = timeout(Duration::from_secs(2), peer.read_line())
+            .await
+            .expect("request timeout")
+            .expect("request frame");
+        let method = request["method"].as_str().unwrap().to_string();
+        if method == "extension/ui/resolve" {
+            assert_eq!(request["params"]["action"], "cancelled");
+            assert_eq!(request["params"]["request_id"], "req-1");
+            assert_eq!(request["params"]["session_id"], "s-a");
+        } else {
+            assert_eq!(method, "session/unsubscribe");
+            assert_eq!(request["params"]["session_id"], "s-a");
+        }
+        methods.push(method);
+        peer.send(&json!({
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "result": {"request_id": "req-1", "resolved": true}
+        }))
+        .await;
+    }
+    task.await.expect("shutdown task");
+    methods.sort();
+    assert_eq!(methods, vec!["extension/ui/resolve", "session/unsubscribe"]);
 }

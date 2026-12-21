@@ -38,7 +38,7 @@ pub enum Action {
     ToggleThinking,
     /// Show keybinding help.
     Help,
-    /// Toggle the read-only subagent side panel for the active tab.
+    /// Toggle the read-only side panel for the active tab.
     ToggleSubagentPanel,
     /// Suspend the TUI and hand control back to the shell.
     Suspend,

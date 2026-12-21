@@ -4,10 +4,11 @@ use std::collections::{BTreeMap, VecDeque};
 
 use loom_app_client::{
     ActiveTurn, CommandInfo, ContextUsage, ExtensionStateSnapshot, ExtensionStateStatus,
-    ModelSummary, PendingInteraction, PendingInteractions, SessionCursor, SessionInfo,
-    SessionStatus, SessionUsageSummary, Snapshot, UiDescriptor, UiRenderDescriptor, UiRenderKind,
+    ModelSummary, PendingInteraction, PendingInteractions, ServerCapabilities, SessionCursor,
+    SessionInfo, SessionStatus, SessionUsageSummary, Snapshot, UiDescriptor, UiRenderDescriptor,
+    UiRenderKind,
 };
-use loom_core::{ContentBlock, Message, Role};
+use loom_app_client::{ContentBlock, Message, Role};
 
 use crate::editor::Composer;
 use crate::file_search::{FileSearchState, detect_file_token};
@@ -24,9 +25,7 @@ use ratatui::layout::Rect;
 use crate::slash::{SlashCommand, SlashPalette, builtin_commands, merge_commands};
 use crate::term::TerminalMode;
 use crate::tool::ToolRendererRegistry;
-use crate::transcript::{
-    RenderOptions, Transcript, TranscriptRow, is_subagent_notification_message,
-};
+use crate::transcript::{RenderOptions, Transcript, TranscriptItemRendererRegistry, TranscriptRow};
 use crate::vim::{VimSettings, VimState};
 use crate::width::{sanitize_text, truncate_with_ellipsis};
 
@@ -73,7 +72,7 @@ pub struct AppState {
     pub workspace: Option<String>,
     /// Scrollable transcript document.
     pub transcript: Transcript,
-    /// Optional read-only subagent child-session side panel (per tab).
+    /// Optional read-only related child-session side panel (per tab).
     pub side_panel: Option<SubagentSidePanel>,
     /// Prompt input editor with history.
     pub composer: Composer,
@@ -107,6 +106,9 @@ pub struct AppState {
     pub commands: Vec<SlashCommand>,
     /// Commands supplied by the server through `command/list`.
     pub(super) server_commands: Vec<SlashCommand>,
+    /// Negotiated server capabilities; optional methods are called only when
+    /// advertised in `capabilities.methods`.
+    pub capabilities: ServerCapabilities,
     /// Context-aware keymap used for key dispatch; starts from the defaults.
     pub keymap: KeyMap,
     /// Composer-local Vim modal state; disabled by default.
@@ -171,6 +173,20 @@ impl AppState {
     /// [`AppState::with_workspace`] or [`AppState::set_workspace`] to attach a
     /// workspace label when the host has one.
     pub fn from_snapshot(snapshot: &Snapshot) -> Self {
+        Self::from_snapshot_with_renderers(
+            snapshot,
+            ToolRendererRegistry::new(),
+            TranscriptItemRendererRegistry::new(),
+        )
+    }
+
+    /// Build initial state with host tool and transcript item renderers
+    /// installed before the snapshot transcript is constructed.
+    pub fn from_snapshot_with_renderers(
+        snapshot: &Snapshot,
+        tool_renderers: ToolRendererRegistry,
+        item_renderers: TranscriptItemRendererRegistry,
+    ) -> Self {
         let commands = builtin_commands();
         let mut palette = SlashPalette::new();
         palette.set_commands(commands.clone());
@@ -178,6 +194,13 @@ impl AppState {
         let ui_descriptors = normalize_ui_descriptors(&snapshot.ui_descriptors);
         let ui_render_descriptors =
             normalize_ui_render_descriptors(&snapshot.ui_render_descriptors);
+        let transcript = Transcript::from_snapshot_with_renderers(
+            snapshot,
+            item_renderers,
+            ui_render_descriptors.clone(),
+        )
+        .with_tool_renderers(tool_renderers);
+        let fork_choices = fork_choices_from_snapshot(snapshot, transcript.item_renderers());
         let mut state = Self {
             session_id: snapshot.session_id.clone(),
             info: snapshot.info.clone(),
@@ -185,13 +208,9 @@ impl AppState {
             context: snapshot.info.context.clone(),
             extension_states: normalize_extension_states(&snapshot.extension_states),
             ui_descriptors,
-            ui_render_descriptors: ui_render_descriptors.clone(),
+            ui_render_descriptors,
             workspace: None,
-            transcript: Transcript::from_snapshot_with_render_descriptors(
-                snapshot,
-                ui_render_descriptors,
-            )
-            .with_tool_renderers(ToolRendererRegistry::new()),
+            transcript,
             side_panel: None,
             composer: Composer::new(),
             palette,
@@ -209,6 +228,7 @@ impl AppState {
             models: Vec::new(),
             commands,
             server_commands: Vec::new(),
+            capabilities: ServerCapabilities::default(),
             keymap: KeyMap::default_keymap(),
             vim: VimState::default(),
             attachments: Vec::new(),
@@ -224,7 +244,7 @@ impl AppState {
             quit: false,
             quit_armed: false,
             status_hint: None,
-            fork_choices: fork_choices_from_snapshot(snapshot),
+            fork_choices,
             viewport_width: DEFAULT_VIEWPORT_WIDTH,
             viewport_height: DEFAULT_VIEWPORT_HEIGHT,
             terminal_mode: TerminalMode::Fullscreen,
@@ -242,6 +262,26 @@ impl AppState {
         };
         state.ensure_pending_modals();
         state
+    }
+
+    /// Replace negotiated server capabilities.
+    pub fn set_capabilities(&mut self, capabilities: ServerCapabilities) {
+        self.capabilities = capabilities;
+    }
+
+    /// Whether the server advertised support for `method`.
+    pub fn method_supported(&self, method: &str) -> bool {
+        self.capabilities.supports_method(method)
+    }
+
+    /// Replace the host transcript item renderer registry.
+    pub fn set_item_renderers(&mut self, renderers: TranscriptItemRendererRegistry) {
+        self.transcript.set_item_renderers(renderers);
+    }
+
+    /// Access the host transcript item renderer registry.
+    pub fn item_renderers(&self) -> &TranscriptItemRendererRegistry {
+        self.transcript.item_renderers()
     }
 
     /// Set the workspace label shown in the header.
@@ -491,7 +531,7 @@ impl AppState {
 
     /// Replace notification settings and update the trigger/dedupe policy.
     pub fn set_notification_settings(&mut self, settings: NotificationSettings) {
-        self.notification_settings = settings;
+        self.notification_settings = settings.clone();
         self.notification_policy.set_settings(settings);
     }
 
@@ -552,7 +592,7 @@ impl AppState {
 
     /// Queue triggers for pending interactions that arrived via a snapshot.
     pub fn notify_pending_interactions(&mut self) {
-        let pending: Vec<(String, loom_core::InteractionKind)> = self
+        let pending: Vec<(String, loom_app_client::InteractionKind)> = self
             .pending
             .iter()
             .map(|interaction| (interaction.id.clone(), interaction.kind.clone()))
@@ -588,13 +628,16 @@ pub(crate) fn normalize_extension_states(
 ///
 /// Entries without an entry id are skipped because they cannot be targeted by
 /// `session/fork`; the current-leaf choice is appended by the caller.
-pub(crate) fn fork_choices_from_snapshot(snapshot: &Snapshot) -> Vec<ForkChoice> {
+pub(crate) fn fork_choices_from_snapshot(
+    snapshot: &Snapshot,
+    item_renderers: &TranscriptItemRendererRegistry,
+) -> Vec<ForkChoice> {
     let mut choices = Vec::new();
     for entry in &snapshot.messages {
         if entry.message.role != Role::User {
             continue;
         }
-        if is_subagent_notification_message(&entry.message) {
+        if item_renderers.classify(&entry.message).is_some() {
             continue;
         }
         let Some(entry_id) = entry.entry_id.as_ref() else {

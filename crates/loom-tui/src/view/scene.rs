@@ -40,11 +40,15 @@ pub struct Scene {
     pub header: Option<SceneRegion>,
     /// Optional widget descriptor row below the header.
     pub ui_widget: Option<SceneRegion>,
+    /// Optional status descriptor row.
+    pub status: Option<SceneRegion>,
+    /// Optional toast descriptor row.
+    pub toast: Option<SceneRegion>,
     /// Optional shell tab bar row.
     pub tab_bar: Option<SceneRegion>,
     /// Transcript viewport and its rows.
     pub transcript: TranscriptScene,
-    /// Optional read-only subagent side panel shown beside the transcript.
+    /// Optional read-only child-session side panel shown beside the transcript.
     pub side_panel: Option<SidePanelScene>,
     /// Optional attachment summary row.
     pub attachments: Option<SceneRegion>,
@@ -103,7 +107,7 @@ impl TranscriptScene {
     }
 }
 
-/// Read-only subagent side panel region and its transcript rows.
+/// Read-only child-session side panel region and its transcript rows.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SidePanelScene {
     /// Full panel rectangle including the one-column separator at its left edge.
@@ -156,6 +160,8 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
             base_style: theme.base,
             header: None,
             ui_widget: None,
+            status: None,
+            toast: None,
             tab_bar: None,
             transcript: empty_transcript_scene(Rect::new(area.x, area.y, 0, 0), state),
             side_panel: None,
@@ -197,6 +203,22 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
                     lines: vec![line],
                 })
             });
+    let mut take_descriptor_row = |slot| {
+        super::ui_descriptors::slot_line(state, slot, body.width as usize, theme).and_then(|line| {
+            if body.height == 0 {
+                return None;
+            }
+            let rect = Rect::new(body.x, body.y, body.width, 1);
+            body.y = body.y.saturating_add(1);
+            body.height = body.height.saturating_sub(1);
+            Some(SceneRegion {
+                area: rect,
+                lines: vec![line],
+            })
+        })
+    };
+    let status = take_descriptor_row(UiSlot::Status);
+    let toast = take_descriptor_row(UiSlot::Toast);
     let layout = compute_layout_with_tab_bar(
         body,
         !state.attachments.is_empty(),
@@ -351,6 +373,8 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
         base_style: theme.base,
         header,
         ui_widget,
+        status,
+        toast,
         tab_bar,
         transcript,
         side_panel,

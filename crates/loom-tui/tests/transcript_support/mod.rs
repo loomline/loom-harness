@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 
-use loom_core::{ArtifactRef, ContentBlock, MediaKind, MediaSource, Message, Role, ToolResult};
+use loom_app_client::{
+    ArtifactRef, ContentBlock, MediaKind, MediaSource, Message, Role, ToolResult,
+};
 use loom_protocol::{
     MessageDelta, SessionEvent, SessionInfo, SessionStatus, Snapshot, SnapshotMessage, ToolUpdate,
     TruncatedOutput,
@@ -147,7 +149,7 @@ pub fn tool_end(
     name: &str,
     result: ToolResult,
     is_error: bool,
-    error: Option<loom_core::LoomError>,
+    error: Option<loom_app_client::LoomError>,
     duration_ms: Option<u64>,
     truncated: Option<TruncatedOutput>,
 ) -> SessionEvent {

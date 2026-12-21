@@ -294,3 +294,22 @@ fn unregistered_tools_fall_back_to_generic_renderer() {
     let expanded = render_tool_with(registry.resolve("mystery"), &view, true, &theme, 80);
     assert_eq!(expanded.len(), 9);
 }
+
+#[test]
+fn transcript_item_renderer_classifies_and_renders_subagent_notifications() {
+    let renderers = loom_coding_agent::frontend::tool_renderers::coding_transcript_item_renderers();
+    let message = loom_core::Message::user(
+        "[subagent notification: completed]\nchild: child-7\ndefinition: worker\n\nfinished body",
+    );
+    let item = renderers
+        .classify(&message)
+        .expect("notification classified by host renderer");
+    assert_eq!(item.custom_type, "notification");
+    assert_eq!(item.header, "subagent notification: completed");
+    assert_eq!(item.meta, vec!["child: child-7", "definition: worker"]);
+    assert_eq!(item.text, "finished body");
+    assert_eq!(item.child_session_id.as_deref(), Some("child-7"));
+
+    let plain = loom_core::Message::user("ordinary prompt");
+    assert!(renderers.classify(&plain).is_none());
+}

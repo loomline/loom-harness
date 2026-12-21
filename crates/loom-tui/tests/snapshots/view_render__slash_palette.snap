@@ -10,13 +10,13 @@ expression: text
 
 
     ┌Commands──────────────────────────────────────────────────────────────┐
+    │   /display  Show or switch the terminal display mode                 │
+    │   /keymap  Show effective keybindings                                │
+    │ › /vim  Toggle Vim modal editing or set on/off                       │
+    │   /help  Show keybindings and help                                   │
+    │   /quit  Exit the application                                        │
     │   /model  Show or switch the model                                   │
     │   /new  Start a new session                                          │
-    │ › /sessions  List, resume, rename, or delete sessions                │
-    │   /rename  Rename the current session                                │
-    │   /fork  Fork the session at an entry                                │
-    │   /tree  Browse the session tree and switch branches                 │
-    │   /compact  Compact the conversation context                         │
     └──────────────────────────────────────────────────────────────────────┘
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ /                                                                            │

@@ -370,6 +370,7 @@ fn search_clears_on_session_switch_and_reload_and_ignores_old_outcomes() {
         snapshot: Box::new(new_snapshot),
         commands: Vec::new(),
         models: Vec::new(),
+        capabilities: test_capabilities(),
     })));
     assert!(!state.search.is_active());
     assert_eq!(state.search.query(), "");
@@ -431,7 +432,7 @@ fn live_transcript_events_refresh_active_search_matches() {
     assert_eq!(state.search.selected_position(), Some((1, 1)));
 
     let mut assistant = assistant_message("streamed needle");
-    assistant.role = loom_core::Role::Assistant;
+    assistant.role = loom_app_client::Role::Assistant;
     let effects = state.handle_session_event(&event(
         11,
         SessionEvent::MessageEnd {

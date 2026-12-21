@@ -1,13 +1,13 @@
 //! Slash-command registry, palette filtering, and invocation parsing.
 //!
-//! Built-in commands are only local terminal UI controls (session/model
-//! navigation, display, input editing, help, and quit). Domain commands come
-//! from the server's `command/list`, which is authoritative and merged by name:
-//! a server command replaces a local entry in place and is appended otherwise,
-//! so server commands are never hidden. The palette only opens while the
-//! composer text is a bare `/name` prefix without whitespace.
+//! Local commands are terminal UI controls only (display, keymap, vim, help,
+//! quit). Every domain command comes from the server's `command/list`. Server
+//! descriptors declare whether they add, replace, hide, or override local
+//! entries, and may carry a generic UI action implemented by the frontend.
+//! The palette only opens while the composer text is a bare `/name` prefix
+//! without whitespace.
 
-use loom_app_client::{CommandInfo, CommandKind, CommandOutputAction};
+use loom_app_client::{CommandAction, CommandInfo, CommandKind, CommandOutputAction};
 
 /// One slash command shown in the palette.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,10 +16,23 @@ pub struct SlashCommand {
     pub name: String,
     /// Short English description.
     pub description: String,
-    /// Origin of the command.
+    /// Optional origin hint; behavior is driven by `output_action` and
+    /// `action`, never by this classification.
     pub kind: CommandKind,
+    /// Optional origin label reported by the server.
+    pub source: Option<String>,
+    /// Optional argument hint shown in help.
+    pub argument_hint: Option<String>,
     /// Explicit action for `command/run` output.
     pub output_action: CommandOutputAction,
+    /// Optional generic terminal UI action.
+    pub action: Option<CommandAction>,
+    /// Hidden descriptors are kept for dispatch but excluded from palettes.
+    pub hidden: bool,
+    /// Whether a server descriptor may replace a client-local command.
+    pub overrides_local: bool,
+    /// True for client-local UI controls.
+    pub local: bool,
 }
 
 impl SlashCommand {
@@ -29,13 +42,21 @@ impl SlashCommand {
             name: name.into(),
             description: description.into(),
             kind,
+            source: None,
+            argument_hint: None,
             output_action: CommandOutputAction::Display,
+            action: None,
+            hidden: false,
+            overrides_local: false,
+            local: false,
         }
     }
 
-    /// Create a built-in command.
+    /// Create a client-local UI command.
     pub fn builtin(name: impl Into<String>, description: impl Into<String>) -> Self {
-        Self::new(name, description, CommandKind::Builtin)
+        let mut command = Self::new(name, description, CommandKind::Builtin);
+        command.local = true;
+        command
     }
 
     /// Create a command supplied by the app server.
@@ -50,7 +71,12 @@ impl SlashCommand {
     /// Build a palette entry from a protocol `CommandInfo`.
     pub fn from_info(info: &CommandInfo) -> Self {
         let mut command = Self::new(info.name.clone(), info.description.clone(), info.kind);
+        command.source = info.source.clone();
+        command.argument_hint = info.argument_hint.clone();
         command.output_action = info.output_action;
+        command.action = info.action.clone();
+        command.hidden = info.hidden;
+        command.overrides_local = info.overrides_local;
         command
     }
 }
@@ -61,17 +87,7 @@ impl SlashCommand {
 /// merged by [`merge_commands`].
 pub fn builtin_commands() -> Vec<SlashCommand> {
     vec![
-        SlashCommand::builtin("model", "Show or switch the model"),
-        SlashCommand::builtin("new", "Start a new session"),
-        SlashCommand::builtin("sessions", "List, resume, rename, or delete sessions"),
-        SlashCommand::builtin("rename", "Rename the current session"),
-        SlashCommand::builtin("fork", "Fork the session at an entry"),
-        SlashCommand::builtin("tree", "Browse the session tree and switch branches"),
-        SlashCommand::builtin("compact", "Compact the conversation context"),
         SlashCommand::builtin("display", "Show or switch the terminal display mode"),
-        SlashCommand::builtin("thinking", "Show or set the thinking level"),
-        SlashCommand::builtin("cost", "Show token usage and estimated cost"),
-        SlashCommand::builtin("attach", "Attach a file path to the next prompt"),
         SlashCommand::builtin("keymap", "Show effective keybindings"),
         SlashCommand::builtin("vim", "Toggle Vim modal editing or set on/off"),
         SlashCommand::builtin("help", "Show keybindings and help"),
@@ -81,20 +97,29 @@ pub fn builtin_commands() -> Vec<SlashCommand> {
 
 /// Merge server commands into the local UI commands.
 ///
-/// A server command whose name equals an existing local command replaces it in
-/// place; other server commands are appended in input order and never
-/// dropped.
+/// A hidden server descriptor removes any visible entry with the same name
+/// (remaining dispatchable when typed). A visible descriptor appends when no
+/// entry exists, replaces an existing server entry in place, and replaces a
+/// local entry only when `overrides_local` is set.
 pub fn merge_commands(
     builtins: Vec<SlashCommand>,
     server: impl IntoIterator<Item = SlashCommand>,
 ) -> Vec<SlashCommand> {
     let mut merged = builtins;
     for command in server {
+        if command.hidden {
+            merged.retain(|existing| !existing.name.eq_ignore_ascii_case(&command.name));
+            continue;
+        }
         match merged
             .iter_mut()
-            .find(|existing| existing.name == command.name)
+            .find(|existing| existing.name.eq_ignore_ascii_case(&command.name))
         {
-            Some(existing) => *existing = command,
+            Some(existing) => {
+                if !existing.local || command.overrides_local {
+                    *existing = command;
+                }
+            }
             None => merged.push(command),
         }
     }
@@ -120,7 +145,10 @@ impl SlashPalette {
     /// Replace the command registry. Re-filters the active query and resets
     /// selection to the first match.
     pub fn set_commands(&mut self, commands: Vec<SlashCommand>) {
-        self.commands = commands;
+        self.commands = commands
+            .into_iter()
+            .filter(|command| !command.hidden)
+            .collect();
         if self.active {
             let query = self.query.clone();
             self.query.clear();

@@ -1,13 +1,14 @@
 //! Event loop for the multi-tab shell runner.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::EventStream as TermEventStream;
 use futures::StreamExt;
 use loom_app_client::{
-    AppClient, ClientError, ClientEvent, EventStream as ClientEventStream, SessionSubscribeResult,
+    AppClient, ClientError, ClientEvent, EventStream as ClientEventStream, ExtensionUiAction,
+    SessionSubscribeResult,
 };
 use tokio::sync::{RwLock, mpsc};
 use tokio::task::JoinSet;
@@ -182,6 +183,8 @@ pub(crate) async fn run_shell_loop(
         search_tasks: JoinSet::new(),
         reconnect_tasks: JoinSet::new(),
         subscribe_tasks: JoinSet::new(),
+        open_tasks: JoinSet::new(),
+        unsubscribe_tasks: JoinSet::new(),
         coalescer: FrameCoalescer::new(FRAME_INTERVAL),
         start: Instant::now(),
         pending_opens: 0,
@@ -192,9 +195,12 @@ pub(crate) async fn run_shell_loop(
     runner.coalescer.request_immediate(Duration::ZERO);
     let result = runner.run().await;
 
+    runner.shutdown_sessions().await;
     abort_tasks(&mut runner.search_tasks).await;
     abort_tasks(&mut runner.subscribe_tasks).await;
     abort_tasks(&mut runner.reconnect_tasks).await;
+    abort_tasks(&mut runner.open_tasks).await;
+    abort_tasks(&mut runner.unsubscribe_tasks).await;
     abort_tasks(&mut runner.forwarders).await;
     drop(runner);
 
@@ -209,6 +215,48 @@ pub(crate) async fn run_shell_loop(
 }
 
 async fn abort_tasks(tasks: &mut JoinSet<()>) {
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+}
+
+fn duration_budget() -> Duration {
+    WORKER_SHUTDOWN_TIMEOUT
+}
+
+pub(super) async fn resolve_shutdown_requests(
+    clients: HashMap<String, AppClient>,
+    pending_ui: Vec<(String, String, String)>,
+    targets: Vec<(String, String)>,
+) {
+    let mut tasks: JoinSet<()> = JoinSet::new();
+    for (connection_id, session_id, request_id) in pending_ui {
+        let Some(client) = clients.get(&connection_id).cloned() else {
+            continue;
+        };
+        tasks.spawn(async move {
+            let _ = client
+                .extension_ui_resolve(
+                    &session_id,
+                    &request_id,
+                    ExtensionUiAction::Cancelled,
+                    BTreeMap::new(),
+                )
+                .await;
+        });
+    }
+    for (connection_id, session_id) in targets {
+        let Some(client) = clients.get(&connection_id).cloned() else {
+            continue;
+        };
+        tasks.spawn(async move {
+            let _ = client.session_unsubscribe(&session_id).await;
+        });
+    }
+    let deadline = duration_budget();
+    let _ = tokio::time::timeout(deadline, async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await;
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
 }
@@ -233,6 +281,8 @@ pub(super) struct Runner<'a> {
     search_tasks: JoinSet<()>,
     pub(super) reconnect_tasks: JoinSet<()>,
     pub(super) subscribe_tasks: JoinSet<()>,
+    open_tasks: JoinSet<()>,
+    unsubscribe_tasks: JoinSet<()>,
     pub(super) coalescer: FrameCoalescer,
     pub(super) start: Instant,
     pending_opens: usize,
@@ -460,7 +510,7 @@ impl Runner<'_> {
         let client = self.shell.connection_client(&connection_id);
         let tx = self.shell_tx.clone();
         self.pending_opens += 1;
-        tokio::spawn(async move {
+        self.open_tasks.spawn(async move {
             let result = match client {
                 Some(client) => open_session(&client, &target).await,
                 None => Err(ClientError::Protocol(format!(
@@ -487,7 +537,7 @@ impl Runner<'_> {
         };
         let tx = self.shell_tx.clone();
         self.pending_unsubscribes += 1;
-        tokio::spawn(async move {
+        self.unsubscribe_tasks.spawn(async move {
             let outcome = execute_unsubscribe(client.as_ref(), task).await;
             let _ = tx.send(ShellOutcome::Unsubscribe(outcome));
         });
@@ -596,7 +646,7 @@ impl Runner<'_> {
                 workspace,
                 &self.options,
                 self.mouse_settings,
-                self.options.notifications,
+                self.options.notifications.clone(),
                 template,
             )
         };
@@ -902,6 +952,24 @@ impl Runner<'_> {
             }
             _ => {}
         }
+    }
+
+    /// Resolve pending extension UI requests and unsubscribe open sessions on
+    /// shutdown using the live clients for each connection.
+    async fn shutdown_sessions(&mut self) {
+        let targets = self.shell.session_cleanup_targets();
+        let mut pending_ui: Vec<(String, String, String)> = Vec::new();
+        for tab in &self.shell.tabs {
+            for (request_id, pending) in &tab.state.pending_extension_ui {
+                pending_ui.push((
+                    tab.connection_id.clone(),
+                    pending.session_id.clone(),
+                    request_id.clone(),
+                ));
+            }
+        }
+        let clients = self.clients.read().await.clone();
+        resolve_shutdown_requests(clients, pending_ui, targets).await;
     }
 
     fn emit_notifications(&mut self) -> Result<(), TuiError> {

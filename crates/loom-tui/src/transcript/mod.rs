@@ -9,17 +9,17 @@ mod cell;
 mod descriptors;
 mod history;
 mod inline;
+mod items;
 mod render;
-mod subagent;
 mod view;
 
 pub use cell::{AssistantPart, Cell, CellId, CellKind, NoticeLevel, RenderOptions};
-pub(crate) use subagent::is_subagent_notification_message;
+pub use items::{TranscriptItem, TranscriptItemRenderer, TranscriptItemRendererRegistry};
 pub use view::TranscriptRow;
 
 use std::collections::{BTreeMap, HashMap};
 
-use loom_core::{
+use loom_app_client::{
     CompactionOutcome, CompactionTrigger, ContentBlock, LoomError, MediaKind, Message,
     RetryOutcome, Role, ToolResult,
 };
@@ -90,6 +90,7 @@ pub struct Transcript {
     top_anchor: Option<(CellId, usize, bool)>,
     render_descriptors: BTreeMap<(String, UiRenderKind, String), UiRenderDescriptor>,
     tool_renderers: ToolRendererRegistry,
+    item_renderers: TranscriptItemRendererRegistry,
 }
 
 impl Transcript {
@@ -109,12 +110,39 @@ impl Transcript {
             top_anchor: None,
             render_descriptors: BTreeMap::new(),
             tool_renderers: ToolRendererRegistry::new(),
+            item_renderers: TranscriptItemRendererRegistry::new(),
         }
     }
 
     /// Reconstruct a transcript from a protocol session snapshot.
     pub fn from_snapshot(snapshot: &Snapshot) -> Self {
         Self::from_snapshot_with_render_descriptors(snapshot, BTreeMap::new())
+    }
+
+    /// Reconstruct a transcript from a snapshot with host item renderers
+    /// installed before cells are classified.
+    pub fn from_snapshot_with_item_renderers(
+        snapshot: &Snapshot,
+        item_renderers: TranscriptItemRendererRegistry,
+    ) -> Self {
+        let mut transcript = Self::new();
+        transcript.item_renderers = item_renderers;
+        transcript.replace_snapshot(snapshot);
+        transcript
+    }
+
+    /// Reconstruct a transcript from a snapshot with host item renderers and
+    /// render descriptors installed before cells are classified.
+    pub fn from_snapshot_with_renderers(
+        snapshot: &Snapshot,
+        item_renderers: TranscriptItemRendererRegistry,
+        render_descriptors: BTreeMap<(String, UiRenderKind, String), UiRenderDescriptor>,
+    ) -> Self {
+        let mut transcript = Self::new();
+        transcript.item_renderers = item_renderers;
+        transcript.render_descriptors = render_descriptors;
+        transcript.replace_snapshot(snapshot);
+        transcript
     }
 
     /// Reconstruct a transcript using declarative render descriptors.
@@ -147,6 +175,25 @@ impl Transcript {
     /// Builder form of [`Self::set_tool_renderers`].
     pub fn with_tool_renderers(mut self, renderers: ToolRendererRegistry) -> Self {
         self.set_tool_renderers(renderers);
+        self
+    }
+
+    /// Access the host transcript item renderer registry.
+    pub fn item_renderers(&self) -> &TranscriptItemRendererRegistry {
+        &self.item_renderers
+    }
+
+    /// Replace the host transcript item renderer registry.
+    pub fn set_item_renderers(&mut self, renderers: TranscriptItemRendererRegistry) {
+        if self.item_renderers == renderers {
+            return;
+        }
+        self.item_renderers = renderers;
+    }
+
+    /// Builder form of [`Self::set_item_renderers`].
+    pub fn with_item_renderers(mut self, renderers: TranscriptItemRendererRegistry) -> Self {
+        self.item_renderers = renderers;
         self
     }
 
@@ -224,7 +271,7 @@ impl Transcript {
         match message.role {
             Role::System => {}
             Role::User => {
-                let kind = user_cell_kind(message);
+                let kind = user_cell_kind(message, &self.item_renderers);
                 self.push_cell(kind, true);
             }
             Role::Assistant => {
@@ -616,7 +663,7 @@ impl Transcript {
         }
         match message.role {
             Role::User => {
-                self.push_cell(user_cell_kind(message), true);
+                self.push_cell(user_cell_kind(message, &self.item_renderers), true);
                 true
             }
             Role::Assistant => {
@@ -923,7 +970,7 @@ fn media_placeholder(kind: MediaKind, name: Option<&str>) -> String {
     }
 }
 
-fn user_cell_kind(message: &Message) -> CellKind {
+fn user_cell_kind(message: &Message, item_renderers: &TranscriptItemRendererRegistry) -> CellKind {
     let mut texts = Vec::new();
     let mut attachments = Vec::new();
     for block in &message.content {
@@ -940,10 +987,16 @@ fn user_cell_kind(message: &Message) -> CellKind {
         }
     }
     let joined = texts.join("\n");
-    if is_subagent_notification_message(message)
-        && let Some(notification) = subagent::parse_notification(&joined)
+    if message.role == Role::User
+        && let Some(item) = item_renderers.classify(message)
     {
-        return notification;
+        return CellKind::CustomItem {
+            custom_type: item.custom_type,
+            header: item.header,
+            meta: item.meta,
+            text: item.text,
+            child_session_id: item.child_session_id,
+        };
     }
     if let Some(summary) = joined.strip_prefix("[compaction summary]\n") {
         return CellKind::CompactionSummary {

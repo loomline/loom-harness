@@ -1,8 +1,8 @@
 mod app_support;
 
 use app_support::*;
+use loom_app_client::AgentEndReason;
 use loom_app_client::{ClientEvent, SessionEvent};
-use loom_core::AgentEndReason;
 use loom_tui::{
     FocusState, NotificationCondition, NotificationContext, NotificationMode, NotificationSettings,
     OpenedSession, RpcOutcome, TermInput,
@@ -40,13 +40,13 @@ fn focus_tracking_requires_lost_focus_for_default_condition() {
     focus_lost(&mut state);
     let notes = state.take_notifications();
     assert_eq!(notes.len(), 2);
-    assert_eq!(notes[0].title, "loom: demo");
+    assert_eq!(notes[0].title, "demo");
     assert_eq!(notes[0].body, "approval needed for bash (/work)");
 
     state.handle_session_event(&event(13, pending_event(approval("i3"))));
     let notes = state.take_notifications();
     assert_eq!(notes.len(), 1);
-    assert_eq!(notes[0].title, "loom: demo");
+    assert_eq!(notes[0].title, "demo");
     assert_eq!(notes[0].body, "approval needed for bash (/work)");
 
     // The same interaction id repeated for another event stays deduplicated.
@@ -162,7 +162,7 @@ fn ordinary_events_and_disconnect_do_not_notify() {
         15,
         SessionEvent::RetryEnd {
             attempt: 1,
-            outcome: loom_core::RetryOutcome::Succeeded,
+            outcome: loom_app_client::RetryOutcome::Succeeded,
         },
     ));
     state.handle_session_event(&event(
@@ -225,7 +225,7 @@ fn extension_ui_wait_hook_dedupes_and_queues() {
     let note = state
         .notify_extension_ui_wait("ext-1", "choose target")
         .expect("extension notification");
-    assert_eq!(note.title, "loom: demo");
+    assert_eq!(note.title, "demo");
     assert_eq!(note.body, "waiting for input: choose target (/work)");
     assert!(
         state
@@ -253,7 +253,7 @@ fn background_context_reuses_policy_hook() {
     let note = state
         .notify_with_context(&trigger, &background)
         .expect("background notification");
-    assert_eq!(note.title, "loom: worker");
+    assert_eq!(note.title, "worker");
     assert_eq!(note.body, "waiting for input: confirm (/other/ws)");
     // The active context still suppresses at unknown focus.
     let active = state.notification_context();
@@ -276,11 +276,12 @@ fn session_switch_clears_queue_and_dedupe_and_queues_pending() {
         snapshot: Box::new(snapshot),
         commands: Vec::new(),
         models: Vec::new(),
+        capabilities: test_capabilities(),
     })));
 
     let notes = state.take_notifications();
     assert_eq!(notes.len(), 1);
-    assert_eq!(notes[0].title, "loom: switched");
+    assert_eq!(notes[0].title, "switched");
     assert!(notes[0].body.contains("approval needed for bash"));
 
     // Opening a fresh session without pending interactions queues nothing and
@@ -292,6 +293,7 @@ fn session_switch_clears_queue_and_dedupe_and_queues_pending() {
         snapshot: Box::new(fresh),
         commands: Vec::new(),
         models: Vec::new(),
+        capabilities: test_capabilities(),
     })));
     assert!(state.take_notifications().is_empty());
     // The old interaction id can notify again on the new session.

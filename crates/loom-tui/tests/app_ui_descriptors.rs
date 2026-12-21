@@ -5,7 +5,7 @@ use loom_app_client::{
     ClientEvent, SessionEvent, UiDescriptor, UiDescriptorLevel, UiDescriptorProgress,
     UiRenderDescriptor, UiRenderKind, UiSlot,
 };
-use loom_core::{ContentBlock, ContextTrust, Message, MessageProvenance, Role};
+use loom_app_client::{ContentBlock, ContextTrust, Message, MessageProvenance, Role};
 use loom_tui::{AppState, Theme, display_width, render_frame};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -160,27 +160,29 @@ fn header_widget_footer_status_and_toast_render_plain_fallback_text() {
         "widget row must render title, fallback text, and progress: {lines:?}"
     );
     let footer_line = lines.last().expect("footer line");
-    let footer_pos = footer_line
-        .find("FOOTER TEXT")
-        .unwrap_or_else(|| panic!("footer descriptor rendered: {footer_line:?}"));
-    let status_pos = footer_line
-        .find("STATUS TEXT")
-        .unwrap_or_else(|| panic!("status descriptor rendered: {footer_line:?}"));
-    let toast_pos = footer_line
-        .find("TOAST TEXT")
-        .unwrap_or_else(|| panic!("toast descriptor rendered: {footer_line:?}"));
     assert!(
-        footer_pos < status_pos && status_pos < toast_pos,
-        "descriptor spans stay ordered: {footer_line:?}"
+        footer_line.contains("FOOTER TEXT"),
+        "footer descriptor rendered: {footer_line:?}"
     );
     assert!(
-        !footer_line.contains('\u{1b}'),
-        "control escapes must be sanitized: {footer_line:?}"
+        !footer_line.contains("STATUS TEXT") && !footer_line.contains("TOAST TEXT"),
+        "status and toast descriptors must not merge into the footer row: {footer_line:?}"
     );
+    let status_row = lines
+        .iter()
+        .find(|line| line.contains("STATUS TEXT"))
+        .unwrap_or_else(|| panic!("status descriptor rendered on its own row: {lines:?}"));
+    let toast_row = lines
+        .iter()
+        .find(|line| line.contains("TOAST TEXT"))
+        .unwrap_or_else(|| panic!("toast descriptor rendered on its own row: {lines:?}"));
+    assert_ne!(status_row, toast_row);
+    assert!(!status_row.contains('\u{1b}'), "{status_row:?}");
+    assert!(!toast_row.contains('\u{1b}'), "{toast_row:?}");
 }
 
 #[test]
-fn footer_descriptors_render_in_extension_id_order() {
+fn descriptor_slots_render_on_their_own_rows_in_extension_id_order() {
     let mut snap = snapshot();
     snap.ui_descriptors = vec![
         descriptor("zeta", "z", UiSlot::Footer, "zeta text"),
@@ -189,17 +191,23 @@ fn footer_descriptors_render_in_extension_id_order() {
     ];
     let mut state = state_with(&snap);
     let theme = Theme::dark();
-    let line = render_lines(&mut state, 160, 8, &theme)
-        .last()
-        .cloned()
-        .unwrap_or_default();
-    let first = line.find("alpha a").expect("toast rendered");
-    let second = line.find("alpha b").expect("status rendered");
-    let third = line.find("zeta text").expect("footer rendered");
+    let lines = render_lines(&mut state, 160, 8, &theme);
+    let footer = lines.last().expect("footer line");
+    assert!(footer.contains("zeta text"), "{footer:?}");
     assert!(
-        first < second && second < third,
-        "descriptors must sort by (extension, id): {line:?}"
+        !footer.contains("alpha a") && !footer.contains("alpha b"),
+        "only footer-slot descriptors render in the footer: {footer:?}"
     );
+    let status = lines
+        .iter()
+        .find(|line| line.contains("alpha b"))
+        .expect("status rendered");
+    let toast = lines
+        .iter()
+        .find(|line| line.contains("alpha a"))
+        .expect("toast rendered");
+    assert!(!status.contains("alpha a"), "{status:?}");
+    assert!(!toast.contains("alpha b"), "{toast:?}");
 }
 
 #[test]

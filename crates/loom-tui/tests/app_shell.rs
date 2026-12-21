@@ -2,8 +2,8 @@ mod app_support;
 
 use app_support::*;
 use crossterm::event::{KeyCode, KeyModifiers};
+use loom_app_client::AgentEndReason;
 use loom_app_client::SessionEvent;
-use loom_core::AgentEndReason;
 use loom_tui::{
     Action, AppState, CloseTabChoice, Context, Effect, FocusState, KeyStroke, KeymapSettings,
     Modal, TabBarState, TabSummary, TermInput, Theme, compose, default_keymap,

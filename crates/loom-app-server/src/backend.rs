@@ -186,6 +186,8 @@ pub struct BackendCapabilities {
     pub media: Vec<MediaKind>,
     /// Permission mode names accepted by `session/set_permission_mode`.
     pub permission_modes: Vec<String>,
+    /// True when session backends persist remembered approvals.
+    pub approval_recorder: bool,
     /// Extension host API version reported by `initialize` when extensions are
     /// enabled.
     pub api_version: u32,
@@ -221,6 +223,7 @@ impl Default for BackendCapabilities {
                 .iter()
                 .map(|mode| (*mode).to_string())
                 .collect(),
+            approval_recorder: true,
             api_version: loom_protocol::EXTENSION_API_VERSION,
             host_capabilities: BTreeSet::new(),
             method_gates: BTreeMap::new(),
@@ -245,6 +248,12 @@ impl BackendCapabilities {
         if !self.permission_modes.contains(&mode) {
             self.permission_modes.push(mode);
         }
+        self
+    }
+
+    /// Enables or disables advertising the approval-recorder capability.
+    pub fn with_approval_recorder(mut self, supported: bool) -> Self {
+        self.approval_recorder = supported;
         self
     }
 
@@ -292,6 +301,7 @@ impl BackendCapabilities {
             "ui_rich_documents" => self.ui_rich_documents,
             "ui_resources" => self.ui_resources,
             "streaming" => self.streaming,
+            "approval_recorder" => self.approval_recorder,
             _ => self.host_capabilities.contains(name),
         }
     }
@@ -342,6 +352,8 @@ impl BackendCapabilities {
 pub struct BackendRequest {
     pub session_id: Option<String>,
     pub model: Option<String>,
+    /// Optional workspace directory requested by the client.
+    pub cwd: Option<String>,
     /// Host capabilities configured on the connection that opened the backend.
     pub capabilities: BackendCapabilities,
 }

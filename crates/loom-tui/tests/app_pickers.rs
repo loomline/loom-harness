@@ -7,8 +7,8 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use loom_app_client::SessionListEntry;
 use loom_tui::app::MODAL_SCROLL_PAGE;
 use loom_tui::{
-    Composer, Effect, ForkChoice, KeyStroke, Modal, PickerMode, SessionTarget, THINKING_LEVELS,
-    filter_models, filter_sessions,
+    Composer, Effect, ForkChoice, KeyStroke, Modal, PickerMode, SessionTarget, filter_models,
+    filter_sessions,
 };
 
 fn entries() -> Vec<SessionListEntry> {
@@ -413,6 +413,10 @@ fn thinking_state(selected: usize) -> loom_tui::AppState {
     state.modals.push(Modal::ThinkingPicker {
         current: Some("off".to_string()),
         selected,
+        options: ["off", "low", "medium", "high"]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
     });
     state
 }
@@ -436,7 +440,6 @@ fn thinking_picker_navigation_and_selection() {
         Some(Modal::ThinkingPicker { selected, .. }) => assert_eq!(*selected, 3),
         other => panic!("expected thinking picker, got {other:?}"),
     }
-    assert_eq!(THINKING_LEVELS[3], "high");
     assert!(press(&mut state, key(KeyCode::Esc)).is_empty());
     assert!(state.modals.is_empty());
 }
@@ -444,7 +447,7 @@ fn thinking_picker_navigation_and_selection() {
 fn permission_state(selected: usize) -> loom_tui::AppState {
     let mut state = new_state();
     state.modals.push(Modal::PermissionModePicker {
-        modes: loom_core::PermissionMode::BUILTIN_MODES
+        modes: loom_app_client::PermissionMode::BUILTIN_MODES
             .iter()
             .map(|mode| mode.to_string())
             .collect(),

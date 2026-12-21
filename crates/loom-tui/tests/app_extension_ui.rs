@@ -155,7 +155,7 @@ fn show_opens_modal_and_notifies_once() {
     }
     let notes = state.take_notifications();
     assert_eq!(notes.len(), 1);
-    assert_eq!(notes[0].title, "loom: demo");
+    assert_eq!(notes[0].title, "demo");
     assert_eq!(notes[0].body, "waiting for input: Configure (/work)");
 
     // A second show for the same request updates the document in place without
@@ -758,6 +758,7 @@ fn session_switch_cancels_pending_request_with_outgoing_session_id() {
         snapshot: Box::new(next),
         commands: Vec::new(),
         models: Vec::new(),
+        capabilities: test_capabilities(),
     })));
     let (session_id, request_id, values) = cancelled(effects);
     assert_eq!(session_id, SESSION);

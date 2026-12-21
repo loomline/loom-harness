@@ -334,8 +334,8 @@ fn write_buffer_row(out: &mut Vec<u8>, buffer: &Buffer, y: u16, width: u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use loom_app_client::{ContentBlock, Message, Role, ToolResult};
     use loom_app_client::{SessionInfo, SessionStatus, Snapshot, SnapshotMessage};
-    use loom_core::{ContentBlock, Message, Role, ToolResult};
     use loom_protocol::{MessageDelta, SessionEvent};
     use serde_json::json;
     use vt100::Parser;
@@ -688,7 +688,7 @@ mod tests {
         }
         let joined = rows.join("\n");
         assert!(joined.contains("CHILD_PANEL_OUTPUT"), "{joined}");
-        assert!(joined.contains("subagent child-inline"), "{joined}");
+        assert!(joined.contains("session child-inline"), "{joined}");
 
         state.transcript.apply_event(&SessionEvent::MessageStart {
             message_id: "live".to_string(),
@@ -731,7 +731,7 @@ mod tests {
         let side_joined = live_rows.iter().map(side_of).collect::<Vec<_>>().join("\n");
         assert!(side_joined.contains("CHILD_PANEL_OUTPUT"), "{live_rows:?}");
         assert!(
-            side_joined.contains("subagent child-inline"),
+            side_joined.contains("session child-inline"),
             "{live_rows:?}"
         );
         assert!(

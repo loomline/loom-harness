@@ -37,7 +37,12 @@ pub fn app_server_components(workspace: PathBuf, config: Config) -> (ServerConfi
     let layout = config::workspace_layout(&workspace);
     let session_list_decorator: loom_app_server::SessionListDecorator =
         Arc::new(|session, entry| {
-            entry.parent_session_id = crate::subagent::session_parent_id(session);
+            entry.relationship = crate::subagent::session_parent_id(session).map(|parent| {
+                loom_protocol::results::SessionRelationship {
+                    parent_session_id: Some(parent),
+                    kind: Some("subagent".to_string()),
+                }
+            });
         });
     let server_config = ServerConfig::new(Arc::new(FileBlobStore::for_layout(&layout)))
         .with_journal_dir(journal_dir)

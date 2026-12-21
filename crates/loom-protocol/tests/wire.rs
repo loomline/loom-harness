@@ -80,6 +80,7 @@ fn initialize_roundtrip_and_capabilities_defaults() {
             ui_rich_documents: true,
             ui_resources: true,
             permission_modes: Vec::new(),
+            approval_recorder: true,
         },
         workspace: None,
     };
@@ -88,6 +89,7 @@ fn initialize_roundtrip_and_capabilities_defaults() {
     assert_eq!(value["capabilities"]["streaming"]["tool_output"], true);
     assert_eq!(value["capabilities"]["methods"][0], "initialize");
     assert_eq!(value["capabilities"]["durable_journal"], true);
+    assert_eq!(value["capabilities"]["approval_recorder"], true);
     assert!(value.get("workspace").is_none());
     let roundtrip: InitializeResult = serde_json::from_value(value).unwrap();
     assert_eq!(roundtrip, result);
@@ -110,11 +112,17 @@ fn session_params_roundtrip() {
     let cases = [
         serde_json::to_value(SessionCreateParams {
             model: Some("claude-sonnet".into()),
+            cwd: None,
         })
         .unwrap(),
-        serde_json::to_value(SessionCreateParams { model: None }).unwrap(),
+        serde_json::to_value(SessionCreateParams {
+            model: None,
+            cwd: None,
+        })
+        .unwrap(),
         serde_json::to_value(SessionLoadParams {
             session_id: "s1".into(),
+            cwd: None,
         })
         .unwrap(),
         serde_json::to_value(SessionSubscribeParams {
@@ -531,7 +539,10 @@ fn results_roundtrip_and_wire_names() {
                 message_count: 2,
                 updated_at: Some(1_700_000_000_000),
                 model: Some("claude-sonnet".into()),
-                parent_session_id: Some("s0".into()),
+                relationship: Some(loom_protocol::results::SessionRelationship {
+                    parent_session_id: Some("s0".into()),
+                    kind: None,
+                }),
             }],
         })
         .unwrap(),

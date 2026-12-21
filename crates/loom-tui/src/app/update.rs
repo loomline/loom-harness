@@ -54,15 +54,16 @@ impl AppState {
             return Vec::new();
         }
         if let Some(cursor) = self.cursor.as_mut() {
-            match cursor.advance(params) {
+            let advance = cursor.advance(params);
+            if advance.needs_snapshot() {
+                return vec![Effect::ReloadTranscript];
+            }
+            match advance {
                 loom_app_client::CursorAdvance::Ignored
                 | loom_app_client::CursorAdvance::Duplicate => return Vec::new(),
                 loom_app_client::CursorAdvance::Advanced
                 | loom_app_client::CursorAdvance::Transient => {}
-                loom_app_client::CursorAdvance::Gap { .. }
-                | loom_app_client::CursorAdvance::EpochChanged { .. } => {
-                    return vec![Effect::RefreshSnapshot];
-                }
+                _ => {}
             }
         }
         let event = &params.event;
@@ -257,7 +258,12 @@ impl AppState {
                         &snapshot.ui_descriptors,
                         &snapshot.ui_render_descriptors,
                     );
-                    self.fork_choices = fork_choices_from_snapshot(snapshot);
+                    let item_renderers = self.transcript.item_renderers().clone();
+                    self.fork_choices = fork_choices_from_snapshot(snapshot, &item_renderers);
+                    match self.cursor.as_mut() {
+                        Some(cursor) => cursor.adopt_snapshot(snapshot),
+                        None => self.cursor = Some(SessionCursor::from_snapshot(snapshot)),
+                    }
                 }
                 Vec::new()
             }
@@ -497,24 +503,32 @@ impl AppState {
         self.session_id = opened.session_id;
         self.hydrate_ui_descriptor_maps(snapshot);
         let renderers = self.transcript.tool_renderers().clone();
+        let item_renderers = self.transcript.item_renderers().clone();
         self.transcript = crate::transcript::Transcript::from_snapshot_with_render_descriptors(
             snapshot,
             self.ui_render_descriptors.clone(),
         )
-        .with_tool_renderers(renderers);
+        .with_tool_renderers(renderers)
+        .with_item_renderers(item_renderers);
         self.side_panel = None;
         self.info = snapshot.info.clone();
         self.usage = snapshot.usage.clone();
         self.context = snapshot.info.context.clone();
         self.set_extension_states(&snapshot.extension_states);
-        self.cursor = Some(SessionCursor::from_snapshot(snapshot));
+        match self.cursor.as_mut() {
+            Some(cursor) if cursor.session_id == snapshot.session_id => {
+                cursor.adopt_snapshot(snapshot);
+            }
+            _ => self.cursor = Some(SessionCursor::from_snapshot(snapshot)),
+        }
         self.history_cursor = snapshot.history_cursor.clone();
         self.history_loading = false;
         self.search.reset();
         self.search_resume = None;
         self.clear_selection();
         self.pending = PendingInteractions::from_snapshot(snapshot);
-        self.fork_choices = fork_choices_from_snapshot(snapshot);
+        let item_renderers = self.transcript.item_renderers().clone();
+        self.fork_choices = fork_choices_from_snapshot(snapshot, &item_renderers);
         self.running = snapshot.status == SessionStatus::Running;
         self.active_turn = snapshot.active_turn.clone();
         self.activity = if self.running {
@@ -530,6 +544,7 @@ impl AppState {
         self.notification_policy.clear_dedupe();
         self.notification_queue.clear();
         self.agent_run = 0;
+        self.capabilities = opened.capabilities;
         self.set_commands(opened.commands);
         self.set_models(opened.models);
         self.ensure_pending_modals();
@@ -543,24 +558,32 @@ impl AppState {
         self.session_id = snapshot.session_id.clone();
         self.hydrate_ui_descriptor_maps(snapshot);
         let renderers = self.transcript.tool_renderers().clone();
+        let item_renderers = self.transcript.item_renderers().clone();
         self.transcript = crate::transcript::Transcript::from_snapshot_with_render_descriptors(
             snapshot,
             self.ui_render_descriptors.clone(),
         )
-        .with_tool_renderers(renderers);
+        .with_tool_renderers(renderers)
+        .with_item_renderers(item_renderers);
         self.side_panel = None;
         self.info = snapshot.info.clone();
         self.usage = snapshot.usage.clone();
         self.context = snapshot.info.context.clone();
         self.set_extension_states(&snapshot.extension_states);
-        self.cursor = Some(SessionCursor::from_snapshot(snapshot));
+        match self.cursor.as_mut() {
+            Some(cursor) if cursor.session_id == snapshot.session_id => {
+                cursor.adopt_snapshot(snapshot);
+            }
+            _ => self.cursor = Some(SessionCursor::from_snapshot(snapshot)),
+        }
         self.history_cursor = snapshot.history_cursor.clone();
         self.history_loading = false;
         self.search.reset();
         self.search_resume = None;
         self.clear_selection();
         self.pending = PendingInteractions::from_snapshot(snapshot);
-        self.fork_choices = fork_choices_from_snapshot(snapshot);
+        let item_renderers = self.transcript.item_renderers().clone();
+        self.fork_choices = fork_choices_from_snapshot(snapshot, &item_renderers);
         self.running = snapshot.status == SessionStatus::Running;
         self.active_turn = snapshot.active_turn.clone();
         self.activity = if self.running {
@@ -644,6 +667,5 @@ fn extensions_report(list: &ExtensionListResult) -> String {
             lines.push(format!("  error: {error}"));
         }
     }
-    lines.push("Install, update, or remove packages with `loom ext`.".to_string());
     lines.join("\n")
 }

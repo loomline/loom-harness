@@ -127,7 +127,7 @@ fn match_in_collapsed_tool_output_highlights_the_visible_cell() {
         entry("u1", user_message("run a command")),
         entry(
             "a1",
-            loom_core::Message::assistant(vec![loom_core::ContentBlock::tool_call(
+            loom_app_client::Message::assistant(vec![loom_app_client::ContentBlock::tool_call(
                 "c1",
                 "bash",
                 json!({"command": "echo secret"}),
@@ -135,12 +135,16 @@ fn match_in_collapsed_tool_output_highlights_the_visible_cell() {
         ),
         entry(
             "t1",
-            loom_core::Message::tool_results(vec![loom_core::ContentBlock::tool_result(
-                "c1",
-                Some("bash".to_string()),
-                vec![loom_core::ContentBlock::text("collapsed hidden output")],
-                false,
-            )]),
+            loom_app_client::Message::tool_results(vec![
+                loom_app_client::ContentBlock::tool_result(
+                    "c1",
+                    Some("bash".to_string()),
+                    vec![loom_app_client::ContentBlock::text(
+                        "collapsed hidden output",
+                    )],
+                    false,
+                ),
+            ]),
         ),
     ]);
     let mut state = state_with(&snap);

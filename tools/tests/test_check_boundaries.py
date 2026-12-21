@@ -227,6 +227,52 @@ class DependencyEdgeTests(unittest.TestCase):
             self.fx.errors(),
         )
 
+    def test_loom_tui_allows_protocol_client_and_ui_support_dependencies(self):
+        self.fx.write_crate(
+            "loom-tui",
+            normal=(
+                'loom-app-client = { path = "../loom-app-client" }\n'
+                'loom-protocol = { path = "../loom-protocol" }\n'
+                'ratatui = "0.30"\n'
+                'serde_json = "1"\n'
+                'tokio = { version = "1", features = ["rt"] }'
+            ),
+            dev='insta = "1"\nvt100 = "0.15"',
+            target='libc = "0.2"',
+        )
+        self.assertEqual(self.fx.errors(), [])
+
+    def test_loom_tui_rejects_loom_core_dependency(self):
+        self.fx.write_crate(
+            "loom-tui",
+            normal='loom-core = { path = "../loom-core" }',
+        )
+        errors = self.fx.errors()
+        self.assertTrue(
+            any("loom-tui dependency 'loom-core'" in e for e in errors),
+            errors,
+        )
+
+    def test_loom_tui_rejects_unlisted_harness_dependency(self):
+        self.fx.write_crate(
+            "loom-tui",
+            normal='loom-script = { path = "../loom-script" }',
+        )
+        self.assertTrue(
+            any("TUI allowlist" in e for e in self.fx.errors()),
+            self.fx.errors(),
+        )
+
+    def test_loom_tui_build_dependency_rejected(self):
+        self.fx.write_crate(
+            "loom-tui",
+            build='serde = "1"',
+        )
+        self.assertTrue(
+            any("TUI allowlist" in e for e in self.fx.errors()),
+            self.fx.errors(),
+        )
+
 
 class SourceScanTests(unittest.TestCase):
     def setUp(self):

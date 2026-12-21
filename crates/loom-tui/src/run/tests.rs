@@ -125,6 +125,7 @@ fn run_options_defaults_and_builders() {
         condition: NotificationCondition::Always,
         method: NotificationMethodSetting::Osc777,
         passthrough: NotificationPassthrough::Off,
+        title_prefix: None,
     };
     let mut keymap = KeyMap::default_keymap();
     keymap
@@ -139,7 +140,7 @@ fn run_options_defaults_and_builders() {
         .with_theme_mode(ThemeMode::Light)
         .with_model_override("claude-opus")
         .with_terminal_mode(TerminalMode::Inline)
-        .with_notifications(notifications)
+        .with_notifications(notifications.clone())
         .with_keymap(keymap.clone())
         .with_vim(vim.clone())
         .with_mouse(mouse);

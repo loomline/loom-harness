@@ -2,18 +2,15 @@
 
 use std::collections::BTreeSet;
 
+use loom_app_client::InteractionKind;
 use loom_app_client::{
     ModelSummary, PendingInteraction, SessionListEntry, SessionTreeResult, UiDocument,
 };
-use loom_core::InteractionKind;
 
 use crate::editor::Composer;
 
 use super::effects::{ForkChoice, SessionTarget};
 use super::extension_ui::ExtensionUiControlState;
-
-/// Thinking levels offered by the thinking picker.
-pub const THINKING_LEVELS: [&str; 4] = ["off", "low", "medium", "high"];
 
 /// Rows moved by PageUp and PageDown inside scrollable modals.
 pub const MODAL_SCROLL_PAGE: usize = 10;
@@ -148,12 +145,14 @@ pub enum Modal {
     ThinkingPicker {
         /// Current thinking level, marked in the list.
         current: Option<String>,
-        /// Index into [`THINKING_LEVELS`].
+        /// Index into `options`.
         selected: usize,
+        /// Host-supplied thinking level options.
+        options: Vec<String>,
     },
     /// Permission-mode selector.
     PermissionModePicker {
-        /// Selectable modes; built from `PermissionMode::BUILTIN_MODES`.
+        /// Selectable permission mode names.
         modes: Vec<String>,
         /// Current mode, marked in the list.
         current: Option<String>,
@@ -185,7 +184,7 @@ pub enum Modal {
         /// Top line offset.
         scroll: usize,
     },
-    /// Scrollable information dialog used for help and `/cost`.
+    /// Scrollable information dialog used for help and usage reports.
     Info {
         /// Dialog title.
         title: String,

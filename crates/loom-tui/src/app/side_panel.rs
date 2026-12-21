@@ -1,4 +1,4 @@
-//! Per-tab read-only subagent side panel state and transitions.
+//! Per-tab read-only child-session side panel state and transitions.
 
 use loom_app_client::{ClientError, SessionEventParams, SessionHistoryResult};
 
@@ -65,19 +65,37 @@ impl SubagentSidePanel {
 }
 
 impl AppState {
-    /// Toggle the read-only subagent side panel for this tab.
+    /// Resolve the side panel target session from generic `SessionInfo.metadata`
+    /// (`side_panel.session_id`) or the latest transcript session reference.
+    pub fn side_panel_target(&self) -> Option<String> {
+        if let Some(metadata) = self.info.metadata.get("side_panel") {
+            let from_object = metadata
+                .get("session_id")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| metadata.as_str())
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            if let Some(id) = from_object {
+                return Some(id.to_string());
+            }
+        }
+        self.transcript.latest_child_session_id()
+    }
+
+    /// Toggle the read-only child-session side panel for this tab.
     ///
-    /// Closing never touches the parent subscription. Opening targets the most
-    /// recent child session referenced by the transcript and requests its
-    /// history; with no child reference it leaves a notice and stays closed.
+    /// Closing never touches the parent subscription. Opening targets the
+    /// metadata-declared or most recent child session referenced by the
+    /// transcript and requests its history; with no reference it leaves a
+    /// notice and stays closed.
     pub fn toggle_subagent_panel(&mut self) -> Vec<Effect> {
         if self.side_panel.is_some() {
             self.side_panel = None;
             return Vec::new();
         }
-        let Some(session_id) = self.transcript.latest_subagent_session_id() else {
+        let Some(session_id) = self.side_panel_target() else {
             self.transcript
-                .push_notice("no subagent session in this transcript", NoticeLevel::Dim);
+                .push_notice("no related session in this transcript", NoticeLevel::Dim);
             return Vec::new();
         };
         let mut panel = SubagentSidePanel::loading(session_id.clone());
@@ -149,7 +167,7 @@ impl AppState {
             Ok(_) => {
                 panel.buffered_events.clear();
                 panel.status =
-                    SidePanelStatus::Error("subagent history session mismatch".to_string());
+                    SidePanelStatus::Error("session history session mismatch".to_string());
             }
             Err(error) => {
                 panel.buffered_events.clear();

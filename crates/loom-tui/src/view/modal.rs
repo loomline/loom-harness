@@ -177,9 +177,11 @@ fn build_modal(modal: &Modal, width: usize, body_cap: usize, theme: &Theme) -> M
             filter,
             current,
         } => pickers::model_picker_view(models, *selected, filter, current.as_deref(), picker_area),
-        Modal::ThinkingPicker { current, selected } => {
-            pickers::thinking_picker_view(current.as_deref(), *selected, picker_area)
-        }
+        Modal::ThinkingPicker {
+            current,
+            selected,
+            options,
+        } => pickers::thinking_picker_view(options, current.as_deref(), *selected, picker_area),
         Modal::PermissionModePicker {
             modes,
             current,

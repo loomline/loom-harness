@@ -1,11 +1,11 @@
-//! Terminal frontend engine for the loom coding agent.
+//! Generic terminal frontend engine for loom app-server clients.
 //!
-//! `loom-tui` provides the terminal-facing foundation for the coding-agent UI:
-//! terminal lifecycle and synchronized drawing, input conversion and the
-//! default keymap, display-width-aware truncation and wrapping, theme
-//! resolution with dark/light palettes, and deterministic frame coalescing.
-//! It talks to the app server through `loom-app-client` and never embeds the
-//! coding agent or app-server host.
+//! `loom-tui` provides terminal lifecycle and synchronized drawing, input
+//! conversion and the default keymap, display-width-aware truncation and
+//! wrapping, theme resolution with dark/light palettes, and deterministic
+//! frame coalescing. It renders server-provided descriptors and commands, talks
+//! to the app server through `loom-app-client`, and embeds no application
+//! domain or app-server host.
 
 // TuiError wraps ClientError by value; that enum shape is the public contract.
 #![allow(clippy::result_large_err)]
@@ -41,9 +41,9 @@ pub use action::Action;
 pub use app::{
     Activity, AppState, ApprovalChoice, AttachmentChip, CloseTabChoice, Effect,
     ExtensionUiControlState, ForkChoice, Modal, ModalStack, OpenedSession, PickerMode, RpcOutcome,
-    SUBAGENT_HISTORY_LIMIT, SessionTarget, SidePanelStatus, SubagentSidePanel, THINKING_LEVELS,
-    TabBarState, TabSummary, controls_from_document, extension_ui_prompt, extension_ui_values,
-    filter_models, filter_sessions,
+    SUBAGENT_HISTORY_LIMIT, SessionTarget, SidePanelStatus, SubagentSidePanel, TabBarState,
+    TabSummary, controls_from_document, extension_ui_prompt, extension_ui_values, filter_models,
+    filter_sessions,
 };
 pub use diff::{render_file_diff, render_unified_diff};
 pub use editor::{
@@ -101,7 +101,8 @@ pub use tool::{
     render_tool_call, render_tool_output, render_tool_with,
 };
 pub use transcript::{
-    AssistantPart, Cell, CellId, CellKind, NoticeLevel, RenderOptions, Transcript, TranscriptRow,
+    AssistantPart, Cell, CellId, CellKind, NoticeLevel, RenderOptions, Transcript, TranscriptItem,
+    TranscriptItemRenderer, TranscriptItemRendererRegistry, TranscriptRow,
 };
 pub use view::{
     OverlayKind, Scene, SceneOverlay, SceneRegion, SidePanelScene, TranscriptScene, compose,

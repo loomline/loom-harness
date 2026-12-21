@@ -23,7 +23,8 @@ use super::session::{get_registered, load_or_get};
 use super::{parse_params, parse_params_or_default, to_value};
 use crate::error::{is_session_not_found, map_loom_error, map_session_error, map_store_error};
 use crate::runtime::{
-    SessionRuntime, apply_context_info, latest_session_model, latest_session_name,
+    SessionRuntime, apply_context_info, emit_ui_descriptor_updates_locked, latest_session_model,
+    latest_session_name,
 };
 use crate::server::ConnectionState;
 
@@ -45,6 +46,25 @@ pub(super) async fn ensure_idle(
         return Err(RpcError::invalid_state(message));
     }
     Ok(())
+}
+
+async fn emit_control_ui_updates(
+    runtime: &Arc<SessionRuntime>,
+    update: Option<(
+        Vec<loom_protocol::ui_descriptors::UiDescriptor>,
+        Vec<loom_protocol::ui_descriptors::UiRenderDescriptor>,
+    )>,
+) {
+    if let Some(update) = update {
+        let mut state = runtime.shared.state.lock().await;
+        emit_ui_descriptor_updates_locked(
+            &runtime.shared,
+            &mut state,
+            runtime.extension_ui.as_ref(),
+            Some(update),
+        )
+        .await;
+    }
 }
 
 /// Store resolution for catalog-wide operations: the configured store wins,
@@ -134,7 +154,7 @@ pub(super) async fn session_list(
             message_count: summary.message_count,
             updated_at: summary.updated_at,
             model: latest_session_model(&session),
-            parent_session_id: None,
+            relationship: None,
         };
         if let Some(decorator) = &state.config.session_list_decorator {
             decorator(&session, &mut entry);
@@ -172,7 +192,9 @@ pub(super) async fn session_set_model(
     let backend_model = backend.model();
     let context_window = backend.context_window();
     let context_usage = backend.context_usage();
+    let ui_updates = backend.take_ui_descriptor_updates();
     drop(backend);
+    emit_control_ui_updates(&runtime, ui_updates).await;
     let effective_model = backend_info
         .model
         .clone()
@@ -231,7 +253,9 @@ pub(super) async fn session_set_permission_mode(
         .session_info()
         .permission_mode
         .unwrap_or_else(|| params.mode.clone());
+    let ui_updates = backend.take_ui_descriptor_updates();
     drop(backend);
+    emit_control_ui_updates(&runtime, ui_updates).await;
     {
         let mut runtime_state = runtime.shared.state.lock().await;
         let mut info = runtime_state.info.clone();
@@ -276,7 +300,9 @@ pub(super) async fn session_set_thinking(
         .session_info()
         .thinking_level
         .unwrap_or_else(|| level.clone());
+    let ui_updates = backend.take_ui_descriptor_updates();
     drop(backend);
+    emit_control_ui_updates(&runtime, ui_updates).await;
     {
         let mut runtime_state = runtime.shared.state.lock().await;
         let mut info = runtime_state.info.clone();
@@ -297,7 +323,12 @@ async fn refresh_state_after_leaf_change(
     mut info: loom_protocol::SessionInfo,
     context_window: Option<u64>,
     context_usage: Option<loom_protocol::ContextUsage>,
+    ui_updates: Option<(
+        Vec<loom_protocol::ui_descriptors::UiDescriptor>,
+        Vec<loom_protocol::ui_descriptors::UiRenderDescriptor>,
+    )>,
 ) -> Result<Session, RpcError> {
+    emit_control_ui_updates(runtime, ui_updates).await;
     apply_context_info(&mut info, context_window, context_usage);
     let session = runtime
         .shared
@@ -447,9 +478,11 @@ pub(super) async fn session_switch_leaf(
     let info = backend.session_info();
     let context_window = backend.context_window();
     let context_usage = backend.context_usage();
+    let ui_updates = backend.take_ui_descriptor_updates();
     drop(backend);
     let session =
-        refresh_state_after_leaf_change(&runtime, info, context_window, context_usage).await?;
+        refresh_state_after_leaf_change(&runtime, info, context_window, context_usage, ui_updates)
+            .await?;
     to_value(SessionSwitchLeafResult {
         session_id: runtime.shared.session_id.clone(),
         leaf: session.leaf,
@@ -473,9 +506,11 @@ pub(super) async fn session_fork(
     let info = backend.session_info();
     let context_window = backend.context_window();
     let context_usage = backend.context_usage();
+    let ui_updates = backend.take_ui_descriptor_updates();
     drop(backend);
     let session =
-        refresh_state_after_leaf_change(&runtime, info, context_window, context_usage).await?;
+        refresh_state_after_leaf_change(&runtime, info, context_window, context_usage, ui_updates)
+            .await?;
     to_value(SessionForkResult {
         session_id: runtime.shared.session_id.clone(),
         leaf: session.leaf,
@@ -495,7 +530,9 @@ pub(super) async fn session_plan(
         .plan(params.active)
         .await
         .map_err(map_backend_error)?;
+    let ui_updates = backend.take_ui_descriptor_updates();
     drop(backend);
+    emit_control_ui_updates(&runtime, ui_updates).await;
     {
         let mut runtime_state = runtime.shared.state.lock().await;
         let mut info = runtime_state.info.clone();

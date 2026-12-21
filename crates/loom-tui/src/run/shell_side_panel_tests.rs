@@ -1,10 +1,10 @@
 use std::collections::VecDeque;
 
+use loom_app_client::Message;
 use loom_app_client::{
     AppClient, ClientConfig, ClientEvent, EventStream, SessionEvent, SessionEventParams,
     SessionHistoryResult, SessionInfo, SessionStatus, Snapshot, SnapshotMessage, connect_stream,
 };
-use loom_core::Message;
 use tokio::io::DuplexStream;
 
 use crate::app::AppState;
@@ -185,7 +185,7 @@ async fn unmatched_child_event_routes_to_matching_panel_without_touching_parent(
             "child-1",
             2,
             SessionEvent::AgentEnd {
-                reason: loom_core::AgentEndReason::Completed,
+                reason: loom_app_client::AgentEndReason::Completed,
             },
         )),
     );

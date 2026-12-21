@@ -92,10 +92,33 @@ PROTOCOL_ALLOWED_DEPS = frozenset(
 )
 PROTOCOL_ALLOWED_DEV_DEPS = frozenset({"tokio"})
 
-# TODO(workstream C): add a loom-tui dependency allowlist once the crate drops
-# loom-core and other non-protocol dependencies. loom-tui currently depends on
-# loom-core across most modules, so enforcing `only loom-protocol and
-# loom-app-client` would fail until that extraction lands.
+# loom-tui is a generic terminal frontend over the app-server protocol: it may
+# depend only on loom-protocol, loom-app-client, and generic terminal/UI support
+# crates. loom-core is intentionally not in the allowlist (protocol re-exports
+# the contract types it needs).
+TUI_ALLOWED_DEPS = frozenset(
+    {
+        "loom-app-client",
+        "loom-protocol",
+        "crossterm",
+        "diffy",
+        "futures",
+        "libc",
+        "pulldown-cmark",
+        "ratatui",
+        "serde",
+        "serde_json",
+        "syntect",
+        "thiserror",
+        "tokio",
+        "tracing",
+        "unicode-segmentation",
+        "unicode-width",
+    }
+)
+TUI_ALLOWED_DEV_DEPS = frozenset(
+    {"insta", "portable-pty", "tempfile", "tokio", "vt100"}
+)
 
 SECTION_RE = re.compile(r"^\[\[?(?P<inner>[^\]]+)\]\]?$")
 DEP_LINE_RE = re.compile(
@@ -133,29 +156,8 @@ class AllowlistEntry:
     reason: str
 
 
-# Known in-progress violations owned by Workstream C (TUI genericity). They are
-# allowlisted only so concurrent work and the boundary gate can land together;
-# remove each entry when the coding-agent strings leave the harness crate.
-SOURCE_ALLOWLIST = (
-    AllowlistEntry(
-        path="crates/loom-tui/src/app/update.rs",
-        rule="coding-agent-command",
-        substring="loom ext",
-        reason=(
-            "Workstream C pending: extension command text moves to server "
-            "command descriptors and leaves loom-tui"
-        ),
-    ),
-    AllowlistEntry(
-        path="crates/loom-tui/src/notify.rs",
-        rule="coding-agent-notification",
-        substring="loom: ",
-        reason=(
-            "Workstream C pending: notification title branding moves to host "
-            "configuration and leaves loom-tui"
-        ),
-    ),
-)
+# Intentionally empty: no harness crate has a known source-scan exception.
+SOURCE_ALLOWLIST: tuple[AllowlistEntry, ...] = ()
 
 
 def _dependency_kind(table: str) -> str | None:
@@ -282,6 +284,19 @@ def _dependency_errors(root: Path, manifest_path: Path) -> list[str]:
                 errors.append(
                     f"{location}: loom-protocol dependency '{dep.name}' "
                     f"({dep.kind}) is not in the protocol allowlist"
+                )
+        if name == "loom-tui":
+            allowed = (
+                TUI_ALLOWED_DEPS
+                if dep.kind == "normal"
+                else TUI_ALLOWED_DEV_DEPS
+                if dep.kind == "dev"
+                else frozenset()
+            )
+            if dep.name not in allowed:
+                errors.append(
+                    f"{location}: loom-tui dependency '{dep.name}' "
+                    f"({dep.kind}) is not in the TUI allowlist"
                 )
     return errors
 

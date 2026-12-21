@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 use tokio::io::{BufReader, DuplexStream, ReadHalf, WriteHalf};
 use tokio::time::timeout;
 
-use super::effects::execute_effect;
-use crate::app::{Effect, RpcOutcome, SUBAGENT_HISTORY_LIMIT};
+use super::effects::{execute_effect, open_session};
+use crate::app::{Effect, RpcOutcome, SUBAGENT_HISTORY_LIMIT, SessionTarget};
 
 struct Peer {
     reader: BufReader<ReadHalf<DuplexStream>>,
@@ -96,4 +96,131 @@ async fn load_subagent_history_effect_reads_child_session_with_bounded_limit() {
         }
         other => panic!("unexpected outcome: {other:?}"),
     }
+}
+
+fn snapshot_json(session_id: &str) -> Value {
+    json!({
+        "session_id": session_id,
+        "log_epoch": 1,
+        "seq": 0,
+        "status": "idle",
+        "info": {},
+        "messages": []
+    })
+}
+
+#[tokio::test]
+async fn open_session_skips_optional_lists_when_methods_not_advertised() {
+    let (client, _events, mut peer) = connect_pair().await;
+    let init_task = tokio::spawn({
+        let client = client.clone();
+        async move { client.initialize().await.expect("initialize") }
+    });
+    let initialize = peer.read_line().await.expect("initialize request");
+    assert_eq!(initialize["method"], "initialize");
+    peer.send(&json!({
+        "jsonrpc": "2.0",
+        "id": initialize["id"],
+        "result": {
+            "server_info": {"name": "test", "version": "0.1.0"},
+            "protocol_version": 1,
+            "capabilities": {"methods": []}
+        }
+    }))
+    .await;
+    timeout(Duration::from_secs(5), init_task)
+        .await
+        .expect("initialize timeout")
+        .expect("join");
+
+    let task = tokio::spawn({
+        let client = client.clone();
+        async move { open_session(&client, &SessionTarget::Resume("s1".to_string())).await }
+    });
+    let subscribe = peer.read_line().await.expect("session/subscribe request");
+    assert_eq!(subscribe["method"], "session/subscribe");
+    peer.send(&json!({
+        "jsonrpc": "2.0",
+        "id": subscribe["id"],
+        "result": {"snapshot": snapshot_json("s1"), "replayed": false}
+    }))
+    .await;
+    let opened = timeout(Duration::from_secs(5), task)
+        .await
+        .expect("open timeout")
+        .expect("join")
+        .expect("opened");
+    assert_eq!(opened.session_id, "s1");
+    assert!(opened.commands.is_empty());
+    assert!(opened.models.is_empty());
+    assert!(opened.capabilities.methods.is_empty());
+    assert!(
+        timeout(Duration::from_millis(100), peer.read_line())
+            .await
+            .is_err(),
+        "no command/list or model/list request is sent when not advertised"
+    );
+}
+
+#[tokio::test]
+async fn open_session_tolerates_failed_advertised_command_and_model_lists() {
+    let (client, _events, mut peer) = connect_pair().await;
+    let init_task = tokio::spawn({
+        let client = client.clone();
+        async move { client.initialize().await.expect("initialize") }
+    });
+    let initialize = peer.read_line().await.expect("initialize request");
+    peer.send(&json!({
+        "jsonrpc": "2.0",
+        "id": initialize["id"],
+        "result": {
+            "server_info": {"name": "test", "version": "0.1.0"},
+            "protocol_version": 1,
+            "capabilities": {"methods": ["command/list", "model/list"]}
+        }
+    }))
+    .await;
+    timeout(Duration::from_secs(5), init_task)
+        .await
+        .expect("initialize timeout")
+        .expect("join");
+
+    let task = tokio::spawn({
+        let client = client.clone();
+        async move { open_session(&client, &SessionTarget::Resume("s1".to_string())).await }
+    });
+    let subscribe = peer.read_line().await.expect("session/subscribe request");
+    peer.send(&json!({
+        "jsonrpc": "2.0",
+        "id": subscribe["id"],
+        "result": {"snapshot": snapshot_json("s1"), "replayed": false}
+    }))
+    .await;
+    let commands = peer.read_line().await.expect("command/list request");
+    assert_eq!(commands["method"], "command/list");
+    peer.send(&json!({
+        "jsonrpc": "2.0",
+        "id": commands["id"],
+        "error": {"code": -32601, "message": "method not found"}
+    }))
+    .await;
+    let models = peer.read_line().await.expect("model/list request");
+    assert_eq!(models["method"], "model/list");
+    peer.send(&json!({
+        "jsonrpc": "2.0",
+        "id": models["id"],
+        "result": {"models": []}
+    }))
+    .await;
+    let opened = timeout(Duration::from_secs(5), task)
+        .await
+        .expect("open timeout")
+        .expect("join")
+        .expect("opened");
+    assert!(opened.commands.is_empty());
+    assert!(opened.models.is_empty());
+    assert_eq!(
+        opened.capabilities.methods,
+        vec!["command/list".to_string(), "model/list".to_string()]
+    );
 }

@@ -2,8 +2,8 @@ mod app_support;
 
 use app_support::*;
 use crossterm::event::{KeyCode, KeyModifiers};
+use loom_app_client::ContentBlock;
 use loom_app_client::{SessionHistoryResult, SessionLoadResult, Snapshot, SnapshotMessage};
-use loom_core::ContentBlock;
 use loom_tui::app::modal_for_interaction;
 use loom_tui::input::{MouseAction, MouseButton, MouseInput};
 use loom_tui::{
@@ -457,12 +457,16 @@ fn snapshot_replacement_and_session_switch_clear_selection() {
         snapshot: Box::new(snapshot),
         commands: Vec::new(),
         models: Vec::new(),
+        capabilities: test_capabilities(),
     })));
     assert!(state.selection.is_empty());
     assert!(!state.select_mode.is_active());
 }
 
-fn panel_history(session_id: &str, messages: Vec<loom_core::Message>) -> SessionHistoryResult {
+fn panel_history(
+    session_id: &str,
+    messages: Vec<loom_app_client::Message>,
+) -> SessionHistoryResult {
     SessionHistoryResult {
         session_id: session_id.to_string(),
         leaf: None,
@@ -489,7 +493,7 @@ fn state_with_ready_panel() -> AppState {
         .collect();
     messages.push(entry(
         "delegate-call",
-        loom_core::Message::assistant(vec![ContentBlock::tool_call(
+        loom_app_client::Message::assistant(vec![ContentBlock::tool_call(
             "d1",
             "delegating",
             serde_json::json!({"goal": "inspect"}),
@@ -497,7 +501,7 @@ fn state_with_ready_panel() -> AppState {
     ));
     messages.push(entry(
         "delegate-result",
-        loom_core::Message::tool_results(vec![ContentBlock::tool_result(
+        loom_app_client::Message::tool_results(vec![ContentBlock::tool_result(
             "d1",
             Some("delegating".to_string()),
             vec![ContentBlock::text("subagent session: child-1")],

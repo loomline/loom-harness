@@ -6,7 +6,7 @@
 //! rebuilt, and tool calls that match an existing result across the page
 //! boundary are merged instead of duplicated.
 
-use loom_core::Message;
+use loom_app_client::Message;
 use loom_protocol::SnapshotMessage;
 
 use super::{Cell, CellId, CellKind, ScrollTarget, Transcript};

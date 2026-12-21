@@ -15,11 +15,13 @@
 //! provenance to distinguish the layers.
 //!
 //! Documented limitations:
-//! - Local terminal UI slash commands (`/model`, `/new`, `/tree`, `/keymap`,
-//!   ...) and TUI rendering/theme palettes are compiled into the frontend and
-//!   are not replaceable or disableable through this policy. Server-provided
-//!   coding commands (`mcp`, `init`, `mode`, `plan`, `ext`) are covered by the
-//!   command entries here; extension/package commands add new commands.
+//! - Terminal-only UI controls (`/display`, `/keymap`, `/vim`, `/help`,
+//!   `/quit`) and TUI rendering/theme palettes are compiled into the frontend
+//!   and are not replaceable or disableable through this policy. Server-provided
+//!   coding commands (`mcp`, `init`, `mode`, `plan`, `ext`, and the generic
+//!   UI-action shortcuts such as `model`, `sessions`, `tree`, `thinking`) are
+//!   covered by the command entries here; extension/package commands add new
+//!   commands.
 //! - Provider entries cover the built-in provider names (`anthropic`, `openai`,
 //!   `openai-responses`). Custom `[providers.<name>]` entries are config data,
 //!   not built-ins, and cannot be disabled here.
@@ -232,6 +234,76 @@ pub const BUILTIN_POLICY: &[BuiltinPolicyEntry] = &[
         true,
         true,
         "builtin extension package command",
+    ),
+    entry(
+        BuiltinKind::Command,
+        "model",
+        true,
+        true,
+        "builtin UI action: pick or apply a model",
+    ),
+    entry(
+        BuiltinKind::Command,
+        "new",
+        true,
+        true,
+        "builtin UI action: start a new session",
+    ),
+    entry(
+        BuiltinKind::Command,
+        "sessions",
+        true,
+        true,
+        "builtin UI action: pick a session",
+    ),
+    entry(
+        BuiltinKind::Command,
+        "rename",
+        true,
+        true,
+        "builtin UI action: rename the session",
+    ),
+    entry(
+        BuiltinKind::Command,
+        "fork",
+        true,
+        true,
+        "builtin UI action: fork the session",
+    ),
+    entry(
+        BuiltinKind::Command,
+        "tree",
+        true,
+        true,
+        "builtin UI action: browse the session tree",
+    ),
+    entry(
+        BuiltinKind::Command,
+        "compact",
+        true,
+        true,
+        "builtin UI action: compact the session",
+    ),
+    entry(
+        BuiltinKind::Command,
+        "thinking",
+        true,
+        true,
+        "builtin UI action: pick a thinking level",
+    ),
+    entry(
+        BuiltinKind::Command,
+        "cost",
+        true,
+        true,
+        "builtin UI action: show a usage summary",
+    ),
+    entry(
+        BuiltinKind::Command,
+        "attach",
+        true,
+        true,
+        "builtin UI action: attach a file path",
     ),
     entry(
         BuiltinKind::Provider,

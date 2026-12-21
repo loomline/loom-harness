@@ -11,7 +11,7 @@ use loom_app_client::{
     SessionEventParams, SessionInfo, SessionStatus, SessionSubscribeResult, Snapshot,
     SnapshotMessage, StreamingBehavior, connect_stream, error_codes,
 };
-use loom_core::{Message, Role};
+use loom_app_client::{Message, Role};
 use loom_protocol::{parse_frame_bytes, read_frame, write_frame};
 use serde_json::{Value, json};
 use tokio::io::{BufReader, DuplexStream, ReadHalf, WriteHalf};
@@ -420,7 +420,7 @@ async fn resubscribe_sends_cursor_from_tab_state() {
 }
 
 #[tokio::test]
-async fn replayed_resubscribe_keeps_transcript_and_applies_buffered_events() {
+async fn replayed_resubscribe_adopts_authoritative_snapshot_and_applies_buffered_events() {
     let (old_client, _old_events, _old_peer) = connect_pair().await;
     let (new_client, _new_events, _new_peer) = connect_pair().await;
     let (mock, _attempts) = MockReconnector::new(Vec::new());
@@ -511,11 +511,20 @@ async fn replayed_resubscribe_keeps_transcript_and_applies_buffered_events() {
     );
     assert_eq!(
         shell.tabs[0].state.transcript.cells().len(),
-        cell_count,
-        "replayed=true must not replace the existing transcript with the snapshot"
+        0,
+        "replayed=true must still adopt the authoritative snapshot transcript"
     );
     let text_after = transcript_text(&mut shell.tabs[0].state);
-    assert!(text_after.contains("hello"));
+    assert!(!text_after.contains("hello"));
+    assert_eq!(
+        shell.tabs[0]
+            .state
+            .cursor
+            .as_ref()
+            .map(|cursor| (cursor.log_epoch, cursor.seq)),
+        Some((1, 8)),
+        "snapshot cursor is authoritative regardless of replayed"
+    );
 }
 
 #[tokio::test]
@@ -860,11 +869,15 @@ async fn replayed_resubscribe_applies_interaction_pending_and_agent_end_policy()
         session_id: "s1".to_string(),
         generation: request.generation,
         result: Ok(SessionSubscribeResult {
-            snapshot: snapshot("s1", 1, 6, Vec::new()),
+            snapshot: snapshot("s1", 1, 5, Vec::new()),
             replayed: true,
         }),
     });
-    assert_eq!(shell.tabs[0].state.modals.len(), 1);
+    assert_eq!(
+        shell.tabs[0].state.modals.len(),
+        1,
+        "buffered live event beyond the authoritative snapshot applies"
+    );
     assert!(!applied.restart_reconnect);
 }
 

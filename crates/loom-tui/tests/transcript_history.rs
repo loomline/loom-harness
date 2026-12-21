@@ -1,6 +1,6 @@
 mod transcript_support;
 
-use loom_core::{Message, ToolResult};
+use loom_app_client::{Message, ToolResult};
 use loom_protocol::SnapshotMessage;
 use loom_tui::{AssistantPart, CellKind, ToolStatus, Transcript, TranscriptSearch};
 use ratatui::text::Line;

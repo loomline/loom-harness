@@ -93,10 +93,21 @@ pub struct ServerCapabilities {
     /// Unknown modes fail closed with invalid params.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub permission_modes: Vec<String>,
+    /// True when the server's session backends persist `approved_always`
+    /// tool approvals through an approval recorder.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub approval_recorder: bool,
 }
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+impl ServerCapabilities {
+    /// Whether the server advertised support for request `method`.
+    pub fn supports_method(&self, method: &str) -> bool {
+        self.methods.iter().any(|advertised| advertised == method)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -129,11 +140,17 @@ pub struct InitializeResult {
 pub struct SessionCreateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Optional workspace directory for the new session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionLoadParams {
     pub session_id: String,
+    /// Optional workspace directory the client expects the session to run in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

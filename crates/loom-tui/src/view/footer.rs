@@ -23,9 +23,10 @@ pub(crate) fn footer_line(state: &AppState, width: usize, theme: &Theme) -> Line
     Line::from(compose_footer(left, right, width))
 }
 
-/// Left-aligned footer segments: Vim mode, hint, session, model, mode, plan,
-/// thinking, extension statuses. The Vim segment is omitted when modal editing
-/// is disabled so footer output stays unchanged by default.
+/// Left-aligned footer segments: Vim mode, hint, session label, generic
+/// metadata, extension states, and host footer descriptors. Domain fields such
+/// as model, permission mode, plan, and thinking are host-provided footer
+/// descriptors rather than hardcoded frontend state.
 pub(crate) fn footer_left_spans(state: &AppState, theme: &Theme) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     if let Some(label) = state.vim.mode_label() {
@@ -47,22 +48,8 @@ pub(crate) fn footer_left_spans(state: &AppState, theme: &Theme) -> Vec<Span<'st
         }
     }
     push_segment(&mut spans, &session_label(state), theme.footer, theme);
-    if let Some(model) = trimmed_field(state.info.model.as_deref()) {
-        push_segment(&mut spans, &model, theme.footer, theme);
-    }
-    if let Some(mode) = trimmed_field(state.info.permission_mode.as_deref()) {
-        push_segment(&mut spans, &mode, theme.footer, theme);
-    }
-    if state.info.plan.as_ref().is_some_and(|plan| plan.active) {
-        push_segment(&mut spans, "plan", theme.accent, theme);
-    }
-    if let Some(level) = trimmed_field(state.info.thinking_level.as_deref()) {
-        push_segment(
-            &mut spans,
-            &format!("thinking: {level}"),
-            theme.footer,
-            theme,
-        );
+    for text in footer_metadata(state) {
+        push_segment(&mut spans, &text, theme.footer, theme);
     }
     for extension_state in &state.extension_states {
         let Some(status) = extension_state.status.as_ref() else {
@@ -134,6 +121,28 @@ pub(crate) fn footer_right_spans(state: &AppState, theme: &Theme) -> Vec<Span<'s
         push_segment(&mut spans, "↓ new output", theme.warning, theme);
     }
     spans
+}
+
+/// Generic footer metadata supplied through `SessionInfo.metadata["footer"]`.
+///
+/// Accepts a string or an array of strings; control characters are sanitized
+/// and empty entries are skipped.
+fn footer_metadata(state: &AppState) -> Vec<String> {
+    let Some(value) = state.info.metadata.get("footer") else {
+        return Vec::new();
+    };
+    let items: Vec<&str> = match value {
+        serde_json::Value::String(text) => vec![text.as_str()],
+        serde_json::Value::Array(values) => values
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect(),
+        _ => Vec::new(),
+    };
+    items
+        .into_iter()
+        .filter_map(|text| trimmed_field(Some(text)))
+        .collect()
 }
 
 fn trimmed_field(value: Option<&str>) -> Option<String> {

@@ -40,6 +40,7 @@ use crate::term::{
 };
 use crate::theme::{ThemeMode, resolve_theme};
 use crate::tool::ToolRendererRegistry;
+use crate::transcript::TranscriptItemRendererRegistry;
 use crate::vim::VimSettings;
 
 pub use effects::mime_for_path;
@@ -78,6 +79,8 @@ pub struct RunOptions {
     pub mouse: MouseSettings,
     /// Host tool renderer registry applied to every tab.
     pub tool_renderers: ToolRendererRegistry,
+    /// Host transcript item renderer registry applied to every tab.
+    pub item_renderers: TranscriptItemRendererRegistry,
 }
 
 impl RunOptions {
@@ -95,6 +98,7 @@ impl RunOptions {
             vim: VimSettings::default(),
             mouse: MouseSettings::default(),
             tool_renderers: ToolRendererRegistry::new(),
+            item_renderers: TranscriptItemRendererRegistry::new(),
         }
     }
 
@@ -149,6 +153,12 @@ impl RunOptions {
     /// Set the host tool renderer registry.
     pub fn with_tool_renderers(mut self, renderers: ToolRendererRegistry) -> Self {
         self.tool_renderers = renderers;
+        self
+    }
+
+    /// Set the host transcript item renderer registry.
+    pub fn with_item_renderers(mut self, renderers: TranscriptItemRendererRegistry) -> Self {
+        self.item_renderers = renderers;
         self
     }
 }
@@ -254,6 +264,7 @@ pub(crate) fn apply_run_options(state: &mut AppState, options: &RunOptions) {
     state.set_vim_settings(options.vim.clone());
     state.set_mouse_settings(options.mouse);
     state.set_tool_renderers(options.tool_renderers.clone());
+    state.set_item_renderers(options.item_renderers.clone());
 }
 
 /// Whether an initial model override request should be sent.
@@ -352,7 +363,7 @@ pub async fn run_tui_shell(
             workspace.clone(),
             &options,
             resolved_mouse.settings,
-            options.notifications,
+            options.notifications.clone(),
             None,
         );
         if let Some(model) = model_override.as_deref()

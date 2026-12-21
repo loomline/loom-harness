@@ -11,8 +11,8 @@ use crate::input::KeyStroke;
 
 use super::effects::{Effect, SessionTarget};
 use super::modals::{
-    ApprovalChoice, CloseTabChoice, MODAL_SCROLL_PAGE, Modal, PickerMode, THINKING_LEVELS,
-    filter_models, filter_sessions, new_session_target,
+    ApprovalChoice, CloseTabChoice, MODAL_SCROLL_PAGE, Modal, PickerMode, filter_models,
+    filter_sessions, new_session_target,
 };
 
 /// Result of offering one key press to the topmost modal.
@@ -128,7 +128,9 @@ impl Modal {
                 filter,
                 ..
             } => model_picker_key(models, selected, filter, key, action, width),
-            Self::ThinkingPicker { selected, .. } => thinking_picker_key(selected, action),
+            Self::ThinkingPicker {
+                selected, options, ..
+            } => thinking_picker_key(options, selected, action),
             Self::PermissionModePicker {
                 modes, selected, ..
             } => permission_mode_key(modes, selected, action),
@@ -546,22 +548,25 @@ fn model_picker_key(
     }
 }
 
-fn thinking_picker_key(selected: &mut usize, action: Option<Action>) -> ModalKeyOutcome {
-    let len = THINKING_LEVELS.len();
+fn thinking_picker_key(
+    options: &[String],
+    selected: &mut usize,
+    action: Option<Action>,
+) -> ModalKeyOutcome {
     match action {
         Some(Action::ModalCancel) => ModalKeyOutcome::Close,
         Some(Action::ModalUp) => {
-            *selected = move_selection(*selected, -1, len);
+            *selected = move_selection(*selected, -1, options.len());
             ModalKeyOutcome::None
         }
         Some(Action::ModalDown) => {
-            *selected = move_selection(*selected, 1, len);
+            *selected = move_selection(*selected, 1, options.len());
             ModalKeyOutcome::None
         }
-        Some(Action::ModalConfirm) => {
-            let index = (*selected).min(len - 1);
-            ModalKeyOutcome::CloseWith(Effect::SetThinking(THINKING_LEVELS[index].to_string()))
-        }
+        Some(Action::ModalConfirm) => match options.get(*selected) {
+            Some(level) => ModalKeyOutcome::CloseWith(Effect::SetThinking(level.clone())),
+            None => ModalKeyOutcome::None,
+        },
         _ => ModalKeyOutcome::None,
     }
 }

@@ -1849,7 +1849,6 @@ dependencies = [
  "insta",
  "libc",
  "loom-app-client",
- "loom-core",
  "loom-protocol",
  "portable-pty",
  "pulldown-cmark",

@@ -3,8 +3,8 @@ mod transcript_support;
 
 use app_support::*;
 use crossterm::event::KeyCode;
+use loom_app_client::{ContentBlock, Message, Role};
 use loom_app_client::{FileSearchMatch, FileSearchResult};
-use loom_core::{ContentBlock, Message, Role};
 use loom_tui::app::modal_for_interaction;
 use loom_tui::{
     Activity, AppState, AttachmentChip, FILE_SEARCH_DEBOUNCE_TICKS, OverlayKind, RpcOutcome, Scene,
@@ -435,7 +435,7 @@ fn scene_rows_expose_finalized_prefix_and_live_boundary() {
     assert!(state.transcript.apply_event(&transcript_support::tool_end(
         "c1",
         "bash",
-        loom_core::ToolResult::text("done"),
+        loom_app_client::ToolResult::text("done"),
         false,
         None,
         None,

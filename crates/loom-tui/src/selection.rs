@@ -566,8 +566,8 @@ mod tests {
         assert!(bounded.chars().all(|ch| ch == 'é'));
     }
     fn transcript_from(messages: &[&str], width: usize) -> Transcript {
+        use loom_app_client::Message;
         use loom_app_client::{SessionInfo, SessionStatus, Snapshot, SnapshotMessage};
-        use loom_core::Message;
 
         let snapshot = Snapshot {
             session_id: "session-1".to_string(),

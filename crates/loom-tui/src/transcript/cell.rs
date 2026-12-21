@@ -102,17 +102,19 @@ pub enum CellKind {
         /// Markdown cache for the summary body.
         markdown: MarkdownCache,
     },
-    /// Subagent completion or failure notification rendered as a dim header
-    /// with metadata and body instead of a user prompt bubble.
-    SubagentNotification {
-        /// Notification kind from the framing header, such as `completed`.
-        kind: String,
-        /// Child session id from the `child:` line, when present.
-        child_session_id: Option<String>,
-        /// Subagent definition name from `definition:`, when present.
-        definition: Option<String>,
-        /// Notification body text after the framing lines.
+    /// Host-classified custom transcript item rendered with a header,
+    /// optional metadata lines, and a body instead of a user prompt bubble.
+    CustomItem {
+        /// Host-defined custom item type identifier.
+        custom_type: String,
+        /// Header line rendered dim above the item.
+        header: String,
+        /// Optional metadata lines rendered dim under the header.
+        meta: Vec<String>,
+        /// Item body text.
         text: String,
+        /// Optional related child session id for the side panel.
+        child_session_id: Option<String>,
     },
     /// Lifecycle or warning notice line.
     Notice {

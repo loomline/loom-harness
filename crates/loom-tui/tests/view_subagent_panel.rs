@@ -2,8 +2,8 @@ mod app_support;
 
 use app_support::*;
 use crossterm::event::{KeyCode, KeyModifiers};
+use loom_app_client::{ContentBlock, Message};
 use loom_app_client::{SessionHistoryResult, SnapshotMessage};
-use loom_core::{ContentBlock, Message};
 use loom_tui::{AppState, Effect, RpcOutcome, Scene, TermInput, Theme, compose, render_frame};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -157,7 +157,7 @@ fn wide_frame_splits_transcript_and_renders_child_panel_header_and_rows() {
     );
 
     let header = line_text(&panel.header.lines[0]);
-    assert!(header.contains("subagent child-panel"), "{header}");
+    assert!(header.contains("session child-panel"), "{header}");
     assert!(header.contains("esc close"), "{header}");
     let body = panel_lines(&scene);
     assert!(body.contains("child question marker"), "{body}");
@@ -165,7 +165,7 @@ fn wide_frame_splits_transcript_and_renders_child_panel_header_and_rows() {
 
     let rendered = frame_text(&mut state, 100, 24);
     assert!(rendered.contains("parent prompt marker"), "{rendered}");
-    assert!(rendered.contains("subagent child-panel"), "{rendered}");
+    assert!(rendered.contains("session child-panel"), "{rendered}");
     assert!(rendered.contains("esc close"), "{rendered}");
     assert!(rendered.contains("child output marker"), "{rendered}");
     assert!(rendered.contains('│'), "{rendered}");
@@ -191,7 +191,7 @@ fn side_panel_width_is_clamped_and_hidden_below_minimum_viewport_width() {
     assert_eq!(narrow.transcript.area.width, 79);
     assert!(state.side_panel.is_some());
     let rendered = frame_text(&mut state, 79, 20);
-    assert!(!rendered.contains("subagent child-panel"), "{rendered}");
+    assert!(!rendered.contains("session child-panel"), "{rendered}");
     assert!(!rendered.contains("child output marker"), "{rendered}");
     assert!(rendered.contains("parent prompt marker"), "{rendered}");
 
@@ -206,7 +206,7 @@ fn loading_and_error_panel_states_render_placeholders_beside_header() {
     press(&mut state, alt_o());
     let loading = compose_scene(&mut state, 100, 20);
     let panel = loading.side_panel.as_ref().expect("panel scene");
-    assert!(line_text(&panel.header.lines[0]).contains("subagent child-panel"));
+    assert!(line_text(&panel.header.lines[0]).contains("session child-panel"));
     assert!(panel_lines(&loading).contains("loading..."));
 
     state.apply_rpc(RpcOutcome::SubagentHistory {

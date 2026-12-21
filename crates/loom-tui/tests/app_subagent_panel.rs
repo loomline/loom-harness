@@ -3,10 +3,10 @@ mod transcript_support;
 
 use app_support::*;
 use crossterm::event::{KeyCode, KeyModifiers};
+use loom_app_client::{ContentBlock, Message, ToolResult};
 use loom_app_client::{
     SessionEvent, SessionEventParams, SessionHistoryResult, SessionStatus, SnapshotMessage,
 };
-use loom_core::{ContentBlock, Message, ToolResult};
 use loom_tui::{
     AppState, CellKind, Effect, Modal, NoticeLevel, RenderOptions, RpcOutcome, SidePanelStatus,
     Theme, compose,
@@ -224,7 +224,7 @@ fn toggle_without_child_reference_pushes_dim_notice_and_stays_closed() {
     assert!(state.side_panel.is_none());
     match state.transcript.cells().last().expect("notice cell").kind() {
         CellKind::Notice { text, level } => {
-            assert_eq!(text, "no subagent session in this transcript");
+            assert_eq!(text, "no related session in this transcript");
             assert_eq!(*level, NoticeLevel::Dim);
         }
         other => panic!("expected notice cell, got {other:?}"),
@@ -244,7 +244,7 @@ fn toggle_without_child_reference_pushes_dim_notice_and_stays_closed() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        text.contains("no subagent session in this transcript"),
+        text.contains("no related session in this transcript"),
         "{text}"
     );
 }
@@ -820,8 +820,32 @@ fn help_modal_lists_subagent_side_panel_key() {
         Some(Modal::Info { title, body, .. }) => {
             assert_eq!(title, "Help");
             assert!(body.contains("Alt+O"), "{body}");
-            assert!(body.contains("Toggle subagent side panel"), "{body}");
+            assert!(body.contains("Toggle side panel"), "{body}");
         }
         other => panic!("expected help modal, got {other:?}"),
     }
+}
+
+#[test]
+fn side_panel_target_uses_generic_session_metadata() {
+    let mut snap = snapshot_with(vec![entry("u1", user_message("parent prompt"))]);
+    snap.info.metadata.insert(
+        "side_panel".to_string(),
+        json!({"session_id": "child-meta"}),
+    );
+    let mut state = state_with(&snap);
+    let effects = press(&mut state, alt_o());
+    assert_eq!(
+        effects,
+        vec![Effect::LoadSubagentHistory {
+            session_id: "child-meta".to_string()
+        }]
+    );
+    assert_eq!(
+        state
+            .side_panel
+            .as_ref()
+            .map(|panel| panel.session_id.as_str()),
+        Some("child-meta")
+    );
 }

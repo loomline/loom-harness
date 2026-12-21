@@ -10,6 +10,7 @@ use loom_coding_agent::config::Config;
 use loom_coding_agent::frontend::app_server::app_server_components;
 use loom_coding_agent::session::sessions_dir;
 use loom_core::LoomError;
+use loom_protocol::SessionEvent;
 use serde_json::json;
 use tempfile::tempdir;
 
@@ -204,4 +205,119 @@ async fn shared_components_drive_in_process_server_with_stdio_configuration() {
         .call("files/search/cancel", json!({"search_id": "smoke"}))
         .await;
     assert_eq!(cancelled, json!({"search_id": "smoke", "cancelled": false}));
+}
+
+#[tokio::test]
+async fn app_server_exposes_generic_command_actions_footer_descriptors_and_metadata() {
+    let (home_dir, ws) = workspace();
+    let _env = isolated_env(home_dir.path());
+    let (mut client, _handle) = spawn_components(&ws, test_config());
+    let initialized = client
+        .call(
+            "initialize",
+            json!({
+                "client_info": {"name": "coding-agent-test", "version": "0.1.0"},
+                "protocol_version": 1,
+                "capabilities": {"extension_ui": true}
+            }),
+        )
+        .await;
+    assert_eq!(initialized["capabilities"]["approval_recorder"], true);
+
+    let created = client.call("session/create", json!({})).await;
+    let session_id = created["session_id"]
+        .as_str()
+        .expect("session id")
+        .to_string();
+    let listed = client
+        .call("command/list", json!({"session_id": session_id}))
+        .await;
+    let commands = listed["commands"].as_array().expect("commands");
+
+    let model = commands
+        .iter()
+        .find(|command| command["name"] == "model")
+        .expect("model command descriptor");
+    assert_eq!(model["source"], "builtin");
+    assert_eq!(model["output_action"], "display");
+    assert_eq!(model["overrides_local"], true);
+    assert_eq!(model["action"]["kind"], "pick_model");
+
+    let thinking = commands
+        .iter()
+        .find(|command| command["name"] == "thinking")
+        .expect("thinking command descriptor");
+    assert_eq!(thinking["action"]["kind"], "pick_thinking");
+    assert_eq!(
+        thinking["action"]["options"],
+        json!(["off", "low", "medium", "high"])
+    );
+
+    let loaded = client
+        .call("session/load", json!({"session_id": session_id}))
+        .await;
+    let snapshot = &loaded["snapshot"];
+    assert_eq!(
+        snapshot["info"]["metadata"]["thinking_levels"],
+        json!(["off", "low", "medium", "high"])
+    );
+    let descriptors = snapshot["ui_descriptors"]
+        .as_array()
+        .expect("ui descriptors");
+    let footer_texts: Vec<&str> = descriptors
+        .iter()
+        .filter(|descriptor| descriptor["extension"] == "host" && descriptor["slot"] == "footer")
+        .filter_map(|descriptor| descriptor["text"].as_str())
+        .collect();
+    assert!(footer_texts.contains(&"test-model"), "{footer_texts:?}");
+    assert!(footer_texts.contains(&"bypass"), "{footer_texts:?}");
+    client
+        .call(
+            "session/set_thinking",
+            json!({"session_id": session_id, "level": "high"}),
+        )
+        .await;
+    client
+        .call(
+            "session/set_permission_mode",
+            json!({"session_id": session_id, "mode": "default"}),
+        )
+        .await;
+    let events = client
+        .events_until(|params| {
+            matches!(
+                &params.event,
+                SessionEvent::UiDescriptors { descriptors, .. }
+                    if descriptors.iter().any(|descriptor| {
+                        descriptor.extension == "host"
+                            && descriptor.id == "permission"
+                            && descriptor.text == "default"
+                    })
+            )
+        })
+        .await;
+    let updated = events
+        .iter()
+        .rev()
+        .find_map(|params| match &params.event {
+            SessionEvent::UiDescriptors { descriptors, .. } => Some(descriptors),
+            _ => None,
+        })
+        .expect("ui_descriptors event");
+    assert!(
+        updated.iter().any(|descriptor| {
+            descriptor.extension == "host"
+                && descriptor.id == "permission"
+                && descriptor.text == "default"
+        }),
+        "{updated:?}"
+    );
+    assert!(
+        updated.iter().any(|descriptor| {
+            descriptor.extension == "host"
+                && descriptor.id == "thinking"
+                && descriptor.text == "thinking: high"
+        }),
+        "{updated:?}"
+    );
 }

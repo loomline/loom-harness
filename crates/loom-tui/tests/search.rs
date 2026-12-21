@@ -1,6 +1,6 @@
 mod transcript_support;
 
-use loom_core::Message;
+use loom_app_client::Message;
 use loom_tui::{Transcript, TranscriptSearch};
 use serde_json::json;
 use transcript_support::*;

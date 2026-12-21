@@ -5,7 +5,6 @@ edition.workspace = true
 
 [dependencies]
 loom-app-client = { path = "../loom-app-client" }
-loom-core = { path = "../loom-core" }
 loom-protocol = { path = "../loom-protocol" }
 crossterm = { version = "0.29", features = ["event-stream", "bracketed-paste"] }
 diffy = "0.4"

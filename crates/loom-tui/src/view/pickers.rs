@@ -4,7 +4,7 @@ use loom_app_client::{ModelSummary, SessionListEntry};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use crate::app::{ForkChoice, PickerMode, THINKING_LEVELS, filter_models, filter_sessions};
+use crate::app::{ForkChoice, PickerMode, filter_models, filter_sessions};
 use crate::editor::Composer;
 use crate::theme::Theme;
 use crate::width::{display_width, truncate_with_ellipsis, wrap_text};
@@ -217,6 +217,7 @@ pub(crate) fn model_picker_view(
 }
 
 pub(crate) fn thinking_picker_view(
+    options: &[String],
     current: Option<&str>,
     selected: usize,
     area: PickerArea<'_>,
@@ -226,23 +227,27 @@ pub(crate) fn thinking_picker_view(
         body_cap,
         theme,
     } = area;
-    let total = THINKING_LEVELS.len();
-    let selected = selected.min(total.saturating_sub(1));
-    let (offset, rows) = composer_window(total, selected, body_cap);
-    let mut lines = Vec::with_capacity(rows);
-    for (index, level) in THINKING_LEVELS.iter().enumerate().skip(offset).take(rows) {
-        let level = *level;
-        let marker = if current.is_some_and(|value| value.eq_ignore_ascii_case(level)) {
-            "*"
+    let mut lines = Vec::new();
+    if body_cap > 0 {
+        if options.is_empty() {
+            lines.push(placeholder_line("no options", width, theme));
         } else {
-            " "
-        };
-        lines.push(styled_row(
-            &format!("{marker} {level}"),
-            index == selected,
-            width,
-            theme,
-        ));
+            let selected = selected.min(options.len() - 1);
+            let (offset, rows) = composer_window(options.len(), selected, body_cap);
+            for (index, level) in options.iter().enumerate().skip(offset).take(rows) {
+                let marker = if current.is_some_and(|value| value.eq_ignore_ascii_case(level)) {
+                    "*"
+                } else {
+                    " "
+                };
+                lines.push(styled_row(
+                    &format!("{marker} {level}"),
+                    index == selected,
+                    width,
+                    theme,
+                ));
+            }
+        }
     }
     ModalView {
         title: "Thinking".to_string(),

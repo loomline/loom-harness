@@ -4,10 +4,10 @@ use std::path::PathBuf;
 
 use app_support::*;
 use crossterm::event::KeyCode;
+use loom_app_client::{CommandAction, CommandActionKind};
 use loom_app_client::{CommandKind, PromptContent, StreamingBehavior};
-use loom_tui::{
-    AttachmentChip, Effect, KeymapSettings, Modal, PickerMode, THINKING_LEVELS, builtin_commands,
-};
+use loom_tui::{AttachmentChip, Effect, KeymapSettings, Modal, PickerMode, builtin_commands};
+use serde_json::json;
 
 #[test]
 fn model_with_argument_sets_model() {
@@ -91,20 +91,42 @@ fn thinking_with_and_without_argument() {
     let effects = run_slash(&mut state, "/thinking");
     assert!(effects.is_empty());
     match state.modals.top() {
-        Some(Modal::ThinkingPicker { current, selected }) => {
+        Some(Modal::ThinkingPicker {
+            current,
+            selected,
+            options,
+        }) => {
             assert_eq!(current.as_deref(), Some("off"));
             assert_eq!(*selected, 0);
+            assert_eq!(
+                options,
+                &["off", "low", "medium", "high"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            );
         }
         other => panic!("expected thinking picker, got {other:?}"),
     }
 
     let mut state = new_state();
+    state.set_commands(vec![action_command(
+        "thinking",
+        "Show or set the thinking level",
+        CommandAction::with_options(
+            CommandActionKind::PickThinking,
+            ["off", "low", "medium", "high"],
+        ),
+        Some("[level]"),
+    )]);
     state.info.thinking_level = Some("high".to_string());
     run_slash(&mut state, "/thinking");
     match state.modals.top() {
-        Some(Modal::ThinkingPicker { selected, .. }) => {
+        Some(Modal::ThinkingPicker {
+            selected, options, ..
+        }) => {
             assert_eq!(*selected, 3);
-            assert_eq!(THINKING_LEVELS[*selected], "high");
+            assert_eq!(options[*selected], "high");
         }
         other => panic!("expected thinking picker, got {other:?}"),
     }
@@ -330,7 +352,7 @@ fn cost_shows_usage_report() {
             body,
             scroll,
         }) => {
-            assert_eq!(title, "Cost");
+            assert_eq!(title, "Usage");
             assert_eq!(*scroll, 0);
             assert!(body.contains("session: session-1"), "{body}");
             assert!(body.contains("name: demo"), "{body}");
@@ -357,7 +379,7 @@ fn cost_without_usage_or_context() {
     run_slash(&mut state, "/cost");
     match state.modals.top() {
         Some(Modal::Info { body, .. }) => {
-            assert!(body.contains("model: unknown"), "{body}");
+            assert!(!body.contains("model:"), "{body}");
             assert!(body.contains("usage: no usage recorded"), "{body}");
             assert!(!body.contains("name:"), "{body}");
             assert!(!body.contains("context:"), "{body}");
@@ -395,11 +417,9 @@ fn attach_parses_path_and_rejects_missing_argument() {
 #[test]
 fn help_lists_commands_including_server_commands() {
     let mut state = new_state();
-    state.set_commands(vec![command(
-        "deploy",
-        "Deploy the app",
-        CommandKind::Extension,
-    )]);
+    let mut commands = domain_commands();
+    commands.push(command("deploy", "Deploy the app", CommandKind::Extension));
+    state.set_commands(commands);
     assert!(run_slash(&mut state, "/help").is_empty());
     match state.modals.top() {
         Some(Modal::Info { title, body, .. }) => {
@@ -429,18 +449,15 @@ fn unknown_command_reports_error() {
 #[test]
 fn server_commands_are_dispatched_case_insensitively_and_override_local_names() {
     let mut state = new_state();
+    let mut hidden_command = command("deploy", "Deploy the app", CommandKind::Extension);
+    hidden_command.hidden = true;
+    let mut server_override = command("display", "Server display control", CommandKind::Extension);
+    server_override.overrides_local = true;
     state.set_commands(vec![
         command("deploy", "Deploy the app", CommandKind::Extension),
-        command("model", "Server model override", CommandKind::Extension),
+        server_override,
+        hidden_command,
     ]);
-    // Server commands take precedence over same-name local commands.
-    assert_eq!(
-        run_slash(&mut state, "/MODEL gpt-4o"),
-        vec![Effect::RunCommand {
-            name: "model".to_string(),
-            arguments: "gpt-4o".to_string(),
-        }]
-    );
     assert_eq!(
         run_slash(&mut state, "/DEPLOY prod"),
         vec![Effect::RunCommand {
@@ -448,23 +465,23 @@ fn server_commands_are_dispatched_case_insensitively_and_override_local_names() 
             arguments: "prod".to_string(),
         }]
     );
-    // Server overrides merge in place, keeping the local count plus deploy.
-    assert_eq!(state.commands.len(), builtin_commands().len() + 1);
+    // Server overrides merge in place, and hidden descriptors stay out of the
+    // visible registry.
     assert_eq!(
         state
             .commands
             .iter()
-            .find(|c| c.name == "model")
+            .find(|c| c.name == "display")
             .map(|c| c.description.as_str()),
-        Some("Server model override")
+        Some("Server display control")
     );
-    // Clearing the server list restores local behavior.
+    assert!(!state.commands.iter().any(|c| c.name == "deploy"));
+    // A server descriptor with overrides_local=false does not replace a local
+    // command; clearing the server list returns to local-only UI controls.
     state.set_commands(Vec::new());
     assert_eq!(state.commands.len(), builtin_commands().len());
-    assert_eq!(
-        run_slash(&mut state, "/model gpt-4o"),
-        vec![Effect::SetModel("gpt-4o".to_string())]
-    );
+    assert!(run_slash(&mut state, "/model gpt-4o").is_empty());
+    assert!(render(&mut state).contains("unknown command: /model"));
 }
 
 #[test]
@@ -644,4 +661,29 @@ fn composer_is_cleared_after_each_command() {
     assert_eq!(run_slash(&mut state, "/compact"), vec![Effect::Compact]);
     assert!(state.composer.is_empty());
     assert!(!state.palette.is_active());
+}
+
+#[test]
+fn thinking_picker_options_fall_back_to_session_metadata() {
+    let mut state = new_state();
+    state.set_commands(vec![action_command(
+        "thinking",
+        "Show or set the thinking level",
+        CommandAction::new(CommandActionKind::PickThinking),
+        None,
+    )]);
+    state
+        .info
+        .metadata
+        .insert("thinking_levels".to_string(), json!(["off", "max"]));
+    assert!(run_slash(&mut state, "/thinking").is_empty());
+    match state.modals.top() {
+        Some(Modal::ThinkingPicker {
+            options, selected, ..
+        }) => {
+            assert_eq!(options, &vec!["off".to_string(), "max".to_string()]);
+            assert_eq!(*selected, 0);
+        }
+        other => panic!("expected thinking picker, got {other:?}"),
+    }
 }

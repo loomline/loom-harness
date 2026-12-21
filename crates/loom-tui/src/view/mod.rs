@@ -63,6 +63,12 @@ pub fn render_frame(frame: &mut Frame<'_>, state: &mut AppState, theme: &Theme) 
     if let Some(region) = scene.ui_widget {
         frame.render_widget(Paragraph::new(region.lines).style(base_style), region.area);
     }
+    if let Some(region) = scene.status {
+        frame.render_widget(Paragraph::new(region.lines).style(base_style), region.area);
+    }
+    if let Some(region) = scene.toast {
+        frame.render_widget(Paragraph::new(region.lines).style(base_style), region.area);
+    }
     if let Some(region) = scene.tab_bar {
         frame.render_widget(Paragraph::new(region.lines).style(base_style), region.area);
     }

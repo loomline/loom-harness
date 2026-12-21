@@ -294,6 +294,7 @@ fn initialize_and_envelope_samples_match_definitions() {
             ui_rich_documents: true,
             ui_resources: true,
             permission_modes: Vec::new(),
+            approval_recorder: true,
         },
         workspace: Some(WorkspaceInfo {
             root: "/workspace".to_string(),
@@ -545,6 +546,7 @@ fn command_descriptor_output_action_fields_match_schema() {
         source: Some("skills/review".into()),
         argument_hint: Some("[path]".into()),
         output_action: CommandOutputAction::SubmitToModel,
+        action: None,
         hidden: true,
         overrides_local: true,
     };

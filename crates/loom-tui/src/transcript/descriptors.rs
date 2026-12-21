@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use loom_core::{ContentBlock, Message, Role};
+use loom_app_client::{ContentBlock, Message, Role};
 use loom_protocol::ui_descriptors::{UiRenderDescriptor, UiRenderKind};
 
 use super::{CellKind, Transcript};

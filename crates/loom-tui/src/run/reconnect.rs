@@ -173,6 +173,7 @@ impl Shell {
         connection_id: &str,
         client: AppClient,
     ) -> Option<Vec<ResubscribeRequest>> {
+        let capabilities = client.server_capabilities().unwrap_or_default();
         let generation = {
             let connection = self
                 .connections
@@ -191,6 +192,7 @@ impl Shell {
             }
             tab.resubscribing = true;
             tab.buffered_events.clear();
+            tab.state.set_capabilities(capabilities.clone());
             requests.push(ResubscribeRequest {
                 connection_id: connection_id.to_string(),
                 tab_id: tab.id,
@@ -298,13 +300,11 @@ impl Shell {
                 let active = self.active;
                 let tab = &mut self.tabs[tab_index];
                 tab.resubscribing = false;
-                let mut effects = if result.replayed {
-                    Vec::new()
-                } else {
-                    let mut effects = tab.state.apply_reloaded(&result.snapshot);
-                    effects.extend(tab.state.file_search.reset());
-                    effects
-                };
+                // The subscribe snapshot is authoritative for the cursor and
+                // transcript regardless of whether the server also replayed
+                // events; adopt it before applying buffered live events.
+                let mut effects = tab.state.apply_reloaded(&result.snapshot);
+                effects.extend(tab.state.file_search.reset());
                 while let Some(params) = tab.buffered_events.pop_front() {
                     effects.extend(tab.state.handle_session_event(&params));
                 }

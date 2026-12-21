@@ -2,7 +2,7 @@ mod common;
 mod transcript_support;
 
 use common::{assert_fits, line_text, lines_to_text, max_line_width};
-use loom_core::{
+use loom_app_client::{
     CompactionOutcome, CompactionTrigger, ErrorKind, LoomError, MediaKind, Message, Role,
     ToolResult,
 };
@@ -324,7 +324,7 @@ fn notice_levels_use_theme_styles_and_wrap() {
     });
     transcript.apply_event(&SessionEvent::RetryEnd {
         attempt: 1,
-        outcome: loom_core::RetryOutcome::Succeeded,
+        outcome: loom_app_client::RetryOutcome::Succeeded,
     });
     transcript.apply_event(&SessionEvent::CompactionStart {
         trigger: CompactionTrigger::Manual,

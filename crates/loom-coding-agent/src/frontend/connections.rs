@@ -45,7 +45,8 @@ pub fn resolve_tui_settings(config: &Config) -> Result<TuiSettings, LoomError> {
     let terminal_mode = config::resolved_ui_mode(config)?
         .as_deref()
         .and_then(TerminalMode::parse);
-    let notifications = config::resolved_ui_notifications(config)?;
+    let mut notifications = config::resolved_ui_notifications(config)?;
+    notifications.title_prefix = Some("loom".to_string());
     let keymap = config::resolved_ui_keymap(config)?;
     let vim = config::resolved_ui_vim(config)?;
     let mouse = config::resolved_ui_mouse(config)?;

@@ -506,6 +506,7 @@ fn ui_notifications_come_from_user_layer_and_validate_names() {
             condition: NotificationCondition::Unfocused,
             method: NotificationMethodSetting::Auto,
             passthrough: NotificationPassthrough::Auto,
+            title_prefix: None,
         }
     );
 

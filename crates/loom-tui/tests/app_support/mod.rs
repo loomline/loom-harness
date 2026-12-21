@@ -2,21 +2,48 @@
 
 use crossterm::event::{KeyCode, KeyModifiers};
 use loom_app_client::{
-    ActiveTurn, AttachmentRef, ClientError, CommandInfo, CommandKind, CommandOutputAction,
-    ContextUsage, InteractionKind, LoomError, ModelSummary, PendingInteraction, RpcError,
-    SessionEvent, SessionEventParams, SessionInfo, SessionListEntry, SessionPlanState,
-    SessionStatus, SessionUsageSummary, Snapshot, SnapshotMessage,
+    ActiveTurn, AttachmentRef, ClientError, CommandAction, CommandActionKind, CommandInfo,
+    CommandKind, CommandOutputAction, ContextUsage, InteractionKind, LoomError, ModelSummary,
+    PendingInteraction, RpcError, ServerCapabilities, SessionEvent, SessionEventParams,
+    SessionInfo, SessionListEntry, SessionPlanState, SessionStatus, SessionUsageSummary, Snapshot,
+    SnapshotMessage, UiDescriptor, UiSlot,
 };
-use loom_core::{ArtifactRef, Message};
+use loom_app_client::{ArtifactRef, ContentBlock, Message, Role};
 pub use loom_tui::Effect;
 use loom_tui::{
     AppState, GenericToolRenderer, KeyStroke, TermInput, Theme, ToolRenderer, ToolRendererRegistry,
-    ToolView,
+    ToolView, TranscriptItem, TranscriptItemRenderer, TranscriptItemRendererRegistry,
 };
 use ratatui::text::Line;
 use std::sync::Arc;
 
 pub const SESSION: &str = "session-1";
+
+/// Server capabilities advertising every built-in protocol method.
+pub fn test_capabilities() -> ServerCapabilities {
+    ServerCapabilities {
+        methods: loom_app_client::methods::ALL
+            .iter()
+            .map(|method| method.to_string())
+            .collect(),
+        ..ServerCapabilities::default()
+    }
+}
+
+fn host_footer_descriptor(id: &str, text: &str) -> UiDescriptor {
+    UiDescriptor {
+        extension: "host".to_string(),
+        id: id.to_string(),
+        slot: UiSlot::Footer,
+        text: text.to_string(),
+        title: None,
+        detail: None,
+        level: None,
+        progress: None,
+        custom_type: None,
+        ephemeral: false,
+    }
+}
 
 pub fn user_message(text: &str) -> Message {
     Message::user(text)
@@ -60,10 +87,23 @@ pub fn snapshot_with(messages: Vec<SnapshotMessage>) -> Snapshot {
             cost_usd: Some(0.0123),
         }),
         extension_states: Vec::new(),
-        ui_descriptors: Vec::new(),
+        ui_descriptors: {
+            let mut descriptors = vec![
+                host_footer_descriptor("model", "claude-sonnet"),
+                host_footer_descriptor("permission", "default"),
+            ];
+            if let Some(level) = info_view_placeholder() {
+                descriptors.push(host_footer_descriptor("thinking", &level));
+            }
+            descriptors
+        },
         ui_render_descriptors: Vec::new(),
         ui_resources: Vec::new(),
     }
+}
+
+fn info_view_placeholder() -> Option<String> {
+    Some("thinking: off".to_string())
 }
 
 pub fn snapshot() -> Snapshot {
@@ -78,11 +118,75 @@ pub fn entry(id: &str, message: Message) -> SnapshotMessage {
 }
 
 pub fn new_state() -> AppState {
-    AppState::from_snapshot(&snapshot()).with_workspace("/work")
+    state_with(&snapshot())
+}
+
+/// Test-side host classifier mirroring the coding agent's notification frames.
+struct TestNotificationRenderer;
+
+impl TranscriptItemRenderer for TestNotificationRenderer {
+    fn classify(&self, message: &Message) -> Option<TranscriptItem> {
+        if message.role != Role::User {
+            return None;
+        }
+        let text = message.content.iter().find_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })?;
+        let rest = text.strip_prefix("[subagent notification: ")?;
+        let (header, after) = match rest.split_once('\n') {
+            Some((header, after)) => (header, Some(after)),
+            None => (rest, None),
+        };
+        let kind = header.strip_suffix(']').unwrap_or(header).trim();
+        let after = after.unwrap_or("");
+        let mut cursor = after;
+        let mut child = None;
+        let mut definition = None;
+        if let Some((line, rest)) = cursor.split_once('\n')
+            && let Some(value) = line.strip_prefix("child: ")
+        {
+            child = Some(value.trim().to_string());
+            cursor = rest;
+        }
+        if let Some((line, rest)) = cursor.split_once('\n')
+            && let Some(value) = line.strip_prefix("definition: ")
+        {
+            definition = Some(value.trim().to_string());
+            cursor = rest;
+        }
+        let body = cursor.strip_prefix('\n').unwrap_or(cursor);
+        let mut meta = Vec::new();
+        if let Some(child) = &child {
+            meta.push(format!("child: {child}"));
+        }
+        if let Some(definition) = &definition {
+            meta.push(format!("definition: {definition}"));
+        }
+        Some(TranscriptItem {
+            custom_type: "notification".to_string(),
+            header: format!("subagent notification: {kind}"),
+            meta,
+            text: body.to_string(),
+            child_session_id: child,
+        })
+    }
+}
+
+pub fn test_item_renderers() -> TranscriptItemRendererRegistry {
+    TranscriptItemRendererRegistry::new().with_renderer(Arc::new(TestNotificationRenderer))
 }
 
 pub fn state_with(snapshot: &Snapshot) -> AppState {
-    AppState::from_snapshot(snapshot).with_workspace("/work")
+    let mut state = AppState::from_snapshot_with_renderers(
+        snapshot,
+        ToolRendererRegistry::new(),
+        test_item_renderers(),
+    )
+    .with_workspace("/work");
+    state.set_capabilities(test_capabilities());
+    state.set_commands(domain_commands());
+    state
 }
 
 pub struct TestSubagentRenderer;
@@ -241,6 +345,94 @@ pub fn models() -> Vec<ModelSummary> {
     ]
 }
 
+pub fn action_command(
+    name: &str,
+    description: &str,
+    action: CommandAction,
+    hint: Option<&str>,
+) -> CommandInfo {
+    CommandInfo {
+        name: name.to_string(),
+        description: description.to_string(),
+        kind: CommandKind::Extension,
+        source: Some("builtin".to_string()),
+        argument_hint: hint.map(str::to_string),
+        output_action: CommandOutputAction::Display,
+        action: Some(action),
+        hidden: false,
+        overrides_local: true,
+    }
+}
+
+/// Coding-agent-style server command descriptors with generic UI actions.
+pub fn domain_commands() -> Vec<CommandInfo> {
+    vec![
+        action_command(
+            "model",
+            "Show or switch the model",
+            CommandAction::new(CommandActionKind::PickModel),
+            Some("[id]"),
+        ),
+        action_command(
+            "new",
+            "Start a new session",
+            CommandAction::new(CommandActionKind::NewSession),
+            None,
+        ),
+        action_command(
+            "sessions",
+            "List, resume, rename, or delete sessions",
+            CommandAction::new(CommandActionKind::PickSession),
+            None,
+        ),
+        action_command(
+            "rename",
+            "Rename the current session",
+            CommandAction::new(CommandActionKind::RenameSession),
+            Some("<name>"),
+        ),
+        action_command(
+            "fork",
+            "Fork the session at an entry",
+            CommandAction::new(CommandActionKind::PickFork),
+            Some("[entry-id]"),
+        ),
+        action_command(
+            "tree",
+            "Browse the session tree and switch branches",
+            CommandAction::new(CommandActionKind::PickTree),
+            None,
+        ),
+        action_command(
+            "compact",
+            "Compact the conversation context",
+            CommandAction::new(CommandActionKind::Compact),
+            None,
+        ),
+        action_command(
+            "thinking",
+            "Show or set the thinking level",
+            CommandAction::with_options(
+                CommandActionKind::PickThinking,
+                ["off", "low", "medium", "high"],
+            ),
+            Some("[level]"),
+        ),
+        action_command(
+            "cost",
+            "Show token usage and estimated cost",
+            CommandAction::new(CommandActionKind::ShowUsage),
+            None,
+        ),
+        action_command(
+            "attach",
+            "Attach a file path to the next prompt",
+            CommandAction::new(CommandActionKind::Attach),
+            Some("<path>"),
+        ),
+    ]
+}
+
 pub fn command(name: &str, description: &str, kind: CommandKind) -> CommandInfo {
     CommandInfo {
         name: name.to_string(),
@@ -252,6 +444,7 @@ pub fn command(name: &str, description: &str, kind: CommandKind) -> CommandInfo 
             CommandKind::Skill | CommandKind::Template => CommandOutputAction::SubmitToModel,
             _ => CommandOutputAction::Display,
         },
+        action: None,
         hidden: false,
         overrides_local: false,
     }
@@ -266,7 +459,7 @@ pub fn session_entry(session_id: &str, name: Option<&str>) -> SessionListEntry {
         message_count: 1,
         updated_at: None,
         model: None,
-        parent_session_id: None,
+        relationship: None,
     }
 }
 
@@ -299,7 +492,7 @@ pub fn attachment_ref() -> AttachmentRef {
         media_type: "text/plain".to_string(),
         bytes: 12,
         sha256: "abc".to_string(),
-        kind: loom_core::MediaKind::File,
+        kind: loom_app_client::MediaKind::File,
     }
 }
 

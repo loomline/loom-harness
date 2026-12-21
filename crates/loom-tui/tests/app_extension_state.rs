@@ -223,6 +223,7 @@ fn reopened_reloaded_and_refreshed_snapshots_replace_extension_states() {
         snapshot: Box::new(opened),
         commands: Vec::new(),
         models: Vec::new(),
+        capabilities: test_capabilities(),
     })));
     assert_eq!(pairs(&state), vec![("alpha", "k", 1), ("beta", "k", 2)]);
 

@@ -12,9 +12,9 @@ use loom_app_client::{
     AttachmentCommitResult, AttachmentRef, ClientError, CommandInfo, CommandRunResult,
     ExtensionListResult, ExtensionReloadResult, ExtensionUiAction, ExtensionUiResolveResult,
     FileSearchCancelResult, FileSearchResult, InteractionResolution, InteractionResolveResult,
-    ModelListResult, ModelSummary, SessionDeleteResult, SessionForkResult, SessionHistoryResult,
-    SessionListResult, SessionLoadResult, SessionPromptResult, SessionSwitchLeafResult,
-    SessionTreeResult, Snapshot,
+    ModelListResult, ModelSummary, ServerCapabilities, SessionDeleteResult, SessionForkResult,
+    SessionHistoryResult, SessionListResult, SessionLoadResult, SessionPromptResult,
+    SessionSwitchLeafResult, SessionTreeResult, Snapshot,
 };
 use loom_protocol::{PromptContent, StreamingBehavior};
 use serde_json::Value as JsonValue;
@@ -260,6 +260,8 @@ pub struct OpenedSession {
     pub commands: Vec<CommandInfo>,
     /// Models from `model/list` for the session.
     pub models: Vec<ModelSummary>,
+    /// Server capabilities negotiated on the connection.
+    pub capabilities: ServerCapabilities,
 }
 
 /// Result of an executed [`Effect`], consumed by [`super::AppState::apply_rpc`].

@@ -1,7 +1,7 @@
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
-use loom_core::{AgentEndReason, InteractionKind};
+use loom_app_client::{AgentEndReason, InteractionKind};
 use loom_tui::{
     AppNotification, Capability, CapabilityProfile, ControlOutcome, EmittedControl, FocusState,
     Multiplexer, NotificationCondition, NotificationContext, NotificationMethod,
@@ -79,6 +79,7 @@ fn settings_defaults_and_serde_are_stable() {
     assert_eq!(defaults.condition, NotificationCondition::Unfocused);
     assert_eq!(defaults.method, NotificationMethodSetting::Auto);
     assert_eq!(defaults.passthrough, NotificationPassthrough::Auto);
+    assert_eq!(defaults.title_prefix, None);
 
     let empty: NotificationSettings = serde_json::from_str("{}").expect("empty settings");
     assert_eq!(empty, defaults);
@@ -99,6 +100,28 @@ fn settings_defaults_and_serde_are_stable() {
         serde_json::from_str(r#"{"method":"bel"}"#).expect("partial");
     assert_eq!(partial.method, NotificationMethodSetting::Bel);
     assert_eq!(partial.mode, NotificationMode::Auto);
+
+    let prefixed: NotificationSettings =
+        serde_json::from_str(r#"{"mode":"auto","title_prefix":"host"}"#)
+            .expect("prefixed settings");
+    assert_eq!(prefixed.title_prefix.as_deref(), Some("host"));
+}
+
+#[test]
+fn host_title_prefix_is_applied_by_policy() {
+    let mut policy = NotificationPolicy::new(
+        NotificationSettings::default()
+            .with_condition(NotificationCondition::Always)
+            .with_title_prefix("host"),
+    );
+    let trigger = NotificationTrigger::AgentEnd {
+        run: 1,
+        reason: AgentEndReason::Completed,
+    };
+    let context =
+        NotificationContext::active("/work/ws", Some("demo".to_string()), FocusState::Focused);
+    let note = policy.trigger(&trigger, &context).expect("notify");
+    assert_eq!(note.title, "host: demo");
 }
 
 #[test]
@@ -302,7 +325,7 @@ fn unfocused_condition_requires_known_lost_focus_unless_always() {
     let queued = policy
         .trigger(&completed(3), &context(FocusState::Unfocused))
         .expect("notify when focus lost");
-    assert_eq!(queued.title, "loom: demo");
+    assert_eq!(queued.title, "demo");
     assert_eq!(queued.body, "agent completed (/work/ws)");
 
     // Background tabs count as unfocused even when focus is unknown.
@@ -443,18 +466,18 @@ fn context_labels_prefer_session_name_then_workspace() {
     };
     let unnamed = NotificationContext::active("/work/ws", None, FocusState::Focused);
     let note = policy.trigger(&trigger(1), &unnamed).expect("notify");
-    assert_eq!(note.title, "loom: /work/ws");
+    assert_eq!(note.title, "/work/ws");
     assert_eq!(note.body, "agent completed (/work/ws)");
 
     let empty_name =
         NotificationContext::active("/work/ws", Some("   ".to_string()), FocusState::Focused);
     let note = policy.trigger(&trigger(2), &empty_name).expect("notify");
-    assert_eq!(note.title, "loom: /work/ws");
+    assert_eq!(note.title, "/work/ws");
 
     let no_workspace =
         NotificationContext::active("", Some("named".to_string()), FocusState::Focused);
     let note = policy.trigger(&trigger(3), &no_workspace).expect("notify");
-    assert_eq!(note.title, "loom: named");
+    assert_eq!(note.title, "named");
     assert_eq!(note.body, "agent completed");
 }
 
@@ -556,8 +579,8 @@ fn empty_notification_is_rejected_by_output() {
 #[test]
 fn app_notification_is_plain_data() {
     let note = AppNotification {
-        title: "loom: demo".to_string(),
+        title: "demo".to_string(),
         body: "agent completed (/work/ws)".to_string(),
     };
-    assert_eq!(note.title, "loom: demo");
+    assert_eq!(note.title, "demo");
 }

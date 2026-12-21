@@ -74,6 +74,7 @@ fn request(session_id: Option<&str>, model: Option<&str>) -> BackendRequest {
     BackendRequest {
         session_id: session_id.map(str::to_string),
         model: model.map(str::to_string),
+        cwd: None,
         capabilities: loom_app_server::BackendCapabilities::default(),
     }
 }
@@ -166,6 +167,7 @@ async fn factory_resolves_requested_model_resumes_and_maps_missing_session() {
             base_url: None,
             api_key_env: None,
             prompt_cache: None,
+            request_flavor: None,
             models: vec![loom_runtime::ProviderModelConfig {
                 id: "requested-model".to_string(),
                 context_window: Some(16_000),

@@ -178,6 +178,59 @@ fn footer_line_combines_hint_status_and_activity_within_width() {
         contents: None,
     });
     state.info = info;
+    state.set_ui_descriptors(
+        &[
+            loom_app_client::UiDescriptor {
+                extension: "host".to_string(),
+                id: "model".to_string(),
+                slot: loom_app_client::UiSlot::Footer,
+                text: "claude-sonnet".to_string(),
+                title: None,
+                detail: None,
+                level: None,
+                progress: None,
+                custom_type: None,
+                ephemeral: false,
+            },
+            loom_app_client::UiDescriptor {
+                extension: "host".to_string(),
+                id: "permission".to_string(),
+                slot: loom_app_client::UiSlot::Footer,
+                text: "default".to_string(),
+                title: None,
+                detail: None,
+                level: None,
+                progress: None,
+                custom_type: None,
+                ephemeral: false,
+            },
+            loom_app_client::UiDescriptor {
+                extension: "host".to_string(),
+                id: "plan".to_string(),
+                slot: loom_app_client::UiSlot::Footer,
+                text: "plan".to_string(),
+                title: None,
+                detail: None,
+                level: None,
+                progress: None,
+                custom_type: None,
+                ephemeral: false,
+            },
+            loom_app_client::UiDescriptor {
+                extension: "host".to_string(),
+                id: "thinking".to_string(),
+                slot: loom_app_client::UiSlot::Footer,
+                text: "thinking: off".to_string(),
+                title: None,
+                detail: None,
+                level: None,
+                progress: None,
+                custom_type: None,
+                ephemeral: false,
+            },
+        ],
+        &[],
+    );
     state.context = Some(ContextUsage {
         prompt_tokens: 40,
         context_window: 64_000,
@@ -700,4 +753,18 @@ fn inline_live_renders_header_and_widget_descriptors() {
     for (width, height) in [(10, 1), (4, 2), (0, 0)] {
         let _ = compose_inline_live(&mut state, 0, false, width, height, &theme);
     }
+}
+
+#[test]
+fn footer_renders_generic_metadata_entries() {
+    let theme = Theme::dark();
+    let mut state = test_state();
+    state.info.metadata.insert(
+        "footer".to_string(),
+        serde_json::json!(["branch: main", "tag: demo"]),
+    );
+    let line = footer_line(&state, 120, &theme);
+    let text = spans_text(&line.spans);
+    assert!(text.contains("branch: main"), "{text}");
+    assert!(text.contains("tag: demo"), "{text}");
 }

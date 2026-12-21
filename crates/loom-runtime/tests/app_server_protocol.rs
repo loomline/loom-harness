@@ -546,6 +546,7 @@ async fn factory_default_backend_reports_accurate_session_info() {
     let mut backend = factory(loom_app_server::BackendRequest {
         session_id: None,
         model: None,
+        cwd: None,
         capabilities: loom_app_server::BackendCapabilities::default(),
     })
     .expect("create backend");
@@ -579,6 +580,7 @@ async fn injected_user_input_slot_observes_backend_broker() {
     let mut backend = factory(loom_app_server::BackendRequest {
         session_id: None,
         model: None,
+        cwd: None,
         capabilities: loom_app_server::BackendCapabilities::default(),
     })
     .expect("create backend");

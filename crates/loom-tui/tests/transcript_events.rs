@@ -2,7 +2,7 @@ mod common;
 mod transcript_support;
 
 use common::lines_to_text;
-use loom_core::{
+use loom_app_client::{
     CompactionOutcome, CompactionTrigger, ErrorKind, LoomError, MediaKind, Message, RetryOutcome,
     Role, ToolResult,
 };
@@ -802,7 +802,7 @@ fn state_and_agent_events_do_not_change_transcript() {
     let events = [
         SessionEvent::AgentStart,
         SessionEvent::AgentEnd {
-            reason: loom_core::AgentEndReason::Completed,
+            reason: loom_app_client::AgentEndReason::Completed,
         },
         SessionEvent::StateChanged {
             info: SessionInfo::default(),

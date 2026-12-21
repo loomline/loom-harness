@@ -72,19 +72,9 @@ pub(crate) fn render_cell(
         CellKind::BranchSummary { text, markdown } => {
             render_summary(BRANCH_HEADER, text, markdown, width, theme)
         }
-        CellKind::SubagentNotification {
-            kind,
-            child_session_id,
-            definition,
-            text,
-        } => render_subagent_notification(
-            kind,
-            child_session_id.as_deref(),
-            definition.as_deref(),
-            text,
-            width,
-            theme,
-        ),
+        CellKind::CustomItem {
+            header, meta, text, ..
+        } => render_custom_item(header, meta, text, width, theme),
         CellKind::Notice { text, level } => render_notice(text, *level, width, theme),
         CellKind::Rendered {
             title, label, text, ..
@@ -372,33 +362,28 @@ fn render_summary(
     out
 }
 
-fn render_subagent_notification(
-    kind: &str,
-    child_session_id: Option<&str>,
-    definition: Option<&str>,
+fn render_custom_item(
+    header: &str,
+    meta: &[String],
     text: &str,
     width: usize,
     theme: &Theme,
 ) -> Vec<Line<'static>> {
     let width = width.max(1);
-    let kind = sanitize_text(kind).replace('\n', " ");
-    let header = format!("── subagent notification: {} ──", kind.trim());
+    let header = sanitize_text(header).replace('\n', " ");
+    let header = format!("── {} ──", header.trim());
     let mut out = wrap_line(
         Line::from(Span::styled(header, theme.dim)).style(theme.dim),
         width,
     );
-    for (label, value) in [("child", child_session_id), ("definition", definition)] {
-        let Some(value) = value else {
-            continue;
-        };
-        let cleaned = sanitize_text(value).replace('\n', " ");
+    for line in meta {
+        let cleaned = sanitize_text(line).replace('\n', " ");
         let cleaned = cleaned.trim();
         if cleaned.is_empty() {
             continue;
         }
-        let line = format!("{label}: {cleaned}");
         out.extend(wrap_line(
-            Line::from(Span::styled(line, theme.dim)).style(theme.dim),
+            Line::from(Span::styled(cleaned.to_string(), theme.dim)).style(theme.dim),
             width,
         ));
     }

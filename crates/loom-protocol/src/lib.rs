@@ -45,16 +45,25 @@ pub use params::{
 pub use results::{
     ActiveTurn, ArtifactReadResult, AttachmentAbortResult, AttachmentBeginResult,
     AttachmentBeginState, AttachmentChunkResult, AttachmentCommitResult, AttachmentRef,
-    CancelStatus, CommandInfo, CommandKind, CommandListResult, CommandOutputAction,
-    CommandRunResult, CompactStatus, ExtensionInfo, ExtensionListResult, ExtensionReloadResult,
-    FileSearchCancelResult, FileSearchMatch, FileSearchResult, InteractionResolveResult,
-    InteractionResolveStatus, ModelListResult, ModelSummary, SNAPSHOT_MESSAGE_LIMIT,
-    SessionCancelResult, SessionCompactResult, SessionDeleteResult, SessionForkResult,
-    SessionHistoryResult, SessionIdResult, SessionListEntry, SessionListResult, SessionLoadResult,
-    SessionPlanResult, SessionPromptResult, SessionSetModelResult, SessionSetNameResult,
-    SessionSetPermissionModeResult, SessionSetThinkingResult, SessionStatus,
-    SessionSubscribeResult, SessionSwitchLeafResult, SessionTreeNode, SessionTreeResult,
-    SessionUnsubscribeResult, Snapshot, SnapshotMessage,
+    CancelStatus, CommandAction, CommandActionKind, CommandInfo, CommandKind, CommandListResult,
+    CommandOutputAction, CommandRunResult, CompactStatus, ExtensionInfo, ExtensionListResult,
+    ExtensionReloadResult, FileSearchCancelResult, FileSearchMatch, FileSearchResult,
+    InteractionResolveResult, InteractionResolveStatus, ModelListResult, ModelSummary,
+    SNAPSHOT_MESSAGE_LIMIT, SessionCancelResult, SessionCompactResult, SessionDeleteResult,
+    SessionForkResult, SessionHistoryResult, SessionIdResult, SessionListEntry, SessionListResult,
+    SessionLoadResult, SessionPlanResult, SessionPromptResult, SessionRelationship,
+    SessionSetModelResult, SessionSetNameResult, SessionSetPermissionModeResult,
+    SessionSetThinkingResult, SessionStatus, SessionSubscribeResult, SessionSwitchLeafResult,
+    SessionTreeNode, SessionTreeResult, SessionUnsubscribeResult, Snapshot, SnapshotMessage,
+};
+
+/// Re-exported core contract types so protocol-only clients (such as the
+/// terminal frontend) do not need a direct `loom-core` dependency.
+pub use loom_core::{
+    AgentEndReason, ArtifactRef, CompactionOutcome, CompactionTrigger, ContentBlock, ContextTrust,
+    ErrorKind, InteractionKind, InteractionResolution, LoomError, MediaKind, MediaSource, Message,
+    MessageProvenance, PendingInteraction, PermissionMode, RetryOutcome, Role, StopReason,
+    ToolResult, Usage,
 };
 pub use schema::{protocol_schema, protocol_schema_json};
 pub use ui::{

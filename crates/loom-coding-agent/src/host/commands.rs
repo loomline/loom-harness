@@ -386,6 +386,7 @@ pub(crate) fn host_command_infos(
             source: Some(crate::builtins::BUILTIN_SOURCE.to_string()),
             argument_hint: None,
             output_action: CommandOutputAction::Display,
+            action: None,
             hidden: false,
             overrides_local: false,
         });
@@ -399,6 +400,7 @@ pub(crate) fn host_command_infos(
             source: None,
             argument_hint: None,
             output_action: CommandOutputAction::Display,
+            action: None,
             hidden: false,
             overrides_local: false,
         };
@@ -420,6 +422,7 @@ pub(crate) fn host_command_infos(
             source: Some(format!("skills/{}", skill.name)),
             argument_hint: None,
             output_action: CommandOutputAction::SubmitToModel,
+            action: None,
             hidden: false,
             overrides_local: false,
         });
@@ -432,6 +435,7 @@ pub(crate) fn host_command_infos(
             source: None,
             argument_hint: None,
             output_action: CommandOutputAction::SubmitToModel,
+            action: None,
             hidden: false,
             overrides_local: false,
         });

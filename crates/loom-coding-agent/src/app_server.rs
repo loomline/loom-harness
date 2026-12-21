@@ -11,8 +11,10 @@ use loom_core::{
     PermissionBroker, UserInputBroker,
 };
 use loom_protocol::results::{CommandInfo, ExtensionInfo, ModelSummary};
+use loom_protocol::ui_descriptors::{UiDescriptor, UiRenderDescriptor, UiSlot};
 use loom_protocol::{ContextUsage, ExtensionStateSnapshot, SessionInfo, SessionUsageSummary};
 use loom_session::SessionStore;
+use serde_json::json;
 
 pub use loom_runtime::model_list_summaries;
 
@@ -26,11 +28,84 @@ use crate::session::CodingSession;
 /// added here.
 pub struct CodingSessionBackend {
     session: CodingSession,
+    last_host_descriptors: Vec<UiDescriptor>,
+}
+
+fn host_descriptor(id: &str, text: String) -> UiDescriptor {
+    UiDescriptor {
+        extension: "host".to_string(),
+        id: id.to_string(),
+        slot: UiSlot::Footer,
+        text,
+        title: None,
+        detail: None,
+        level: None,
+        progress: None,
+        custom_type: None,
+        ephemeral: false,
+    }
+}
+
+fn host_ui_descriptors(session: &CodingSession) -> Vec<UiDescriptor> {
+    let info = session.runtime_backend().session_info();
+    let mut descriptors = Vec::new();
+    if let Some(model) = info.model {
+        descriptors.push(host_descriptor("model", model));
+    }
+    if let Some(mode) = info.permission_mode {
+        descriptors.push(host_descriptor("permission", mode));
+    }
+    if info.plan.as_ref().is_some_and(|plan| plan.active) {
+        descriptors.push(host_descriptor("plan", "plan".to_string()));
+    }
+    if let Some(level) = info.thinking_level {
+        descriptors.push(host_descriptor("thinking", format!("thinking: {level}")));
+    }
+    descriptors
+}
+
+fn merge_host_descriptors(descriptors: &mut Vec<UiDescriptor>, host: Vec<UiDescriptor>) {
+    descriptors.retain(|descriptor| descriptor.extension != "host");
+    descriptors.extend(host);
+    descriptors.sort_by(|left, right| {
+        (left.extension.as_str(), left.id.as_str())
+            .cmp(&(right.extension.as_str(), right.id.as_str()))
+    });
+}
+
+fn latest_child_session_id(session: &CodingSession) -> Option<String> {
+    let store = session.runtime_backend().store();
+    let session_id = session.runtime_backend().session_id();
+    let stored = store.load(&session_id).ok()?;
+    stored
+        .entries
+        .iter()
+        .rev()
+        .find_map(|entry| match &entry.kind {
+            loom_session::EntryKind::SubagentNotification {
+                child_session_id, ..
+            } => Some(child_session_id.clone()),
+            _ => None,
+        })
 }
 
 impl CodingSessionBackend {
     pub fn new(session: CodingSession) -> Self {
-        Self { session }
+        let last_host_descriptors = host_ui_descriptors(&session);
+        Self {
+            session,
+            last_host_descriptors,
+        }
+    }
+
+    fn merged_ui_state(
+        &self,
+        descriptors: Vec<UiDescriptor>,
+        render_descriptors: Vec<UiRenderDescriptor>,
+    ) -> (Vec<UiDescriptor>, Vec<UiRenderDescriptor>) {
+        let mut descriptors = descriptors;
+        merge_host_descriptors(&mut descriptors, host_ui_descriptors(&self.session));
+        (descriptors, render_descriptors)
     }
 
     pub fn session(&self) -> &CodingSession {
@@ -108,24 +183,29 @@ impl SessionBackend for CodingSessionBackend {
             .take_extension_state_updates()
     }
 
-    fn client_ui_state(
-        &self,
-    ) -> (
-        Vec<loom_protocol::ui_descriptors::UiDescriptor>,
-        Vec<loom_protocol::ui_descriptors::UiRenderDescriptor>,
-    ) {
-        self.session.runtime_backend().client_ui_state()
+    fn client_ui_state(&self) -> (Vec<UiDescriptor>, Vec<UiRenderDescriptor>) {
+        let (descriptors, render_descriptors) = self.session.runtime_backend().client_ui_state();
+        self.merged_ui_state(descriptors, render_descriptors)
     }
 
     fn take_ui_descriptor_updates(
         &mut self,
-    ) -> Option<(
-        Vec<loom_protocol::ui_descriptors::UiDescriptor>,
-        Vec<loom_protocol::ui_descriptors::UiRenderDescriptor>,
-    )> {
-        self.session
+    ) -> Option<(Vec<UiDescriptor>, Vec<UiRenderDescriptor>)> {
+        let runtime_update = self
+            .session
             .runtime_backend_mut()
-            .take_ui_descriptor_updates()
+            .take_ui_descriptor_updates();
+        let host = host_ui_descriptors(&self.session);
+        let host_changed = host != self.last_host_descriptors;
+        if runtime_update.is_none() && !host_changed {
+            return None;
+        }
+        self.last_host_descriptors = host;
+        let (descriptors, render_descriptors) = match runtime_update {
+            Some(pair) => pair,
+            None => self.session.runtime_backend().client_ui_state(),
+        };
+        Some(self.merged_ui_state(descriptors, render_descriptors))
     }
 
     async fn notify_settled(&mut self, reason: Option<AgentEndReason>, error: Option<LoomError>) {
@@ -141,7 +221,16 @@ impl SessionBackend for CodingSessionBackend {
     }
 
     fn session_info(&self) -> SessionInfo {
-        self.session.runtime_backend().session_info()
+        let mut info = self.session.runtime_backend().session_info();
+        info.metadata.insert(
+            "thinking_levels".to_string(),
+            json!(crate::commands::THINKING_LEVELS),
+        );
+        if let Some(child) = latest_child_session_id(&self.session) {
+            info.metadata
+                .insert("side_panel".to_string(), json!({"session_id": child}));
+        }
+        info
     }
 
     fn context_window(&self) -> Option<u64> {
@@ -312,6 +401,17 @@ pub fn app_server_factory_with_options(
 ) -> BackendFactory {
     use crate::session::services::{catalog_for_options, options_api_key_store};
     Arc::new(move |request: BackendRequest| {
+        if let Some(cwd) = &request.cwd
+            && !cwd_matches(cwd, &workspace)
+        {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!(
+                    "session cwd `{cwd}` does not match the server workspace `{}`",
+                    workspace.display()
+                ),
+            ));
+        }
         let mut session_config = config.clone();
         let env_store = options_api_key_store(&options);
         let catalog = catalog_for_options(&session_config, &options);
@@ -352,7 +452,7 @@ pub fn app_server_factory_with_options(
                 ),
             }
             .map_err(map_missing_session)?;
-            return Ok(Box::new(CodingSessionBackend { session }));
+            return Ok(Box::new(CodingSessionBackend::new(session)));
         }
         // Real providers are built by CodingSession from the resolved model so
         // set_model and persisted ModelChange select the matching adapter.
@@ -387,7 +487,7 @@ pub fn app_server_factory_with_options(
             ),
         }
         .map_err(map_missing_session)?;
-        Ok(Box::new(CodingSessionBackend { session }))
+        Ok(Box::new(CodingSessionBackend::new(session)))
     })
 }
 
@@ -396,6 +496,21 @@ fn map_missing_session(error: LoomError) -> LoomError {
         LoomError::new(ErrorKind::NotFound, error.message)
     } else {
         error
+    }
+}
+
+/// A session's requested working directory must name the server workspace.
+fn cwd_matches(cwd: &str, workspace: &std::path::Path) -> bool {
+    let requested = std::path::Path::new(cwd);
+    if requested == workspace {
+        return true;
+    }
+    match (
+        std::fs::canonicalize(requested),
+        std::fs::canonicalize(workspace),
+    ) {
+        (Ok(requested), Ok(workspace)) => requested == workspace,
+        _ => false,
     }
 }
 
@@ -703,5 +818,52 @@ mod tests {
         assert_eq!(*child_hits.lock().unwrap(), vec!["child-1".to_string()]);
         notifications.serialize_child_event(|| {});
         assert_eq!(serializer_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn factory_validates_requested_cwd_against_workspace() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        let other = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let mut config = Config {
+            model: Some("test-model".to_string()),
+            provider: Some("openai".to_string()),
+            ..Config::default()
+        };
+        config.models.insert(
+            "test-model".to_string(),
+            crate::config::ModelOverride {
+                provider: Some("openai".to_string()),
+                context_window: None,
+                max_output_tokens: None,
+                ..Default::default()
+            },
+        );
+        let provider = Arc::new(loom_testing::ScriptedProvider::new(vec![]));
+        let factory = app_server_factory(workspace.clone(), config, Some(provider));
+        let error = factory(BackendRequest {
+            session_id: None,
+            model: None,
+            cwd: Some(other.to_string_lossy().into_owned()),
+            capabilities: loom_app_server::BackendCapabilities::default(),
+        })
+        .err()
+        .expect("cwd outside workspace must be rejected");
+        assert_eq!(error.kind, ErrorKind::InvalidRequest);
+        assert!(
+            error.message.contains("does not match"),
+            "{}",
+            error.message
+        );
+        let backend = factory(BackendRequest {
+            session_id: None,
+            model: None,
+            cwd: Some(workspace.to_string_lossy().into_owned()),
+            capabilities: loom_app_server::BackendCapabilities::default(),
+        })
+        .expect("matching cwd is accepted");
+        drop(backend);
     }
 }
