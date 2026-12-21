@@ -211,6 +211,11 @@ impl SessionServices {
         let paths =
             loom_runtime::SessionPaths::new(workspace, crate::config::DEFAULT_STATE_DIR_NAME)
                 .with_config_dir(config_dir.clone());
+        let extension_features = if cfg!(feature = "scripting") {
+            vec!["scripting".to_string()]
+        } else {
+            Vec::new()
+        };
         let runtime_options = loom_runtime::SessionOptions {
             session_store,
             blob_store,
@@ -223,6 +228,8 @@ impl SessionServices {
             resource_loader,
             event_sink,
             extension_host: extension_host_factory,
+            extensions_disabled: false,
+            extension_features,
             package_validator: crate::packages::package_validator(),
         };
         let inner = RuntimeSessionServices::new(paths, runtime_options);

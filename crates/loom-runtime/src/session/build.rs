@@ -9,7 +9,7 @@ use loom_compaction::CompactionMiddleware;
 use loom_core::{
     Agent, LoomError, Middleware, ModelCallNext, ModelProvider, ModelRequest, ModelStream,
     PermissionDecision, PermissionPolicy, PermissionRequest, PromptSection, RetryMiddleware,
-    SystemPrompt, SystemPromptNext, Tool, ToolDefinition, ToolGroup, ToolOrigin, Toolkit,
+    SystemPrompt, SystemPromptNext, Tool, ToolDefinition, ToolGroup, ToolOrigin,
 };
 use loom_ext::{AgentKind, BackgroundWorkSummary, ExecutionScope};
 use loom_policy::PolicyEngine;
@@ -200,11 +200,11 @@ pub(crate) fn session_scope(
 ) -> ExecutionScope {
     let mut scope = ExecutionScope {
         session_id: session_id.to_string(),
-        agent_id: "main".to_string(),
+        agent_id: session_id.to_string(),
         parent_session_id: None,
         agent_kind: AgentKind::Main,
         model: Some(resolved.model.clone()),
-        trigger: None,
+        trigger: Some("user".to_string()),
         background_work: BackgroundWorkSummary::default(),
         host: BTreeMap::new(),
     };
@@ -243,15 +243,7 @@ pub(crate) fn select_provider(
 impl RuntimeSession {
     pub(crate) fn refresh_extension_scope(&self) {
         if let Some(provider) = &self.extension_provider {
-            let scope = session_scope(
-                &self.session_id,
-                &self.resolved,
-                &self.permission_mode,
-                self.plan_state
-                    .as_ref()
-                    .is_some_and(|plan| plan.is_active()),
-            );
-            provider.update_scope(&scope);
+            provider.update_scope(&self.main_scope());
         }
     }
 
@@ -384,7 +376,8 @@ impl RuntimeSession {
                 (Arc::clone(tool), origin)
             })
             .collect();
-        let toolkit = Toolkit::new_with_origins(tools_with_origins, groups);
+        let toolkit =
+            crate::tools::toolkit_with_tool_search_with_origins(tools_with_origins, groups);
         for group in &self.activated_groups {
             let _ = toolkit.activate_group(group);
         }

@@ -71,6 +71,19 @@ impl SessionExtensions {
         })
     }
 
+    /// Wraps an already-constructed extension host (for example a host
+    /// supplied through runtime hooks) with the same lifecycle, reload, and
+    /// resource surface as a factory-loaded host.
+    pub fn from_host(host: Arc<dyn ExtensionRuntimeHost>, request: ExtensionHostRequest) -> Self {
+        let package_dirs = request.package_dirs.clone();
+        Self {
+            factory: None,
+            request,
+            host: Some(host),
+            package_dirs,
+        }
+    }
+
     /// Builds a disabled handle with no host.
     pub fn disabled(request: ExtensionHostRequest) -> Self {
         let package_dirs = request.package_dirs.clone();

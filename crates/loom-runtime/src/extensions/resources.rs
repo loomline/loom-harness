@@ -176,11 +176,25 @@ pub async fn merge_resources(
     merged
 }
 
-/// Blocking wrapper around [`merge_resources`] for synchronous session
-/// assembly.
+/// Synchronous wrapper around [`merge_resources`] for session assembly.
+///
+/// The merge may run async discovery hooks; executing it on a dedicated thread
+/// with its own runtime avoids nesting runtimes or blocking the caller's tokio
+/// worker when session construction happens inside an async host.
 pub fn merge_resources_blocking(
     host: Option<&Arc<dyn ExtensionRuntimeHost>>,
     options: ResourceMergeOptions,
 ) -> ResourceSet {
-    futures::executor::block_on(merge_resources(host, options))
+    std::thread::scope(|scope| {
+        scope
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("resource merge runtime must build");
+                runtime.block_on(merge_resources(host, options))
+            })
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
 }

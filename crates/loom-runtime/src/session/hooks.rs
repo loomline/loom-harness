@@ -158,6 +158,8 @@ pub struct RuntimeHooks {
     /// Optional extension host backing `extension_provider`; surfaces host
     /// metadata, generations, and reloads to app-server adapters.
     pub extension_host: Option<Arc<dyn loom_ext::ExtensionRuntimeHost>>,
+    /// Host-provided extension feature names advertised as `feature:<name>`.
+    pub extension_features: Vec<String>,
     pub command_handlers: BTreeMap<String, Arc<dyn CommandHandler>>,
     /// Explicit compaction handler for the middleware; wins over the generic
     /// session-backed summarizer handler.
@@ -187,6 +189,7 @@ impl Default for RuntimeHooks {
             plan_state: None,
             extension_provider: None,
             extension_host: None,
+            extension_features: Vec::new(),
             command_handlers: BTreeMap::new(),
             compaction_handler: None,
             session_compaction: false,
@@ -295,6 +298,23 @@ impl RuntimeHooks {
     ) -> Self {
         self.extension_host = Some(Arc::clone(&host));
         self.extension_provider = Some(Arc::new(HostExtensionProvider::new(host, scope)));
+        self
+    }
+
+    /// Advertise host-provided extension feature names as `feature:<name>` in
+    /// host capabilities.
+    pub fn with_extension_features<I, S>(mut self, features: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.extension_features = features.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Add one host-provided extension feature name.
+    pub fn with_extension_feature(mut self, feature: impl Into<String>) -> Self {
+        self.extension_features.push(feature.into());
         self
     }
 

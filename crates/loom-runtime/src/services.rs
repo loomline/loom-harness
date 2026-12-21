@@ -3,8 +3,9 @@
 //! All defaults derive from the host-supplied [`SessionPaths`] and injected
 //! options: project state lives under the explicit workspace plus
 //! `state_dir_name`, user paths only exist when a config directory was
-//! supplied, and extensions stay disabled unless a host injects an
-//! `ExtensionHostFactory` (the runtime does not compile in a script host).
+//! supplied, and extensions load only from a host-injected
+//! `ExtensionHostFactory` or preloaded extension host/provider (the runtime
+//! does not compile in a script host). Hosts can disable extensions outright.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -64,8 +65,10 @@ pub trait SessionEventSink: Send + Sync {
 
 /// Host-supplied overrides for services a runtime session depends on.
 ///
-/// `extension_host: None` (the default) disables extensions: hosts inject an
-/// [`ExtensionHostFactory`] explicitly when they want extensions loaded.
+/// Extensions are enabled by default when a host supplies an
+/// [`ExtensionHostFactory`] or preloaded host/provider. `without_extensions` or
+/// `with_extension_host(None)` disables them outright, including preloaded
+/// hosts; `with_extension_host(Some(..))` clears that disable.
 #[derive(Clone, Default)]
 pub struct SessionOptions {
     pub session_store: Option<Arc<dyn SessionStore>>,
@@ -85,8 +88,12 @@ pub struct SessionOptions {
     pub resource_loader: Option<Arc<dyn ResourceLoader>>,
     /// Event observer invoked for every AgentEvent emitted by turns.
     pub event_sink: Option<Arc<dyn SessionEventSink>>,
-    /// Injected extension host factory; `None` disables extensions.
+    /// Injected extension host factory.
     pub extension_host: Option<Arc<dyn ExtensionHostFactory>>,
+    /// Explicit host-wide disable; wins over factory and preloaded hosts.
+    pub extensions_disabled: bool,
+    /// Host-provided feature names advertised as `feature:<name>` tokens.
+    pub extension_features: Vec<String>,
     /// Optional static validator for package entry scripts; hosts that
     /// understand a script runtime inject it (for example the Lua validator).
     pub package_validator: Option<Arc<dyn PackageValidator>>,
@@ -150,19 +157,39 @@ impl SessionOptions {
     /// Inject an extension host factory for this session.
     pub fn with_extension_host_factory(mut self, factory: Arc<dyn ExtensionHostFactory>) -> Self {
         self.extension_host = Some(factory);
+        self.extensions_disabled = false;
         self
     }
 
-    /// Set the extension host explicitly (`None` disables extensions).
+    /// Set the extension host explicitly (`None` disables extensions,
+    /// including preloaded hosts).
     pub fn with_extension_host(mut self, factory: Option<Arc<dyn ExtensionHostFactory>>) -> Self {
+        self.extensions_disabled = factory.is_none();
         self.extension_host = factory;
         self
     }
 
-    /// Disables extensions for this session: no host is created and no
-    /// extension tools/hooks/middleware load.
+    /// Disables extensions for this session: no host is created or called and
+    /// no extension tools/hooks/middleware load.
     pub fn without_extensions(mut self) -> Self {
         self.extension_host = None;
+        self.extensions_disabled = true;
+        self
+    }
+
+    /// Advertise host-provided features in extension host capabilities.
+    pub fn with_extension_features<I, S>(mut self, features: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.extension_features = features.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Add one host-provided feature (for example `scripting`).
+    pub fn with_extension_feature(mut self, feature: impl Into<String>) -> Self {
+        self.extension_features.push(feature.into());
         self
     }
 
@@ -202,6 +229,8 @@ pub struct SessionServices {
     resource_loader: Arc<dyn ResourceLoader>,
     event_sink: Option<Arc<dyn SessionEventSink>>,
     extension_host_factory: Option<Arc<dyn ExtensionHostFactory>>,
+    extensions_disabled: bool,
+    extension_features: Vec<String>,
     package_validator: Option<Arc<dyn PackageValidator>>,
 }
 
@@ -225,6 +254,12 @@ impl SessionServices {
         let blob_store = options
             .blob_store
             .unwrap_or_else(|| Arc::new(FileBlobStore::for_layout(&layout)));
+        let extensions_disabled = options.extensions_disabled;
+        let extension_host_factory = if extensions_disabled {
+            None
+        } else {
+            options.extension_host
+        };
         Self {
             paths,
             config_dir,
@@ -244,7 +279,9 @@ impl SessionServices {
                 .resource_loader
                 .unwrap_or_else(|| Arc::new(DefaultResourceLoader::new())),
             event_sink: options.event_sink,
-            extension_host_factory: options.extension_host,
+            extension_host_factory,
+            extensions_disabled,
+            extension_features: options.extension_features,
             package_validator: options.package_validator,
         }
     }
@@ -253,6 +290,16 @@ impl SessionServices {
     /// disabled.
     pub fn extension_host_factory(&self) -> Option<Arc<dyn ExtensionHostFactory>> {
         self.extension_host_factory.clone()
+    }
+
+    /// Whether the host explicitly disabled extensions for this session.
+    pub fn extensions_disabled(&self) -> bool {
+        self.extensions_disabled
+    }
+
+    /// Host-provided extension feature names.
+    pub fn extension_features(&self) -> &[String] {
+        &self.extension_features
     }
 
     /// Resolved package entry validator, when the host injected one.

@@ -55,10 +55,16 @@ pub trait SessionExtensionProvider: Send + Sync {
         let _ = (name, args);
         Ok(None)
     }
+
+    /// Extension runtime host backing this provider, when there is one.
+    fn extension_host(&self) -> Option<Arc<dyn ExtensionRuntimeHost>> {
+        None
+    }
 }
 
 struct HostProviderState {
     scope: ExecutionScope,
+    scope_applied: bool,
     reported_generation: Option<u64>,
 }
 
@@ -70,11 +76,11 @@ pub struct HostExtensionProvider {
 
 impl HostExtensionProvider {
     pub fn new(host: Arc<dyn ExtensionRuntimeHost>, scope: ExecutionScope) -> Self {
-        host.set_session_scope(scope.session_id.clone(), scope.clone());
         Self {
             host,
             state: Mutex::new(HostProviderState {
                 scope,
+                scope_applied: false,
                 reported_generation: None,
             }),
         }
@@ -149,10 +155,11 @@ impl SessionExtensionProvider for HostExtensionProvider {
 
     fn update_scope(&self, scope: &ExecutionScope) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        if state.scope == *scope {
+        if state.scope_applied && state.scope == *scope {
             return;
         }
         state.scope = scope.clone();
+        state.scope_applied = true;
         drop(state);
         self.host
             .set_session_scope(scope.session_id.clone(), scope.clone());
@@ -160,5 +167,9 @@ impl SessionExtensionProvider for HostExtensionProvider {
 
     async fn run_command(&self, name: &str, args: &str) -> Result<Option<String>, LoomError> {
         self.host.run_command_scoped(name, args, self.scope()).await
+    }
+
+    fn extension_host(&self) -> Option<Arc<dyn ExtensionRuntimeHost>> {
+        Some(Arc::clone(&self.host))
     }
 }

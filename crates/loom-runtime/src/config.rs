@@ -817,13 +817,14 @@ impl RuntimeConfig {
         }
     }
 
-    /// Per-extension configs passed to the extension host, without the
-    /// host-interpreted `enabled` control key.
+    /// Raw per-extension config tables passed to the extension host and
+    /// runtime, preserving each extension's `enabled` control key. Only the
+    /// top-level `[extensions] enabled` host switch is excluded.
     pub fn extension_configs(&self) -> BTreeMap<String, serde_json::Value> {
         self.extensions
             .iter()
             .filter(|(name, _)| name.as_str() != "enabled")
-            .map(|(name, value)| (name.clone(), strip_enabled(value)))
+            .map(|(name, value)| (name.clone(), value.clone()))
             .collect()
     }
 
@@ -944,17 +945,6 @@ fn merge_names(base: &[String], overlay: &[String]) -> Vec<String> {
         }
     }
     merged
-}
-
-fn strip_enabled(value: &serde_json::Value) -> serde_json::Value {
-    match value {
-        serde_json::Value::Object(object) => {
-            let mut stripped = object.clone();
-            stripped.remove("enabled");
-            serde_json::Value::Object(stripped)
-        }
-        other => other.clone(),
-    }
 }
 
 fn merge_json(base: &mut serde_json::Value, overlay: &serde_json::Value) {

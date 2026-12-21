@@ -1,6 +1,7 @@
 //! Turn execution and event persistence for `RuntimeSession`.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
@@ -22,6 +23,7 @@ use super::compaction::latest_relevant_usage;
 pub struct SteerHandle {
     pub(crate) agent: Agent,
     pub(crate) pending: Arc<Mutex<Vec<AgentInput>>>,
+    pub(crate) pending_flag: Option<Arc<AtomicBool>>,
 }
 
 impl SteerHandle {
@@ -34,6 +36,24 @@ impl SteerHandle {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .push(input);
+        if let Some(flag) = &self.pending_flag {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+enum TurnMode {
+    Prompt,
+    Wake,
+}
+
+/// Clears the steerable flag even when the turn exits early on a persist
+/// error, so extension input delivery does not stay stuck in steer mode.
+struct SteerableGuard(loom_ext::extension_session::ExtensionRuntime);
+
+impl Drop for SteerableGuard {
+    fn drop(&mut self) {
+        self.0.set_steerable(false);
     }
 }
 
@@ -52,6 +72,10 @@ impl RuntimeSession {
         on_event: &mut F,
     ) -> Result<AgentEndReason, LoomError> {
         let input: AgentInput = input.into();
+        self.extension_runtime.note_user_prompt();
+        self.extension_runtime.set_last_trigger("user");
+        self.extension_runtime
+            .set_root_scope(Some(self.main_scope()));
         let sink = self.services.event_sink();
         let mut forward = |event: &AgentEvent| {
             on_event(event);
@@ -59,15 +83,55 @@ impl RuntimeSession {
                 sink.on_event(event);
             }
         };
-        self.run_turn_inner(input, cancel, &mut forward).await
+        let result = self
+            .run_turn_inner(input, TurnMode::Prompt, cancel, &mut forward)
+            .await;
+        self.process_controls_keep_result(result).await
     }
 
-    async fn run_turn_inner<F: FnMut(&AgentEvent) + ?Sized>(
+    /// Drive a wake turn for extension or background input. The wake input is
+    /// already persisted, so no user message is appended; the agent consumes
+    /// the updated projection with an empty input.
+    pub async fn run_wake_turn<F: FnMut(&AgentEvent) + ?Sized>(
         &mut self,
         input: AgentInput,
         cancel: CancellationToken,
         on_event: &mut F,
     ) -> Result<AgentEndReason, LoomError> {
+        let trigger = self
+            .extension_runtime
+            .match_wake_trigger(&input)
+            .unwrap_or_else(|| {
+                if loom_session::is_subagent_notification_message(&input.to_user_message()) {
+                    "subagent".to_string()
+                } else {
+                    "background".to_string()
+                }
+            });
+        self.extension_runtime.set_last_trigger(trigger);
+        self.extension_runtime
+            .set_root_scope(Some(self.main_scope()));
+        let sink = self.services.event_sink();
+        let mut forward = |event: &AgentEvent| {
+            on_event(event);
+            if let Some(sink) = &sink {
+                sink.on_event(event);
+            }
+        };
+        let result = self
+            .run_turn_inner(AgentInput::default(), TurnMode::Wake, cancel, &mut forward)
+            .await;
+        self.process_controls_keep_result(result).await
+    }
+
+    async fn run_turn_inner<F: FnMut(&AgentEvent) + ?Sized>(
+        &mut self,
+        input: AgentInput,
+        mode: TurnMode,
+        cancel: CancellationToken,
+        on_event: &mut F,
+    ) -> Result<AgentEndReason, LoomError> {
+        let mut turn_guard = self.extension_runtime.begin_turn_guard(cancel.clone());
         self.refresh_extension_scope();
         if self.compaction_enabled() {
             let compaction_config = self.config.compaction_config(&self.resolved.info);
@@ -129,18 +193,26 @@ impl RuntimeSession {
 
         let store = Arc::clone(&self.store);
         let session_id = self.session_id.clone();
-        store.append(
-            &session_id,
-            EntryKind::Message {
-                message: input.to_user_message(),
-            },
-        )?;
-        let mut expect_initial_echo = !input.is_empty();
+        let (agent_input, mut expect_initial_echo) = match mode {
+            TurnMode::Prompt => {
+                store.append(
+                    &session_id,
+                    EntryKind::Message {
+                        message: input.to_user_message(),
+                    },
+                )?;
+                let non_empty = !input.is_empty();
+                (input, non_empty)
+            }
+            TurnMode::Wake => (AgentInput::default(), false),
+        };
 
         let agent = self.agent.clone();
         let pending = Arc::clone(&self.pending_steering);
         self.prompt_capture.reset();
-        let mut stream = agent.run(context, input, cancel);
+        self.extension_runtime.set_steerable(true);
+        let _steerable = SteerableGuard(self.extension_runtime.clone());
+        let mut stream = agent.run(context, agent_input, cancel);
         let mut turn_tool_results: Vec<ContentBlock> = Vec::new();
         let mut result_ids: HashSet<String> = HashSet::new();
         let mut pending_calls: Vec<(String, String)> = Vec::new();
@@ -182,7 +254,12 @@ impl RuntimeSession {
                                     false
                                 }
                             };
-                            if delivered {
+                            let extension_steered =
+                                self.extension_runtime.consume_steered_message(message);
+                            if delivered
+                                && !loom_session::is_subagent_notification_message(message)
+                                && !extension_steered
+                            {
                                 store.append(
                                     &session_id,
                                     EntryKind::Message {
@@ -190,6 +267,8 @@ impl RuntimeSession {
                                     },
                                 )?;
                             }
+                            self.extension_runtime
+                                .clear_local_user_pending_if_drained(&pending);
                         }
                     } else {
                         if message.role == Role::Assistant {
@@ -245,12 +324,16 @@ impl RuntimeSession {
                     pending_calls.retain(|(id, _)| !result_ids.contains(id));
                 }
                 AgentEvent::AgentEnd { reason } => {
+                    turn_guard.end_reason(Some(reason));
                     end_reason = Some(reason.clone());
                 }
                 _ => {}
             }
             on_event(&event);
         }
+        drop(_steerable);
+        turn_guard.end_reason(end_reason.as_ref());
+        turn_guard.finish();
 
         if !turn_tool_results.is_empty() {
             let blocks = std::mem::take(&mut turn_tool_results);
@@ -313,7 +396,13 @@ impl RuntimeSession {
         SteerHandle {
             agent: self.agent.clone(),
             pending: Arc::clone(&self.pending_steering),
+            pending_flag: Some(self.extension_runtime.local_user_pending_flag()),
         }
+    }
+
+    /// Cancel the turn currently active on this session, if any.
+    pub fn abort_active_turn(&self) -> bool {
+        self.extension_runtime.abort_active_turn()
     }
 
     /// Queue steering input into the current agent's queue.

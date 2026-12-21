@@ -315,11 +315,13 @@ fn config_permission_rules_and_extension_accessors() {
     config
         .extensions
         .insert("alpha".into(), json!({"enabled": false, "setting": 1}));
+    config.extensions.insert("enabled".into(), json!(false));
     assert!(!config.extension_enabled("alpha-id", "alpha"));
     assert_eq!(
         config.extension_configs().get("alpha"),
-        Some(&json!({"setting": 1}))
+        Some(&json!({"enabled": false, "setting": 1}))
     );
+    assert!(!config.extension_configs().contains_key("enabled"));
     assert!(config.extension_enabled("other", "other"));
 }
 

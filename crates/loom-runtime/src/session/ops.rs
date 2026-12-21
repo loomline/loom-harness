@@ -134,22 +134,7 @@ impl RuntimeSession {
     }
 
     pub fn try_reload_extensions(&mut self) -> Result<bool, LoomError> {
-        let Some(provider) = &self.extension_provider else {
-            return Ok(false);
-        };
-        if !provider.reload()? {
-            return Ok(false);
-        }
-        let previous = Arc::clone(&self.resources);
-        if let Err(error) = self.reload_session_resources() {
-            self.resources = previous;
-            return Err(error);
-        }
-        if let Err(error) = self.rebuild_agent() {
-            self.resources = previous;
-            return Err(error);
-        }
-        Ok(true)
+        self.reload_extensions_internal()
     }
 
     /// Commands contributed by the extension provider.
@@ -298,15 +283,18 @@ impl RuntimeSession {
             return Err(LoomError::cancel());
         }
         if let Some(snapshot) = self.extension_runtime.snapshot() {
-            futures::executor::block_on(loom_ext::check_session_mutation(
+            loom_ext::check_session_mutation(
                 snapshot.as_ref(),
                 &loom_ext::SessionMutation::Tree {
                     target_entry_id: entry_id.to_string(),
                 },
-            ))?;
+            )
+            .await?;
         }
+        self.extension_runtime.cancel_all_jobs();
         if !summarize {
             let outcome = switch_leaf(self.store.as_ref(), &self.session_id, entry_id)?;
+            let _ = self.extension_runtime.recover_abandoned_jobs();
             return Ok(summary_text(outcome.summary_entry));
         }
         let summarizer = self.services.summarizer(
@@ -325,6 +313,7 @@ impl RuntimeSession {
             summarizer.as_ref(),
         )
         .await?;
+        let _ = self.extension_runtime.recover_abandoned_jobs();
         Ok(summary_text(outcome.summary_entry))
     }
 
@@ -342,13 +331,15 @@ impl RuntimeSession {
             return Err(LoomError::cancel());
         }
         if let Some(snapshot) = self.extension_runtime.snapshot() {
-            futures::executor::block_on(loom_ext::check_session_mutation(
+            loom_ext::check_session_mutation(
                 snapshot.as_ref(),
                 &loom_ext::SessionMutation::Fork {
                     from_entry_id: entry_id.to_string(),
                 },
-            ))?;
+            )
+            .await?;
         }
+        self.extension_runtime.cancel_all_jobs();
         let summarizer = self.services.summarizer(
             Arc::clone(&self.provider),
             &self.resolved,
@@ -365,6 +356,7 @@ impl RuntimeSession {
             summarizer.as_ref(),
         )
         .await?;
+        let _ = self.extension_runtime.recover_abandoned_jobs();
         Ok(summary_text(outcome.summary_entry))
     }
 

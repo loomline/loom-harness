@@ -69,6 +69,9 @@ pub struct SessionStatus {
     pub context_usage: Option<ContextUsage>,
 }
 
+/// Sink receiving `(child_session_id, event)` pairs for child runs.
+pub type ChildEventSink = Arc<dyn Fn(String, loom_core::AgentEvent) + Send + Sync>;
+
 /// A live session: persisted JSONL log, model-visible projection, and agent.
 pub struct RuntimeSession {
     pub(crate) workspace: PathBuf,
@@ -97,6 +100,10 @@ pub struct RuntimeSession {
     pub(crate) extensions: Option<crate::extensions::SessionExtensions>,
     pub(crate) session_id_shared: Arc<Mutex<String>>,
     pub(crate) extension_ui_slot: ExtensionUiSlot,
+    pub(crate) user_input_slot: Arc<Mutex<Option<Arc<dyn loom_core::UserInputBroker>>>>,
+    pub(crate) child_event_sink: Arc<Mutex<Option<ChildEventSink>>>,
+    pub(crate) child_event_serializer:
+        Arc<Mutex<Option<Arc<dyn loom_app_server::ChildEventSerializer>>>>,
     pub(crate) extension_runtime: ExtensionRuntime,
     pub(crate) hook_config: RuntimeHooks,
     pub(crate) prompt_capture: PromptCapture,
@@ -235,14 +242,9 @@ impl RuntimeSession {
             hooks: &hooks,
         })?;
         let resources = loaded.resources;
-        let extension_host = loaded.host.or_else(|| hooks.extension_host.clone());
+        let extension_host = loaded.host;
         let extensions = loaded.extensions;
-        let extension_provider = hooks.extension_provider.clone().or_else(|| {
-            extension_host.clone().map(|host| {
-                Arc::new(HostExtensionProvider::new(host, scope.clone()))
-                    as Arc<dyn SessionExtensionProvider>
-            })
-        });
+        let extension_provider = loaded.provider;
         if let Some(extension_provider) = &extension_provider {
             extension_provider.update_scope(&scope);
         }
@@ -288,6 +290,9 @@ impl RuntimeSession {
             extensions,
             session_id_shared,
             extension_ui_slot,
+            user_input_slot: Arc::new(Mutex::new(None)),
+            child_event_sink: Arc::new(Mutex::new(None)),
+            child_event_serializer: Arc::new(Mutex::new(None)),
             extension_runtime,
             hook_config,
             prompt_capture: PromptCapture::new(),

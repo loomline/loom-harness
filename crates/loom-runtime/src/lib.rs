@@ -49,10 +49,10 @@ pub use context_files::{
 };
 pub use extension_ui::{ExtensionUiSlot, SessionExtensionUiBroker, extension_ui_slot};
 pub use extensions::{
-    InstalledPackage, PackageDiagnostic, PackageLayer, PackageLayerOptions, ResourceMergeOptions,
-    ResourcePolicyFn, SessionExtensions, build_package_manager, discover_installed_packages,
-    discover_package_layer, merge_resource_sets, merge_resources, merge_resources_blocking,
-    package_manager_config,
+    ExtensionBusSink, ExtensionCacheSink, InstalledPackage, PackageDiagnostic, PackageLayer,
+    PackageLayerOptions, ResourceMergeOptions, ResourcePolicyFn, SessionExtensions,
+    build_package_manager, discover_installed_packages, discover_package_layer,
+    merge_resource_sets, merge_resources, merge_resources_blocking, package_manager_config,
 };
 pub use loom_packages::PackageValidator;
 pub use mcp::{
