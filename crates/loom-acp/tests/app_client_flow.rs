@@ -5,14 +5,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use loom_acp::{AppClientBackend, Incoming, RequestId, Response, RpcError, error_codes};
-use loom_app_server::{ServerConfig, serve};
+use loom_app_server::{ApprovalRecorder, ServerConfig, serve};
 use loom_core::{
     ContentBlock, ErrorKind, LoomError, Message, ModelEvent, ModelProvider, ModelRequest,
     ModelStream, Role, StopReason,
 };
 use loom_testing::{MemoryBlobStore, ScriptedProvider};
 use serde_json::{Value, json};
-use support::test_backend::backend_factory;
+use support::test_backend::{RecordingApproval, backend_factory_with_recorder};
 use support::{AcpTestClient, initialize_params, spawn_acp};
 use tempfile::TempDir;
 use tokio::sync::mpsc;
@@ -73,6 +73,16 @@ async fn spawn_stack(
     require_approval: bool,
     provider: Arc<dyn ModelProvider>,
 ) -> Stack {
+    spawn_stack_with(workspace, require_approval, provider, None, false).await
+}
+
+async fn spawn_stack_with(
+    workspace: &Path,
+    require_approval: bool,
+    provider: Arc<dyn ModelProvider>,
+    approval_recorder: Option<Arc<dyn ApprovalRecorder>>,
+    always_allow: bool,
+) -> Stack {
     let (backend_io, mut proxy_client) = tokio::io::duplex(512 * 1024);
     let (mut proxy_server, server_io) = tokio::io::duplex(512 * 1024);
     let proxy_handle = tokio::spawn(async move {
@@ -80,11 +90,17 @@ async fn spawn_stack(
     });
     let (read, write) = tokio::io::split(server_io);
     let server_config = ServerConfig::new(Arc::new(MemoryBlobStore::default()));
-    let factory = backend_factory(workspace.to_path_buf(), provider, require_approval);
+    let factory = backend_factory_with_recorder(
+        workspace.to_path_buf(),
+        provider,
+        require_approval,
+        approval_recorder,
+    );
     let app_handle = tokio::spawn(async move { serve(read, write, server_config, factory).await });
     let backend = AppClientBackend::connect_stream(backend_io)
         .await
-        .expect("connect app client backend");
+        .expect("connect app client backend")
+        .with_always_allow(always_allow);
     let (client, acp_handle) = spawn_acp(Arc::new(backend)).await;
     Stack {
         client,
@@ -275,6 +291,16 @@ async fn tool_calls_and_permission_requests_map_over_acp() {
                 let params = request.params.as_ref().expect("params");
                 assert_eq!(params["sessionId"], session_id);
                 assert_eq!(params["toolCall"]["toolCallId"], "call-write");
+                let option_ids: Vec<&str> = params["options"]
+                    .as_array()
+                    .expect("options")
+                    .iter()
+                    .map(|option| option["optionId"].as_str().expect("optionId"))
+                    .collect();
+                assert_eq!(
+                    option_ids,
+                    vec!["allow_once", "reject_once", "reject_always"]
+                );
                 permission_tool_call = Some(params["toolCall"]["toolCallId"].clone());
                 stack
                     .client
@@ -362,6 +388,99 @@ async fn tool_calls_and_permission_requests_map_over_acp() {
     assert_eq!(failed["toolCallId"], "call-reject");
     assert!(!env.workspace().join("reject.txt").exists());
     assert_eq!(scripted.requests().len(), 4);
+
+    drop(stack.client);
+    let _ = tokio::time::timeout(Duration::from_secs(2), stack.acp_handle).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), stack.app_handle).await;
+}
+
+#[tokio::test]
+async fn allow_always_is_offered_with_recorder_and_records_approval() {
+    let env = TestEnv::new();
+    let scripted = Arc::new(ScriptedProvider::new(vec![
+        tool_call_response(
+            "call-one",
+            "write",
+            json!({"path": "one.txt", "content": "first"}),
+        ),
+        tool_call_response(
+            "call-two",
+            "write",
+            json!({"path": "two.txt", "content": "second"}),
+        ),
+        text_response("done"),
+    ]));
+    let provider: Arc<dyn ModelProvider> = scripted;
+    let recorder = RecordingApproval::new();
+    let mut stack = spawn_stack_with(
+        env.workspace(),
+        true,
+        provider,
+        Some(recorder.clone()),
+        true,
+    )
+    .await;
+    initialize_acp(&mut stack.client).await;
+    let session_id = new_session(&mut stack.client, env.workspace()).await;
+
+    let prompt_id = send_prompt(&mut stack.client, &session_id, "write two files").await;
+    let mut permission_requests = 0;
+    let mut updates = Vec::new();
+    let result = loop {
+        match stack.client.next().await {
+            Incoming::Notification(notification) if notification.method == "session/update" => {
+                updates.push(notification.params.expect("params")["update"].clone());
+            }
+            Incoming::Request(request) => {
+                assert_eq!(request.method, "session/request_permission");
+                permission_requests += 1;
+                let params = request.params.as_ref().expect("params");
+                let option_ids: Vec<&str> = params["options"]
+                    .as_array()
+                    .expect("options")
+                    .iter()
+                    .map(|option| option["optionId"].as_str().expect("optionId"))
+                    .collect();
+                assert_eq!(
+                    option_ids,
+                    vec!["allow_once", "allow_always", "reject_once", "reject_always"]
+                );
+                stack
+                    .client
+                    .send_response(
+                        request.id,
+                        json!({"outcome": {"outcome": "selected", "optionId": "allow_always"}}),
+                    )
+                    .await;
+            }
+            Incoming::Response(Response::Success { id, result }) if id == prompt_id => {
+                break result;
+            }
+            Incoming::Response(Response::Error { id, error }) if id == prompt_id => {
+                panic!("prompt failed: {error:?}");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    };
+    assert_eq!(result["stopReason"], "end_turn");
+    assert_eq!(
+        permission_requests, 1,
+        "remembered approval must skip the second prompt"
+    );
+    let text: String = updates
+        .iter()
+        .filter_map(|update| update_text(update, "agent_message_chunk"))
+        .collect();
+    assert_eq!(text, "done");
+    assert_eq!(
+        std::fs::read_to_string(env.workspace().join("one.txt")).unwrap(),
+        "first"
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.workspace().join("two.txt")).unwrap(),
+        "second"
+    );
+    assert_eq!(recorder.calls.lock().unwrap().len(), 1);
 
     drop(stack.client);
     let _ = tokio::time::timeout(Duration::from_secs(2), stack.acp_handle).await;

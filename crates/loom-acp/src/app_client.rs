@@ -1,14 +1,18 @@
 //! Backend that bridges ACP to a loom app-server through `loom-app-client`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use loom_app_client::{
-    AppClient, ClientConfig, ClientError, ClientEvent, EventStream, PromptContent,
-    StreamingBehavior, error_codes,
+    AppClient, ClientConfig, ClientError, ClientEvent, CursorAdvance, EventStream,
+    ExtensionUiAction, ExtensionUiShowParams, ExtensionUiUpdateParams, PromptContent,
+    SessionCursor, SessionEventParams, SessionIdResult, SessionLoadResult, StreamingBehavior,
+    error_codes, methods,
 };
+use serde_json::json;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -17,6 +21,9 @@ use crate::backend::{AcpBackend, AcpEventSink};
 use crate::error::AcpError;
 use crate::mapper::EventMapper;
 use crate::protocol::{AcpPromptBlock, AcpStopReason, RequestPermissionOutcome};
+
+/// Maximum gap recoveries allowed within one prompt before failing closed.
+const MAX_EVENT_RECOVERIES: usize = 4;
 
 /// Default app-server client identity advertised during `initialize`.
 pub fn default_client_config() -> ClientConfig {
@@ -28,12 +35,82 @@ pub struct AppClientBackend {
     client: AppClient,
     shared: Arc<RouterShared>,
     router: Mutex<Option<JoinHandle<()>>>,
+    workspace_root: Option<String>,
+    always_allow: bool,
+}
+
+enum PromptEvent {
+    Session(Box<SessionEventParams>),
+    ExtensionUiShow(ExtensionUiShowParams),
+    ExtensionUiUpdate(ExtensionUiUpdateParams),
+    ExtensionUiClose,
 }
 
 struct RouterShared {
-    subscriptions:
-        Mutex<HashMap<String, mpsc::UnboundedSender<loom_app_client::SessionEventParams>>>,
+    subscriptions: Mutex<HashMap<String, mpsc::UnboundedSender<PromptEvent>>>,
+    ui_sessions: Mutex<HashMap<String, String>>,
+    cursors: Mutex<HashMap<String, SessionCursor>>,
+    sessions: Mutex<HashSet<String>>,
     disconnected: AtomicBool,
+}
+
+impl RouterShared {
+    fn new() -> Self {
+        Self {
+            subscriptions: Mutex::new(HashMap::new()),
+            ui_sessions: Mutex::new(HashMap::new()),
+            cursors: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashSet::new()),
+            disconnected: AtomicBool::new(false),
+        }
+    }
+
+    fn track_session(&self, session_id: &str) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(session_id.to_string());
+    }
+
+    fn session_ids(&self) -> Vec<String> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    fn cursor(&self, session_id: &str) -> Option<SessionCursor> {
+        self.cursors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(session_id)
+            .cloned()
+    }
+
+    fn store_cursor(&self, cursor: &SessionCursor) {
+        self.cursors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(cursor.session_id.clone(), cursor.clone());
+    }
+
+    fn clear_after_shutdown(&self) {
+        self.disconnected.store(true, Ordering::SeqCst);
+        self.subscriptions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.ui_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
 }
 
 struct SubscriptionGuard {
@@ -103,29 +180,68 @@ impl AppClientBackend {
         client: AppClient,
         events: EventStream,
     ) -> Result<Self, AcpError> {
-        client.initialize().await.map_err(map_client_error)?;
-        Ok(Self::from_parts(client, events))
+        let result = client.initialize().await.map_err(map_client_error)?;
+        let workspace_root = result
+            .workspace
+            .map(|workspace| workspace.root)
+            .filter(|root| !root.trim().is_empty());
+        Ok(Self::from_parts_with_workspace(
+            client,
+            events,
+            workspace_root,
+            false,
+        ))
     }
 
     /// Attaches to a client/event stream pair whose app-server connection is
     /// already initialized by the caller.
     pub fn from_parts(client: AppClient, events: EventStream) -> Self {
-        let shared = Arc::new(RouterShared {
-            subscriptions: Mutex::new(HashMap::new()),
-            disconnected: AtomicBool::new(false),
-        });
-        let router = tokio::spawn(route_events(events, shared.clone()));
+        Self::from_parts_with_workspace(client, events, None, false)
+    }
+
+    fn from_parts_with_workspace(
+        client: AppClient,
+        events: EventStream,
+        workspace_root: Option<String>,
+        always_allow: bool,
+    ) -> Self {
+        let shared = Arc::new(RouterShared::new());
+        let router = tokio::spawn(route_events(events, shared.clone(), client.clone()));
         Self {
             client,
             shared,
             router: Mutex::new(Some(router)),
+            workspace_root,
+            always_allow,
         }
+    }
+
+    /// Enables the `allow_always` permission option. Only set this when the
+    /// connected app-server session backend can record remembered approvals;
+    /// the protocol does not yet advertise an approval-recorder capability.
+    pub fn with_always_allow(mut self, supported: bool) -> Self {
+        self.always_allow = supported;
+        self
     }
 
     /// Underlying app-server client, for protocol operations outside the ACP
     /// subset (models, commands, extensions).
     pub fn client(&self) -> &AppClient {
         &self.client
+    }
+
+    fn validate_cwd(&self, cwd: &str) -> Result<(), AcpError> {
+        if cwd.trim().is_empty() {
+            return Err(AcpError::invalid_params("cwd must not be empty"));
+        }
+        if let Some(root) = &self.workspace_root
+            && !paths_match(cwd, root)
+        {
+            return Err(AcpError::invalid_params(format!(
+                "cwd {cwd} does not match app-server workspace {root}"
+            )));
+        }
+        Ok(())
     }
 
     fn stop_router(&self) {
@@ -146,40 +262,108 @@ impl Drop for AppClientBackend {
     }
 }
 
-async fn route_events(mut events: EventStream, shared: Arc<RouterShared>) {
+fn paths_match(left: &str, right: &str) -> bool {
+    let left_path = Path::new(left);
+    let right_path = Path::new(right);
+    if left_path == right_path {
+        return true;
+    }
+    match (
+        std::fs::canonicalize(left_path),
+        std::fs::canonicalize(right_path),
+    ) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
+fn send_to_session(shared: &RouterShared, session_id: &str, event: PromptEvent) -> bool {
+    let sender = shared
+        .subscriptions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(session_id)
+        .cloned();
+    match sender {
+        Some(sender) => sender.send(event).is_ok(),
+        None => false,
+    }
+}
+
+async fn route_events(mut events: EventStream, shared: Arc<RouterShared>, client: AppClient) {
     while let Some(event) = events.recv().await {
         match event {
             ClientEvent::Session(params) => {
                 let session_id = params.session_id.clone();
-                let sender = shared
-                    .subscriptions
+                let _ =
+                    send_to_session(&shared, &session_id, PromptEvent::Session(Box::new(params)));
+            }
+            ClientEvent::ExtensionUiShow(params) => {
+                let session_id = params.session_id.clone();
+                let request_id = params.request_id.clone();
+                shared
+                    .ui_sessions
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .get(&session_id)
-                    .cloned();
-                if let Some(sender) = sender
-                    && sender.send(params).is_err()
-                {
+                    .insert(request_id.clone(), session_id.clone());
+                if !send_to_session(&shared, &session_id, PromptEvent::ExtensionUiShow(params)) {
+                    // No active prompt can surface the fallback; fail closed by
+                    // resolving the extension UI request as cancelled.
                     shared
-                        .subscriptions
+                        .ui_sessions
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .remove(&session_id);
+                        .remove(&request_id);
+                    let client = client.clone();
+                    tokio::spawn(async move {
+                        let _ = client
+                            .extension_ui_resolve(
+                                &session_id,
+                                &request_id,
+                                ExtensionUiAction::Cancelled,
+                                BTreeMap::new(),
+                            )
+                            .await;
+                    });
+                }
+            }
+            ClientEvent::ExtensionUiUpdate(params) => {
+                let session_id = shared
+                    .ui_sessions
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(&params.request_id)
+                    .cloned();
+                if let Some(session_id) = session_id {
+                    let _ = send_to_session(
+                        &shared,
+                        &session_id,
+                        PromptEvent::ExtensionUiUpdate(params),
+                    );
+                }
+            }
+            ClientEvent::ExtensionUiClose(params) => {
+                let session_id = shared
+                    .ui_sessions
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&params.request_id);
+                if let Some(session_id) = session_id {
+                    let _ = send_to_session(&shared, &session_id, PromptEvent::ExtensionUiClose);
                 }
             }
             ClientEvent::Disconnected(_) => break,
-            // Extension UI and unknown notifications have no ACP mapping in
-            // this minimal adapter; protocol errors stay on the stream.
-            ClientEvent::ExtensionUiShow(_)
-            | ClientEvent::ExtensionUiUpdate(_)
-            | ClientEvent::ExtensionUiClose(_)
-            | ClientEvent::Notification { .. }
-            | ClientEvent::ProtocolError(_) => {}
+            ClientEvent::Notification { .. } | ClientEvent::ProtocolError(_) => {}
         }
     }
     shared.disconnected.store(true, Ordering::SeqCst);
     shared
         .subscriptions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+    shared
+        .ui_sessions
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clear();
@@ -213,12 +397,20 @@ fn prompt_content(blocks: Vec<AcpPromptBlock>) -> Result<Vec<PromptContent>, Acp
 
 #[async_trait]
 impl AcpBackend for AppClientBackend {
-    async fn create_session(&self, _cwd: &str) -> Result<String, AcpError> {
-        let result = self
+    async fn create_session(&self, cwd: &str) -> Result<String, AcpError> {
+        self.validate_cwd(cwd)?;
+        // The app-client typed wrapper has no `cwd` parameter yet; sending it
+        // forward-compatibly lets the app-server honor it once the protocol
+        // adds the field while current servers ignore the unknown parameter.
+        let value = self
             .client
-            .session_create(None)
+            .request_raw(methods::SESSION_CREATE, Some(json!({ "cwd": cwd })))
             .await
             .map_err(map_client_error)?;
+        let result: SessionIdResult = serde_json::from_value(value).map_err(|error| {
+            AcpError::backend(format!("invalid session/create result: {error}"))
+        })?;
+        self.shared.track_session(&result.session_id);
         Ok(result.session_id)
     }
 
@@ -226,9 +418,31 @@ impl AcpBackend for AppClientBackend {
         true
     }
 
-    async fn load_session(&self, session_id: &str, _cwd: Option<&str>) -> Result<(), AcpError> {
-        match self.client.session_load(session_id).await {
-            Ok(_) => Ok(()),
+    async fn load_session(&self, session_id: &str, cwd: Option<&str>) -> Result<(), AcpError> {
+        if session_id.trim().is_empty() {
+            return Err(AcpError::invalid_params("session_id must not be empty"));
+        }
+        if let Some(cwd) = cwd {
+            self.validate_cwd(cwd)?;
+        }
+        let params = match cwd {
+            Some(cwd) => json!({ "session_id": session_id, "cwd": cwd }),
+            None => json!({ "session_id": session_id }),
+        };
+        match self
+            .client
+            .request_raw(methods::SESSION_LOAD, Some(params))
+            .await
+        {
+            Ok(value) => {
+                let result: SessionLoadResult = serde_json::from_value(value).map_err(|error| {
+                    AcpError::backend(format!("invalid session/load result: {error}"))
+                })?;
+                self.shared.track_session(session_id);
+                self.shared
+                    .store_cursor(&SessionCursor::from_snapshot(&result.snapshot));
+                Ok(())
+            }
             Err(error) => {
                 if let Some(rpc) = error.as_rpc()
                     && rpc.code == error_codes::SESSION_NOT_FOUND
@@ -268,23 +482,110 @@ impl AcpBackend for AppClientBackend {
             shared: self.shared.clone(),
             session_id: session_id.to_string(),
         };
+        self.shared.track_session(session_id);
+        let previous_cursor = self.shared.cursor(session_id);
+        let subscribed = self
+            .client
+            .session_subscribe(session_id, previous_cursor.as_ref())
+            .await
+            .map_err(map_client_error)?;
+        // The subscribe snapshot is authoritative for the cursor; any replay
+        // notifications it triggers are at or below this sequence and are
+        // skipped as duplicates while the new turn starts above it.
+        let mut cursor = SessionCursor::from_snapshot(&subscribed.snapshot);
+        self.shared.store_cursor(&cursor);
         let prompt = self
             .client
             .session_prompt(session_id, content, StreamingBehavior::FollowUp)
             .await
             .map_err(map_client_error)?;
-        let mut mapper = EventMapper::new(prompt.turn_id, Some(self.client.clone()));
+        let target_turn = prompt.turn_id.clone();
+        let mut mapper = EventMapper::new(target_turn.clone(), Some(self.client.clone()))
+            .with_always_allow(self.always_allow);
+        let mut recoveries = 0usize;
         loop {
-            let Some(params) = rx.recv().await else {
+            let Some(event) = rx.recv().await else {
                 return Err(AcpError::transport(
                     "app-server disconnected while waiting for turn completion",
                 ));
             };
-            if params.session_id != session_id {
-                continue;
-            }
-            if let Some(stop) = mapper.map_event(params.event, &events) {
-                return Ok(stop);
+            match event {
+                PromptEvent::Session(params) => {
+                    let params = *params;
+                    if params.session_id != session_id {
+                        continue;
+                    }
+                    match cursor.advance(&params) {
+                        CursorAdvance::Ignored | CursorAdvance::Duplicate => continue,
+                        CursorAdvance::Transient => {
+                            // Live-only events do not advance the durable
+                            // cursor but are still mapped to ACP updates.
+                            if let Some(stop) = mapper.map_event(params.event, &events) {
+                                return Ok(stop);
+                            }
+                        }
+                        CursorAdvance::Advanced => {
+                            self.shared.store_cursor(&cursor);
+                            if let Some(stop) = mapper.map_event(params.event, &events) {
+                                return Ok(stop);
+                            }
+                        }
+                        CursorAdvance::Gap { expected, got }
+                        | CursorAdvance::EpochChanged { expected, got } => {
+                            recoveries += 1;
+                            if recoveries > MAX_EVENT_RECOVERIES {
+                                return Err(AcpError::backend(format!(
+                                    "event stream desync at seq {got} (expected {expected}) persisted after recovery"
+                                )));
+                            }
+                            let resumed = self
+                                .client
+                                .session_resume(&cursor)
+                                .await
+                                .map_err(map_client_error)?;
+                            // The snapshot is authoritative even when the
+                            // server also reports replayed events.
+                            cursor = SessionCursor::from_snapshot(&resumed.snapshot);
+                            self.shared.store_cursor(&cursor);
+                            let active_matches =
+                                resumed.snapshot.active_turn.as_ref().is_some_and(|active| {
+                                    match target_turn.as_deref() {
+                                        Some(target) => active.turn_id == target,
+                                        None => true,
+                                    }
+                                });
+                            if active_matches {
+                                mapper.mark_target_turn_seen();
+                                continue;
+                            }
+                            // The target turn ended while the stream was
+                            // resyncing; no terminal event will follow.
+                            return Ok(mapper.stop_from_snapshot());
+                        }
+                    }
+                }
+                PromptEvent::ExtensionUiShow(params) => {
+                    mapper.map_extension_ui(&params.extension, &params.document, &events);
+                    // ACP has no interactive extension UI; cancel the request
+                    // so the extension waiter does not block the turn.
+                    let client = self.client.clone();
+                    let session_id = session_id.to_string();
+                    let request_id = params.request_id;
+                    tokio::spawn(async move {
+                        let _ = client
+                            .extension_ui_resolve(
+                                &session_id,
+                                &request_id,
+                                ExtensionUiAction::Cancelled,
+                                BTreeMap::new(),
+                            )
+                            .await;
+                    });
+                }
+                PromptEvent::ExtensionUiUpdate(params) => {
+                    mapper.map_extension_ui("", &params.document, &events);
+                }
+                PromptEvent::ExtensionUiClose => {}
             }
         }
     }
@@ -301,6 +602,10 @@ impl AcpBackend for AppClientBackend {
         true
     }
 
+    fn supports_always_allow(&self) -> bool {
+        self.always_allow
+    }
+
     async fn resolve_permission(
         &self,
         interaction_id: &str,
@@ -309,7 +614,14 @@ impl AcpBackend for AppClientBackend {
         let resolution = match outcome {
             RequestPermissionOutcome::Selected { option_id } => match option_id.as_str() {
                 "allow_once" => loom_app_client::InteractionResolution::approved(),
-                "allow_always" => loom_app_client::InteractionResolution::approved_always(),
+                "allow_always" => {
+                    if !self.always_allow {
+                        return Err(AcpError::invalid_params(
+                            "allow_always is not supported by this backend",
+                        ));
+                    }
+                    loom_app_client::InteractionResolution::approved_always()
+                }
                 "reject_once" | "reject_always" => loom_app_client::InteractionResolution::denied(
                     Some("rejected by client".to_string()),
                 ),
@@ -329,8 +641,15 @@ impl AcpBackend for AppClientBackend {
     }
 
     async fn shutdown(&self) -> Result<(), AcpError> {
+        let session_ids = self.shared.session_ids();
+        for session_id in &session_ids {
+            let _ = self.client.session_cancel(session_id).await;
+        }
+        for session_id in &session_ids {
+            let _ = self.client.session_unsubscribe(session_id).await;
+        }
+        self.shared.clear_after_shutdown();
         self.stop_router();
-        let _ = self.client.is_connected();
         Ok(())
     }
 }

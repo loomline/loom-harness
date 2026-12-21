@@ -50,6 +50,13 @@ pub trait AcpBackend: Send + Sync {
         false
     }
 
+    /// Whether permission requests may offer the `allow_always` option. Only
+    /// enable this when the backend can record a remembered approval rule;
+    /// otherwise the client can select an option the backend rejects.
+    fn supports_always_allow(&self) -> bool {
+        false
+    }
+
     /// Apply the client's answer to a permission request emitted by
     /// [`AcpEvent::PermissionRequest`].
     async fn resolve_permission(

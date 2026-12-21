@@ -22,7 +22,7 @@ use crate::protocol::{
     AcpEvent, AcpStopReason, AgentCapabilities, AuthenticateParams, EmptyResult, InitializeParams,
     InitializeResult, PROTOCOL_VERSION, PromptCapabilities, RequestPermissionOutcome,
     RequestPermissionParams, RequestPermissionResult, SessionCancelParams, SessionLoadParams,
-    SessionNewParams, SessionNewResult, SessionPromptParams, SessionPromptResult,
+    SessionNewParams, SessionNewResult, SessionPromptParams, SessionPromptResult, SessionUpdate,
     SessionUpdateParams, methods,
 };
 use crate::wire::{
@@ -673,11 +673,38 @@ impl<B: AcpBackend + 'static> ServerState<B> {
             }
             Response::Error { .. } => RequestPermissionOutcome::Cancelled,
         };
-        let _ = self
+        if let Err(error) = self
             .backend
-            .resolve_permission(&pending.interaction_id, outcome)
-            .await;
-        let _ = pending.session_id;
+            .resolve_permission(&pending.interaction_id, outcome.clone())
+            .await
+        {
+            // The pending ACP request is already removed. Surface the failure
+            // and resolve the backend interaction as cancelled so the active
+            // turn is not left blocked on a permission that can never settle.
+            self.send_notification(
+                methods::SESSION_UPDATE,
+                SessionUpdateParams {
+                    session_id: pending.session_id.clone(),
+                    update: SessionUpdate::message_chunk(format!(
+                        "permission resolution failed: {error}; request cancelled"
+                    )),
+                },
+            );
+            let cancelled = if matches!(outcome, RequestPermissionOutcome::Cancelled) {
+                false
+            } else {
+                self.backend
+                    .resolve_permission(
+                        &pending.interaction_id,
+                        RequestPermissionOutcome::Cancelled,
+                    )
+                    .await
+                    .is_ok()
+            };
+            if !cancelled {
+                let _ = self.backend.cancel(&pending.session_id).await;
+            }
+        }
     }
 
     async fn clear_pending_permissions(&self, session_id: &str) {

@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+pub mod fake_app_server;
 pub mod test_backend;
 
 use std::collections::HashMap;
@@ -202,11 +203,13 @@ pub enum PromptMode {
 pub struct FakeBackend {
     next_session: AtomicUsize,
     pub load_supported: AtomicBool,
+    pub fail_always_allow: AtomicBool,
     pub created: Mutex<Vec<String>>,
     pub loads: Mutex<Vec<(String, Option<String>)>>,
     pub cancels: Mutex<Vec<String>>,
     pub prompts: Mutex<Vec<(String, Vec<AcpPromptBlock>)>>,
     pub outcomes: Mutex<HashMap<String, RequestPermissionOutcome>>,
+    pub resolve_attempts: Mutex<Vec<(String, RequestPermissionOutcome)>>,
     cancel_tokens: Mutex<HashMap<String, CancellationToken>>,
     resolve_notify: tokio::sync::Notify,
     pub modes: Mutex<HashMap<String, PromptMode>>,
@@ -218,11 +221,13 @@ impl FakeBackend {
         Self {
             next_session: AtomicUsize::new(1),
             load_supported: AtomicBool::new(false),
+            fail_always_allow: AtomicBool::new(false),
             created: Mutex::new(Vec::new()),
             loads: Mutex::new(Vec::new()),
             cancels: Mutex::new(Vec::new()),
             prompts: Mutex::new(Vec::new()),
             outcomes: Mutex::new(HashMap::new()),
+            resolve_attempts: Mutex::new(Vec::new()),
             cancel_tokens: Mutex::new(HashMap::new()),
             resolve_notify: tokio::sync::Notify::new(),
             modes: Mutex::new(HashMap::new()),
@@ -312,7 +317,7 @@ impl AcpBackend for FakeBackend {
                         "shell",
                         Some(json!({"cmd": "ls"})),
                     ),
-                    options: RequestPermissionParams::default_options(),
+                    options: RequestPermissionParams::options(self.supports_always_allow()),
                 });
                 loop {
                     if let Some(outcome) = self.outcomes.lock().unwrap().remove(&interaction_id) {
@@ -353,11 +358,27 @@ impl AcpBackend for FakeBackend {
         true
     }
 
+    fn supports_always_allow(&self) -> bool {
+        true
+    }
+
     async fn resolve_permission(
         &self,
         interaction_id: &str,
         outcome: RequestPermissionOutcome,
     ) -> Result<(), AcpError> {
+        self.resolve_attempts
+            .lock()
+            .unwrap()
+            .push((interaction_id.to_string(), outcome.clone()));
+        if self.fail_always_allow.load(Ordering::SeqCst)
+            && matches!(
+                &outcome,
+                RequestPermissionOutcome::Selected { option_id } if option_id == "allow_always"
+            )
+        {
+            return Err(AcpError::backend("remembered approvals are not supported"));
+        }
         self.outcomes
             .lock()
             .unwrap()

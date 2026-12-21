@@ -1,16 +1,63 @@
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use loom_app_server::{BackendFactory, BackendRequest, SessionBackend, SteerSink};
+use loom_app_server::{
+    ApprovalRecorder, BackendFactory, BackendRequest, RememberedApproval, SessionBackend, SteerSink,
+};
 use loom_core::{
-    AgentEndReason, AgentEvent, AgentInput, CancellationToken, ContentBlock, ErrorKind, LoomError,
-    Message, ModelEvent, ModelParams, ModelProvider, ModelRequest, PermissionBroker,
-    PermissionDecision, PermissionMode, PermissionRequest, StopReason, ToolAnnotations, ToolResult,
+    AgentEndReason, AgentEvent, AgentInput, CancellationToken, ContentBlock, ErrorKind,
+    InteractionKind, LoomError, Message, ModelEvent, ModelParams, ModelProvider, ModelRequest,
+    PendingInteraction, PermissionBroker, PermissionDecision, PermissionMode, PermissionRequest,
+    StopReason, ToolAnnotations, ToolResult,
 };
 use loom_session::{EntryKind, SessionStore};
 use loom_testing::MemorySessionStore;
 use serde_json::Value;
+
+struct ToolNameApproval {
+    tool_name: String,
+}
+
+impl RememberedApproval for ToolNameApproval {
+    fn matches(&self, request: &PermissionRequest) -> bool {
+        request.tool_name == self.tool_name
+    }
+}
+
+/// Test approval recorder that remembers a tool name and records each call.
+pub struct RecordingApproval {
+    pub calls: Mutex<Vec<PendingInteraction>>,
+}
+
+impl RecordingApproval {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            calls: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+impl ApprovalRecorder for RecordingApproval {
+    fn remember_tool_approval(
+        &self,
+        interaction: &PendingInteraction,
+    ) -> Result<Arc<dyn RememberedApproval>, LoomError> {
+        self.calls
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(interaction.clone());
+        let InteractionKind::ToolApproval { tool_name, .. } = &interaction.kind else {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                "only tool approvals can be remembered",
+            ));
+        };
+        Ok(Arc::new(ToolNameApproval {
+            tool_name: tool_name.clone(),
+        }))
+    }
+}
 
 struct NoopSteer;
 
@@ -26,6 +73,7 @@ struct ScriptedBackend {
     provider: Arc<dyn ModelProvider>,
     broker: Option<Arc<dyn PermissionBroker>>,
     require_approval: bool,
+    approval_recorder: Option<Arc<dyn ApprovalRecorder>>,
 }
 
 impl ScriptedBackend {
@@ -246,6 +294,10 @@ impl SessionBackend for ScriptedBackend {
     async fn compact(&mut self) -> Result<bool, LoomError> {
         Ok(false)
     }
+
+    fn approval_recorder(&self) -> Option<Arc<dyn ApprovalRecorder>> {
+        self.approval_recorder.clone()
+    }
 }
 
 /// Builds a minimal app-server backend over a scripted provider. The backend
@@ -256,6 +308,17 @@ pub fn backend_factory(
     workspace: PathBuf,
     provider: Arc<dyn ModelProvider>,
     require_approval: bool,
+) -> BackendFactory {
+    backend_factory_with_recorder(workspace, provider, require_approval, None)
+}
+
+/// Like [`backend_factory`] with an optional approval recorder installed on
+/// each session backend.
+pub fn backend_factory_with_recorder(
+    workspace: PathBuf,
+    provider: Arc<dyn ModelProvider>,
+    require_approval: bool,
+    approval_recorder: Option<Arc<dyn ApprovalRecorder>>,
 ) -> BackendFactory {
     let store: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::new());
     Arc::new(move |request: BackendRequest| {
@@ -277,6 +340,7 @@ pub fn backend_factory(
             provider: provider.clone(),
             broker: None,
             require_approval,
+            approval_recorder: approval_recorder.clone(),
         }))
     })
 }

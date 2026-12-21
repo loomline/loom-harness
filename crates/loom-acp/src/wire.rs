@@ -233,16 +233,19 @@ impl<'de> Deserialize<'de> for Response {
             Some(value) => serde_json::from_value(value).map_err(de::Error::custom)?,
             None => return Err(de::Error::missing_field("id")),
         };
-        match map.remove("error") {
-            Some(Value::Null) | None => {
-                let result = map.remove("result").unwrap_or(Value::Null);
-                Ok(Self::Success { id, result })
-            }
-            Some(error_value) => {
+        let result = map.remove("result");
+        let error = map.remove("error");
+        match (result, error) {
+            (Some(result), None | Some(Value::Null)) => Ok(Self::Success { id, result }),
+            (None, Some(error_value)) if !error_value.is_null() => {
                 let error: RpcError =
                     serde_json::from_value(error_value).map_err(de::Error::custom)?;
                 Ok(Self::Error { id, error })
             }
+            (Some(_), Some(_)) => Err(de::Error::custom(
+                "response must contain exactly one of result or error",
+            )),
+            (None, _) => Err(de::Error::custom("response must contain result or error")),
         }
     }
 }
@@ -368,17 +371,30 @@ pub fn parse_incoming(line: &str) -> Incoming {
             error: RpcError::invalid_request("response missing id"),
         };
     };
-    match map.remove("error") {
-        Some(Value::Null) | None => {
-            let result = map.remove("result").unwrap_or(Value::Null);
+    let result = map.remove("result");
+    let error = map.remove("error");
+    match (result, error) {
+        (Some(result), None | Some(Value::Null)) => {
             Incoming::Response(Response::Success { id, result })
         }
-        Some(error_value) => match serde_json::from_value::<RpcError>(error_value) {
-            Ok(error) => Incoming::Response(Response::Error { id, error }),
-            Err(error) => Incoming::Invalid {
-                id: Some(id),
-                error: RpcError::invalid_request(format!("invalid error object: {error}")),
-            },
+        (None, Some(error_value)) if !error_value.is_null() => {
+            match serde_json::from_value::<RpcError>(error_value) {
+                Ok(error) => Incoming::Response(Response::Error { id, error }),
+                Err(error) => Incoming::Invalid {
+                    id: Some(id),
+                    error: RpcError::invalid_request(format!("invalid error object: {error}")),
+                },
+            }
+        }
+        (Some(_), Some(_)) => Incoming::Invalid {
+            id: Some(id),
+            error: RpcError::invalid_request(
+                "response must contain exactly one of result or error",
+            ),
+        },
+        (None, _) => Incoming::Invalid {
+            id: Some(id),
+            error: RpcError::invalid_request("response must contain result or error"),
         },
     }
 }
@@ -537,6 +553,50 @@ mod tests {
         );
         let line = to_line(&error).unwrap();
         assert_eq!(parse_incoming(line.trim_end()), Incoming::Response(error));
+    }
+
+    #[test]
+    fn response_requires_result_or_error() {
+        let missing = r#"{"jsonrpc":"2.0","id":7}"#;
+        assert!(serde_json::from_str::<Response>(missing).is_err());
+        match parse_incoming(missing) {
+            Incoming::Invalid {
+                id: Some(RequestId::Number(7)),
+                error,
+            } => assert_eq!(error.code, error_codes::INVALID_REQUEST),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let null_error = r#"{"jsonrpc":"2.0","id":7,"error":null}"#;
+        assert!(serde_json::from_str::<Response>(null_error).is_err());
+        match parse_incoming(null_error) {
+            Incoming::Invalid {
+                id: Some(RequestId::Number(7)),
+                error,
+            } => assert_eq!(error.code, error_codes::INVALID_REQUEST),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let both =
+            r#"{"jsonrpc":"2.0","id":7,"result":null,"error":{"code":-32603,"message":"x"}}"#;
+        assert!(serde_json::from_str::<Response>(both).is_err());
+        match parse_incoming(both) {
+            Incoming::Invalid {
+                id: Some(RequestId::Number(7)),
+                error,
+            } => assert_eq!(error.code, error_codes::INVALID_REQUEST),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let null_result = r#"{"jsonrpc":"2.0","id":7,"result":null}"#;
+        assert_eq!(
+            serde_json::from_str::<Response>(null_result).unwrap(),
+            Response::success(7, Value::Null)
+        );
+        assert_eq!(
+            parse_incoming(null_result),
+            Incoming::Response(Response::success(7, Value::Null))
+        );
     }
 
     #[test]

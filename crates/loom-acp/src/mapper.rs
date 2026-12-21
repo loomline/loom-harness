@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use loom_app_client::{AppClient, MessageDelta, SessionEvent, ToolUpdate};
+use loom_app_client::{AppClient, MessageDelta, SessionEvent, ToolUpdate, UiDocument, UiNode};
 use loom_core::{
     AgentEndReason, ContentBlock as CoreContentBlock, InteractionKind, InteractionResolution, Role,
     StopReason, ToolResult,
@@ -30,6 +30,7 @@ pub(crate) struct EventMapper {
     streams: HashMap<String, StreamFlags>,
     last_plan: Option<String>,
     client: Option<AppClient>,
+    allow_always: bool,
 }
 
 impl EventMapper {
@@ -41,7 +42,53 @@ impl EventMapper {
             streams: HashMap::new(),
             last_plan: None,
             client,
+            // Fail closed: keep `allow_always` out of options unless the
+            // backend explicitly reports remembered-approval support.
+            allow_always: false,
         }
+    }
+
+    pub(crate) fn with_always_allow(mut self, allow_always: bool) -> Self {
+        self.allow_always = allow_always;
+        self
+    }
+
+    /// Marks the target turn as active after an authoritative snapshot showed
+    /// it running, so its later terminal `AgentEnd` is not ignored as stale.
+    pub(crate) fn mark_target_turn_seen(&mut self) {
+        if self.target_turn.is_some() {
+            self.seen_target_turn = true;
+        }
+    }
+
+    /// Stop reason used when a resync snapshot shows no active target turn and
+    /// no terminal event can arrive anymore.
+    pub(crate) fn stop_from_snapshot(&mut self) -> AcpStopReason {
+        self.turn_end_stop.take().unwrap_or(AcpStopReason::EndTurn)
+    }
+
+    /// Maps a protocol extension UI document to a plain-text fallback update.
+    /// ACP has no interactive extension UI surface; the caller resolves the
+    /// pending UI request as cancelled so the extension waiter never hangs.
+    pub(crate) fn map_extension_ui(
+        &mut self,
+        extension: &str,
+        document: &UiDocument,
+        events: &AcpEventSink,
+    ) {
+        let body = ui_document_text(document);
+        if body.is_empty() {
+            return;
+        }
+        let prefix = if extension.is_empty() {
+            "extension ui".to_string()
+        } else {
+            format!("extension ui ({extension})")
+        };
+        emit(
+            events,
+            SessionUpdate::message_chunk(format!("{prefix}: {body}")),
+        );
     }
 
     /// Applies one session event and returns the stop reason when the target
@@ -236,7 +283,7 @@ impl EventMapper {
                         events(AcpEvent::PermissionRequest {
                             interaction_id: interaction.id,
                             tool_call: PermissionToolCall::new(call_id, title, Some(arguments)),
-                            options: RequestPermissionParams::default_options(),
+                            options: RequestPermissionParams::options(self.allow_always),
                         });
                     }
                     InteractionKind::UserInput { .. } => {
@@ -272,13 +319,24 @@ impl EventMapper {
                 }
                 None
             }
+            SessionEvent::Error { error, turn_id } => {
+                if turn_id
+                    .as_deref()
+                    .is_none_or(|turn_id| self.turn_is_target(turn_id))
+                {
+                    emit(
+                        events,
+                        SessionUpdate::message_chunk(format!("error: {}", error.message)),
+                    );
+                }
+                None
+            }
             SessionEvent::AgentStart
             | SessionEvent::InteractionResolved { .. }
             | SessionEvent::RetryStart { .. }
             | SessionEvent::RetryEnd { .. }
             | SessionEvent::CompactionStart { .. }
             | SessionEvent::CompactionEnd { .. }
-            | SessionEvent::Error { .. }
             | SessionEvent::ExtensionState { .. }
             | SessionEvent::UiDescriptors { .. } => None,
             _ => None,
@@ -326,6 +384,94 @@ fn plan_entries(contents: &str) -> Vec<PlanEntry> {
             status: PlanEntryStatus::Pending,
         })
         .collect()
+}
+
+fn ui_document_text(document: &UiDocument) -> String {
+    let mut lines = Vec::new();
+    if let Some(title) = &document.title
+        && !title.is_empty()
+    {
+        lines.push(title.clone());
+    }
+    for node in &document.body {
+        render_ui_node(node, &mut lines);
+    }
+    lines.join("\n")
+}
+
+fn render_ui_node(node: &UiNode, out: &mut Vec<String>) {
+    match node {
+        UiNode::Text { text, link } => {
+            let mut line = text.clone();
+            if let Some(link) = link {
+                if !line.is_empty() {
+                    line.push(' ');
+                }
+                line.push_str(&format!("({link})"));
+            }
+            if !line.is_empty() {
+                out.push(line);
+            }
+        }
+        UiNode::Row { children }
+        | UiNode::Form {
+            fields: children, ..
+        } => {
+            for child in children {
+                render_ui_node(child, out);
+            }
+        }
+        UiNode::Select {
+            label,
+            options,
+            default,
+            ..
+        } => {
+            let mut line = label.clone();
+            if !options.is_empty() {
+                line.push_str(&format!(": {}", options.join(", ")));
+            }
+            if let Some(default) = default {
+                line.push_str(&format!(" (default: {default})"));
+            }
+            if !line.is_empty() {
+                out.push(line);
+            }
+        }
+        UiNode::Confirm { label, .. } | UiNode::Input { label, .. } => {
+            if !label.is_empty() {
+                out.push(label.clone());
+            }
+        }
+        UiNode::List { items } => {
+            for item in items {
+                let mut line = item.label.clone();
+                if let Some(detail) = &item.detail {
+                    line.push_str(&format!(": {detail}"));
+                }
+                if let Some(link) = &item.link {
+                    line.push_str(&format!(" ({link})"));
+                }
+                if !line.is_empty() {
+                    out.push(line);
+                }
+            }
+        }
+        UiNode::Progress {
+            label,
+            current,
+            total,
+        } => {
+            let progress = match total {
+                Some(total) => format!("{current}/{total}"),
+                None => current.to_string(),
+            };
+            match label {
+                Some(label) if !label.is_empty() => out.push(format!("{label}: {progress}")),
+                _ => out.push(progress),
+            }
+        }
+    }
 }
 
 fn render_authored_blocks(blocks: &[CoreContentBlock], out: &mut Vec<ToolCallContent>) {
@@ -402,7 +548,7 @@ mod tests {
     #[test]
     fn maps_deltas_tools_permissions_and_max_tokens_stop() {
         let (sink, recorded) = recorder();
-        let mut mapper = EventMapper::new(Some("t1".to_string()), None);
+        let mut mapper = EventMapper::new(Some("t1".to_string()), None).with_always_allow(true);
 
         let events = [
             json!({"type": "turn_start", "turn_id": "t1", "index": 0}),
@@ -654,6 +800,67 @@ mod tests {
                 },
                 SessionUpdate::Plan { entries: vec![] }
             ]
+        );
+    }
+
+    #[test]
+    fn error_events_surface_text_and_always_allow_is_opt_in() {
+        let (sink, recorded) = recorder();
+        let mut mapper = EventMapper::new(None, None);
+        mapper.map_event(
+            event(json!({
+                "type": "error",
+                "error": {"kind": "upstream", "message": "boom"}
+            })),
+            &sink,
+        );
+        assert_eq!(
+            updates(&recorded),
+            vec![SessionUpdate::message_chunk("error: boom")]
+        );
+
+        mapper.map_event(
+            event(json!({
+                "type": "interaction_pending",
+                "interaction": {
+                    "id": "int-1",
+                    "kind": {
+                        "type": "tool_approval",
+                        "call_id": "call-1",
+                        "tool_name": "shell",
+                        "arguments": {}
+                    }
+                }
+            })),
+            &sink,
+        );
+        let options = match recorded.lock().unwrap().last().unwrap() {
+            AcpEvent::PermissionRequest { options, .. } => options.clone(),
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert_eq!(
+            options
+                .iter()
+                .map(|option| option.option_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["allow_once", "reject_once", "reject_always"]
+        );
+
+        let document: UiDocument = serde_json::from_value(json!({
+            "title": "Confirm",
+            "body": [
+                {"type": "text", "text": "proceed?"},
+                {"type": "confirm", "id": "ok", "label": "Yes"}
+            ]
+        }))
+        .unwrap();
+        let (sink, recorded) = recorder();
+        mapper.map_extension_ui("demo", &document, &sink);
+        assert_eq!(
+            updates(&recorded),
+            vec![SessionUpdate::message_chunk(
+                "extension ui (demo): Confirm\nproceed?\nYes"
+            )]
         );
     }
 

@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use loom_acp::{
-    AcpPromptBlock, AcpServerConfig, Incoming, RequestId, Response, RpcError, error_codes,
+    AcpPromptBlock, AcpServerConfig, Incoming, RequestId, RequestPermissionOutcome, Response,
+    RpcError, error_codes,
 };
 use serde_json::{Value, json};
 use support::{
@@ -404,6 +405,134 @@ async fn permission_request_roundtrip_maps_client_outcome() {
         }
     }
     assert!(saw_cancelled);
+
+    drop(client);
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+}
+
+#[tokio::test]
+async fn failed_permission_resolution_cancels_and_surfaces_error_without_hanging() {
+    let backend = Arc::new(FakeBackend::new(PromptMode::Simple {
+        reply: "ok".to_string(),
+    }));
+    backend
+        .fail_always_allow
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (mut client, handle) = initialized_client(backend.clone()).await;
+    let session_id = new_session(&mut client, "/tmp/work").await;
+    backend.set_mode(
+        &session_id,
+        PromptMode::Permission {
+            interaction_id: "int-fail".to_string(),
+            tool_call_id: "call-1".to_string(),
+        },
+    );
+
+    let prompt_id = client
+        .send_request(
+            "session/prompt",
+            Some(json!({
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "run shell"}]
+            })),
+        )
+        .await;
+    let permission_id = match client.next().await {
+        Incoming::Request(request) => {
+            assert_eq!(request.method, "session/request_permission");
+            request.id
+        }
+        other => panic!("unexpected: {other:?}"),
+    };
+    client
+        .send_response(
+            permission_id,
+            json!({"outcome": {"outcome": "selected", "optionId": "allow_always"}}),
+        )
+        .await;
+
+    let mut saw_error = false;
+    let mut saw_cancelled = false;
+    loop {
+        match client.next().await {
+            Incoming::Notification(notification) => {
+                let params = notification.params.unwrap();
+                let Some(text) = params["update"]["content"]["text"].as_str() else {
+                    continue;
+                };
+                if text.contains("permission resolution failed") {
+                    saw_error = true;
+                }
+                if text == "outcome:cancelled" {
+                    saw_cancelled = true;
+                }
+            }
+            Incoming::Response(Response::Success { id, result }) if id == prompt_id => {
+                assert_eq!(result["stopReason"], "end_turn");
+                break;
+            }
+            Incoming::Response(Response::Error { id, error }) if id == prompt_id => {
+                panic!("prompt failed: {error:?}");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+    assert!(
+        saw_error,
+        "failed resolution must be surfaced to the client"
+    );
+    assert!(
+        saw_cancelled,
+        "failed resolution must fall back to cancelling the interaction"
+    );
+    {
+        let attempts = backend.resolve_attempts.lock().unwrap();
+        assert!(attempts.iter().any(|(id, outcome)| {
+            id == "int-fail"
+                && matches!(
+                    outcome,
+                    RequestPermissionOutcome::Selected { option_id } if option_id == "allow_always"
+                )
+        }));
+        assert!(attempts.iter().any(|(id, outcome)| {
+            id == "int-fail" && matches!(outcome, RequestPermissionOutcome::Cancelled)
+        }));
+    }
+
+    // The failed interaction was removed: the next prompt with the same
+    // interaction id resolves normally instead of staying wedged.
+    backend
+        .fail_always_allow
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let prompt_id = client
+        .send_request(
+            "session/prompt",
+            Some(json!({
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "run again"}]
+            })),
+        )
+        .await;
+    let permission_id = match client.next().await {
+        Incoming::Request(request) => request.id,
+        other => panic!("unexpected: {other:?}"),
+    };
+    client
+        .send_response(
+            permission_id,
+            json!({"outcome": {"outcome": "selected", "optionId": "allow_once"}}),
+        )
+        .await;
+    loop {
+        match client.next().await {
+            Incoming::Notification(_) => {}
+            Incoming::Response(Response::Success { id, result }) if id == prompt_id => {
+                assert_eq!(result["stopReason"], "end_turn");
+                break;
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
 
     drop(client);
     let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
