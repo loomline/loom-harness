@@ -395,6 +395,12 @@ impl RuntimeSession {
             .clone()
     }
 
+    /// Shared user-input slot, so host tools constructed before the session can
+    /// observe brokers installed later by a backend.
+    pub fn user_input_slot(&self) -> crate::services::UserInputSlot {
+        Arc::clone(&self.user_input_slot)
+    }
+
     /// Install the sink receiving `(child_session_id, event)` pairs for child
     /// runs.
     pub fn set_child_event_sink(

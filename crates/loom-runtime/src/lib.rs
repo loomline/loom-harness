@@ -73,7 +73,7 @@ pub use provider::{
 };
 pub use services::{
     Clock, DEFAULT_SESSIONS_SUBDIR, SessionEventSink, SessionOptions, SessionServices, SystemClock,
-    options_api_key_store, session_services,
+    UserInputSlot, options_api_key_store, session_services,
 };
 pub use session::{
     CommandHandler, CommandHandlerFn, ContextUsage, HostExtensionProvider, PromptAssembler,

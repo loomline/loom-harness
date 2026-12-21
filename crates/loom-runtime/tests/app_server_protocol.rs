@@ -466,3 +466,29 @@ async fn factory_default_backend_reports_accurate_session_info() {
         Some("high")
     );
 }
+
+#[tokio::test]
+async fn injected_user_input_slot_observes_backend_broker() {
+    let env = TestEnv::new();
+    let slot: loom_runtime::UserInputSlot = Default::default();
+    let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
+    let factory = app_server_factory(
+        env.paths(),
+        bypass_config("gpt-4o-mini"),
+        env.options().with_user_input_slot(slot.clone()),
+        RuntimeHooks::default(),
+        Some(provider),
+    );
+    let mut backend = factory(loom_app_server::BackendRequest {
+        session_id: None,
+        model: None,
+        capabilities: loom_app_server::BackendCapabilities::default(),
+    })
+    .expect("create backend");
+    assert!(slot.lock().unwrap().is_none());
+    let broker: Arc<dyn UserInputBroker> = Arc::new(RecordingUserInput::new("yes"));
+    backend.set_user_input_broker(Some(broker));
+    assert!(slot.lock().unwrap().is_some());
+    backend.set_user_input_broker(None);
+    assert!(slot.lock().unwrap().is_none());
+}

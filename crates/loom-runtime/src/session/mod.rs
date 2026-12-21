@@ -272,6 +272,7 @@ impl RuntimeSession {
         let permission_broker = hooks.permission_broker.clone();
         let plan_state = hooks.plan_state.clone();
         let hook_config = hooks;
+        let user_input_slot = services.user_input_slot().unwrap_or_default();
         let mut session = Self {
             workspace,
             config,
@@ -299,7 +300,7 @@ impl RuntimeSession {
             extensions,
             session_id_shared,
             extension_ui_slot,
-            user_input_slot: Arc::new(Mutex::new(None)),
+            user_input_slot,
             child_event_sink: Arc::new(Mutex::new(None)),
             child_event_serializer: Arc::new(Mutex::new(None)),
             extension_runtime,

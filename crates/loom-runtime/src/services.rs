@@ -64,6 +64,11 @@ pub trait SessionEventSink: Send + Sync {
     fn on_event(&self, event: &AgentEvent);
 }
 
+/// Shared slot holding the active user-input broker. Hosts and tools capture
+/// the same slot before a session is built so backend-installed brokers reach
+/// interactive tools without the tool knowing about the session.
+pub type UserInputSlot = Arc<Mutex<Option<Arc<dyn loom_core::UserInputBroker>>>>;
+
 /// Host-supplied overrides for services a runtime session depends on.
 ///
 /// Extensions are enabled by default when a host supplies an
@@ -101,6 +106,9 @@ pub struct SessionOptions {
     /// Optional static validator for package entry scripts; hosts that
     /// understand a script runtime inject it (for example the Lua validator).
     pub package_validator: Option<Arc<dyn PackageValidator>>,
+    /// Shared user-input slot; when supplied, `set_user_input_broker` writes
+    /// this slot so host tools that captured it observe the broker.
+    pub user_input_slot: Option<UserInputSlot>,
 }
 
 impl SessionOptions {
@@ -230,6 +238,12 @@ impl SessionOptions {
         self.package_validator = Some(validator);
         self
     }
+
+    /// Share a user-input slot between the session and host tools.
+    pub fn with_user_input_slot(mut self, slot: UserInputSlot) -> Self {
+        self.user_input_slot = Some(slot);
+        self
+    }
 }
 
 /// Resolve the API key store from options, defaulting to the provider crate's
@@ -265,6 +279,7 @@ pub struct SessionServices {
     extensions_disabled: bool,
     extension_features: Vec<String>,
     package_validator: Option<Arc<dyn PackageValidator>>,
+    user_input_slot: Option<UserInputSlot>,
 }
 
 impl SessionServices {
@@ -317,7 +332,13 @@ impl SessionServices {
             extensions_disabled,
             extension_features: options.extension_features,
             package_validator: options.package_validator,
+            user_input_slot: options.user_input_slot,
         }
+    }
+
+    /// Host-supplied shared user-input slot, when one was injected.
+    pub fn user_input_slot(&self) -> Option<UserInputSlot> {
+        self.user_input_slot.clone()
     }
 
     /// Resolved extension host factory, or `None` when extensions are
