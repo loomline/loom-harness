@@ -61,6 +61,7 @@ async fn tool_use_start_input_survives_without_json_deltas() {
             id,
             name,
             arguments,
+            ..
         } => {
             assert_eq!(id, "call_1");
             assert_eq!(name, "read");

@@ -37,6 +37,7 @@ enum PartialBlock {
         /// Set when the block came from a complete terminal message so the
         /// structured arguments survive without a lossy string round-trip.
         fixed: Option<Value>,
+        arguments_error: Option<String>,
     },
     /// Blocks that have no streaming delta form (media, hints, custom, ...).
     Raw(ContentBlock),
@@ -63,11 +64,13 @@ impl PartialAssistant {
                     id,
                     name,
                     arguments,
+                    arguments_error,
                 } => PartialBlock::ToolCall {
                     id: id.clone(),
                     name: name.clone(),
                     args: String::new(),
                     fixed: Some(arguments.clone()),
+                    arguments_error: arguments_error.clone(),
                 },
                 other => PartialBlock::Raw(other.clone()),
             };
@@ -132,6 +135,7 @@ impl PartialAssistant {
                         name: name.clone(),
                         args: String::new(),
                         fixed: None,
+                        arguments_error: None,
                     },
                 );
             }
@@ -144,11 +148,18 @@ impl PartialAssistant {
                         name: String::new(),
                         args: String::new(),
                         fixed: None,
+                        arguments_error: None,
                     }) {
-                    PartialBlock::ToolCall { args, fixed, .. } => {
+                    PartialBlock::ToolCall {
+                        args,
+                        fixed,
+                        arguments_error,
+                        ..
+                    } => {
                         if let Some(value) = fixed.take() {
                             args.push_str(&value.to_string());
                         }
+                        *arguments_error = None;
                         args.push_str(delta);
                     }
                     block => {
@@ -157,6 +168,7 @@ impl PartialAssistant {
                             name: String::new(),
                             args: delta.clone(),
                             fixed: None,
+                            arguments_error: None,
                         }
                     }
                 }
@@ -173,26 +185,33 @@ impl PartialAssistant {
         } = self;
         let content = blocks
             .into_values()
-            .map(|block| match block {
-                PartialBlock::Text(text) => ContentBlock::Text { text },
+            .filter_map(|block| match block {
+                PartialBlock::Text(text) => Some(ContentBlock::Text { text }),
                 PartialBlock::Thinking {
                     thinking,
                     signature,
-                } => ContentBlock::Thinking {
+                } => Some(ContentBlock::Thinking {
                     thinking,
                     signature,
-                },
+                }),
                 PartialBlock::ToolCall {
                     id,
                     name,
                     args,
                     fixed,
-                } => ContentBlock::ToolCall {
-                    id,
-                    name,
-                    arguments: fixed.unwrap_or_else(|| partial_arguments(&args)),
-                },
-                PartialBlock::Raw(block) => block,
+                    arguments_error,
+                } => {
+                    if id.trim().is_empty() || name.trim().is_empty() {
+                        return None;
+                    }
+                    Some(ContentBlock::ToolCall {
+                        id,
+                        name,
+                        arguments: fixed.unwrap_or_else(|| partial_arguments(&args)),
+                        arguments_error,
+                    })
+                }
+                PartialBlock::Raw(block) => Some(block),
             })
             .collect();
         let mut message = Message::assistant(content);

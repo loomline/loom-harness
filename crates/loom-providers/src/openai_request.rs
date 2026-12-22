@@ -8,8 +8,8 @@ use serde_json::{Map, Value, json};
 
 use crate::params::{insert_openai_tool_choice, insert_stop_openai, insert_top_p, merge_extra};
 use crate::shared::{
-    join_text_blocks, join_text_blocks_iter, json_f32, media_kind_label, outbound_blocks,
-    reasoning_effort, unsupported_media,
+    ensure_json_object, join_text_blocks, join_text_blocks_iter, json_f32, media_kind_label,
+    outbound_blocks, reasoning_effort, unsupported_media,
 };
 
 /// Chat-completions tool messages are text-only. When a tool result carries
@@ -242,8 +242,9 @@ pub(crate) fn build_openai_request_with(
                             id,
                             name,
                             arguments,
-                        } => {
-                            let arguments = serde_json::to_string(arguments)
+                            ..
+                        } if !id.trim().is_empty() && !name.trim().is_empty() => {
+                            let arguments = serde_json::to_string(&ensure_json_object(arguments))
                                 .unwrap_or_else(|_| "{}".to_string());
                             Some(json!({
                                 "id": id,

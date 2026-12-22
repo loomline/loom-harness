@@ -40,6 +40,7 @@ fn interrupted_assistant_message_preserves_all_blocks_and_structured_arguments()
             id: "c1".into(),
             name: "t".into(),
             arguments: arguments.clone(),
+            arguments_error: None,
         },
         ContentBlock::Media {
             kind: MediaKind::Image,

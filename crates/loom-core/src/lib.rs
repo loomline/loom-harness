@@ -17,6 +17,7 @@ pub mod loadout;
 pub mod message;
 pub mod middleware;
 pub mod nested_tool;
+pub mod normalize;
 pub mod permission;
 pub mod prompt;
 pub mod provider;
@@ -59,6 +60,7 @@ pub use nested_tool::{
     NestedCallParent, NestedToolCall, NestedToolCallRecord, NestedToolLimits, NestedToolRequest,
     NestedToolStatus, NestedToolTracker, ensure_not_cancelled,
 };
+pub use normalize::normalize_request_messages;
 pub use permission::{
     PermissionBroker, PermissionDecision, PermissionMode, PermissionPolicy, PermissionRequest,
 };

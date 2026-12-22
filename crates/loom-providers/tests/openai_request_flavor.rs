@@ -18,6 +18,7 @@ fn request_with_tool_turn() -> ModelRequest {
             id: "call_1".into(),
             name: "read".into(),
             arguments: json!({"path": "a"}),
+            arguments_error: None,
         }],
         stop_reason: None,
         usage: None,

@@ -290,6 +290,7 @@ fn render_block(block: &ContentBlock) -> String {
             id,
             name,
             arguments,
+            ..
         } => {
             let args = serde_json::to_string(arguments).unwrap_or_else(|_| arguments.to_string());
             format!("tool_call {name}({id}): {args}")

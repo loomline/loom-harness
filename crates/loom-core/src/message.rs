@@ -63,6 +63,7 @@ pub enum ContentBlock {
         id: String,
         name: String,
         arguments: serde_json::Value,
+        arguments_error: Option<String>,
     },
     ToolResult {
         tool_call_id: String,
@@ -102,6 +103,8 @@ enum RawContentBlock {
         id: String,
         name: String,
         arguments: serde_json::Value,
+        #[serde(default)]
+        arguments_error: Option<String>,
     },
     ToolResult {
         tool_call_id: String,
@@ -159,10 +162,12 @@ impl<'de> Deserialize<'de> for ContentBlock {
                 id,
                 name,
                 arguments,
+                arguments_error,
             } => ContentBlock::ToolCall {
                 id,
                 name,
                 arguments,
+                arguments_error,
             },
             RawContentBlock::ToolResult {
                 tool_call_id,
@@ -213,6 +218,20 @@ impl ContentBlock {
             id: id.into(),
             name: name.into(),
             arguments,
+            arguments_error: None,
+        }
+    }
+
+    pub fn malformed_tool_call(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        error: impl Into<String>,
+    ) -> Self {
+        Self::ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments: serde_json::json!({}),
+            arguments_error: Some(error.into()),
         }
     }
 
@@ -522,10 +541,12 @@ impl Serialize for ContentBlock {
                 id,
                 name,
                 arguments,
+                arguments_error,
             } => SerializedContentBlock::ToolCall {
                 id: id.clone(),
                 name: name.clone(),
                 arguments: arguments.clone(),
+                arguments_error: arguments_error.clone(),
             },
             ContentBlock::ToolResult {
                 tool_call_id,
@@ -574,6 +595,8 @@ enum SerializedContentBlock {
         id: String,
         name: String,
         arguments: serde_json::Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        arguments_error: Option<String>,
     },
     ToolResult {
         tool_call_id: String,

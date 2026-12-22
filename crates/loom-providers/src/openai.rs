@@ -4,7 +4,7 @@ use loom_core::{
     ContentBlock, ErrorKind, LoomError, Message, ModelEvent, ModelProvider, ModelRequest,
     ModelStream, Role, StopReason, Usage,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use tracing::Instrument;
 
 use crate::auth::{AuthStyle, ProviderAuth, apply_headers, request_headers};
@@ -12,8 +12,8 @@ use crate::errors::{SendOutcome, classify_stream_read_error, send_once};
 use crate::hooks::apply_header_hooks;
 use crate::images::{OPENAI_MEDIA_LIMITS, validate_request_media};
 use crate::shared::{
-    NextOutcome, StreamErrorMeta, json_status, next_stream_or_cancel, provider_error_from_message,
-    stream_protocol_error,
+    NextOutcome, StreamErrorMeta, build_tool_call_block, json_status, next_stream_or_cancel,
+    provider_error_from_message, stream_protocol_error,
 };
 use crate::sse::SseDecoder;
 
@@ -419,10 +419,6 @@ impl OpenAiState {
     fn finalize(&self) -> Vec<ModelEvent> {
         let mut content = Vec::new();
         let mut block_ends = Vec::new();
-        // A length cutoff can truncate tool-call JSON mid-stream; the core
-        // replaces tool calls on MaxTokens messages with synthetic errors so
-        // the model can retry instead of failing the whole stream.
-        let truncated = matches!(self.stop_reason, Some(StopReason::MaxTokens));
         for (block_index, kind) in self.blocks.iter().enumerate() {
             match *kind {
                 OpenAiBlockKind::Thinking => {
@@ -450,26 +446,13 @@ impl OpenAiState {
                     let Some(tool_call) = self.tool_calls.get(&block_index) else {
                         continue;
                     };
-                    let trimmed = tool_call.arguments.trim();
-                    let arguments = if trimmed.is_empty() {
-                        json!({})
-                    } else {
-                        match serde_json::from_str::<Value>(trimmed) {
-                            Ok(value) => value,
-                            Err(_) if truncated => json!({}),
-                            Err(error) => {
-                                return vec![ModelEvent::Error(stream_protocol_error(format!(
-                                    "invalid tool arguments JSON: {error}"
-                                )))];
-                            }
-                        }
-                    };
                     let index = content.len();
-                    content.push(ContentBlock::ToolCall {
-                        id: tool_call.id.clone(),
-                        name: tool_call.name.clone(),
-                        arguments,
-                    });
+                    content.push(build_tool_call_block(
+                        tool_call.id.clone(),
+                        tool_call.name.clone(),
+                        &tool_call.arguments,
+                        self.stop_reason.as_ref(),
+                    ));
                     block_ends.push(ModelEvent::BlockEnd { index });
                 }
             }

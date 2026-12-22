@@ -298,7 +298,7 @@ impl Agent {
             cancel: cancel.clone(),
             nested_depth: depth,
         };
-        match preflight_tool_call(&exec, call_id, tool_name.to_string(), arguments).await {
+        match preflight_tool_call(&exec, call_id, tool_name.to_string(), arguments, None).await {
             PreflightOutcome::Cancelled => Err(LoomError::cancel()),
             PreflightOutcome::Result { result } => Ok(result),
             PreflightOutcome::Execute { tool, call, .. } => {
@@ -578,6 +578,7 @@ impl Agent {
                     yield AgentEvent::Error { error: e };
                     break 'run AgentEndReason::Error;
                 }
+                crate::normalize::normalize_request_messages(&mut request_messages);
                 let mut request = ModelRequest {
                     model: config.model.clone(),
                     system: if rendered_system.is_empty() {
@@ -831,10 +832,12 @@ impl Agent {
                             id,
                             name,
                             arguments,
+                            arguments_error,
                         } => Some(ToolCallSpec {
                             id: id.clone(),
                             name: name.clone(),
                             arguments: arguments.clone(),
+                            arguments_error: arguments_error.clone(),
                         }),
                         _ => None,
                     })

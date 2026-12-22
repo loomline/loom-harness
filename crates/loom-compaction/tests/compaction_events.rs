@@ -431,6 +431,7 @@ fn overflow_compaction_replaces_agent_working_transcript_for_later_turns() {
                 id: "c1".into(),
                 name: "echo".into(),
                 arguments: json!({}),
+                arguments_error: None,
             },
         ]))],
         vec![ModelEvent::Message(Message::assistant_text("done"))],

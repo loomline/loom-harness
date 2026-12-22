@@ -288,6 +288,7 @@ impl Transcript {
                         id,
                         name,
                         arguments,
+                        ..
                     } = block
                     {
                         let index = self.push_cell(

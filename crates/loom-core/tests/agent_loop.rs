@@ -193,6 +193,7 @@ fn multi_turn_loop_with_tool_call_preserves_system_context() {
             id,
             name,
             arguments,
+            ..
         } => {
             assert_eq!(id, "call-1");
             assert_eq!(name, "echo");

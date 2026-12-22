@@ -35,6 +35,7 @@ pub(crate) struct ToolCallSpec {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) arguments: Value,
+    pub(crate) arguments_error: Option<String>,
 }
 
 enum PreparedState {
@@ -204,6 +205,7 @@ pub(crate) fn run_tool_batch(
                 call.id.clone(),
                 call.name.clone(),
                 call.arguments.clone(),
+                call.arguments_error.clone(),
             )
             .await
             {

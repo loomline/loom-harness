@@ -492,6 +492,7 @@ fn render_authored_blocks(blocks: &[CoreContentBlock], out: &mut Vec<ToolCallCon
                 id,
                 name,
                 arguments,
+                ..
             } => {
                 out.push(ToolCallContent::text(format!(
                     "tool call {name} ({id}): {arguments}"

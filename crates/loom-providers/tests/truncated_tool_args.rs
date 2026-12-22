@@ -50,6 +50,7 @@ fn assert_truncated_message(events: &[ModelEvent]) {
                 id,
                 name,
                 arguments,
+                ..
             } => Some((id, name, arguments)),
             _ => None,
         })

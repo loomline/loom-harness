@@ -118,3 +118,102 @@ async fn resume_unknown_session_id_errors_without_creating_session() {
     assert!(!error.to_string().is_empty());
     assert!(env.store.sessions().is_empty());
 }
+
+#[tokio::test]
+async fn resume_keeps_raw_interrupted_entries_in_store_and_normalizes_provider_request() {
+    let env = TestEnv::new();
+    let config = bypass_config("gpt-4o-mini");
+    let resolved = env.resolved(&config, "gpt-4o-mini");
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![
+        ModelEvent::TextDelta {
+            index: 0,
+            delta: "partial".into(),
+        },
+        ModelEvent::Error(loom_core::LoomError::provider("upstream broke")),
+    ]]));
+    let mut session = RuntimeSession::new(
+        env.paths(),
+        config.clone(),
+        resolved.clone(),
+        Some(provider),
+        env.options(),
+        RuntimeHooks::new(),
+    )
+    .unwrap();
+    let session_id = session.session_id().to_string();
+    let reason = session
+        .run_turn(
+            "first prompt",
+            loom_core::CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(reason, AgentEndReason::Error);
+    drop(session);
+
+    // Persisted JSONL audit log retains the interrupted assistant message verbatim.
+    let entries = env.store.entries(&session_id).unwrap();
+    assert!(
+        entries.iter().any(|entry| matches!(
+            &entry.kind,
+            EntryKind::Message { message }
+                if message.role == Role::Assistant
+                    && message.stop_reason == Some(loom_core::StopReason::Error)
+        )),
+        "expected interrupted assistant audit entry in store: {entries:?}"
+    );
+
+    let provider2 = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
+        loom_core::Message::assistant_text("recovered"),
+    )]]));
+    let mut resumed = RuntimeSession::resume(
+        env.paths(),
+        config,
+        resolved,
+        session_id.clone(),
+        Some(provider2.clone()),
+        env.options(),
+        RuntimeHooks::new(),
+    )
+    .unwrap();
+    assert!(
+        resumed.project().unwrap().iter().any(|message| {
+            message.role == Role::Assistant
+                && message.stop_reason == Some(loom_core::StopReason::Error)
+        }),
+        "session projection must remain untouched for audit/UI consumers"
+    );
+
+    let reason2 = resumed
+        .run_turn(
+            "second prompt",
+            loom_core::CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(reason2, AgentEndReason::Completed);
+
+    let requests = provider2.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0].messages.iter().all(|message| {
+            !(message.role == Role::Assistant
+                && matches!(
+                    message.stop_reason,
+                    Some(loom_core::StopReason::Error | loom_core::StopReason::Cancelled)
+                ))
+        }),
+        "provider request must strip interrupted assistant turn: {:?}",
+        requests[0].messages
+    );
+    assert_eq!(
+        requests[0]
+            .messages
+            .iter()
+            .map(|message| message.role)
+            .collect::<Vec<_>>(),
+        vec![Role::User, Role::User]
+    );
+}

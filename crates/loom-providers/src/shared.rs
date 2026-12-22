@@ -5,7 +5,9 @@ use futures::future::Either;
 use futures::{Stream, StreamExt};
 use loom_core::{
     CancellationToken, ContentBlock, ErrorKind, ErrorPhase, LoomError, MediaKind, Message, Role,
+    StopReason,
 };
+use serde_json::{Value, json};
 
 /// Structured error for media kinds/sources an adapter cannot encode. Raised
 /// during request validation (phase Setup) so the caller can surface it as a
@@ -201,6 +203,62 @@ pub(crate) fn stream_protocol_error(message: impl Into<String>) -> LoomError {
     LoomError::new(ErrorKind::Upstream, message)
         .with_retryable(false)
         .with_phase(ErrorPhase::Stream)
+}
+
+const MAX_ARGS_SNIPPET_CHARS: usize = 200;
+
+fn truncate_snippet(raw: &str) -> String {
+    let mut chars = raw.chars();
+    let snippet: String = chars.by_ref().take(MAX_ARGS_SNIPPET_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{snippet}...")
+    } else {
+        snippet
+    }
+}
+
+/// Parse streamed tool-call arguments into a [`ContentBlock::ToolCall`].
+///
+/// On `StopReason::MaxTokens`, unparseable arguments degrade to `{}` with no
+/// `arguments_error` because core already answers every call in a truncated
+/// message with a synthetic error. On all other stop reasons, invalid JSON
+/// becomes a malformed tool call carrying a structured error so the batch can
+/// return an `InvalidRequest` tool result without aborting the stream or
+/// sibling calls.
+pub(crate) fn build_tool_call_block(
+    id: impl Into<String>,
+    name: impl Into<String>,
+    raw_args: &str,
+    stop_reason: Option<&StopReason>,
+) -> ContentBlock {
+    let trimmed = raw_args.trim();
+    if trimmed.is_empty() {
+        return ContentBlock::tool_call(id, name, json!({}));
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(value) => ContentBlock::tool_call(id, name, value),
+        Err(_) if matches!(stop_reason, Some(StopReason::MaxTokens)) => {
+            ContentBlock::tool_call(id, name, json!({}))
+        }
+        Err(error) => {
+            let snippet = truncate_snippet(trimmed);
+            ContentBlock::malformed_tool_call(
+                id,
+                name,
+                format!("invalid tool arguments JSON: {error} (raw: {snippet})"),
+            )
+        }
+    }
+}
+
+/// Coerce outbound tool-call arguments to a JSON object so legacy or
+/// malformed transcript entries cannot trigger provider HTTP 400 errors.
+pub(crate) fn ensure_json_object(arguments: &Value) -> Value {
+    if arguments.is_object() {
+        arguments.clone()
+    } else {
+        json!({})
+    }
 }
 
 pub(crate) enum NextOutcome<T> {

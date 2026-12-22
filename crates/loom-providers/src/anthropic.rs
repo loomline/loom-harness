@@ -13,8 +13,9 @@ use crate::hooks::apply_header_hooks;
 use crate::images::{ANTHROPIC_MEDIA_LIMITS, validate_request_media};
 use crate::params::{insert_anthropic_tool_choice, insert_stop, insert_top_p, merge_extra};
 use crate::shared::{
-    NextOutcome, StreamErrorMeta, json_f32, json_status, media_kind_label, next_stream_or_cancel,
-    outbound_blocks, provider_error_from_message, stream_protocol_error, unsupported_media,
+    NextOutcome, StreamErrorMeta, build_tool_call_block, ensure_json_object, json_f32, json_status,
+    media_kind_label, next_stream_or_cancel, outbound_blocks, provider_error_from_message,
+    stream_protocol_error, unsupported_media,
 };
 use crate::sse::SseDecoder;
 
@@ -376,7 +377,7 @@ pub fn build_anthropic_request_with_cache(
                         ContentBlock::Thinking {
                             thinking,
                             signature: Some(signature),
-                        } if thinking == REDACTED_THINKING_TEXT => {
+                        } if thinking == REDACTED_THINKING_TEXT && !signature.trim().is_empty() => {
                             content.push(json!({
                                 "type": "redacted_thinking",
                                 "data": signature,
@@ -385,7 +386,7 @@ pub fn build_anthropic_request_with_cache(
                         ContentBlock::Thinking {
                             thinking,
                             signature: Some(signature),
-                        } => {
+                        } if !signature.trim().is_empty() => {
                             content.push(json!({
                                 "type": "thinking",
                                 "thinking": thinking,
@@ -396,12 +397,13 @@ pub fn build_anthropic_request_with_cache(
                             id,
                             name,
                             arguments,
-                        } => {
+                            ..
+                        } if !id.trim().is_empty() && !name.trim().is_empty() => {
                             content.push(json!({
                                 "type": "tool_use",
                                 "id": id,
                                 "name": name,
-                                "input": arguments,
+                                "input": ensure_json_object(arguments),
                             }));
                         }
                         _ => {}
@@ -1007,9 +1009,6 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                 return (events, true);
             };
             let mut content = Vec::new();
-            // Truncated tool arguments are expected on a max_tokens cutoff;
-            // the core turns them into synthetic tool errors for a retry.
-            let truncated = matches!(state.stop_reason, Some(StopReason::MaxTokens));
             for block in &state.blocks {
                 match block {
                     BlockState::Text { text } => {
@@ -1032,25 +1031,21 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                         json,
                         initial,
                     } => {
-                        let arguments = if json.trim().is_empty() {
-                            initial.clone().unwrap_or_else(|| json!({}))
+                        let block = if json.trim().is_empty() {
+                            ContentBlock::tool_call(
+                                id.clone(),
+                                name.clone(),
+                                initial.clone().unwrap_or_else(|| json!({})),
+                            )
                         } else {
-                            match serde_json::from_str::<Value>(json) {
-                                Ok(value) => value,
-                                Err(_) if truncated => json!({}),
-                                Err(error) => {
-                                    events.push(ModelEvent::Error(stream_protocol_error(format!(
-                                        "invalid tool arguments JSON: {error}"
-                                    ))));
-                                    return (events, true);
-                                }
-                            }
+                            build_tool_call_block(
+                                id.clone(),
+                                name.clone(),
+                                json,
+                                state.stop_reason.as_ref(),
+                            )
                         };
-                        content.push(ContentBlock::ToolCall {
-                            id: id.clone(),
-                            name: name.clone(),
-                            arguments,
-                        });
+                        content.push(block);
                     }
                 }
             }

@@ -220,6 +220,7 @@ impl SessionBackend for ScriptedBackend {
                     id,
                     name,
                     arguments,
+                    ..
                 } = block
                 {
                     tool_calls.push((id.clone(), name.clone(), arguments.clone()));

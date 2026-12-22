@@ -425,6 +425,7 @@ data: {"type":"response.completed","response":{"id":"resp_2","status":"completed
                 id: "call_1".into(),
                 name: "read".into(),
                 arguments: json!({"path": "a.txt"}),
+                arguments_error: None,
             }],
             stop_reason: Some(StopReason::ToolUse),
             usage: Some(Usage {

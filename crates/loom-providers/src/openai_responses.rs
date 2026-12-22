@@ -12,8 +12,8 @@ use crate::images::{OPENAI_MEDIA_LIMITS, validate_request_media};
 use crate::openai_responses_stream::{ResponsesState, handle_responses_payload};
 use crate::params::{insert_responses_tool_choice, insert_top_p, merge_extra};
 use crate::shared::{
-    NextOutcome, json_f32, media_kind_label, next_stream_or_cancel, outbound_blocks,
-    reasoning_effort, stream_protocol_error, unsupported_media,
+    NextOutcome, ensure_json_object, json_f32, media_kind_label, next_stream_or_cancel,
+    outbound_blocks, reasoning_effort, stream_protocol_error, unsupported_media,
 };
 use crate::sse::SseDecoder;
 
@@ -403,9 +403,13 @@ fn map_responses_assistant(message: &Message, provider: &str, model: &str, input
             id,
             name,
             arguments,
+            ..
         } = *block
+            && !id.trim().is_empty()
+            && !name.trim().is_empty()
         {
-            let arguments = serde_json::to_string(arguments).unwrap_or_else(|_| "{}".to_string());
+            let arguments = serde_json::to_string(&ensure_json_object(arguments))
+                .unwrap_or_else(|_| "{}".to_string());
             input.push(json!({
                 "type": "function_call",
                 "call_id": id,

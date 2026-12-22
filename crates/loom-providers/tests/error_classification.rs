@@ -367,9 +367,9 @@ async fn http_413_request_too_large_is_context_overflow() {
 }
 
 #[tokio::test]
-async fn invalid_tool_arguments_json_is_non_retryable_stream_error() {
+async fn invalid_tool_arguments_json_becomes_malformed_tool_call_message() {
     let server = MockServer::start().await;
-    let body = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{bad\"}}]}}]}\n\ndata: [DONE]\n\n";
+    let body = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{bad\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n";
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
         .respond_with(sse_template(body))
@@ -377,13 +377,32 @@ async fn invalid_tool_arguments_json_is_non_retryable_stream_error() {
         .await;
     let provider = OpenAiProvider::new("test-key").with_base_url(server.uri());
     let events: Vec<ModelEvent> = provider.stream(openai_request("gpt-4o")).collect().await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, ModelEvent::Error(_))),
+        "malformed tool arguments must not abort the stream: {events:?}"
+    );
     match events.last() {
-        Some(ModelEvent::Error(err)) => {
-            assert_eq!(err.kind, ErrorKind::Upstream);
-            assert!(!err.retryable);
-            assert_eq!(err.phase, Some(ErrorPhase::Stream));
-            assert!(err.message.contains("invalid tool arguments JSON"));
+        Some(ModelEvent::Message(msg)) => {
+            assert_eq!(msg.stop_reason, Some(loom_core::StopReason::ToolUse));
+            match msg.content.as_slice() {
+                [
+                    loom_core::ContentBlock::ToolCall {
+                        id,
+                        name,
+                        arguments,
+                        arguments_error: Some(err),
+                    },
+                ] => {
+                    assert_eq!(id, "call_1");
+                    assert_eq!(name, "read");
+                    assert_eq!(arguments, &serde_json::json!({}));
+                    assert!(err.contains("invalid tool arguments JSON"), "{err}");
+                }
+                other => panic!("expected malformed ToolCall block, got {other:?}"),
+            }
         }
-        other => panic!("expected invalid arguments error, got {other:?}"),
+        other => panic!("expected terminal message, got {other:?}"),
     }
 }

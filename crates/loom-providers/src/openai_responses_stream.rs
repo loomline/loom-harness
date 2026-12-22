@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 
 use loom_core::{ContentBlock, LoomError, Message, ModelEvent, Role, StopReason, Usage};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::shared::{
-    StreamErrorMeta, json_status, provider_error_from_message, stream_protocol_error,
+    StreamErrorMeta, build_tool_call_block, json_status, provider_error_from_message,
+    stream_protocol_error,
 };
 
 #[derive(Debug, Default)]
@@ -1010,19 +1011,18 @@ fn finalize_responses(
                 {
                     continue;
                 }
-                let arguments = match parse_tool_arguments(&tool.arguments) {
-                    Ok(value) => value,
-                    // Truncated arguments on a max-output-token cutoff are
-                    // answered by the core's synthetic MaxTokens tool errors.
-                    Err(_) if incomplete => json!({}),
-                    Err(error) => return (vec![ModelEvent::Error(error)], true),
+                let stop_reason = if incomplete {
+                    Some(&StopReason::MaxTokens)
+                } else {
+                    None
                 };
                 let index = content.len();
-                content.push(ContentBlock::ToolCall {
-                    id: tool.call_id.clone(),
-                    name: tool.name.clone(),
-                    arguments,
-                });
+                content.push(build_tool_call_block(
+                    tool.call_id.clone(),
+                    tool.name.clone(),
+                    &tool.arguments,
+                    stop_reason,
+                ));
                 events.push(ModelEvent::BlockEnd { index });
             }
         }
@@ -1052,15 +1052,6 @@ fn finalize_responses(
         provenance: None,
     }));
     (events, true)
-}
-
-fn parse_tool_arguments(arguments: &str) -> Result<Value, LoomError> {
-    let trimmed = arguments.trim();
-    if trimmed.is_empty() {
-        return Ok(json!({}));
-    }
-    serde_json::from_str(trimmed)
-        .map_err(|error| stream_protocol_error(format!("invalid tool arguments JSON: {error}")))
 }
 
 fn responses_usage(usage: Option<&Value>) -> Usage {

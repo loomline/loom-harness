@@ -232,6 +232,7 @@ pub(crate) async fn preflight_tool_call(
     call_id: String,
     tool_name: String,
     arguments: serde_json::Value,
+    arguments_error: Option<String>,
 ) -> PreflightOutcome {
     let ToolExec {
         tools,
@@ -245,6 +246,14 @@ pub(crate) async fn preflight_tool_call(
     let mut cancel_guard = ToolCancelGuard::new(tool_cancel.clone());
     if tool_cancel.is_cancelled() {
         return PreflightOutcome::Cancelled;
+    }
+    // (0) Malformed tool arguments fail immediately before tool lookup,
+    // schema validation, before_tool_call hooks, permissions, or execution.
+    if let Some(error) = arguments_error {
+        cancel_guard.disarm();
+        return PreflightOutcome::Result {
+            result: ToolResult::error_kind(ErrorKind::InvalidRequest, error),
+        };
     }
     let mut ctx = ToolCallContext {
         call_id,

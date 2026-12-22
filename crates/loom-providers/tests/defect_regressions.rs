@@ -531,6 +531,7 @@ data: [DONE]
             id: "call_1".into(),
             name: "read".into(),
             arguments: json!({"path": "a.txt"}),
+            arguments_error: None,
         }]
     );
 }
@@ -566,11 +567,13 @@ data: [DONE]
                 id: "call_a".into(),
                 name: "read".into(),
                 arguments: json!({"a": 1}),
+                arguments_error: None,
             },
             ContentBlock::ToolCall {
                 id: "call_b".into(),
                 name: "write".into(),
                 arguments: json!({"b": 2}),
+                arguments_error: None,
             },
         ]
     );
@@ -604,11 +607,13 @@ data: [DONE]
                 id: "call_x".into(),
                 name: "read".into(),
                 arguments: json!({"x": 1}),
+                arguments_error: None,
             },
             ContentBlock::ToolCall {
                 id: "call_y".into(),
                 name: "write".into(),
                 arguments: json!({"y": 2}),
+                arguments_error: None,
             },
         ]
     );
