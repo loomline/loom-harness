@@ -4,7 +4,7 @@
 //! reference CLI crate.
 //!
 //! Usage:
-//!   cargo run -p loom-embed --example alternate_app -- --state-dir NAME [--workspace DIR] [--config-dir DIR] [--model MODEL] [--offline] "prompt"
+//!   cargo run -p loom-embed --example alternate_app -- --state-dir NAME [--workspace DIR] [--config-dir DIR] [--model MODEL] [--permission-mode MODE] [--no-extensions] [--offline] "prompt"
 //! `--state-dir` is required: the facade has no default state directory name.
 //! With no prompt argument the prompt is read from stdin. Without `--offline`
 //! the configured model resolves a provider from the runtime catalog and the
@@ -170,6 +170,8 @@ struct Options {
     config_dir: Option<PathBuf>,
     state_dir: String,
     model: String,
+    permission_mode: Option<String>,
+    no_extensions: bool,
     offline: bool,
     prompt: String,
 }
@@ -179,6 +181,8 @@ fn parse_args() -> Result<Options, LoomError> {
     let mut config_dir = None;
     let mut state_dir = None;
     let mut model = "claude-sonnet-4-5".to_string();
+    let mut permission_mode = None;
+    let mut no_extensions = false;
     let mut offline = false;
     let mut prompt_parts = Vec::new();
     let mut args = std::env::args().skip(1);
@@ -206,10 +210,19 @@ fn parse_args() -> Result<Options, LoomError> {
                     LoomError::new(ErrorKind::InvalidRequest, "--model requires a model id")
                 })?;
             }
+            "--permission-mode" => {
+                permission_mode = Some(args.next().ok_or_else(|| {
+                    LoomError::new(
+                        ErrorKind::InvalidRequest,
+                        "--permission-mode requires a mode name",
+                    )
+                })?);
+            }
+            "--no-extensions" => no_extensions = true,
             "--offline" => offline = true,
             "--help" | "-h" => {
                 println!(
-                    "usage: alternate_app --state-dir NAME [--workspace DIR] [--config-dir DIR] [--model MODEL] [--offline] [prompt...]"
+                    "usage: alternate_app --state-dir NAME [--workspace DIR] [--config-dir DIR] [--model MODEL] [--permission-mode MODE] [--no-extensions] [--offline] [prompt...]"
                 );
                 std::process::exit(0);
             }
@@ -253,6 +266,8 @@ fn parse_args() -> Result<Options, LoomError> {
         config_dir,
         state_dir,
         model,
+        permission_mode,
+        no_extensions,
         offline,
         prompt,
     })
@@ -262,6 +277,7 @@ async fn run() -> Result<(), LoomError> {
     let options = parse_args()?;
     let config = RuntimeConfig {
         model: Some(options.model.clone()),
+        permission_mode: options.permission_mode.clone(),
         ..RuntimeConfig::default()
     };
     let hooks = RuntimeHooks::default()
@@ -279,11 +295,21 @@ async fn run() -> Result<(), LoomError> {
         .with_config(config)
         .with_state_dir_name(options.state_dir)
         .with_hooks(hooks)
+        .with_custom_permission_modes(["review_only"])
         .with_workspace_info(WorkspaceInfo {
             root: options.workspace.display().to_string(),
             name: Some("alternate-app".to_string()),
         })
         .with_event_sink(Arc::new(PrintSink::default()));
+    if options.no_extensions {
+        builder = builder.without_extensions();
+    } else {
+        #[cfg(feature = "extensions")]
+        {
+            let composite = Arc::new(loom_embed::CompositeExtensionHost::builder().build());
+            builder = builder.with_composite_host(composite);
+        }
+    }
     if let Some(config_dir) = options.config_dir {
         builder = builder.with_config_dir(config_dir);
     }

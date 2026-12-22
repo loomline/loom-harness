@@ -32,8 +32,10 @@ tokio = { version = "1", features = ["io-util", "rt", "sync", "time"] }
 tracing = "0.1"
 
 [dev-dependencies]
+loom-ext-rpc = { path = "../loom-ext-rpc" }
 loom-layout = { path = "../loom-layout" }
 loom-packages = { path = "../loom-packages" }
+loom-subagent = { path = "../loom-subagent" }
 loom-testing = { path = "../loom-testing" }
 loom-app-client = { path = "../loom-app-client" }
 tempfile = "3"
@@ -58,3 +60,8 @@ required-features = ["packages"]
 name = "extension_ui"
 path = "tests/extension_ui.rs"
 required-features = ["scripting", "app-server"]
+
+[[test]]
+name = "multi_runtime_composite"
+path = "tests/multi_runtime_composite.rs"
+required-features = ["scripting", "extensions"]

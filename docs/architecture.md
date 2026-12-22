@@ -50,19 +50,30 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
                        derivation helpers (host.rs), notification delivery and child-event forwarding
                        (notifications.rs), `[subagent]`/`[subagents.<name>]` settings (settings.rs)
   loom-testing/        ScriptedProvider, MemorySessionStore, MemoryBlobStore, MockUiBroker fixtures + conformance tests
-  loom-ext/            Extension manifest/jobs/bus/cache/lifecycle/nested-tool/UI-descriptor contracts, generic
-                       ExtensionValue registrations, generation registry, host/api, host_runtime trait/factory,
-                       generic extension_session runtime, extension UI contracts/broker (ui.rs, ui_descriptors.rs)
+  loom-ui-contract/    Pure zero-I/O UI contracts shared across extensions, wire protocol, and frontends
+                       (descriptors, documents, resources, state status, validation)
+  loom-ext/            Extension manifest/jobs/bus/cache/lifecycle/nested-tool/UI-descriptor contracts, pure
+                       zero-I/O microkernel ABI (abi/: origin, manifest, scope, service, contribution, adapter,
+                       policy), generic ExtensionValue registrations, generation registry, host/api, host_runtime
+                       trait/factory, generic extension_session runtime, extension UI contracts/broker
+  loom-ext-host/       Optional microkernel extension host: CompositeExtensionHost (3-phase atomic reload),
+                       ScopedServiceRouter, StaticRustAdapter, and lazy zero-OS-thread host services
+                       (admission, bus, cache, jobs, UI)
   loom-packages/       Package sources, PackageManager, content-addressed lockfile (digests/dependencies/rollback/local links/provenance),
-                       static inspect, optional PackageValidator delegation, consent
+                       lockfile-driven PackageExtensionSource (loom_ext_host::ExtensionSource), static inspect,
+                       optional PackageValidator delegation, consent
   loom-script/         Lua extension layer on loom-ext: per-generation actor VM with reentrant nested-tool bridge,
-                       hooks/middleware/tools/ecosystem APIs, context UI bridge (ui.rs), behind `scripting`
-  loom-ext-rpc/        Optional out-of-process JSON-RPC 2.0 extension host (language/fault isolation, not a sandbox;
-                       bounded abandoned ids/command cancellation, capability/version negotiation)
+                       isolated per-extension VM runtime (isolated/: LuaRuntimeAdapter), hooks/middleware/tools/
+                       ecosystem APIs, context UI bridge (ui.rs), behind `scripting`
+  loom-ext-rpc/        Optional out-of-process JSON-RPC 2.0 extension host and bidirectional RpcRuntimeAdapter
+                       (adapter/; language/fault isolation, not a sandbox; bounded abandoned ids/command
+                       cancellation, capability/version negotiation)
   loom-acp/            Separate ACP adapter boundary over the app-server client (typed cwd, cursor recovery,
                        error/extension-UI mapping, approval-gated allow_always)
   loom-embed/          Harness-only Rust embedding facade over loom-runtime/app-server (EmbeddingBuilder,
-                       EmbeddedSession, app-server composition; explicit state dir required; no loom-coding-agent dependency)
+                       in_memory mode, EmbeddedSession, app-server composition; feature-gated extensions,
+                       packages, mcp, app-server, scripting; explicit state dir required on workspace
+                       builders; no loom-coding-agent dependency)
   loom-protocol/       Wire-only JSON-RPC 2.0 app-server protocol (envelope, LF codec, 34 built-in methods plus custom
                        method registry/capability filtering, command descriptors, generic session relationship,
                        durable seq/log_epoch events, error codes, params/results, SessionEvent, optional SessionInfo
@@ -94,7 +105,8 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
                        (read/write/edit/bash/glob/grep), built-in extension metadata, packages/`loom ext`, MCP config
                        paths, subagent worktrees, media/approval, TUI frontend (in-process app server), line REPL,
                        headless --print, --app-server
-  loom-runtime/        Generic host foundations: explicit session paths, injectable services, layered TOML config loader,
+  loom-runtime/        Generic host foundations (feature-gated `extensions`, `packages`, `mcp`, `app-server`):
+                       explicit session paths, injectable services, layered TOML config loader,
                        model catalog/provider assembly, context file loading, prompt assembly, tool overlay,
                        middleware ordering, permission policy seams, provider-backed summarizer, extension package-layer
                        discovery (lockfile-driven) and session extension orchestration (host loading, bus/cache sinks,
@@ -521,6 +533,28 @@ frontends.
   use user-only permissions on Unix (0700/0600). Materialization failures are
   reported as resource/extension load errors and the bundled goal is not
   loaded; a missing config directory fails closed the same way.
+- Microkernel extension ABI and host orchestration: pure zero-I/O UI
+  contracts live in `loom-ui-contract`, and the language-agnostic extension ABI
+  lives in `loom-ext::abi` (`ExtensionId`/`ExtensionOrigin`, `AbiManifest`,
+  `AbiExecutionScope`/`ScopePolicy`, `HostServiceRouter` and standard service
+  traits, typed `ExtensionContribution` sets with open custom slots,
+  `RuntimeAdapter`/`AdapterGeneration`, and host-owned `BuiltinPolicy`).
+  `loom-ext-host` composes one or more `RuntimeAdapter`s under
+  `CompositeExtensionHost` (single generation clock, 3-phase atomic load/reload),
+  enforces capability/scope/provenance/ownership checks centrally in
+  `ScopedServiceRouter`, exposes `StaticRustAdapter` for native Rust extensions,
+  and supplies lazy zero-OS-thread services (admission, bus, cache, jobs, UI).
+  Runtime adapters plug in identically: `loom-script::LuaRuntimeAdapter` runs
+  each Lua extension in an isolated dedicated OS thread and `mlua::Lua` VM with
+  zero shared globals (`loom.register_slot`, `ctx.invoke`, `session_forked`/
+  `session_tree_navigated`, `read_only`/`annotations.read_only_hint`
+  consistency), and `loom-ext-rpc::RpcRuntimeAdapter` adapts bidirectional
+  out-of-process JSON-RPC extensions. `loom-packages` stays language-agnostic and
+  provides `PackageExtensionSource` implementing `loom_ext_host::ExtensionSource`
+  over lockfile-verified packages. `loom-runtime` and `loom-embed` gate
+  `extensions`, `packages`, `mcp`, and `app-server` as Cargo features (plus
+  `scripting` on `loom-embed`) so embedders can compile minimal
+  `--no-default-features` builds.
 - Extension hosts are pluggable through `loom-ext::host_runtime`:
   `ExtensionHostFactory::create` builds an `ExtensionRuntimeHost` for a
   session request (workspace layout, scope, capabilities, configs, package

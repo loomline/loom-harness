@@ -8,6 +8,13 @@
 use loom_protocol::results::ExtensionInfo;
 use loom_resources::ResourceSet;
 
+pub mod abi;
+
+pub use abi::{
+    CODING_PLAN_READ_CAP, CODING_PLAN_SERVICE, CODING_PLAN_WRITE_CAP, CodingBuiltinExtension,
+    CodingPlanInputPredicate, CodingPlanService, PLAN_MODE_ACTIVE_CODE, coding_builtin_adapter,
+};
+
 pub(crate) const BUILTIN_SOURCE: &str = "builtin";
 pub(crate) const BUILTIN_GENERATION: u64 = 1;
 

@@ -11,12 +11,22 @@ const RUNTIME: &str = include_str!("../src/runtime.rs");
 const LIFETIMES: &str = include_str!("../src/lifetimes.rs");
 const BUS: &str = include_str!("../src/bus.rs");
 const JOBS_API: &str = include_str!("../src/jobs_api.rs");
+const JSON_API: &str = include_str!("../src/json_api.rs");
 const UI: &str = include_str!("../src/ui.rs");
 const NESTED_TOOL: &str = include_str!("../src/nested_tool.rs");
 const REGISTRATIONS: &str = include_str!("../src/registrations.rs");
 const EVENT: &str = include_str!("../../loom-ext/src/event.rs");
 
-const TABLE_ROOTS: [&str; 7] = ["model", "models", "jobs", "bus", "ephemeral", "cache", "ui"];
+const TABLE_ROOTS: [&str; 8] = [
+    "model",
+    "models",
+    "jobs",
+    "json",
+    "bus",
+    "ephemeral",
+    "cache",
+    "ui",
+];
 
 fn first_string_literal(text: &str) -> Option<String> {
     let trimmed = text.trim_start();
@@ -111,7 +121,7 @@ fn implementation_events() -> BTreeSet<String> {
 
 fn implementation_api_paths() -> BTreeSet<String> {
     let mut top_level = BTreeSet::new();
-    for source in [LUA_API, LIFETIMES, BUS, JOBS_API, UI] {
+    for source in [LUA_API, LIFETIMES, BUS, JOBS_API, JSON_API, UI] {
         top_level.extend(set_names(source, "loom"));
     }
     for root in TABLE_ROOTS {
@@ -128,6 +138,7 @@ fn implementation_api_paths() -> BTreeSet<String> {
         ("model", LUA_API, "model"),
         ("models", LUA_API, "models"),
         ("jobs", JOBS_API, "jobs"),
+        ("json", JSON_API, "json"),
         ("bus", BUS, "bus"),
         ("ui", UI, "ui"),
     ] {

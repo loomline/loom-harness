@@ -287,6 +287,14 @@ fn scan_scope_packages(
             .file_name()
             .and_then(|name| name.to_str())
             .map(str::to_string);
+        // Ignore the per-scope OS advisory lock file created by loom-packages
+        // when it is a regular non-symlink file.
+        if package_name.as_deref() == Some(".packages.lock.flock")
+            && meta.file_type().is_file()
+            && !meta.file_type().is_symlink()
+        {
+            continue;
+        }
         if meta.file_type().is_symlink() || !meta.is_dir() {
             diagnostics.push(PackageDiagnostic {
                 package: package_name,

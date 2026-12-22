@@ -35,7 +35,7 @@ exact field shapes.
 
 | Function | Capability | Purpose |
 | --- | --- | --- |
-| `register_tool(spec)` | `tool:register` | Register a tool (`name`, `description`, `schema`/`parameters`, `execute(args, ctx)`); metadata fields: `execution_mode` (`parallel` default, mutating tools must declare `sequential`), `timeout_ms`, `read_only`, `scope` (`all`/`main`), `exposure` (`direct`/`deferred`/`hidden`/`model_only`), `namespace`, `default_active`, `annotations` (`read_only_hint`, `destructive_hint`, `idempotent_hint`, `open_world_hint`, `file_edit_hint`, `shell_command_arg`, `path_arg`) |
+| `register_tool(spec)` | `tool:register` | Register a tool (`name`, `description`, `schema`/`parameters`, `execute(args, ctx)`); metadata fields: `execution_mode` (`parallel` default, mutating tools must declare `sequential`), `timeout_ms`, `read_only` (must match `annotations.read_only_hint` when both are specified), `scope` (`all`/`main`), `exposure` (`direct`/`deferred`/`hidden`/`model_only`), `namespace`, `default_active`, `annotations` (`read_only_hint`, `destructive_hint`, `idempotent_hint`, `open_world_hint`, `file_edit_hint`, `shell_command_arg`, `path_arg`) |
 | `register_command(spec)` | `command:register` | Slash-style command (`name` without `/`, `execute(args, ctx)`) |
 | `register_provider(spec)` | `provider:register` | Provider (`name`, `stream(request, emit)`); `emit` streams events immediately, array returns are accepted when `emit` was not called |
 | `register_middleware(spec)` | `middleware:register` | Interception callbacks for `model_call`, `tool_call`, `compaction`, `system_prompt` (at least one); return `nil` to pass through or a replacement table |
@@ -78,10 +78,26 @@ Transform and decision hooks (`hook:register`):
 - `before_provider_request` / `before_model_call`,
   `after_provider_response` / `after_model_call`: inspect and rewrite model
   requests/responses.
-- `before_tool_call` (`{ deny = ... }` or replaced arguments/`tool_name`),
-  `after_tool_call` (replacement `ToolResult`).
+- `before_tool_call`: event carries `type`, `call_id`, `tool_call_id`,
+  `tool_name`, `arguments`, plus typed metadata (`origin?`, `namespace?`,
+  `exposure`, `annotations`, `spec`). Return `{ deny = ... }` (or
+  `action = "deny" | "ask"`), `{ arguments = ..., tool_name = ... }`, or a
+  replacement arguments table.
+- `after_tool_call`: same typed event fields plus `result` (`LoomToolResult`
+  with optional `structured_output`). Return `nil`/`false` to continue,
+  `{ block = reason }` to block the result, `{ replace = { content?, error?,
+  structured_output?, is_error? } }` to patch strictly, `{ action = "modify",
+  result = ... }` to replace the full result, or a patch table with `error`,
+  `content`, `is_error`, and/or `structured_output`.
 - `on_system_prompt`: mutate prompt sections.
-- `tool_loadout`: inspect/rewrite the per-turn tool loadout.
+- `tool_loadout`: event `{type, descriptors, active, user_visible, ceiling,
+  groups}`. Each descriptor carries `name`, `description`, `namespace?`,
+  `exposure`, `origin`, `groups`, `default_active`, `read_only`, and
+  `annotations`; each group carries `name`, `description`, `tools`, and
+  `default_active`. Return `nil`/`false` to pass or a table with any of
+  `allow_only`, `disable`, `enable`, `deny_namespaces`, and
+  `activate_namespaces` (each an array of strings); unknown action keys fail
+  closed.
 - `model_select`, `thinking_select`, `provider_headers`, `resource_discovery`:
   provider/model selection and resource discovery, see hook contracts below.
 - `request_context`: inject request-only context items.
@@ -177,8 +193,10 @@ Callback contexts are host tables, not globals:
   (`model_only` is also valid); `input` is a string or content-block table;
   the source is stamped `extension:<id>`.
 - Tools (`tool:execute` and a nested tool executor): `execute_tool(name, args?,
-  {parent?})` returns a `LoomToolResult` table. Nested calls run under the same
-  host tool policy; there is no second scripting engine.
+  options?)` (`args` defaults to `{}` when omitted or `nil`; `options` accepts
+  `{parent?}`) returns a `LoomToolResult` table. Child cancellation fires when
+  the outer callback deadline times out. Nested calls run under the same host
+  tool policy; there is no second scripting engine.
 - Session control (`session:control` or related guarded sink):
   `is_idle()`, `wait_for_idle(timeout_ms?)`, `abort()`, `compact(instructions?)`,
   `fork(entry_id?)`, `switch_session(session_id)`, `navigate_tree(entry_id)`,
@@ -205,6 +223,9 @@ follow the structures documented in the stub.
 
 - `loom.append_entry{namespace?, data}`, `loom.append_content(spec)`, and
   `ctx.request_input` work as described above.
+- `loom.json.encode(value)` serializes a Lua value to a JSON string and
+  `loom.json.decode(text)` parses a JSON string into Lua values (backed by
+  `serde_json`).
 - `loom.model.complete`, `loom.models.list`, `loom.models.get`,
   `loom.models.providers`, `loom.jobs.submit`, `loom.jobs.status`,
   `loom.jobs.list`, and `loom.jobs.cancel` are described under global helpers.
@@ -261,6 +282,25 @@ resources, requiring a descriptor sink or resource-capable broker:
   `title`, `structured_content`, `csp`, `permissions` in `read_session`,
   `write_session`, `clipboard_read`, `clipboard_write`, `network`); requires
   `ui:resource` and a resource-capable broker.
+
+## Isolated per-extension VM ABI (`LuaRuntimeAdapter`)
+
+When Lua extensions run under the microkernel `LuaRuntimeAdapter` (one dedicated
+OS thread and `mlua::Lua` VM per extension with zero shared globals, routed
+through `loom_ext::abi::HostServiceRouter`), the surface adds:
+
+- `loom.register_slot(slot_name, value)`: load-time registration of a
+  host-defined custom slot payload (`slot_name` non-empty string, `value`
+  JSON-serializable).
+- `ctx.invoke(service, method, params?)`: routes a structured host-service call
+  through `HostServiceRouter` (`params` defaults to `{}` when omitted or `nil`).
+- Additional lifecycle events on `loom.on`: `session_forked` (payload
+  `{type = "session_forked", new_session_id}`) and `session_tree_navigated`
+  (payload `{type = "session_tree_navigated", leaf_id}`), alongside
+  `session_start`, `session_shutdown`, and `agent_settled`.
+- Tool registration enforces `read_only` / `annotations.read_only_hint`
+  consistency: specifying conflicting values fails at registration time in both
+  the legacy and isolated Lua runtimes.
 
 ## Errors and capabilities
 

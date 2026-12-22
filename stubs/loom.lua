@@ -30,7 +30,7 @@
 ---@field execute fun(args: table, ctx: LoomContext): any
 ---@field execution_mode? "parallel"|"sequential" Defaults to "parallel"; mutating tools must declare "sequential"
 ---@field timeout_ms? integer Positive timeout in milliseconds
----@field read_only? boolean
+---@field read_only? boolean Must match `annotations.read_only_hint` when both are specified
 ---@field scope? "all"|"main" Defaults to "all"
 ---@field exposure? "direct"|"deferred"|"hidden"|"model_only" Defaults to "direct"
 ---@field namespace? string Optional ASCII namespace (<=64 chars)
@@ -230,6 +230,86 @@
 ---@field error? string
 ---@field structured_output? any
 
+---@class LoomToolDescriptor
+---@field name string
+---@field description string
+---@field namespace? string
+---@field exposure "direct"|"deferred"|"hidden"|"model_only"
+---@field origin string
+---@field groups string[]
+---@field default_active boolean
+---@field read_only boolean
+---@field annotations LoomToolAnnotations
+
+---@class LoomToolGroup
+---@field name string
+---@field description string
+---@field tools string[]
+---@field default_active boolean
+
+---@class LoomToolLoadoutEvent
+---@field type "tool_loadout"
+---@field descriptors LoomToolDescriptor[]
+---@field active string[]
+---@field user_visible string[]
+---@field ceiling string[]
+---@field groups LoomToolGroup[]
+
+---@class LoomToolLoadoutActions
+---@field allow_only? string[]
+---@field disable? string[]
+---@field enable? string[]
+---@field deny_namespaces? string[]
+---@field activate_namespaces? string[]
+
+---@class LoomBeforeToolCallEvent
+---@field type "before_tool_call"
+---@field call_id string
+---@field tool_call_id string
+---@field tool_name string
+---@field arguments table
+---@field origin? string
+---@field namespace? string
+---@field exposure "direct"|"deferred"|"hidden"|"model_only"
+---@field annotations LoomToolAnnotations
+---@field spec table
+
+---@class LoomAfterToolCallEvent
+---@field type "after_tool_call"
+---@field call_id string
+---@field tool_call_id string
+---@field tool_name string
+---@field arguments table
+---@field origin? string
+---@field namespace? string
+---@field exposure "direct"|"deferred"|"hidden"|"model_only"
+---@field annotations LoomToolAnnotations
+---@field spec table
+---@field result LoomToolResult
+
+---@class LoomAfterToolCallReplace
+---@field content? string|table[]
+---@field error? string
+---@field structured_output? any
+---@field is_error? boolean
+
+---@class LoomAfterToolCallReply
+---@field block? string
+---@field replace? LoomAfterToolCallReplace
+---@field content? string|table[]
+---@field error? string
+---@field structured_output? any
+---@field is_error? boolean
+---@field action? "continue"|"modify"
+---@field result? LoomToolResult
+
+---@alias LoomIsolatedLifecycleEventName
+---| "session_start"
+---| "session_shutdown"
+---| "session_forked"
+---| "session_tree_navigated"
+---| "agent_settled"
+
 ---@class LoomContext
 ---@field workspace string
 ---@field config_dir? string
@@ -245,7 +325,8 @@
 ---@field close_ui fun(handle: LoomUiHandle, reason?: string): nil
 ---@field wait_ui fun(handle: LoomUiHandle): LoomUiResponse
 ---@field request_ui fun(document: LoomUiDocument): LoomUiResponse
----@field execute_tool fun(name: string, args?: table, options?: {parent?: string}): LoomToolResult Requires `tool:execute` and a nested tool executor
+---@field execute_tool fun(name: string, args?: table, options?: {parent?: string}): LoomToolResult Requires `tool:execute` and a nested tool executor; `args` defaults to `{}` when omitted or nil and child cancellation fires on callback timeout
+---@field invoke? fun(service: string, method: string, params?: table): any Isolated per-extension VM ABI only: routes a call through HostServiceRouter (`params` defaults to `{}`)
 ---@field is_idle fun(): boolean Requires `session:control`
 ---@field wait_for_idle fun(timeout_ms?: integer): boolean
 ---@field abort fun(): boolean
@@ -330,6 +411,7 @@
 ---@field register_skill fun(spec: LoomSkillSpec): nil Requires `skill:register`
 ---@field register_template fun(spec: LoomTemplateSpec): nil Requires `template:register`
 ---@field register_subagent fun(spec: LoomSubagentSpec): nil Requires `subagent:register`
+---@field register_slot? fun(slot_name: string, value: any): nil Isolated per-extension VM ABI only: registers a host-defined custom slot payload at load time
 ---@field on fun(event: LoomEventName, callback: fun(event: table, ctx: LoomContext): any): nil Transform events require `hook:register`; notifications require `event:subscribe`
 ---@field append_entry fun(spec: LoomAppendEntrySpec): string
 ---@field append_content fun(spec: LoomAppendContentSpec): string Requires `session:write` and an EntrySink
@@ -337,7 +419,8 @@
 ---@field model {complete: fun(spec: LoomModelCompleteSpec): string} Requires `model:call` and a model job sink
 ---@field models {list: fun(): table[], get: fun(id: string): table|nil, providers: fun(): string[]} Model catalog snapshot; entries are catalog tables keyed by `id`/`provider`
 ---@field jobs {submit: fun(spec: LoomModelCompleteSpec): string, status: fun(job_id: string): LoomJobInfo|nil, list: fun(): LoomJobInfo[], cancel: fun(job_id: string): boolean}
----@field bus {subscribe: fun(topic: string, callback: fun(event: table, ctx: LoomContext): nil): nil, publish: fun(topic: string, payload: any): boolean} Requires `event:subscribe` / `event:publish`; topics need >= 2 `/` segments
+---@field json {encode: fun(value: any): string, decode: fun(text: string): any} JSON encode/decode helpers backed by serde_json
+---@field bus {subscribe: fun(topic: string, callback: fun(event: table, ctx: LoomContext): nil): boolean, publish: fun(topic: string, payload: any): boolean} Requires `event:subscribe` / `event:publish`; topics need >= 2 `/` segments
 ---@field ephemeral {set: fun(key: string, value: any): boolean, get: fun(key: string): any, delete: fun(key: string): boolean, clear: fun(): boolean} Generation-scoped, cleared on reload
 ---@field cache {set: fun(key: string, value: any): boolean, get: fun(key: string): any, delete: fun(key: string): boolean, list: fun(): string[]} Requires `cache:write` / `cache:read`
 ---@field ui {descriptor: fun(spec: LoomUiDescriptorSpec): boolean, remove_descriptor: fun(id: string): boolean, render_descriptor: fun(spec: LoomUiRenderDescriptorSpec): boolean, remove_render_descriptor: fun(kind: string, custom_type: string): boolean, clear_descriptors: fun(): boolean, declare_resource: fun(spec: LoomUiResourceSpec): boolean, withdraw_resource: fun(uri: string): boolean} Requires `ui:request` (or `ui:resource` for resources)
@@ -371,6 +454,10 @@ function loom.jobs.status(job_id) end
 function loom.jobs.list() end
 function loom.jobs.cancel(job_id) end
 
+loom.json = {}
+function loom.json.encode(value) end
+function loom.json.decode(text) end
+
 loom.bus = {}
 function loom.bus.subscribe(topic, callback) end
 function loom.bus.publish(topic, payload) end
@@ -397,8 +484,9 @@ function loom.ui.declare_resource(spec) end
 function loom.ui.withdraw_resource(uri) end
 
 -- Context methods and fields documented on LoomContext above. Callback contexts
--- are host tables passed to tools, commands, hooks, middleware, providers, and
--- lifecycle handlers; they are not global values:
+-- are host tables passed to tools, commands, hooks, middleware, and lifecycle
+-- handlers; they are not global values. Provider `stream` callbacks receive
+-- `(request, emit)` with no `ctx`.
 --   ctx.workspace, ctx.config_dir, ctx.config, ctx.log(...)
 --   ctx.append_entry(spec), ctx.append_content(spec), ctx.read_entries(options),
 --   ctx.session.messages(), ctx.request_input(spec)

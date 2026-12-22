@@ -15,10 +15,11 @@ use loom_ext::HostCapabilities;
 use loom_layout::WorkspaceLayout;
 use loom_packages::{PackageManager, PackageValidator, RegistrySource};
 use loom_resources::{ResourceError, ResourceSet, load_resources};
+#[cfg(feature = "scripting")]
+use loom_runtime::extensions::discover_installed_packages_with_diagnostics;
 use loom_runtime::extensions::{
     PackageLayer as RuntimePackageLayer, PackageLayerOptions,
-    build_package_manager as build_runtime_package_manager,
-    discover_installed_packages_with_diagnostics, discover_package_layer,
+    build_package_manager as build_runtime_package_manager, discover_package_layer,
 };
 use loom_subagent::SubagentDefinition;
 
@@ -173,7 +174,10 @@ pub(crate) fn discover_package_layer_with_base_and_bundled(
     base: &ResourceSet,
     include_bundled_goal: bool,
 ) -> PackageLayer {
+    #[cfg(feature = "scripting")]
     let mut extra_errors = Vec::new();
+    #[cfg(not(feature = "scripting"))]
+    let extra_errors = Vec::new();
     #[cfg(feature = "scripting")]
     {
         let bundled_enabled = include_bundled_goal && config.extensions_host_enabled();
@@ -192,7 +196,10 @@ pub(crate) fn discover_package_layer_with_base_and_bundled(
             }
         }
     }
+    #[cfg(feature = "scripting")]
     let mut extra_dirs = Vec::new();
+    #[cfg(not(feature = "scripting"))]
+    let extra_dirs = Vec::new();
     #[cfg(feature = "scripting")]
     if include_bundled_goal && config.extensions_host_enabled() {
         materialize_bundled_goal(layout, &mut extra_dirs, &mut extra_errors);

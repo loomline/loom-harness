@@ -32,6 +32,27 @@ boundary, not a sandbox. Isolate untrusted code at the OS or container level in
 the embedding host. See [Lua extension API](lua-api.md) and
 [`loom-ext-rpc`](../crates/loom-ext-rpc/README.md).
 
+## Cargo features
+
+Both `loom-runtime` and `loom-embed` expose granular feature flags:
+
+- `default = ["extensions", "packages", "mcp", "app-server"]`
+- `extensions`: enables `loom-ext-host` (`CompositeExtensionHost` and scoped
+  host services).
+- `packages`: enables `loom-packages` lockfile-driven package discovery and
+  `PackageValidator`.
+- `mcp`: enables `loom-mcp` client lifecycle and `with_mcp_*` builder methods.
+- `app-server`: enables `loom-app-server`, `RuntimeSessionBackend`,
+  `app_server_factory`, UI broker bridging, and `serve_app_server`.
+- `scripting` (`loom-embed` only): implies `["extensions", "packages",
+  "dep:loom-script"]` and installs `LoomScriptHostFactory` and
+  `LuaPackageValidator` as the defaults.
+
+Use `--no-default-features` on either crate for a minimal core-only build
+without extensions, packages, MCP, or the app-server host (`loom-embed`
+depends on `loom-runtime` with `default-features = false` so feature selection
+stays independent).
+
 ## Building a session
 
 ```rust
@@ -84,6 +105,14 @@ the process environment. Inject `MemoryApiKeyStore` or another `ApiKeyStore`
 through `with_api_key_store` when the embedder must avoid process environment
 state.
 
+`EmbeddingBuilder::in_memory()` (alias: `Embedding::in_memory()`) constructs a
+workspace-less pure in-memory builder that needs neither a workspace root nor
+`state_dir_name`. Both `with_session_store` and `with_blob_store` must be
+supplied (for example `MemorySessionStore` and `MemoryBlobStore`), resource
+discovery defaults to an empty no-op loader, and extensions default to
+disabled (calling `with_composite_host` or `with_extension_host` re-enables
+them explicitly). `is_in_memory()` reports the builder mode.
+
 `resume_session(session_id)` resumes through the same injectables.
 `session()` / `session_mut()` / `into_session()` expose the underlying
 `loom_runtime::RuntimeSession`; `session_store()`, `blob_store()`, `clock()`,
@@ -115,19 +144,27 @@ services resolve through `loom-runtime` defaults against the explicit paths.
 | `with_blob_store(Arc<dyn BlobStore>)` | Artifact/blob storage and app-server blob store | `FileBlobStore` under `<workspace>/<state_dir>/blobs` |
 | `with_summarizer(Arc<dyn Summarizer>)` | Compaction/branch summarizer | Provider-backed summarizer |
 | `with_api_key_store(Arc<dyn ApiKeyStore>)` | Provider credentials and model/provider env lookup | `EnvApiKeyStore` reading the process environment; inject `MemoryApiKeyStore` or another store for isolation |
-| `with_mcp_oauth_store(Arc<dyn OAuthTokenStore>)` | MCP OAuth token storage | None |
+| `with_mcp_oauth_store(Arc<dyn OAuthTokenStore>)` | MCP OAuth token storage (`mcp` feature) | None |
+| `with_mcp_config(McpConfig)` | Host-constructed MCP configuration (`mcp` feature) | None |
+| `with_mcp_settings(McpSettings)` | Parsed MCP settings without disk reads (`mcp` feature) | None |
+| `with_mcp_config_paths(user, project, trusted)` | Explicit MCP config file paths (`mcp` feature); project path requires `project_trusted` | None |
 | `with_clock(Arc<dyn Clock>)` | Wall-clock timestamps | `SystemClock` |
 | `with_event_sink(Arc<dyn SessionEventSink>)` | Turn event observer | None (caller callback only) |
 | `with_extension_host(ExtensionHostOption)` | Session extension host choice: `Default`, `Disabled`, or `Custom(Arc<dyn ExtensionHostFactory>)` | `Default` (Lua host with `scripting`, otherwise disabled) |
 | `with_extension_host_factory(Arc<dyn ExtensionHostFactory>)` | Injects a custom extension host (`ExtensionHostOption::Custom`) | None |
-| `with_package_validator(Arc<dyn PackageValidator>)` | Package entry validator override | `LuaPackageValidator` with `scripting`, otherwise none |
-| `without_extensions()` | Disables the extension host | Extensions follow `ExtensionHostOption::Default`; `RuntimeConfig.extensions_enabled = Some(false)` disables host-wide |
-| `with_ui_broker(Arc<dyn loom_ext::ExtensionUiBroker>)` | Extension UI broker for directly built sessions | None (extension UI calls fail closed) |
-| `with_host_ui_broker(Arc<dyn loom_app_server::ExtensionUiBroker>)` | Host/protocol UI broker; wins over `with_ui_broker` | Adapts `with_ui_broker` through a serde bridge |
-| `with_journal_dir(Path)` | App-server event journal directory | In-memory journal |
-| `with_server_info(name, version)` | `initialize` server info | `loom-app-server` defaults |
+| `with_composite_host(Arc<CompositeExtensionHost>)` | Attaches a microkernel `CompositeExtensionHost` (`extensions` feature); switches `Disabled` back to `Default` | None |
+| `with_extension_features(iter)` / `with_extension_feature(name)` | Host-provided feature names advertised as `feature:<name>` tokens (`scripting` is added automatically when the default Lua factory is used) | Empty |
+| `with_custom_permission_modes(iter)` | Host-specific permission mode names accepted alongside `PermissionMode::BUILTIN_MODES` and advertised in `BackendCapabilities` | Empty |
+| `with_package_validator(Arc<dyn PackageValidator>)` | Package entry validator override (`packages` feature) | `LuaPackageValidator` with `scripting`, otherwise none |
+| `without_extensions()` | Disables the extension host and clears any attached `CompositeExtensionHost` | Extensions follow `ExtensionHostOption::Default`; `RuntimeConfig.extensions_enabled = Some(false)` disables host-wide |
+| `with_ui_broker(Arc<dyn loom_ext::ExtensionUiBroker>)` | Extension UI broker for directly built sessions (`app-server` feature) | None (extension UI calls fail closed) |
+| `with_host_ui_broker(Arc<dyn loom_app_server::ExtensionUiBroker>)` | Host/protocol UI broker (`app-server` feature); wins over `with_ui_broker` | Adapts `with_ui_broker` through a serde bridge |
+| `with_journal_dir(Path)` | App-server event journal directory (`app-server` feature) | In-memory journal |
+| `with_server_info(name, version)` | `initialize` server info (`app-server` feature) | `loom-app-server` defaults |
 | `with_workspace_info(WorkspaceInfo)` | `initialize` workspace metadata | Workspace path and basename |
-| `with_extension_ui_timeout(Duration)` | App-server UI wait timeout | `DEFAULT_EXTENSION_UI_TIMEOUT` |
+| `with_extension_ui_timeout(Duration)` | App-server UI wait timeout (`app-server` feature) | `DEFAULT_EXTENSION_UI_TIMEOUT` |
+| `with_server_capabilities(BackendCapabilities)` | Overrides `BackendCapabilities` advertised by `initialize` and method gating (`app-server` feature) | Derived from extension state, `plan_state`, and custom permission modes |
+| `with_server_config_hook(ServerConfigHook)` | Post-build hook (`Arc<dyn Fn(ServerConfig) -> ServerConfig + Send + Sync>`) to customize `ServerConfig`, register custom RPC methods, or extend ignored search names (`app-server` feature) | None |
 
 ### Compaction
 
@@ -214,16 +251,18 @@ are wrappers over `RuntimeSession::run_turn`.
 
 ### Settled dispatch and extension control
 
-After each turn returns, every `EmbeddedSession` run wrapper drains queued
-extension session control requests, dispatches `agent_settled` handlers for
-the current extension snapshot with the runtime's last trigger, and drains
-control requests again. Result mapping matches the served app-server path: a
-successful turn passes `Some(reason)` and no error; an `Err(error)` turn
-passes `Some(AgentEndReason::Error)` and `Some(error)`. Settled handler and
-control errors are logged and do not replace the turn result. A handler that
-requests control (for example `ctx.shutdown()` or `ctx.compact(...)`) is
-therefore applied before the wrapper returns. Control requests are drained
-only between turns, not during a running turn.
+After each turn returns, every `EmbeddedSession` run wrapper delegates to
+`run_turn_with_settled`, which calls `RuntimeSession::notify_settled` (gated
+by `is_session_idle()`), drains queued wake inputs, and drives up to 16 wake
+continuation turns through `run_wake_turn`, re-running `notify_settled` and
+re-draining wake inputs after each continuation (stopping early on
+cancellation). Result mapping matches the served app-server path: a successful
+turn passes `Some(reason)` and no error; an `Err(error)` turn passes
+`Some(AgentEndReason::Error)` and `Some(error)`. Settled handler and control
+errors are logged and do not replace the primary turn result. Callers driving
+wake turns manually can also use `EmbeddedSession::take_wake_inputs()` and
+`EmbeddedSession::run_wake_turn(...)`. Control requests are drained only
+between turns, not during a running turn.
 
 Served app-server sessions use the `loom-app-server` idle path instead:
 `notify_settled` and control draining run only when the session is truly idle
@@ -249,10 +288,17 @@ calls closed with a `Config` error.
 
 - `server_config() -> Result<ServerConfig, LoomError>` wires the injected blob
   store, session store (or default workspace file store), effective model list
-  source, workspace info, journal dir, server info, and UI timeout. It fails
-  closed with `ErrorKind::Config` when no state dir name was supplied; catalog
-  errors yield an empty model list. `try_server_config()` has the same state
-  dir check and surfaces catalog errors eagerly.
+  source, derived `BackendCapabilities` (or the override from
+  `with_server_capabilities`), workspace info, journal dir, server info, UI
+  timeout, and optional `ServerConfigHook`. When extensions are disabled via
+  `without_extensions()`, `RuntimeConfig::extensions_host_enabled() == false`,
+  or the `extensions` feature being off, the derived capabilities clear
+  `extensions`, `ui_descriptors`, `ui_rich_documents`, and `ui_resources`.
+  `plan` is set from `hooks.plan_state.is_some()`, and custom permission modes
+  from both the builder and `RuntimeHooks` are included. It fails closed with
+  `ErrorKind::Config` when no state dir name was supplied on workspace-backed
+  builders; catalog errors yield an empty model list. `try_server_config()`
+  has the same checks and surfaces catalog errors eagerly.
 - `session_factory() -> Result<BackendFactory, LoomError>` fails closed on a
   missing state dir name and otherwise calls
   `loom_runtime::app_server_factory` with the builder's explicit
@@ -282,9 +328,11 @@ The server runtime, protocol methods, snapshots, journals, and typed client
 remain owned by `loom-app-server`, `loom-protocol`, and `loom-app-client`.
 `loom_runtime::RuntimeSessionBackend` implements the generic
 `loom_app_server::SessionBackend` contract; hosts wanting custom backend
-behavior can wrap or replace it. An optional `ApprovalRecorder` can be
-attached with `RuntimeSessionBackend::with_approval_recorder`; the default is
-none.
+behavior can wrap or replace it. `RuntimeSessionBackend::new` defaults
+`ApprovalRecorder` to `Some(Arc::new(RuntimeApprovalRecorder::new()))`;
+`RuntimeSessionBackend::with_approval_recorder` replaces it with a custom
+recorder (and a custom `SessionBackend` wrapper can override
+`approval_recorder()` to return `None` if recording must be disabled).
 
 ## Example alternate application
 

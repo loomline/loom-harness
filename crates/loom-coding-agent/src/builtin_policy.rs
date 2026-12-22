@@ -31,9 +31,14 @@
 //! - `respond_to_coordinator` is mandatory in children and cannot be replaced
 //!   or disabled.
 
-use std::collections::BTreeSet;
+use std::sync::OnceLock;
 
 use loom_core::LoomError;
+use loom_ext::abi::policy::{
+    BuiltinDisableSet as AbiBuiltinDisableSet, BuiltinKind as AbiBuiltinKind,
+    BuiltinPolicyEntry as AbiBuiltinPolicyEntry,
+};
+pub use loom_ext::abi::policy::{BuiltinPolicy, parse_builtin_selector};
 use loom_resources::ResourceSet;
 
 use crate::config::Config;
@@ -80,17 +85,42 @@ impl BuiltinKind {
     }
 
     pub fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "tool" | "tools" => Some(BuiltinKind::Tool),
-            "command" | "commands" => Some(BuiltinKind::Command),
-            "provider" | "providers" => Some(BuiltinKind::Provider),
-            "hook" | "hooks" => Some(BuiltinKind::Hook),
-            "middleware" => Some(BuiltinKind::Middleware),
-            "skill" | "skills" => Some(BuiltinKind::Skill),
-            "template" | "templates" => Some(BuiltinKind::Template),
-            "subagent" | "subagents" => Some(BuiltinKind::Subagent),
-            "ui" => Some(BuiltinKind::Ui),
-            _ => None,
+        if value.trim().eq_ignore_ascii_case("ui") {
+            return Some(BuiltinKind::Ui);
+        }
+        AbiBuiltinKind::parse(value).and_then(|kind| Self::from_abi(&kind))
+    }
+
+    /// Converts this coding-agent built-in category into the shared ABI kind.
+    pub fn to_abi(self) -> AbiBuiltinKind {
+        match self {
+            BuiltinKind::Tool => AbiBuiltinKind::Tool,
+            BuiltinKind::Command => AbiBuiltinKind::Command,
+            BuiltinKind::Provider => AbiBuiltinKind::Provider,
+            BuiltinKind::Hook => AbiBuiltinKind::Hook,
+            BuiltinKind::Middleware => AbiBuiltinKind::Middleware,
+            BuiltinKind::Skill => AbiBuiltinKind::Skill,
+            BuiltinKind::Template => AbiBuiltinKind::Template,
+            BuiltinKind::Subagent => AbiBuiltinKind::Subagent,
+            BuiltinKind::Ui => AbiBuiltinKind::custom("ui"),
+        }
+    }
+
+    /// Converts a shared ABI built-in category back into a coding-agent kind.
+    pub fn from_abi(kind: &AbiBuiltinKind) -> Option<Self> {
+        match kind {
+            AbiBuiltinKind::Tool => Some(BuiltinKind::Tool),
+            AbiBuiltinKind::Command => Some(BuiltinKind::Command),
+            AbiBuiltinKind::Provider => Some(BuiltinKind::Provider),
+            AbiBuiltinKind::Hook => Some(BuiltinKind::Hook),
+            AbiBuiltinKind::Middleware => Some(BuiltinKind::Middleware),
+            AbiBuiltinKind::Skill => Some(BuiltinKind::Skill),
+            AbiBuiltinKind::Template => Some(BuiltinKind::Template),
+            AbiBuiltinKind::Subagent => Some(BuiltinKind::Subagent),
+            AbiBuiltinKind::Custom(name) if name.eq_ignore_ascii_case("ui") => {
+                Some(BuiltinKind::Ui)
+            }
+            AbiBuiltinKind::Custom(_) => None,
         }
     }
 }
@@ -419,6 +449,22 @@ pub const BUILTIN_POLICY: &[BuiltinPolicyEntry] = &[
     ),
 ];
 
+/// Shared [`BuiltinPolicy`] populated with coding-agent's built-in entries.
+pub fn coding_builtin_policy() -> &'static BuiltinPolicy {
+    static POLICY: OnceLock<BuiltinPolicy> = OnceLock::new();
+    POLICY.get_or_init(|| {
+        BuiltinPolicy::from_entries(BUILTIN_POLICY.iter().map(|entry| {
+            AbiBuiltinPolicyEntry::new(
+                entry.kind.to_abi(),
+                entry.name,
+                entry.replaceable,
+                entry.disableable,
+            )
+            .with_note(entry.note)
+        }))
+    })
+}
+
 /// Look up the policy entry for a built-in resource, including wildcard rules.
 pub fn policy_entry(kind: BuiltinKind, name: &str) -> Option<&'static BuiltinPolicyEntry> {
     BUILTIN_POLICY
@@ -433,17 +479,17 @@ pub fn policy_entry(kind: BuiltinKind, name: &str) -> Option<&'static BuiltinPol
 
 /// Whether a built-in resource name is known to the policy.
 pub fn is_builtin(kind: BuiltinKind, name: &str) -> bool {
-    policy_entry(kind, name).is_some()
+    coding_builtin_policy().is_builtin(&kind.to_abi(), name)
 }
 
 /// Whether a later registration may replace this built-in resource.
 pub fn is_replaceable(kind: BuiltinKind, name: &str) -> bool {
-    policy_entry(kind, name).is_some_and(|entry| entry.replaceable)
+    coding_builtin_policy().is_replaceable(&kind.to_abi(), name)
 }
 
 /// Whether `[builtins] disabled` may remove this built-in resource.
 pub fn is_disableable(kind: BuiltinKind, name: &str) -> bool {
-    policy_entry(kind, name).is_some_and(|entry| entry.disableable)
+    coding_builtin_policy().is_disableable(&kind.to_abi(), name)
 }
 
 /// Whether a later extension, package, or MCP registration may supply a
@@ -451,35 +497,25 @@ pub fn is_disableable(kind: BuiltinKind, name: &str) -> bool {
 /// known built-ins follow their `replaceable` flag, so a non-replaceable
 /// built-in such as `tool:respond_to_coordinator` rejects external overrides.
 pub fn allows_external_registration(kind: BuiltinKind, name: &str) -> bool {
-    policy_entry(kind, name).is_none_or(|entry| entry.replaceable)
+    coding_builtin_policy().allows_external_registration(&kind.to_abi(), name)
 }
 
 /// Split a canonical selector such as `tool:bash` or `middleware:retry`.
 pub fn parse_selector(selector: &str) -> Result<(BuiltinKind, &str), LoomError> {
-    let trimmed = selector.trim();
-    let Some((kind, name)) = trimmed.split_once(':') else {
+    let (raw_kind, name) = parse_builtin_selector(selector)?;
+    let Some(kind) = BuiltinKind::parse(raw_kind) else {
         return Err(LoomError::config(format!(
-            "invalid builtin selector `{trimmed}`: expected `<kind>:<name>`"
+            "unknown builtin kind in selector `{}`",
+            selector.trim()
         )));
     };
-    let Some(kind) = BuiltinKind::parse(kind) else {
-        return Err(LoomError::config(format!(
-            "unknown builtin kind in selector `{trimmed}`"
-        )));
-    };
-    let name = name.trim();
-    if name.is_empty() {
-        return Err(LoomError::config(format!(
-            "builtin selector `{trimmed}` has an empty name"
-        )));
-    }
     Ok((kind, name))
 }
 
 /// Disabled built-in resources parsed from config selectors.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BuiltinDisableSet {
-    entries: BTreeSet<(BuiltinKind, String)>,
+    inner: AbiBuiltinDisableSet,
 }
 
 impl BuiltinDisableSet {
@@ -489,64 +525,49 @@ impl BuiltinDisableSet {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let mut entries = BTreeSet::new();
-        for id in ids {
-            let id = id.as_ref();
-            let (kind, name) = parse_selector(id)?;
-            let Some(entry) = policy_entry(kind, name) else {
-                return Err(LoomError::config(format!(
-                    "unknown builtin resource `{}:{name}`",
-                    kind.as_str()
-                )));
-            };
-            if !entry.disableable {
-                return Err(LoomError::config(format!(
-                    "builtin resource `{}:{name}` is not disableable: {}",
-                    kind.as_str(),
-                    entry.note
-                )));
-            }
-            entries.insert((kind, name.to_string()));
-        }
-        Ok(Self { entries })
+        let inner = AbiBuiltinDisableSet::from_ids(coding_builtin_policy(), ids)?;
+        Ok(Self { inner })
+    }
+
+    /// Borrow the underlying shared ABI disable set.
+    pub fn as_abi(&self) -> &AbiBuiltinDisableSet {
+        &self.inner
     }
 
     pub fn contains(&self, kind: BuiltinKind, name: &str) -> bool {
-        self.entries.contains(&(kind, name.to_string()))
+        self.inner.contains(&kind.to_abi(), name)
     }
 
     pub fn is_tool(&self, name: &str) -> bool {
-        self.contains(BuiltinKind::Tool, name)
+        self.inner.is_tool(name)
     }
 
     pub fn is_command(&self, name: &str) -> bool {
-        self.contains(BuiltinKind::Command, name)
+        self.inner.is_command(name)
     }
 
     pub fn is_provider(&self, name: &str) -> bool {
-        self.contains(BuiltinKind::Provider, name)
+        self.inner.is_provider(name)
     }
 
     pub fn is_hook(&self, name: &str) -> bool {
-        self.contains(BuiltinKind::Hook, name)
+        self.inner.is_hook(name)
     }
 
     pub fn is_middleware(&self, name: &str) -> bool {
-        self.contains(BuiltinKind::Middleware, name)
+        self.inner.is_middleware(name)
     }
 
     pub fn is_subagent(&self, name: &str) -> bool {
-        self.contains(BuiltinKind::Subagent, name)
+        self.inner.is_subagent(name)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.inner.is_empty()
     }
 
     pub fn selectors(&self) -> impl Iterator<Item = String> + '_ {
-        self.entries
-            .iter()
-            .map(|(kind, name)| format!("{}:{name}", kind.as_str()))
+        self.inner.selectors()
     }
 }
 

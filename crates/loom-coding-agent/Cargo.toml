@@ -20,6 +20,7 @@ loom-compaction = { path = "../loom-compaction" }
 loom-artifacts = { path = "../loom-artifacts" }
 loom-core = { path = "../loom-core" }
 loom-ext = { path = "../loom-ext" }
+loom-ext-host = { path = "../loom-ext-host" }
 loom-layout = { path = "../loom-layout" }
 loom-mcp = { path = "../loom-mcp" }
 loom-packages = { path = "../loom-packages" }
