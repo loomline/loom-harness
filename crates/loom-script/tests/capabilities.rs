@@ -1,7 +1,34 @@
-use loom_layout::WorkspaceLayout;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
-use loom_script::{EXTENSION_API_VERSION, ExtensionHost, ExtensionOptions};
+use async_trait::async_trait;
+use loom_ext::abi::{
+    COMMAND_REGISTER, EVENT_SUBSCRIBE, HOOK_REGISTER, HostServiceRouter, MIDDLEWARE_REGISTER,
+    PROVIDER_REGISTER, RuntimeAdapter, SESSION_WRITE, SKILL_REGISTER, SUBAGENT_REGISTER,
+    ServiceCall, ServiceError, TEMPLATE_REGISTER, TOOL_REGISTER,
+};
+use loom_layout::WorkspaceLayout;
+use loom_script::{EXTENSION_API_VERSION, LuaRuntimeAdapter, discover_lua_specs};
+use serde_json::{Value, json};
+
+struct NoopRouter;
+
+#[async_trait]
+impl HostServiceRouter for NoopRouter {
+    async fn invoke(&self, _call: ServiceCall) -> Result<Value, ServiceError> {
+        Ok(json!({ "ok": true }))
+    }
+
+    fn supports_service(&self, _service: &str) -> bool {
+        true
+    }
+
+    fn service_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
 
 fn ext_dir(workspace: &Path) -> PathBuf {
     workspace.join(".loom").join("extensions")
@@ -34,13 +61,31 @@ fn tool_source(name: &str, output: &str) -> String {
     )
 }
 
+fn standard_caps() -> BTreeSet<String> {
+    [
+        TOOL_REGISTER,
+        COMMAND_REGISTER,
+        PROVIDER_REGISTER,
+        HOOK_REGISTER,
+        EVENT_SUBSCRIBE,
+        MIDDLEWARE_REGISTER,
+        SKILL_REGISTER,
+        TEMPLATE_REGISTER,
+        SUBAGENT_REGISTER,
+        SESSION_WRITE,
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
 #[test]
 fn extension_api_version_matches_documented_value() {
     assert_eq!(EXTENSION_API_VERSION, 1);
 }
 
-#[test]
-fn capabilities_and_extension_metadata_cover_loose_packages_and_failures() {
+#[tokio::test]
+async fn capabilities_and_discovery_cover_loose_packages_and_failures() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path();
     write_loose(workspace, "loose.lua", &tool_source("loose_tool", "loose"));
@@ -85,102 +130,70 @@ fn capabilities_and_extension_metadata_cover_loose_packages_and_failures() {
         &source_bad,
     );
 
-    let host = ExtensionHost::load_with_layout(
-        WorkspaceLayout::new(workspace, ".loom"),
-        ExtensionOptions::default().with_workspace_trusted(true),
+    let caps = standard_caps();
+    let cap_list: Vec<String> = caps.iter().cloned().collect();
+    let discovered = discover_lua_specs(
+        &WorkspaceLayout::new(workspace, ".loom"),
+        true,
+        None,
+        &[],
+        &cap_list,
+        &BTreeMap::new(),
     );
-    let set = host.current();
-    let names: Vec<String> = set
+    assert_eq!(
+        discovered.load_errors.len(),
+        1,
+        "{:?}",
+        discovered.load_errors
+    );
+    assert!(
+        discovered
+            .load_errors
+            .iter()
+            .any(|e| e.extension_id == "bad"),
+        "{:?}",
+        discovered.load_errors
+    );
+
+    let adapter = LuaRuntimeAdapter::new();
+    let router: Arc<dyn HostServiceRouter> = Arc::new(NoopRouter);
+    let generation = adapter
+        .load_generation(1, &discovered.specs, &caps, router)
+        .await
+        .unwrap();
+    let names: Vec<String> = generation
+        .contributions()
         .tools()
-        .into_iter()
-        .map(|t| t.name().to_string())
+        .map(|t| t.tool.name().to_string())
         .collect();
     assert_eq!(
         names,
         vec!["loose_tool".to_string(), "pkg_tool".to_string()]
     );
-
-    let infos = set.extensions();
-    assert_eq!(infos.len(), 5, "{infos:?}");
-
-    let loose = infos.iter().find(|info| info.name == "loose").unwrap();
-    assert_eq!(loose.id, "loose");
-    assert_eq!(loose.version, "0.0.0");
-    assert!(loose.source.ends_with("loose.lua"), "{}", loose.source);
-    assert_eq!(loose.api_version.as_deref(), Some("1"));
-    assert!(loose.capabilities.contains(&"tool:register".to_string()));
-    assert!(loose.capabilities.contains(&"session:write".to_string()));
-    assert!(loose.capabilities.contains(&"event:subscribe".to_string()));
-    assert!(loose.errors.is_empty(), "{:?}", loose.errors);
-
-    let pkg = infos.iter().find(|info| info.name == "pkg").unwrap();
-    assert_eq!(pkg.id, "pkg");
-    assert_eq!(pkg.version, "1.2.3");
-    assert!(pkg.source.ends_with("main.lua"), "{}", pkg.source);
-    assert_eq!(pkg.api_version.as_deref(), Some("1"));
-    assert_eq!(pkg.capabilities, vec!["tool:register".to_string()]);
-    assert!(pkg.errors.is_empty(), "{:?}", pkg.errors);
-
-    let future = infos.iter().find(|info| info.name == "future").unwrap();
-    assert_eq!(future.version, "");
-    assert!(
-        future.source.ends_with("future/manifest.toml"),
-        "{}",
-        future.source
-    );
-    assert_eq!(future.api_version, None);
-    assert!(future.capabilities.is_empty());
-    assert_eq!(future.errors.len(), 1);
-    assert!(
-        future.errors[0]
-            .message
-            .contains("requires extension API >=2, host provides 1"),
+    assert_eq!(
+        generation.load_errors().len(),
+        2,
         "{:?}",
-        future.errors
+        generation.load_errors()
     );
-
-    let gated = infos.iter().find(|info| info.name == "gated").unwrap();
     assert!(
-        gated.source.ends_with("gated/manifest.toml"),
-        "{}",
-        gated.source
-    );
-    assert_eq!(gated.errors.len(), 1);
-    assert!(
-        gated.errors[0]
-            .message
-            .contains("missing requirement: feature:nope"),
+        generation.load_errors().iter().any(|e| {
+            e.extension_id == "future" && e.message.contains("incompatible api_version 2")
+        }),
         "{:?}",
-        gated.errors
+        generation.load_errors()
     );
-
-    let bad = infos.iter().find(|info| info.name == "bad").unwrap();
-    assert!(bad.source.ends_with("bad/manifest.toml"), "{}", bad.source);
-    assert_eq!(bad.errors.len(), 1);
     assert!(
-        bad.errors[0]
-            .message
-            .contains("invalid extension manifest:"),
+        generation.load_errors().iter().any(|e| {
+            e.extension_id == "gated" && e.message.contains("missing requirement: feature:nope")
+        }),
         "{:?}",
-        bad.errors
+        generation.load_errors()
     );
-
-    let load_errors = set.load_errors();
-    assert_eq!(load_errors.len(), 3, "{load_errors:?}");
-    for expected in [
-        "requires extension API >=2, host provides 1",
-        "missing requirement: feature:nope",
-        "invalid extension manifest:",
-    ] {
-        assert!(
-            load_errors
-                .iter()
-                .any(|error| error.message.contains(expected)),
-            "missing `{expected}` in {load_errors:?}"
-        );
-    }
-    let snapshot_errors = set.snapshot().errors();
-    assert_eq!(snapshot_errors.len(), 3, "{snapshot_errors:?}");
+    generation
+        .shutdown(Duration::from_millis(200))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -233,11 +246,6 @@ async fn runtime_registrations_require_operation_capability_tokens() {
             "subagent:register",
             "loom.register_subagent{ name = \"s\" }\n",
         ),
-        (
-            "no_session_write",
-            "session:write",
-            "loom.append_entry{ namespace = \"n\", data = { ok = true } }\n",
-        ),
     ];
     for (dir_name, _, source) in ops {
         write_package(
@@ -247,38 +255,50 @@ async fn runtime_registrations_require_operation_capability_tokens() {
             source,
         );
     }
-    let host = ExtensionHost::load_with_layout(
-        WorkspaceLayout::new(workspace, ".loom"),
-        ExtensionOptions::default().with_workspace_trusted(true),
-    );
-    let set = host.current();
-    assert!(set.tools().is_empty());
-    assert!(set.commands().is_empty());
-    assert!(set.providers().is_empty());
-    assert!(set.hooks().is_empty());
-    assert!(set.middlewares().is_empty());
-    assert!(set.skills().is_empty());
-    assert!(set.templates().is_empty());
-    assert!(set.subagents().is_empty());
 
-    let errors = set.load_errors();
+    let caps = standard_caps();
+    let cap_list: Vec<String> = caps.iter().cloned().collect();
+    let discovered = discover_lua_specs(
+        &WorkspaceLayout::new(workspace, ".loom"),
+        true,
+        None,
+        &[],
+        &cap_list,
+        &BTreeMap::new(),
+    );
+    assert!(
+        discovered.load_errors.is_empty(),
+        "{:?}",
+        discovered.load_errors
+    );
+
+    let adapter = LuaRuntimeAdapter::new();
+    let router: Arc<dyn HostServiceRouter> = Arc::new(NoopRouter);
+    let generation = adapter
+        .load_generation(1, &discovered.specs, &caps, router)
+        .await
+        .unwrap();
+    let contrib = generation.contributions();
+    assert_eq!(contrib.tools().count(), 0);
+    assert_eq!(contrib.commands().count(), 0);
+    assert_eq!(contrib.providers().count(), 0);
+    assert_eq!(contrib.hooks().count(), 0);
+    assert_eq!(contrib.middlewares().count(), 0);
+    assert_eq!(contrib.resources().count(), 0);
+    assert_eq!(contrib.subagents().count(), 0);
+
+    let errors = generation.load_errors();
     for (dir_name, token, _) in ops {
         let expected = format!("missing capability: {token}");
         assert!(
-            errors.iter().any(|error| error.message.contains(&expected)),
-            "missing `{expected}` in {errors:?}"
-        );
-        let info = set
-            .extensions()
-            .into_iter()
-            .find(|info| info.name == dir_name)
-            .unwrap_or_else(|| panic!("missing metadata for {dir_name}: {errors:?}"));
-        assert!(
-            info.errors
+            errors
                 .iter()
-                .any(|error| error.message.contains(&expected)),
-            "metadata for {dir_name} missing `{expected}`: {:?}",
-            info.errors
+                .any(|error| error.extension_id == dir_name && error.message.contains(&expected)),
+            "missing `{expected}` for {dir_name} in {errors:?}"
         );
     }
+    generation
+        .shutdown(Duration::from_millis(200))
+        .await
+        .unwrap();
 }

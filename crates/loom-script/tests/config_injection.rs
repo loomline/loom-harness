@@ -1,13 +1,16 @@
-use loom_layout::WorkspaceLayout;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use loom_core::LoomError;
-use loom_ext::{AgentKind, BackgroundWorkSummary, ExecutionScope};
-use loom_script::{
-    EntrySink, ExtensionHost, ExtensionOptions, SessionShutdownReason, SessionStartReason,
+use async_trait::async_trait;
+use loom_ext::abi::{
+    AbiExecutionScope, AdapterGeneration, AgentKind, BackgroundWorkSummary, EVENT_SUBSCRIBE,
+    HostServiceRouter, LifecycleEvent, RuntimeAdapter, SESSION_WRITE, ServiceCall, ServiceError,
+    SessionStartReason, TOOL_REGISTER,
 };
+use loom_layout::WorkspaceLayout;
+use loom_script::{LuaRuntimeAdapter, discover_lua_specs};
 use serde_json::{Value, json};
 
 fn ext_dir(workspace: &Path) -> PathBuf {
@@ -38,6 +41,51 @@ fn configs(entries: &[(&str, Value)]) -> BTreeMap<String, Value> {
         .collect()
 }
 
+fn caps() -> BTreeSet<String> {
+    [TOOL_REGISTER, EVENT_SUBSCRIBE, SESSION_WRITE]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}
+
+#[derive(Default)]
+struct RecordingRouter {
+    entries: Mutex<Vec<(String, Value)>>,
+}
+
+impl RecordingRouter {
+    fn entries(&self) -> Vec<(String, Value)> {
+        self.entries.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl HostServiceRouter for RecordingRouter {
+    async fn invoke(&self, call: ServiceCall) -> Result<Value, ServiceError> {
+        if call.service == "session_log" && call.method == "append_entry" {
+            let mut entries = self.entries.lock().unwrap();
+            let ns = call
+                .params
+                .get("namespace")
+                .and_then(Value::as_str)
+                .unwrap_or("extension")
+                .to_string();
+            let data = call.params.get("data").cloned().unwrap_or(Value::Null);
+            entries.push((ns, data));
+            return Ok(json!(format!("entry-{}", entries.len())));
+        }
+        Ok(json!({ "ok": true }))
+    }
+
+    fn supports_service(&self, _service: &str) -> bool {
+        true
+    }
+
+    fn service_names(&self) -> Vec<String> {
+        vec!["session_log".to_string()]
+    }
+}
+
 fn text_result(result: &loom_core::ToolResult) -> String {
     match result.content.first() {
         Some(loom_core::ContentBlock::Text { text }) => text.clone(),
@@ -45,13 +93,37 @@ fn text_result(result: &loom_core::ToolResult) -> String {
     }
 }
 
-async fn call_tool(host: &ExtensionHost, name: &str) -> loom_core::ToolResult {
-    let tool = host
-        .current()
+async fn load_with_configs(
+    dir: &Path,
+    extension_configs: BTreeMap<String, Value>,
+    router: Arc<dyn HostServiceRouter>,
+) -> (loom_script::LuaDiscoveryResult, Box<dyn AdapterGeneration>) {
+    let cap_set = caps();
+    let cap_list: Vec<String> = cap_set.iter().cloned().collect();
+    let discovered = discover_lua_specs(
+        &WorkspaceLayout::new(dir, ".loom"),
+        true,
+        None,
+        &[],
+        &cap_list,
+        &extension_configs,
+    );
+    let adapter = LuaRuntimeAdapter::new();
+    let generation = adapter
+        .load_generation(1, &discovered.specs, &cap_set, router)
+        .await
+        .unwrap();
+    (discovered, generation)
+}
+
+async fn call_tool(generation: &dyn AdapterGeneration, name: &str) -> loom_core::ToolResult {
+    let tool = generation
+        .contributions()
         .tools()
-        .into_iter()
-        .find(|tool| tool.name() == name)
-        .unwrap_or_else(|| panic!("tool `{name}` not registered"));
+        .find(|contrib| contrib.tool.name() == name)
+        .unwrap_or_else(|| panic!("tool `{name}` not registered"))
+        .tool
+        .clone();
     tool.execute(
         json!({}),
         loom_core::ToolContext {
@@ -103,18 +175,33 @@ async fn schema_config_is_validated_injected_and_enabled_is_stripped() {
           "required": ["greeting"]
         }"#,
     );
-    let options = ExtensionOptions::default()
-        .with_workspace_trusted(true)
-        .with_extension_configs(configs(&[(
+    let router = Arc::new(RecordingRouter::default());
+    let (discovered, generation) = load_with_configs(
+        dir.path(),
+        configs(&[(
             "configured",
-            json!({"greeting": "hi", "count": 2, "enabled": true}),
-        )]));
-    let host = ExtensionHost::load_with_layout(WorkspaceLayout::new(dir.path(), ".loom"), options);
-    let set = host.current();
-    assert!(set.load_errors().is_empty(), "{:?}", set.load_errors());
-    let result = call_tool(&host, "get_config").await;
+            json!({ "greeting": "hi", "count": 2, "enabled": true }),
+        )]),
+        router,
+    )
+    .await;
+    assert!(
+        discovered.load_errors.is_empty(),
+        "{:?}",
+        discovered.load_errors
+    );
+    assert!(
+        generation.load_errors().is_empty(),
+        "{:?}",
+        generation.load_errors()
+    );
+    let result = call_tool(generation.as_ref(), "get_config").await;
     assert!(!result.is_error, "{}", text_result(&result));
     assert_eq!(text_result(&result), "hi:2:nil:nil:table");
+    generation
+        .shutdown(Duration::from_millis(200))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -125,27 +212,41 @@ async fn missing_config_provides_empty_table() {
         "ext.lua",
         "loom.register_tool{ name = \"get_config\", execute = function(args, ctx) return type(ctx.config) .. \":\" .. tostring(next(ctx.config)) end }\n",
     );
-    let host = ExtensionHost::load_with_layout(
-        WorkspaceLayout::new(dir.path(), ".loom"),
-        ExtensionOptions::default().with_workspace_trusted(true),
-    );
-    assert!(host.current().load_errors().is_empty());
-    let result = call_tool(&host, "get_config").await;
+    let router = Arc::new(RecordingRouter::default());
+    let (discovered, generation) = load_with_configs(dir.path(), BTreeMap::new(), router).await;
+    assert!(discovered.load_errors.is_empty());
+    assert!(generation.load_errors().is_empty());
+    let result = call_tool(generation.as_ref(), "get_config").await;
     assert_eq!(text_result(&result), "table:nil");
+    generation
+        .shutdown(Duration::from_millis(200))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn loose_script_config_without_schema_strips_only_enabled_flag() {
     let dir = tempfile::tempdir().unwrap();
     write_script(dir.path(), "ext.lua", CONFIG_TOOL);
-    let options = ExtensionOptions::default()
-        .with_workspace_trusted(true)
-        .with_extension_configs(configs(&[("ext", json!({"enabled": true}))]));
-    let host = ExtensionHost::load_with_layout(WorkspaceLayout::new(dir.path(), ".loom"), options);
-    let set = host.current();
-    assert!(set.load_errors().is_empty(), "{:?}", set.load_errors());
-    let result = call_tool(&host, "get_config").await;
+    let router = Arc::new(RecordingRouter::default());
+    let (discovered, generation) = load_with_configs(
+        dir.path(),
+        configs(&[("ext", json!({ "enabled": true }))]),
+        router,
+    )
+    .await;
+    assert!(
+        discovered.load_errors.is_empty(),
+        "{:?}",
+        discovered.load_errors
+    );
+    assert!(generation.load_errors().is_empty());
+    let result = call_tool(generation.as_ref(), "get_config").await;
     assert_eq!(text_result(&result), "nil:nil:nil:nil:table");
+    generation
+        .shutdown(Duration::from_millis(200))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -156,22 +257,28 @@ async fn disabled_extension_is_skipped_without_errors() {
         "disabled.lua",
         "loom.register_tool{ name = \"disabled_tool\", execute = function() return \"x\" end }\n",
     );
-    let options = ExtensionOptions::default()
-        .with_workspace_trusted(true)
-        .with_extension_configs(configs(&[("disabled", json!({"enabled": false}))]));
-    let host = ExtensionHost::load_with_layout(WorkspaceLayout::new(dir.path(), ".loom"), options);
-    let set = host.current();
-    assert!(set.load_errors().is_empty(), "{:?}", set.load_errors());
-    assert!(set.tools().is_empty());
+    let router = Arc::new(RecordingRouter::default());
+    let (discovered, generation) = load_with_configs(
+        dir.path(),
+        configs(&[("disabled", json!({ "enabled": false }))]),
+        router,
+    )
+    .await;
     assert!(
-        !set.extensions().iter().any(|info| info.name == "disabled"),
+        discovered.load_errors.is_empty(),
         "{:?}",
-        set.extensions()
+        discovered.load_errors
     );
+    assert!(discovered.specs.is_empty());
+    assert_eq!(generation.contributions().tools().count(), 0);
+    generation
+        .shutdown(Duration::from_millis(200))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
-async fn invalid_schema_config_fails_load_and_skips_extension() {
+async fn invalid_schema_config_fails_discovery() {
     let dir = tempfile::tempdir().unwrap();
     write_package(
         dir.path(),
@@ -186,74 +293,84 @@ async fn invalid_schema_config_fails_load_and_skips_extension() {
             .join("config.schema.json"),
         r#"{"type":"object","properties":{"greeting":{"type":"string"}},"required":["greeting"]}"#,
     );
-    let options = ExtensionOptions::default()
-        .with_workspace_trusted(true)
-        .with_extension_configs(configs(&[("configured", json!({"greeting": 5}))]));
-    let host = ExtensionHost::load_with_layout(WorkspaceLayout::new(dir.path(), ".loom"), options);
-    let set = host.current();
-    assert!(set.tools().is_empty());
-    let errors = set.load_errors();
-    assert_eq!(errors.len(), 1, "{errors:?}");
-    assert!(
-        errors[0].source.ends_with("configured/manifest.toml"),
-        "{}",
-        errors[0].source
+    let router = Arc::new(RecordingRouter::default());
+    let (discovered, generation) = load_with_configs(
+        dir.path(),
+        configs(&[("configured", json!({ "greeting": 5 }))]),
+        router,
+    )
+    .await;
+    assert_eq!(generation.contributions().tools().count(), 0);
+    assert_eq!(
+        discovered.load_errors.len(),
+        1,
+        "{:?}",
+        discovered.load_errors
     );
+    assert_eq!(discovered.load_errors[0].extension_id, "configured");
     assert!(
-        errors[0].message.contains("invalid extension config"),
+        discovered.load_errors[0]
+            .message
+            .contains("invalid extension config"),
         "{}",
-        errors[0].message
+        discovered.load_errors[0].message
     );
+    generation
+        .shutdown(Duration::from_millis(200))
+        .await
+        .unwrap();
 }
 
-#[test]
-fn invalid_enabled_type_fails_load() {
+#[tokio::test]
+async fn invalid_enabled_type_and_unknown_keys_fail_discovery() {
     let dir = tempfile::tempdir().unwrap();
     write_script(
         dir.path(),
-        "ext.lua",
-        "loom.register_tool{ name = \"ext_tool\", execute = function() return \"x\" end }\n",
+        "bad_enabled.lua",
+        "loom.register_tool{ name = \"t1\", execute = function() return \"x\" end }\n",
     );
-    let options = ExtensionOptions::default()
-        .with_workspace_trusted(true)
-        .with_extension_configs(configs(&[("ext", json!({"enabled": "yes"}))]));
-    let host = ExtensionHost::load_with_layout(WorkspaceLayout::new(dir.path(), ".loom"), options);
-    let set = host.current();
-    assert!(set.tools().is_empty());
-    let errors = set.load_errors();
-    assert_eq!(errors.len(), 1, "{errors:?}");
-    assert!(
-        errors[0].message.contains("enabled"),
-        "{}",
-        errors[0].message
-    );
-}
-
-#[test]
-fn unknown_config_key_without_schema_fails_load() {
-    let dir = tempfile::tempdir().unwrap();
     write_script(
         dir.path(),
-        "ext.lua",
-        "loom.register_tool{ name = \"ext_tool\", execute = function() return \"x\" end }\n",
+        "bad_unknown.lua",
+        "loom.register_tool{ name = \"t2\", execute = function() return \"x\" end }\n",
     );
-    let options = ExtensionOptions::default()
-        .with_workspace_trusted(true)
-        .with_extension_configs(configs(&[("ext", json!({"unknown": true}))]));
-    let host = ExtensionHost::load_with_layout(WorkspaceLayout::new(dir.path(), ".loom"), options);
-    let set = host.current();
-    assert!(set.tools().is_empty());
-    let errors = set.load_errors();
-    assert_eq!(errors.len(), 1, "{errors:?}");
+    let router = Arc::new(RecordingRouter::default());
+    let (discovered, generation) = load_with_configs(
+        dir.path(),
+        configs(&[
+            ("bad_enabled", json!({ "enabled": "yes" })),
+            ("bad_unknown", json!({ "unknown": true })),
+        ]),
+        router,
+    )
+    .await;
+    assert_eq!(generation.contributions().tools().count(), 0);
+    assert_eq!(
+        discovered.load_errors.len(),
+        2,
+        "{:?}",
+        discovered.load_errors
+    );
     assert!(
-        errors[0].message.contains("unknown config keys"),
-        "{}",
-        errors[0].message
+        discovered
+            .load_errors
+            .iter()
+            .any(|e| e.extension_id == "bad_enabled" && e.message.contains("enabled"))
     );
+    assert!(
+        discovered
+            .load_errors
+            .iter()
+            .any(|e| e.extension_id == "bad_unknown" && e.message.contains("unknown config keys"))
+    );
+    generation
+        .shutdown(Duration::from_millis(200))
+        .await
+        .unwrap();
 }
 
-#[test]
-fn missing_and_symlinked_schema_files_fail_load() {
+#[tokio::test]
+async fn missing_and_symlinked_schema_files_fail_discovery() {
     let dir = tempfile::tempdir().unwrap();
     write_package(
         dir.path(),
@@ -274,17 +391,14 @@ fn missing_and_symlinked_schema_files_fail_load() {
     #[cfg(unix)]
     std::os::unix::fs::symlink(linked.join("real.json"), linked.join("link.json")).unwrap();
 
-    let host = ExtensionHost::load_with_layout(
-        WorkspaceLayout::new(dir.path(), ".loom"),
-        ExtensionOptions::default().with_workspace_trusted(true),
-    );
-    let set = host.current();
-    assert!(set.tools().is_empty());
-    let errors = set.load_errors();
-    let missing = errors
+    let router = Arc::new(RecordingRouter::default());
+    let (discovered, generation) = load_with_configs(dir.path(), BTreeMap::new(), router).await;
+    assert_eq!(generation.contributions().tools().count(), 0);
+    let missing = discovered
+        .load_errors
         .iter()
-        .find(|error| error.source.ends_with("missing/manifest.toml"))
-        .unwrap_or_else(|| panic!("{errors:?}"));
+        .find(|error| error.extension_id == "missing")
+        .unwrap_or_else(|| panic!("{:?}", discovered.load_errors));
     assert!(
         missing.message.contains("config schema") && missing.message.contains("absent.json"),
         "{}",
@@ -292,152 +406,120 @@ fn missing_and_symlinked_schema_files_fail_load() {
     );
     #[cfg(unix)]
     {
-        let linked_error = errors
+        let linked_error = discovered
+            .load_errors
             .iter()
-            .find(|error| error.source.ends_with("linked/manifest.toml"))
-            .unwrap_or_else(|| panic!("{errors:?}"));
+            .find(|error| error.extension_id == "linked")
+            .unwrap_or_else(|| panic!("{:?}", discovered.load_errors));
         assert!(
             linked_error.message.contains("symbolic link"),
             "{}",
             linked_error.message
         );
     }
+    generation
+        .shutdown(Duration::from_millis(200))
+        .await
+        .unwrap();
 }
 
-#[derive(Default)]
-struct RecordingSink {
-    entries: Mutex<Vec<(String, Value)>>,
-}
-
-impl RecordingSink {
-    fn entries(&self) -> Vec<(String, Value)> {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-}
-
-impl EntrySink for RecordingSink {
-    fn append_entry(&self, namespace: &str, data: Value) -> Result<String, LoomError> {
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        entries.push((namespace.to_string(), data));
-        Ok(format!("entry-{}", entries.len()))
-    }
-}
-
-fn scope(session: &str, agent: &str) -> ExecutionScope {
-    ExecutionScope {
+fn scope(session: &str, agent: &str) -> AbiExecutionScope {
+    AbiExecutionScope {
         session_id: session.to_string(),
-        agent_id: agent.to_string(),
+        agent_id: Some(agent.to_string()),
         parent_session_id: Some("parent-1".to_string()),
         agent_kind: AgentKind::Subagent,
         model: Some("model-a".to_string()),
         trigger: Some("user".to_string()),
+        workspace: None,
         background_work: BackgroundWorkSummary {
             active: 1,
             queued: 2,
         },
-        host: BTreeMap::from([
+        host_metadata: BTreeMap::from([
             ("permission_mode".to_string(), json!("ask")),
             ("plan_mode".to_string(), json!(true)),
         ]),
     }
 }
 
-const LIFECYCLE_SCOPE_SCRIPT: &str = r#"
+#[tokio::test]
+async fn session_scope_flows_through_lifecycle_and_active_scope_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    write_script(
+        dir.path(),
+        "life.lua",
+        r#"
 loom.on("session_start", function(ev, ctx)
   loom.append_entry{ namespace = "life", data = {
-    stage = "start",
     reason = ev.reason,
     session_id = ev.session_id,
     scope_session = ev.scope and ev.scope.session_id,
     agent_id = ev.agent_id,
-    scope_agent = ev.scope and ev.scope.agent_id,
     ctx_session = ctx.session_id,
     ctx_agent = ctx.agent_id,
-    ctx_scope_session = ctx.scope and ctx.scope.session_id,
-    ctx_scope_agent = ctx.scope and ctx.scope.agent_id,
     ctx_config = type(ctx.config),
   } }
 end)
 loom.register_tool{ name = "probe", execute = function(args, ctx)
   return tostring(ctx.session_id) .. ":" .. tostring(ctx.agent_id) .. ":" .. tostring(ctx.scope.session_id)
 end }
-"#;
+"#,
+    );
+    let router = Arc::new(RecordingRouter::default());
+    let (discovered, generation) =
+        load_with_configs(dir.path(), BTreeMap::new(), router.clone()).await;
+    assert!(discovered.load_errors.is_empty());
+    assert!(generation.load_errors().is_empty());
 
-#[test]
-fn session_scope_and_id_flow_through_lifecycle_and_reload() {
-    let dir = tempfile::tempdir().unwrap();
-    write_script(dir.path(), "life.lua", LIFECYCLE_SCOPE_SCRIPT);
-    let sink = Arc::new(RecordingSink::default());
-    let sink_dyn: Arc<dyn EntrySink> = sink.clone();
-    let options = ExtensionOptions::default()
-        .with_entry_sink(sink_dyn)
-        .with_workspace_trusted(true)
-        .with_session_id("sess-event")
-        .with_scope(scope("sess-scope", "agent-a"));
-    let host = ExtensionHost::load_with_layout(WorkspaceLayout::new(dir.path(), ".loom"), options);
-    assert!(host.current().load_errors().is_empty());
-    let initial = sink.entries();
+    generation
+        .dispatch_lifecycle(
+            LifecycleEvent::SessionStart {
+                reason: SessionStartReason::Initial,
+                session_id: Some("sess-event".to_string()),
+            },
+            scope("sess-scope", "agent-a"),
+        )
+        .await
+        .unwrap();
+    let initial = router.entries();
     assert_eq!(initial.len(), 1, "{initial:?}");
     assert_eq!(
         initial[0].1,
         json!({
-            "stage": "start",
             "reason": "initial",
             "session_id": "sess-event",
             "scope_session": "sess-scope",
             "agent_id": "agent-a",
-            "scope_agent": "agent-a",
             "ctx_session": "sess-scope",
             "ctx_agent": "agent-a",
-            "ctx_scope_session": "sess-scope",
-            "ctx_scope_agent": "agent-a",
             "ctx_config": "table",
         })
     );
 
-    let tool = host
-        .current()
-        .tools()
-        .into_iter()
-        .find(|tool| tool.name() == "probe")
-        .unwrap();
-    let result = futures::executor::block_on(tool.execute(
-        json!({}),
-        loom_core::ToolContext {
-            call_id: "c1".to_string(),
-            tool_name: "probe".to_string(),
-            cancel: loom_core::CancellationToken::new(),
-            updates: None,
-            nested_depth: 0,
-        },
-    ));
+    generation.set_active_scope(scope("sess-scope", "agent-a"));
+    let result = call_tool(generation.as_ref(), "probe").await;
     assert_eq!(text_result(&result), "sess-scope:agent-a:sess-scope");
 
-    host.set_session_scope("sess-2".to_string(), scope("sess-b", "agent-b"));
-    host.session_start(SessionStartReason::Reload).unwrap();
-    let after_manual = sink.entries();
-    let manual = after_manual.last().unwrap();
-    assert_eq!(manual.1["reason"], "reload");
-    assert_eq!(manual.1["session_id"], "sess-2");
-    assert_eq!(manual.1["scope_session"], "sess-b");
-    assert_eq!(manual.1["agent_id"], "agent-b");
-    assert_eq!(manual.1["ctx_agent"], "agent-b");
-
-    let v2 = LIFECYCLE_SCOPE_SCRIPT.replace("stage = \"start\"", "stage = \"start2\"");
-    write_script(dir.path(), "life.lua", &v2);
-    assert!(host.reload_if_changed());
-    let after_reload = sink.entries();
-    let reloaded = after_reload.last().unwrap();
-    assert_eq!(reloaded.1["stage"], "start2");
-    assert_eq!(reloaded.1["reason"], "reload");
-    assert_eq!(reloaded.1["session_id"], "sess-2");
-    assert_eq!(reloaded.1["scope_session"], "sess-b");
-    assert_eq!(reloaded.1["ctx_agent"], "agent-b");
-
-    host.session_shutdown(SessionShutdownReason::Shutdown)
+    generation
+        .dispatch_lifecycle(
+            LifecycleEvent::SessionStart {
+                reason: SessionStartReason::Reload,
+                session_id: Some("sess-2".to_string()),
+            },
+            scope("sess-b", "agent-b"),
+        )
+        .await
         .unwrap();
-    drop(host);
+    let entries = router.entries();
+    let reload = entries.last().unwrap();
+    assert_eq!(reload.1["reason"], "reload");
+    assert_eq!(reload.1["session_id"], "sess-2");
+    assert_eq!(reload.1["scope_session"], "sess-b");
+    assert_eq!(reload.1["agent_id"], "agent-b");
+    assert_eq!(reload.1["ctx_agent"], "agent-b");
+    generation
+        .shutdown(Duration::from_millis(200))
+        .await
+        .unwrap();
 }

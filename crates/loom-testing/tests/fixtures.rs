@@ -3,15 +3,16 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use loom_artifacts::{BlobStore, sha256_hex};
-use loom_core::{ErrorKind, Message};
-use loom_ext::{
-    ExtensionUiAction, ExtensionUiBroker, ExtensionUiHandle, ExtensionUiRequest,
-    ExtensionUiResponse, UiCspPolicy, UiDocument, UiNode, UiResourceDeclaration,
-};
+use loom_core::{CancellationToken, ErrorKind, Message};
+use loom_ext::abi::{AbiExecutionScope, ServiceError, UiBrokerBackend};
 use loom_session::entry::{EntryKind, SessionEntry};
 use loom_session::session::Session;
 use loom_session::store::{SessionStore, SessionSummary};
 use loom_testing::{MemoryBlobStore, MemorySessionStore, MockUiBroker, MockUiCall};
+use loom_ui_contract::{
+    ExtensionUiAction, ExtensionUiHandle, ExtensionUiRequest, ExtensionUiResponse, UiCspPolicy,
+    UiDocument, UiNode, UiResourceDeclaration,
+};
 
 fn message(text: &str) -> EntryKind {
     EntryKind::Message {
@@ -310,11 +311,19 @@ fn cancelled() -> ExtensionUiResponse {
     }
 }
 
+fn root_scope() -> AbiExecutionScope {
+    AbiExecutionScope::root("session-1")
+}
+
 #[tokio::test]
 async fn mock_ui_broker_records_calls_and_tracks_documents() {
     let broker = MockUiBroker::new();
+    let scope = root_scope();
     let request = sample_request("demo", 3, "Initial");
-    let handle = broker.show(request.clone()).await.unwrap();
+    let handle = broker
+        .show(&scope, "demo", request.clone(), CancellationToken::new())
+        .await
+        .unwrap();
     assert_eq!(handle, sample_handle(3));
     assert_eq!(handle.extension, "demo");
     assert_eq!(handle.generation, 3);
@@ -331,28 +340,42 @@ async fn mock_ui_broker_records_calls_and_tracks_documents() {
             link: None,
         }],
     };
-    broker.update(&handle, updated.clone()).await.unwrap();
+    broker
+        .update(&scope, "demo", &handle, updated.clone())
+        .await
+        .unwrap();
     assert_eq!(broker.document(&handle), Some(updated.clone()));
 
-    let response = broker.wait(&handle).await.unwrap();
+    let response = broker
+        .wait(&scope, "demo", &handle, CancellationToken::new())
+        .await
+        .unwrap();
     assert_eq!(response.action, ExtensionUiAction::Submitted);
     assert!(response.values.is_empty());
 
     broker
-        .close(&handle, Some("done".to_string()))
+        .close(&scope, "demo", &handle, Some("done".to_string()))
         .await
         .unwrap();
     assert!(broker.document(&handle).is_none());
 
     let second = broker
-        .show(sample_request("other", 4, "Second"))
+        .show(
+            &scope,
+            "other",
+            sample_request("other", 4, "Second"),
+            CancellationToken::new(),
+        )
         .await
         .unwrap();
     assert_eq!(second.request_id, "ui-2");
     assert_eq!(second.extension, "other");
     assert_eq!(second.generation, 4);
     assert_eq!(broker.handles(), vec![second.clone()]);
-    let _ = broker.wait(&second).await.unwrap();
+    let _ = broker
+        .wait(&scope, "other", &second, CancellationToken::new())
+        .await
+        .unwrap();
 
     let calls = broker.calls();
     assert_eq!(calls.len(), 6);
@@ -375,57 +398,151 @@ async fn mock_ui_broker_scripts_responses_in_order() {
     let broker = MockUiBroker::new()
         .with_response(submitted(&[("name", "ada")]))
         .with_response(cancelled());
-    let first = broker.show(sample_request("demo", 1, "One")).await.unwrap();
-    let second = broker.show(sample_request("demo", 1, "Two")).await.unwrap();
+    let scope = root_scope();
+    let first = broker
+        .show(
+            &scope,
+            "demo",
+            sample_request("demo", 1, "One"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let second = broker
+        .show(
+            &scope,
+            "demo",
+            sample_request("demo", 1, "Two"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
     assert_eq!(first.request_id, "ui-1");
     assert_eq!(second.request_id, "ui-2");
 
-    let first_response = broker.wait(&first).await.unwrap();
+    let first_response = broker
+        .wait(&scope, "demo", &first, CancellationToken::new())
+        .await
+        .unwrap();
     assert_eq!(first_response.action, ExtensionUiAction::Submitted);
     assert_eq!(first_response.values["name"], serde_json::json!("ada"));
-    let second_response = broker.wait(&second).await.unwrap();
+    let second_response = broker
+        .wait(&scope, "demo", &second, CancellationToken::new())
+        .await
+        .unwrap();
     assert_eq!(second_response.action, ExtensionUiAction::Cancelled);
     assert!(second_response.values.is_empty());
 
     let third = broker
-        .show(sample_request("demo", 1, "Three"))
+        .show(
+            &scope,
+            "demo",
+            sample_request("demo", 1, "Three"),
+            CancellationToken::new(),
+        )
         .await
         .unwrap();
-    let third_response = broker.wait(&third).await.unwrap();
+    let third_response = broker
+        .wait(&scope, "demo", &third, CancellationToken::new())
+        .await
+        .unwrap();
     assert_eq!(third_response, submitted(&[]));
 }
 
 #[tokio::test]
-async fn mock_ui_broker_supports_error_injection() {
+async fn mock_ui_broker_supports_error_injection_and_cancellation() {
     let broker = MockUiBroker::new()
         .with_show_error("show failed")
         .with_wait_error("wait failed");
+    let scope = root_scope();
+    let cancelled_token = CancellationToken::new();
+    cancelled_token.cancel();
+    assert!(matches!(
+        broker
+            .show(
+                &scope,
+                "demo",
+                sample_request("demo", 1, "Cancelled"),
+                cancelled_token.clone(),
+            )
+            .await
+            .unwrap_err(),
+        ServiceError::Cancelled
+    ));
+
     let show_error = broker
-        .show(sample_request("demo", 1, "One"))
+        .show(
+            &scope,
+            "demo",
+            sample_request("demo", 1, "One"),
+            CancellationToken::new(),
+        )
         .await
         .unwrap_err();
-    assert_eq!(show_error.kind, ErrorKind::Internal);
-    assert!(show_error.to_string().contains("show failed"));
+    assert!(
+        matches!(show_error, ServiceError::Internal(ref message) if message.contains("show failed")),
+        "unexpected error: {show_error:?}"
+    );
 
-    let handle = broker.show(sample_request("demo", 1, "Two")).await.unwrap();
-    let wait_error = broker.wait(&handle).await.unwrap_err();
-    assert_eq!(wait_error.kind, ErrorKind::Internal);
-    assert!(wait_error.to_string().contains("wait failed"));
+    let handle = broker
+        .show(
+            &scope,
+            "demo",
+            sample_request("demo", 1, "Two"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        broker
+            .wait(&scope, "demo", &handle, cancelled_token)
+            .await
+            .unwrap_err(),
+        ServiceError::Cancelled
+    ));
+    let wait_error = broker
+        .wait(&scope, "demo", &handle, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(wait_error, ServiceError::Internal(ref message) if message.contains("wait failed")),
+        "unexpected error: {wait_error:?}"
+    );
 
     // Error outcomes were consumed; the next request resolves to the default.
     let next = broker
-        .show(sample_request("demo", 1, "Three"))
+        .show(
+            &scope,
+            "demo",
+            sample_request("demo", 1, "Three"),
+            CancellationToken::new(),
+        )
         .await
         .unwrap();
     assert_eq!(next.request_id, "ui-2");
-    assert_eq!(broker.wait(&next).await.unwrap(), submitted(&[]));
+    assert_eq!(
+        broker
+            .wait(&scope, "demo", &next, CancellationToken::new())
+            .await
+            .unwrap(),
+        submitted(&[])
+    );
 }
 
 #[tokio::test]
 async fn mock_ui_broker_rejects_unknown_handles_and_clone_shares_state() {
     let broker = MockUiBroker::new();
     let clone = broker.clone();
-    let handle = broker.show(sample_request("demo", 1, "One")).await.unwrap();
+    let scope = root_scope();
+    let handle = broker
+        .show(
+            &scope,
+            "demo",
+            sample_request("demo", 1, "One"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
     assert_eq!(clone.handles(), vec![handle.clone()]);
     assert_eq!(
         clone.document(&handle).unwrap().title.as_deref(),
@@ -439,9 +556,14 @@ async fn mock_ui_broker_rejects_unknown_handles_and_clone_shares_state() {
         generation: 1,
     };
     for error in [
-        broker.wait(&unknown).await.unwrap_err(),
+        broker
+            .wait(&scope, "demo", &unknown, CancellationToken::new())
+            .await
+            .unwrap_err(),
         broker
             .update(
+                &scope,
+                "demo",
                 &unknown,
                 UiDocument {
                     title: None,
@@ -450,19 +572,33 @@ async fn mock_ui_broker_rejects_unknown_handles_and_clone_shares_state() {
             )
             .await
             .unwrap_err(),
-        broker.close(&unknown, None).await.unwrap_err(),
+        broker
+            .close(&scope, "demo", &unknown, None)
+            .await
+            .unwrap_err(),
     ] {
-        assert_eq!(error.kind, ErrorKind::NotFound);
-        assert!(error.to_string().contains("unknown ui request: ui-99"));
+        assert!(
+            matches!(error, ServiceError::NotFound(ref message) if message.contains("unknown ui request: ui-99")),
+            "unexpected error: {error:?}"
+        );
     }
 }
 
 #[tokio::test]
 async fn mock_ui_broker_close_marks_handle_closed() {
     let broker = MockUiBroker::new();
-    let handle = broker.show(sample_request("demo", 1, "One")).await.unwrap();
+    let scope = root_scope();
+    let handle = broker
+        .show(
+            &scope,
+            "demo",
+            sample_request("demo", 1, "One"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
     broker
-        .close(&handle, Some("done".to_string()))
+        .close(&scope, "demo", &handle, Some("done".to_string()))
         .await
         .unwrap();
     assert!(broker.handles().is_empty());
@@ -470,6 +606,8 @@ async fn mock_ui_broker_close_marks_handle_closed() {
 
     let update_error = broker
         .update(
+            &scope,
+            "demo",
             &handle,
             UiDocument {
                 title: Some("After close".to_string()),
@@ -478,18 +616,38 @@ async fn mock_ui_broker_close_marks_handle_closed() {
         )
         .await
         .unwrap_err();
-    assert_eq!(update_error.kind, ErrorKind::NotFound);
-    assert!(update_error.to_string().contains("ui request is closed"));
+    assert!(
+        matches!(update_error, ServiceError::NotFound(ref message) if message.contains("ui request is closed")),
+        "unexpected error: {update_error:?}"
+    );
 
-    let wait_error = broker.wait(&handle).await.unwrap_err();
-    assert_eq!(wait_error.kind, ErrorKind::NotFound);
-    assert!(wait_error.to_string().contains("ui request is closed"));
+    let wait_error = broker
+        .wait(&scope, "demo", &handle, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(wait_error, ServiceError::NotFound(ref message) if message.contains("ui request is closed")),
+        "unexpected error: {wait_error:?}"
+    );
 
-    let second_close = broker.close(&handle, None).await.unwrap_err();
-    assert_eq!(second_close.kind, ErrorKind::NotFound);
-    assert!(second_close.to_string().contains("ui request is closed"));
+    let second_close = broker
+        .close(&scope, "demo", &handle, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(second_close, ServiceError::NotFound(ref message) if message.contains("ui request is closed")),
+        "unexpected error: {second_close:?}"
+    );
 
-    let next = broker.show(sample_request("demo", 1, "Two")).await.unwrap();
+    let next = broker
+        .show(
+            &scope,
+            "demo",
+            sample_request("demo", 1, "Two"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
     assert_eq!(next.request_id, "ui-2");
     assert_eq!(broker.handles(), vec![next]);
 }
@@ -497,6 +655,7 @@ async fn mock_ui_broker_close_marks_handle_closed() {
 #[tokio::test]
 async fn mock_ui_broker_records_resources() {
     let broker = MockUiBroker::new();
+    let scope = root_scope();
     let declaration = UiResourceDeclaration {
         uri: "ui://demo/panel".to_string(),
         extension: "demo".to_string(),
@@ -511,9 +670,15 @@ async fn mock_ui_broker_records_resources() {
         },
         permissions: Vec::new(),
     };
-    broker.declare_resource(declaration.clone()).await.unwrap();
+    broker
+        .declare_resource(&scope, "demo", declaration.clone())
+        .await
+        .unwrap();
     assert_eq!(broker.resources(), vec![declaration.clone()]);
-    broker.withdraw_resource("ui://demo/panel").await.unwrap();
+    broker
+        .withdraw_resource(&scope, "demo", "ui://demo/panel")
+        .await
+        .unwrap();
     assert!(broker.resources().is_empty());
     assert_eq!(
         broker.calls(),

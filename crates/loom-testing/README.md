@@ -7,7 +7,7 @@ Offline, deterministic test doubles shared by workspace crates:
   deterministic ids and file-store branch/fork/error semantics.
 - `MemoryBlobStore`: in-memory content-addressed `loom_artifacts::BlobStore`
   using SHA-256 keys and `memory://blobs/<sha256>` locations.
-- `MockUiBroker`: scripted `loom_ext::ExtensionUiBroker` recording calls,
+- `MockUiBroker`: scripted `loom_ext::abi::UiBrokerBackend` recording calls,
   deterministic request ids, responses/errors, and declared resources.
 - `MockUiCall`: recorded broker call variants for assertions.
 

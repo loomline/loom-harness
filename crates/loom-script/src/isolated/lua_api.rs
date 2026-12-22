@@ -27,11 +27,13 @@ use crate::isolated::bridge::{
 };
 use crate::isolated::vm::ActiveVmCall;
 use crate::json_api::install_json;
-use crate::runtime::CALLBACKS_KEY;
 use crate::tool_meta::{
     normalize_json_schema_arrays, parse_annotations_with_read_only, parse_default_active,
     parse_exposure, parse_namespace, validate_tool_schema,
 };
+
+pub(crate) const CALLBACKS_KEY: &str = "__loom_callbacks";
+pub(crate) const APPEND_ENTRY_KEY: &str = "__loom_append_entry";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IsolatedHookKind {

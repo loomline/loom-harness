@@ -1,11 +1,17 @@
-use loom_layout::WorkspaceLayout;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use loom_core::LoomError;
-use loom_script::{
-    EntrySink, ExtensionHost, ExtensionOptions, RegisteredSkill, RegisteredTemplate,
+use async_trait::async_trait;
+use loom_core::CancellationToken;
+use loom_ext::abi::{
+    AbiExecutionScope, COMMAND_REGISTER, CommandContext, HostServiceRouter, ResourceKind,
+    RuntimeAdapter, SESSION_WRITE, SKILL_REGISTER, SUBAGENT_REGISTER, ServiceCall, ServiceError,
+    TEMPLATE_REGISTER,
 };
+use loom_layout::WorkspaceLayout;
+use loom_script::{LuaRuntimeAdapter, SubagentDefinition, discover_lua_specs};
 use serde_json::{Value, json};
 
 fn write_file(path: &Path, content: &str) {
@@ -23,26 +29,58 @@ fn write_script(workspace: &Path, name: &str, source: &str) {
 }
 
 #[derive(Default)]
-struct RecordingSink {
+struct RecordingRouter {
     entries: Mutex<Vec<(String, Value)>>,
 }
 
-impl RecordingSink {
+impl RecordingRouter {
     fn entries(&self) -> Vec<(String, Value)> {
         self.entries.lock().unwrap().clone()
     }
 }
 
-impl EntrySink for RecordingSink {
-    fn append_entry(&self, namespace: &str, data: Value) -> Result<String, LoomError> {
-        let mut entries = self.entries.lock().unwrap();
-        entries.push((namespace.to_string(), data));
-        Ok(format!("entry-{}", entries.len()))
+#[async_trait]
+impl HostServiceRouter for RecordingRouter {
+    async fn invoke(&self, call: ServiceCall) -> Result<Value, ServiceError> {
+        if call.service == "session_log" && call.method == "append_entry" {
+            let mut entries = self.entries.lock().unwrap();
+            let ns = call
+                .params
+                .get("namespace")
+                .and_then(Value::as_str)
+                .unwrap_or("extension")
+                .to_string();
+            let data = call.params.get("data").cloned().unwrap_or(Value::Null);
+            entries.push((ns, data));
+            return Ok(json!(format!("entry-{}", entries.len())));
+        }
+        Ok(json!({ "ok": true }))
+    }
+
+    fn supports_service(&self, _service: &str) -> bool {
+        true
+    }
+
+    fn service_names(&self) -> Vec<String> {
+        vec!["session_log".to_string()]
     }
 }
 
+fn resource_caps() -> BTreeSet<String> {
+    [
+        SKILL_REGISTER,
+        TEMPLATE_REGISTER,
+        SUBAGENT_REGISTER,
+        COMMAND_REGISTER,
+        SESSION_WRITE,
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
 #[tokio::test]
-async fn skills_templates_and_commands_are_exposed_and_executable() {
+async fn skills_templates_subagents_and_commands_are_exposed_and_executable() {
     let dir = tempfile::tempdir().unwrap();
     write_script(
         dir.path(),
@@ -79,35 +117,62 @@ loom.register_command{
 }
 "#,
     );
-    let sink = Arc::new(RecordingSink::default());
-    let sink_dyn: Arc<dyn EntrySink> = sink.clone();
-    let host = ExtensionHost::load_with_layout(
-        WorkspaceLayout::new(dir.path(), ".loom"),
-        ExtensionOptions::default()
-            .with_entry_sink(sink_dyn)
-            .with_workspace_trusted(true),
+    let caps = resource_caps();
+    let cap_list: Vec<String> = caps.iter().cloned().collect();
+    let discovered = discover_lua_specs(
+        &WorkspaceLayout::new(dir.path(), ".loom"),
+        true,
+        None,
+        &[],
+        &cap_list,
+        &BTreeMap::new(),
     );
-    let set = host.current();
-    assert!(set.load_errors().is_empty(), "{:?}", set.load_errors());
+    assert!(
+        discovered.load_errors.is_empty(),
+        "{:?}",
+        discovered.load_errors
+    );
+
+    let router = Arc::new(RecordingRouter::default());
+    let adapter = LuaRuntimeAdapter::new();
+    let generation = adapter
+        .load_generation(1, &discovered.specs, &caps, router.clone())
+        .await
+        .unwrap();
+    assert!(
+        generation.load_errors().is_empty(),
+        "{:?}",
+        generation.load_errors()
+    );
+    let contrib = generation.contributions();
+
+    let skills: Vec<_> = contrib
+        .resources()
+        .filter(|r| r.kind == ResourceKind::Skill)
+        .collect();
+    assert_eq!(skills.len(), 1);
+    assert_eq!(skills[0].name, "review");
+    assert_eq!(skills[0].metadata["description"], "Review code");
     assert_eq!(
-        set.skills(),
-        vec![RegisteredSkill::new(
-            "review",
-            "Review code",
-            "Inspect the diff and report risks.",
-        )]
+        skills[0].content.as_deref(),
+        Some("Inspect the diff and report risks.")
     );
+
+    let templates: Vec<_> = contrib
+        .resources()
+        .filter(|r| r.kind == ResourceKind::Prompt)
+        .collect();
+    assert_eq!(templates.len(), 1);
+    assert_eq!(templates[0].name, "summarize");
+    assert_eq!(templates[0].metadata["description"], "Summarize $1");
     assert_eq!(
-        set.templates(),
-        vec![RegisteredTemplate::new(
-            "summarize",
-            "Summarize $1",
-            "Summarize $1 in ${2:-one sentence}.",
-        )]
+        templates[0].content.as_deref(),
+        Some("Summarize $1 in ${2:-one sentence}.")
     );
-    let subagents = set.subagents();
+
+    let subagents: Vec<_> = contrib.subagents().collect();
     assert_eq!(subagents.len(), 1);
-    let worker = &subagents[0];
+    let worker: SubagentDefinition = serde_json::from_value(subagents[0].clone()).unwrap();
     assert_eq!(worker.name, "worker");
     assert_eq!(worker.description, "Background worker");
     assert_eq!(worker.prompt.as_deref(), Some("Do the task carefully."));
@@ -123,66 +188,34 @@ loom.register_command{
     );
     assert_eq!(worker.max_turns, Some(4));
     assert_eq!(worker.timeout_ms, Some(5000));
-    let commands = set.commands();
-    assert_eq!(commands.len(), 1);
-    assert_eq!(commands[0].name, "hello");
-    assert_eq!(commands[0].description, "Greets and records");
 
+    let cmd = contrib.commands().next().unwrap().clone();
+    assert_eq!(cmd.spec().name, "hello");
     assert_eq!(
-        set.run_command("hello", "world").await.unwrap(),
-        Some("hello world:entry-1".to_string())
+        cmd.spec().description.as_deref(),
+        Some("Greets and records")
     );
-    assert_eq!(set.run_command("missing", "").await.unwrap(), None);
+    let ctx = CommandContext {
+        scope: AbiExecutionScope::root("sess-1"),
+        cancel: CancellationToken::new(),
+    };
     assert_eq!(
-        sink.entries(),
-        vec![("commands".to_string(), json!({"args": "world"}))]
+        cmd.execute("world", ctx).await.unwrap().output.as_deref(),
+        Some("hello world:entry-1")
     );
-    assert!(set.take_runtime_errors().is_empty());
+    assert_eq!(
+        router.entries(),
+        vec![("commands".to_string(), json!({ "args": "world" }))]
+    );
+    assert!(generation.take_runtime_errors().is_empty());
+    generation
+        .shutdown(Duration::from_millis(200))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
-async fn skills_and_templates_override_by_name_across_extensions() {
-    let dir = tempfile::tempdir().unwrap();
-    write_script(
-        dir.path(),
-        "a_first.lua",
-        r#"
-loom.register_skill{ name = "shared", description = "first", instructions = "one" }
-loom.register_template{ name = "shared", description = "first", template = "one" }
-loom.register_subagent{ name = "shared", description = "first", max_turns = 1 }
-"#,
-    );
-    write_script(
-        dir.path(),
-        "b_second.lua",
-        r#"
-loom.register_skill{ name = "shared", description = "second", instructions = "two" }
-loom.register_template{ name = "shared", description = "second", template = "two" }
-loom.register_subagent{ name = "shared", description = "second", max_turns = 2 }
-"#,
-    );
-    let host = ExtensionHost::load_with_layout(
-        WorkspaceLayout::new(dir.path(), ".loom"),
-        ExtensionOptions::default().with_workspace_trusted(true),
-    );
-    let set = host.current();
-    assert_eq!(
-        set.skills(),
-        vec![RegisteredSkill::new("shared", "second", "two")]
-    );
-    assert_eq!(
-        set.templates(),
-        vec![RegisteredTemplate::new("shared", "second", "two")]
-    );
-    let subagents = set.subagents();
-    assert_eq!(subagents.len(), 1);
-    assert_eq!(subagents[0].name, "shared");
-    assert_eq!(subagents[0].description, "second");
-    assert_eq!(subagents[0].max_turns, Some(2));
-}
-
-#[test]
-fn register_subagent_validates_definition_fields() {
+async fn register_subagent_validates_definition_fields() {
     let dir = tempfile::tempdir().unwrap();
     let cases = [
         (
@@ -203,29 +236,44 @@ fn register_subagent_validates_definition_fields() {
         (
             "bad_tools.lua",
             "loom.register_subagent{ name = \"bad_tools\", tools = \"read\" }\n",
-            "`tools` must be a table",
+            "expected a sequence",
         ),
     ];
     for (file, source, _) in cases {
         write_script(dir.path(), file, source);
     }
-    let host = ExtensionHost::load_with_layout(
-        WorkspaceLayout::new(dir.path(), ".loom"),
-        ExtensionOptions::default().with_workspace_trusted(true),
+    let caps = resource_caps();
+    let cap_list: Vec<String> = caps.iter().cloned().collect();
+    let discovered = discover_lua_specs(
+        &WorkspaceLayout::new(dir.path(), ".loom"),
+        true,
+        None,
+        &[],
+        &cap_list,
+        &BTreeMap::new(),
     );
-    let set = host.current();
-    assert!(set.subagents().is_empty());
-    let errors = set.load_errors();
+    let adapter = LuaRuntimeAdapter::new();
+    let router: Arc<dyn HostServiceRouter> = Arc::new(RecordingRouter::default());
+    let generation = adapter
+        .load_generation(1, &discovered.specs, &caps, router)
+        .await
+        .unwrap();
+    assert_eq!(generation.contributions().subagents().count(), 0);
+    let errors = generation.load_errors();
     for (_, _, expected) in cases {
         assert!(
             errors.iter().any(|error| error.message.contains(expected)),
             "missing `{expected}` in {errors:?}"
         );
     }
+    generation
+        .shutdown(Duration::from_millis(200))
+        .await
+        .unwrap();
 }
 
-#[test]
-fn package_manifest_grants_resource_registration_tokens() {
+#[tokio::test]
+async fn package_manifest_grants_resource_registration_tokens() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join(".loom").join("extensions").join("pkg");
     write_file(
@@ -245,25 +293,62 @@ loom.register_template{ name = "pkg_template", template = "pkg $1" }
 loom.register_command{ name = "pkg_cmd", execute = function() return "pkg" end }
 "#,
     );
-    let host = ExtensionHost::load_with_layout(
-        WorkspaceLayout::new(dir.path(), ".loom"),
-        ExtensionOptions::default().with_workspace_trusted(true),
+    let caps = resource_caps();
+    let cap_list: Vec<String> = caps.iter().cloned().collect();
+    let discovered = discover_lua_specs(
+        &WorkspaceLayout::new(dir.path(), ".loom"),
+        true,
+        None,
+        &[],
+        &cap_list,
+        &BTreeMap::new(),
     );
-    let set = host.current();
-    assert!(set.load_errors().is_empty(), "{:?}", set.load_errors());
-    assert_eq!(set.skills().len(), 1);
-    assert_eq!(set.templates().len(), 1);
-    assert_eq!(set.commands().len(), 1);
-    let info = &set.extensions()[0];
-    assert_eq!(info.name, "pkg");
-    assert_eq!(info.version, "0.2.0");
+    assert!(
+        discovered.load_errors.is_empty(),
+        "{:?}",
+        discovered.load_errors
+    );
+    assert_eq!(discovered.specs.len(), 1);
+    assert_eq!(discovered.specs[0].manifest.name, "pkg");
+    assert_eq!(discovered.specs[0].manifest.version, "0.2.0");
     assert_eq!(
-        info.capabilities,
+        discovered.specs[0].manifest.requires,
         vec![
             "skill:register".to_string(),
             "template:register".to_string(),
             "command:register".to_string(),
         ]
     );
-    assert!(info.errors.is_empty(), "{:?}", info.errors);
+
+    let adapter = LuaRuntimeAdapter::new();
+    let router: Arc<dyn HostServiceRouter> = Arc::new(RecordingRouter::default());
+    let generation = adapter
+        .load_generation(1, &discovered.specs, &caps, router)
+        .await
+        .unwrap();
+    assert!(
+        generation.load_errors().is_empty(),
+        "{:?}",
+        generation.load_errors()
+    );
+    let contrib = generation.contributions();
+    assert_eq!(
+        contrib
+            .resources()
+            .filter(|r| r.kind == ResourceKind::Skill)
+            .count(),
+        1
+    );
+    assert_eq!(
+        contrib
+            .resources()
+            .filter(|r| r.kind == ResourceKind::Prompt)
+            .count(),
+        1
+    );
+    assert_eq!(contrib.commands().count(), 1);
+    generation
+        .shutdown(Duration::from_millis(200))
+        .await
+        .unwrap();
 }

@@ -21,9 +21,10 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::convert::{LuaReply, json_to_lua, reply_from_value};
 use crate::isolated::bridge::build_isolated_ctx;
-use crate::isolated::lua_api::{IsolatedRegistration, IsolatedSetupState, setup_isolated_lua};
+use crate::isolated::lua_api::{
+    CALLBACKS_KEY, IsolatedRegistration, IsolatedSetupState, setup_isolated_lua,
+};
 use crate::isolated::stream::handle_stream_provider;
-use crate::runtime::CALLBACKS_KEY;
 
 pub(crate) const INSTRUCTION_HOOK_INTERVAL: u32 = 1_024;
 

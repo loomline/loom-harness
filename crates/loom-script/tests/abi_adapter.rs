@@ -7,13 +7,11 @@ use async_trait::async_trait;
 use loom_core::{CancellationToken, ContentBlock, ToolContext, validate_tool_arguments};
 use loom_ext::abi::{
     ABI_API_VERSION, AbiExecutionScope, AbiManifest, BusEnvelope, COMMAND_REGISTER, CommandContext,
-    EVENT_PUBLISH, EVENT_SUBSCRIBE, ExtensionLoadSpec, ExtensionOrigin, HostServiceRouter,
-    LifecycleEvent, RuntimeAdapter, STATE_WRITE, ServiceCall, ServiceError, SessionStartReason,
-    TOOL_REGISTER, UI_REQUEST,
+    EVENT_PUBLISH, EVENT_SUBSCRIBE, ExtensionLoadSpec, ExtensionOrigin, HOOK_REGISTER,
+    HostServiceRouter, LifecycleEvent, RuntimeAdapter, STATE_WRITE, ServiceCall, ServiceError,
+    SessionStartReason, TOOL_REGISTER, UI_REQUEST,
 };
-use loom_layout::WorkspaceLayout;
-use loom_resources::{ResourceDiscoveryContext, ResourceFilterSet};
-use loom_script::{ExtensionHost, ExtensionOptions, LuaRuntimeAdapter};
+use loom_script::LuaRuntimeAdapter;
 use serde_json::{Value, json};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -71,6 +69,7 @@ fn default_caps() -> BTreeSet<String> {
     [
         TOOL_REGISTER,
         COMMAND_REGISTER,
+        HOOK_REGISTER,
         EVENT_SUBSCRIBE,
         EVENT_PUBLISH,
         STATE_WRITE,
@@ -267,7 +266,7 @@ loom.register_tool{
 }
 
 #[tokio::test]
-async fn json_encode_decode_round_trips_in_isolated_and_legacy_vms() {
+async fn json_encode_decode_round_trips_in_isolated_vms() {
     let dir = tempfile::tempdir().unwrap();
     let script = r#"
 loom.register_tool{
@@ -279,7 +278,6 @@ loom.register_tool{
   end,
 }
 "#;
-    // Isolated adapter
     let spec = make_spec("json_ext", dir.path(), "main.lua", script);
     let adapter = LuaRuntimeAdapter::new();
     let router: Arc<dyn HostServiceRouter> = Arc::new(RecordingRouter::default());
@@ -306,30 +304,6 @@ loom.register_tool{
         .shutdown(Duration::from_millis(200))
         .await
         .unwrap();
-
-    // Legacy ExtensionHost
-    let legacy_dir = tempfile::tempdir().unwrap();
-    let ext_dir = legacy_dir.path().join(".loom").join("extensions");
-    std::fs::create_dir_all(&ext_dir).unwrap();
-    std::fs::write(ext_dir.join("json.lua"), script).unwrap();
-    let host = ExtensionHost::load_with_layout(
-        WorkspaceLayout::new(legacy_dir.path(), ".loom"),
-        ExtensionOptions::default().with_workspace_trusted(true),
-    );
-    let set = host.current();
-    assert!(set.load_errors().is_empty(), "{:?}", set.load_errors());
-    let tool = set
-        .tools()
-        .into_iter()
-        .find(|t| t.name() == "roundtrip")
-        .unwrap();
-    let res = tool
-        .execute(json!({}), tool_ctx("roundtrip", CancellationToken::new()))
-        .await;
-    assert_eq!(
-        serde_json::from_str::<Value>(&text_of(&res)).unwrap(),
-        json!({ "a": 1, "first": "x", "second": "y", "ok": true })
-    );
 }
 
 #[tokio::test]
@@ -399,7 +373,7 @@ async fn loom_hello_example_loads_and_executes_with_normalized_required() {
 }
 
 #[tokio::test]
-async fn read_only_consistency_enforced_in_isolated_and_legacy() {
+async fn read_only_consistency_enforced_in_isolated() {
     let dir = tempfile::tempdir().unwrap();
     let conflict_spec = make_spec(
         "conflict",
@@ -694,40 +668,51 @@ loom.register_command{
 }
 
 #[tokio::test]
-async fn legacy_resource_discovery_accepts_empty_tables() {
+async fn resource_discovery_accepts_empty_tables() {
     let dir = tempfile::tempdir().unwrap();
-    let ext_dir = dir.path().join(".loom").join("extensions");
-    std::fs::create_dir_all(&ext_dir).unwrap();
-    std::fs::write(
-        ext_dir.join("res.lua"),
+    let spec = make_spec(
+        "res_ext",
+        dir.path(),
+        "main.lua",
         r#"
 loom.on("resource_discovery", function()
   return { skills = {}, prompts = {}, themes = {} }
 end)
 "#,
-    )
-    .unwrap();
-    let host = ExtensionHost::load_with_layout(
-        WorkspaceLayout::new(dir.path(), ".loom"),
-        ExtensionOptions::default().with_workspace_trusted(true),
     );
-    let set = host.current();
-    assert!(set.load_errors().is_empty(), "{:?}", set.load_errors());
-    let hook = set
+    let adapter = LuaRuntimeAdapter::new();
+    let router: Arc<dyn HostServiceRouter> = Arc::new(RecordingRouter::default());
+    let generation = adapter
+        .load_generation(1, &[spec], &default_caps(), router)
+        .await
+        .unwrap();
+    assert!(
+        generation.load_errors().is_empty(),
+        "{:?}",
+        generation.load_errors()
+    );
+    let hook = generation
+        .contributions()
         .resource_discovery_hooks()
-        .into_iter()
         .next()
-        .expect("resource_discovery hook registered");
-    let ctx = ResourceDiscoveryContext {
-        workspace: dir.path().to_path_buf(),
-        config_dir: dir.path().join(".loom"),
-        project_trusted: true,
-    };
+        .expect("resource_discovery hook registered")
+        .clone();
     let discovered = hook
-        .discover(&ctx, &ResourceFilterSet::default())
+        .discover(
+            json!({
+                "workspace": dir.path().to_string_lossy(),
+                "config_dir": dir.path().join(".loom").to_string_lossy(),
+                "project_trusted": true,
+            }),
+            &AbiExecutionScope::root("sess-1"),
+        )
         .await
         .expect("empty Lua tables should normalize to empty arrays");
-    assert!(discovered.skills.is_empty());
-    assert!(discovered.templates.is_empty());
-    assert!(discovered.themes.is_empty());
+    assert_eq!(discovered["skills"], json!([]));
+    assert_eq!(discovered["prompts"], json!([]));
+    assert_eq!(discovered["themes"], json!([]));
+    generation
+        .shutdown(Duration::from_millis(200))
+        .await
+        .unwrap();
 }

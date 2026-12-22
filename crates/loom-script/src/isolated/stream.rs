@@ -13,9 +13,8 @@ use mlua::{Lua, Value};
 use serde_json::Value as JsonValue;
 
 use crate::convert::{json_to_lua, lua_to_json};
-use crate::isolated::lua_api::IsolatedSetupState;
+use crate::isolated::lua_api::{CALLBACKS_KEY, IsolatedSetupState};
 use crate::isolated::vm::ActiveVmCall;
-use crate::runtime::CALLBACKS_KEY;
 
 /// Converts one Lua provider event table into a model event. The legacy
 /// `{ type = "error", error = "message" }` shorthand remains accepted.

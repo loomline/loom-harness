@@ -4,7 +4,7 @@ use std::fs;
 use std::os::unix::fs::symlink;
 
 use loom_core::ErrorKind;
-use loom_ext::HostCapabilities;
+use loom_ext::abi::HostCapabilities;
 use loom_layout::WorkspaceLayout;
 use loom_packages::{
     InstallOptions, Lockfile, PackageConfig, PackageManager, PackageScope, SourceSpec,

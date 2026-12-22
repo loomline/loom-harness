@@ -11,8 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 use loom_core::{Hook, HookRegistry, LoomError, ProviderHeaderContext};
-use loom_ext::EVENT_PUBLISH;
-use loom_ext::abi::{AbiExecutionScope, ScopePolicy};
+use loom_ext::abi::{AbiExecutionScope, EVENT_PUBLISH, ScopePolicy};
 use loom_ext_host::ScopedJobService;
 
 /// Capability token checked by `loom_ext_host::LazyBusService::invoke`.

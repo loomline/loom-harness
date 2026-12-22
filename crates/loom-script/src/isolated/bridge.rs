@@ -21,10 +21,9 @@ use serde_json::{Value as JsonValue, json};
 use crate::convert::{field, json_to_lua, lua_to_json, lua_value_to_text};
 use crate::isolated::bridge_ctx::attach_ctx_services;
 use crate::isolated::lua_api::{
-    IsolatedRegistration, IsolatedSetupState, expect_table, optional_string, reg_err,
-    store_callback,
+    APPEND_ENTRY_KEY, IsolatedRegistration, IsolatedSetupState, expect_table, optional_string,
+    reg_err, store_callback,
 };
-use crate::runtime::APPEND_ENTRY_KEY;
 use crate::thread_bridge::block_on_context;
 
 pub(crate) fn invoke_router(

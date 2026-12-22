@@ -8,7 +8,6 @@ loom-core = { path = "../loom-core" }
 loom-ext = { path = "../loom-ext" }
 loom-layout = { path = "../loom-layout" }
 loom-packages = { path = "../loom-packages" }
-loom-resources = { path = "../loom-resources" }
 loom-subagent = { path = "../loom-subagent" }
 async-trait = "0.1"
 futures = "0.3"
@@ -20,8 +19,5 @@ ring = "0.17"
 tokio = { version = "1", features = ["rt", "sync", "time"] }
 
 [dev-dependencies]
-loom-protocol = { path = "../loom-protocol" }
-loom-session = { path = "../loom-session" }
-loom-testing = { path = "../loom-testing" }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }

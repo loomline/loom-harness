@@ -24,7 +24,7 @@ pub use definition::{
 };
 pub use extension::{
     SUBAGENT_DEFINITION_KIND, decode_subagent_definition, encode_subagent_definition,
-    register_subagent, subagent_definitions, subagent_definitions_from_contributions,
+    subagent_definitions_from_contributions,
 };
 pub use host::{
     ChildDerivationOptions, CoordinatorHandler, DerivedChildContext, ParentContext,

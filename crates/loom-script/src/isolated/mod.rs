@@ -46,6 +46,7 @@ use crate::isolated::lua_api::{
 use crate::isolated::vm::IsolatedVm;
 
 pub use discovery::{LuaDiscoveryResult, discover_lua_specs, discover_lua_specs_in_dirs};
+pub(crate) use lua_api::reg_err;
 
 const RUNTIME_KIND: &str = "lua";
 const DEFAULT_ENTRY: &str = "main.lua";

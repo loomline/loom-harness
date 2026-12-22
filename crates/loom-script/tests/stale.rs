@@ -1,9 +1,17 @@
-use loom_layout::WorkspaceLayout;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use loom_core::{CancellationToken, ContentBlock, LoomError, ToolContext, ToolResult};
-use loom_script::{EntrySink, ExtensionHost, ExtensionOptions};
+use async_trait::async_trait;
+use loom_core::{CancellationToken, ContentBlock, ToolContext, ToolResult};
+use loom_ext::abi::{
+    COMMAND_REGISTER, EVENT_SUBSCRIBE, HOOK_REGISTER, HostServiceRouter, MIDDLEWARE_REGISTER,
+    PROVIDER_REGISTER, RuntimeAdapter, SESSION_WRITE, SKILL_REGISTER, SUBAGENT_REGISTER,
+    ServiceCall, ServiceError, TEMPLATE_REGISTER, TOOL_REGISTER,
+};
+use loom_layout::WorkspaceLayout;
+use loom_script::{LuaRuntimeAdapter, discover_lua_specs};
 use serde_json::{Value, json};
 
 fn write_script(workspace: &Path, name: &str, source: &str) {
@@ -13,16 +21,53 @@ fn write_script(workspace: &Path, name: &str, source: &str) {
 }
 
 #[derive(Default)]
-struct RecordingSink {
+struct RecordingRouter {
     entries: Mutex<Vec<(String, Value)>>,
 }
 
-impl EntrySink for RecordingSink {
-    fn append_entry(&self, namespace: &str, data: Value) -> Result<String, LoomError> {
-        let mut entries = self.entries.lock().unwrap();
-        entries.push((namespace.to_string(), data));
-        Ok(format!("entry-{}", entries.len()))
+#[async_trait]
+impl HostServiceRouter for RecordingRouter {
+    async fn invoke(&self, call: ServiceCall) -> Result<Value, ServiceError> {
+        if call.service == "session_log" && call.method == "append_entry" {
+            let mut entries = self.entries.lock().unwrap();
+            let ns = call
+                .params
+                .get("namespace")
+                .and_then(Value::as_str)
+                .unwrap_or("extension")
+                .to_string();
+            let data = call.params.get("data").cloned().unwrap_or(Value::Null);
+            entries.push((ns, data));
+            return Ok(json!(format!("entry-{}", entries.len())));
+        }
+        Ok(json!({ "ok": true }))
     }
+
+    fn supports_service(&self, _service: &str) -> bool {
+        true
+    }
+
+    fn service_names(&self) -> Vec<String> {
+        vec!["session_log".to_string()]
+    }
+}
+
+fn all_caps() -> BTreeSet<String> {
+    [
+        TOOL_REGISTER,
+        COMMAND_REGISTER,
+        PROVIDER_REGISTER,
+        HOOK_REGISTER,
+        EVENT_SUBSCRIBE,
+        MIDDLEWARE_REGISTER,
+        SKILL_REGISTER,
+        TEMPLATE_REGISTER,
+        SUBAGENT_REGISTER,
+        SESSION_WRITE,
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
 }
 
 fn tool_ctx(tool_name: &str) -> ToolContext {
@@ -71,14 +116,11 @@ local calls = {
   register_subagent = function()
     loom.register_subagent{ name = "late_subagent" }
   end,
-  append_entry = function()
-    loom.append_entry{ namespace = "late", data = { late = true } }
-  end,
 }
 
 loom.register_tool{
-  name = "stale_probe",
-  execute = function(args, ctx)
+  name = "late_probe",
+  execute = function(args)
     local ok, err = pcall(calls[args.op])
     if ok then return "unexpected success: " .. tostring(args.op) end
     return tostring(err)
@@ -87,38 +129,39 @@ loom.register_tool{
 "#;
 
 #[tokio::test]
-async fn stale_generation_rejects_every_host_mutating_operation() {
+async fn post_load_registrations_and_shutdown_generation_are_rejected() {
     let dir = tempfile::tempdir().unwrap();
     write_script(dir.path(), "ext.lua", V1);
-    let sink = Arc::new(RecordingSink::default());
-    let sink_dyn: Arc<dyn EntrySink> = sink.clone();
-    let host = ExtensionHost::load_with_layout(
-        WorkspaceLayout::new(dir.path(), ".loom"),
-        ExtensionOptions::default()
-            .with_entry_sink(sink_dyn)
-            .with_workspace_trusted(true),
+    let caps = all_caps();
+    let cap_list: Vec<String> = caps.iter().cloned().collect();
+    let discovered = discover_lua_specs(
+        &WorkspaceLayout::new(dir.path(), ".loom"),
+        true,
+        None,
+        &[],
+        &cap_list,
+        &BTreeMap::new(),
     );
-    let set_v1 = host.current();
-    let old_tool = set_v1
-        .tools()
-        .into_iter()
-        .find(|tool| tool.name() == "stale_probe")
-        .expect("stale_probe tool")
-        .clone();
+    assert!(
+        discovered.load_errors.is_empty(),
+        "{:?}",
+        discovered.load_errors
+    );
 
-    write_script(
-        dir.path(),
-        "ext.lua",
-        r#"
-loom.register_tool{
-  name = "current_probe",
-  execute = function() return "v2" end,
-}
-"#,
-    );
-    assert!(host.reload_if_changed());
-    let set_v2 = host.current();
-    assert_eq!(set_v2.generation(), 2);
+    let router = Arc::new(RecordingRouter::default());
+    let adapter = LuaRuntimeAdapter::new();
+    let gen1 = adapter
+        .load_generation(1, &discovered.specs, &caps, router.clone())
+        .await
+        .unwrap();
+    assert!(gen1.load_errors().is_empty(), "{:?}", gen1.load_errors());
+    let old_tool = gen1
+        .contributions()
+        .tools()
+        .find(|t| t.tool.name() == "late_probe")
+        .expect("late_probe tool")
+        .tool
+        .clone();
 
     for op in [
         "register_tool",
@@ -130,37 +173,27 @@ loom.register_tool{
         "register_skill",
         "register_template",
         "register_subagent",
-        "append_entry",
     ] {
         let result = old_tool
-            .execute(json!({"op": op}), tool_ctx("stale_probe"))
+            .execute(json!({ "op": op }), tool_ctx("late_probe"))
             .await;
         assert!(!result.is_error, "{op}: {}", text_of(&result));
         let text = text_of(&result);
         assert!(
-            text.contains("stale extension generation"),
-            "{op}: expected stale error, got {text}"
+            text.contains("while extension scripts are loading"),
+            "{op}: expected load-time error, got {text}"
         );
-        assert!(!text.contains("unexpected success"), "{op}: {text}");
     }
 
-    let tools: Vec<String> = set_v2
-        .tools()
-        .into_iter()
-        .map(|tool| tool.name().to_string())
-        .collect();
-    assert_eq!(tools, vec!["current_probe".to_string()]);
-    assert!(set_v2.commands().is_empty());
-    assert!(set_v2.providers().is_empty());
-    assert!(set_v2.middlewares().is_empty());
-    assert!(set_v2.skills().is_empty());
-    assert!(set_v2.templates().is_empty());
-    assert!(set_v2.subagents().is_empty());
-    assert!(set_v2.hooks().is_empty());
-    assert!(sink.entries.lock().unwrap().is_empty());
-
-    // The script catches each stale error with `pcall`, so it becomes a tool
-    // result rather than an uncaught runtime error; the old actor stays alive
-    // and reachable for in-flight work.
-    assert_eq!(old_tool.name(), "stale_probe");
+    gen1.shutdown(Duration::from_millis(200)).await.unwrap();
+    let after_shutdown = old_tool
+        .execute(json!({ "op": "register_tool" }), tool_ctx("late_probe"))
+        .await;
+    assert!(after_shutdown.is_error, "expected error after shutdown");
+    let text = text_of(&after_shutdown);
+    assert!(
+        text.contains("stale extension generation"),
+        "expected stale generation error after shutdown, got {text}"
+    );
+    assert!(router.entries.lock().unwrap().is_empty());
 }

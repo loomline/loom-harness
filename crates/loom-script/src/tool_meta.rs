@@ -4,7 +4,7 @@ use loom_core::{ToolAnnotations, ToolExposure};
 use mlua::{Result as LuaResult, Table, Value};
 
 use crate::convert::field;
-use crate::lua_api::reg_err;
+use crate::isolated::reg_err;
 
 const MAX_NAMESPACE_LEN: usize = 64;
 const SCHEMA_ARRAY_KEYWORDS: &[&str] =

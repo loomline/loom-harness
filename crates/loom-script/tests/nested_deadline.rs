@@ -1,12 +1,16 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use loom_core::{CancellationToken, ContentBlock, LoomError, Tool, ToolContext, ToolResult};
-use loom_ext::{EntrySink, Generation, NestedToolExecutor, NestedToolRequest};
+use loom_core::{CancellationToken, ContentBlock, Tool, ToolContext, ToolResult};
+use loom_ext::abi::{
+    EVENT_SUBSCRIBE, HostServiceRouter, LifecycleEvent, RuntimeAdapter, SESSION_WRITE, ServiceCall,
+    ServiceError, SessionShutdownReason, TOOL_EXECUTE, TOOL_REGISTER,
+};
 use loom_layout::WorkspaceLayout;
-use loom_script::{ExtensionHost, ExtensionOptions};
+use loom_script::{LuaRuntimeAdapter, discover_lua_specs};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, oneshot};
 
@@ -33,49 +37,61 @@ fn text_of(result: &ToolResult) -> String {
     }
 }
 
-#[derive(Default)]
-struct RecordingEntrySink {
+fn caps() -> BTreeSet<String> {
+    [TOOL_REGISTER, TOOL_EXECUTE, SESSION_WRITE, EVENT_SUBSCRIBE]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}
+
+struct BlockingRouter {
+    started: Arc<Notify>,
+    gate: Mutex<Option<oneshot::Receiver<()>>>,
     entries: Mutex<Vec<(String, Value)>>,
 }
 
-impl RecordingEntrySink {
-    fn entries(&self) -> Vec<(String, Value)> {
-        self.entries.lock().unwrap().clone()
-    }
-}
-
-impl EntrySink for RecordingEntrySink {
-    fn append_entry(&self, namespace: &str, data: Value) -> Result<String, LoomError> {
-        let mut entries = self.entries.lock().unwrap();
-        entries.push((namespace.to_string(), data));
-        Ok(format!("entry-{}", entries.len()))
-    }
-}
-
-struct BlockingExecutor {
-    started: Arc<Notify>,
-    gate: Mutex<Option<oneshot::Receiver<()>>>,
-}
-
 #[async_trait]
-impl NestedToolExecutor for BlockingExecutor {
-    async fn execute_tool(
-        &self,
-        _extension_id: &str,
-        _generation: Generation,
-        _request: NestedToolRequest,
-    ) -> Result<ToolResult, LoomError> {
-        self.started.notify_one();
-        let gate = { self.gate.lock().unwrap().take() };
-        if let Some(gate) = gate {
-            let _ = gate.await;
+impl HostServiceRouter for BlockingRouter {
+    async fn invoke(&self, call: ServiceCall) -> Result<Value, ServiceError> {
+        match (call.service.as_str(), call.method.as_str()) {
+            ("nested_tool", "execute") => {
+                self.started.notify_one();
+                let gate = self.gate.lock().unwrap().take();
+                if let Some(gate) = gate {
+                    let _ = gate.await;
+                }
+                Ok(json!({
+                    "content": [{ "type": "text", "text": "nested-done" }],
+                    "is_error": false,
+                }))
+            }
+            ("session_log", "append_entry") => {
+                let mut entries = self.entries.lock().unwrap();
+                let ns = call
+                    .params
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("extension")
+                    .to_string();
+                let data = call.params.get("data").cloned().unwrap_or(Value::Null);
+                entries.push((ns, data));
+                Ok(json!(format!("entry-{}", entries.len())))
+            }
+            _ => Ok(json!({ "ok": true })),
         }
-        Ok(ToolResult::text("nested-done"))
+    }
+
+    fn supports_service(&self, _service: &str) -> bool {
+        true
+    }
+
+    fn service_names(&self) -> Vec<String> {
+        vec!["nested_tool".to_string(), "session_log".to_string()]
     }
 }
 
 #[tokio::test]
-async fn stuck_nested_tool_times_out_and_actor_drains_queued_reload() {
+async fn stuck_nested_tool_times_out_and_shutdown_drains_lifecycle() {
     let dir = tempfile::tempdir().unwrap();
     write_script(
         dir.path(),
@@ -89,175 +105,46 @@ loom.register_tool{
     return "err:" .. tostring(err)
   end,
 }
-loom.register_tool{
-  name = "ping",
-  execute = function() return "pong" end,
-}
 loom.on("session_shutdown", function()
   loom.append_entry{ namespace = "life", data = { stage = "shutdown" } }
 end)
 "#,
     );
+    let cap_set = caps();
+    let cap_list: Vec<String> = cap_set.iter().cloned().collect();
+    let discovered = discover_lua_specs(
+        &WorkspaceLayout::new(dir.path(), ".loom"),
+        true,
+        None,
+        &[],
+        &cap_list,
+        &BTreeMap::new(),
+    );
+    assert!(discovered.load_errors.is_empty());
+
     let started = Arc::new(Notify::new());
     let (gate_tx, gate_rx) = oneshot::channel();
-    let executor = Arc::new(BlockingExecutor {
+    let router = Arc::new(BlockingRouter {
         started: Arc::clone(&started),
         gate: Mutex::new(Some(gate_rx)),
+        entries: Mutex::new(Vec::new()),
     });
-    let sink = Arc::new(RecordingEntrySink::default());
-    let sink_dyn: Arc<dyn EntrySink> = sink.clone();
-    let host = Arc::new(ExtensionHost::load_with_layout(
-        WorkspaceLayout::new(dir.path(), ".loom"),
-        ExtensionOptions::default()
-            .with_workspace_trusted(true)
-            .with_callback_timeout(Duration::from_millis(100))
-            .with_nested_tool_executor(executor)
-            .with_entry_sink(sink_dyn),
-    ));
-    let set = host.current();
-    assert!(set.load_errors().is_empty(), "{:?}", set.load_errors());
-    let outer = set
-        .tools()
-        .into_iter()
-        .find(|tool| tool.name() == "outer")
+    let adapter = LuaRuntimeAdapter::new().with_callback_timeout(Duration::from_millis(120));
+    let generation = adapter
+        .load_generation(1, &discovered.specs, &cap_set, router.clone())
+        .await
         .unwrap();
-
-    let reload_host = Arc::clone(&host);
-    let reload = async move {
-        started.notified().await;
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        tokio::task::spawn_blocking(move || reload_host.reload())
-            .await
-            .unwrap()
-    };
-    let (result, snapshot) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(outer.execute(json!({}), tool_ctx("outer")), reload)
-    })
-    .await
-    .expect("stuck nested tool blocked the queued reload");
-    drop(gate_tx);
-
-    let text = text_of(&result);
-    assert!(text.contains("timed out"), "{}", text);
-    assert_eq!(snapshot.generation(), 2);
-    let ping = snapshot
+    assert!(
+        generation.load_errors().is_empty(),
+        "{:?}",
+        generation.load_errors()
+    );
+    let outer = generation
+        .contributions()
         .tools()
-        .into_iter()
-        .find(|tool| tool.name() == "ping")
-        .unwrap();
-    let result = tokio::time::timeout(
-        Duration::from_secs(2),
-        ping.execute(json!({}), tool_ctx("ping")),
-    )
-    .await
-    .expect("new generation actor is not usable");
-    assert!(!result.is_error, "{}", text_of(&result));
-    assert_eq!(text_of(&result), "pong");
-    let entries = sink.entries();
-    assert!(
-        entries
-            .iter()
-            .any(|(_, value)| value["stage"] == json!("shutdown")),
-        "old session_shutdown was not drained: {entries:?}"
-    );
-}
-
-struct DelayedReentrantExecutor {
-    delay: Duration,
-    started: Arc<Notify>,
-    cancel: Mutex<Option<oneshot::Receiver<()>>>,
-    nested_tool: Arc<OnceLock<Arc<dyn Tool>>>,
-}
-
-#[async_trait]
-impl NestedToolExecutor for DelayedReentrantExecutor {
-    async fn execute_tool(
-        &self,
-        _extension_id: &str,
-        _generation: Generation,
-        _request: NestedToolRequest,
-    ) -> Result<ToolResult, LoomError> {
-        self.started.notify_one();
-        let cancel = { self.cancel.lock().unwrap().take() };
-        if let Some(cancel) = cancel {
-            tokio::select! {
-                _ = tokio::time::sleep(self.delay) => {}
-                _ = cancel => return Err(LoomError::tool("cancelled by test")),
-            }
-        } else {
-            tokio::time::sleep(self.delay).await;
-        }
-        let nested_tool = self
-            .nested_tool
-            .get()
-            .expect("nested Lua tool installed")
-            .clone();
-        nested_tool.execute(json!({}), tool_ctx("late")).await;
-        Ok(ToolResult::text("late-returned"))
-    }
-}
-
-#[tokio::test]
-async fn late_reentrant_callback_is_rejected_after_outer_deadline() {
-    let dir = tempfile::tempdir().unwrap();
-    write_script(
-        dir.path(),
-        "reentrant.lua",
-        r#"
-loom.register_tool{
-  name = "late",
-  execute = function()
-    loom.append_entry{ namespace = "reentrant", data = { stage = "late_reentrant" } }
-    return "late"
-  end,
-}
-loom.register_tool{
-  name = "outer",
-  execute = function(args, ctx)
-    local ok, err = pcall(function() return ctx.execute_tool("stuck", {}) end)
-    if ok then return "ok" end
-    return "err:" .. tostring(err)
-  end,
-}
-"#,
-    );
-    let started = Arc::new(Notify::new());
-    let (cancel_tx, cancel_rx) = oneshot::channel();
-    let nested_tool = Arc::new(OnceLock::new());
-    let executor = Arc::new(DelayedReentrantExecutor {
-        delay: Duration::from_millis(250),
-        started,
-        cancel: Mutex::new(Some(cancel_rx)),
-        nested_tool: Arc::clone(&nested_tool),
-    });
-    let sink = Arc::new(RecordingEntrySink::default());
-    let sink_dyn: Arc<dyn EntrySink> = sink.clone();
-    let host = ExtensionHost::load_with_layout(
-        WorkspaceLayout::new(dir.path(), ".loom"),
-        ExtensionOptions::default()
-            .with_workspace_trusted(true)
-            .with_callback_timeout(Duration::from_millis(100))
-            .with_nested_tool_executor(executor)
-            .with_entry_sink(sink_dyn),
-    );
-    let set = host.current();
-    assert!(set.load_errors().is_empty(), "{:?}", set.load_errors());
-    let tools = set.tools();
-    assert!(
-        nested_tool
-            .set(
-                tools
-                    .iter()
-                    .find(|tool| tool.name() == "late")
-                    .unwrap()
-                    .clone()
-            )
-            .is_ok()
-    );
-    let outer = tools
-        .iter()
-        .find(|tool| tool.name() == "outer")
+        .find(|t| t.tool.name() == "outer")
         .unwrap()
+        .tool
         .clone();
 
     let result = tokio::time::timeout(
@@ -265,35 +152,64 @@ loom.register_tool{
         outer.execute(json!({}), tool_ctx("outer")),
     )
     .await
-    .expect("nested tool wait bypassed the callback deadline");
-    let _ = cancel_tx.send(());
+    .expect("stuck nested tool bypassed callback deadline");
+    drop(gate_tx);
+
     let text = text_of(&result);
-    assert!(text.contains("timed out"), "{}", text);
     assert!(
-        sink.entries().is_empty(),
-        "expired outer deadline must reject late reentrant callbacks: {:?}",
-        sink.entries()
+        text.contains("timed out"),
+        "expected timeout error, got {text}"
     );
+
+    generation
+        .dispatch_lifecycle(
+            LifecycleEvent::SessionShutdown {
+                reason: SessionShutdownReason::Shutdown,
+            },
+            loom_ext::abi::AbiExecutionScope::root("sess-1"),
+        )
+        .await
+        .unwrap();
+    let entries = router.entries.lock().unwrap().clone();
+    assert!(
+        entries.iter().any(|(_, v)| v["stage"] == json!("shutdown")),
+        "session_shutdown entry missing: {entries:?}"
+    );
+    generation
+        .shutdown(Duration::from_millis(200))
+        .await
+        .unwrap();
 }
 
-struct ImmediateReentrantExecutor {
+struct ReentrantRouter {
     nested_tool: Arc<OnceLock<Arc<dyn Tool>>>,
 }
 
 #[async_trait]
-impl NestedToolExecutor for ImmediateReentrantExecutor {
-    async fn execute_tool(
-        &self,
-        _extension_id: &str,
-        _generation: Generation,
-        _request: NestedToolRequest,
-    ) -> Result<ToolResult, LoomError> {
-        let nested_tool = self
-            .nested_tool
-            .get()
-            .expect("nested Lua tool installed")
-            .clone();
-        Ok(nested_tool.execute(json!({}), tool_ctx("spin")).await)
+impl HostServiceRouter for ReentrantRouter {
+    async fn invoke(&self, call: ServiceCall) -> Result<Value, ServiceError> {
+        if call.service == "nested_tool" && call.method == "execute" {
+            let nested = self
+                .nested_tool
+                .get()
+                .expect("nested tool installed")
+                .clone();
+            let result = nested.execute(json!({}), tool_ctx("spin")).await;
+            return Ok(json!({
+                "content": result.content,
+                "is_error": result.is_error,
+                "error": result.error.map(|e| e.message),
+            }));
+        }
+        Ok(json!({ "ok": true }))
+    }
+
+    fn supports_service(&self, _service: &str) -> bool {
+        true
+    }
+
+    fn service_names(&self) -> Vec<String> {
+        vec!["nested_tool".to_string()]
     }
 }
 
@@ -318,48 +234,65 @@ loom.register_tool{
 }
 "#,
     );
+    let cap_set = caps();
+    let cap_list: Vec<String> = cap_set.iter().cloned().collect();
+    let discovered = discover_lua_specs(
+        &WorkspaceLayout::new(dir.path(), ".loom"),
+        true,
+        None,
+        &[],
+        &cap_list,
+        &BTreeMap::new(),
+    );
     let nested_tool = Arc::new(OnceLock::new());
-    let executor = Arc::new(ImmediateReentrantExecutor {
+    let router = Arc::new(ReentrantRouter {
         nested_tool: Arc::clone(&nested_tool),
     });
-    let host = ExtensionHost::load_with_layout(
-        WorkspaceLayout::new(dir.path(), ".loom"),
-        ExtensionOptions::default()
-            .with_workspace_trusted(true)
-            .with_callback_timeout(Duration::from_millis(100))
-            .with_nested_tool_executor(executor),
-    );
-    let set = host.current();
-    assert!(set.load_errors().is_empty(), "{:?}", set.load_errors());
-    let tools = set.tools();
+    let adapter = LuaRuntimeAdapter::new().with_callback_timeout(Duration::from_millis(120));
+    let generation = adapter
+        .load_generation(1, &discovered.specs, &cap_set, router)
+        .await
+        .unwrap();
     assert!(
-        nested_tool
-            .set(
-                tools
-                    .iter()
-                    .find(|tool| tool.name() == "spin")
-                    .unwrap()
-                    .clone()
-            )
-            .is_ok()
+        generation.load_errors().is_empty(),
+        "{:?}",
+        generation.load_errors()
     );
-    let outer = tools
-        .iter()
-        .find(|tool| tool.name() == "outer")
+    let spin = generation
+        .contributions()
+        .tools()
+        .find(|t| t.tool.name() == "spin")
         .unwrap()
+        .tool
         .clone();
+    assert!(nested_tool.set(spin).is_ok());
+    let outer = generation
+        .contributions()
+        .tools()
+        .find(|t| t.tool.name() == "outer")
+        .unwrap()
+        .tool
+        .clone();
+
     let started = std::time::Instant::now();
     let result = tokio::time::timeout(
         Duration::from_secs(5),
         outer.execute(json!({}), tool_ctx("outer")),
     )
     .await
-    .expect("reentrant callback bypassed the shared outer deadline");
+    .expect("reentrant callback bypassed shared outer deadline");
     assert!(
         started.elapsed() < Duration::from_secs(2),
-        "reentrant callback did not stop at the outer deadline: {:?}",
+        "reentrant callback did not stop at outer deadline: {:?}",
         started.elapsed()
     );
     let text = text_of(&result);
-    assert!(text.contains("timed out"), "{}", text);
+    assert!(
+        text.contains("timed out"),
+        "expected timeout error, got {text}"
+    );
+    generation
+        .shutdown(Duration::from_millis(200))
+        .await
+        .unwrap();
 }

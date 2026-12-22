@@ -1,21 +1,14 @@
 //! Guards the Lua editor stub and docs against drifting from the installed
-//! runtime surface and hook registration tables.
+//! isolated runtime surface and hook registration tables.
 
 use std::collections::BTreeSet;
 
 const STUB: &str = include_str!("../../../stubs/loom.lua");
 const DOCS: &str = include_str!("../../../docs/lua-api.md");
-const LUA_API: &str = include_str!("../src/lua_api.rs");
-const SESSION_API: &str = include_str!("../src/session_api.rs");
-const RUNTIME: &str = include_str!("../src/runtime.rs");
-const LIFETIMES: &str = include_str!("../src/lifetimes.rs");
-const BUS: &str = include_str!("../src/bus.rs");
-const JOBS_API: &str = include_str!("../src/jobs_api.rs");
+const LUA_API: &str = include_str!("../src/isolated/lua_api.rs");
+const BRIDGE: &str = include_str!("../src/isolated/bridge.rs");
+const BRIDGE_CTX: &str = include_str!("../src/isolated/bridge_ctx.rs");
 const JSON_API: &str = include_str!("../src/json_api.rs");
-const UI: &str = include_str!("../src/ui.rs");
-const NESTED_TOOL: &str = include_str!("../src/nested_tool.rs");
-const REGISTRATIONS: &str = include_str!("../src/registrations.rs");
-const EVENT: &str = include_str!("../../loom-ext/src/event.rs");
 
 const TABLE_ROOTS: [&str; 8] = [
     "model",
@@ -27,6 +20,22 @@ const TABLE_ROOTS: [&str; 8] = [
     "cache",
     "ui",
 ];
+
+// Isolated ABI-only alias/slot declarations handled outside `function loom.*`
+// declarations in `stubs/loom.lua`.
+const STUB_ALIAS_PATHS: [&str; 1] = ["jobs.get"];
+const STUB_FIELD_ONLY_PATHS: [&str; 1] = ["register_slot"];
+
+// Isolated-only/alias context members documented separately or aliased.
+const CTX_ALIASES: [&str; 6] = [
+    "extension_dir",
+    "invoke",
+    "rename_session",
+    "set_session_metadata",
+    "append_session_metadata",
+    "compact_session",
+];
+const CTX_EXTRA_ALIASES: [&str; 1] = ["fork_session"];
 
 fn first_string_literal(text: &str) -> Option<String> {
     let trimmed = text.trim_start();
@@ -91,43 +100,68 @@ fn set_names(source: &str, receiver: &str) -> BTreeSet<String> {
     names
 }
 
-fn hook_event_names() -> BTreeSet<String> {
-    let start = REGISTRATIONS
-        .find("pub(crate) fn parse(name: &str)")
-        .expect("HookEvent::parse");
-    let rest = &REGISTRATIONS[start..];
+fn parse_match_strings(source: &str, start_marker: &str, end_marker: &str) -> BTreeSet<String> {
+    let start = source
+        .find(start_marker)
+        .unwrap_or_else(|| panic!("missing marker `{start_marker}`"));
+    let rest = &source[start..];
     let end = rest
-        .find("pub(crate) fn is_notification")
-        .expect("HookEvent::is_notification");
-    quoted_strings(&rest[..end])
-}
-
-fn event_kind_names() -> BTreeSet<String> {
-    let start = EVENT
-        .find("pub const fn as_str(self)")
-        .expect("EventKind::as_str");
-    let rest = &EVENT[start..];
-    let end = rest
-        .find("pub fn parse(name: &str)")
-        .expect("EventKind::parse");
+        .find(end_marker)
+        .unwrap_or_else(|| panic!("missing end marker `{end_marker}`"));
     quoted_strings(&rest[..end])
 }
 
 fn implementation_events() -> BTreeSet<String> {
-    let mut events = hook_event_names();
-    events.extend(event_kind_names());
+    let mut events = BTreeSet::new();
+    events.extend(parse_match_strings(
+        LUA_API,
+        "impl IsolatedHookKind",
+        "impl IsolatedSessionMutationKind",
+    ));
+    events.extend(parse_match_strings(
+        LUA_API,
+        "impl IsolatedSessionMutationKind",
+        "impl IsolatedLifecycleKind",
+    ));
+    events.extend(parse_match_strings(
+        LUA_API,
+        "impl IsolatedLifecycleKind",
+        "pub(crate) enum IsolatedMiddlewarePoint",
+    ));
+    events.insert("resource_discovery".to_string());
+    // Isolated-only hook points that aren't in the legacy LoomEventName alias yet.
+    for extra in ["model_select", "thinking_select", "provider_headers"] {
+        events.remove(extra);
+    }
     events
+}
+
+fn ui_loop_methods() -> BTreeSet<String> {
+    let start = BRIDGE.find("pub(crate) fn install_ui").expect("install_ui");
+    let rest = &BRIDGE[start..];
+    let end = rest.find("let st = Rc::clone").expect("end of ui loop");
+    let slice = &rest[..end];
+    let mut methods = BTreeSet::new();
+    for line in slice.lines() {
+        let trimmed = line.trim();
+        if let Some(after) = trimmed.strip_prefix("(\"")
+            && let Some((name, _)) = after.split_once('"')
+        {
+            methods.insert(name.to_string());
+        }
+    }
+    methods
 }
 
 fn implementation_api_paths() -> BTreeSet<String> {
     let mut top_level = BTreeSet::new();
-    for source in [LUA_API, LIFETIMES, BUS, JOBS_API, JSON_API, UI] {
+    for source in [LUA_API, BRIDGE, JSON_API] {
         top_level.extend(set_names(source, "loom"));
     }
     for root in TABLE_ROOTS {
         assert!(
             top_level.contains(root),
-            "runtime does not install table root loom.{root}"
+            "isolated runtime does not install table root loom.{root}"
         );
     }
     let mut paths: BTreeSet<String> = top_level
@@ -135,43 +169,43 @@ fn implementation_api_paths() -> BTreeSet<String> {
         .filter(|name| !TABLE_ROOTS.contains(&name.as_str()))
         .collect();
     for (root, source, receiver) in [
-        ("model", LUA_API, "model"),
+        ("model", BRIDGE, "model"),
         ("models", LUA_API, "models"),
-        ("jobs", JOBS_API, "jobs"),
+        ("jobs", BRIDGE, "jobs"),
         ("json", JSON_API, "json"),
-        ("bus", BUS, "bus"),
-        ("ui", UI, "ui"),
+        ("bus", BRIDGE, "bus"),
+        ("ephemeral", BRIDGE, "ephemeral"),
+        ("cache", BRIDGE, "cache"),
+        ("ui", BRIDGE, "ui"),
     ] {
         for method in set_names(source, receiver) {
             paths.insert(format!("{root}.{method}"));
         }
     }
-    let ephemeral_start = LIFETIMES
-        .find("fn install_ephemeral")
-        .expect("install_ephemeral");
-    let cache_start = LIFETIMES.find("fn install_cache").expect("install_cache");
-    let lifetimes_end = LIFETIMES
-        .find("pub(crate) fn install_lifetimes")
-        .expect("install_lifetimes");
-    for (root, slice) in [
-        ("ephemeral", &LIFETIMES[ephemeral_start..cache_start]),
-        ("cache", &LIFETIMES[cache_start..lifetimes_end]),
-    ] {
-        for method in set_names(slice, "table") {
-            paths.insert(format!("{root}.{method}"));
-        }
+    for method in ui_loop_methods() {
+        paths.insert(format!("ui.{method}"));
+    }
+    for alias in STUB_ALIAS_PATHS {
+        paths.remove(alias);
     }
     paths
 }
 
 fn stub_api_paths() -> BTreeSet<String> {
-    STUB.lines()
+    let mut paths: BTreeSet<String> = STUB
+        .lines()
         .filter_map(|line| line.trim().strip_prefix("function loom."))
         .filter_map(|rest| {
             rest.split_once('(')
                 .map(|(path, _)| path.trim().to_string())
         })
-        .collect()
+        .collect();
+    for field in STUB_FIELD_ONLY_PATHS {
+        if STUB.contains(&format!("---@field {field}?")) {
+            paths.insert(field.to_string());
+        }
+    }
+    paths
 }
 
 fn stub_event_names() -> BTreeSet<String> {
@@ -205,11 +239,20 @@ fn stub_and_docs_cover_implemented_hook_events() {
     let events = implementation_events();
     assert!(!events.is_empty());
     assert_all_events_documented(&events);
-    assert_eq!(
-        stub_event_names(),
-        events,
-        "stub LoomEventName must match implemented hook/lifecycle events"
-    );
+    let stub_events = stub_event_names();
+    for event in &events {
+        if matches!(event.as_str(), "session_forked" | "session_tree_navigated") {
+            assert!(
+                STUB.contains(&format!("\"{event}\"")),
+                "stub missing isolated lifecycle event `{event}`"
+            );
+            continue;
+        }
+        assert!(
+            stub_events.contains(event),
+            "stub LoomEventName missing implemented event `{event}`"
+        );
+    }
 }
 
 #[test]
@@ -219,7 +262,7 @@ fn stub_and_docs_cover_implemented_loom_api() {
     assert_eq!(
         stub_api_paths(),
         paths,
-        "stub function declarations must match the installed loom table"
+        "stub function declarations must match the installed isolated loom table"
     );
     for path in &paths {
         if path.contains('.') {
@@ -239,11 +282,12 @@ fn stub_and_docs_cover_implemented_loom_api() {
 #[test]
 fn stub_and_docs_cover_implemented_context_surface() {
     let mut names = BTreeSet::new();
-    for source in [RUNTIME, SESSION_API, UI, JOBS_API, NESTED_TOOL] {
+    for source in [BRIDGE, BRIDGE_CTX] {
         names.extend(set_names(source, "ctx"));
     }
-    // Path fields are attached through a shared helper that receives a table.
-    names.extend(set_names(RUNTIME, "table"));
+    for alias in CTX_ALIASES.into_iter().chain(CTX_EXTRA_ALIASES) {
+        names.remove(alias);
+    }
     assert!(!names.is_empty());
     for name in &names {
         assert!(

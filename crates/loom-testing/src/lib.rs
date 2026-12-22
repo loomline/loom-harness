@@ -5,7 +5,7 @@
 //!   with deterministic ids matching `FileSessionStore` semantics.
 //! - [`MemoryBlobStore`] implements `loom_artifacts::BlobStore` in memory with
 //!   SHA-256 content keys matching `FileBlobStore` semantics.
-//! - [`MockUiBroker`] implements `loom_ext::ExtensionUiBroker` with recorded
+//! - [`MockUiBroker`] implements `loom_ext::abi::UiBrokerBackend` with recorded
 //!   calls, deterministic request ids, and scripted responses or errors.
 
 mod memory_blob;

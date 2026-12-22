@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use flate2::write::GzEncoder;
 use loom_core::{ErrorKind, LoomError};
-use loom_ext::HostCapabilities;
+use loom_ext::abi::HostCapabilities;
 use loom_ext_host::ExtensionSource;
 use loom_layout::WorkspaceLayout;
 use loom_packages::{

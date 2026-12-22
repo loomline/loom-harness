@@ -7,11 +7,10 @@ use async_trait::async_trait;
 use loom_core::{
     CancellationToken, ErrorKind, Hook, HookRegistry, LoomError, ProviderHeaderContext,
 };
-use loom_ext::EVENT_PUBLISH;
 use loom_ext::abi::{
-    AbiExecutionScope, AgentKind, HostServiceRouter, JobService, SERVICE_BUS, SERVICE_CACHE,
-    SERVICE_INPUT_ADMISSION, SERVICE_SESSION_CONTROL, SERVICE_SESSION_LOG, SERVICE_UI, ServiceCall,
-    ServiceError, ServiceHandler,
+    AbiExecutionScope, AgentKind, EVENT_PUBLISH, HostServiceRouter, JobService, SERVICE_BUS,
+    SERVICE_CACHE, SERVICE_INPUT_ADMISSION, SERVICE_SESSION_CONTROL, SERVICE_SESSION_LOG,
+    SERVICE_UI, ServiceCall, ServiceError, ServiceHandler,
 };
 use loom_ext_host::{
     JobStatus, LazyBusService, MemoryCacheService, ScopedJobService, ScopedServiceRouter,

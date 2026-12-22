@@ -1,12 +1,34 @@
-use loom_layout::WorkspaceLayout;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
-use loom_core::{
-    CancellationToken, ContentBlock, ToolAnnotations, ToolContext, ToolExposure, ToolOrigin,
+use async_trait::async_trait;
+use loom_core::{CancellationToken, ContentBlock, ToolAnnotations, ToolContext, ToolExposure};
+use loom_ext::abi::{
+    AbiExecutionScope, AdapterGeneration, AgentKind, BackgroundWorkSummary, ExtensionOrigin,
+    HostServiceRouter, RuntimeAdapter, ServiceCall, ServiceError, TOOL_REGISTER,
 };
-use loom_ext::{AgentKind, BackgroundWorkSummary, ExecutionScope};
-use loom_script::{ExtensionHost, ExtensionOptions};
+use loom_layout::WorkspaceLayout;
+use loom_script::{LuaRuntimeAdapter, discover_lua_specs};
+use serde_json::{Value, json};
+
+struct NoopRouter;
+
+#[async_trait]
+impl HostServiceRouter for NoopRouter {
+    async fn invoke(&self, _call: ServiceCall) -> Result<Value, ServiceError> {
+        Ok(json!({ "ok": true }))
+    }
+
+    fn supports_service(&self, _service: &str) -> bool {
+        true
+    }
+
+    fn service_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
 
 fn write_script(workspace: &Path, name: &str, source: &str) {
     let dir = workspace.join(".loom").join("extensions");
@@ -14,14 +36,28 @@ fn write_script(workspace: &Path, name: &str, source: &str) {
     std::fs::write(dir.join(name), source).unwrap();
 }
 
-fn host_with_script(source: &str) -> (tempfile::TempDir, ExtensionHost) {
-    let dir = tempfile::tempdir().unwrap();
-    write_script(dir.path(), "ext.lua", source);
-    let host = ExtensionHost::load_with_layout(
-        WorkspaceLayout::new(dir.path(), ".loom"),
-        ExtensionOptions::default().with_workspace_trusted(true),
+async fn load_workspace(dir: &Path) -> Box<dyn AdapterGeneration> {
+    let caps: BTreeSet<String> = [TOOL_REGISTER].into_iter().map(str::to_string).collect();
+    let cap_list: Vec<String> = caps.iter().cloned().collect();
+    let discovered = discover_lua_specs(
+        &WorkspaceLayout::new(dir, ".loom"),
+        true,
+        None,
+        &[],
+        &cap_list,
+        &BTreeMap::new(),
     );
-    (dir, host)
+    assert!(
+        discovered.load_errors.is_empty(),
+        "{:?}",
+        discovered.load_errors
+    );
+    let adapter = LuaRuntimeAdapter::new();
+    let router: Arc<dyn HostServiceRouter> = Arc::new(NoopRouter);
+    adapter
+        .load_generation(1, &discovered.specs, &caps, router)
+        .await
+        .unwrap()
 }
 
 fn tool_ctx(name: &str) -> ToolContext {
@@ -41,9 +77,12 @@ fn text_of(result: &loom_core::ToolResult) -> String {
     }
 }
 
-#[test]
-fn exposure_namespace_default_active_and_annotations_map_to_tool() {
-    let (_dir, host) = host_with_script(
+#[tokio::test]
+async fn exposure_namespace_default_active_and_annotations_map_to_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    write_script(
+        dir.path(),
+        "ext.lua",
         r#"
 loom.register_tool{
   name = "direct_tool",
@@ -86,13 +125,18 @@ loom.register_tool{
 }
 "#,
     );
-    let set = host.current();
-    assert!(set.load_errors().is_empty(), "{:?}", set.load_errors());
-    let tools = set.tools();
+    let generation = load_workspace(dir.path()).await;
+    assert!(
+        generation.load_errors().is_empty(),
+        "{:?}",
+        generation.load_errors()
+    );
+    let tools: Vec<_> = generation.contributions().tools().collect();
     let tool = |name: &str| {
         tools
             .iter()
-            .find(|tool| tool.name() == name)
+            .find(|contrib| contrib.tool.name() == name)
+            .map(|contrib| &contrib.tool)
             .unwrap_or_else(|| panic!("missing tool {name}"))
     };
 
@@ -137,10 +181,14 @@ loom.register_tool{
     assert!(!model_tool.annotations().read_only_hint);
 
     assert!(tool("forced_deferred").default_active());
+    generation
+        .shutdown(Duration::from_millis(200))
+        .await
+        .unwrap();
 }
 
-#[test]
-fn malformed_exposure_namespace_and_annotations_fail_registration() {
+#[tokio::test]
+async fn malformed_exposure_namespace_and_annotations_fail_registration() {
     let cases = [
         ("bad_exposure.lua", "exposure = \"sometimes\",", "exposure"),
         ("bad_exposure_type.lua", "exposure = 1,", "exposure"),
@@ -205,30 +253,31 @@ fn malformed_exposure_namespace_and_annotations_fail_registration() {
         "good.lua",
         "loom.register_tool{ name = \"good\", namespace = \"ok_ns\", execute = function() return \"ok\" end }\n",
     );
-    let host = ExtensionHost::load_with_layout(
-        WorkspaceLayout::new(dir.path(), ".loom"),
-        ExtensionOptions::default().with_workspace_trusted(true),
-    );
-    let set = host.current();
-    let names: Vec<String> = set
+    let generation = load_workspace(dir.path()).await;
+    let names: Vec<String> = generation
+        .contributions()
         .tools()
-        .into_iter()
-        .map(|tool| tool.name().to_string())
+        .map(|contrib| contrib.tool.name().to_string())
         .collect();
     assert_eq!(names, vec!["good".to_string()]);
-    let errors = set.load_errors();
+    let errors = generation.load_errors();
     assert_eq!(errors.len(), cases.len(), "{errors:?}");
     for (file, _options, field) in cases {
+        let ext_id = file.trim_end_matches(".lua");
         let error = errors
             .iter()
-            .find(|error| error.source.ends_with(file))
-            .unwrap_or_else(|| panic!("missing load error for {file}: {errors:?}"));
+            .find(|error| error.extension_id == ext_id)
+            .unwrap_or_else(|| panic!("missing load error for {ext_id}: {errors:?}"));
         assert!(
             error.message.contains(field),
             "error for {file} should mention {field}: {}",
             error.message
         );
     }
+    generation
+        .shutdown(Duration::from_millis(200))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -267,87 +316,83 @@ loom.register_tool{
 }
 "#,
     );
-    let host = ExtensionHost::load_with_layout(
-        WorkspaceLayout::new(dir.path(), ".loom"),
-        ExtensionOptions::default().with_workspace_trusted(true),
+    let generation = load_workspace(dir.path()).await;
+    assert!(
+        generation.load_errors().is_empty(),
+        "{:?}",
+        generation.load_errors()
     );
-    let set = host.current();
-    assert!(set.load_errors().is_empty(), "{:?}", set.load_errors());
 
-    let listed: Vec<(String, ToolOrigin)> = set
-        .tools_with_origins()
-        .into_iter()
-        .map(|(tool, origin)| (tool.name().to_string(), origin))
+    let listed: Vec<(String, ExtensionOrigin)> = generation
+        .contributions()
+        .tools()
+        .map(|contrib| (contrib.tool.name().to_string(), contrib.origin.clone()))
         .collect();
     assert_eq!(
         listed,
         vec![
+            ("shared".to_string(), ExtensionOrigin::extension("alpha"),),
             (
                 "only_alpha".to_string(),
-                ToolOrigin::Extension("alpha".to_string())
+                ExtensionOrigin::extension("alpha"),
             ),
-            (
-                "shared".to_string(),
-                ToolOrigin::Extension("beta".to_string())
-            ),
-            (
-                "only_beta".to_string(),
-                ToolOrigin::Extension("beta".to_string())
-            ),
+            ("shared".to_string(), ExtensionOrigin::extension("beta"),),
+            ("only_beta".to_string(), ExtensionOrigin::extension("beta"),),
         ]
     );
-    let shared = set
-        .tools_with_origins()
-        .into_iter()
-        .find(|(tool, _)| tool.name() == "shared")
-        .map(|(tool, _)| tool)
-        .unwrap();
-    assert_eq!(shared.description(), "beta");
-    assert_eq!(shared.exposure(), ToolExposure::Deferred);
-    assert_eq!(shared.namespace(), Some("beta_ns"));
-    assert!(!shared.default_active());
 
-    let scope = ExecutionScope {
+    let scope = AbiExecutionScope {
         session_id: "sess-1".to_string(),
-        agent_id: "agent-1".to_string(),
+        agent_id: Some("agent-1".to_string()),
         parent_session_id: None,
-        agent_kind: AgentKind::Main,
+        agent_kind: AgentKind::Root,
         model: None,
         trigger: None,
+        workspace: Some(dir.path().to_path_buf()),
         background_work: BackgroundWorkSummary {
             active: 0,
             queued: 0,
         },
-        host: BTreeMap::new(),
+        host_metadata: BTreeMap::new(),
     };
-    let scoped = set.scoped(scope);
-    let scoped_listed: Vec<(String, ToolOrigin)> = scoped
-        .tools_with_origins()
-        .into_iter()
-        .map(|(tool, origin)| (tool.name().to_string(), origin))
+    let scoped = generation.scoped_contributions(scope);
+    let scoped_listed: Vec<(String, ExtensionOrigin)> = scoped
+        .tools()
+        .map(|contrib| (contrib.tool.name().to_string(), contrib.origin.clone()))
         .collect();
     assert_eq!(scoped_listed, listed);
-    let scoped_shared = scoped
+
+    let beta_shared = scoped
         .tools()
-        .into_iter()
-        .find(|tool| tool.name() == "shared")
+        .find(|contrib| {
+            contrib.tool.name() == "shared" && contrib.origin == ExtensionOrigin::extension("beta")
+        })
         .unwrap();
-    assert_eq!(scoped_shared.namespace(), Some("beta_ns"));
-    let result = scoped_shared
-        .execute(serde_json::json!({}), tool_ctx("shared"))
+    assert_eq!(beta_shared.tool.description(), "beta");
+    assert_eq!(beta_shared.tool.exposure(), ToolExposure::Deferred);
+    assert_eq!(beta_shared.tool.namespace(), Some("beta_ns"));
+    assert!(!beta_shared.tool.default_active());
+    let result = beta_shared
+        .tool
+        .execute(json!({}), tool_ctx("shared"))
         .await;
     assert_eq!(text_of(&result), "beta");
+
     let alpha_only = scoped
         .tools()
-        .into_iter()
-        .find(|tool| tool.name() == "only_alpha")
+        .find(|contrib| contrib.tool.name() == "only_alpha")
         .unwrap();
     assert_eq!(
         text_of(
             &alpha_only
-                .execute(serde_json::json!({}), tool_ctx("only_alpha"))
+                .tool
+                .execute(json!({}), tool_ctx("only_alpha"))
                 .await
         ),
         "alpha-only"
     );
+    generation
+        .shutdown(Duration::from_millis(200))
+        .await
+        .unwrap();
 }
