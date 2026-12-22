@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
-use loom_core::{ErrorKind, LoomError};
+use loom_core::{CancellationToken, ErrorKind, LoomError};
+use loom_ext::abi::{AbiExecutionScope, ServiceError, UiBrokerBackend};
 use loom_ext::{
     ExtensionUiAction, ExtensionUiBroker, ExtensionUiHandle, ExtensionUiRequest,
     ExtensionUiResponse, UiDocument, UiResourceDeclaration,
@@ -258,5 +259,93 @@ impl ExtensionUiBroker for MockUiBroker {
             .push(MockUiCall::WithdrawResource(uri.to_string()));
         state.resources.remove(uri);
         Ok(())
+    }
+}
+
+fn map_ui_error(error: LoomError) -> ServiceError {
+    match error.kind {
+        ErrorKind::NotFound => ServiceError::NotFound(error.message),
+        ErrorKind::InvalidRequest => ServiceError::InvalidParams(error.message),
+        ErrorKind::Cancelled => ServiceError::Cancelled,
+        _ => ServiceError::Internal(error.message),
+    }
+}
+
+#[async_trait]
+impl UiBrokerBackend for MockUiBroker {
+    async fn show(
+        &self,
+        _scope: &AbiExecutionScope,
+        _extension_id: &str,
+        request: ExtensionUiRequest,
+        cancel: CancellationToken,
+    ) -> Result<ExtensionUiHandle, ServiceError> {
+        if cancel.is_cancelled() {
+            return Err(ServiceError::Cancelled);
+        }
+        ExtensionUiBroker::show(self, request)
+            .await
+            .map_err(map_ui_error)
+    }
+
+    async fn update(
+        &self,
+        _scope: &AbiExecutionScope,
+        _extension_id: &str,
+        handle: &ExtensionUiHandle,
+        document: UiDocument,
+    ) -> Result<(), ServiceError> {
+        ExtensionUiBroker::update(self, handle, document)
+            .await
+            .map_err(map_ui_error)
+    }
+
+    async fn close(
+        &self,
+        _scope: &AbiExecutionScope,
+        _extension_id: &str,
+        handle: &ExtensionUiHandle,
+        reason: Option<String>,
+    ) -> Result<(), ServiceError> {
+        ExtensionUiBroker::close(self, handle, reason)
+            .await
+            .map_err(map_ui_error)
+    }
+
+    async fn wait(
+        &self,
+        _scope: &AbiExecutionScope,
+        _extension_id: &str,
+        handle: &ExtensionUiHandle,
+        cancel: CancellationToken,
+    ) -> Result<ExtensionUiResponse, ServiceError> {
+        if cancel.is_cancelled() {
+            return Err(ServiceError::Cancelled);
+        }
+        ExtensionUiBroker::wait(self, handle)
+            .await
+            .map_err(map_ui_error)
+    }
+
+    async fn declare_resource(
+        &self,
+        _scope: &AbiExecutionScope,
+        _extension_id: &str,
+        declaration: UiResourceDeclaration,
+    ) -> Result<(), ServiceError> {
+        ExtensionUiBroker::declare_resource(self, declaration)
+            .await
+            .map_err(map_ui_error)
+    }
+
+    async fn withdraw_resource(
+        &self,
+        _scope: &AbiExecutionScope,
+        _extension_id: &str,
+        uri: &str,
+    ) -> Result<(), ServiceError> {
+        ExtensionUiBroker::withdraw_resource(self, uri)
+            .await
+            .map_err(map_ui_error)
     }
 }

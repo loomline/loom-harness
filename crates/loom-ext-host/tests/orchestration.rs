@@ -164,7 +164,7 @@ impl NativeExtension for StartupCallingExtension {
         generation: u64,
         router: Arc<dyn HostServiceRouter>,
     ) -> Result<(), LoomError> {
-        if let LifecycleEvent::SessionStart { reason } = event {
+        if let LifecycleEvent::SessionStart { reason, .. } = event {
             let input_res = router
                 .invoke(ServiceCall {
                     extension_id: self.id.clone(),
@@ -310,7 +310,7 @@ impl NativeExtension for ShutdownPublisher {
         generation: u64,
         router: Arc<dyn HostServiceRouter>,
     ) -> Result<(), LoomError> {
-        if matches!(event, LifecycleEvent::SessionShutdown) {
+        if matches!(event, LifecycleEvent::SessionShutdown { .. }) {
             router
                 .invoke(ServiceCall {
                     extension_id: self.id.clone(),
@@ -882,7 +882,7 @@ impl NativeExtension for SettledTracker {
         _generation: u64,
         _router: Arc<dyn HostServiceRouter>,
     ) -> Result<(), LoomError> {
-        if matches!(event, LifecycleEvent::AgentSettled) {
+        if matches!(event, LifecycleEvent::AgentSettled { .. }) {
             *self.settled.lock().unwrap() += 1;
         }
         Ok(())

@@ -410,6 +410,65 @@ pub trait NestedToolService: Send + Sync {
     ) -> Result<Value, ServiceError>;
 }
 
+/// Optional backend mediating interactive UI requests (`show`/`update`/`close`/`wait`)
+/// and optional `ui://` resource mirroring.
+#[async_trait]
+pub trait UiBrokerBackend: Send + Sync {
+    async fn show(
+        &self,
+        scope: &AbiExecutionScope,
+        extension_id: &str,
+        request: ExtensionUiRequest,
+        cancel: CancellationToken,
+    ) -> Result<ExtensionUiHandle, ServiceError>;
+
+    async fn update(
+        &self,
+        scope: &AbiExecutionScope,
+        extension_id: &str,
+        handle: &ExtensionUiHandle,
+        document: UiDocument,
+    ) -> Result<(), ServiceError>;
+
+    async fn close(
+        &self,
+        scope: &AbiExecutionScope,
+        extension_id: &str,
+        handle: &ExtensionUiHandle,
+        reason: Option<String>,
+    ) -> Result<(), ServiceError>;
+
+    async fn wait(
+        &self,
+        scope: &AbiExecutionScope,
+        extension_id: &str,
+        handle: &ExtensionUiHandle,
+        cancel: CancellationToken,
+    ) -> Result<ExtensionUiResponse, ServiceError>;
+
+    async fn declare_resource(
+        &self,
+        _scope: &AbiExecutionScope,
+        _extension_id: &str,
+        _declaration: UiResourceDeclaration,
+    ) -> Result<(), ServiceError> {
+        Err(ServiceError::ServiceUnavailable {
+            service: "ui:resource".to_string(),
+        })
+    }
+
+    async fn withdraw_resource(
+        &self,
+        _scope: &AbiExecutionScope,
+        _extension_id: &str,
+        _uri: &str,
+    ) -> Result<(), ServiceError> {
+        Err(ServiceError::ServiceUnavailable {
+            service: "ui:resource".to_string(),
+        })
+    }
+}
+
 /// Optional UI mediation service backed by shared `loom-ui-contract` types.
 #[async_trait]
 pub trait UiService: Send + Sync {

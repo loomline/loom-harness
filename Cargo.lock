@@ -1590,6 +1590,7 @@ dependencies = [
  "futures",
  "loom-core",
  "loom-ext",
+ "loom-testing",
  "loom-ui-contract",
  "serde",
  "serde_json",

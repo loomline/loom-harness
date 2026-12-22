@@ -30,7 +30,8 @@ mod tests;
 
 pub use adapter::{
     AdapterGeneration, AdapterPreview, BusEnvelope, ExtensionLoadError, ExtensionLoadSpec,
-    LifecycleEvent, RuntimeAdapter, SessionStartReason,
+    ExtensionRuntimeInfo, LifecycleEvent, RuntimeAdapter, SessionShutdownReason,
+    SessionStartReason,
 };
 pub use capability::{
     CACHE_READ, CACHE_WRITE, COMMAND_REGISTER, CapabilityGrant, CapabilitySet, EVENT_PUBLISH,
@@ -40,10 +41,11 @@ pub use capability::{
     TOOL_EXECUTE, TOOL_REGISTER, TURN_REQUEST, UI_REQUEST, UI_RESOURCE,
 };
 pub use contribution::{
-    AbiCommand, CommandContext, CommandOutcome, CommandOutputMode, ExtensionContribution,
-    ExtensionContributionSet, NamedMiddleware, ProviderContribution, ResourceContribution,
-    ResourceKind, RichCommandSpec, RpcMethodContribution, ToolContribution,
-    validate_tool_read_only_consistency,
+    AbiCommand, AbiResourceDiscoveryHook, AbiSessionMutationHandler, CommandContext,
+    CommandOutcome, CommandOutputMode, ExtensionContribution, ExtensionContributionSet,
+    NamedMiddleware, ProviderContribution, ResourceContribution, ResourceKind, RichCommandSpec,
+    RpcMethodContribution, SessionMutation, SessionMutationDecision, ToolContribution,
+    check_session_mutation, validate_tool_read_only_consistency,
 };
 pub use manifest::{
     ABI_API_VERSION, AbiManifest, ApiVersionRange, DependencySpec, HOST_VERSION, HostCompatibility,
@@ -54,12 +56,14 @@ pub use origin::{ExtensionId, ExtensionOrigin};
 pub use policy::{
     BuiltinDisableSet, BuiltinKind, BuiltinPolicy, BuiltinPolicyEntry, parse_builtin_selector,
 };
-pub use scope::{AbiExecutionScope, AgentKind, ScopePolicy, validate_capability_token};
+pub use scope::{
+    AbiExecutionScope, AgentKind, BackgroundWorkSummary, ScopePolicy, validate_capability_token,
+};
 pub use service::{
     BusService, CacheService, HostServiceRouter, InputAdmissionPredicate, InputAdmissionService,
     InputDelivery, InputOutcome, InputReceipt, InputRefusal, InputRequest, InputVisibility,
     JobService, NestedToolService, SERVICE_BUS, SERVICE_CACHE, SERVICE_INPUT_ADMISSION,
     SERVICE_JOBS, SERVICE_NESTED_TOOL, SERVICE_SESSION_CONTROL, SERVICE_SESSION_LOG, SERVICE_UI,
     ServiceCall, ServiceError, ServiceHandler, SessionControlService, SessionLogService,
-    TerminalRefusal, TransientRefusal, UiService,
+    TerminalRefusal, TransientRefusal, UiBrokerBackend, UiService,
 };

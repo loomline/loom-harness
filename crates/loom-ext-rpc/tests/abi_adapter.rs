@@ -361,6 +361,7 @@ async fn full_lifecycle_tools_commands_hooks_middleware_bus_and_rpc_method() {
         .dispatch_lifecycle(
             LifecycleEvent::SessionStart {
                 reason: SessionStartReason::Initial,
+                session_id: Some(scope.session_id.clone()),
             },
             scope.clone(),
         )

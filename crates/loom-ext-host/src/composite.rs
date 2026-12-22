@@ -12,8 +12,9 @@ use async_trait::async_trait;
 use loom_core::LoomError;
 use loom_ext::abi::{
     AbiExecutionScope, AdapterGeneration, AdapterPreview, BusEnvelope, BusService,
-    ExtensionContributionSet, ExtensionLoadError, ExtensionLoadSpec, LifecycleEvent,
-    RuntimeAdapter, ServiceHandler, SessionStartReason,
+    ExtensionContributionSet, ExtensionLoadError, ExtensionLoadSpec, ExtensionRuntimeInfo,
+    LifecycleEvent, RuntimeAdapter, ServiceHandler, SessionMutation, SessionShutdownReason,
+    SessionStartReason, check_session_mutation,
 };
 use tokio::sync::Mutex;
 use tracing::warn;
@@ -97,6 +98,7 @@ struct ActiveGeneration {
     adapters: Vec<Box<dyn AdapterGeneration>>,
     contributions: ExtensionContributionSet,
     load_errors: Vec<ExtensionLoadError>,
+    extension_infos: Vec<ExtensionRuntimeInfo>,
 }
 
 struct PartitionedSpecs {
@@ -112,6 +114,7 @@ impl ActiveGeneration {
             adapters: Vec::new(),
             contributions: ExtensionContributionSet::new(),
             load_errors: Vec::new(),
+            extension_infos: Vec::new(),
         }
     }
 }
@@ -290,7 +293,7 @@ impl CompositeHostBuilder {
         CompositeExtensionHost {
             adapters: self.adapters,
             default_runtime: self.default_runtime,
-            host_capabilities: self.host_capabilities,
+            host_capabilities: RwLock::new(self.host_capabilities),
             router: self.router,
             reload_policy: self.reload_policy,
             bus: self.bus,
@@ -315,7 +318,7 @@ impl Default for CompositeHostBuilder {
 pub struct CompositeExtensionHost {
     adapters: BTreeMap<String, Arc<dyn RuntimeAdapter>>,
     default_runtime: Option<String>,
-    host_capabilities: BTreeSet<String>,
+    host_capabilities: RwLock<BTreeSet<String>>,
     router: Arc<ScopedServiceRouter>,
     reload_policy: Arc<dyn ReloadPolicy>,
     bus: Option<Arc<dyn BusService>>,
@@ -348,6 +351,30 @@ impl CompositeExtensionHost {
             .clone()
     }
 
+    pub fn scoped_contributions(&self, scope: AbiExecutionScope) -> ExtensionContributionSet {
+        let current = self
+            .active
+            .read()
+            .expect("composite active lock poisoned")
+            .clone();
+        let mut combined = ExtensionContributionSet::new();
+        for adapter in &current.adapters {
+            combined.merge(adapter.scoped_contributions(scope.clone()));
+        }
+        combined
+    }
+
+    pub fn set_active_scope(&self, scope: AbiExecutionScope) {
+        let current = self
+            .active
+            .read()
+            .expect("composite active lock poisoned")
+            .clone();
+        for adapter in &current.adapters {
+            adapter.set_active_scope(scope.clone());
+        }
+    }
+
     pub fn load_errors(&self) -> Vec<ExtensionLoadError> {
         self.active
             .read()
@@ -356,8 +383,68 @@ impl CompositeExtensionHost {
             .clone()
     }
 
+    pub fn extension_infos(&self) -> Vec<ExtensionRuntimeInfo> {
+        self.active
+            .read()
+            .expect("composite active lock poisoned")
+            .extension_infos
+            .clone()
+    }
+
+    pub fn take_runtime_errors(&self) -> Vec<ExtensionLoadError> {
+        let current = self
+            .active
+            .read()
+            .expect("composite active lock poisoned")
+            .clone();
+        let mut errors = Vec::new();
+        for adapter in &current.adapters {
+            errors.extend(adapter.take_runtime_errors());
+        }
+        errors
+    }
+
+    pub async fn check_session_mutation(
+        &self,
+        mutation: &SessionMutation,
+        scope: &AbiExecutionScope,
+    ) -> Result<(), LoomError> {
+        let contributions = self.contributions();
+        check_session_mutation(&contributions, mutation, scope).await
+    }
+
+    pub fn host_capabilities(&self) -> BTreeSet<String> {
+        self.host_capabilities
+            .read()
+            .expect("composite host_capabilities lock poisoned")
+            .clone()
+    }
+
+    pub fn set_host_capabilities(&self, caps: BTreeSet<String>) {
+        *self
+            .host_capabilities
+            .write()
+            .expect("composite host_capabilities lock poisoned") = caps;
+    }
+
     pub fn router(&self) -> Arc<ScopedServiceRouter> {
         self.router.clone()
+    }
+
+    pub fn bus(&self) -> Option<Arc<dyn BusService>> {
+        self.bus.clone()
+    }
+
+    pub fn jobs(&self) -> Option<Arc<ScopedJobService>> {
+        self.jobs.clone()
+    }
+
+    pub fn ui(&self) -> Option<Arc<ScopedUiService>> {
+        self.ui.clone()
+    }
+
+    pub fn admission(&self) -> Option<Arc<DefaultInputAdmissionService>> {
+        self.admission.clone()
     }
 
     /// Initial load wrapper performing the 3-phase pipeline with
@@ -385,14 +472,19 @@ impl CompositeExtensionHost {
 
         // Phase 1: Stage & Preview.
         let discovered = source.discover().await?;
-        let partitioned = self.partition_and_validate(discovered);
+        let spec_by_id: HashMap<String, ExtensionLoadSpec> = discovered
+            .iter()
+            .map(|spec| (spec.id.clone(), spec.clone()))
+            .collect();
+        let host_caps = self.host_capabilities();
+        let partitioned = self.partition_and_validate(discovered, &host_caps);
         let mut combined_preview = AdapterPreview {
             contributions: ExtensionContributionSet::new(),
             load_errors: partitioned.errors.clone(),
         };
         for (runtime_kind, specs) in &partitioned.partitions {
             let adapter = &self.adapters[runtime_kind];
-            let preview = adapter.preview(specs, &self.host_capabilities).await?;
+            let preview = adapter.preview(specs, &host_caps).await?;
             combined_preview.contributions.merge(preview.contributions);
             combined_preview.load_errors.extend(preview.load_errors);
         }
@@ -407,7 +499,8 @@ impl CompositeExtensionHost {
 
         // Phase 2: Quiesce outgoing generation while it is still active.
         if outgoing.generation > 0 {
-            self.quiesce_generation(&outgoing, &scope).await;
+            self.quiesce_generation(&outgoing, &scope, SessionShutdownReason::Reload)
+                .await;
         }
 
         // Phase 3: Build, commit, and only then dispatch session_start.
@@ -417,12 +510,7 @@ impl CompositeExtensionHost {
         for (runtime_kind, specs) in &partitioned.partitions {
             let adapter = &self.adapters[runtime_kind];
             let loaded = match adapter
-                .load_generation(
-                    next_generation,
-                    specs,
-                    &self.host_capabilities,
-                    self.router.clone(),
-                )
+                .load_generation(next_generation, specs, &host_caps, self.router.clone())
                 .await
             {
                 Ok(loaded) => loaded,
@@ -449,11 +537,19 @@ impl CompositeExtensionHost {
             }
         }
 
+        let extension_infos = build_extension_infos(
+            &spec_by_id,
+            &new_contributions,
+            &committed_grants,
+            &new_errors,
+        );
+
         let new_active = Arc::new(ActiveGeneration {
             generation: next_generation,
             adapters: new_adapters,
             contributions: new_contributions,
             load_errors: new_errors.clone(),
+            extension_infos,
         });
 
         // Commit both router grants and active snapshot before session_start so
@@ -464,7 +560,13 @@ impl CompositeExtensionHost {
 
         for adapter in &new_active.adapters {
             if let Err(err) = adapter
-                .dispatch_lifecycle(LifecycleEvent::SessionStart { reason }, scope.clone())
+                .dispatch_lifecycle(
+                    LifecycleEvent::SessionStart {
+                        reason,
+                        session_id: Some(scope.session_id.clone()),
+                    },
+                    scope.clone(),
+                )
                 .await
             {
                 warn!(
@@ -549,8 +651,15 @@ impl CompositeExtensionHost {
         if !self.is_idle(&scope.session_id) {
             return Ok(false);
         }
-        self.dispatch_lifecycle(LifecycleEvent::AgentSettled, scope)
-            .await?;
+        self.dispatch_lifecycle(
+            LifecycleEvent::AgentSettled {
+                branch: None,
+                reason: None,
+                error: None,
+            },
+            scope,
+        )
+        .await?;
         Ok(true)
     }
 
@@ -563,7 +672,8 @@ impl CompositeExtensionHost {
             .expect("composite active lock poisoned")
             .clone();
         if outgoing.generation > 0 {
-            self.quiesce_generation(&outgoing, &scope).await;
+            self.quiesce_generation(&outgoing, &scope, SessionShutdownReason::Shutdown)
+                .await;
         }
         let next_gen = outgoing.generation + 1;
         self.router.sync_generation(next_gen, HashMap::new());
@@ -572,10 +682,15 @@ impl CompositeExtensionHost {
         Ok(())
     }
 
-    async fn quiesce_generation(&self, outgoing: &ActiveGeneration, scope: &AbiExecutionScope) {
+    async fn quiesce_generation(
+        &self,
+        outgoing: &ActiveGeneration,
+        scope: &AbiExecutionScope,
+        reason: SessionShutdownReason,
+    ) {
         for adapter in &outgoing.adapters {
             if let Err(err) = adapter
-                .dispatch_lifecycle(LifecycleEvent::SessionShutdown, scope.clone())
+                .dispatch_lifecycle(LifecycleEvent::SessionShutdown { reason }, scope.clone())
                 .await
             {
                 warn!(
@@ -611,7 +726,11 @@ impl CompositeExtensionHost {
         }
     }
 
-    fn partition_and_validate(&self, discovered: Vec<ExtensionLoadSpec>) -> PartitionedSpecs {
+    fn partition_and_validate(
+        &self,
+        discovered: Vec<ExtensionLoadSpec>,
+        host_caps: &BTreeSet<String>,
+    ) -> PartitionedSpecs {
         let mut partitions: BTreeMap<String, Vec<ExtensionLoadSpec>> = BTreeMap::new();
         let mut errors = Vec::new();
         let mut candidate_grants = HashMap::new();
@@ -647,7 +766,7 @@ impl CompositeExtensionHost {
                 ));
                 continue;
             }
-            match self.compute_grants(&spec, &runtime_kind) {
+            match self.compute_grants(&spec, &runtime_kind, host_caps) {
                 Ok(grants) => {
                     candidate_grants.insert(spec.id.clone(), grants);
                     partitions.entry(runtime_kind).or_default().push(spec);
@@ -667,10 +786,11 @@ impl CompositeExtensionHost {
         &self,
         spec: &ExtensionLoadSpec,
         runtime_kind: &str,
+        host_caps: &BTreeSet<String>,
     ) -> Result<BTreeSet<String>, ExtensionLoadError> {
         let mut grants = BTreeSet::new();
         for cap in &spec.manifest.requires {
-            if !self.host_capabilities.contains(cap) {
+            if !host_caps.contains(cap) {
                 return Err(ExtensionLoadError::new(
                     spec.id.clone(),
                     runtime_kind.to_string(),
@@ -689,7 +809,7 @@ impl CompositeExtensionHost {
             grants.insert(cap.clone());
         }
         for cap in &spec.manifest.optional_requires {
-            let host_allows = self.host_capabilities.contains(cap);
+            let host_allows = host_caps.contains(cap);
             let consent_allows = spec
                 .consented_capabilities
                 .as_ref()
@@ -700,4 +820,62 @@ impl CompositeExtensionHost {
         }
         Ok(grants)
     }
+}
+
+fn build_extension_infos(
+    spec_by_id: &HashMap<String, ExtensionLoadSpec>,
+    contributions: &ExtensionContributionSet,
+    committed_grants: &HashMap<String, BTreeSet<String>>,
+    errors: &[ExtensionLoadError],
+) -> Vec<ExtensionRuntimeInfo> {
+    let mut infos: Vec<ExtensionRuntimeInfo> = Vec::new();
+    let mut index_by_id: HashMap<String, usize> = HashMap::new();
+
+    for entry in &contributions.entries {
+        let spec = spec_by_id.get(&entry.extension_id);
+        let capabilities = committed_grants
+            .get(&entry.extension_id)
+            .map(|caps| caps.iter().cloned().collect())
+            .unwrap_or_default();
+        let info = ExtensionRuntimeInfo {
+            id: entry.extension_id.clone(),
+            name: spec
+                .map(|s| s.manifest.name.clone())
+                .unwrap_or_else(|| entry.extension_id.clone()),
+            version: spec.map(|s| s.manifest.version.clone()).unwrap_or_default(),
+            origin: entry.origin.clone(),
+            source: spec.and_then(|s| s.root_dir.as_ref().map(|p| p.display().to_string())),
+            api_version: spec.map(|s| s.manifest.api_version.to_string()),
+            capabilities,
+            errors: Vec::new(),
+        };
+        index_by_id.insert(entry.extension_id.clone(), infos.len());
+        infos.push(info);
+    }
+
+    for err in errors {
+        if let Some(&idx) = index_by_id.get(&err.extension_id) {
+            infos[idx].errors.push(err.clone());
+        } else {
+            let spec = spec_by_id.get(&err.extension_id);
+            let info = ExtensionRuntimeInfo {
+                id: err.extension_id.clone(),
+                name: spec
+                    .map(|s| s.manifest.name.clone())
+                    .unwrap_or_else(|| err.extension_id.clone()),
+                version: spec.map(|s| s.manifest.version.clone()).unwrap_or_default(),
+                origin: spec.map(|s| s.origin.clone()).unwrap_or_else(|| {
+                    loom_ext::abi::ExtensionOrigin::extension(&err.extension_id)
+                }),
+                source: spec.and_then(|s| s.root_dir.as_ref().map(|p| p.display().to_string())),
+                api_version: spec.map(|s| s.manifest.api_version.to_string()),
+                capabilities: Vec::new(),
+                errors: vec![err.clone()],
+            };
+            index_by_id.insert(err.extension_id.clone(), infos.len());
+            infos.push(info);
+        }
+    }
+
+    infos
 }

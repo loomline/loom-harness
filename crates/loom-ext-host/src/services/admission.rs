@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use loom_ext::abi::{
@@ -13,6 +14,7 @@ use loom_ext::abi::{
     InputRequest, ServiceCall, ServiceError, ServiceHandler,
 };
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 
 use crate::services::jobs::ScopedJobService;
 
@@ -43,6 +45,7 @@ pub struct DefaultInputAdmissionService {
     jobs: RwLock<Option<Arc<ScopedJobService>>>,
     activity: RwLock<HashMap<String, SessionActivity>>,
     receipts: RwLock<HashMap<(String, String, String), InputReceipt>>,
+    idle_notify: Arc<Notify>,
 }
 
 impl DefaultInputAdmissionService {
@@ -53,7 +56,12 @@ impl DefaultInputAdmissionService {
             jobs: RwLock::new(None),
             activity: RwLock::new(HashMap::new()),
             receipts: RwLock::new(HashMap::new()),
+            idle_notify: Arc::new(Notify::new()),
         }
+    }
+
+    pub fn idle_notify(&self) -> Arc<Notify> {
+        self.idle_notify.clone()
     }
 
     pub fn add_predicate(&self, predicate: Arc<dyn InputAdmissionPredicate>) {
@@ -73,6 +81,7 @@ impl DefaultInputAdmissionService {
     }
 
     pub fn set_job_service(&self, jobs: Arc<ScopedJobService>) {
+        jobs.set_idle_notify(self.idle_notify.clone());
         *self.jobs.write().expect("admission jobs lock poisoned") = Some(jobs);
     }
 
@@ -83,6 +92,7 @@ impl DefaultInputAdmissionService {
             .entry(session_id.to_string())
             .or_default()
             .active_turn = active;
+        self.idle_notify.notify_waiters();
     }
 
     pub fn set_pending_wakes(&self, session_id: &str, count: usize) {
@@ -92,6 +102,7 @@ impl DefaultInputAdmissionService {
             .entry(session_id.to_string())
             .or_default()
             .pending_wakes = count;
+        self.idle_notify.notify_waiters();
     }
 
     pub fn set_pending_user_input(&self, session_id: &str, count: usize) {
@@ -101,6 +112,37 @@ impl DefaultInputAdmissionService {
             .entry(session_id.to_string())
             .or_default()
             .pending_user_input = count;
+        self.idle_notify.notify_waiters();
+    }
+
+    /// Drops per-session activity flags and cached receipts (for session switch).
+    pub fn clear_session(&self, session_id: &str) {
+        self.activity
+            .write()
+            .expect("admission activity lock poisoned")
+            .remove(session_id);
+        self.receipts
+            .write()
+            .expect("admission receipts lock poisoned")
+            .retain(|(sid, _, _), _| sid != session_id);
+        self.idle_notify.notify_waiters();
+    }
+
+    /// Waits via `tokio::sync::Notify` until `session_id` becomes idle or
+    /// `timeout` elapses. Returns `true` if idle when returning.
+    pub async fn wait_for_idle(&self, session_id: &str, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.idle_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_idle(session_id) {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return self.is_idle(session_id);
+            }
+        }
     }
 
     pub fn activity(&self, session_id: &str) -> SessionActivity {

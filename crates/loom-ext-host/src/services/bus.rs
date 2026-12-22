@@ -25,7 +25,7 @@ pub type BusDispatcher =
     Arc<dyn Fn(BusEnvelope) -> BoxFuture<'static, Result<(), LoomError>> + Send + Sync>;
 
 enum BusCommand {
-    Deliver(BusEnvelope),
+    Deliver(Box<BusEnvelope>),
     Drain { ack: oneshot::Sender<()> },
 }
 
@@ -80,7 +80,7 @@ impl LazyBusService {
                             .expect("bus dispatcher lock poisoned")
                             .clone();
                         if let Some(cb) = cb
-                            && let Err(err) = cb(envelope).await
+                            && let Err(err) = cb(*envelope).await
                         {
                             warn!(error = %err.message, "bus envelope delivery failed");
                         }
@@ -125,7 +125,7 @@ impl BusService for LazyBusService {
             generation,
             scope: scope.clone(),
         };
-        tx.send(BusCommand::Deliver(envelope))
+        tx.send(BusCommand::Deliver(Box::new(envelope)))
             .await
             .map_err(|_| ServiceError::Internal("bus task terminated unexpectedly".to_string()))
     }

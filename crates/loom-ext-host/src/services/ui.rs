@@ -6,6 +6,7 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use loom_core::CancellationToken;
+pub use loom_ext::abi::UiBrokerBackend;
 use loom_ext::abi::{AbiExecutionScope, ServiceCall, ServiceError, ServiceHandler, UiService};
 use loom_ui_contract::{
     ExtensionUiHandle, ExtensionUiRequest, ExtensionUiResponse, UiDescriptor, UiDocument,
@@ -14,42 +15,6 @@ use loom_ui_contract::{
     validate_ui_render_descriptors, validate_ui_resource_declaration, validate_ui_resources,
 };
 use serde_json::{Value, json};
-
-/// Optional backend mediating interactive UI requests (`show`/`update`/`close`/`wait`).
-#[async_trait]
-pub trait UiBrokerBackend: Send + Sync {
-    async fn show(
-        &self,
-        scope: &AbiExecutionScope,
-        extension_id: &str,
-        request: ExtensionUiRequest,
-        cancel: CancellationToken,
-    ) -> Result<ExtensionUiHandle, ServiceError>;
-
-    async fn update(
-        &self,
-        scope: &AbiExecutionScope,
-        extension_id: &str,
-        handle: &ExtensionUiHandle,
-        document: UiDocument,
-    ) -> Result<(), ServiceError>;
-
-    async fn close(
-        &self,
-        scope: &AbiExecutionScope,
-        extension_id: &str,
-        handle: &ExtensionUiHandle,
-        reason: Option<String>,
-    ) -> Result<(), ServiceError>;
-
-    async fn wait(
-        &self,
-        scope: &AbiExecutionScope,
-        extension_id: &str,
-        handle: &ExtensionUiHandle,
-        cancel: CancellationToken,
-    ) -> Result<ExtensionUiResponse, ServiceError>;
-}
 
 #[derive(Default)]
 struct SessionUiState {
@@ -74,7 +39,15 @@ impl ScopedUiService {
     }
 
     pub fn set_broker(&self, broker: Arc<dyn UiBrokerBackend>) {
-        *self.broker.write().expect("ui broker lock poisoned") = Some(broker);
+        self.set_broker_opt(Some(broker));
+    }
+
+    pub fn set_broker_opt(&self, broker: Option<Arc<dyn UiBrokerBackend>>) {
+        *self.broker.write().expect("ui broker lock poisoned") = broker;
+    }
+
+    fn current_broker(&self) -> Option<Arc<dyn UiBrokerBackend>> {
+        self.broker.read().expect("ui broker lock poisoned").clone()
     }
 
     /// Removes ephemeral descriptors staged under `generation` across sessions.
@@ -85,6 +58,22 @@ impl ScopedUiService {
                 .descriptors
                 .retain(|_, (entry_gen, desc)| !(desc.ephemeral && *entry_gen == generation));
         }
+    }
+
+    /// Removes ephemeral descriptors belonging to `session_id`.
+    pub fn clear_ephemeral_for_session(&self, session_id: &str) {
+        let mut sessions = self.sessions.write().expect("ui sessions lock poisoned");
+        if let Some(state) = sessions.get_mut(session_id) {
+            state.descriptors.retain(|_, (_, desc)| !desc.ephemeral);
+        }
+    }
+
+    /// Removes all descriptors, render descriptors, and resources for `session_id`.
+    pub fn clear_session(&self, session_id: &str) {
+        self.sessions
+            .write()
+            .expect("ui sessions lock poisoned")
+            .remove(session_id);
     }
 
     pub fn descriptors_for_session(&self, session_id: &str) -> Vec<UiDescriptor> {
@@ -218,7 +207,7 @@ impl ScopedUiService {
         Ok(())
     }
 
-    fn declare_resource_with_generation(
+    async fn declare_resource_with_generation(
         &self,
         scope: &AbiExecutionScope,
         extension_id: &str,
@@ -237,9 +226,29 @@ impl ScopedUiService {
             .map_err(|err| ServiceError::InvalidParams(err.to_string()))?;
 
         let uri = declaration.uri.clone();
+        {
+            let mut sessions = self.sessions.write().expect("ui sessions lock poisoned");
+            let state = sessions.entry(scope.session_id.clone()).or_default();
+
+            let mut candidate: Vec<UiResourceDeclaration> = state
+                .resources
+                .iter()
+                .filter(|(existing_uri, _)| *existing_uri != &uri)
+                .map(|(_, (_, existing))| existing.clone())
+                .collect();
+            candidate.push(declaration.clone());
+            validate_ui_resources(&candidate)
+                .map_err(|err| ServiceError::InvalidParams(err.to_string()))?;
+        }
+
+        if let Some(broker) = self.current_broker() {
+            broker
+                .declare_resource(scope, extension_id, declaration.clone())
+                .await?;
+        }
+
         let mut sessions = self.sessions.write().expect("ui sessions lock poisoned");
         let state = sessions.entry(scope.session_id.clone()).or_default();
-
         let mut candidate: Vec<UiResourceDeclaration> = state
             .resources
             .iter()
@@ -249,7 +258,6 @@ impl ScopedUiService {
         candidate.push(declaration.clone());
         validate_ui_resources(&candidate)
             .map_err(|err| ServiceError::InvalidParams(err.to_string()))?;
-
         state.resources.insert(uri, (generation, declaration));
         Ok(())
     }
@@ -318,6 +326,7 @@ impl UiService for ScopedUiService {
         declaration: UiResourceDeclaration,
     ) -> Result<(), ServiceError> {
         self.declare_resource_with_generation(scope, extension_id, 0, declaration)
+            .await
     }
 
     async fn withdraw_resource(
@@ -333,19 +342,41 @@ impl UiService for ScopedUiService {
                 "extension `{extension_id}` cannot withdraw ui resource owned by `{authority}`"
             )));
         }
-        let mut sessions = self.sessions.write().expect("ui sessions lock poisoned");
-        let Some(state) = sessions.get_mut(&scope.session_id) else {
-            return Ok(());
+        let had_resource = {
+            let sessions = self.sessions.read().expect("ui sessions lock poisoned");
+            if let Some(state) = sessions.get(&scope.session_id) {
+                if let Some((_, existing)) = state.resources.get(uri) {
+                    if existing.extension != extension_id {
+                        return Err(ServiceError::OwnershipViolation(format!(
+                            "extension `{extension_id}` cannot withdraw ui resource owned by `{}`",
+                            existing.extension
+                        )));
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
         };
-        if let Some((_, existing)) = state.resources.get(uri)
-            && existing.extension != extension_id
-        {
-            return Err(ServiceError::OwnershipViolation(format!(
-                "extension `{extension_id}` cannot withdraw ui resource owned by `{}`",
-                existing.extension
-            )));
+        if had_resource && let Some(broker) = self.current_broker() {
+            broker.withdraw_resource(scope, extension_id, uri).await?;
         }
-        state.resources.remove(uri);
+        if had_resource {
+            let mut sessions = self.sessions.write().expect("ui sessions lock poisoned");
+            if let Some(state) = sessions.get_mut(&scope.session_id) {
+                if let Some((_, existing)) = state.resources.get(uri)
+                    && existing.extension != extension_id
+                {
+                    return Err(ServiceError::OwnershipViolation(format!(
+                        "extension `{extension_id}` cannot withdraw ui resource owned by `{}`",
+                        existing.extension
+                    )));
+                }
+                state.resources.remove(uri);
+            }
+        }
         Ok(())
     }
 
@@ -506,7 +537,8 @@ impl ServiceHandler for ScopedUiService {
                     &call.extension_id,
                     call.generation,
                     declaration,
-                )?;
+                )
+                .await?;
                 Ok(json!({ "ok": true }))
             }
             "withdraw_resource" => {

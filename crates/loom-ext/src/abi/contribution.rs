@@ -208,6 +208,71 @@ impl RpcMethodContribution {
     }
 }
 
+/// Guarded session mutation evaluated before switching, forking, or navigating.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SessionMutation {
+    Switch { target_entry_id: String },
+    Fork { from_entry_id: String },
+    Tree { target_entry_id: String },
+}
+
+/// Decision returned by an [`AbiSessionMutationHandler`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionMutationDecision {
+    Continue,
+    Veto(String),
+}
+
+/// Handler allowed to veto a session mutation before it commits.
+#[async_trait]
+pub trait AbiSessionMutationHandler: Send + Sync {
+    async fn before_mutation(
+        &self,
+        mutation: &SessionMutation,
+        scope: &AbiExecutionScope,
+    ) -> Result<SessionMutationDecision, LoomError>;
+}
+
+/// Pure JSON-based resource discovery hook keeping `loom-ext` free of resource crates.
+#[async_trait]
+pub trait AbiResourceDiscoveryHook: Send + Sync {
+    async fn discover(&self, context: Value, scope: &AbiExecutionScope)
+    -> Result<Value, LoomError>;
+}
+
+/// Evaluates all session mutation handlers in registration order.
+///
+/// Fail-closed: stops at the first veto or handler error and attributes it to
+/// the registering extension id.
+pub async fn check_session_mutation(
+    set: &ExtensionContributionSet,
+    mutation: &SessionMutation,
+    scope: &AbiExecutionScope,
+) -> Result<(), LoomError> {
+    for (extension_id, handler) in set.session_mutations() {
+        match handler.before_mutation(mutation, scope).await {
+            Ok(SessionMutationDecision::Continue) => {}
+            Ok(SessionMutationDecision::Veto(reason)) => {
+                return Err(LoomError::new(
+                    loom_core::ErrorKind::Permission,
+                    format!("extension `{extension_id}` vetoed session mutation: {reason}"),
+                ));
+            }
+            Err(error) => {
+                return Err(LoomError::new(
+                    error.kind,
+                    format!(
+                        "extension `{extension_id}` session mutation handler failed: {}",
+                        error.message
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Contributions registered by a single extension instance.
 #[derive(Clone)]
 pub struct ExtensionContribution {
@@ -221,6 +286,8 @@ pub struct ExtensionContribution {
     pub resources: Vec<ResourceContribution>,
     pub subagents: Vec<Value>,
     pub rpc_methods: Vec<RpcMethodContribution>,
+    pub session_mutations: Vec<(String, Arc<dyn AbiSessionMutationHandler>)>,
+    pub resource_discovery_hooks: Vec<Arc<dyn AbiResourceDiscoveryHook>>,
     pub custom_slots: BTreeMap<String, Vec<Value>>,
 }
 
@@ -237,6 +304,8 @@ impl ExtensionContribution {
             resources: Vec::new(),
             subagents: Vec::new(),
             rpc_methods: Vec::new(),
+            session_mutations: Vec::new(),
+            resource_discovery_hooks: Vec::new(),
             custom_slots: BTreeMap::new(),
         }
     }
@@ -346,6 +415,22 @@ impl ExtensionContributionSet {
         self.entries
             .iter()
             .flat_map(|entry| entry.rpc_methods.iter())
+    }
+
+    pub fn session_mutations(
+        &self,
+    ) -> impl Iterator<Item = &(String, Arc<dyn AbiSessionMutationHandler>)> {
+        self.entries
+            .iter()
+            .flat_map(|entry| entry.session_mutations.iter())
+    }
+
+    pub fn resource_discovery_hooks(
+        &self,
+    ) -> impl Iterator<Item = &Arc<dyn AbiResourceDiscoveryHook>> {
+        self.entries
+            .iter()
+            .flat_map(|entry| entry.resource_discovery_hooks.iter())
     }
 
     pub fn custom_slot(&self, slot: &str) -> Vec<&Value> {

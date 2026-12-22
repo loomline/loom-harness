@@ -90,13 +90,13 @@ impl AdapterGeneration for LuaAdapterGeneration {
         scope: loom_ext::abi::AbiExecutionScope,
     ) -> Result<(), LoomError> {
         let (kind, payload) = match &event {
-            LifecycleEvent::SessionStart { reason } => (
+            LifecycleEvent::SessionStart { reason, session_id } => (
                 IsolatedLifecycleKind::SessionStart,
-                json!({ "type": "session_start", "reason": reason }),
+                json!({ "type": "session_start", "reason": reason, "session_id": session_id }),
             ),
-            LifecycleEvent::SessionShutdown => (
+            LifecycleEvent::SessionShutdown { reason } => (
                 IsolatedLifecycleKind::SessionShutdown,
-                json!({ "type": "session_shutdown" }),
+                json!({ "type": "session_shutdown", "reason": reason }),
             ),
             LifecycleEvent::SessionForked { new_session_id } => (
                 IsolatedLifecycleKind::SessionForked,
@@ -106,10 +106,15 @@ impl AdapterGeneration for LuaAdapterGeneration {
                 IsolatedLifecycleKind::SessionTreeNavigated,
                 json!({ "type": "session_tree_navigated", "leaf_id": leaf_id }),
             ),
-            LifecycleEvent::AgentSettled => (
+            LifecycleEvent::AgentSettled {
+                branch,
+                reason,
+                error,
+            } => (
                 IsolatedLifecycleKind::AgentSettled,
-                json!({ "type": "agent_settled" }),
+                json!({ "type": "agent_settled", "branch": branch, "reason": reason, "error": error }),
             ),
+            _ => return Ok(()),
         };
         for entry in &self.vms {
             for (registered_kind, key) in &entry.lifecycle {

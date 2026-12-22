@@ -2,6 +2,7 @@
 //! registration channel in `loom-ext`.
 
 use loom_core::error::{ErrorKind, LoomError};
+use loom_ext::abi::ExtensionContributionSet;
 use loom_ext::{
     ExtensionApi, ExtensionSnapshot, ExtensionValue, RegistrationHandle, SUBAGENT_REGISTER,
 };
@@ -66,5 +67,16 @@ pub fn subagent_definitions(snapshot: &ExtensionSnapshot) -> Vec<SubagentDefinit
         .extension_values_of_kind(SUBAGENT_DEFINITION_KIND)
         .iter()
         .filter_map(|entry| decode_subagent_definition(&entry.value).ok())
+        .collect()
+}
+
+/// Decodes active subagent definitions from an ABI [`ExtensionContributionSet`]
+/// in registration order. Entries that fail decoding or validation are ignored.
+pub fn subagent_definitions_from_contributions(
+    contributions: &ExtensionContributionSet,
+) -> Vec<SubagentDefinition> {
+    contributions
+        .subagents()
+        .filter_map(|value| decode_subagent_definition(value).ok())
         .collect()
 }

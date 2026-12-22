@@ -15,6 +15,7 @@ use loom_core::CancellationToken;
 use loom_ext::abi::{AbiExecutionScope, JobService, ServiceCall, ServiceError, ServiceHandler};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 
 /// Default neutral log namespace for extension jobs.
 pub const DEFAULT_JOB_LOG_NAMESPACE: &str = "ext:jobs";
@@ -77,6 +78,7 @@ pub struct ScopedJobService {
     executor: RwLock<Option<Arc<dyn JobExecutor>>>,
     completion_sink: Arc<RwLock<Option<JobCompletionSink>>>,
     generation_check: Arc<RwLock<Option<ActiveGenerationCheck>>>,
+    idle_notify: Arc<RwLock<Option<Arc<Notify>>>>,
 }
 
 impl ScopedJobService {
@@ -88,6 +90,7 @@ impl ScopedJobService {
             executor: RwLock::new(None),
             completion_sink: Arc::new(RwLock::new(None)),
             generation_check: Arc::new(RwLock::new(None)),
+            idle_notify: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -118,16 +121,33 @@ impl ScopedJobService {
             .expect("job generation check lock poisoned") = Some(check);
     }
 
+    /// Registers a notifier woken whenever any job leaves the active state.
+    pub fn set_idle_notify(&self, notify: Arc<Notify>) {
+        *self
+            .idle_notify
+            .write()
+            .expect("job idle notify lock poisoned") = Some(notify);
+    }
+
+    fn notify_idle(&self) {
+        notify_idle_waiters(&self.idle_notify);
+    }
+
     /// Cancels all active jobs belonging to `generation`.
     pub async fn cancel_generation(&self, generation: u64) -> usize {
         let mut cancelled = 0usize;
-        let mut entries = self.entries.write().expect("job entries lock poisoned");
-        for entry in entries.values_mut() {
-            if entry.record.generation == generation && entry.record.status.is_active() {
-                entry.cancel.cancel();
-                entry.record.status = JobStatus::Cancelled;
-                cancelled += 1;
+        {
+            let mut entries = self.entries.write().expect("job entries lock poisoned");
+            for entry in entries.values_mut() {
+                if entry.record.generation == generation && entry.record.status.is_active() {
+                    entry.cancel.cancel();
+                    entry.record.status = JobStatus::Cancelled;
+                    cancelled += 1;
+                }
             }
+        }
+        if cancelled > 0 {
+            self.notify_idle();
         }
         cancelled
     }
@@ -135,13 +155,18 @@ impl ScopedJobService {
     /// Cancels all active jobs belonging to `session_id`.
     pub async fn cancel_session(&self, session_id: &str) -> usize {
         let mut cancelled = 0usize;
-        let mut entries = self.entries.write().expect("job entries lock poisoned");
-        for ((entry_session, _), entry) in entries.iter_mut() {
-            if entry_session == session_id && entry.record.status.is_active() {
-                entry.cancel.cancel();
-                entry.record.status = JobStatus::Cancelled;
-                cancelled += 1;
+        {
+            let mut entries = self.entries.write().expect("job entries lock poisoned");
+            for ((entry_session, _), entry) in entries.iter_mut() {
+                if entry_session == session_id && entry.record.status.is_active() {
+                    entry.cancel.cancel();
+                    entry.record.status = JobStatus::Cancelled;
+                    cancelled += 1;
+                }
             }
+        }
+        if cancelled > 0 {
+            self.notify_idle();
         }
         cancelled
     }
@@ -177,8 +202,10 @@ impl ScopedJobService {
             outcome,
         );
         let Some(record) = record else {
+            self.notify_idle();
             return Ok(false);
         };
+        self.notify_idle();
         let sink = self
             .completion_sink
             .read()
@@ -203,6 +230,17 @@ impl ScopedJobService {
 impl Default for ScopedJobService {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn notify_idle_waiters(idle_notify: &RwLock<Option<Arc<Notify>>>) {
+    if let Some(notify) = idle_notify
+        .read()
+        .expect("job idle notify lock poisoned")
+        .as_ref()
+        .cloned()
+    {
+        notify.notify_waiters();
     }
 }
 
@@ -316,17 +354,20 @@ impl JobService for ScopedJobService {
             let entries = self.entries.clone();
             let generation_check = self.generation_check.clone();
             let completion_sink = self.completion_sink.clone();
+            let idle_notify = self.idle_notify.clone();
             let session_id = scope.session_id.clone();
             let spawned_job_id = job_id.clone();
             tokio::spawn(async move {
                 let outcome = executor.run(record, cancel).await;
-                if let Some(completed) = finalize_job(
+                let completed = finalize_job(
                     &entries,
                     &generation_check,
                     &session_id,
                     &spawned_job_id,
                     outcome,
-                ) {
+                );
+                notify_idle_waiters(&idle_notify);
+                if let Some(completed) = completed {
                     let sink = completion_sink
                         .read()
                         .expect("job completion sink lock poisoned")
@@ -348,22 +389,29 @@ impl JobService for ScopedJobService {
         job_id: &str,
     ) -> Result<(), ServiceError> {
         let key = (scope.session_id.clone(), job_id.to_string());
-        let mut entries = self.entries.write().expect("job entries lock poisoned");
-        let Some(entry) = entries.get_mut(&key) else {
-            return Err(ServiceError::NotFound(format!(
-                "job `{job_id}` not found in session `{}`",
-                scope.session_id
-            )));
-        };
-        if entry.record.extension_id != extension_id {
-            return Err(ServiceError::OwnershipViolation(format!(
-                "extension `{extension_id}` cannot cancel job `{job_id}` owned by `{}`",
-                entry.record.extension_id
-            )));
+        let mut transitioned = false;
+        {
+            let mut entries = self.entries.write().expect("job entries lock poisoned");
+            let Some(entry) = entries.get_mut(&key) else {
+                return Err(ServiceError::NotFound(format!(
+                    "job `{job_id}` not found in session `{}`",
+                    scope.session_id
+                )));
+            };
+            if entry.record.extension_id != extension_id {
+                return Err(ServiceError::OwnershipViolation(format!(
+                    "extension `{extension_id}` cannot cancel job `{job_id}` owned by `{}`",
+                    entry.record.extension_id
+                )));
+            }
+            entry.cancel.cancel();
+            if entry.record.status.is_active() {
+                entry.record.status = JobStatus::Cancelled;
+                transitioned = true;
+            }
         }
-        entry.cancel.cancel();
-        if entry.record.status.is_active() {
-            entry.record.status = JobStatus::Cancelled;
+        if transitioned {
+            self.notify_idle();
         }
         Ok(())
     }

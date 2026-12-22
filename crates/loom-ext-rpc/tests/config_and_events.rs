@@ -323,6 +323,7 @@ async fn lifecycle_and_bus_events_are_dispatched_with_topic_filtering() {
         .dispatch_lifecycle(
             LifecycleEvent::SessionStart {
                 reason: SessionStartReason::Initial,
+                session_id: Some(scope.session_id.clone()),
             },
             scope.clone(),
         )

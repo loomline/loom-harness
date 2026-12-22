@@ -29,7 +29,7 @@ use crate::protocol::{CommandCallResult, ToolCallResult, ToolDescriptor};
 /// `loom_core::Tool` implementation forwarding calls over async JSON-RPC.
 pub(crate) struct RpcAbiTool {
     transport: RpcAsyncTransport,
-    default_scope: AbiExecutionScope,
+    bound_scope: Option<AbiExecutionScope>,
     name: String,
     description: String,
     parameters: Value,
@@ -49,7 +49,7 @@ impl RpcAbiTool {
     pub(crate) fn from_descriptor(
         descriptor: ToolDescriptor,
         transport: RpcAsyncTransport,
-        default_scope: AbiExecutionScope,
+        bound_scope: Option<AbiExecutionScope>,
     ) -> Result<Self, String> {
         descriptor.validate()?;
         let timeout = descriptor.timeout_ms.map(Duration::from_millis);
@@ -60,7 +60,7 @@ impl RpcAbiTool {
         let annotations = descriptor.effective_annotations();
         Ok(Self {
             transport,
-            default_scope,
+            bound_scope,
             name: descriptor.name,
             description: descriptor.description,
             parameters: descriptor.parameters,
@@ -75,6 +75,26 @@ impl RpcAbiTool {
             annotations,
             next_call_id: AtomicU64::new(1),
         })
+    }
+
+    pub(crate) fn with_scope(&self, scope: AbiExecutionScope) -> Self {
+        Self {
+            transport: self.transport.clone(),
+            bound_scope: Some(scope),
+            name: self.name.clone(),
+            description: self.description.clone(),
+            parameters: self.parameters.clone(),
+            execution_mode: self.execution_mode,
+            timeout: self.timeout,
+            read_only: self.read_only,
+            concurrency_safe: self.concurrency_safe,
+            scope: self.scope,
+            exposure: self.exposure,
+            namespace: self.namespace.clone(),
+            default_active: self.default_active,
+            annotations: self.annotations.clone(),
+            next_call_id: AtomicU64::new(1),
+        }
     }
 
     fn call_id(&self, provided: &str) -> String {
@@ -142,7 +162,10 @@ impl Tool for RpcAbiTool {
 
     async fn execute(&self, args: Value, ctx: ToolContext) -> ToolResult {
         let call_id = self.call_id(&ctx.call_id);
-        let scope = self.default_scope.clone();
+        let scope = self
+            .bound_scope
+            .clone()
+            .unwrap_or_else(|| self.transport.current_scope());
         let _scope_guard = self.transport.enter_call_scope(&call_id, &scope);
         let progress_guard = ctx.updates.as_ref().map(|sender| {
             self.transport
@@ -301,19 +324,27 @@ impl AbiCommand for RpcAbiCommand {
 pub(crate) struct RpcAbiHook {
     transport: RpcAsyncTransport,
     supported_hooks: BTreeSet<String>,
-    default_scope: AbiExecutionScope,
+    bound_scope: Option<AbiExecutionScope>,
 }
 
 impl RpcAbiHook {
     pub(crate) fn new(
         transport: RpcAsyncTransport,
         supported_hooks: BTreeSet<String>,
-        default_scope: AbiExecutionScope,
+        bound_scope: Option<AbiExecutionScope>,
     ) -> Self {
         Self {
             transport,
             supported_hooks,
-            default_scope,
+            bound_scope,
+        }
+    }
+
+    pub(crate) fn with_scope(&self, scope: AbiExecutionScope) -> Self {
+        Self {
+            transport: self.transport.clone(),
+            supported_hooks: self.supported_hooks.clone(),
+            bound_scope: Some(scope),
         }
     }
 
@@ -327,7 +358,10 @@ impl RpcAbiHook {
         payload: Value,
         cancel: Option<&loom_core::CancellationToken>,
     ) -> Result<Value, LoomError> {
-        let scope = self.default_scope.clone();
+        let scope = self
+            .bound_scope
+            .clone()
+            .unwrap_or_else(|| self.transport.current_scope());
         self.transport.set_active_scope(scope.clone());
         let params = HookCallParams {
             hook: hook.to_string(),
@@ -655,19 +689,27 @@ impl Hook for RpcAbiHook {
 pub(crate) struct RpcAbiMiddleware {
     id: String,
     transport: RpcAsyncTransport,
-    default_scope: AbiExecutionScope,
+    bound_scope: Option<AbiExecutionScope>,
 }
 
 impl RpcAbiMiddleware {
     pub(crate) fn new(
         id: String,
         transport: RpcAsyncTransport,
-        default_scope: AbiExecutionScope,
+        bound_scope: Option<AbiExecutionScope>,
     ) -> Self {
         Self {
             id,
             transport,
-            default_scope,
+            bound_scope,
+        }
+    }
+
+    pub(crate) fn with_scope(&self, scope: AbiExecutionScope) -> Self {
+        Self {
+            id: self.id.clone(),
+            transport: self.transport.clone(),
+            bound_scope: Some(scope),
         }
     }
 }
@@ -675,7 +717,10 @@ impl RpcAbiMiddleware {
 #[async_trait]
 impl Middleware for RpcAbiMiddleware {
     async fn model_call(&self, mut request: ModelRequest, next: ModelCallNext) -> ModelStream {
-        let scope = self.default_scope.clone();
+        let scope = self
+            .bound_scope
+            .clone()
+            .unwrap_or_else(|| self.transport.current_scope());
         self.transport.set_active_scope(scope.clone());
         let params = MiddlewareModelCallParams {
             middleware_id: self.id.clone(),

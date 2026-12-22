@@ -589,6 +589,7 @@ loom.register_command{
         .dispatch_lifecycle(
             LifecycleEvent::SessionStart {
                 reason: SessionStartReason::Initial,
+                session_id: Some(scope.session_id.clone()),
             },
             scope.clone(),
         )
@@ -613,7 +614,14 @@ loom.register_command{
         .await
         .unwrap();
     generation
-        .dispatch_lifecycle(LifecycleEvent::AgentSettled, scope.clone())
+        .dispatch_lifecycle(
+            LifecycleEvent::AgentSettled {
+                branch: None,
+                reason: None,
+                error: None,
+            },
+            scope.clone(),
+        )
         .await
         .unwrap();
     generation
@@ -627,7 +635,12 @@ loom.register_command{
         .await
         .unwrap();
     generation
-        .dispatch_lifecycle(LifecycleEvent::SessionShutdown, scope.clone())
+        .dispatch_lifecycle(
+            LifecycleEvent::SessionShutdown {
+                reason: loom_ext::abi::SessionShutdownReason::Shutdown,
+            },
+            scope.clone(),
+        )
         .await
         .unwrap();
 

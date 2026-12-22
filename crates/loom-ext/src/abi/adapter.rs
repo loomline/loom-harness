@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use loom_core::LoomError;
+use loom_core::{AgentEndReason, LoomError, Message};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -18,7 +18,7 @@ use crate::abi::contribution::ExtensionContributionSet;
 use crate::abi::manifest::AbiManifest;
 use crate::abi::origin::ExtensionOrigin;
 use crate::abi::scope::AbiExecutionScope;
-use crate::abi::service::HostServiceRouter;
+use crate::abi::service::{HostServiceRouter, InputOutcome};
 
 /// Input descriptor handed to a [`RuntimeAdapter`] to preview or load one extension.
 #[derive(Debug, Clone, PartialEq)]
@@ -85,15 +85,108 @@ pub enum SessionStartReason {
     Resume,
 }
 
+/// Reason a session shutdown lifecycle event is being dispatched.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionShutdownReason {
+    #[default]
+    Shutdown,
+    Reload,
+    Error,
+}
+
 /// Lifecycle notification dispatched to an active [`AdapterGeneration`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum LifecycleEvent {
-    SessionStart { reason: SessionStartReason },
-    SessionShutdown,
-    SessionForked { new_session_id: String },
-    SessionTreeNavigated { leaf_id: String },
-    AgentSettled,
+    SessionStart {
+        reason: SessionStartReason,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+    },
+    SessionShutdown {
+        #[serde(default)]
+        reason: SessionShutdownReason,
+    },
+    SessionForked {
+        new_session_id: String,
+    },
+    SessionTreeNavigated {
+        leaf_id: String,
+    },
+    AgentStart,
+    AgentEnd {
+        reason: AgentEndReason,
+    },
+    TurnStart {
+        turn: usize,
+    },
+    TurnEnd {
+        turn: usize,
+    },
+    ModelCallStart {
+        model: String,
+    },
+    ModelCallEnd {
+        message: Message,
+    },
+    ToolCallStart {
+        tool_call_id: String,
+        tool_name: String,
+        arguments: Value,
+    },
+    ToolCallEnd {
+        tool_call_id: String,
+        tool_name: String,
+        is_error: bool,
+    },
+    SystemPromptAssembled {
+        prompt: String,
+    },
+    AgentSettled {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<AgentEndReason>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<LoomError>,
+    },
+    ExtensionInputResult {
+        request_id: String,
+        outcome: InputOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<Value>,
+    },
+    ModelComplete {
+        job_id: String,
+        purpose: String,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<Message>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<LoomError>,
+    },
+    Custom {
+        name: String,
+        payload: Value,
+    },
+}
+
+/// Pure metadata describing a loaded or failed extension for `extension/list`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExtensionRuntimeInfo {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub origin: ExtensionOrigin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<ExtensionLoadError>,
 }
 
 /// Inter-extension bus envelope routed to an active [`AdapterGeneration`].
@@ -114,6 +207,16 @@ pub trait AdapterGeneration: Send + Sync {
     fn contributions(&self) -> &ExtensionContributionSet;
 
     fn load_errors(&self) -> &[ExtensionLoadError];
+
+    fn set_active_scope(&self, _scope: AbiExecutionScope) {}
+
+    fn scoped_contributions(&self, _scope: AbiExecutionScope) -> ExtensionContributionSet {
+        self.contributions().clone()
+    }
+
+    fn take_runtime_errors(&self) -> Vec<ExtensionLoadError> {
+        Vec::new()
+    }
 
     async fn dispatch_lifecycle(
         &self,

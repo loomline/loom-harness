@@ -334,6 +334,10 @@ impl RpcAsyncTransport {
             .active_scope = Some(scope);
     }
 
+    pub(crate) fn current_scope(&self) -> AbiExecutionScope {
+        self.inner.resolve_service_scope(None)
+    }
+
     pub(crate) fn enter_call_scope(&self, call_id: &str, scope: &AbiExecutionScope) -> ScopeGuard {
         let mut scopes = self.inner.lock_scopes();
         scopes.active_scope = Some(scope.clone());

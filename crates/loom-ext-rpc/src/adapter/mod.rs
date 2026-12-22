@@ -65,8 +65,13 @@ impl HostServiceRouter for PreviewDenyRouter {
 
 struct LoadedRpcExtension {
     extension_id: String,
+    origin: loom_ext::abi::ExtensionOrigin,
     transport: RpcAsyncTransport,
     bus_topics: BTreeSet<String>,
+    tools: Vec<Arc<RpcAbiTool>>,
+    hook: Option<Arc<RpcAbiHook>>,
+    middlewares: Vec<(String, Arc<RpcAbiMiddleware>)>,
+    base_contribution: ExtensionContribution,
 }
 
 /// Active generation owned by [`RpcRuntimeAdapter`].
@@ -89,6 +94,48 @@ impl AdapterGeneration for RpcAdapterGeneration {
 
     fn load_errors(&self) -> &[ExtensionLoadError] {
         &self.load_errors
+    }
+
+    fn set_active_scope(&self, scope: AbiExecutionScope) {
+        for ext in &self.extensions {
+            ext.transport.set_active_scope(scope.clone());
+        }
+    }
+
+    fn scoped_contributions(&self, scope: AbiExecutionScope) -> ExtensionContributionSet {
+        let mut set = ExtensionContributionSet::new();
+        for ext in &self.extensions {
+            let mut contribution =
+                ExtensionContribution::new(ext.extension_id.clone(), ext.origin.clone());
+            for tool in &ext.tools {
+                contribution.tools.push(ToolContribution::new(
+                    ext.origin.clone(),
+                    Arc::new(tool.with_scope(scope.clone())),
+                ));
+            }
+            if let Some(hook) = &ext.hook {
+                contribution
+                    .hooks
+                    .push(Arc::new(hook.with_scope(scope.clone())));
+            }
+            for (id, mw) in &ext.middlewares {
+                contribution.middlewares.push(NamedMiddleware::new(
+                    id.clone(),
+                    Arc::new(mw.with_scope(scope.clone())),
+                ));
+            }
+            contribution.commands = ext.base_contribution.commands.clone();
+            contribution.providers = ext.base_contribution.providers.clone();
+            contribution.resources = ext.base_contribution.resources.clone();
+            contribution.subagents = ext.base_contribution.subagents.clone();
+            contribution.rpc_methods = ext.base_contribution.rpc_methods.clone();
+            contribution.session_mutations = ext.base_contribution.session_mutations.clone();
+            contribution.resource_discovery_hooks =
+                ext.base_contribution.resource_discovery_hooks.clone();
+            contribution.custom_slots = ext.base_contribution.custom_slots.clone();
+            set.push(contribution);
+        }
+        set
     }
 
     async fn dispatch_lifecycle(
@@ -236,7 +283,7 @@ impl RpcRuntimeAdapter {
         host_capabilities: &BTreeSet<String>,
         router: Arc<dyn HostServiceRouter>,
         preview: bool,
-    ) -> Result<(RpcAsyncTransport, ExtensionContribution, BTreeSet<String>), LoomError> {
+    ) -> Result<LoadedRpcExtension, LoomError> {
         let (launch, granted) = validate_and_negotiate(spec, host_capabilities)?;
         let scope = self.effective_scope(spec);
         let workspace = self.workspace_string(spec, &launch);
@@ -288,14 +335,14 @@ impl RpcRuntimeAdapter {
                     .with_phase(ErrorPhase::Protocol)
                 })?;
             parsed.validate(&spec.id, &granted)?;
-            let (contribution, bus_topics) = build_contribution(spec, &transport, &scope, parsed)?;
-            contribution.validate()?;
-            Ok::<_, LoomError>((contribution, bus_topics))
+            let loaded = build_contribution(spec, &transport, parsed)?;
+            loaded.base_contribution.validate()?;
+            Ok::<_, LoomError>(loaded)
         }
         .await;
 
         match init_result {
-            Ok((contribution, bus_topics)) => Ok((transport, contribution, bus_topics)),
+            Ok(loaded) => Ok(loaded),
             Err(error) => {
                 let _ = transport.shutdown(launch.limits.shutdown_grace()).await;
                 Err(error)
@@ -307,43 +354,45 @@ impl RpcRuntimeAdapter {
 fn build_contribution(
     spec: &ExtensionLoadSpec,
     transport: &RpcAsyncTransport,
-    default_scope: &AbiExecutionScope,
     init: AbiInitializeResult,
-) -> Result<(ExtensionContribution, BTreeSet<String>), LoomError> {
+) -> Result<LoadedRpcExtension, LoomError> {
     let mut contribution = ExtensionContribution::new(spec.id.clone(), spec.origin.clone());
+    let mut tools = Vec::new();
     for descriptor in init.tools {
-        let tool =
-            RpcAbiTool::from_descriptor(descriptor, transport.clone(), default_scope.clone())
-                .map_err(|msg| {
-                    LoomError::new(
-                        ErrorKind::Upstream,
-                        format!("RPC extension `{}` invalid tool descriptor: {msg}", spec.id),
-                    )
-                    .with_phase(ErrorPhase::Protocol)
-                })?;
+        let tool = Arc::new(
+            RpcAbiTool::from_descriptor(descriptor, transport.clone(), None).map_err(|msg| {
+                LoomError::new(
+                    ErrorKind::Upstream,
+                    format!("RPC extension `{}` invalid tool descriptor: {msg}", spec.id),
+                )
+                .with_phase(ErrorPhase::Protocol)
+            })?,
+        );
         contribution
             .tools
-            .push(ToolContribution::new(spec.origin.clone(), Arc::new(tool)));
+            .push(ToolContribution::new(spec.origin.clone(), tool.clone()));
+        tools.push(tool);
     }
     for descriptor in init.commands {
         let command = RpcAbiCommand::new(transport.clone(), descriptor.to_rich_spec());
         contribution.commands.push(Arc::new(command));
     }
-    if !init.hooks.is_empty() {
+    let hook = if !init.hooks.is_empty() {
         let supported: BTreeSet<String> = init.hooks.into_iter().collect();
-        contribution.hooks.push(Arc::new(RpcAbiHook::new(
-            transport.clone(),
-            supported,
-            default_scope.clone(),
-        )));
-    }
+        let hook = Arc::new(RpcAbiHook::new(transport.clone(), supported, None));
+        contribution.hooks.push(hook.clone());
+        Some(hook)
+    } else {
+        None
+    };
+    let mut middlewares = Vec::new();
     for descriptor in init.middlewares {
         let id = descriptor.id().to_string();
-        let middleware =
-            RpcAbiMiddleware::new(id.clone(), transport.clone(), default_scope.clone());
+        let middleware = Arc::new(RpcAbiMiddleware::new(id.clone(), transport.clone(), None));
         contribution
             .middlewares
-            .push(NamedMiddleware::new(id, Arc::new(middleware)));
+            .push(NamedMiddleware::new(id.clone(), middleware.clone()));
+        middlewares.push((id, middleware));
     }
     for rpc_method in init.rpc_methods {
         let handler = RpcAbiServiceHandler::new(
@@ -365,7 +414,16 @@ fn build_contribution(
         }
     }
     let bus_topics: BTreeSet<String> = init.bus_topics.into_iter().collect();
-    Ok((contribution, bus_topics))
+    Ok(LoadedRpcExtension {
+        extension_id: spec.id.clone(),
+        origin: spec.origin.clone(),
+        transport: transport.clone(),
+        bus_topics,
+        tools,
+        hook,
+        middlewares,
+        base_contribution: contribution,
+    })
 }
 
 #[async_trait]
@@ -386,12 +444,12 @@ impl RuntimeAdapter for RpcRuntimeAdapter {
                 .initialize_one(0, spec, host_capabilities, Arc::clone(&deny_router), true)
                 .await
             {
-                Ok((transport, contribution, _bus_topics)) => {
+                Ok(loaded) => {
                     let grace = RpcLaunchSpec::from_load_spec(spec)
                         .map(|launch| launch.limits.shutdown_grace())
                         .unwrap_or(crate::process::DEFAULT_SHUTDOWN_GRACE);
-                    let _ = transport.shutdown(grace).await;
-                    preview.contributions.push(contribution);
+                    let _ = loaded.transport.shutdown(grace).await;
+                    preview.contributions.push(loaded.base_contribution);
                 }
                 Err(error) => {
                     preview.load_errors.push(ExtensionLoadError::new(
@@ -426,13 +484,9 @@ impl RuntimeAdapter for RpcRuntimeAdapter {
                 )
                 .await
             {
-                Ok((transport, contribution, bus_topics)) => {
-                    contributions.push(contribution);
-                    extensions.push(LoadedRpcExtension {
-                        extension_id: spec.id.clone(),
-                        transport,
-                        bus_topics,
-                    });
+                Ok(loaded) => {
+                    contributions.push(loaded.base_contribution.clone());
+                    extensions.push(loaded);
                 }
                 Err(error) => {
                     load_errors.push(ExtensionLoadError::new(

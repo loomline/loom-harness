@@ -51,6 +51,13 @@ pub enum AgentKind {
     Custom(String),
 }
 
+/// Counts of background extension work active or queued for a scope.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundWorkSummary {
+    pub active: usize,
+    pub queued: usize,
+}
+
 /// Runtime identity and isolation boundary carried into every extension call.
 ///
 /// Generic identity fields live here; application-specific state belongs in
@@ -63,7 +70,15 @@ pub struct AbiExecutionScope {
     #[serde(default)]
     pub agent_kind: AgentKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<String>,
+    #[serde(default)]
+    pub background_work: BackgroundWorkSummary,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub host_metadata: BTreeMap<String, Value>,
 }
@@ -75,7 +90,11 @@ impl AbiExecutionScope {
             session_id: session_id.into(),
             parent_session_id: None,
             agent_kind: AgentKind::Root,
+            agent_id: None,
             workspace: None,
+            model: None,
+            trigger: None,
+            background_work: BackgroundWorkSummary::default(),
             host_metadata: BTreeMap::new(),
         }
     }
@@ -90,7 +109,11 @@ impl AbiExecutionScope {
             session_id: child_session_id.into(),
             parent_session_id: Some(parent.session_id.clone()),
             agent_kind: AgentKind::Subagent,
+            agent_id: None,
             workspace: parent.workspace.clone(),
+            model: None,
+            trigger: None,
+            background_work: BackgroundWorkSummary::default(),
             host_metadata: BTreeMap::new(),
         }
     }
@@ -102,6 +125,26 @@ impl AbiExecutionScope {
 
     pub fn with_agent_kind(mut self, agent_kind: AgentKind) -> Self {
         self.agent_kind = agent_kind;
+        self
+    }
+
+    pub fn with_agent_id(mut self, agent_id: impl Into<String>) -> Self {
+        self.agent_id = Some(agent_id.into());
+        self
+    }
+
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self
+    }
+
+    pub fn with_trigger(mut self, trigger: impl Into<String>) -> Self {
+        self.trigger = Some(trigger.into());
+        self
+    }
+
+    pub fn with_background_work(mut self, background_work: BackgroundWorkSummary) -> Self {
+        self.background_work = background_work;
         self
     }
 
