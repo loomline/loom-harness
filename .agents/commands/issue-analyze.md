@@ -13,6 +13,7 @@ For each issue:
 3. Read the related files in full; do not rely on search snippets.
 4. For a bug: state the actual root cause with a short trace and propose a concrete fix.
 5. For a feature request: propose the smallest implementation approach and list the affected files.
-6. Name the regression test and the assertion that proves the fix or behavior.
+6. Placement gate: name the owning layer (`loom-core`, capability crate / extension ABI, generic host/protocol, or `loom-coding-agent` / external secondary host); if proposing harness changes, justify why it cannot be a plugin or host wiring and state how a secondary host enables, replaces, or disables it.
+7. Name the regression test (including harness-level or secondary-host coverage when touching harness crates) and the assertion that proves the fix or behavior.
 
 Do not edit code, implement, comment on the issue, or change labels unless the user explicitly asks. Output the analysis and proposal only.

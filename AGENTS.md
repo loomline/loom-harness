@@ -7,6 +7,19 @@ extensions, packages, artifacts, compaction, structured output, subagents,
 providers, session storage, MCP, protocol, and the app-server host; the
 reference CLI is `loom-coding-agent`.
 
+## Architectural North Star
+
+This repository is a microkernel + plugin agent harness for many future applications; `loom-coding-agent` is only one reference host, never the product center.
+
+- Default to plugin or host wiring: implement new features as extensions (`loom-ext` / `loom-ext-host` / packages / Lua / RPC), injectable host services, or reference-app wiring before changing harness crates; touch `loom-core` only when a minimal loop invariant or provider-agnostic contract genuinely cannot be expressed outside it.
+- Placement gate before coding: for every non-trivial feature or fix, decide and state which layer owns it—(1) `loom-core` microkernel contract, (2) optional capability crate or extension ABI, (3) generic host/protocol (`loom-runtime`, `loom-protocol`, `loom-app-server`, `loom-embed`), or (4) reference app (`loom-coding-agent`) / external secondary host—and justify why a lower layer is required.
+- Keep the microkernel and harness domain-agnostic: never add coding-agent concepts (coding workflows, git/bash assumptions, plan-mode internals, CLI flags, `.loom` default paths, coding prompts, or hardcoded tool names) to `loom-core`, `loom-ext`, `loom-ext-host`, `loom-runtime`, `loom-protocol`, `loom-app-server`, `loom-embed`, or `loom-tui`.
+- Every harness capability must be composable: a secondary host outside this repo must be able to enable, replace, configure, or completely disable it through public traits, descriptors, registries, or extension points without forking or patching harness crates.
+- Prefer extension mechanisms over special cases: if a host needs custom tools, commands, hooks, middleware, UI descriptors, RPC methods, permission modes, or metadata, add or reuse a generic extension/descriptor seam rather than adding a built-in special case.
+- Fix at the owning layer: when a bug hits `loom-coding-agent` because of a broken harness invariant, fix it in the owning harness crate with a harness-level test instead of patching around it in `loom-coding-agent`.
+- Prove secondary-host usability: any new harness contract or extension seam must ship tests that exercise it without `loom-coding-agent` (in the owning crate, `loom-embed`, or `loom-secondary-host`), including disable/replace behavior when applicable.
+- Reject convenience coupling: if a shortcut simplifies `loom-coding-agent` by weakening plugin boundaries, adding implicit defaults, or leaking app assumptions into harness crates, stop and choose the decoupled design (or ask the user if trade-offs exist).
+
 ## Conversational Style
 
 - Keep answers short and concise.
@@ -47,7 +60,7 @@ Do not destroy work outside your own changes.
 
 - When reviewers (subagents or other sessions) report while others are still reviewing, do not summarize or relay their findings piecemeal. Wait until every report is in, then give one report that covers all of them.
 - Before reporting a change as done, re-read the final diff (or every changed file) top to bottom as a stranger would. Passing tests and checks are necessary, not sufficient.
-- Review new features and fixes against harness positioning: name the layer owning each new contract or invariant, say how a secondary host can enable, replace, or disable it, and confirm app-only fixes do not leak application assumptions into harness crates.
+- Before finishing any feature or fix, verify and state: (1) owning layer and why it is not a plugin/host concern, (2) how an external secondary host enables, replaces, or disables it without `loom-coding-agent`, and (3) confirmation that no coding-agent or single-app assumptions leaked into harness crates.
 - Do not run `gh pr checkout`, `git switch`, or otherwise move the worktree to a PR branch unless the user explicitly asks. Use `gh pr view`, `gh pr diff`, `gh api`, and `git show <ref>:<path>` to read a PR without changing branches.
 - Prompt templates for issue analysis, PR review, and wrap-up live in `.agents/commands/` (`/issue-analyze`, `/pr-review`, `/wrap-up`).
 
@@ -187,7 +200,7 @@ contract set, configuration surface, and pitfalls are in
 [docs/architecture.md](docs/architecture.md); design rationale is in the
 `.agents/notes/` design records (see Agent Notes below).
 
-- Harness positioning (features and fixes): reusable capability contracts and invariants live in harness crates, app-specific wiring/config/tools/UI live in `loom-coding-agent`, and every new capability or fix is reachable, replaceable, or fixable through public contracts/extensions for secondary hosts without patching harness crates; fix defects at the layer owning the invariant rather than adding a coding-agent workaround ([docs/architecture.md](docs/architecture.md)).
+- Harness positioning (features and fixes): follow `## Architectural North Star` above—keep reusable contracts in harness crates, keep app wiring in `loom-coding-agent`, expose public/extension seams for secondary hosts, and fix defects at the owning layer ([docs/architecture.md](docs/architecture.md)).
 - `loom-core` stays pure and minimal: no filesystem, network, storage, or UI. It owns the loop and contracts; every capability crate depends on it, never the reverse.
 - The loop hard-codes no storage, filesystem, or UI: it runs on an injected streaming `ModelProvider`, toolkit, hooks, middleware, permission policy/broker, and steering.
 - Context assembly is a two-stage request pipeline: `Hook::on_system_prompt` then system-prompt middleware (fallible `Result`, fail-closed) build `SystemPrompt`; `Hook::transform_context` mutates the working transcript; `convert_to_llm` and `before_provider_request` (fail-closed) run on a request-only copy. `PromptSnapshot` entries are change-driven; the system prompt is never stored as `Role::System` transcript messages in v2.

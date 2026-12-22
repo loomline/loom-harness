@@ -10,7 +10,7 @@ For each PR:
 
 1. Read the PR page in full: description, comments, commits, and linked issues.
 2. Read the diff and every related file it depends on in full; include code paths that are not in the diff when they are needed to judge behavior.
-3. Check the change against `AGENTS.md` architecture red lines, conventions, and testing policy.
+3. Check the change against `AGENTS.md` Architectural North Star (microkernel minimalism, plugin-first extensibility, owning layer, secondary-host enable/replace/disable, no coding-agent or single-app assumptions in harness crates), architecture red lines, conventions, and testing policy.
 4. Report with these sections:
    - What it does: one short paragraph on the change and its intent.
    - Good: solid choices or improvements.
