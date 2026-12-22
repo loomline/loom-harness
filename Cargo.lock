@@ -1568,17 +1568,11 @@ name = "loom-ext"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "futures",
  "jsonschema",
  "loom-core",
- "loom-layout",
- "loom-resources",
- "loom-session",
- "loom-testing",
  "loom-ui-contract",
  "serde",
  "serde_json",
- "tempfile",
  "tokio",
  "toml",
  "tracing",

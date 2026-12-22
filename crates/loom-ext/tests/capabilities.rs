@@ -1,13 +1,21 @@
 use loom_core::ErrorKind;
 use loom_ext::{
-    CACHE_READ, CACHE_WRITE, COMMAND_REGISTER, CapabilityGrant, CapabilitySet, EVENT_PUBLISH,
-    EVENT_SUBSCRIBE, HOOK_REGISTER, HostCapabilities, MIDDLEWARE_REGISTER, PROVIDER_REGISTER,
-    RESOURCE_REGISTER, SESSION_CONTROL, SESSION_WRITE, SKILL_REGISTER, STANDARD_CAPABILITIES,
-    SUBAGENT_REGISTER, TEMPLATE_REGISTER, TOOL_REGISTER, UI_REQUEST, validate_capability_token,
+    AbiManifest, CACHE_READ, CACHE_WRITE, COMMAND_REGISTER, CapabilityGrant, CapabilitySet,
+    EVENT_PUBLISH, EVENT_SUBSCRIBE, HOOK_REGISTER, HostCapabilities, MIDDLEWARE_REGISTER,
+    PROVIDER_REGISTER, RESOURCE_REGISTER, SESSION_CONTROL, SESSION_WRITE, SKILL_REGISTER,
+    STANDARD_CAPABILITIES, SUBAGENT_REGISTER, TEMPLATE_REGISTER, TOOL_REGISTER, UI_REQUEST,
+    validate_capability_token,
 };
 
-mod support;
-use support::{manifest, manifest_with_requires};
+fn manifest_with_requires(name: &str, requires: &[&str]) -> AbiManifest {
+    let mut manifest = AbiManifest::minimal(name, "1.0.0");
+    manifest.requires = requires.iter().map(|token| (*token).to_string()).collect();
+    manifest
+}
+
+fn manifest(name: &str) -> AbiManifest {
+    manifest_with_requires(name, STANDARD_CAPABILITIES)
+}
 
 #[test]
 fn capability_tokens_validate_category_and_value() {
@@ -140,7 +148,7 @@ fn malformed_capability_builder_values_are_never_supported() {
 fn grant_contains_only_declared_tokens() {
     let host = HostCapabilities::new();
     let manifest = manifest_with_requires("ext", &[SESSION_WRITE]);
-    let grant = CapabilityGrant::from_manifest(&manifest, &host).unwrap();
+    let grant = CapabilityGrant::from_abi_manifest(&manifest, &host).unwrap();
     assert!(grant.contains(SESSION_WRITE));
     grant.require(SESSION_WRITE).unwrap();
     // The host supports tool:register, but the extension did not request it.
@@ -154,7 +162,7 @@ fn grant_contains_only_declared_tokens() {
 fn grant_fails_closed_on_missing_host_requirement() {
     let host = HostCapabilities::new().with_features(["known"]);
     let manifest = manifest_with_requires("ext", &[SESSION_WRITE, "feature:missing"]);
-    let error = CapabilityGrant::from_manifest(&manifest, &host).unwrap_err();
+    let error = CapabilityGrant::from_abi_manifest(&manifest, &host).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Config);
     assert!(
         error
@@ -170,7 +178,7 @@ fn grant_fails_closed_on_missing_host_requirement() {
 fn grant_from_manifest_with_full_standard_requirements_succeeds() {
     let host = HostCapabilities::new();
     let manifest = manifest("ext");
-    let grant = CapabilityGrant::from_manifest(&manifest, &host).unwrap();
+    let grant = CapabilityGrant::from_abi_manifest(&manifest, &host).unwrap();
     for token in STANDARD_CAPABILITIES {
         grant.require(token).unwrap();
     }
@@ -181,7 +189,7 @@ fn grant_from_manifest_with_full_standard_requirements_succeeds() {
 fn grant_serde_round_trips() {
     let host = HostCapabilities::new();
     let manifest = manifest_with_requires("ext", &[SESSION_WRITE, TOOL_REGISTER]);
-    let grant = CapabilityGrant::from_manifest(&manifest, &host).unwrap();
+    let grant = CapabilityGrant::from_abi_manifest(&manifest, &host).unwrap();
     let json = serde_json::to_string(&grant).unwrap();
     let decoded: CapabilityGrant = serde_json::from_str(&json).unwrap();
     assert_eq!(decoded, grant);

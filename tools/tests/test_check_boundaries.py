@@ -394,12 +394,70 @@ class DependencyEdgeTests(unittest.TestCase):
         )
         self.assertEqual(self.fx.errors(), [])
 
+    def test_loom_ext_allowlist_and_pure_abi_edges(self):
+        self.fx.write_crate(
+            "loom-ext",
+            normal=(
+                'loom-core = { path = "../loom-core" }\n'
+                'loom-ui-contract = { path = "../loom-ui-contract" }\n'
+                'async-trait = "0.1"\n'
+                'jsonschema = { version = "0.66", default-features = false }\n'
+                'serde = { version = "1", features = ["derive"] }\n'
+                'serde_json = "1"\n'
+                'toml = "0.8"\n'
+                'tracing = "0.1"'
+            ),
+            dev='tokio = { version = "1", features = ["macros", "rt"] }',
+        )
+        self.assertEqual(self.fx.errors(), [])
+
+    def test_loom_ext_rejects_tokio_and_io_crates_in_normal_deps(self):
+        self.fx.write_crate("loom-ext", normal='tokio = "1"')
+        errors = self.fx.errors()
+        self.assertTrue(
+            any("loom-ext dependency 'tokio' (normal)" in e for e in errors),
+            errors,
+        )
+        for dep in ("futures", "loom-session", "loom-layout", "loom-resources"):
+            with self.subTest(dep=dep):
+                tmp = tempfile.TemporaryDirectory()
+                try:
+                    fx = Fixture(Path(tmp.name))
+                    fx.write_crate("loom-ext", normal=f'{dep} = "1"')
+                    errors = fx.errors()
+                    self.assertTrue(
+                        any(f"'{dep}'" in e and "normal" in e for e in errors),
+                        errors,
+                    )
+                finally:
+                    tmp.cleanup()
+
+    def test_loom_ext_rejects_build_dependency(self):
+        self.fx.write_crate("loom-ext", build='serde = "1"')
+        errors = self.fx.errors()
+        self.assertTrue(
+            any("loom-ext dependency 'serde' (build)" in e for e in errors),
+            errors,
+        )
+
+    def test_loom_ext_rejects_non_tokio_dev_dependency(self):
+        self.fx.write_crate("loom-ext", dev='tempfile = "3"')
+        errors = self.fx.errors()
+        self.assertTrue(
+            any("loom-ext dependency 'tempfile' (dev)" in e for e in errors),
+            errors,
+        )
+
     def test_expanded_forbidden_edges(self):
         cases = [
             ("loom-ext", "loom-packages"),
             ("loom-ext", "loom-mcp"),
             ("loom-ext", "loom-providers"),
             ("loom-ext", "loom-subagent"),
+            ("loom-ext", "loom-layout"),
+            ("loom-ext", "loom-resources"),
+            ("loom-ext", "loom-session"),
+            ("loom-ext", "futures"),
             ("loom-ext-host", "loom-script"),
             ("loom-ext-host", "loom-app-server"),
             ("loom-ext-host", "loom-packages"),

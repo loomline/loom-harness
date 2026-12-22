@@ -64,6 +64,10 @@ FORBIDDEN_EDGES = {
         "loom-mcp",
         "loom-providers",
         "loom-subagent",
+        "loom-layout",
+        "loom-resources",
+        "loom-session",
+        "futures",
         CODING_AGENT,
     },
     "loom-ext-host": {
@@ -126,6 +130,22 @@ CORE_FORBIDDEN_DEPS = frozenset(
         "wiremock",
     }
 )
+
+# loom-ext is pure zero-I/O extension ABI: no Tokio, layout, session, or
+# resource-loading dependencies in normal deps.
+EXT_ALLOWED_DEPS = frozenset(
+    {
+        "async-trait",
+        "jsonschema",
+        "loom-core",
+        "loom-ui-contract",
+        "serde",
+        "serde_json",
+        "toml",
+        "tracing",
+    }
+)
+EXT_ALLOWED_DEV_DEPS = frozenset({"tokio"})
 
 # loom-ui-contract owns pure UI document/descriptor contracts: no loom-core, no I/O.
 UI_CONTRACT_ALLOWED_DEPS = frozenset({"serde", "serde_json", "thiserror"})
@@ -224,34 +244,8 @@ class AllowlistEntry:
     reason: str
 
 
-# Legacy violations slated for removal during the microkernel extension redesign.
-# Entries are phase-tagged and must be removed as each phase lands.
-SOURCE_ALLOWLIST: tuple[AllowlistEntry, ...] = (
-    AllowlistEntry(
-        path="crates/loom-ext/src/extension_session/extension_jobs.rs",
-        rule="job-log-namespace",
-        substring="loom:jobs",
-        reason="legacy loom-ext hardcoded job log namespace slated for removal in Phase 1/2",
-    ),
-    AllowlistEntry(
-        path="crates/loom-ext/src/extension_session/mod.rs",
-        rule="plan-mode",
-        substring="plan_mode",
-        reason="legacy loom-ext plan_mode refusal slated for removal in Phase 1/5",
-    ),
-    AllowlistEntry(
-        path="crates/loom-ext/src/manifest.rs",
-        rule="lua-entry-default",
-        substring="main.lua",
-        reason="legacy loom-ext Lua default entry slated for removal in Phase 1/2",
-    ),
-    AllowlistEntry(
-        path="crates/loom-ext/src/registry.rs",
-        rule="builtin-prefix",
-        substring="builtin:",
-        reason="legacy loom-ext builtin: origin prefix check slated for removal in Phase 1",
-    ),
-)
+# All legacy violations have been removed; keep this empty so regressions fail.
+SOURCE_ALLOWLIST: tuple[AllowlistEntry, ...] = ()
 
 
 def _extract_section_header(stripped: str) -> str | None:
@@ -470,6 +464,7 @@ def _dependency_errors(root: Path, manifest_path: Path) -> list[str]:
                 f"{location}: '{name}' must not depend on '{dep.name}' "
                 f"({dep.kind} dependency)"
             )
+            continue
         if name == "loom-core":
             if dep.name in CORE_FORBIDDEN_DEPS:
                 errors.append(
@@ -488,6 +483,19 @@ def _dependency_errors(root: Path, manifest_path: Path) -> list[str]:
                 errors.append(
                     f"{location}: loom-core dependency '{dep.name}' "
                     f"({dep.kind}) is not in the core-safe allowlist"
+                )
+        if name == "loom-ext":
+            allowed = (
+                EXT_ALLOWED_DEPS
+                if dep.kind == "normal"
+                else EXT_ALLOWED_DEV_DEPS
+                if dep.kind == "dev"
+                else frozenset()
+            )
+            if dep.name not in allowed:
+                errors.append(
+                    f"{location}: loom-ext dependency '{dep.name}' "
+                    f"({dep.kind}) is not in the extension ABI allowlist"
                 )
         if name == "loom-ui-contract":
             allowed = (

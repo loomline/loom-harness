@@ -1,10 +1,10 @@
 use loom_core::ErrorKind;
-use loom_ext::{ExtensionManifest, parse_manifest_toml, validate_config};
+use loom_ext::{AbiManifest, parse_abi_manifest_toml, validate_config, validate_config_schema};
 use serde_json::{Value, json};
 
 #[test]
 fn manifest_config_schema_parses_and_validates_relative_path() {
-    let manifest = parse_manifest_toml(
+    let manifest = parse_abi_manifest_toml(
         r#"
 name = "goal"
 version = "1.0.0"
@@ -13,11 +13,13 @@ config_schema = "config.schema.json"
     )
     .unwrap();
     assert_eq!(
-        manifest.config_schema.as_deref(),
+        manifest.config_schema_path.as_deref(),
         Some("config.schema.json")
     );
+    assert_eq!(manifest.config_schema, None);
 
-    let minimal = parse_manifest_toml("name = \"goal\"\nversion = \"1.0.0\"").unwrap();
+    let minimal = parse_abi_manifest_toml("name = \"goal\"\nversion = \"1.0.0\"").unwrap();
+    assert_eq!(minimal.config_schema_path, None);
     assert_eq!(minimal.config_schema, None);
 
     for bad in [
@@ -28,35 +30,17 @@ config_schema = "config.schema.json"
         "dir/",
         "C:\\schema.json",
     ] {
-        let error = parse_manifest_toml(&format!(
+        let error = parse_abi_manifest_toml(&format!(
             "name = \"goal\"\nversion = \"1.0.0\"\nconfig_schema = \"{bad}\""
         ))
         .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Config, "config_schema `{bad}`");
     }
 
-    let mut manifest = ExtensionManifest {
-        name: "goal".to_string(),
-        version: "1.0.0".to_string(),
-        api_version: None,
-        entry: "main.lua".to_string(),
-        runtime: None,
-        requires: Vec::new(),
-        sha256: None,
-        description: None,
-        skills: Vec::new(),
-        prompts: Vec::new(),
-        themes: Vec::new(),
-        subagents: Vec::new(),
-        resource_filters: Vec::new(),
-        metadata: Default::default(),
-        host_compat: None,
-        config_schema: Some("/absolute.json".to_string()),
-        depends_on: Vec::new(),
-        order: None,
-    };
+    let mut manifest = AbiManifest::minimal("goal", "1.0.0");
+    manifest.config_schema_path = Some("/absolute.json".to_string());
     assert_eq!(manifest.validate().unwrap_err().kind, ErrorKind::Config);
-    manifest.config_schema = Some("config.schema.json".to_string());
+    manifest.config_schema_path = Some("config.schema.json".to_string());
     manifest.validate().unwrap();
 }
 
@@ -90,6 +74,7 @@ fn schema_validates_config_and_rejects_unknown_keys_by_default() {
             "label": { "type": "string" }
         }
     });
+    validate_config_schema(&schema).unwrap();
     validate_config(Some(&schema), &json!({ "budget": 5 })).unwrap();
     validate_config(Some(&schema), &json!({ "budget": 5, "label": "x" })).unwrap();
 
@@ -208,6 +193,8 @@ fn invalid_schema_or_config_is_a_config_error() {
     ] {
         let error = validate_config(Some(&schema), &json!({ "x": 1 })).unwrap_err();
         assert_eq!(error.kind, ErrorKind::Config, "schema {schema}");
+        let schema_error = validate_config_schema(&schema).unwrap_err();
+        assert_eq!(schema_error.kind, ErrorKind::Config, "schema {schema}");
     }
 
     let schema = json!({ "type": "object", "properties": { "x": { "type": "integer" } } });
