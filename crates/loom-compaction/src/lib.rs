@@ -48,6 +48,18 @@ pub trait CompactionHandler: Send + Sync {
     ) -> Result<Option<Vec<Message>>, LoomError> {
         self.compact(trigger).await
     }
+
+    /// Cancellation-aware compaction with optional caller-supplied instructions
+    /// (for manual compaction requests). Defaults to `compact_with_cancel` so
+    /// existing handlers stay source-compatible.
+    async fn compact_with_options_and_cancel(
+        &self,
+        trigger: CompactionTrigger,
+        _instructions: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Vec<Message>>, LoomError> {
+        self.compact_with_cancel(trigger, cancel).await
+    }
 }
 
 /// Pluggable request token estimator used by `CompactionMiddleware`'s

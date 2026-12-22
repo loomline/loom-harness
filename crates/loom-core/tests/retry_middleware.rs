@@ -655,3 +655,190 @@ fn retry_skips_leading_compaction_metadata_before_retrying_error() {
             .any(|event| matches!(event, ModelEvent::Error(_)))
     );
 }
+
+#[test]
+fn retry_retains_context_replaced_for_next_attempt_and_emits_before_content() {
+    let compacted = vec![Message::user("compacted-summary"), Message::user("latest")];
+    let seen_requests = Arc::new(Mutex::new(Vec::<Vec<Message>>::new()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen_clone = seen_requests.clone();
+    let calls_clone = calls.clone();
+    let compacted_for_attempt1 = compacted.clone();
+    let next: ModelCallNext = Arc::new(move |req: ModelRequest| {
+        seen_clone.lock().unwrap().push(req.messages.clone());
+        let attempt = calls_clone.fetch_add(1, Ordering::SeqCst);
+        let events = if attempt == 0 {
+            vec![
+                ModelEvent::CompactionStart {
+                    trigger: CompactionTrigger::Threshold {
+                        estimated_tokens: 100,
+                    },
+                },
+                ModelEvent::CompactionEnd {
+                    trigger: CompactionTrigger::Threshold {
+                        estimated_tokens: 100,
+                    },
+                    outcome: CompactionOutcome::Compacted,
+                    error: None,
+                },
+                ModelEvent::ContextReplaced {
+                    messages: compacted_for_attempt1.clone(),
+                },
+                ModelEvent::Error(LoomError::new(ErrorKind::RateLimit, "429")),
+            ]
+        } else {
+            vec![
+                ModelEvent::CompactionStart {
+                    trigger: CompactionTrigger::Threshold {
+                        estimated_tokens: 10,
+                    },
+                },
+                ModelEvent::CompactionEnd {
+                    trigger: CompactionTrigger::Threshold {
+                        estimated_tokens: 10,
+                    },
+                    outcome: CompactionOutcome::Skipped,
+                    error: None,
+                },
+                ModelEvent::Message(Message::assistant_text("ok")),
+            ]
+        };
+        Box::pin(async move { futures::stream::iter(events).boxed() })
+    });
+
+    let middleware = RetryMiddleware::new(fast_config(2));
+    let events = run_middleware(&middleware, request(), next);
+
+    let seen = seen_requests.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0], vec![Message::user("hi")]);
+    assert_eq!(seen[1], compacted);
+
+    let replaced_pos = events
+        .iter()
+        .position(|event| matches!(event, ModelEvent::ContextReplaced { messages } if messages == &compacted))
+        .expect("retained ContextReplaced must be emitted before content");
+    let message_pos = events
+        .iter()
+        .position(|event| matches!(event, ModelEvent::Message(_)))
+        .expect("assistant message");
+    assert!(replaced_pos < message_pos, "got {events:?}");
+    let replaced_count = events
+        .iter()
+        .filter(|event| matches!(event, ModelEvent::ContextReplaced { .. }))
+        .count();
+    assert_eq!(replaced_count, 1, "got {events:?}");
+}
+
+#[test]
+fn retry_emits_retained_context_replaced_on_non_retryable_or_exhausted_error() {
+    let compacted = vec![Message::user("compacted")];
+    for terminal_err in [
+        LoomError::new(ErrorKind::Auth, "fatal"),
+        LoomError::new(ErrorKind::RateLimit, "still limited"),
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = calls.clone();
+        let compacted_clone = compacted.clone();
+        let next: ModelCallNext = Arc::new(move |_req: ModelRequest| {
+            let attempt = calls_clone.fetch_add(1, Ordering::SeqCst);
+            let events = if attempt == 0 {
+                vec![
+                    ModelEvent::ContextReplaced {
+                        messages: compacted_clone.clone(),
+                    },
+                    ModelEvent::Error(LoomError::new(ErrorKind::RateLimit, "429")),
+                ]
+            } else {
+                vec![ModelEvent::Error(terminal_err.clone())]
+            };
+            Box::pin(async move { futures::stream::iter(events).boxed() })
+        });
+        let middleware = RetryMiddleware::new(fast_config(1));
+        let events = run_middleware(&middleware, request(), next);
+        let replaced_pos = events
+            .iter()
+            .position(|event| matches!(event, ModelEvent::ContextReplaced { messages } if messages == &compacted))
+            .expect("ContextReplaced must survive terminal error");
+        let error_pos = events
+            .iter()
+            .position(|event| matches!(event, ModelEvent::Error(_)))
+            .expect("terminal error");
+        assert!(replaced_pos < error_pos, "got {events:?}");
+    }
+}
+
+#[test]
+fn retry_does_not_duplicate_context_replaced_when_later_attempt_replaces_again() {
+    let first = vec![Message::user("compacted-1")];
+    let second = vec![Message::user("compacted-2")];
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_clone = calls.clone();
+    let first_clone = first.clone();
+    let second_clone = second.clone();
+    let next: ModelCallNext = Arc::new(move |_req: ModelRequest| {
+        let attempt = calls_clone.fetch_add(1, Ordering::SeqCst);
+        let events = if attempt == 0 {
+            vec![
+                ModelEvent::ContextReplaced {
+                    messages: first_clone.clone(),
+                },
+                ModelEvent::Error(LoomError::new(ErrorKind::RateLimit, "429")),
+            ]
+        } else {
+            vec![
+                ModelEvent::ContextReplaced {
+                    messages: second_clone.clone(),
+                },
+                ModelEvent::Message(Message::assistant_text("ok")),
+            ]
+        };
+        Box::pin(async move { futures::stream::iter(events).boxed() })
+    });
+
+    let middleware = RetryMiddleware::new(fast_config(2));
+    let events = run_middleware(&middleware, request(), next);
+    let replaced: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            ModelEvent::ContextReplaced { messages } => Some(messages.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(replaced, vec![second]);
+}
+
+#[test]
+fn retry_emits_retained_context_replaced_when_retry_attempt_ends_empty() {
+    let compacted = vec![Message::user("compacted")];
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_clone = calls.clone();
+    let compacted_clone = compacted.clone();
+    let next: ModelCallNext = Arc::new(move |_req: ModelRequest| {
+        let attempt = calls_clone.fetch_add(1, Ordering::SeqCst);
+        let events = if attempt == 0 {
+            vec![
+                ModelEvent::ContextReplaced {
+                    messages: compacted_clone.clone(),
+                },
+                ModelEvent::Error(LoomError::new(ErrorKind::RateLimit, "429")),
+            ]
+        } else {
+            vec![]
+        };
+        Box::pin(async move { futures::stream::iter(events).boxed() })
+    });
+
+    let middleware = RetryMiddleware::new(fast_config(1));
+    let events = run_middleware(&middleware, request(), next);
+    assert_eq!(
+        events
+            .iter()
+            .filter_map(|event| match event {
+                ModelEvent::ContextReplaced { messages } => Some(messages.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        vec![compacted]
+    );
+}

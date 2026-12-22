@@ -441,8 +441,8 @@ async fn foreground_child_exhaustion_ends_child_with_parent_continuing_then_fail
     assert_eq!(end, AgentEndReason::Error);
     assert_eq!(
         provider.requests().len(),
-        3,
-        "parent must continue after the child fails and make its own next model call"
+        2,
+        "parent must stop before making another model call once budget is exhausted"
     );
     let delegate_result = tool_result_text(&session, "delegate");
     assert!(
@@ -465,8 +465,8 @@ async fn foreground_child_exhaustion_ends_child_with_parent_continuing_then_fail
     assert!(budget.is_exhausted());
     assert_eq!(
         budget.used_weighted_tokens(),
-        211.0,
-        "child usage (210) plus the parent's own failed response (1) are both charged"
+        210.0,
+        "child usage (210) already exhausted the budget before parent's next call"
     );
 }
 
@@ -942,4 +942,92 @@ async fn enforced_budget_has_no_advisory_wake_cap() {
         .unwrap();
     assert_eq!(wakes.load(Ordering::SeqCst), 1);
     assert_eq!(session.take_wake_inputs().len(), 1);
+}
+
+#[tokio::test]
+async fn budget_exhaustion_persists_final_message_and_usage_and_skips_tool_calls() {
+    let (_dir, ws) = workspace();
+    let mut config = budget_config(true, 10, vec![]);
+    config.retry = RetrySettings {
+        max_retries: Some(3),
+        initial_backoff_ms: Some(1),
+        max_backoff_ms: Some(1),
+        jitter: Some(false),
+    };
+    let mut final_msg = Message::assistant(vec![
+        loom_core::ContentBlock::text("final text before budget halt"),
+        loom_core::ContentBlock::tool_call(
+            "call_after_budget",
+            "bash",
+            serde_json::json!({"command": "echo must-not-run"}),
+        ),
+    ]);
+    final_msg.stop_reason = Some(loom_core::StopReason::ToolUse);
+    final_msg.usage = Some(Usage {
+        input_tokens: 7,
+        output_tokens: 15,
+        cache_read_input_tokens: None,
+        cache_creation_input_tokens: None,
+        budget_units: None,
+    });
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
+        final_msg,
+    )]]));
+    let mut session =
+        CodingSession::new_with_provider(&ws, config, provider.clone() as Arc<dyn ModelProvider>)
+            .unwrap();
+
+    let mut events = Vec::new();
+    let end = session
+        .run_turn("hello", CancellationToken::new(), &mut |event| {
+            events.push(event.clone())
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(end, AgentEndReason::Error);
+    assert_eq!(provider.requests().len(), 1, "must not retry budget error");
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::ToolExecutionStart { .. })),
+        "tool calls on exhausted assistant message must not execute: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::RetryStart { .. })),
+        "must not retry: {events:?}"
+    );
+
+    let entries = session_entries(&session);
+    let assistant = entries
+        .iter()
+        .find_map(|entry| match entry {
+            EntryKind::Message { message } if message.role == loom_core::Role::Assistant => {
+                Some(message)
+            }
+            _ => None,
+        })
+        .expect("final assistant message must be persisted");
+    assert_eq!(assistant.stop_reason, Some(loom_core::StopReason::ToolUse));
+    assert!(assistant.content.iter().any(|block| matches!(
+        block,
+        loom_core::ContentBlock::Text { text } if text == "final text before budget halt"
+    )));
+
+    let recorded_usage = entries
+        .iter()
+        .find_map(|entry| match entry {
+            EntryKind::Usage { usage, .. } => Some(*usage),
+            _ => None,
+        })
+        .expect("final Usage entry must be persisted");
+    assert_eq!(recorded_usage.input_tokens, 7);
+    assert_eq!(recorded_usage.output_tokens, 15);
+
+    let report = session.cost_report().unwrap();
+    assert_eq!(report.models.len(), 1);
+    assert_eq!(report.models[0].input_tokens, 7);
+    assert_eq!(report.models[0].output_tokens, 15);
 }

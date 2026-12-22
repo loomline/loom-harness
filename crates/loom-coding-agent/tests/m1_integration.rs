@@ -731,23 +731,25 @@ async fn overflow_error_recovers_by_compacting_and_retrying() {
         requests[2].messages,
         vec![
             Message::user("[compaction summary]\noverflow summary"),
+            Message::user("u2"),
+            Message::assistant_text("a2"),
             Message::user("u3"),
         ]
     );
 
     let loaded = session.load_session().unwrap();
-    let u3_id = loaded
+    let u2_id = loaded
         .entries
         .iter()
         .find_map(|entry| match &entry.kind {
             EntryKind::Message { message }
-                if message.role == Role::User && text_of(message) == "u3" =>
+                if message.role == Role::User && text_of(message) == "u2" =>
             {
                 Some(entry.id.clone())
             }
             _ => None,
         })
-        .expect("u3 entry");
+        .expect("u2 entry");
     let compaction = loaded
         .entries
         .iter()
@@ -761,11 +763,13 @@ async fn overflow_error_recovers_by_compacting_and_retrying() {
         })
         .expect("compaction entry");
     assert_eq!(compaction.0, "overflow summary");
-    assert_eq!(compaction.1, Some(u3_id));
+    assert_eq!(compaction.1, Some(u2_id));
     assert_eq!(
         session.project().unwrap(),
         vec![
             Message::user("[compaction summary]\noverflow summary"),
+            Message::user("u2"),
+            Message::assistant_text("a2"),
             Message::user("u3"),
             Message::assistant_text("recovered answer"),
         ]

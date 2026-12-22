@@ -128,6 +128,8 @@ impl Middleware for RetryMiddleware {
             async_stream::stream! {
                 let max_retries = config.max_retries;
                 let cancel = request.cancel.clone();
+                let mut request = request;
+                let mut latest_context_replaced: Option<Vec<crate::message::Message>> = None;
                 let mut attempt: u32 = 0;
                 'retry: loop {
                     let mut stream = next(request.clone()).await;
@@ -136,7 +138,11 @@ impl Middleware for RetryMiddleware {
                     // one. They are metadata, not content: buffer them so a
                     // retryable leading error is still retried, and discard the
                     // failed attempt's notices instead of replaying them.
+                    // `ContextReplaced` is stateful: retain the latest snapshot
+                    // so retry attempts send the compacted transcript and the
+                    // agent updates its working transcript on exit.
                     let mut leading = Vec::new();
+                    let mut attempt_replaced_context = false;
                     let first = loop {
                         let next_fut = stream.next();
                         futures::pin_mut!(next_fut);
@@ -144,7 +150,12 @@ impl Middleware for RetryMiddleware {
                         futures::pin_mut!(cancel_fut);
                         match futures::future::select(next_fut, cancel_fut).await {
                             Either::Left((Some(event), _)) if is_metadata(&event) => {
-                                leading.push(event)
+                                if let ModelEvent::ContextReplaced { messages } = &event {
+                                    request.messages = messages.clone();
+                                    latest_context_replaced = Some(messages.clone());
+                                    attempt_replaced_context = true;
+                                }
+                                leading.push(event);
                             }
                             Either::Left((other, _)) => break other,
                             Either::Right(_) => {
@@ -169,6 +180,11 @@ impl Middleware for RetryMiddleware {
                             }
                             yield ModelEvent::Error(LoomError::cancel());
                             break;
+                        }
+                        if !attempt_replaced_context
+                            && let Some(messages) = latest_context_replaced.take()
+                        {
+                            yield ModelEvent::ContextReplaced { messages };
                         }
                         for event in leading {
                             yield event;
@@ -228,6 +244,11 @@ impl Middleware for RetryMiddleware {
                                     Either::Right(_) => continue,
                                 }
                             }
+                            if !attempt_replaced_context
+                                && let Some(messages) = latest_context_replaced.take()
+                            {
+                                yield ModelEvent::ContextReplaced { messages };
+                            }
                             for event in leading {
                                 yield event;
                             }
@@ -241,6 +262,11 @@ impl Middleware for RetryMiddleware {
                             break;
                         }
                         other => {
+                            if !attempt_replaced_context
+                                && let Some(messages) = latest_context_replaced.take()
+                            {
+                                yield ModelEvent::ContextReplaced { messages };
+                            }
                             for event in leading {
                                 yield event;
                             }

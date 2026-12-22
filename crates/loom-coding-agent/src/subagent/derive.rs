@@ -392,51 +392,69 @@ pub(crate) fn child_runtime_middlewares(context: &SubagentContext) -> Vec<Arc<dy
     // components: media resolution and capability gating, retry, compaction
     // against the child session, shared budget, output-budget artifacts in the
     // child workspace, then inherited extension middlewares.
-    let mut middlewares: Vec<Arc<dyn Middleware>> = vec![
-        Arc::new(MediaMiddleware::new(
+    let disabled = context.config.disabled_builtins();
+    let mut child_compaction_middlewares = loom_core::MiddlewareRegistry::new();
+    for middleware in &context.middlewares {
+        child_compaction_middlewares.add(Arc::clone(middleware));
+    }
+    let mut middlewares: Vec<Arc<dyn Middleware>> = Vec::new();
+    if !disabled.is_middleware("media") {
+        middlewares.push(Arc::new(MediaMiddleware::new(
             blob_store.clone(),
             model_info.effective_capabilities().clone(),
-        )),
-        Arc::new(RetryMiddleware::new(context.config.retry.resolved())),
-    ];
-    let summarizer: Arc<dyn Summarizer> = match &context.services {
-        Some(services) => {
-            let resolved = crate::config::ResolvedModel {
-                model: context.model.clone(),
-                provider: context.provider_name.clone(),
-                base_url: None,
-                params: context.params.clone(),
-                info: model_info.clone(),
-            };
-            services.summarizer(
-                context.provider.clone(),
-                &resolved,
-                context.budget.clone(),
-                None,
+        )));
+    }
+    if !disabled.is_middleware("retry") {
+        middlewares.push(Arc::new(RetryMiddleware::new(
+            context.config.retry.resolved(),
+        )));
+    }
+    if !disabled.is_middleware("compaction") {
+        let summarizer: Arc<dyn Summarizer> = match &context.services {
+            Some(services) => {
+                let resolved = crate::config::ResolvedModel {
+                    model: context.model.clone(),
+                    provider: context.provider_name.clone(),
+                    base_url: None,
+                    params: context.params.clone(),
+                    info: model_info.clone(),
+                };
+                services.summarizer(
+                    context.provider.clone(),
+                    &resolved,
+                    context.budget.clone(),
+                    None,
+                )
+            }
+            None => Arc::new(
+                ProviderSummarizer::new(
+                    context.provider.clone(),
+                    context.model.clone(),
+                    context.params.clone(),
+                )
+                .with_budget(context.budget.clone()),
+            ),
+        };
+        let handler: Arc<dyn CompactionHandler> = Arc::new(
+            CodingCompactionHandler::new(
+                context.store.clone(),
+                context.session_id.clone(),
+                config::compaction_config_for_model_info(&model_info, &context.config),
+                summarizer,
+                blob_store.clone(),
             )
-        }
-        None => Arc::new(
-            ProviderSummarizer::new(
-                context.provider.clone(),
-                context.model.clone(),
-                context.params.clone(),
-            )
-            .with_budget(context.budget.clone()),
-        ),
-    };
-    let handler: Arc<dyn CompactionHandler> = Arc::new(CodingCompactionHandler::new(
-        context.store.clone(),
-        context.session_id.clone(),
-        config::compaction_config_for_model_info(&model_info, &context.config),
-        summarizer,
-        blob_store.clone(),
-    ));
-    middlewares.push(Arc::new(CompactionMiddleware::new(handler)));
-    if let Some(budget) = &context.budget {
+            .with_middlewares(child_compaction_middlewares),
+        );
+        middlewares.push(Arc::new(CompactionMiddleware::new(handler)));
+    }
+    if let Some(budget) = &context.budget
+        && !disabled.is_middleware("budget")
+    {
         middlewares.push(Arc::new(BudgetMiddleware::new(Arc::clone(budget))));
     }
     if let Some(max_output_chars) = context.config.output_budget_chars
         && max_output_chars > 0
+        && !disabled.is_middleware("output_budget")
     {
         middlewares.push(Arc::new(OutputBudgetMiddleware::new(
             OutputBudgetConfig::new(max_output_chars),

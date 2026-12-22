@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use async_trait::async_trait;
 use loom_artifacts::{OutputBudgetConfig, OutputBudgetMiddleware};
@@ -255,6 +255,33 @@ pub(crate) fn select_provider(
     crate::provider::build_provider(config, resolved, options)
 }
 
+pub(crate) fn weak_middlewares_from(
+    middlewares: &[Arc<dyn Middleware>],
+) -> Vec<Weak<dyn Middleware>> {
+    middlewares.iter().map(Arc::downgrade).collect()
+}
+
+/// Builds a resolver over weak references to both the slot and each middleware
+/// so `CompactionMiddleware -> RuntimeCompactionHandler -> resolver` never
+/// forms a strong reference cycle with `RuntimeSession.middlewares`.
+pub(crate) fn compaction_middleware_resolver(
+    slot: &Arc<Mutex<Vec<Weak<dyn Middleware>>>>,
+) -> super::compaction::MiddlewareRegistryResolver {
+    let weak_slot = Arc::downgrade(slot);
+    Arc::new(move || {
+        let mut registry = loom_core::MiddlewareRegistry::new();
+        if let Some(slot) = weak_slot.upgrade() {
+            let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            for weak in guard.iter() {
+                if let Some(middleware) = weak.upgrade() {
+                    registry.add(middleware);
+                }
+            }
+        }
+        registry
+    })
+}
+
 impl RuntimeSession {
     pub(crate) fn refresh_extension_scope(&self) {
         #[cfg(feature = "extensions")]
@@ -291,12 +318,16 @@ impl RuntimeSession {
                     None,
                 );
                 let config = self.config.compaction_config(&self.resolved.info);
-                let handler = Arc::new(RuntimeCompactionHandler::new(
-                    Arc::clone(&self.store),
-                    self.session_id.clone(),
-                    config,
-                    summarizer,
-                ));
+                let resolver = compaction_middleware_resolver(&self.compaction_middlewares);
+                let handler = Arc::new(
+                    RuntimeCompactionHandler::new(
+                        Arc::clone(&self.store),
+                        self.session_id.clone(),
+                        config,
+                        summarizer,
+                    )
+                    .with_middlewares(resolver),
+                );
                 layers.push(MiddlewareLayer::new(
                     MiddlewareSlot::Compaction,
                     "compaction",
@@ -538,6 +569,10 @@ impl RuntimeSession {
         self.toolkit = toolkit;
         self.system_prompt = system_prompt;
         self.hooks = merged_hooks;
+        *self
+            .compaction_middlewares
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = weak_middlewares_from(&middlewares);
         self.middlewares = middlewares;
         self.agent = agent;
         self.sync_after_rebuild();

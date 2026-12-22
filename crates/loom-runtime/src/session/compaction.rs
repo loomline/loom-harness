@@ -10,12 +10,17 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use loom_compaction::CompactionHandler;
-use loom_core::{CancellationToken, CompactionTrigger, LoomError, Message, Role, Usage};
+use loom_core::{
+    CancellationToken, CompactionTrigger, LoomError, Message, MiddlewareRegistry, Role, Usage,
+};
 use loom_session::compaction::compact_session_with_options_and_cancel;
 use loom_session::{
-    CompactionConfig, CompactionOptions, EntryKind, Session, SessionStore, Summarizer,
-    needs_compaction_with_usage,
+    CompactionConfig, CompactionOptions, EntryKind, MiddlewareSummarizer, Session, SessionStore,
+    Summarizer, needs_compaction_with_usage,
 };
+
+/// Resolves the live middleware registry applied to compaction summarization.
+pub type MiddlewareRegistryResolver = Arc<dyn Fn() -> MiddlewareRegistry + Send + Sync>;
 
 /// Usage reported after the last compaction on the current path. Usage entries
 /// older than the last compaction describe a pre-compaction transcript and must
@@ -55,6 +60,7 @@ pub struct RuntimeCompactionHandler {
     session_id: String,
     config: CompactionConfig,
     summarizer: Arc<dyn Summarizer>,
+    middlewares: Option<MiddlewareRegistryResolver>,
 }
 
 impl RuntimeCompactionHandler {
@@ -69,7 +75,14 @@ impl RuntimeCompactionHandler {
             session_id: session_id.into(),
             config,
             summarizer,
+            middlewares: None,
         }
+    }
+
+    /// Run summarization through the resolved `Middleware::compaction` chain.
+    pub fn with_middlewares(mut self, resolver: MiddlewareRegistryResolver) -> Self {
+        self.middlewares = Some(resolver);
+        self
     }
 
     pub fn config(&self) -> &CompactionConfig {
@@ -78,17 +91,26 @@ impl RuntimeCompactionHandler {
 
     async fn compact_forced(
         &self,
+        instructions: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<Option<Vec<Message>>, LoomError> {
         let options = CompactionOptions {
             force: true,
+            instructions: instructions.map(str::to_string),
             ..CompactionOptions::default()
+        };
+        let summarizer: Arc<dyn Summarizer> = match &self.middlewares {
+            Some(resolver) => Arc::new(MiddlewareSummarizer::with_resolver(
+                Arc::clone(&self.summarizer),
+                Arc::clone(resolver),
+            )),
+            None => Arc::clone(&self.summarizer),
         };
         let entry = compact_session_with_options_and_cancel(
             self.store.as_ref(),
             &self.session_id,
             &self.config,
-            self.summarizer.as_ref(),
+            summarizer.as_ref(),
             &options,
             cancel,
         )
@@ -107,13 +129,23 @@ impl RuntimeCompactionHandler {
 #[async_trait]
 impl CompactionHandler for RuntimeCompactionHandler {
     async fn compact(&self, trigger: CompactionTrigger) -> Result<Option<Vec<Message>>, LoomError> {
-        self.compact_with_cancel(trigger, &CancellationToken::new())
+        self.compact_with_options_and_cancel(trigger, None, &CancellationToken::new())
             .await
     }
 
     async fn compact_with_cancel(
         &self,
         trigger: CompactionTrigger,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Vec<Message>>, LoomError> {
+        self.compact_with_options_and_cancel(trigger, None, cancel)
+            .await
+    }
+
+    async fn compact_with_options_and_cancel(
+        &self,
+        trigger: CompactionTrigger,
+        instructions: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<Option<Vec<Message>>, LoomError> {
         if cancel.is_cancelled() {
@@ -134,10 +166,10 @@ impl CompactionHandler for RuntimeCompactionHandler {
                 ) {
                     return Ok(None);
                 }
-                self.compact_forced(cancel).await
+                self.compact_forced(instructions, cancel).await
             }
             CompactionTrigger::Overflow { .. } | CompactionTrigger::Manual => {
-                self.compact_forced(cancel).await
+                self.compact_forced(instructions, cancel).await
             }
         }
     }

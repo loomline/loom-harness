@@ -91,15 +91,15 @@ async fn preturn_threshold_compaction_emits_compacted_events_before_assistant() 
             )
         })
         .expect("pre-turn compaction_end compacted event");
-    let assistant_pos = events
+    let assistant_end_pos = events
         .iter()
         .position(|event| match event {
-            AgentEvent::MessageStart { message } => message.role == Role::Assistant,
+            AgentEvent::MessageEnd { message } => message.role == Role::Assistant,
             _ => false,
         })
-        .expect("assistant message_start");
+        .expect("assistant message_end");
     assert!(
-        start_pos < end_pos && end_pos < assistant_pos,
-        "compaction events must precede the assistant message: {events:?}"
+        start_pos < end_pos && end_pos < assistant_end_pos,
+        "compaction events must precede the assistant message completion: {events:?}"
     );
 }

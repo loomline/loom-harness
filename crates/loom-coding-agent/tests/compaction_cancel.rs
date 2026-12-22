@@ -162,18 +162,37 @@ async fn run_turn_cancels_pretoken_compaction_promptly() {
         cancel_task.cancel();
     });
 
+    let mut events = Vec::new();
     let result = tokio::time::timeout(
         Duration::from_secs(2),
-        session.run_turn("u3", cancel.clone(), &mut |_| {}),
+        session.run_turn("u3", cancel.clone(), &mut |event| {
+            events.push(event.clone());
+        }),
     )
     .await;
     waiter.abort();
 
     let result = result.expect("cancellation must abort pre-turn compaction promptly");
-    match result {
-        Err(error) => assert_eq!(error.kind, ErrorKind::Cancelled, "{error:?}"),
-        Ok(reason) => panic!("expected cancellation, got {reason:?}"),
-    }
+    assert_eq!(result.unwrap(), loom_core::AgentEndReason::Cancelled);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        loom_core::AgentEvent::AgentEnd {
+            reason: loom_core::AgentEndReason::Cancelled
+        }
+    )));
+    let loaded = session.load_session().unwrap();
+    assert!(
+        loaded.entries.iter().any(|entry| matches!(
+            &entry.kind,
+            EntryKind::Message { message }
+                if message.role == Role::User
+                    && message.content.iter().any(|block| matches!(
+                        block,
+                        ContentBlock::Text { text } if text == "u3"
+                    ))
+        )),
+        "accepted user input must be persisted before compaction runs"
+    );
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
     assert!(

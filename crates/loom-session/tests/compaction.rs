@@ -726,3 +726,104 @@ fn compaction_summary_preamble_does_not_create_extra_turn() {
         "a synthetic summary must not count as a turn to re-summarize"
     );
 }
+
+#[test]
+fn keep_turns_preserves_trailing_unanswered_user_turn_without_consuming_budget() {
+    let entries = vec![
+        message_entry("u1", None, Message::user("u1")),
+        message_entry("a1", Some("u1"), Message::assistant_text("a1")),
+        message_entry("u2", Some("a1"), Message::user("u2")),
+        message_entry("a2", Some("u2"), Message::assistant_text("a2")),
+        message_entry("u3", Some("a2"), Message::user("u3")),
+    ];
+    let session = session_from(entries, Some("u3"));
+
+    // keep_turns=1 with 2 completed turns + trailing unanswered u3 must keep
+    // [u2, a2] verbatim plus trailing u3, summarizing only [u1, a1].
+    let config = CompactionConfig {
+        context_window: 1,
+        reserve_ratio: 0.0,
+        keep_turns: 1,
+        keep_recent_tokens: 20_000,
+    };
+    let plan = plan_compaction(&session, &config).unwrap().expect("plan");
+    assert_eq!(plan.replaces_up_to, "a1");
+    assert_eq!(plan.first_kept_entry_id.as_deref(), Some("u2"));
+    assert_eq!(
+        plan.messages_to_summarize,
+        vec![Message::user("u1"), Message::assistant_text("a1")]
+    );
+    assert_eq!(
+        plan.kept_messages,
+        vec![
+            Message::user("u2"),
+            Message::assistant_text("a2"),
+            Message::user("u3"),
+        ]
+    );
+
+    // keep_turns=2 with 2 completed turns + trailing unanswered u3 has nothing
+    // eligible to summarize.
+    let keep_two = CompactionConfig {
+        keep_turns: 2,
+        ..config.clone()
+    };
+    assert!(plan_compaction(&session, &keep_two).unwrap().is_none());
+    assert!(
+        plan_compaction_forced(&session, &keep_two)
+            .unwrap()
+            .is_none()
+    );
+
+    // keep_turns=0 summarizes both completed turns and keeps trailing u3.
+    let keep_zero = CompactionConfig {
+        keep_turns: 0,
+        ..config
+    };
+    let plan = plan_compaction(&session, &keep_zero)
+        .unwrap()
+        .expect("plan");
+    assert_eq!(plan.first_kept_entry_id.as_deref(), Some("u3"));
+    assert_eq!(plan.kept_messages, vec![Message::user("u3")]);
+    assert_eq!(plan.messages_to_summarize.len(), 4);
+}
+
+#[test]
+fn keep_turns_completed_transcript_and_single_unanswered_user_turn() {
+    let completed = session_from(
+        vec![
+            message_entry("u1", None, Message::user("u1")),
+            message_entry("a1", Some("u1"), Message::assistant_text("a1")),
+            message_entry("u2", Some("a1"), Message::user("u2")),
+            message_entry("a2", Some("u2"), Message::assistant_text("a2")),
+        ],
+        Some("a2"),
+    );
+    let config = CompactionConfig {
+        context_window: 1,
+        reserve_ratio: 0.0,
+        keep_turns: 1,
+        keep_recent_tokens: 20_000,
+    };
+    let plan = plan_compaction(&completed, &config).unwrap().expect("plan");
+    assert_eq!(plan.first_kept_entry_id.as_deref(), Some("u2"));
+    assert_eq!(
+        plan.messages_to_summarize,
+        vec![Message::user("u1"), Message::assistant_text("a1")]
+    );
+    assert_eq!(
+        plan.kept_messages,
+        vec![Message::user("u2"), Message::assistant_text("a2")]
+    );
+
+    let single_user = session_from(
+        vec![message_entry("u1", None, Message::user("u1"))],
+        Some("u1"),
+    );
+    assert!(plan_compaction(&single_user, &config).unwrap().is_none());
+    assert!(
+        plan_compaction_forced(&single_user, &config)
+            .unwrap()
+            .is_none()
+    );
+}

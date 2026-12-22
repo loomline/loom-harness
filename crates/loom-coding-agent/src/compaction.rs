@@ -3,11 +3,12 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use loom_artifacts::BlobStore;
 use loom_compaction::CompactionHandler;
-use loom_core::{CancellationToken, CompactionTrigger, LoomError, Message};
+use loom_core::{CancellationToken, CompactionTrigger, LoomError, Message, MiddlewareRegistry};
 use loom_runtime::session::compaction::has_unattempted_compaction;
 use loom_session::compaction::compact_session_with_options_and_cancel;
 use loom_session::{
-    CompactionConfig, CompactionOptions, SessionStore, Summarizer, needs_compaction_with_usage,
+    CompactionConfig, CompactionOptions, MiddlewareSummarizer, SessionStore, Summarizer,
+    needs_compaction_with_usage,
 };
 
 use crate::media::resolve_messages;
@@ -24,6 +25,7 @@ pub struct CodingCompactionHandler {
     config: CompactionConfig,
     summarizer: Arc<dyn Summarizer>,
     blob_store: Arc<dyn BlobStore>,
+    middlewares: Option<MiddlewareRegistry>,
 }
 
 impl CodingCompactionHandler {
@@ -40,7 +42,14 @@ impl CodingCompactionHandler {
             config,
             summarizer,
             blob_store,
+            middlewares: None,
         }
+    }
+
+    /// Run summarization through the given `Middleware::compaction` chain.
+    pub fn with_middlewares(mut self, middlewares: MiddlewareRegistry) -> Self {
+        self.middlewares = Some(middlewares);
+        self
     }
 
     pub fn config(&self) -> &CompactionConfig {
@@ -49,18 +58,26 @@ impl CodingCompactionHandler {
 
     async fn compact_forced(
         &self,
+        instructions: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<Option<Vec<Message>>, LoomError> {
         let options = CompactionOptions {
             force: true,
-            instructions: None,
+            instructions: instructions.map(str::to_string),
             partial_target_tokens: None,
+        };
+        let summarizer: Arc<dyn Summarizer> = match &self.middlewares {
+            Some(middlewares) => Arc::new(MiddlewareSummarizer::new(
+                Arc::clone(&self.summarizer),
+                middlewares.clone(),
+            )),
+            None => Arc::clone(&self.summarizer),
         };
         let entry = compact_session_with_options_and_cancel(
             self.store.as_ref(),
             &self.session_id,
             &self.config,
-            self.summarizer.as_ref(),
+            summarizer.as_ref(),
             &options,
             cancel,
         )
@@ -81,13 +98,23 @@ impl CodingCompactionHandler {
 #[async_trait]
 impl CompactionHandler for CodingCompactionHandler {
     async fn compact(&self, trigger: CompactionTrigger) -> Result<Option<Vec<Message>>, LoomError> {
-        self.compact_with_cancel(trigger, &CancellationToken::new())
+        self.compact_with_options_and_cancel(trigger, None, &CancellationToken::new())
             .await
     }
 
     async fn compact_with_cancel(
         &self,
         trigger: CompactionTrigger,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Vec<Message>>, LoomError> {
+        self.compact_with_options_and_cancel(trigger, None, cancel)
+            .await
+    }
+
+    async fn compact_with_options_and_cancel(
+        &self,
+        trigger: CompactionTrigger,
+        instructions: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<Option<Vec<Message>>, LoomError> {
         if cancel.is_cancelled() {
@@ -108,10 +135,11 @@ impl CompactionHandler for CodingCompactionHandler {
                 ) {
                     return Ok(None);
                 }
-                self.compact_forced(cancel).await
+                self.compact_forced(instructions, cancel).await
             }
-            CompactionTrigger::Overflow { .. } => self.compact_forced(cancel).await,
-            CompactionTrigger::Manual => self.compact_forced(cancel).await,
+            CompactionTrigger::Overflow { .. } | CompactionTrigger::Manual => {
+                self.compact_forced(instructions, cancel).await
+            }
         }
     }
 }

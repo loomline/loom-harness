@@ -4,16 +4,18 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use loom_core::{CancellationToken, ErrorKind, LoomError, PermissionBroker, PermissionMode};
+use loom_compaction::CompactionHandler;
+use loom_core::{
+    CancellationToken, CompactionTrigger, ErrorKind, LoomError, PermissionBroker, PermissionMode,
+};
 #[cfg(feature = "extensions")]
 use loom_ext::abi::{CommandContext, LifecycleEvent, SessionMutation};
 use loom_protocol::results::CommandInfo;
-use loom_session::compaction::compact_session_with_options_and_cancel;
 use loom_session::{
-    CompactionOptions, EntryId, EntryKind, SessionEntry, SessionTree, add_session_label,
-    clear_session_name, fork_with_summary_with_budget, remove_session_label,
-    remove_session_metadata, session_labels, session_metadata, session_name, session_tree,
-    set_session_metadata, set_session_name, switch_leaf, switch_leaf_with_summary_with_budget,
+    EntryId, EntryKind, SessionEntry, SessionTree, add_session_label, clear_session_name,
+    fork_with_summary_with_budget, remove_session_label, remove_session_metadata, session_labels,
+    session_metadata, session_name, session_tree, set_session_metadata, set_session_name,
+    switch_leaf, switch_leaf_with_summary_with_budget,
 };
 use serde_json::Value;
 
@@ -22,7 +24,8 @@ use crate::catalog::{
 };
 
 use super::RuntimeSession;
-use super::build::select_provider;
+use super::build::{compaction_middleware_resolver, select_provider};
+use super::compaction::{RuntimeCompactionHandler, latest_relevant_usage};
 use super::selection;
 
 impl RuntimeSession {
@@ -379,27 +382,70 @@ impl RuntimeSession {
         if cancel.is_cancelled() {
             return Err(LoomError::cancel());
         }
-        let compaction_config = self.config.compaction_config(&self.resolved.info);
-        let summarizer = self.services.summarizer(
-            Arc::clone(&self.provider),
-            &self.resolved,
-            self.hook_config.summarizer_budget.clone(),
-            Some(cancel.clone()),
-        );
-        let options = CompactionOptions {
-            force,
-            instructions,
-            ..CompactionOptions::default()
+        let session = self.load_session()?;
+        let prev_compaction_id = session
+            .current_path()?
+            .into_iter()
+            .rev()
+            .find(|entry| matches!(entry.kind, EntryKind::Compaction { .. }))
+            .map(|entry| entry.id.clone());
+        let trigger = if force {
+            CompactionTrigger::Manual
+        } else {
+            let relevant_usage = latest_relevant_usage(&session)?;
+            let estimated_tokens = match relevant_usage {
+                Some(usage) => usize::try_from(usage.prompt_tokens()).unwrap_or(usize::MAX),
+                None => {
+                    let request = loom_core::ModelRequest {
+                        model: self.resolved.model.clone(),
+                        system: None,
+                        messages: session.project()?,
+                        tools: self.toolkit.active_definitions(),
+                        params: self.resolved.params.clone(),
+                        cancel: CancellationToken::new(),
+                    };
+                    loom_compaction::estimate_request_tokens(&request)
+                }
+            };
+            CompactionTrigger::Threshold { estimated_tokens }
         };
-        compact_session_with_options_and_cancel(
-            self.store.as_ref(),
-            &self.session_id,
-            &compaction_config,
-            summarizer.as_ref(),
-            &options,
-            &cancel,
-        )
-        .await
+        let handler: Arc<dyn CompactionHandler> = match &self.hook_config.compaction_handler {
+            Some(handler) => Arc::clone(handler),
+            None => {
+                let compaction_config = self.config.compaction_config(&self.resolved.info);
+                let summarizer = self.services.summarizer(
+                    Arc::clone(&self.provider),
+                    &self.resolved,
+                    self.hook_config.summarizer_budget.clone(),
+                    Some(cancel.clone()),
+                );
+                let resolver = compaction_middleware_resolver(&self.compaction_middlewares);
+                Arc::new(
+                    RuntimeCompactionHandler::new(
+                        Arc::clone(&self.store),
+                        self.session_id.clone(),
+                        compaction_config,
+                        summarizer,
+                    )
+                    .with_middlewares(resolver),
+                )
+            }
+        };
+        let replaced = handler
+            .compact_with_options_and_cancel(trigger, instructions.as_deref(), &cancel)
+            .await?;
+        if replaced.is_none() {
+            return Ok(None);
+        }
+        let latest = self.load_session()?;
+        let entry = latest
+            .current_path()?
+            .into_iter()
+            .rev()
+            .find(|entry| matches!(entry.kind, EntryKind::Compaction { .. }))
+            .filter(|entry| Some(&entry.id) != prev_compaction_id.as_ref())
+            .cloned();
+        Ok(entry)
     }
 
     pub fn tree(&self) -> Result<SessionTree, LoomError> {

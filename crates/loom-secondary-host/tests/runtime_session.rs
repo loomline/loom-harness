@@ -504,3 +504,359 @@ async fn cancel_token_ends_turn_and_clears_extension_turn_guard() {
         InputOutcome::Refused(InputRefusal::Transient(TransientRefusal::NoActiveTurn))
     );
 }
+
+struct RecordingCompactionMiddleware {
+    calls: Arc<AtomicUsize>,
+    marker: &'static str,
+}
+
+#[async_trait::async_trait]
+impl loom_core::Middleware for RecordingCompactionMiddleware {
+    async fn compaction(
+        &self,
+        messages: Vec<Message>,
+        next: loom_core::CompactionNext,
+    ) -> Result<String, loom_core::LoomError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let summary = next(messages).await?;
+        Ok(format!("{}:{summary}", self.marker))
+    }
+}
+
+struct StubCompactionSummarizer;
+
+#[async_trait::async_trait]
+impl loom_session::Summarizer for StubCompactionSummarizer {
+    async fn summarize(&self, _messages: &[Message]) -> Result<String, loom_core::LoomError> {
+        Ok("stub-summary".to_string())
+    }
+}
+
+struct RecordingCompactionHandler {
+    triggers: Arc<Mutex<Vec<loom_core::CompactionTrigger>>>,
+    instructions: Arc<Mutex<Vec<Option<String>>>>,
+}
+
+#[async_trait::async_trait]
+impl loom_compaction::CompactionHandler for RecordingCompactionHandler {
+    async fn compact(
+        &self,
+        trigger: loom_core::CompactionTrigger,
+    ) -> Result<Option<Vec<Message>>, loom_core::LoomError> {
+        self.compact_with_options_and_cancel(trigger, None, &CancellationToken::new())
+            .await
+    }
+
+    async fn compact_with_options_and_cancel(
+        &self,
+        trigger: loom_core::CompactionTrigger,
+        instructions: Option<&str>,
+        _cancel: &CancellationToken,
+    ) -> Result<Option<Vec<Message>>, loom_core::LoomError> {
+        self.triggers.lock().unwrap().push(trigger);
+        self.instructions
+            .lock()
+            .unwrap()
+            .push(instructions.map(str::to_string));
+        Ok(None)
+    }
+}
+
+fn compact_host_config(context_window: usize) -> loom_runtime::RuntimeConfig {
+    let mut config = host_config("host-model", Some("bypass"));
+    let model = &mut config.providers.get_mut("host-openai").unwrap().models[0];
+    model.context_window = Some(context_window);
+    model.max_output_tokens = Some(context_window);
+    config.compaction = Some(loom_runtime::CompactionSettings {
+        reserve_ratio: Some(0.0),
+        keep_turns: Some(1),
+        keep_recent_tokens: Some(0),
+    });
+    config
+}
+
+fn seed_two_turns(store: &dyn loom_session::SessionStore, session_id: &str) {
+    for message in [
+        Message::user("u1"),
+        Message::assistant_text("a1"),
+        Message::user("u2"),
+        Message::assistant_text("a2"),
+    ] {
+        store
+            .append(session_id, EntryKind::Message { message })
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn compaction_middleware_runs_on_manual_threshold_and_overflow_compaction() {
+    // 1. Threshold compaction during run_turn.
+    {
+        let env = HostEnv::new();
+        let mw_calls = Arc::new(AtomicUsize::new(0));
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
+            Message::assistant_text("after-threshold"),
+        )]]));
+        let hooks = RuntimeHooks::new()
+            .with_session_compaction(true)
+            .with_extra_middleware(Arc::new(RecordingCompactionMiddleware {
+                calls: mw_calls.clone(),
+                marker: "mw",
+            }));
+        let options = env
+            .options()
+            .with_summarizer(Arc::new(StubCompactionSummarizer));
+        let mut session = env.start(
+            compact_host_config(1),
+            "host-model",
+            Some(provider),
+            options,
+            hooks,
+        );
+        seed_two_turns(env.store.as_ref(), session.session_id());
+
+        let reason = session
+            .run_turn("u3", CancellationToken::new(), &mut |_| {})
+            .await
+            .unwrap();
+        assert_eq!(reason, AgentEndReason::Completed);
+        assert_eq!(mw_calls.load(Ordering::SeqCst), 1);
+        let summary = env
+            .store
+            .entries(session.session_id())
+            .unwrap()
+            .into_iter()
+            .find_map(|entry| match entry.kind {
+                EntryKind::Compaction { summary, .. } => Some(summary),
+                _ => None,
+            })
+            .expect("threshold compaction entry");
+        assert_eq!(summary, "mw:stub-summary");
+    }
+
+    // 2. Overflow compaction during run_turn (large window so threshold skips).
+    {
+        let env = HostEnv::new();
+        let mw_calls = Arc::new(AtomicUsize::new(0));
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![ModelEvent::Error(loom_core::LoomError::context_overflow(
+                "too long",
+            ))],
+            vec![ModelEvent::Message(Message::assistant_text(
+                "after-overflow",
+            ))],
+        ]));
+        let hooks = RuntimeHooks::new()
+            .with_session_compaction(true)
+            .with_extra_middleware(Arc::new(RecordingCompactionMiddleware {
+                calls: mw_calls.clone(),
+                marker: "mw",
+            }));
+        let options = env
+            .options()
+            .with_summarizer(Arc::new(StubCompactionSummarizer));
+        let mut session = env.start(
+            compact_host_config(10_000),
+            "host-model",
+            Some(provider),
+            options,
+            hooks,
+        );
+        seed_two_turns(env.store.as_ref(), session.session_id());
+
+        let reason = session
+            .run_turn("u3", CancellationToken::new(), &mut |_| {})
+            .await
+            .unwrap();
+        assert_eq!(reason, AgentEndReason::Completed);
+        assert_eq!(mw_calls.load(Ordering::SeqCst), 1);
+        let summary = env
+            .store
+            .entries(session.session_id())
+            .unwrap()
+            .into_iter()
+            .find_map(|entry| match entry.kind {
+                EntryKind::Compaction { summary, .. } => Some(summary),
+                _ => None,
+            })
+            .expect("overflow compaction entry");
+        assert_eq!(summary, "mw:stub-summary");
+    }
+
+    // 3. Manual compaction via RuntimeSession::compact_with_options_and_cancel.
+    {
+        let env = HostEnv::new();
+        let mw_calls = Arc::new(AtomicUsize::new(0));
+        let provider = Arc::new(ScriptedProvider::new(vec![]));
+        let hooks = RuntimeHooks::new()
+            .with_session_compaction(true)
+            .with_extra_middleware(Arc::new(RecordingCompactionMiddleware {
+                calls: mw_calls.clone(),
+                marker: "mw",
+            }));
+        let options = env
+            .options()
+            .with_summarizer(Arc::new(StubCompactionSummarizer));
+        let mut session = env.start(
+            compact_host_config(10_000),
+            "host-model",
+            Some(provider),
+            options,
+            hooks,
+        );
+        seed_two_turns(env.store.as_ref(), session.session_id());
+
+        let entry = session
+            .compact_with_options_and_cancel(
+                true,
+                Some("focus on details".to_string()),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+            .expect("manual compaction entry");
+        assert_eq!(mw_calls.load(Ordering::SeqCst), 1);
+        match entry.kind {
+            EntryKind::Compaction { summary, .. } => assert_eq!(summary, "mw:stub-summary"),
+            other => panic!("expected compaction entry, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn custom_compaction_handler_runs_on_manual_threshold_and_overflow() {
+    let env = HostEnv::new();
+    let triggers = Arc::new(Mutex::new(Vec::new()));
+    let instructions = Arc::new(Mutex::new(Vec::new()));
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Error(
+        loom_core::LoomError::context_overflow("too long"),
+    )]]));
+    let hooks = RuntimeHooks::new().with_compaction_handler(Arc::new(RecordingCompactionHandler {
+        triggers: triggers.clone(),
+        instructions: instructions.clone(),
+    }));
+    let mut session = env.start(
+        compact_host_config(100),
+        "host-model",
+        Some(provider),
+        env.options(),
+        hooks,
+    );
+
+    let reason = session
+        .run_turn("hello", CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap();
+    assert_eq!(reason, AgentEndReason::Error);
+
+    let manual = session
+        .compact_with_options_and_cancel(
+            true,
+            Some("keep ids".to_string()),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(manual.is_none());
+
+    let recorded = triggers.lock().unwrap();
+    assert!(matches!(
+        recorded[0],
+        loom_core::CompactionTrigger::Threshold { .. }
+    ));
+    assert!(matches!(
+        recorded[1],
+        loom_core::CompactionTrigger::Overflow { attempt: 1 }
+    ));
+    assert_eq!(recorded[2], loom_core::CompactionTrigger::Manual);
+    assert_eq!(
+        instructions.lock().unwrap().as_slice(),
+        &[None, None, Some("keep ids".to_string())]
+    );
+}
+
+#[tokio::test]
+async fn disabled_compaction_middleware_disables_threshold_compaction_in_runtime_session() {
+    let env = HostEnv::new();
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
+        Message::assistant_text("ok"),
+    )]]));
+    let mut config = compact_host_config(1);
+    config.disabled_middlewares = vec!["compaction".to_string()];
+    let hooks = RuntimeHooks::new().with_session_compaction(true);
+    let options = env
+        .options()
+        .with_summarizer(Arc::new(StubCompactionSummarizer));
+    let mut session = env.start(config, "host-model", Some(provider), options, hooks);
+    seed_two_turns(env.store.as_ref(), session.session_id());
+
+    let mut events = Vec::new();
+    let reason = session
+        .run_turn("u3", CancellationToken::new(), &mut |event| {
+            events.push(event.clone())
+        })
+        .await
+        .unwrap();
+    assert_eq!(reason, AgentEndReason::Completed);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::CompactionStart { .. })),
+        "threshold compaction must not run when disabled: {events:?}"
+    );
+    assert!(
+        !env.store
+            .entries(session.session_id())
+            .unwrap()
+            .iter()
+            .any(|entry| matches!(entry.kind, EntryKind::Compaction { .. }))
+    );
+}
+
+#[tokio::test]
+async fn dropping_runtime_session_releases_compaction_middlewares_without_arc_cycle() {
+    let env = HostEnv::new();
+    let mw_calls = Arc::new(AtomicUsize::new(0));
+    let middleware = Arc::new(RecordingCompactionMiddleware {
+        calls: mw_calls.clone(),
+        marker: "weak-check",
+    });
+    let mw_weak = Arc::downgrade(&middleware);
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
+    let provider_weak = Arc::downgrade(&provider);
+    let hooks = RuntimeHooks::new()
+        .with_session_compaction(true)
+        .with_extra_middleware(middleware);
+    let options = env
+        .options()
+        .with_summarizer(Arc::new(StubCompactionSummarizer));
+    let mut session = env.start(
+        compact_host_config(10_000),
+        "host-model",
+        Some(provider),
+        options,
+        hooks,
+    );
+    seed_two_turns(env.store.as_ref(), session.session_id());
+
+    let entry = session
+        .compact_with_options_and_cancel(true, None, CancellationToken::new())
+        .await
+        .unwrap()
+        .expect("compaction entry");
+    assert_eq!(mw_calls.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        entry.kind,
+        EntryKind::Compaction { ref summary, .. } if summary == "weak-check:stub-summary"
+    ));
+
+    drop(session);
+    assert!(
+        mw_weak.upgrade().is_none(),
+        "compaction middleware must be dropped when RuntimeSession drops"
+    );
+    assert!(
+        provider_weak.upgrade().is_none(),
+        "provider must be dropped when RuntimeSession drops"
+    );
+}

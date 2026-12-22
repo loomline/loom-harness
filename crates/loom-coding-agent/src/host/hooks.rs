@@ -79,13 +79,23 @@ struct DynamicCompactionHandler {
 #[async_trait]
 impl CompactionHandler for DynamicCompactionHandler {
     async fn compact(&self, trigger: CompactionTrigger) -> Result<Option<Vec<Message>>, LoomError> {
-        self.compact_with_cancel(trigger, &CancellationToken::new())
+        self.compact_with_options_and_cancel(trigger, None, &CancellationToken::new())
             .await
     }
 
     async fn compact_with_cancel(
         &self,
         trigger: CompactionTrigger,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Vec<Message>>, LoomError> {
+        self.compact_with_options_and_cancel(trigger, None, cancel)
+            .await
+    }
+
+    async fn compact_with_options_and_cancel(
+        &self,
+        trigger: CompactionTrigger,
+        instructions: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<Option<Vec<Message>>, LoomError> {
         let config = self.state.config();
@@ -103,8 +113,11 @@ impl CompactionHandler for DynamicCompactionHandler {
             compaction_config,
             summarizer,
             blob_store,
-        );
-        handler.compact_with_cancel(trigger, cancel).await
+        )
+        .with_middlewares(self.state.middleware_registry());
+        handler
+            .compact_with_options_and_cancel(trigger, instructions, cancel)
+            .await
     }
 }
 

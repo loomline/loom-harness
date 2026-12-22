@@ -18,6 +18,7 @@ serde_json = "1"
 async-trait = "0.1"
 futures = "0.3"
 loom-app-server = { path = "../loom-app-server" }
+loom-compaction = { path = "../loom-compaction" }
 loom-ext-rpc = { path = "../loom-ext-rpc" }
 loom-protocol = { path = "../loom-protocol" }
 loom-providers = { path = "../loom-providers" }

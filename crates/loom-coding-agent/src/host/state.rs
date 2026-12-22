@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
 use loom_core::{
-    ErrorKind, HookRegistry, LoomError, ModelEvent, ModelProvider, ModelRequest, ModelStream,
-    PermissionMode, ToolOrigin,
+    ErrorKind, HookRegistry, LoomError, Middleware, MiddlewareRegistry, ModelEvent, ModelProvider,
+    ModelRequest, ModelStream, PermissionMode, ToolOrigin,
 };
 use loom_ext_host::CompositeExtensionHost;
 use loom_policy::PermissionRule;
@@ -111,6 +111,7 @@ struct CodingHostInner {
     permission_mode: Mutex<PermissionMode>,
     permission_rules: Mutex<Vec<PermissionRule>>,
     media_capabilities: Mutex<ModelCapabilities>,
+    middlewares: Mutex<Vec<Weak<dyn Middleware>>>,
 }
 
 /// Shared coding-agent host state for a [`RuntimeSession`] built by
@@ -150,6 +151,7 @@ impl CodingHostState {
                 permission_mode: Mutex::new(init.permission_mode),
                 permission_rules: Mutex::new(init.permission_rules),
                 media_capabilities: Mutex::new(init.media_capabilities),
+                middlewares: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -346,6 +348,21 @@ impl CodingHostState {
             .clone()
     }
 
+    pub(crate) fn middleware_registry(&self) -> MiddlewareRegistry {
+        let mut registry = MiddlewareRegistry::new();
+        let guard = self
+            .inner
+            .middlewares
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for weak in guard.iter() {
+            if let Some(middleware) = weak.upgrade() {
+                registry.add(middleware);
+            }
+        }
+        registry
+    }
+
     pub(crate) fn context_hook(&self) -> Option<Arc<ContextPromptHook>> {
         if self.disabled_builtins().is_hook("context") {
             return None;
@@ -494,6 +511,12 @@ impl CodingHostState {
             .lock()
             .unwrap_or_else(|error| error.into_inner()) =
             session.model_info().effective_capabilities().clone();
+        *self
+            .inner
+            .middlewares
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) =
+            weak_middlewares_from(session.middlewares());
     }
 
     pub(crate) fn refresh_subagent_context_from_session(
@@ -656,7 +679,16 @@ impl CodingHostState {
             .lock()
             .unwrap_or_else(|error| error.into_inner()) =
             view.resolved.info.effective_capabilities().clone();
+        *self
+            .inner
+            .middlewares
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = weak_middlewares_from(view.middlewares);
     }
+}
+
+fn weak_middlewares_from(middlewares: &[Arc<dyn Middleware>]) -> Vec<Weak<dyn Middleware>> {
+    middlewares.iter().map(Arc::downgrade).collect()
 }
 
 fn tool_origin(session: &RuntimeSession, name: &str) -> ToolOrigin {
@@ -776,5 +808,107 @@ impl SessionSwitchHook for CodingSessionSwitchHook {
         self.state
             .notifications()
             .set_owner(restored_session_id.to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct StateHoldingMiddleware {
+        _state: CodingHostState,
+    }
+
+    impl Middleware for StateHoldingMiddleware {}
+
+    #[test]
+    fn weak_middlewares_do_not_form_arc_cycle_with_coding_host_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let config = Config::default();
+        let runtime_config = config.runtime_config();
+        let catalog = crate::config::build_catalog(&config);
+        let resolved = ResolvedModel {
+            model: "test-model".to_string(),
+            provider: "openai".to_string(),
+            base_url: None,
+            params: loom_core::ModelParams::default(),
+            info: crate::config::fallback_model_info("test-model", "openai"),
+        };
+        let services = SessionServices::new(&workspace, crate::session::SessionOptions::default());
+        let store = services.session_store();
+        let session_id = store.create().unwrap().id;
+        let plan = PlanModeState::new(&workspace, &session_id);
+        let notifications = SubagentNotifications::new(store.clone());
+        let subagent = SubagentHost::new(SubagentContext {
+            workspace: workspace.clone(),
+            services: None,
+            store: store.clone(),
+            provider: deferred_provider(),
+            provider_name: "openai".to_string(),
+            model: "test-model".to_string(),
+            params: loom_core::ModelParams::default(),
+            config: config.clone(),
+            session_id: session_id.clone(),
+            permission_snapshot: CodingPermissionSnapshot::new(
+                PermissionMode::new("bypass"),
+                Vec::new(),
+                plan.clone(),
+            ),
+            resources: Arc::new(loom_resources::ResourceSet::default()),
+            toolkit: loom_core::Toolkit::new(Vec::new(), Vec::new()),
+            hooks: HookRegistry::new(),
+            middlewares: Vec::new(),
+            context_hook: None,
+            provider_resolver: None,
+            notifications: Some(notifications.clone()),
+            budget: None,
+            extension_definitions: Vec::new(),
+            model_info: Some(resolved.info.clone()),
+            builtin_tool_names: HashSet::new(),
+            extension_hooks: HookRegistry::new(),
+            extension_set: None,
+        })
+        .unwrap();
+        let state = CodingHostState::new(CodingHostStateInit {
+            workspace: workspace.clone(),
+            config,
+            runtime_config,
+            catalog,
+            resolved: resolved.clone(),
+            provider: None,
+            provider_override: None,
+            services,
+            store,
+            session_id,
+            plan,
+            budget: None,
+            notifications,
+            subagent,
+            pending_approval_rules: Arc::new(Mutex::new(Vec::new())),
+            user_input_slot: UserInputSlot::default(),
+            user_config_path: workspace.join("config.toml"),
+            bundled_goal: false,
+            package_subagents: Vec::new(),
+            package_diagnostics: Vec::new(),
+            permission_mode: PermissionMode::new("bypass"),
+            permission_rules: Vec::new(),
+            media_capabilities: resolved.info.effective_capabilities().clone(),
+        });
+        let state_weak = Arc::downgrade(&state.inner);
+        let middleware: Arc<dyn Middleware> = Arc::new(StateHoldingMiddleware {
+            _state: state.clone(),
+        });
+        let mw_weak = Arc::downgrade(&middleware);
+        let middlewares = vec![middleware];
+        *state.inner.middlewares.lock().unwrap() = weak_middlewares_from(&middlewares);
+
+        assert_eq!(state.middleware_registry().len(), 1);
+        drop(middlewares);
+        assert!(mw_weak.upgrade().is_none());
+        assert!(state.middleware_registry().is_empty());
+        drop(state);
+        assert!(state_weak.upgrade().is_none());
     }
 }

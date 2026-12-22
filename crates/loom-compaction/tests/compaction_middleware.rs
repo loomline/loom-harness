@@ -667,3 +667,91 @@ fn compaction_middleware_uses_injected_token_estimator() {
         }]
     );
 }
+
+#[test]
+fn retry_over_compaction_retains_context_replaced_and_updates_agent_transcript() {
+    use async_trait::async_trait;
+    use loom_core::{ErrorKind, RetryConfig, RetryMiddleware, Tool, ToolContext, ToolResult};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    struct OnceCompactHandler {
+        compacted: AtomicBool,
+        replacement: Vec<Message>,
+    }
+
+    #[async_trait]
+    impl CompactionHandler for OnceCompactHandler {
+        async fn compact(
+            &self,
+            _trigger: CompactionTrigger,
+        ) -> Result<Option<Vec<Message>>, LoomError> {
+            if self.compacted.swap(true, Ordering::SeqCst) {
+                Ok(None)
+            } else {
+                Ok(Some(self.replacement.clone()))
+            }
+        }
+    }
+
+    struct NoopTool;
+
+    #[async_trait]
+    impl Tool for NoopTool {
+        fn name(&self) -> &str {
+            "ping"
+        }
+
+        fn description(&self) -> &str {
+            "ping"
+        }
+
+        fn parameters(&self) -> serde_json::Value {
+            json!({"type": "object"})
+        }
+
+        async fn execute(&self, _args: serde_json::Value, _ctx: ToolContext) -> ToolResult {
+            ToolResult::text("pong")
+        }
+    }
+
+    let compacted = vec![Message::user("summary-of-old"), Message::user("recent")];
+    let handler = Arc::new(OnceCompactHandler {
+        compacted: AtomicBool::new(false),
+        replacement: compacted.clone(),
+    });
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Error(LoomError::new(
+            ErrorKind::RateLimit,
+            "slow down",
+        ))],
+        vec![ModelEvent::Message(Message::assistant(vec![
+            ContentBlock::tool_call("c1", "ping", json!({})),
+        ]))],
+        vec![ModelEvent::Message(Message::assistant_text("done"))],
+    ]));
+    let mut registry = MiddlewareRegistry::new();
+    registry.add(Arc::new(RetryMiddleware::new(
+        RetryConfig::new(2, Duration::from_millis(1), Duration::from_millis(5)).with_jitter(false),
+    )));
+    registry.add(Arc::new(CompactionMiddleware::new(handler)));
+    let agent = Agent::builder(provider.clone(), "m")
+        .tool(Arc::new(NoopTool))
+        .middlewares(registry)
+        .build();
+
+    let events = run_all(&agent, vec![Message::user("old")], "recent");
+    assert_eq!(
+        events.last(),
+        Some(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Completed
+        })
+    );
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].messages, compacted);
+    assert_eq!(requests[1].messages, compacted);
+    assert_eq!(requests[2].messages[..2], compacted[..]);
+    assert_eq!(requests[2].messages.len(), 4);
+}

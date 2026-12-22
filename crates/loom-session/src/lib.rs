@@ -19,8 +19,8 @@ pub use branch::{
     switch_leaf_with_summary_with_budget,
 };
 pub use compaction::{
-    CompactionConfig, CompactionOptions, CompactionPlan, Summarizer, compact_session,
-    compact_session_forced, compact_session_with, compact_session_with_options,
+    CompactionConfig, CompactionOptions, CompactionPlan, MiddlewareSummarizer, Summarizer,
+    compact_session, compact_session_forced, compact_session_with, compact_session_with_options,
     estimate_message_tokens, estimate_tokens, needs_compaction, needs_compaction_with_usage,
     plan_compaction, plan_compaction_forced, plan_partial_compaction,
 };

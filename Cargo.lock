@@ -1792,6 +1792,7 @@ dependencies = [
  "async-trait",
  "futures",
  "loom-app-server",
+ "loom-compaction",
  "loom-core",
  "loom-embed",
  "loom-ext",

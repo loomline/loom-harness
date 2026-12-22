@@ -5,19 +5,17 @@ use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
 use loom_core::{
-    AgentEndReason, AgentEvent, AgentInput, CancellationToken, CompactionOutcome,
-    CompactionTrigger, ContentBlock, LoomError, Message, Role,
+    AgentEndReason, AgentEvent, AgentInput, CancellationToken, ContentBlock, LoomError, Message,
+    Role,
 };
 #[cfg(feature = "extensions")]
 use loom_ext::abi::LifecycleEvent;
 use loom_session::{
-    EntryKind, limit_context_media, microcompact_messages, needs_compaction_with_usage,
-    record_prompt_snapshot, record_usage,
+    EntryKind, limit_context_media, microcompact_messages, record_prompt_snapshot, record_usage,
 };
 
 use super::RuntimeSession;
 use super::build::{select_provider, tool_names_from_definitions};
-use super::compaction::latest_relevant_usage;
 use super::selection;
 use super::steer::{SteerHandle, SteerOrigin, SteerRouter};
 
@@ -113,10 +111,6 @@ impl Drop for ActiveTurnGuard {
 }
 
 impl RuntimeSession {
-    fn compaction_enabled(&self) -> bool {
-        self.hook_config.compaction_handler.is_some() || self.hook_config.session_compaction
-    }
-
     async fn apply_runtime_model_selection(&mut self) -> Result<(), LoomError> {
         let mut candidate_config = self.config.clone();
         let mut candidate_resolved = self.resolved.clone();
@@ -295,57 +289,6 @@ impl RuntimeSession {
                 self.rebuild_agent()?;
             }
         }
-        if self.compaction_enabled() {
-            let compaction_config = self.config.compaction_config(&self.resolved.info);
-            let session = self.load_session()?;
-            let relevant_usage = latest_relevant_usage(&session)?;
-            let projected = session.project()?;
-            if needs_compaction_with_usage(
-                &projected,
-                &compaction_config,
-                relevant_usage.map(|usage| usage.prompt_tokens()),
-            ) {
-                let estimated_tokens = match relevant_usage {
-                    Some(usage) => usize::try_from(usage.prompt_tokens()).unwrap_or(usize::MAX),
-                    None => {
-                        let request = loom_core::ModelRequest {
-                            model: self.resolved.model.clone(),
-                            system: None,
-                            messages: projected.clone(),
-                            tools: self.toolkit.active_definitions(),
-                            params: self.resolved.params.clone(),
-                            cancel: CancellationToken::new(),
-                        };
-                        loom_compaction::estimate_request_tokens(&request)
-                    }
-                };
-                let trigger = CompactionTrigger::Threshold { estimated_tokens };
-                on_event(&AgentEvent::CompactionStart {
-                    trigger: trigger.clone(),
-                });
-                match self.compact_with_cancel(true, cancel.clone()).await {
-                    Ok(Some(_)) => on_event(&AgentEvent::CompactionEnd {
-                        trigger,
-                        outcome: CompactionOutcome::Compacted,
-                        error: None,
-                    }),
-                    Ok(None) => on_event(&AgentEvent::CompactionEnd {
-                        trigger,
-                        outcome: CompactionOutcome::Skipped,
-                        error: None,
-                    }),
-                    Err(error) => {
-                        on_event(&AgentEvent::CompactionEnd {
-                            trigger,
-                            outcome: CompactionOutcome::Failed,
-                            error: Some(error.clone()),
-                        });
-                        return Err(error);
-                    }
-                }
-            }
-        }
-
         let mut context = self.project()?;
         context = microcompact_messages(&context, &loom_session::MicroCompactionConfig::default());
         limit_context_media(

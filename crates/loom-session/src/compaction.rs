@@ -1,9 +1,10 @@
 use std::future::Future;
+use std::sync::Arc;
 use std::task::Poll;
 
 use async_trait::async_trait;
 use loom_compaction::{CHARS_PER_TOKEN_ESTIMATE, media_token_estimate};
-use loom_core::{CancellationToken, ContentBlock, LoomError, Message, Role};
+use loom_core::{CancellationToken, ContentBlock, LoomError, Message, MiddlewareRegistry, Role};
 
 use crate::entry::{EntryId, EntryKind, SessionEntry};
 use crate::session::{Session, effective_messages, is_synthetic_summary_message};
@@ -332,11 +333,42 @@ fn plan_with_token_budget(
     })
 }
 
+fn is_unanswered_user_turn(effective: &[(Option<EntryId>, Message)], turn: &[usize]) -> bool {
+    let mut saw_user = false;
+    for &idx in turn {
+        let message = &effective[idx].1;
+        if is_synthetic_summary_message(message) {
+            continue;
+        }
+        if message.role == Role::User {
+            saw_user = true;
+        } else {
+            return false;
+        }
+    }
+    saw_user
+}
+
+/// Number of completed turns considered for `keep_turns`. When user input is
+/// persisted before compaction runs, the trailing turn is an unanswered
+/// `Role::User` message; exclude it when earlier turns exist so the pending
+/// prompt is kept verbatim without consuming a slot of `keep_turns`.
+fn completed_turn_count(effective: &[(Option<EntryId>, Message)], turns: &[Vec<usize>]) -> usize {
+    if turns.len() > 1
+        && let Some(last) = turns.last()
+        && is_unanswered_user_turn(effective, last)
+    {
+        turns.len() - 1
+    } else {
+        turns.len()
+    }
+}
+
 fn split_at_plan(
     session: &Session,
     config: &CompactionConfig,
     use_token_budget: bool,
-    split_at: impl FnOnce(&[(Option<EntryId>, Message)], &[Vec<usize>]) -> usize,
+    split_at: impl FnOnce(&[(Option<EntryId>, Message)], &[Vec<usize>], usize) -> usize,
 ) -> Result<Option<CompactionPlan>, LoomError> {
     let path = session.current_path()?;
     let effective = effective_messages(&path)?;
@@ -360,10 +392,11 @@ fn split_at_plan(
         return Ok(Some(plan));
     }
     let turns = build_turns(&effective);
-    if turns.len() <= config.keep_turns {
+    let completed = completed_turn_count(&effective, &turns);
+    if completed <= config.keep_turns {
         return Ok(None);
     }
-    let split_at = split_at(&effective, &turns);
+    let split_at = split_at(&effective, &turns, completed);
     build_plan(&effective, &path, &turns, split_at)
 }
 
@@ -376,8 +409,8 @@ fn plan_compaction_with(
     if !force && !needs_compaction(&projected, config) {
         return Ok(None);
     }
-    split_at_plan(session, config, true, |_, turns| {
-        turns.len() - config.keep_turns
+    split_at_plan(session, config, true, |_, _, completed| {
+        completed - config.keep_turns
     })
 }
 
@@ -390,8 +423,8 @@ pub fn plan_partial_compaction(
     config: &CompactionConfig,
     target_tokens: usize,
 ) -> Result<Option<CompactionPlan>, LoomError> {
-    split_at_plan(session, config, false, |effective, turns| {
-        let max_summable = turns.len() - config.keep_turns;
+    split_at_plan(session, config, false, |effective, turns, completed| {
+        let max_summable = completed - config.keep_turns;
         let turn_tokens: Vec<usize> = turns
             .iter()
             .map(|turn| {
@@ -480,6 +513,122 @@ pub trait Summarizer: Send + Sync {
         cancel: &CancellationToken,
     ) -> Result<String, LoomError> {
         self.summarize_with_instructions_and_cancel(messages, instructions, cancel)
+            .await
+    }
+}
+
+/// Wraps a [`Summarizer`] so every summarization call passes through a
+/// [`MiddlewareRegistry::run_compaction`] chain.
+pub struct MiddlewareSummarizer {
+    inner: Arc<dyn Summarizer>,
+    resolver: Arc<dyn Fn() -> MiddlewareRegistry + Send + Sync>,
+}
+
+impl MiddlewareSummarizer {
+    pub fn new(inner: Arc<dyn Summarizer>, middlewares: MiddlewareRegistry) -> Self {
+        Self::with_resolver(inner, Arc::new(move || middlewares.clone()))
+    }
+
+    pub fn with_resolver(
+        inner: Arc<dyn Summarizer>,
+        resolver: Arc<dyn Fn() -> MiddlewareRegistry + Send + Sync>,
+    ) -> Self {
+        Self { inner, resolver }
+    }
+
+    fn registry(&self) -> MiddlewareRegistry {
+        (self.resolver)()
+    }
+}
+
+#[async_trait]
+impl Summarizer for MiddlewareSummarizer {
+    async fn summarize(&self, messages: &[Message]) -> Result<String, LoomError> {
+        let inner = Arc::clone(&self.inner);
+        self.registry()
+            .run_compaction(messages.to_vec(), move |messages| {
+                Box::pin(async move { inner.summarize(&messages).await })
+            })
+            .await
+    }
+
+    async fn summarize_with_instructions(
+        &self,
+        messages: &[Message],
+        instructions: Option<&str>,
+    ) -> Result<String, LoomError> {
+        let inner = Arc::clone(&self.inner);
+        let instructions = instructions.map(str::to_string);
+        self.registry()
+            .run_compaction(messages.to_vec(), move |messages| {
+                Box::pin(async move {
+                    inner
+                        .summarize_with_instructions(&messages, instructions.as_deref())
+                        .await
+                })
+            })
+            .await
+    }
+
+    async fn summarize_with_cancel(
+        &self,
+        messages: &[Message],
+        cancel: &CancellationToken,
+    ) -> Result<String, LoomError> {
+        let inner = Arc::clone(&self.inner);
+        let cancel = cancel.clone();
+        self.registry()
+            .run_compaction(messages.to_vec(), move |messages| {
+                Box::pin(async move { inner.summarize_with_cancel(&messages, &cancel).await })
+            })
+            .await
+    }
+
+    async fn summarize_with_instructions_and_cancel(
+        &self,
+        messages: &[Message],
+        instructions: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<String, LoomError> {
+        let inner = Arc::clone(&self.inner);
+        let instructions = instructions.map(str::to_string);
+        let cancel = cancel.clone();
+        self.registry()
+            .run_compaction(messages.to_vec(), move |messages| {
+                Box::pin(async move {
+                    inner
+                        .summarize_with_instructions_and_cancel(
+                            &messages,
+                            instructions.as_deref(),
+                            &cancel,
+                        )
+                        .await
+                })
+            })
+            .await
+    }
+
+    async fn summarize_turn_prefix_with_cancel(
+        &self,
+        messages: &[Message],
+        instructions: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<String, LoomError> {
+        let inner = Arc::clone(&self.inner);
+        let instructions = instructions.map(str::to_string);
+        let cancel = cancel.clone();
+        self.registry()
+            .run_compaction(messages.to_vec(), move |messages| {
+                Box::pin(async move {
+                    inner
+                        .summarize_turn_prefix_with_cancel(
+                            &messages,
+                            instructions.as_deref(),
+                            &cancel,
+                        )
+                        .await
+                })
+            })
             .await
     }
 }
