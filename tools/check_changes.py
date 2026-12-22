@@ -26,6 +26,8 @@ import argparse
 import re
 import subprocess
 import sys
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -34,6 +36,9 @@ PYTHON = sys.executable or "python"
 
 WORKSPACE_MANIFESTS = {"Cargo.toml", "Cargo.lock", "rustfmt.toml", ".rustfmt.toml"}
 PACKAGE_NAME_RE = re.compile(r'^\s*name\s*=\s*"(?P<name>[^"]+)"')
+HUNG_TEST_RE = re.compile(r"^test\s+(?P<name>\S+)\s+has been running for over \d+ seconds")
+FAILED_TEST_RE = re.compile(r"^test\s+(?P<name>\S+)\s+\.\.\.\s+FAILED\b")
+DEFAULT_HUNG_TEST_GRACE_SECS = 10.0
 
 
 @dataclass(frozen=True)
@@ -105,7 +110,12 @@ def crate_for_path(root: Path, path: str) -> str | None:
     return crate_name(root, crate_dir)
 
 
-def plan_steps(changed: list[str], root: Path = DEFAULT_ROOT) -> list[Step]:
+def plan_steps(
+    changed: list[str],
+    root: Path = DEFAULT_ROOT,
+    *,
+    test_fail_fast: bool = False,
+) -> list[Step]:
     changed = sorted(set(changed))
     steps: list[Step] = []
 
@@ -121,6 +131,7 @@ def plan_steps(changed: list[str], root: Path = DEFAULT_ROOT) -> list[Step]:
     workspace_wide = any(path in WORKSPACE_MANIFESTS for path in changed) or any(
         path.endswith(".rs") and not path.startswith("crates/") for path in changed
     )
+    test_extra = [] if test_fail_fast else ["--no-fail-fast"]
 
     if rust_changed:
         steps.append(
@@ -147,7 +158,10 @@ def plan_steps(changed: list[str], root: Path = DEFAULT_ROOT) -> list[Step]:
             )
         )
         steps.append(
-            Step("cargo test", ["cargo", "test", "--workspace", "--all-features"])
+            Step(
+                "cargo test",
+                ["cargo", "test", "--workspace", "--all-features", *test_extra],
+            )
         )
     elif crates:
         packages: list[str] = []
@@ -168,7 +182,12 @@ def plan_steps(changed: list[str], root: Path = DEFAULT_ROOT) -> list[Step]:
                 ],
             )
         )
-        steps.append(Step("cargo test", ["cargo", "test", *packages, "--all-features"]))
+        steps.append(
+            Step(
+                "cargo test",
+                ["cargo", "test", *packages, "--all-features", *test_extra],
+            )
+        )
 
     if rust_changed or any(
         path in {"tools/check_file_size.py", "tools/file-size-baseline.json"}
@@ -201,8 +220,9 @@ def plan_steps(changed: list[str], root: Path = DEFAULT_ROOT) -> list[Step]:
     return steps
 
 
-def full_plan() -> list[Step]:
+def full_plan(*, test_fail_fast: bool = False) -> list[Step]:
     """The exact commands run by .github/workflows/checks.yml."""
+    test_extra = [] if test_fail_fast else ["--no-fail-fast"]
     return [
         Step("cargo fmt", ["cargo", "fmt", "--all", "--", "--check"]),
         Step(
@@ -218,7 +238,10 @@ def full_plan() -> list[Step]:
                 "warnings",
             ],
         ),
-        Step("cargo test", ["cargo", "test", "--workspace", "--all-features"]),
+        Step(
+            "cargo test",
+            ["cargo", "test", "--workspace", "--all-features", *test_extra],
+        ),
         Step("agent notes", [PYTHON, "tools/verify_agent_notes.py"]),
         Step("file size", [PYTHON, "tools/check_file_size.py"]),
         Step("boundaries", [PYTHON, "tools/check_boundaries.py"]),
@@ -229,13 +252,117 @@ def full_plan() -> list[Step]:
     ]
 
 
-def run_steps(steps: list[Step], root: Path) -> int:
+def _terminate_process(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
+def _run_step_monitored(
+    step: Step,
+    root: Path,
+    *,
+    step_timeout: float | None,
+    hung_test_grace: float | None,
+) -> tuple[int, str | None, list[str]]:
+    """Run one step, streaming output and aborting on step timeout or hung tests."""
+    proc = subprocess.Popen(
+        step.command,
+        cwd=root,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    failed_tests: list[str] = []
+    abort_reason: list[str] = []
+    hung_test: list[str] = []
+    hung_event = threading.Event()
+    done_event = threading.Event()
+
+    def reader() -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            stripped = line.strip()
+            failed_match = FAILED_TEST_RE.match(stripped)
+            if failed_match:
+                failed_tests.append(failed_match.group("name"))
+            if hung_test_grace is not None and not hung_test:
+                hung_match = HUNG_TEST_RE.match(stripped)
+                if hung_match:
+                    hung_test.append(hung_match.group("name"))
+                    hung_event.set()
+        done_event.set()
+
+    reader_thread = threading.Thread(target=reader, daemon=True)
+    reader_thread.start()
+
+    start = time.monotonic()
+    hung_deadline: float | None = None
+    while proc.poll() is None:
+        now = time.monotonic()
+        if step_timeout is not None and now - start >= step_timeout:
+            abort_reason.append(f"timed out after {step_timeout:g}s")
+            _terminate_process(proc)
+            break
+        if hung_test_grace is not None and hung_event.is_set():
+            if hung_deadline is None:
+                hung_deadline = now + hung_test_grace
+            elif now >= hung_deadline:
+                abort_reason.append(f"hung test `{hung_test[0]}`")
+                _terminate_process(proc)
+                break
+        time.sleep(0.05)
+
+    reader_thread.join(timeout=2)
+    if proc.stdout is not None:
+        proc.stdout.close()
+    returncode = proc.wait()
+    if abort_reason:
+        return (124, abort_reason[0], failed_tests)
+    return (returncode, None, failed_tests)
+
+
+def run_steps(
+    steps: list[Step],
+    root: Path,
+    *,
+    fail_fast: bool = True,
+    step_timeout: float | None = None,
+    hung_test_grace: float | None = DEFAULT_HUNG_TEST_GRACE_SECS,
+) -> int:
     failures: list[str] = []
+    failed_tests: list[str] = []
     for step in steps:
         print(f"── {step.name}: {' '.join(step.command)}", flush=True)
-        result = subprocess.run(step.command, cwd=root)
-        if result.returncode != 0:
-            failures.append(f"{step.name} (exit {result.returncode})")
+        monitor_hung = hung_test_grace if step.name == "cargo test" else None
+        if step_timeout is not None or monitor_hung is not None:
+            returncode, reason, step_failed_tests = _run_step_monitored(
+                step,
+                root,
+                step_timeout=step_timeout,
+                hung_test_grace=monitor_hung,
+            )
+            failed_tests.extend(step_failed_tests)
+        else:
+            result = subprocess.run(step.command, cwd=root)
+            returncode, reason = result.returncode, None
+        if returncode != 0:
+            detail = reason if reason else f"exit {returncode}"
+            failures.append(f"{step.name} ({detail})")
+            if fail_fast:
+                break
+    if failed_tests:
+        print("failed tests:", file=sys.stderr)
+        for test_name in failed_tests:
+            print(f"  - {test_name}", file=sys.stderr)
     if failures:
         print("check failed: " + ", ".join(failures), file=sys.stderr)
         return 1
@@ -253,19 +380,57 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="run every CI gate across the whole workspace",
     )
+    parser.add_argument(
+        "--keep-going",
+        action="store_true",
+        help="continue running remaining steps after a step fails",
+    )
+    parser.add_argument(
+        "--test-fail-fast",
+        action="store_true",
+        help="stop cargo test at the first failing test binary instead of --no-fail-fast",
+    )
+    parser.add_argument(
+        "--step-timeout",
+        type=float,
+        default=None,
+        help="abort any step that runs longer than SECONDS",
+    )
+    parser.add_argument(
+        "--hung-test-grace",
+        type=float,
+        default=DEFAULT_HUNG_TEST_GRACE_SECS,
+        help=(
+            "abort cargo test SECONDS after a 'running for over 60 seconds' warning "
+            "(set 0 to disable; default: 10)"
+        ),
+    )
     args = parser.parse_args(argv)
+    hung_grace = None if args.hung_test_grace <= 0 else args.hung_test_grace
 
     if args.all:
-        return run_steps(full_plan(), DEFAULT_ROOT)
+        return run_steps(
+            full_plan(test_fail_fast=args.test_fail_fast),
+            DEFAULT_ROOT,
+            fail_fast=not args.keep_going,
+            step_timeout=args.step_timeout,
+            hung_test_grace=hung_grace,
+        )
 
     base = resolve_base(DEFAULT_ROOT, args.base)
     changed = changed_paths(DEFAULT_ROOT, base)
-    steps = plan_steps(changed)
+    steps = plan_steps(changed, test_fail_fast=args.test_fail_fast)
     print(f"checking {len(changed)} changed file(s) against {base}", flush=True)
     if not steps:
         print("no matching checks")
         return 0
-    return run_steps(steps, DEFAULT_ROOT)
+    return run_steps(
+        steps,
+        DEFAULT_ROOT,
+        fail_fast=not args.keep_going,
+        step_timeout=args.step_timeout,
+        hung_test_grace=hung_grace,
+    )
 
 
 if __name__ == "__main__":

@@ -104,6 +104,37 @@ class PlanTests(unittest.TestCase):
         )
         self.assertIn("--workspace", command_for(steps, "cargo clippy"))
         self.assertIn("--all-features", command_for(steps, "cargo test"))
+        self.assertIn("--no-fail-fast", command_for(steps, "cargo test"))
+
+    def test_test_fail_fast_omits_no_fail_fast_flag(self):
+        steps = checks.plan_steps(["crates/loom-core/src/lib.rs"], ROOT, test_fail_fast=True)
+        self.assertNotIn("--no-fail-fast", command_for(steps, "cargo test"))
+
+
+class RunnerTests(unittest.TestCase):
+    def test_run_steps_fail_fast_stops_on_first_failure(self):
+        steps = [
+            checks.Step("first", [sys.executable, "-c", "import sys; sys.exit(2)"]),
+            checks.Step("second", [sys.executable, "-c", "import sys; sys.exit(0)"]),
+        ]
+        rc = checks.run_steps(steps, ROOT, fail_fast=True, hung_test_grace=None)
+        self.assertEqual(rc, 1)
+
+    def test_run_steps_aborts_on_hung_test_warning(self):
+        script = (
+            "import sys, time\n"
+            "print('test demo_hung has been running for over 60 seconds', flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        steps = [checks.Step("cargo test", [sys.executable, "-c", script])]
+        rc = checks.run_steps(steps, ROOT, fail_fast=True, hung_test_grace=0.1)
+        self.assertEqual(rc, 1)
+
+    def test_run_steps_aborts_on_step_timeout(self):
+        script = "import time; time.sleep(30)"
+        steps = [checks.Step("slow", [sys.executable, "-c", script])]
+        rc = checks.run_steps(steps, ROOT, fail_fast=True, step_timeout=0.15, hung_test_grace=None)
+        self.assertEqual(rc, 1)
 
 
 if __name__ == "__main__":
