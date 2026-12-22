@@ -263,7 +263,10 @@ pub use host::{
     DEFAULT_CALLBACK_TIMEOUT, ExtensionCapabilities, ExtensionHost, ExtensionOptions,
     extension_dirs,
 };
-pub use isolated::{LuaAdapterGeneration, LuaRuntimeAdapter};
+pub use isolated::{
+    LuaAdapterGeneration, LuaDiscoveryResult, LuaRuntimeAdapter, discover_lua_specs,
+    discover_lua_specs_in_dirs,
+};
 pub use loom_ext::{
     CommandHandler, CommandInfo, EntrySink, EventKind, ExtensionManifest, Generation,
     HostCapabilities, RegisteredCommand, RegisteredSkill, RegisteredTemplate,

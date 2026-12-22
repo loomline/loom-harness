@@ -1,42 +1,55 @@
-//! `Tool`, `Hook`, `Middleware`, and `AbiCommand` adapters backed by an
-//! [`IsolatedVm`].
+//! `Tool`, `Middleware`, `ModelProvider`, `AbiCommand`,
+//! `AbiSessionMutationHandler`, and `AbiResourceDiscoveryHook` adapters backed
+//! by an [`IsolatedVm`].
 
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::StreamExt;
 use loom_core::{
-    CancellationToken, CompactionNext, ContentBlock, ContextTransform, ErrorKind, ErrorPhase, Hook,
-    HookDecision, LoomError, Message, Middleware, ModelCallNext, ModelEvent, ModelRequest,
-    ModelStream, PromptSection, SystemPrompt, SystemPromptNext, Tool, ToolAnnotations,
-    ToolCallContext, ToolCallNext, ToolContext, ToolExposure, ToolResult, ToolScope,
+    CancellationToken, CompactionNext, ErrorKind, ErrorPhase, LoomError, Message, Middleware,
+    ModelCallNext, ModelEvent, ModelProvider, ModelRequest, ModelStream, SystemPrompt,
+    SystemPromptNext, Tool, ToolAnnotations, ToolCallContext, ToolCallNext, ToolContext,
+    ToolExposure, ToolResult, ToolScope,
 };
 use loom_ext::abi::{
-    AbiCommand, AbiExecutionScope, CommandContext, CommandOutcome, RichCommandSpec,
+    AbiCommand, AbiExecutionScope, AbiResourceDiscoveryHook, AbiSessionMutationHandler,
+    CommandContext, CommandOutcome, RichCommandSpec, SessionMutation, SessionMutationDecision,
 };
 use serde_json::{Map, Value as JsonValue, json};
 
 use crate::convert::{LuaReply, json_type_name};
-use crate::decision::{
-    Decision, apply_modify_before_model, apply_sections_json, has_key, parse_decision,
-    parse_messages_json, parse_model_params, parse_sections_json, unsupported_decision,
+use crate::decision::{parse_messages_json, parse_model_params, parse_sections_json};
+use crate::isolated::hooks::apply_tool_rewrite;
+use crate::isolated::lua_api::{
+    IsolatedMiddlewarePoint, IsolatedSessionMutationKind, IsolatedToolSpec,
 };
-use crate::isolated::lua_api::{IsolatedHookKind, IsolatedMiddlewarePoint, IsolatedToolSpec};
 use crate::isolated::vm::IsolatedVm;
 use crate::tool::convert_tool_result;
-
-fn default_scope() -> AbiExecutionScope {
-    AbiExecutionScope::root("default")
-}
 
 pub(crate) struct IsolatedTool {
     vm: IsolatedVm,
     spec: IsolatedToolSpec,
+    bound_scope: Option<AbiExecutionScope>,
 }
 
 impl IsolatedTool {
-    pub(crate) fn new(vm: IsolatedVm, spec: IsolatedToolSpec) -> Self {
-        Self { vm, spec }
+    pub(crate) fn new(
+        vm: IsolatedVm,
+        spec: IsolatedToolSpec,
+        bound_scope: Option<AbiExecutionScope>,
+    ) -> Self {
+        Self {
+            vm,
+            spec,
+            bound_scope,
+        }
+    }
+
+    fn resolve_scope(&self) -> AbiExecutionScope {
+        self.bound_scope
+            .clone()
+            .unwrap_or_else(|| self.vm.current_scope())
     }
 
     fn failure(&self, message: &str, detail: impl Into<String>) -> ToolResult {
@@ -104,7 +117,7 @@ impl Tool for IsolatedTool {
                 args,
                 ctx.call_id,
                 ctx.tool_name,
-                default_scope(),
+                self.resolve_scope(),
                 ctx.cancel,
                 ctx.updates,
             )
@@ -119,377 +132,11 @@ impl Tool for IsolatedTool {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct IsolatedHookEntry {
-    pub(crate) kind: IsolatedHookKind,
-    pub(crate) event_name: String,
-    pub(crate) callback_key: String,
-}
-
-pub(crate) struct IsolatedHook {
-    vm: IsolatedVm,
-    hooks: Vec<IsolatedHookEntry>,
-}
-
-impl IsolatedHook {
-    pub(crate) fn new(vm: IsolatedVm, hooks: Vec<IsolatedHookEntry>) -> Self {
-        Self { vm, hooks }
-    }
-
-    fn hooks_for(&self, kind: IsolatedHookKind) -> impl Iterator<Item = &IsolatedHookEntry> {
-        self.hooks.iter().filter(move |h| h.kind == kind)
-    }
-
-    fn fail(&self, entry: &IsolatedHookEntry, message: impl Into<String>) -> LoomError {
-        let message = message.into();
-        self.vm
-            .record_error(format!("hook:{}: {message}", entry.event_name));
-        LoomError::new(
-            ErrorKind::Internal,
-            format!("extension hook `{}` failed: {message}", entry.event_name),
-        )
-        .with_phase(ErrorPhase::Hook)
-    }
-
-    async fn call(
-        &self,
-        entry: &IsolatedHookEntry,
-        payload: JsonValue,
-        cancel: CancellationToken,
-    ) -> Result<LuaReply, LoomError> {
-        self.vm
-            .invoke(entry.callback_key.clone(), payload, default_scope(), cancel)
-            .await
-            .map_err(|msg| self.fail(entry, msg))
-    }
-}
-
-#[async_trait]
-impl Hook for IsolatedHook {
-    async fn before_tool_call(
-        &self,
-        call: &mut ToolCallContext,
-    ) -> Result<HookDecision, LoomError> {
-        for entry in self.hooks_for(IsolatedHookKind::BeforeToolCall) {
-            let payload = json!({
-                "type": entry.event_name,
-                "tool_call_id": call.call_id,
-                "tool_name": call.tool_name,
-                "arguments": call.arguments,
-            });
-            let reply = self.call(entry, payload, call.cancel.clone()).await?;
-            if reply.is_pass() {
-                continue;
-            }
-            let LuaReply::Table(json) = reply else {
-                return Err(self.fail(
-                    entry,
-                    format!(
-                        "invalid return from {} hook: expected table, nil, or false, got {}",
-                        entry.event_name,
-                        reply.type_name()
-                    ),
-                ));
-            };
-            let JsonValue::Object(map) = &json else {
-                return Err(self.fail(entry, "expected object table"));
-            };
-            if let Some(decision) =
-                parse_decision(map, &entry.event_name).map_err(|e| self.fail(entry, e))?
-            {
-                match decision {
-                    Decision::Continue => continue,
-                    Decision::Deny(reason) => return Ok(HookDecision::Deny(reason)),
-                    Decision::Ask(reason) => return Ok(HookDecision::Ask(reason)),
-                    Decision::Modify => {
-                        apply_tool_rewrite(map, call).map_err(|e| self.fail(entry, e))?;
-                        continue;
-                    }
-                }
-            }
-            if let Some(deny) = map.get("deny") {
-                match deny {
-                    JsonValue::Null | JsonValue::Bool(false) => {}
-                    JsonValue::Bool(true) => {
-                        return Ok(HookDecision::Deny("denied by extension".to_string()));
-                    }
-                    JsonValue::String(reason) => {
-                        return Ok(HookDecision::Deny(reason.clone()));
-                    }
-                    other => {
-                        return Err(self.fail(
-                            entry,
-                            format!(
-                                "invalid `deny` value: expected string or boolean, got {}",
-                                json_type_name(other)
-                            ),
-                        ));
-                    }
-                }
-            }
-            if has_key(map, "arguments") || has_key(map, "tool_name") {
-                apply_tool_rewrite(map, call).map_err(|e| self.fail(entry, e))?;
-            } else if !has_key(map, "deny") {
-                call.arguments = json;
-            }
-        }
-        Ok(HookDecision::Continue)
-    }
-
-    async fn after_tool_call(
-        &self,
-        call: &ToolCallContext,
-        result: &mut ToolResult,
-    ) -> Result<(), LoomError> {
-        for entry in self.hooks_for(IsolatedHookKind::AfterToolCall) {
-            let result_json = serde_json::to_value(&*result)
-                .map_err(|e| self.fail(entry, format!("failed to serialize result: {e}")))?;
-            let payload = json!({
-                "type": entry.event_name,
-                "tool_call_id": call.call_id,
-                "tool_name": call.tool_name,
-                "arguments": call.arguments,
-                "result": result_json,
-            });
-            let reply = self.call(entry, payload, call.cancel.clone()).await?;
-            if reply.is_pass() {
-                continue;
-            }
-            let LuaReply::Table(json) = reply else {
-                return Err(self.fail(
-                    entry,
-                    format!(
-                        "invalid return from {} hook: expected table, nil, or false, got {}",
-                        entry.event_name,
-                        reply.type_name()
-                    ),
-                ));
-            };
-            let JsonValue::Object(map) = &json else {
-                return Err(self.fail(entry, "expected object table"));
-            };
-            if let Some(decision) =
-                parse_decision(map, &entry.event_name).map_err(|e| self.fail(entry, e))?
-            {
-                match decision {
-                    Decision::Continue => continue,
-                    Decision::Modify => {
-                        if let Some(value) = map.get("result") {
-                            *result = serde_json::from_value(value.clone())
-                                .map_err(|e| self.fail(entry, format!("invalid `result`: {e}")))?;
-                        }
-                        continue;
-                    }
-                    Decision::Deny(_) | Decision::Ask(_) => {
-                        unsupported_decision(&entry.event_name, decision)
-                            .map_err(|e| self.fail(entry, e))?;
-                        continue;
-                    }
-                }
-            }
-            if let Some(JsonValue::String(reason)) = map.get("block") {
-                *result = ToolResult::error_kind(
-                    ErrorKind::Permission,
-                    format!("tool result blocked: {reason}"),
-                );
-                return Ok(());
-            }
-            if let Some(JsonValue::String(error)) = map.get("error") {
-                *result = ToolResult::error(error.clone());
-                continue;
-            }
-            if let Some(content) = map.get("content") {
-                match content {
-                    JsonValue::String(text) => {
-                        result.content = vec![ContentBlock::text(text.clone())];
-                    }
-                    JsonValue::Array(_) | JsonValue::Object(_) => {
-                        result.content = serde_json::from_value(content.clone())
-                            .map_err(|e| self.fail(entry, format!("invalid `content`: {e}")))?;
-                    }
-                    other => {
-                        return Err(self.fail(
-                            entry,
-                            format!(
-                                "invalid `content`: expected string or table, got {}",
-                                json_type_name(other)
-                            ),
-                        ));
-                    }
-                }
-            }
-            if let Some(JsonValue::Bool(is_error)) = map.get("is_error") {
-                result.is_error = *is_error;
-            }
-        }
-        Ok(())
-    }
-
-    async fn on_system_prompt(&self, sections: &mut Vec<PromptSection>) -> Result<(), LoomError> {
-        for entry in self.hooks_for(IsolatedHookKind::OnSystemPrompt) {
-            let sections_json = serde_json::to_value(&*sections)
-                .map_err(|e| self.fail(entry, format!("failed to serialize sections: {e}")))?;
-            let payload = json!({
-                "type": entry.event_name,
-                "sections": sections_json,
-            });
-            let reply = self.call(entry, payload, CancellationToken::new()).await?;
-            if reply.is_pass() {
-                continue;
-            }
-            let LuaReply::Table(json) = reply else {
-                return Err(self.fail(entry, "expected table, nil, or false"));
-            };
-            match json {
-                JsonValue::Object(map) if map.contains_key("sections") => {
-                    let value = map.get("sections").cloned().unwrap_or(JsonValue::Null);
-                    apply_sections_json(value, sections, "sections")
-                        .map_err(|e| self.fail(entry, e))?;
-                }
-                other => {
-                    apply_sections_json(other, sections, "sections")
-                        .map_err(|e| self.fail(entry, e))?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    async fn transform_context(&self, context: &mut ContextTransform<'_>) -> Result<(), LoomError> {
-        for entry in self.hooks_for(IsolatedHookKind::TransformContext) {
-            let messages = serde_json::to_value(&*context.messages)
-                .map_err(|e| self.fail(entry, format!("failed to serialize messages: {e}")))?;
-            let sections = serde_json::to_value(&context.system_prompt.sections)
-                .map_err(|e| self.fail(entry, format!("failed to serialize sections: {e}")))?;
-            let tools = serde_json::to_value(context.tools)
-                .map_err(|e| self.fail(entry, format!("failed to serialize tools: {e}")))?;
-            let params = serde_json::to_value(context.params)
-                .map_err(|e| self.fail(entry, format!("failed to serialize params: {e}")))?;
-            let payload = json!({
-                "type": entry.event_name,
-                "messages": messages,
-                "system_prompt": {
-                    "sections": sections,
-                    "prompt": context.system_prompt.render(),
-                },
-                "tools": tools,
-                "params": params,
-            });
-            let reply = self.call(entry, payload, CancellationToken::new()).await?;
-            if reply.is_pass() {
-                continue;
-            }
-            let LuaReply::Table(json) = reply else {
-                return Err(self.fail(entry, "expected table, nil, or false"));
-            };
-            match json {
-                JsonValue::Array(_) => {
-                    *context.messages =
-                        parse_messages_json(json).map_err(|e| self.fail(entry, e))?;
-                }
-                JsonValue::Object(map) => {
-                    if let Some(decision) =
-                        parse_decision(&map, &entry.event_name).map_err(|e| self.fail(entry, e))?
-                    {
-                        unsupported_decision(&entry.event_name, decision.clone())
-                            .map_err(|e| self.fail(entry, e))?;
-                        if matches!(decision, Decision::Continue) {
-                            continue;
-                        }
-                    }
-                    if let Some(messages_val) = map.get("messages") {
-                        *context.messages = parse_messages_json(messages_val.clone())
-                            .map_err(|e| self.fail(entry, e))?;
-                    }
-                }
-                other => {
-                    return Err(self.fail(
-                        entry,
-                        format!("expected table, got {}", json_type_name(&other)),
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    async fn before_provider_request(
-        &self,
-        request: &mut ModelRequest,
-    ) -> Result<HookDecision, LoomError> {
-        for entry in self.hooks_for(IsolatedHookKind::BeforeProviderRequest) {
-            let messages = serde_json::to_value(&request.messages)
-                .map_err(|e| self.fail(entry, format!("failed to serialize messages: {e}")))?;
-            let tools = serde_json::to_value(&request.tools)
-                .map_err(|e| self.fail(entry, format!("failed to serialize tools: {e}")))?;
-            let params = serde_json::to_value(&request.params)
-                .map_err(|e| self.fail(entry, format!("failed to serialize params: {e}")))?;
-            let mut payload = Map::new();
-            payload.insert("type".to_string(), json!(entry.event_name));
-            payload.insert("model".to_string(), json!(request.model));
-            if let Some(system) = &request.system {
-                payload.insert("system".to_string(), json!(system));
-            }
-            payload.insert("messages".to_string(), messages);
-            payload.insert("tools".to_string(), tools);
-            payload.insert("params".to_string(), params);
-            let reply = self
-                .call(entry, JsonValue::Object(payload), CancellationToken::new())
-                .await?;
-            if reply.is_pass() {
-                continue;
-            }
-            let LuaReply::Table(JsonValue::Object(map)) = reply else {
-                return Err(self.fail(entry, "expected object table, nil, or false"));
-            };
-            if let Some(decision) =
-                parse_decision(&map, &entry.event_name).map_err(|e| self.fail(entry, e))?
-            {
-                match decision {
-                    Decision::Continue => continue,
-                    Decision::Deny(reason) => return Ok(HookDecision::Deny(reason)),
-                    Decision::Ask(reason) => return Ok(HookDecision::Ask(reason)),
-                    Decision::Modify => {
-                        apply_modify_before_model(&map, request)
-                            .map_err(|e| self.fail(entry, e))?;
-                        continue;
-                    }
-                }
-            }
-            if let Some(JsonValue::String(reason)) = map.get("deny") {
-                return Ok(HookDecision::Deny(reason.clone()));
-            }
-            apply_modify_before_model(&map, request).map_err(|e| self.fail(entry, e))?;
-        }
-        Ok(HookDecision::Continue)
-    }
-}
-
-fn apply_tool_rewrite(
-    map: &Map<String, JsonValue>,
-    call: &mut ToolCallContext,
-) -> Result<(), String> {
-    if let Some(value) = map.get("arguments") {
-        call.arguments = value.clone();
-    }
-    if let Some(value) = map.get("tool_name") {
-        match value {
-            JsonValue::String(name) => call.tool_name = name.clone(),
-            other => {
-                return Err(format!(
-                    "invalid `tool_name` value: expected string, got {}",
-                    json_type_name(other)
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
 pub(crate) struct IsolatedMiddleware {
     vm: IsolatedVm,
     id: String,
     callbacks: Vec<(IsolatedMiddlewarePoint, String)>,
+    bound_scope: Option<AbiExecutionScope>,
 }
 
 impl IsolatedMiddleware {
@@ -497,8 +144,20 @@ impl IsolatedMiddleware {
         vm: IsolatedVm,
         id: String,
         callbacks: Vec<(IsolatedMiddlewarePoint, String)>,
+        bound_scope: Option<AbiExecutionScope>,
     ) -> Self {
-        Self { vm, id, callbacks }
+        Self {
+            vm,
+            id,
+            callbacks,
+            bound_scope,
+        }
+    }
+
+    fn resolve_scope(&self) -> AbiExecutionScope {
+        self.bound_scope
+            .clone()
+            .unwrap_or_else(|| self.vm.current_scope())
     }
 
     fn key(&self, point: IsolatedMiddlewarePoint) -> Option<&str> {
@@ -532,7 +191,7 @@ impl IsolatedMiddleware {
             return Ok(LuaReply::Nil);
         };
         self.vm
-            .invoke(key.to_string(), payload, default_scope(), cancel)
+            .invoke(key.to_string(), payload, self.resolve_scope(), cancel)
             .await
             .map_err(|msg| self.fail(point, msg))
     }
@@ -622,7 +281,9 @@ impl Middleware for IsolatedMiddleware {
             LuaReply::Nil | LuaReply::Bool(false) => next(call).await,
             LuaReply::Table(JsonValue::Object(map)) => {
                 let mut updated = call;
-                if let Err(e) = apply_tool_rewrite(&map, &mut updated) {
+                if let Err(e) =
+                    apply_tool_rewrite(&map, &mut updated.tool_name, &mut updated.arguments)
+                {
                     let error = self.fail(point, e);
                     return ToolResult::with_error(error.clone(), error.message);
                 }
@@ -715,6 +376,84 @@ impl Middleware for IsolatedMiddleware {
     }
 }
 
+pub(crate) struct IsolatedProvider {
+    vm: IsolatedVm,
+    name: String,
+    callback_key: String,
+    bound_scope: Option<AbiExecutionScope>,
+}
+
+impl IsolatedProvider {
+    pub(crate) fn new(
+        vm: IsolatedVm,
+        name: String,
+        callback_key: String,
+        bound_scope: Option<AbiExecutionScope>,
+    ) -> Self {
+        Self {
+            vm,
+            name,
+            callback_key,
+            bound_scope,
+        }
+    }
+
+    fn resolve_scope(&self) -> AbiExecutionScope {
+        self.bound_scope
+            .clone()
+            .unwrap_or_else(|| self.vm.current_scope())
+    }
+
+    fn provider_error_stream(&self, message: String) -> ModelStream {
+        self.vm
+            .record_error(format!("provider:{}: {message}", self.name));
+        let event = ModelEvent::Error(LoomError::provider(format!(
+            "extension provider `{}` failed: {message}",
+            self.name
+        )));
+        futures::stream::once(async move { event }).boxed()
+    }
+}
+
+impl ModelProvider for IsolatedProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn stream(&self, request: ModelRequest) -> ModelStream {
+        let mut payload = Map::new();
+        payload.insert("model".into(), json!(request.model));
+        if let Some(system) = &request.system {
+            payload.insert("system".into(), json!(system));
+        }
+        let Ok(messages) = serde_json::to_value(&request.messages) else {
+            return self.provider_error_stream("failed to serialize messages".to_string());
+        };
+        let Ok(tools) = serde_json::to_value(&request.tools) else {
+            return self.provider_error_stream("failed to serialize tools".to_string());
+        };
+        let Ok(params) = serde_json::to_value(&request.params) else {
+            return self.provider_error_stream("failed to serialize params".to_string());
+        };
+        payload.insert("messages".into(), messages);
+        payload.insert("tools".into(), tools);
+        payload.insert("params".into(), params);
+
+        let (events, receiver) = futures::channel::mpsc::unbounded::<ModelEvent>();
+        if let Err(message) = self.vm.send_stream(
+            self.callback_key.clone(),
+            self.name.clone(),
+            JsonValue::Object(payload),
+            self.resolve_scope(),
+            CancellationToken::new(),
+            events,
+        ) {
+            return self.provider_error_stream(message);
+        }
+        receiver.boxed()
+    }
+}
+
 pub(crate) struct IsolatedCommand {
     vm: IsolatedVm,
     spec: RichCommandSpec,
@@ -771,5 +510,210 @@ impl AbiCommand for IsolatedCommand {
             output,
             output_mode: Some(self.spec.output_mode),
         })
+    }
+}
+
+pub(crate) struct IsolatedSessionMutationHandler {
+    vm: IsolatedVm,
+    kind: IsolatedSessionMutationKind,
+    event_name: String,
+    callback_key: String,
+    bound_scope: Option<AbiExecutionScope>,
+}
+
+impl IsolatedSessionMutationHandler {
+    pub(crate) fn new(
+        vm: IsolatedVm,
+        kind: IsolatedSessionMutationKind,
+        event_name: String,
+        callback_key: String,
+        bound_scope: Option<AbiExecutionScope>,
+    ) -> Self {
+        Self {
+            vm,
+            kind,
+            event_name,
+            callback_key,
+            bound_scope,
+        }
+    }
+
+    fn fail(&self, message: impl Into<String>) -> LoomError {
+        let message = message.into();
+        self.vm
+            .record_error(format!("hook:{}: {message}", self.event_name));
+        LoomError::new(
+            ErrorKind::Internal,
+            format!("extension hook `{}` failed: {message}", self.event_name),
+        )
+        .with_phase(ErrorPhase::Hook)
+    }
+}
+
+#[async_trait]
+impl AbiSessionMutationHandler for IsolatedSessionMutationHandler {
+    async fn before_mutation(
+        &self,
+        mutation: &SessionMutation,
+        scope: &AbiExecutionScope,
+    ) -> Result<SessionMutationDecision, LoomError> {
+        if !self.kind.matches(mutation) {
+            return Ok(SessionMutationDecision::Continue);
+        }
+        let mut payload = serde_json::to_value(mutation)
+            .map_err(|e| self.fail(format!("failed to serialize session mutation: {e}")))?;
+        if let JsonValue::Object(map) = &mut payload {
+            map.insert("type".to_string(), json!(self.event_name));
+        }
+        let active_scope = self.bound_scope.clone().unwrap_or_else(|| scope.clone());
+        let reply = self
+            .vm
+            .invoke(
+                self.callback_key.clone(),
+                payload,
+                active_scope,
+                CancellationToken::new(),
+            )
+            .await
+            .map_err(|e| self.fail(e))?;
+        parse_session_mutation_decision(reply).map_err(|e| self.fail(e))
+    }
+}
+
+fn veto_reason(map: &Map<String, JsonValue>, what: &str) -> Result<String, String> {
+    match map.get("reason") {
+        Some(JsonValue::String(reason)) if !reason.is_empty() => Ok(reason.clone()),
+        Some(JsonValue::String(_)) => Err(format!(
+            "invalid session mutation veto: `{what}` reason must not be empty"
+        )),
+        Some(other) => Err(format!(
+            "invalid session mutation veto: `{what}` reason must be a non-empty string, got {}",
+            json_type_name(other)
+        )),
+        None => Err("invalid session mutation veto: missing required field `reason`".to_string()),
+    }
+}
+
+fn parse_session_mutation_decision(reply: LuaReply) -> Result<SessionMutationDecision, String> {
+    match reply {
+        LuaReply::Nil | LuaReply::Bool(false) => Ok(SessionMutationDecision::Continue),
+        LuaReply::Table(JsonValue::Object(map)) => {
+            if let Some(action) = map.get("action") {
+                let action = action.as_str().ok_or_else(|| {
+                    format!(
+                        "invalid session mutation `action`: expected string, got {}",
+                        json_type_name(action)
+                    )
+                })?;
+                if action != "veto" {
+                    return Err(format!(
+                        "invalid session mutation `action` value `{action}`: expected veto"
+                    ));
+                }
+                return Ok(SessionMutationDecision::Veto(veto_reason(&map, "action")?));
+            }
+            for key in ["veto", "deny"] {
+                if let Some(value) = map.get(key) {
+                    return match value {
+                        JsonValue::String(reason) if !reason.is_empty() => {
+                            Ok(SessionMutationDecision::Veto(reason.clone()))
+                        }
+                        JsonValue::String(_) => Err(format!(
+                            "invalid session mutation `{key}` reason: must not be empty"
+                        )),
+                        other => Err(format!(
+                            "invalid session mutation `{key}` reason: expected non-empty string, got {}",
+                            json_type_name(other)
+                        )),
+                    };
+                }
+            }
+            Err("invalid session mutation decision: expected `{ veto = ... }`, `{ deny = ... }`, or `{ action = \"veto\", reason = ... }`".to_string())
+        }
+        LuaReply::Table(JsonValue::Array(_)) => {
+            Err("invalid session mutation decision: expected table object, got array".to_string())
+        }
+        other => Err(format!(
+            "invalid session mutation decision: expected table or nil, got {}",
+            other.type_name()
+        )),
+    }
+}
+
+pub(crate) struct IsolatedResourceDiscoveryHook {
+    vm: IsolatedVm,
+    event_name: String,
+    callback_key: String,
+    bound_scope: Option<AbiExecutionScope>,
+}
+
+impl IsolatedResourceDiscoveryHook {
+    pub(crate) fn new(
+        vm: IsolatedVm,
+        event_name: String,
+        callback_key: String,
+        bound_scope: Option<AbiExecutionScope>,
+    ) -> Self {
+        Self {
+            vm,
+            event_name,
+            callback_key,
+            bound_scope,
+        }
+    }
+
+    fn fail(&self, message: impl Into<String>) -> LoomError {
+        let message = message.into();
+        self.vm
+            .record_error(format!("hook:{}: {message}", self.event_name));
+        LoomError::new(
+            ErrorKind::Internal,
+            format!("extension hook `{}` failed: {message}", self.event_name),
+        )
+        .with_phase(ErrorPhase::Hook)
+    }
+}
+
+#[async_trait]
+impl AbiResourceDiscoveryHook for IsolatedResourceDiscoveryHook {
+    async fn discover(
+        &self,
+        context: JsonValue,
+        scope: &AbiExecutionScope,
+    ) -> Result<JsonValue, LoomError> {
+        let mut payload = match context {
+            JsonValue::Object(map) => map,
+            _ => Map::new(),
+        };
+        payload.insert("type".to_string(), json!(self.event_name));
+        payload.insert("event".to_string(), json!(self.event_name));
+        let active_scope = self.bound_scope.clone().unwrap_or_else(|| scope.clone());
+        let reply = self
+            .vm
+            .invoke(
+                self.callback_key.clone(),
+                JsonValue::Object(payload),
+                active_scope,
+                CancellationToken::new(),
+            )
+            .await
+            .map_err(|e| self.fail(e))?;
+        if reply.is_pass() {
+            return Ok(json!({ "skills": [], "prompts": [], "themes": [] }));
+        }
+        let LuaReply::Table(JsonValue::Object(mut map)) = reply else {
+            return Err(self.fail(format!(
+                "invalid return from {} hook: expected table or nil, got {}",
+                self.event_name,
+                reply.type_name()
+            )));
+        };
+        // Empty Lua tables serialize as `{}`; normalize list fields to `[]`.
+        for key in ["skills", "prompts", "themes"] {
+            if matches!(map.get(key), Some(JsonValue::Object(empty)) if empty.is_empty()) {
+                map.insert(key.to_string(), json!([]));
+            }
+        }
+        Ok(JsonValue::Object(map))
     }
 }

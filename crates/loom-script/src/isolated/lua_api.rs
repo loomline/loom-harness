@@ -1,20 +1,30 @@
 //! Registration API surface installed inside each isolated per-extension VM.
 //!
-//! Host-service bridge methods live in [`super::bridge`].
+//! Host-service bridge methods live in [`super::bridge`] and
+//! [`super::bridge_ctx`].
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use loom_core::{ExecutionMode, ToolAnnotations, ToolScope};
-use loom_ext::abi::{CommandOutputMode, HostServiceRouter, ResourceKind, RichCommandSpec};
+use loom_ext::abi::{
+    COMMAND_REGISTER, CapabilityGrant, CommandOutputMode, EVENT_SUBSCRIBE, HOOK_REGISTER,
+    HostServiceRouter, MIDDLEWARE_REGISTER, PROVIDER_REGISTER, ResourceKind, RichCommandSpec,
+    SKILL_REGISTER, SUBAGENT_REGISTER, TEMPLATE_REGISTER, TOOL_REGISTER,
+};
+use loom_subagent::decode_subagent_definition;
 use mlua::{Function, Lua, Result as LuaResult, Table, Value};
 use serde_json::{Value as JsonValue, json};
 
-use crate::convert::{field, lua_to_json};
-use crate::isolated::bridge::{install_bus, install_cache, install_session_helpers, install_ui};
+use crate::convert::{field, json_to_lua, lua_to_json};
+use crate::isolated::bridge::{
+    install_bus, install_cache, install_ephemeral, install_jobs, install_model_complete,
+    install_session_helpers, install_ui,
+};
 use crate::isolated::vm::ActiveVmCall;
 use crate::json_api::install_json;
 use crate::runtime::CALLBACKS_KEY;
@@ -25,23 +35,66 @@ use crate::tool_meta::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IsolatedHookKind {
+    TransformInput,
+    TransformContext,
+    ConvertToLlm,
+    BeforeProviderRequest,
+    AfterProviderResponse,
     BeforeToolCall,
     AfterToolCall,
     OnSystemPrompt,
-    TransformContext,
-    BeforeProviderRequest,
+    RequestContext,
+    ToolLoadout,
+    ModelSelect,
+    ThinkingSelect,
+    ProviderHeaders,
 }
 
 impl IsolatedHookKind {
     fn parse(name: &str) -> Option<Self> {
         match name {
+            "transform_input" => Some(Self::TransformInput),
+            "transform_context" | "context" => Some(Self::TransformContext),
+            "convert_to_llm" => Some(Self::ConvertToLlm),
+            "before_provider_request" | "before_model_call" => Some(Self::BeforeProviderRequest),
+            "after_provider_response" | "after_model_call" => Some(Self::AfterProviderResponse),
             "before_tool_call" => Some(Self::BeforeToolCall),
             "after_tool_call" => Some(Self::AfterToolCall),
             "on_system_prompt" => Some(Self::OnSystemPrompt),
-            "transform_context" | "context" => Some(Self::TransformContext),
-            "before_provider_request" | "before_model_call" => Some(Self::BeforeProviderRequest),
+            "request_context" => Some(Self::RequestContext),
+            "tool_loadout" => Some(Self::ToolLoadout),
+            "model_select" => Some(Self::ModelSelect),
+            "thinking_select" => Some(Self::ThinkingSelect),
+            "provider_headers" => Some(Self::ProviderHeaders),
             _ => None,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IsolatedSessionMutationKind {
+    Switch,
+    Fork,
+    Tree,
+}
+
+impl IsolatedSessionMutationKind {
+    fn parse(name: &str) -> Option<Self> {
+        match name {
+            "session_before_switch" => Some(Self::Switch),
+            "session_before_fork" => Some(Self::Fork),
+            "session_before_tree" => Some(Self::Tree),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn matches(self, mutation: &loom_ext::abi::SessionMutation) -> bool {
+        matches!(
+            (self, mutation),
+            (Self::Switch, loom_ext::abi::SessionMutation::Switch { .. })
+                | (Self::Fork, loom_ext::abi::SessionMutation::Fork { .. })
+                | (Self::Tree, loom_ext::abi::SessionMutation::Tree { .. })
+        )
     }
 }
 
@@ -51,7 +104,19 @@ pub(crate) enum IsolatedLifecycleKind {
     SessionShutdown,
     SessionForked,
     SessionTreeNavigated,
+    AgentStart,
+    AgentEnd,
+    TurnStart,
+    TurnEnd,
+    ModelCallStart,
+    ModelCallEnd,
+    ToolCallStart,
+    ToolCallEnd,
+    SystemPromptAssembled,
     AgentSettled,
+    ExtensionInputResult,
+    ModelComplete,
+    Custom,
 }
 
 impl IsolatedLifecycleKind {
@@ -61,7 +126,19 @@ impl IsolatedLifecycleKind {
             "session_shutdown" => Some(Self::SessionShutdown),
             "session_forked" => Some(Self::SessionForked),
             "session_tree_navigated" => Some(Self::SessionTreeNavigated),
+            "agent_start" => Some(Self::AgentStart),
+            "agent_end" => Some(Self::AgentEnd),
+            "turn_start" => Some(Self::TurnStart),
+            "turn_end" => Some(Self::TurnEnd),
+            "model_call_start" => Some(Self::ModelCallStart),
+            "model_call_end" => Some(Self::ModelCallEnd),
+            "tool_call_start" => Some(Self::ToolCallStart),
+            "tool_call_end" => Some(Self::ToolCallEnd),
+            "system_prompt_assembled" | "system_prompt" => Some(Self::SystemPromptAssembled),
             "agent_settled" => Some(Self::AgentSettled),
+            "extension_input_result" => Some(Self::ExtensionInputResult),
+            "model_complete" => Some(Self::ModelComplete),
+            "custom" => Some(Self::Custom),
             _ => None,
         }
     }
@@ -110,8 +187,18 @@ pub(crate) enum IsolatedRegistration {
         event_name: String,
         callback_key: String,
     },
+    SessionMutation {
+        kind: IsolatedSessionMutationKind,
+        event_name: String,
+        callback_key: String,
+    },
+    ResourceDiscovery {
+        event_name: String,
+        callback_key: String,
+    },
     Lifecycle {
         kind: IsolatedLifecycleKind,
+        event_name: String,
         callback_key: String,
     },
     Bus {
@@ -125,6 +212,11 @@ pub(crate) enum IsolatedRegistration {
     Command {
         spec: RichCommandSpec,
         callback_key: String,
+    },
+    Provider {
+        name: String,
+        callback_key: String,
+        catalog_models: Vec<JsonValue>,
     },
     Resource {
         kind: ResourceKind,
@@ -144,6 +236,9 @@ pub(crate) struct IsolatedSetupState {
     pub(crate) generation: u64,
     pub(crate) root_dir: Option<PathBuf>,
     pub(crate) config: JsonValue,
+    pub(crate) grant: CapabilityGrant,
+    pub(crate) model_catalog: Option<JsonValue>,
+    pub(crate) ephemeral: BTreeMap<String, JsonValue>,
     pub(crate) callback_timeout: Duration,
     pub(crate) router: Arc<dyn HostServiceRouter>,
     pub(crate) active_call: Option<ActiveVmCall>,
@@ -153,11 +248,14 @@ pub(crate) struct IsolatedSetupState {
 }
 
 impl IsolatedSetupState {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         extension_id: String,
         generation: u64,
         root_dir: Option<PathBuf>,
         config: JsonValue,
+        grant: CapabilityGrant,
+        model_catalog: Option<JsonValue>,
         callback_timeout: Duration,
         router: Arc<dyn HostServiceRouter>,
     ) -> Self {
@@ -166,6 +264,9 @@ impl IsolatedSetupState {
             generation,
             root_dir,
             config,
+            grant,
+            model_catalog,
+            ephemeral: BTreeMap::new(),
             callback_timeout,
             router,
             active_call: None,
@@ -194,6 +295,13 @@ impl IsolatedSetupState {
                 "{what} can only be called while extension scripts are loading"
             )))
         }
+    }
+
+    pub(crate) fn begin_registration(&self, what: &str, capability: &str) -> LuaResult<()> {
+        self.ensure_accepting(what)?;
+        self.grant
+            .require(capability)
+            .map_err(|error| reg_err(format!("{what}: {}", error.message)))
     }
 }
 
@@ -315,14 +423,78 @@ pub(crate) fn setup_isolated_lua(
     install_tool_registration(lua, &loom, state)?;
     install_hook_registration(lua, &loom, state)?;
     install_command_registration(lua, &loom, state)?;
+    install_provider_registration(lua, &loom, state)?;
     install_middleware_registration(lua, &loom, state)?;
     install_slot_and_resources(lua, &loom, state)?;
+    install_models(lua, &loom, state)?;
+    install_model_complete(lua, &loom, state)?;
+    install_jobs(lua, &loom, state)?;
+    install_ephemeral(lua, &loom, state)?;
     install_bus(lua, &loom, state)?;
     install_cache(lua, &loom, state)?;
     install_ui(lua, &loom, state)?;
     install_session_helpers(lua, &loom, state)?;
 
     lua.globals().set("loom", loom)?;
+    Ok(())
+}
+
+fn install_models(
+    lua: &Lua,
+    loom: &Table,
+    state: &Rc<RefCell<IsolatedSetupState>>,
+) -> LuaResult<()> {
+    let entries = match state.borrow().model_catalog.clone() {
+        Some(JsonValue::Array(entries)) => entries,
+        _ => Vec::new(),
+    };
+    let models = lua.create_table()?;
+    let list_entries = entries.clone();
+    models.set(
+        "list",
+        lua.create_function(move |lua, ()| {
+            json_to_lua(lua, &JsonValue::Array(list_entries.clone()))
+        })?,
+    )?;
+    let get_entries = entries.clone();
+    models.set(
+        "get",
+        lua.create_function(move |lua, id: Value| {
+            let id = match id {
+                Value::String(id) => id.to_string_lossy(),
+                other => {
+                    return Err(reg_err(format!(
+                        "loom.models.get: model id must be a string, got {}",
+                        other.type_name()
+                    )));
+                }
+            };
+            let found = get_entries
+                .iter()
+                .find(|entry| entry.get("id").and_then(JsonValue::as_str) == Some(id.as_ref()));
+            match found {
+                Some(entry) => json_to_lua(lua, entry),
+                None => Ok(Value::Nil),
+            }
+        })?,
+    )?;
+    let mut providers: Vec<String> = entries
+        .iter()
+        .filter_map(|entry| {
+            entry
+                .get("provider")
+                .and_then(JsonValue::as_str)
+                .map(str::to_string)
+        })
+        .collect();
+    providers.sort();
+    providers.dedup();
+    let providers_json = JsonValue::Array(providers.into_iter().map(JsonValue::String).collect());
+    models.set(
+        "providers",
+        lua.create_function(move |lua, ()| json_to_lua(lua, &providers_json))?,
+    )?;
+    loom.set("models", models)?;
     Ok(())
 }
 
@@ -335,7 +507,8 @@ fn install_tool_registration(
     loom.set(
         "register_tool",
         lua.create_function(move |lua, arg: Value| -> LuaResult<()> {
-            st.borrow().ensure_accepting("loom.register_tool")?;
+            st.borrow()
+                .begin_registration("loom.register_tool", TOOL_REGISTER)?;
             let spec = expect_table(arg, "loom.register_tool")?;
             let name = required_string(&spec, "name", "loom.register_tool")?;
             if name.trim().is_empty() {
@@ -456,7 +629,6 @@ fn install_hook_registration(
     loom.set(
         "on",
         lua.create_function(move |lua, (event_name, callback): (Value, Value)| {
-            st.borrow().ensure_accepting("loom.on")?;
             let event_name = match event_name {
                 Value::String(s) => s.to_string_lossy(),
                 other => {
@@ -466,6 +638,21 @@ fn install_hook_registration(
                     )));
                 }
             };
+            let is_notification = IsolatedLifecycleKind::parse(&event_name).is_some();
+            let is_hook = IsolatedHookKind::parse(&event_name).is_some()
+                || IsolatedSessionMutationKind::parse(&event_name).is_some()
+                || event_name == "resource_discovery";
+            if !is_notification && !is_hook {
+                return Err(reg_err(format!(
+                    "loom.on: unknown hook event `{event_name}` (expected a hook point, life cycle event, or on_system_prompt)"
+                )));
+            }
+            let capability = if is_notification {
+                EVENT_SUBSCRIBE
+            } else {
+                HOOK_REGISTER
+            };
+            st.borrow().begin_registration("loom.on", capability)?;
             let func = match callback {
                 Value::Function(f) => f,
                 other => {
@@ -487,6 +674,29 @@ fn install_hook_registration(
                     });
                 return Ok(());
             }
+            if let Some(kind) = IsolatedSessionMutationKind::parse(&event_name) {
+                let key = st.borrow_mut().next_key("session_mutation", &event_name);
+                store_callback(lua, &key, func)?;
+                st.borrow_mut()
+                    .registrations
+                    .push(IsolatedRegistration::SessionMutation {
+                        kind,
+                        event_name,
+                        callback_key: key,
+                    });
+                return Ok(());
+            }
+            if event_name == "resource_discovery" {
+                let key = st.borrow_mut().next_key("hook", &event_name);
+                store_callback(lua, &key, func)?;
+                st.borrow_mut()
+                    .registrations
+                    .push(IsolatedRegistration::ResourceDiscovery {
+                        event_name,
+                        callback_key: key,
+                    });
+                return Ok(());
+            }
             if let Some(kind) = IsolatedLifecycleKind::parse(&event_name) {
                 let key = st.borrow_mut().next_key("lifecycle", &event_name);
                 store_callback(lua, &key, func)?;
@@ -494,13 +704,12 @@ fn install_hook_registration(
                     .registrations
                     .push(IsolatedRegistration::Lifecycle {
                         kind,
+                        event_name,
                         callback_key: key,
                     });
                 return Ok(());
             }
-            Err(reg_err(format!(
-                "loom.on: unsupported event `{event_name}`"
-            )))
+            unreachable!()
         })?,
     )?;
     Ok(())
@@ -515,7 +724,8 @@ fn install_command_registration(
     loom.set(
         "register_command",
         lua.create_function(move |lua, arg: Value| {
-            st.borrow().ensure_accepting("loom.register_command")?;
+            st.borrow()
+                .begin_registration("loom.register_command", COMMAND_REGISTER)?;
             let table = expect_table(arg, "loom.register_command")?;
             let name = required_string(&table, "name", "loom.register_command")?;
             if name.trim().is_empty() || name.starts_with('/') {
@@ -545,6 +755,59 @@ fn install_command_registration(
     Ok(())
 }
 
+fn install_provider_registration(
+    lua: &Lua,
+    loom: &Table,
+    state: &Rc<RefCell<IsolatedSetupState>>,
+) -> LuaResult<()> {
+    let st = Rc::clone(state);
+    loom.set(
+        "register_provider",
+        lua.create_function(move |lua, arg: Value| {
+            st.borrow()
+                .begin_registration("loom.register_provider", PROVIDER_REGISTER)?;
+            let spec = expect_table(arg, "loom.register_provider")?;
+            let name = required_string(&spec, "name", "loom.register_provider")?;
+            if name.trim().is_empty() {
+                return Err(reg_err("loom.register_provider: `name` must not be empty"));
+            }
+            let context = format!("loom.register_provider `{name}`");
+            let stream = required_function(&spec, "stream", &context)?;
+            let catalog_models = match field(&spec, "models") {
+                Value::Nil => Vec::new(),
+                value @ Value::Table(_) => match lua_to_json(value)
+                    .map_err(|e| reg_err(format!("{context}: invalid `models`: {e}")))?
+                {
+                    JsonValue::Array(items) => items,
+                    JsonValue::Object(map) if map.is_empty() => Vec::new(),
+                    _ => {
+                        return Err(reg_err(format!(
+                            "{context}: `models` must be an array table"
+                        )));
+                    }
+                },
+                other => {
+                    return Err(reg_err(format!(
+                        "{context}: `models` must be a table, got {}",
+                        other.type_name()
+                    )));
+                }
+            };
+            let callback_key = st.borrow_mut().next_key("provider", &name);
+            store_callback(lua, &callback_key, stream)?;
+            st.borrow_mut()
+                .registrations
+                .push(IsolatedRegistration::Provider {
+                    name,
+                    callback_key,
+                    catalog_models,
+                });
+            Ok(())
+        })?,
+    )?;
+    Ok(())
+}
+
 fn install_middleware_registration(
     lua: &Lua,
     loom: &Table,
@@ -554,7 +817,8 @@ fn install_middleware_registration(
     loom.set(
         "register_middleware",
         lua.create_function(move |lua, arg: Value| {
-            st.borrow().ensure_accepting("loom.register_middleware")?;
+            st.borrow()
+                .begin_registration("loom.register_middleware", MIDDLEWARE_REGISTER)?;
             let spec = expect_table(arg, "loom.register_middleware")?;
             let explicit_name = optional_string(&spec, "name", "loom.register_middleware")?;
             let mut callbacks = Vec::new();
@@ -637,9 +901,13 @@ fn install_slot_and_resources(
     loom.set(
         "register_skill",
         lua.create_function(move |_, arg: Value| {
-            st.borrow().ensure_accepting("loom.register_skill")?;
+            st.borrow()
+                .begin_registration("loom.register_skill", SKILL_REGISTER)?;
             let spec = expect_table(arg, "loom.register_skill")?;
             let name = required_string(&spec, "name", "loom.register_skill")?;
+            if name.trim().is_empty() {
+                return Err(reg_err("loom.register_skill: `name` must not be empty"));
+            }
             let description = optional_string(&spec, "description", "loom.register_skill")?;
             let instructions = required_string(&spec, "instructions", "loom.register_skill")?;
             st.borrow_mut()
@@ -658,9 +926,13 @@ fn install_slot_and_resources(
     loom.set(
         "register_template",
         lua.create_function(move |_, arg: Value| {
-            st.borrow().ensure_accepting("loom.register_template")?;
+            st.borrow()
+                .begin_registration("loom.register_template", TEMPLATE_REGISTER)?;
             let spec = expect_table(arg, "loom.register_template")?;
             let name = required_string(&spec, "name", "loom.register_template")?;
+            if name.trim().is_empty() {
+                return Err(reg_err("loom.register_template: `name` must not be empty"));
+            }
             let description = optional_string(&spec, "description", "loom.register_template")?;
             let template = required_string(&spec, "template", "loom.register_template")?;
             st.borrow_mut()
@@ -679,12 +951,15 @@ fn install_slot_and_resources(
     loom.set(
         "register_subagent",
         lua.create_function(move |_, arg: Value| {
-            st.borrow().ensure_accepting("loom.register_subagent")?;
+            st.borrow()
+                .begin_registration("loom.register_subagent", SUBAGENT_REGISTER)?;
             let value =
                 lua_to_json(arg).map_err(|e| reg_err(format!("loom.register_subagent: {e}")))?;
             if !value.is_object() {
                 return Err(reg_err("loom.register_subagent: expected a table argument"));
             }
+            decode_subagent_definition(&value)
+                .map_err(|e| reg_err(format!("loom.register_subagent: {}", e.message)))?;
             st.borrow_mut()
                 .registrations
                 .push(IsolatedRegistration::Subagent(value));

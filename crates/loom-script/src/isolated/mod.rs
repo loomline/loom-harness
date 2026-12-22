@@ -7,6 +7,10 @@
 
 mod adapters;
 mod bridge;
+mod bridge_ctx;
+mod discovery;
+mod hook_parse;
+mod hooks;
 mod lua_api;
 mod vm;
 
@@ -18,19 +22,29 @@ use std::time::Duration;
 use async_trait::async_trait;
 use loom_core::{CancellationToken, LoomError};
 use loom_ext::abi::{
-    ABI_API_VERSION, AdapterGeneration, AdapterPreview, BusEnvelope, ExtensionContribution,
-    ExtensionContributionSet, ExtensionLoadError, ExtensionLoadSpec, HostServiceRouter,
-    LifecycleEvent, NamedMiddleware, ResourceContribution, RuntimeAdapter, ServiceCall,
-    ServiceError, ToolContribution,
+    ABI_API_VERSION, AbiExecutionScope, AdapterGeneration, AdapterPreview, BusEnvelope,
+    CapabilityGrant, ExtensionContribution, ExtensionContributionSet, ExtensionLoadError,
+    ExtensionLoadSpec, ExtensionOrigin, HostCapabilities, HostServiceRouter, LifecycleEvent,
+    NamedMiddleware, ProviderContribution, ResourceContribution, RuntimeAdapter,
+    SERVICE_INPUT_ADMISSION, ServiceCall, ServiceError, ToolContribution,
 };
-use serde_json::{Value as JsonValue, json};
+use serde_json::{Map, Value as JsonValue, json};
 
 use crate::DEFAULT_CALLBACK_TIMEOUT;
+use crate::convert::LuaReply;
 use crate::isolated::adapters::{
-    IsolatedCommand, IsolatedHook, IsolatedHookEntry, IsolatedMiddleware, IsolatedTool,
+    IsolatedCommand, IsolatedMiddleware, IsolatedProvider, IsolatedResourceDiscoveryHook,
+    IsolatedSessionMutationHandler, IsolatedTool,
 };
-use crate::isolated::lua_api::{IsolatedLifecycleKind, IsolatedRegistration};
+use crate::isolated::bridge::scope_to_lua_json;
+use crate::isolated::hooks::{IsolatedHook, IsolatedHookEntry};
+use crate::isolated::lua_api::{
+    IsolatedLifecycleKind, IsolatedMiddlewarePoint, IsolatedRegistration,
+    IsolatedSessionMutationKind, IsolatedToolSpec,
+};
 use crate::isolated::vm::IsolatedVm;
+
+pub use discovery::{LuaDiscoveryResult, discover_lua_specs, discover_lua_specs_in_dirs};
 
 const RUNTIME_KIND: &str = "lua";
 const DEFAULT_ENTRY: &str = "main.lua";
@@ -56,10 +70,135 @@ impl HostServiceRouter for PreviewRouter {
     }
 }
 
+#[derive(Clone)]
+enum RetainedItem {
+    Tool(IsolatedToolSpec),
+    Hook(IsolatedHookEntry),
+    SessionMutation {
+        kind: IsolatedSessionMutationKind,
+        event_name: String,
+        callback_key: String,
+    },
+    ResourceDiscovery {
+        event_name: String,
+        callback_key: String,
+    },
+    Middleware {
+        id: String,
+        callbacks: Vec<(IsolatedMiddlewarePoint, String)>,
+    },
+    Provider {
+        name: String,
+        callback_key: String,
+        catalog_models: Vec<JsonValue>,
+    },
+}
+
 struct LoadedVmHandlers {
+    extension_id: String,
+    origin: ExtensionOrigin,
     vm: IsolatedVm,
-    lifecycle: Vec<(IsolatedLifecycleKind, String)>,
+    lifecycle: Vec<(IsolatedLifecycleKind, String, String)>,
     bus: Vec<(String, String)>,
+    retained: Vec<RetainedItem>,
+    static_commands: Vec<Arc<dyn loom_ext::abi::AbiCommand>>,
+    static_resources: Vec<ResourceContribution>,
+    static_subagents: Vec<JsonValue>,
+    static_custom_slots: Vec<(String, JsonValue)>,
+}
+
+impl LoadedVmHandlers {
+    fn build_contribution(&self, bound_scope: Option<AbiExecutionScope>) -> ExtensionContribution {
+        let mut contribution = ExtensionContribution::new(&self.extension_id, self.origin.clone());
+        let mut hooks = Vec::new();
+        for item in &self.retained {
+            match item {
+                RetainedItem::Tool(spec) => {
+                    contribution.tools.push(ToolContribution::new(
+                        self.origin.clone(),
+                        Arc::new(IsolatedTool::new(
+                            self.vm.clone(),
+                            spec.clone(),
+                            bound_scope.clone(),
+                        )),
+                    ));
+                }
+                RetainedItem::Hook(entry) => hooks.push(entry.clone()),
+                RetainedItem::SessionMutation {
+                    kind,
+                    event_name,
+                    callback_key,
+                } => {
+                    contribution.session_mutations.push((
+                        self.extension_id.clone(),
+                        Arc::new(IsolatedSessionMutationHandler::new(
+                            self.vm.clone(),
+                            *kind,
+                            event_name.clone(),
+                            callback_key.clone(),
+                            bound_scope.clone(),
+                        )),
+                    ));
+                }
+                RetainedItem::ResourceDiscovery {
+                    event_name,
+                    callback_key,
+                } => {
+                    contribution.resource_discovery_hooks.push(Arc::new(
+                        IsolatedResourceDiscoveryHook::new(
+                            self.vm.clone(),
+                            event_name.clone(),
+                            callback_key.clone(),
+                            bound_scope.clone(),
+                        ),
+                    ));
+                }
+                RetainedItem::Middleware { id, callbacks } => {
+                    contribution.middlewares.push(NamedMiddleware::new(
+                        id.clone(),
+                        Arc::new(IsolatedMiddleware::new(
+                            self.vm.clone(),
+                            id.clone(),
+                            callbacks.clone(),
+                            bound_scope.clone(),
+                        )),
+                    ));
+                }
+                RetainedItem::Provider {
+                    name,
+                    callback_key,
+                    catalog_models,
+                } => {
+                    contribution.providers.push(
+                        ProviderContribution::new(
+                            name.clone(),
+                            Arc::new(IsolatedProvider::new(
+                                self.vm.clone(),
+                                name.clone(),
+                                callback_key.clone(),
+                                bound_scope.clone(),
+                            )),
+                        )
+                        .with_catalog_models(catalog_models.clone()),
+                    );
+                }
+            }
+        }
+        if !hooks.is_empty() {
+            contribution.hooks.push(Arc::new(IsolatedHook::new(
+                self.vm.clone(),
+                hooks,
+                bound_scope,
+            )));
+        }
+        contribution.commands = self.static_commands.clone();
+        contribution.resources = self.static_resources.clone();
+        contribution.subagents = self.static_subagents.clone();
+        for (slot, value) in &self.static_custom_slots {
+            contribution.push_custom_slot(slot.clone(), value.clone());
+        }
+        contribution
+    }
 }
 
 /// Live generation managed by [`LuaRuntimeAdapter`].
@@ -84,54 +223,73 @@ impl AdapterGeneration for LuaAdapterGeneration {
         &self.load_errors
     }
 
+    fn set_active_scope(&self, scope: AbiExecutionScope) {
+        for entry in &self.vms {
+            entry.vm.set_active_scope(scope.clone());
+        }
+    }
+
+    fn scoped_contributions(&self, scope: AbiExecutionScope) -> ExtensionContributionSet {
+        let mut set = ExtensionContributionSet::new();
+        for entry in &self.vms {
+            set.push(entry.build_contribution(Some(scope.clone())));
+        }
+        set
+    }
+
+    fn take_runtime_errors(&self) -> Vec<ExtensionLoadError> {
+        let mut errors = Vec::new();
+        for entry in &self.vms {
+            for message in entry.vm.take_runtime_errors() {
+                errors.push(ExtensionLoadError::new(
+                    &entry.extension_id,
+                    RUNTIME_KIND,
+                    message,
+                ));
+            }
+        }
+        errors
+    }
+
     async fn dispatch_lifecycle(
         &self,
         event: LifecycleEvent,
-        scope: loom_ext::abi::AbiExecutionScope,
+        scope: AbiExecutionScope,
     ) -> Result<(), LoomError> {
-        let (kind, payload) = match &event {
-            LifecycleEvent::SessionStart { reason, session_id } => (
-                IsolatedLifecycleKind::SessionStart,
-                json!({ "type": "session_start", "reason": reason, "session_id": session_id }),
-            ),
-            LifecycleEvent::SessionShutdown { reason } => (
-                IsolatedLifecycleKind::SessionShutdown,
-                json!({ "type": "session_shutdown", "reason": reason }),
-            ),
-            LifecycleEvent::SessionForked { new_session_id } => (
-                IsolatedLifecycleKind::SessionForked,
-                json!({ "type": "session_forked", "new_session_id": new_session_id }),
-            ),
-            LifecycleEvent::SessionTreeNavigated { leaf_id } => (
-                IsolatedLifecycleKind::SessionTreeNavigated,
-                json!({ "type": "session_tree_navigated", "leaf_id": leaf_id }),
-            ),
-            LifecycleEvent::AgentSettled {
-                branch,
-                reason,
-                error,
-            } => (
-                IsolatedLifecycleKind::AgentSettled,
-                json!({ "type": "agent_settled", "branch": branch, "reason": reason, "error": error }),
-            ),
-            _ => return Ok(()),
-        };
+        let (kind, base_payload) = lifecycle_to_payload(&event);
         for entry in &self.vms {
-            for (registered_kind, key) in &entry.lifecycle {
+            for (registered_kind, event_name, key) in &entry.lifecycle {
                 if *registered_kind != kind {
                     continue;
                 }
-                if let Err(error) = entry
+                let mut payload = base_payload.clone();
+                if let JsonValue::Object(map) = &mut payload {
+                    map.insert("type".to_string(), json!(event_name));
+                    apply_scope_payload(map, &scope);
+                }
+                match entry
                     .vm
                     .invoke(
                         key.clone(),
-                        payload.clone(),
+                        payload,
                         scope.clone(),
                         CancellationToken::new(),
                     )
                     .await
                 {
-                    entry.vm.record_error(format!("lifecycle: {error}"));
+                    Ok(reply) if kind == IsolatedLifecycleKind::AgentSettled => {
+                        if let Err(err) =
+                            forward_settled_continue(entry, self.generation, &scope, reply).await
+                        {
+                            entry.vm.record_error(format!("hook:{event_name}: {err}"));
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        entry
+                            .vm
+                            .record_error(format!("lifecycle:{event_name}: {error}"));
+                    }
                 }
             }
         }
@@ -139,12 +297,14 @@ impl AdapterGeneration for LuaAdapterGeneration {
     }
 
     async fn dispatch_bus(&self, envelope: BusEnvelope) -> Result<(), LoomError> {
-        let payload = json!({
-            "topic": envelope.topic,
-            "payload": envelope.payload,
-            "sender": envelope.sender,
-            "generation": envelope.generation,
-        });
+        let mut payload = Map::new();
+        apply_scope_payload(&mut payload, &envelope.scope);
+        payload.insert("type".to_string(), json!("bus"));
+        payload.insert("topic".to_string(), json!(envelope.topic));
+        payload.insert("payload".to_string(), envelope.payload);
+        payload.insert("sender".to_string(), json!(envelope.sender));
+        payload.insert("generation".to_string(), json!(envelope.generation));
+        let payload = JsonValue::Object(payload);
         for entry in &self.vms {
             for (topic, key) in &entry.bus {
                 if topic != &envelope.topic {
@@ -175,10 +335,194 @@ impl AdapterGeneration for LuaAdapterGeneration {
     }
 }
 
+async fn forward_settled_continue(
+    entry: &LoadedVmHandlers,
+    generation: u64,
+    scope: &AbiExecutionScope,
+    reply: LuaReply,
+) -> Result<(), String> {
+    if reply.is_pass() {
+        return Ok(());
+    }
+    let LuaReply::Table(JsonValue::Object(map)) = reply else {
+        return Err(format!(
+            "invalid agent_settled decision: expected table or nil, got {}",
+            reply.type_name()
+        ));
+    };
+    let action = map
+        .get("action")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| "missing required field `action` in agent_settled decision".to_string())?;
+    if action != "continue" {
+        return Err(format!(
+            "invalid agent_settled `action` value `{action}`: expected continue"
+        ));
+    }
+    let input = map
+        .get("input")
+        .and_then(JsonValue::as_object)
+        .ok_or_else(|| {
+            "missing required table field `input` in agent_settled decision".to_string()
+        })?;
+    let router = entry.vm.router();
+    if !router.supports_service(SERVICE_INPUT_ADMISSION) {
+        return Ok(());
+    }
+    let mut params = input.clone();
+    params
+        .entry("trigger".to_string())
+        .or_insert_with(|| json!("agent_settled"));
+    params
+        .entry("delivery".to_string())
+        .or_insert_with(|| json!("start_if_idle"));
+    let call = ServiceCall {
+        extension_id: entry.extension_id.clone(),
+        generation,
+        scope: scope.clone(),
+        cancel: CancellationToken::new(),
+        service: SERVICE_INPUT_ADMISSION.to_string(),
+        method: "request_input".to_string(),
+        params: JsonValue::Object(params),
+    };
+    router
+        .invoke(call)
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+fn apply_scope_payload(map: &mut Map<String, JsonValue>, scope: &AbiExecutionScope) {
+    let scope_value = scope_to_lua_json(scope);
+    if let Some(scope_map) = scope_value.as_object() {
+        for (key, value) in scope_map {
+            if !map.contains_key(key) {
+                map.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    map.insert("scope".to_string(), scope_value);
+}
+
+fn lifecycle_to_payload(event: &LifecycleEvent) -> (IsolatedLifecycleKind, JsonValue) {
+    match event {
+        LifecycleEvent::SessionStart { reason, session_id } => (
+            IsolatedLifecycleKind::SessionStart,
+            json!({ "reason": reason, "session_id": session_id }),
+        ),
+        LifecycleEvent::SessionShutdown { reason } => (
+            IsolatedLifecycleKind::SessionShutdown,
+            json!({ "reason": reason }),
+        ),
+        LifecycleEvent::SessionForked { new_session_id } => (
+            IsolatedLifecycleKind::SessionForked,
+            json!({ "new_session_id": new_session_id }),
+        ),
+        LifecycleEvent::SessionTreeNavigated { leaf_id } => (
+            IsolatedLifecycleKind::SessionTreeNavigated,
+            json!({ "leaf_id": leaf_id }),
+        ),
+        LifecycleEvent::AgentStart => (IsolatedLifecycleKind::AgentStart, json!({})),
+        LifecycleEvent::AgentEnd { reason } => {
+            (IsolatedLifecycleKind::AgentEnd, json!({ "reason": reason }))
+        }
+        LifecycleEvent::TurnStart { turn } => {
+            (IsolatedLifecycleKind::TurnStart, json!({ "turn": turn }))
+        }
+        LifecycleEvent::TurnEnd { turn } => {
+            (IsolatedLifecycleKind::TurnEnd, json!({ "turn": turn }))
+        }
+        LifecycleEvent::ModelCallStart { model } => (
+            IsolatedLifecycleKind::ModelCallStart,
+            json!({ "model": model }),
+        ),
+        LifecycleEvent::ModelCallEnd { message } => (
+            IsolatedLifecycleKind::ModelCallEnd,
+            json!({ "message": message }),
+        ),
+        LifecycleEvent::ToolCallStart {
+            tool_call_id,
+            tool_name,
+            arguments,
+        } => (
+            IsolatedLifecycleKind::ToolCallStart,
+            json!({
+                "tool_call_id": tool_call_id,
+                "tool_name": tool_name,
+                "arguments": arguments,
+            }),
+        ),
+        LifecycleEvent::ToolCallEnd {
+            tool_call_id,
+            tool_name,
+            is_error,
+        } => (
+            IsolatedLifecycleKind::ToolCallEnd,
+            json!({
+                "tool_call_id": tool_call_id,
+                "tool_name": tool_name,
+                "is_error": is_error,
+            }),
+        ),
+        LifecycleEvent::SystemPromptAssembled { prompt } => (
+            IsolatedLifecycleKind::SystemPromptAssembled,
+            json!({ "prompt": prompt }),
+        ),
+        LifecycleEvent::AgentSettled {
+            branch,
+            reason,
+            error,
+        } => (
+            IsolatedLifecycleKind::AgentSettled,
+            json!({ "branch": branch, "reason": reason, "error": error }),
+        ),
+        LifecycleEvent::ExtensionInputResult {
+            request_id,
+            outcome,
+            detail,
+        } => {
+            let outcome_str = match outcome {
+                loom_ext::abi::InputOutcome::Admitted { .. } => "admitted",
+                loom_ext::abi::InputOutcome::Refused(_) => "refused",
+            };
+            (
+                IsolatedLifecycleKind::ExtensionInputResult,
+                json!({
+                    "request_id": request_id,
+                    "outcome": outcome_str,
+                    "outcome_detail": outcome,
+                    "detail": detail,
+                }),
+            )
+        }
+        LifecycleEvent::ModelComplete {
+            job_id,
+            purpose,
+            status,
+            result,
+            error,
+        } => (
+            IsolatedLifecycleKind::ModelComplete,
+            json!({
+                "job_id": job_id,
+                "purpose": purpose,
+                "status": status,
+                "result": result,
+                "error": error,
+            }),
+        ),
+        LifecycleEvent::Custom { name, payload } => (
+            IsolatedLifecycleKind::Custom,
+            json!({ "name": name, "payload": payload }),
+        ),
+    }
+}
+
 /// [`RuntimeAdapter`] running each Lua extension in its own isolated VM.
 #[derive(Clone)]
 pub struct LuaRuntimeAdapter {
     callback_timeout: Duration,
+    model_catalog: Option<JsonValue>,
 }
 
 impl Default for LuaRuntimeAdapter {
@@ -191,11 +535,17 @@ impl LuaRuntimeAdapter {
     pub fn new() -> Self {
         Self {
             callback_timeout: DEFAULT_CALLBACK_TIMEOUT,
+            model_catalog: None,
         }
     }
 
     pub fn with_callback_timeout(mut self, timeout: Duration) -> Self {
         self.callback_timeout = timeout;
+        self
+    }
+
+    pub fn with_model_catalog(mut self, catalog: JsonValue) -> Self {
+        self.model_catalog = Some(catalog);
         self
     }
 
@@ -243,6 +593,17 @@ impl LuaRuntimeAdapter {
                 ));
             }
         }
+        let mut cap_set = loom_ext::abi::CapabilitySet::new();
+        for token in host_capabilities {
+            let _ = cap_set.insert(token);
+        }
+        let host_caps = HostCapabilities::from_set(cap_set);
+        let grant = CapabilityGrant::from_requirements(
+            spec.manifest.requires.iter().map(String::as_str),
+            &host_caps,
+        )
+        .map_err(|e| ExtensionLoadError::new(&spec.id, RUNTIME_KIND, e.message))?;
+
         let (entry_path, script) = read_entry_source(spec)
             .map_err(|msg| ExtensionLoadError::new(&spec.id, RUNTIME_KIND, msg))?;
 
@@ -251,16 +612,16 @@ impl LuaRuntimeAdapter {
             generation,
             spec.root_dir.clone(),
             spec.config.clone(),
+            grant,
+            self.model_catalog.clone(),
             self.callback_timeout,
             router,
         )
         .map_err(|msg| ExtensionLoadError::new(&spec.id, RUNTIME_KIND, msg))?;
 
         let scope = match &spec.root_dir {
-            Some(dir) => {
-                loom_ext::abi::AbiExecutionScope::root(&spec.id).with_workspace(dir.clone())
-            }
-            None => loom_ext::abi::AbiExecutionScope::root(&spec.id),
+            Some(dir) => AbiExecutionScope::root(&spec.id).with_workspace(dir.clone()),
+            None => AbiExecutionScope::root(&spec.id),
         };
         let outcome = vm
             .execute_script(entry_path, script, scope, CancellationToken::new())
@@ -272,32 +633,56 @@ impl LuaRuntimeAdapter {
             return Err(ExtensionLoadError::new(&spec.id, RUNTIME_KIND, error));
         }
 
-        let mut contribution = ExtensionContribution::new(&spec.id, spec.origin.clone());
-        let mut hooks = Vec::new();
+        let mut retained = Vec::new();
         let mut lifecycle = Vec::new();
         let mut bus = Vec::new();
+        let mut static_commands: Vec<Arc<dyn loom_ext::abi::AbiCommand>> = Vec::new();
+        let mut static_resources = Vec::new();
+        let mut static_subagents = Vec::new();
+        let mut static_custom_slots = Vec::new();
 
         for reg in outcome.registrations {
             match reg {
                 IsolatedRegistration::Tool(tool_spec) => {
-                    contribution.tools.push(ToolContribution::new(
-                        spec.origin.clone(),
-                        Arc::new(IsolatedTool::new(vm.clone(), tool_spec)),
-                    ));
+                    retained.push(RetainedItem::Tool(tool_spec));
                 }
                 IsolatedRegistration::Hook {
                     kind,
                     event_name,
                     callback_key,
                 } => {
-                    hooks.push(IsolatedHookEntry {
+                    retained.push(RetainedItem::Hook(IsolatedHookEntry {
+                        kind,
+                        event_name,
+                        callback_key,
+                    }));
+                }
+                IsolatedRegistration::SessionMutation {
+                    kind,
+                    event_name,
+                    callback_key,
+                } => {
+                    retained.push(RetainedItem::SessionMutation {
                         kind,
                         event_name,
                         callback_key,
                     });
                 }
-                IsolatedRegistration::Lifecycle { kind, callback_key } => {
-                    lifecycle.push((kind, callback_key));
+                IsolatedRegistration::ResourceDiscovery {
+                    event_name,
+                    callback_key,
+                } => {
+                    retained.push(RetainedItem::ResourceDiscovery {
+                        event_name,
+                        callback_key,
+                    });
+                }
+                IsolatedRegistration::Lifecycle {
+                    kind,
+                    event_name,
+                    callback_key,
+                } => {
+                    lifecycle.push((kind, event_name, callback_key));
                 }
                 IsolatedRegistration::Bus {
                     topic,
@@ -306,16 +691,24 @@ impl LuaRuntimeAdapter {
                     bus.push((topic, callback_key));
                 }
                 IsolatedRegistration::Middleware { id, callbacks } => {
-                    contribution.middlewares.push(NamedMiddleware::new(
-                        id.clone(),
-                        Arc::new(IsolatedMiddleware::new(vm.clone(), id, callbacks)),
-                    ));
+                    retained.push(RetainedItem::Middleware { id, callbacks });
+                }
+                IsolatedRegistration::Provider {
+                    name,
+                    callback_key,
+                    catalog_models,
+                } => {
+                    retained.push(RetainedItem::Provider {
+                        name,
+                        callback_key,
+                        catalog_models,
+                    });
                 }
                 IsolatedRegistration::Command {
                     spec: cmd_spec,
                     callback_key,
                 } => {
-                    contribution.commands.push(Arc::new(IsolatedCommand::new(
+                    static_commands.push(Arc::new(IsolatedCommand::new(
                         vm.clone(),
                         cmd_spec,
                         callback_key,
@@ -327,7 +720,7 @@ impl LuaRuntimeAdapter {
                     content,
                     metadata,
                 } => {
-                    contribution.resources.push(ResourceContribution {
+                    static_resources.push(ResourceContribution {
                         kind,
                         name,
                         path: None,
@@ -336,20 +729,29 @@ impl LuaRuntimeAdapter {
                     });
                 }
                 IsolatedRegistration::Subagent(value) => {
-                    contribution.subagents.push(value);
+                    static_subagents.push(value);
                 }
                 IsolatedRegistration::CustomSlot { slot, value } => {
-                    contribution.push_custom_slot(slot, value);
+                    static_custom_slots.push((slot, value));
                 }
             }
         }
-        if !hooks.is_empty() {
-            contribution
-                .hooks
-                .push(Arc::new(IsolatedHook::new(vm.clone(), hooks)));
-        }
+
+        let handlers = LoadedVmHandlers {
+            extension_id: spec.id.clone(),
+            origin: spec.origin.clone(),
+            vm,
+            lifecycle,
+            bus,
+            retained,
+            static_commands,
+            static_resources,
+            static_subagents,
+            static_custom_slots,
+        };
+        let contribution = handlers.build_contribution(None);
         if let Err(error) = contribution.validate() {
-            vm.shutdown(Duration::from_millis(50)).await;
+            handlers.vm.shutdown(Duration::from_millis(50)).await;
             return Err(ExtensionLoadError::new(
                 &spec.id,
                 RUNTIME_KIND,
@@ -357,7 +759,7 @@ impl LuaRuntimeAdapter {
             ));
         }
 
-        Ok((contribution, LoadedVmHandlers { vm, lifecycle, bus }))
+        Ok((contribution, handlers))
     }
 }
 

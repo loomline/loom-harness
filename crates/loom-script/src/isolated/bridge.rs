@@ -1,8 +1,9 @@
 //! Host-service bridge installed inside each isolated per-extension VM.
 //!
-//! Routes `loom.bus.publish`, `loom.cache.*`, `loom.ui.*`, `loom.append_entry`,
-//! `loom.set_state`, `ctx.invoke`, `ctx.request_input`, `ctx.execute_tool`, and
-//! `ctx.wait_for_idle` through [`loom_ext::abi::HostServiceRouter`].
+//! Routes `loom.bus.*`, `loom.cache.*`, `loom.ephemeral.*`, `loom.ui.*`,
+//! `loom.append_entry`, `loom.append_content`, `loom.set_state`,
+//! `loom.model.complete`, `loom.jobs.*`, and `ctx.*` through
+//! [`loom_ext::abi::HostServiceRouter`].
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -11,13 +12,14 @@ use std::time::Instant;
 
 use loom_core::CancellationToken;
 use loom_ext::abi::{
-    SERVICE_BUS, SERVICE_CACHE, SERVICE_INPUT_ADMISSION, SERVICE_NESTED_TOOL,
-    SERVICE_SESSION_CONTROL, SERVICE_SESSION_LOG, SERVICE_UI, ServiceCall,
+    AbiExecutionScope, EVENT_SUBSCRIBE, SERVICE_BUS, SERVICE_CACHE, SERVICE_JOBS,
+    SERVICE_SESSION_LOG, SERVICE_UI, ServiceCall,
 };
 use mlua::{Function, Lua, Result as LuaResult, Table, Value, Variadic};
 use serde_json::{Value as JsonValue, json};
 
 use crate::convert::{field, json_to_lua, lua_to_json, lua_value_to_text};
+use crate::isolated::bridge_ctx::attach_ctx_services;
 use crate::isolated::lua_api::{
     IsolatedRegistration, IsolatedSetupState, expect_table, optional_string, reg_err,
     store_callback,
@@ -25,7 +27,7 @@ use crate::isolated::lua_api::{
 use crate::runtime::APPEND_ENTRY_KEY;
 use crate::thread_bridge::block_on_context;
 
-fn invoke_router(
+pub(crate) fn invoke_router(
     state: &Rc<RefCell<IsolatedSetupState>>,
     what: &str,
     service: &str,
@@ -57,7 +59,7 @@ fn invoke_router(
     })
 }
 
-fn invoke_router_with_deadline(
+pub(crate) fn invoke_router_with_deadline(
     state: &Rc<RefCell<IsolatedSetupState>>,
     what: &str,
     service: &str,
@@ -116,6 +118,30 @@ fn invoke_router_with_deadline(
     })
 }
 
+/// Serializes an [`AbiExecutionScope`] for Lua, mirroring `host_metadata`
+/// into `host` so scripts reading `scope.host` or `ctx.host` stay compatible
+/// with the legacy `ExecutionScope` shape.
+pub(crate) fn scope_to_lua_json(scope: &AbiExecutionScope) -> JsonValue {
+    let mut value = serde_json::to_value(scope).unwrap_or(JsonValue::Null);
+    if let JsonValue::Object(map) = &mut value
+        && !map.contains_key("host")
+    {
+        let host = if scope.host_metadata.is_empty() {
+            json!({})
+        } else {
+            JsonValue::Object(
+                scope
+                    .host_metadata
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            )
+        };
+        map.insert("host".to_string(), host);
+    }
+    value
+}
+
 fn log_function(lua: &Lua) -> LuaResult<Function> {
     lua.create_function(|_, args: Variadic<Value>| -> LuaResult<()> {
         let parts: Vec<String> = args.iter().map(lua_value_to_text).collect();
@@ -132,6 +158,18 @@ fn log_function(lua: &Lua) -> LuaResult<Function> {
     })
 }
 
+fn validate_bus_topic(topic: &str) -> Result<(), String> {
+    if topic.trim().is_empty() {
+        return Err("topic must not be empty".to_string());
+    }
+    if topic.split('/').any(|seg| seg.trim().is_empty()) {
+        return Err(format!(
+            "invalid bus topic `{topic}`: segments must be non-empty and slash-separated"
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn install_bus(
     lua: &Lua,
     loom: &Table,
@@ -142,7 +180,8 @@ pub(crate) fn install_bus(
     bus.set(
         "subscribe",
         lua.create_function(move |lua, (topic, callback): (Value, Value)| {
-            st.borrow().ensure_accepting("loom.bus.subscribe")?;
+            st.borrow()
+                .begin_registration("loom.bus.subscribe", EVENT_SUBSCRIBE)?;
             let topic = match topic {
                 Value::String(s) => s.to_string_lossy(),
                 other => {
@@ -152,9 +191,7 @@ pub(crate) fn install_bus(
                     )));
                 }
             };
-            if topic.trim().is_empty() {
-                return Err(reg_err("loom.bus.subscribe: topic must not be empty"));
-            }
+            validate_bus_topic(&topic).map_err(|e| reg_err(format!("loom.bus.subscribe: {e}")))?;
             let func = match callback {
                 Value::Function(f) => f,
                 other => {
@@ -189,6 +226,7 @@ pub(crate) fn install_bus(
                     )));
                 }
             };
+            validate_bus_topic(&topic).map_err(|e| reg_err(format!("loom.bus.publish: {e}")))?;
             let payload_json = match payload {
                 Value::Nil => JsonValue::Null,
                 other => {
@@ -211,6 +249,58 @@ pub(crate) fn install_bus(
     Ok(())
 }
 
+pub(crate) fn install_ephemeral(
+    lua: &Lua,
+    loom: &Table,
+    state: &Rc<RefCell<IsolatedSetupState>>,
+) -> LuaResult<()> {
+    let ephemeral = lua.create_table()?;
+    let st = Rc::clone(state);
+    ephemeral.set(
+        "get",
+        lua.create_function(move |lua, key: Value| {
+            let key = required_key_arg("loom.ephemeral.get", key)?;
+            let value = st.borrow().ephemeral.get(&key).cloned();
+            match value {
+                Some(v) => json_to_lua(lua, &v),
+                None => Ok(Value::Nil),
+            }
+        })?,
+    )?;
+    let st = Rc::clone(state);
+    ephemeral.set(
+        "set",
+        lua.create_function(move |_, (key, value): (Value, Value)| -> LuaResult<bool> {
+            let key = required_key_arg("loom.ephemeral.set", key)?;
+            if matches!(value, Value::Nil) {
+                return Err(reg_err("loom.ephemeral.set: value is required"));
+            }
+            let json =
+                lua_to_json(value).map_err(|e| reg_err(format!("loom.ephemeral.set: {e}")))?;
+            st.borrow_mut().ephemeral.insert(key, json);
+            Ok(true)
+        })?,
+    )?;
+    let st = Rc::clone(state);
+    ephemeral.set(
+        "delete",
+        lua.create_function(move |_, key: Value| -> LuaResult<bool> {
+            let key = required_key_arg("loom.ephemeral.delete", key)?;
+            Ok(st.borrow_mut().ephemeral.remove(&key).is_some())
+        })?,
+    )?;
+    let st = Rc::clone(state);
+    ephemeral.set(
+        "clear",
+        lua.create_function(move |_, ()| -> LuaResult<bool> {
+            st.borrow_mut().ephemeral.clear();
+            Ok(true)
+        })?,
+    )?;
+    loom.set("ephemeral", ephemeral)?;
+    Ok(())
+}
+
 pub(crate) fn install_cache(
     lua: &Lua,
     loom: &Table,
@@ -221,15 +311,7 @@ pub(crate) fn install_cache(
     cache.set(
         "get",
         lua.create_function(move |lua, key: Value| {
-            let key = match key {
-                Value::String(s) => s.to_string_lossy(),
-                other => {
-                    return Err(reg_err(format!(
-                        "loom.cache.get: key must be a string, got {}",
-                        other.type_name()
-                    )));
-                }
-            };
+            let key = required_key_arg("loom.cache.get", key)?;
             let out = invoke_router(
                 &st,
                 "loom.cache.get",
@@ -238,26 +320,19 @@ pub(crate) fn install_cache(
                 json!({ "key": key }),
                 None,
             )?;
-            if out.is_null() {
+            let value = unwrap_single_field(out, "value");
+            if value.is_null() {
                 Ok(Value::Nil)
             } else {
-                json_to_lua(lua, &out)
+                json_to_lua(lua, &value)
             }
         })?,
     )?;
     let st = Rc::clone(state);
     cache.set(
         "set",
-        lua.create_function(move |_, (key, value): (Value, Value)| {
-            let key = match key {
-                Value::String(s) => s.to_string_lossy(),
-                other => {
-                    return Err(reg_err(format!(
-                        "loom.cache.set: key must be a string, got {}",
-                        other.type_name()
-                    )));
-                }
-            };
+        lua.create_function(move |_, (key, value): (Value, Value)| -> LuaResult<bool> {
+            let key = required_key_arg("loom.cache.set", key)?;
             let value_json =
                 lua_to_json(value).map_err(|e| reg_err(format!("loom.cache.set: {e}")))?;
             invoke_router(
@@ -268,22 +343,14 @@ pub(crate) fn install_cache(
                 json!({ "key": key, "value": value_json }),
                 None,
             )?;
-            Ok(())
+            Ok(true)
         })?,
     )?;
     let st = Rc::clone(state);
     cache.set(
         "delete",
         lua.create_function(move |lua, key: Value| {
-            let key = match key {
-                Value::String(s) => s.to_string_lossy(),
-                other => {
-                    return Err(reg_err(format!(
-                        "loom.cache.delete: key must be a string, got {}",
-                        other.type_name()
-                    )));
-                }
-            };
+            let key = required_key_arg("loom.cache.delete", key)?;
             let out = invoke_router(
                 &st,
                 "loom.cache.delete",
@@ -292,10 +359,137 @@ pub(crate) fn install_cache(
                 json!({ "key": key }),
                 None,
             )?;
-            json_to_lua(lua, &out)
+            let deleted = unwrap_single_field(out, "deleted");
+            json_to_lua(lua, &deleted)
+        })?,
+    )?;
+    let st = Rc::clone(state);
+    cache.set(
+        "list",
+        lua.create_function(move |lua, ()| {
+            let out = invoke_router(
+                &st,
+                "loom.cache.list",
+                SERVICE_CACHE,
+                "list",
+                json!({}),
+                None,
+            )?;
+            let keys = unwrap_single_field(out, "keys");
+            json_to_lua(lua, &keys)
         })?,
     )?;
     loom.set("cache", cache)?;
+    Ok(())
+}
+
+pub(crate) fn install_model_complete(
+    lua: &Lua,
+    loom: &Table,
+    state: &Rc<RefCell<IsolatedSetupState>>,
+) -> LuaResult<()> {
+    let model = lua.create_table()?;
+    let st = Rc::clone(state);
+    model.set(
+        "complete",
+        lua.create_function(move |_, arg: Value| -> LuaResult<String> {
+            let json =
+                lua_to_json(arg).map_err(|e| reg_err(format!("loom.model.complete: {e}")))?;
+            validate_model_complete_json(&json)
+                .map_err(|e| reg_err(format!("loom.model.complete: {e}")))?;
+            let out = invoke_router(
+                &st,
+                "loom.model.complete",
+                SERVICE_JOBS,
+                "submit_model_job",
+                json!({ "request": json }),
+                None,
+            )?;
+            extract_job_id(out, "loom.model.complete")
+        })?,
+    )?;
+    loom.set("model", model)?;
+    Ok(())
+}
+
+pub(crate) fn install_jobs(
+    lua: &Lua,
+    loom: &Table,
+    state: &Rc<RefCell<IsolatedSetupState>>,
+) -> LuaResult<()> {
+    let jobs = lua.create_table()?;
+    let st = Rc::clone(state);
+    jobs.set(
+        "submit",
+        lua.create_function(move |_, spec: Value| -> LuaResult<String> {
+            let json = lua_to_json(spec).map_err(|e| reg_err(format!("loom.jobs.submit: {e}")))?;
+            validate_submit_spec(&json).map_err(|e| reg_err(format!("loom.jobs.submit: {e}")))?;
+            validate_model_complete_json(&json)
+                .map_err(|e| reg_err(format!("loom.jobs.submit: {e}")))?;
+            let out = invoke_router(
+                &st,
+                "loom.jobs.submit",
+                SERVICE_JOBS,
+                "submit_model_job",
+                json!({ "request": json }),
+                None,
+            )?;
+            extract_job_id(out, "loom.jobs.submit")
+        })?,
+    )?;
+    let st = Rc::clone(state);
+    jobs.set(
+        "cancel",
+        lua.create_function(move |_, job_id: Value| -> LuaResult<bool> {
+            let job_id = required_key_arg("loom.jobs.cancel", job_id)?;
+            let out = invoke_router(
+                &st,
+                "loom.jobs.cancel",
+                SERVICE_JOBS,
+                "cancel_job",
+                json!({ "job_id": job_id }),
+                None,
+            )?;
+            Ok(extract_bool_ok(&out))
+        })?,
+    )?;
+    let st = Rc::clone(state);
+    let get_fn = lua.create_function(move |lua, job_id: Value| {
+        let job_id = required_key_arg("loom.jobs.get", job_id)?;
+        let out = invoke_router(
+            &st,
+            "loom.jobs.get",
+            SERVICE_JOBS,
+            "get_job",
+            json!({ "job_id": job_id }),
+            None,
+        )?;
+        let job = unwrap_single_field(out, "job");
+        if job.is_null() {
+            Ok(Value::Nil)
+        } else {
+            json_to_lua(lua, &job)
+        }
+    })?;
+    jobs.set("get", get_fn.clone())?;
+    jobs.set("status", get_fn)?;
+    let st = Rc::clone(state);
+    jobs.set(
+        "list",
+        lua.create_function(move |lua, ()| {
+            let out = invoke_router(
+                &st,
+                "loom.jobs.list",
+                SERVICE_JOBS,
+                "list_jobs",
+                json!({}),
+                None,
+            )?;
+            let list = unwrap_single_field(out, "jobs");
+            json_to_lua(lua, &list)
+        })?,
+    )?;
+    loom.set("jobs", jobs)?;
     Ok(())
 }
 
@@ -359,10 +553,7 @@ pub(crate) fn install_session_helpers(
             json!({ "namespace": namespace, "data": data_json }),
             None,
         )?;
-        Ok(out
-            .as_str()
-            .map(str::to_string)
-            .unwrap_or_else(|| out.to_string()))
+        Ok(extract_string_or_field(&out, "entry_id"))
     })?;
     // Store in registry so mutating the global `loom` table cannot hijack ctx.append_entry.
     lua.set_named_registry_value(APPEND_ENTRY_KEY, append_entry.clone())?;
@@ -370,9 +561,50 @@ pub(crate) fn install_session_helpers(
 
     let st = Rc::clone(state);
     loom.set(
+        "append_content",
+        lua.create_function(move |_, arg: Value| -> LuaResult<String> {
+            let payload =
+                lua_to_json(arg).map_err(|e| reg_err(format!("loom.append_content: {e}")))?;
+            let out = invoke_router(
+                &st,
+                "loom.append_content",
+                SERVICE_SESSION_LOG,
+                "append_content",
+                payload,
+                None,
+            )?;
+            Ok(extract_string_or_field(&out, "entry_id"))
+        })?,
+    )?;
+
+    let st = Rc::clone(state);
+    loom.set(
         "set_state",
-        lua.create_function(move |lua, arg: Value| {
-            let params = lua_to_json(arg).map_err(|e| reg_err(format!("loom.set_state: {e}")))?;
+        lua.create_function(move |_, arg: Value| -> LuaResult<String> {
+            let options = expect_table(arg, "loom.set_state")?;
+            let key = match field(&options, "key") {
+                Value::String(k) if !k.to_string_lossy().is_empty() => k.to_string_lossy(),
+                _ => {
+                    return Err(reg_err(
+                        "loom.set_state: `key` (state key) must be a non-empty string",
+                    ));
+                }
+            };
+            let value = field(&options, "value");
+            if matches!(value, Value::Nil) {
+                return Err(reg_err("loom.set_state: `value` is required"));
+            }
+            let value_json =
+                lua_to_json(value).map_err(|e| reg_err(format!("loom.set_state: {e}")))?;
+            let mut params = json!({ "key": key, "value": value_json });
+            let status_val = field(&options, "status");
+            if !matches!(status_val, Value::Nil) {
+                let status_json = lua_to_json(status_val)
+                    .map_err(|e| reg_err(format!("loom.set_state: invalid `status`: {e}")))?;
+                validate_state_status(&status_json)
+                    .map_err(|e| reg_err(format!("loom.set_state: {e}")))?;
+                params["status"] = status_json;
+            }
             let out = invoke_router(
                 &st,
                 "loom.set_state",
@@ -381,7 +613,7 @@ pub(crate) fn install_session_helpers(
                 params,
                 None,
             )?;
-            json_to_lua(lua, &out)
+            Ok(extract_string_or_field(&out, "entry_id"))
         })?,
     )?;
     Ok(())
@@ -407,12 +639,18 @@ pub(crate) fn build_isolated_ctx(
     }
     if let Some(workspace) = &active.scope.workspace {
         ctx.set("workspace", workspace.to_string_lossy().into_owned())?;
-    } else if let Some(root) = root_dir {
+    }
+    if let Some(config_dir) = active.scope.host_str("config_dir") {
+        ctx.set("config_dir", config_dir)?;
+    }
+    if let Some(root) = root_dir {
         ctx.set("extension_dir", root.to_string_lossy().into_owned())?;
     }
     ctx.set("config", json_to_lua(lua, &config)?)?;
-    let scope_json = serde_json::to_value(&active.scope)
-        .map_err(|e| reg_err(format!("failed to serialize scope: {e}")))?;
+    let scope_json = scope_to_lua_json(&active.scope);
+    if let Some(host) = scope_json.get("host") {
+        ctx.set("host", json_to_lua(lua, host)?)?;
+    }
     ctx.set("scope", json_to_lua(lua, &scope_json)?)?;
     ctx.set("log", log_function(lua)?)?;
 
@@ -438,141 +676,114 @@ pub(crate) fn build_isolated_ctx(
         })?,
     )?;
 
-    attach_router_ctx_methods(lua, &ctx, state)?;
+    attach_ctx_services(lua, &ctx, state)?;
     Ok(ctx)
 }
 
-fn attach_router_ctx_methods(
-    lua: &Lua,
-    ctx: &Table,
-    state: &Rc<RefCell<IsolatedSetupState>>,
-) -> LuaResult<()> {
-    let st = Rc::clone(state);
-    ctx.set(
-        "invoke",
-        lua.create_function(
-            move |lua, (service, method, params): (Value, Value, Option<Value>)| {
-                let service = match service {
-                    Value::String(s) => s.to_string_lossy(),
-                    other => {
-                        return Err(reg_err(format!(
-                            "ctx.invoke: service must be a string, got {}",
-                            other.type_name()
-                        )));
-                    }
-                };
-                let method = match method {
-                    Value::String(s) => s.to_string_lossy(),
-                    other => {
-                        return Err(reg_err(format!(
-                            "ctx.invoke: method must be a string, got {}",
-                            other.type_name()
-                        )));
-                    }
-                };
-                let params_json = match params {
-                    None | Some(Value::Nil) => json!({}),
-                    Some(other) => {
-                        lua_to_json(other).map_err(|e| reg_err(format!("ctx.invoke: {e}")))?
-                    }
-                };
-                let out = invoke_router(&st, "ctx.invoke", &service, &method, params_json, None)?;
-                json_to_lua(lua, &out)
-            },
-        )?,
-    )?;
+pub(crate) fn required_key_arg(what: &str, value: Value) -> LuaResult<String> {
+    match value {
+        Value::String(s) => {
+            let text = s.to_string_lossy();
+            if text.is_empty() {
+                Err(reg_err(format!("{what}: key must be a non-empty string")))
+            } else {
+                Ok(text)
+            }
+        }
+        other => Err(reg_err(format!(
+            "{what}: key must be a string, got {}",
+            other.type_name()
+        ))),
+    }
+}
 
-    let st = Rc::clone(state);
-    ctx.set(
-        "request_input",
-        lua.create_function(move |lua, arg: Value| {
-            let params =
-                lua_to_json(arg).map_err(|e| reg_err(format!("ctx.request_input: {e}")))?;
-            let out = invoke_router(
-                &st,
-                "ctx.request_input",
-                SERVICE_INPUT_ADMISSION,
-                "request_input",
-                params,
-                None,
-            )?;
-            json_to_lua(lua, &out)
-        })?,
-    )?;
+pub(crate) fn unwrap_single_field(value: JsonValue, key: &str) -> JsonValue {
+    match value {
+        JsonValue::Object(mut map) if map.len() == 1 && map.contains_key(key) => {
+            map.remove(key).unwrap_or(JsonValue::Null)
+        }
+        other => other,
+    }
+}
 
-    let st = Rc::clone(state);
-    ctx.set(
-        "wait_for_idle",
-        lua.create_function(move |lua, timeout_ms: Option<Value>| {
-            let params = match timeout_ms {
-                None | Some(Value::Nil) => json!({}),
-                Some(Value::Integer(ms)) if ms >= 0 => json!({ "timeout_ms": ms }),
-                Some(Value::Number(ms)) if ms >= 0.0 => json!({ "timeout_ms": ms }),
-                Some(other) => {
-                    return Err(reg_err(format!(
-                        "ctx.wait_for_idle: timeout_ms must be a non-negative number, got {}",
-                        other.type_name()
-                    )));
-                }
-            };
-            let out = invoke_router_with_deadline(
-                &st,
-                "ctx.wait_for_idle",
-                SERVICE_SESSION_CONTROL,
-                "wait_for_idle",
-                params,
-            )?;
-            json_to_lua(lua, &out)
-        })?,
-    )?;
+pub(crate) fn extract_bool_ok(value: &JsonValue) -> bool {
+    match value {
+        JsonValue::Bool(b) => *b,
+        JsonValue::Object(map) => map.get("ok").and_then(JsonValue::as_bool).unwrap_or(true),
+        _ => true,
+    }
+}
 
-    let st = Rc::clone(state);
-    ctx.set(
-        "execute_tool",
-        lua.create_function(
-            move |lua, (name, args, options): (Value, Option<Value>, Option<Value>)| {
-                let tool_name = match name {
-                    Value::String(s) => {
-                        let name = s.to_string_lossy();
-                        if name.trim().is_empty() {
-                            return Err(reg_err("ctx.execute_tool: `name` must not be empty"));
-                        }
-                        name
-                    }
-                    other => {
-                        return Err(reg_err(format!(
-                            "ctx.execute_tool: `name` must be a string, got {}",
-                            other.type_name()
-                        )));
-                    }
-                };
-                // Default omitted, nil, or JSON null args to `{}` so object-schema tools match.
-                let arguments = match args {
-                    None | Some(Value::Nil) => json!({}),
-                    Some(other) => match lua_to_json(other)
-                        .map_err(|e| reg_err(format!("ctx.execute_tool: {e}")))?
-                    {
-                        JsonValue::Null => json!({}),
-                        value => value,
-                    },
-                };
-                let opts = match options {
-                    None | Some(Value::Nil) => json!({}),
-                    Some(other) => {
-                        lua_to_json(other).map_err(|e| reg_err(format!("ctx.execute_tool: {e}")))?
-                    }
-                };
-                let out = invoke_router_with_deadline(
-                    &st,
-                    "ctx.execute_tool",
-                    SERVICE_NESTED_TOOL,
-                    "execute",
-                    json!({ "name": tool_name, "arguments": arguments, "options": opts }),
-                )?;
-                json_to_lua(lua, &out)
-            },
-        )?,
-    )?;
+pub(crate) fn extract_string_or_field(value: &JsonValue, key: &str) -> String {
+    match value {
+        JsonValue::String(s) => s.clone(),
+        JsonValue::Object(map) => map
+            .get(key)
+            .and_then(JsonValue::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| value.to_string()),
+        other => other.to_string(),
+    }
+}
 
+fn extract_job_id(value: JsonValue, what: &str) -> LuaResult<String> {
+    match value {
+        JsonValue::String(s) if !s.is_empty() => Ok(s),
+        JsonValue::Object(map) => map
+            .get("job_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| reg_err(format!("{what}: router response missing string `job_id`"))),
+        other => Err(reg_err(format!(
+            "{what}: expected job id string or object, got {other}"
+        ))),
+    }
+}
+
+fn validate_submit_spec(json: &JsonValue) -> Result<(), String> {
+    let Some(map) = json.as_object() else {
+        return Ok(());
+    };
+    for key in ["kind", "type"] {
+        if let Some(value) = map.get(key) {
+            match value {
+                JsonValue::String(kind) if kind == "model_complete" => {}
+                JsonValue::String(kind) => return Err(format!("unsupported job kind `{kind}`")),
+                _ => return Err(format!("invalid `{key}`: expected job kind string")),
+            }
+        }
+    }
     Ok(())
+}
+
+fn validate_model_complete_json(value: &JsonValue) -> Result<(), String> {
+    let JsonValue::Object(map) = value else {
+        return Err("expected table argument".to_string());
+    };
+    match map.get("purpose") {
+        Some(JsonValue::String(s)) if !s.is_empty() => {}
+        _ => return Err("missing required non-empty string field `purpose`".to_string()),
+    }
+    match map.get("messages") {
+        Some(JsonValue::Array(items)) if !items.is_empty() => {}
+        _ => return Err("missing required non-empty array field `messages`".to_string()),
+    }
+    Ok(())
+}
+
+fn validate_state_status(value: &JsonValue) -> Result<(), String> {
+    let JsonValue::Object(map) = value else {
+        return Err("invalid `status`: expected table".to_string());
+    };
+    if !matches!(map.get("text"), Some(JsonValue::String(_))) {
+        return Err("invalid `status`: missing string field `text`".to_string());
+    }
+    match map.get("level").and_then(JsonValue::as_str) {
+        Some("info" | "warning" | "error" | "success") => Ok(()),
+        Some(other) => Err(format!(
+            "invalid `status.level` value `{other}`: expected info, warning, error, or success"
+        )),
+        None => Err("invalid `status`: missing string field `level`".to_string()),
+    }
 }
