@@ -29,8 +29,16 @@ use loom_providers::ModelCatalog;
 struct SessionSteerSink(SteerHandle);
 
 impl SteerSink for SessionSteerSink {
-    fn steer(&self, input: AgentInput) {
-        self.0.steer(input);
+    fn steer(&self, input: AgentInput) -> bool {
+        self.0.steer(input)
+    }
+
+    fn close(&self) {
+        self.0.close();
+    }
+
+    fn drain_undelivered(&self) -> Vec<AgentInput> {
+        self.0.drain_undelivered()
     }
 }
 
@@ -282,6 +290,14 @@ impl SessionBackend for RuntimeSessionBackend {
 
     fn steering_handle(&self) -> Box<dyn SteerSink> {
         Box::new(SessionSteerSink(self.session.steering_handle()))
+    }
+
+    fn prepare_turn_steering(&mut self) -> Box<dyn SteerSink> {
+        Box::new(SessionSteerSink(self.session.prepare_turn_steering()))
+    }
+
+    fn drain_undelivered_steers(&mut self) -> Vec<AgentInput> {
+        self.session.drain_undelivered_steers()
     }
 
     fn session_info(&self) -> SessionInfo {

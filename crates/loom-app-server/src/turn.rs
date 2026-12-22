@@ -234,16 +234,25 @@ pub(crate) async fn handle_wake_signal(runtime: &Arc<SessionRuntime>) {
                 .map(|active| active.turn_id.clone())
         };
         if let Some(turn_id) = steer_turn {
-            if !entry_backed {
-                emit_user_message_locked(&shared, &mut state, &turn_id, &input, false).await;
-            }
-            if let Some(active) = state.active.as_mut()
+            let accepted = if let Some(active) = state.active.as_mut()
                 && active.turn_id == turn_id
                 && let Some(steer) = active.steer.as_ref()
             {
-                steer.steer(input);
+                if steer.steer(input.clone()) {
+                    true
+                } else {
+                    active.accepting_steer = false;
+                    false
+                }
+            } else {
+                false
+            };
+            if accepted {
+                if !entry_backed {
+                    emit_user_message_locked(&shared, &mut state, &turn_id, &input, false).await;
+                }
+                continue;
             }
-            continue;
         }
         if state.active.is_some() {
             state.follow_ups.push_back(QueuedTurn {
@@ -307,7 +316,7 @@ async fn run_turn_task(
         state.extensions = Some(extensions);
         state.models = Some(models);
     }
-    let steer = backend.steering_handle();
+    let steer = backend.prepare_turn_steering();
     {
         let mut state = shared.state.lock().await;
         if let Some(active) = state.active.as_mut()
@@ -320,8 +329,15 @@ async fn run_turn_task(
             } = active;
             *slot = Some(steer);
             if let Some(steer_ref) = slot.as_ref() {
+                let mut rejected = Vec::new();
                 for pending_input in pending_steers.drain(..) {
-                    steer_ref.steer(pending_input);
+                    if !steer_ref.steer(pending_input.clone()) {
+                        rejected.push(pending_input);
+                    }
+                }
+                if !rejected.is_empty() {
+                    active.accepting_steer = false;
+                    *pending_steers = rejected;
                 }
             }
         }
@@ -390,15 +406,44 @@ async fn run_turn_task(
         drop(backend);
         return;
     }
-    // The backend turn is over even if no AgentEnd event was emitted; stop
-    // accepting steers for it before any failure/promotion cleanup runs.
+    // The backend turn is over even if no AgentEnd event was emitted. Close
+    // steering acceptance, drain any residual undelivered steers from both
+    // `active.pending_steers` and the backend/steer sink, and apply the
+    // terminal policy in one critical section under `shared.state`.
     {
         let mut state = shared.state.lock().await;
+        let mut residual_steers: Vec<AgentInput> = Vec::new();
         if let Some(active) = state.active.as_mut()
             && active.turn_id == turn_id
         {
             active.accepting_steer = false;
+            if let Some(steer) = active.steer.as_ref() {
+                steer.close();
+                residual_steers.extend(steer.drain_undelivered());
+            }
+            residual_steers.append(&mut active.pending_steers);
         }
+        residual_steers.extend(backend.drain_undelivered_steers());
+        if !residual_steers.is_empty() {
+            let should_promote = matches!(
+                &result,
+                Ok(AgentEndReason::Completed | AgentEndReason::MaxTurns)
+            );
+            for input in &residual_steers {
+                remove_matching_pending_user_message(&mut state.pending_user_messages, input);
+            }
+            if should_promote && !shared.is_deleted() && !shared.is_deleting() {
+                for input in residual_steers.into_iter().rev() {
+                    state.follow_ups.push_front(QueuedTurn {
+                        turn_id: Uuid::new_v4().simple().to_string(),
+                        input,
+                        wake: false,
+                        entry_backed: false,
+                    });
+                }
+            }
+        }
+        shared.sync_user_input_pending(&state);
     }
     match &result {
         Err(error) => {
@@ -526,6 +571,16 @@ async fn emit_translated(
     }
 }
 
+fn remove_matching_pending_user_message(pending: &mut Vec<PendingUserMessage>, input: &AgentInput) {
+    let target = input.to_user_message();
+    if let Some(pos) = pending
+        .iter()
+        .position(|entry| !entry.entry_backed && messages_match(&entry.message, &target))
+    {
+        pending.remove(pos);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -588,8 +643,9 @@ mod tests {
     struct RecordingSteer(Arc<Mutex<Vec<AgentInput>>>);
 
     impl SteerSink for RecordingSteer {
-        fn steer(&self, input: AgentInput) {
+        fn steer(&self, input: AgentInput) -> bool {
             self.0.lock().unwrap().push(input);
+            true
         }
     }
 

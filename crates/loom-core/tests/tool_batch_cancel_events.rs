@@ -91,7 +91,13 @@ fn cancelled_preflight_emits_lifecycle_events_for_every_tool_result() {
         }))
         .build();
 
-    let events = block_on(agent.run(vec![], "go", cancel).collect::<Vec<_>>());
+    let events = block_on(
+        agent
+            .start(vec![], "go", cancel)
+            .unwrap()
+            .0
+            .collect::<Vec<_>>(),
+    );
 
     assert_eq!(executed.load(Ordering::SeqCst), 0);
     let result_ids: Vec<String> = events

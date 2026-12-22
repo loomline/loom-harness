@@ -199,6 +199,29 @@ fn refresh_payload(
     Ok(())
 }
 
+struct ToolCancelGuard {
+    token: CancellationToken,
+    armed: bool,
+}
+
+impl ToolCancelGuard {
+    fn new(token: CancellationToken) -> Self {
+        Self { token, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ToolCancelGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.token.cancel();
+        }
+    }
+}
+
 /// Preflight one tool call in assistant source order: resolve the tool,
 /// validate and coerce arguments, then run `before_tool_call` hooks and the
 /// permission policy/broker. No tool body runs here. Preflight failures become
@@ -219,6 +242,7 @@ pub(crate) async fn preflight_tool_call(
         ..
     } = exec;
     let tool_cancel = cancel.child_token();
+    let mut cancel_guard = ToolCancelGuard::new(tool_cancel.clone());
     if tool_cancel.is_cancelled() {
         return PreflightOutcome::Cancelled;
     }
@@ -235,6 +259,7 @@ pub(crate) async fn preflight_tool_call(
         .find(|tool| tool.name() == ctx.tool_name)
         .cloned()
     else {
+        cancel_guard.disarm();
         return PreflightOutcome::Result {
             result: unknown_tool(&ctx.tool_name),
         };
@@ -242,6 +267,7 @@ pub(crate) async fn preflight_tool_call(
 
     // (2) Validate and coerce before any hook or approval can observe the call.
     if let Some(result) = coerce_and_validate(&initial_tool, &ctx.tool_name, &mut ctx.arguments) {
+        cancel_guard.disarm();
         return PreflightOutcome::Result { result };
     }
     let original_name = ctx.tool_name.clone();
@@ -254,6 +280,7 @@ pub(crate) async fn preflight_tool_call(
     let mut payload = match build_payload(&ctx, &initial_tool, origins) {
         Ok(payload) => payload,
         Err(error) => {
+            cancel_guard.disarm();
             return PreflightOutcome::Result {
                 result: ToolResult::with_error(
                     error.clone(),
@@ -273,11 +300,13 @@ pub(crate) async fn preflight_tool_call(
     }
     let hook_ask = match hook_result {
         Err(error) => {
+            cancel_guard.disarm();
             return PreflightOutcome::Result {
                 result: ToolResult::with_error(error.clone(), format!("tool hook error: {error}")),
             };
         }
         Ok(HookDecision::Deny(reason)) => {
+            cancel_guard.disarm();
             return PreflightOutcome::Result {
                 result: denied(&reason),
             };
@@ -300,6 +329,7 @@ pub(crate) async fn preflight_tool_call(
         {
             Some(tool) => tool,
             None => {
+                cancel_guard.disarm();
                 return PreflightOutcome::Result {
                     result: unknown_tool(&ctx.tool_name),
                 };
@@ -310,6 +340,7 @@ pub(crate) async fn preflight_tool_call(
         && let Some(result) =
             coerce_and_validate(&effective_tool, &ctx.tool_name, &mut ctx.arguments)
     {
+        cancel_guard.disarm();
         return PreflightOutcome::Result { result };
     }
 
@@ -321,6 +352,7 @@ pub(crate) async fn preflight_tool_call(
     }) {
         Ok(value) => value,
         Err(error) => {
+            cancel_guard.disarm();
             return PreflightOutcome::Result {
                 result: ToolResult::with_error(
                     error.clone(),
@@ -334,6 +366,7 @@ pub(crate) async fn preflight_tool_call(
     }) {
         Ok(value) => value,
         Err(error) => {
+            cancel_guard.disarm();
             return PreflightOutcome::Result {
                 result: ToolResult::with_error(
                     error.clone(),
@@ -352,6 +385,7 @@ pub(crate) async fn preflight_tool_call(
             }) {
                 Ok(decision) => decision,
                 Err(error) => {
+                    cancel_guard.disarm();
                     return PreflightOutcome::Result {
                         result: ToolResult::with_error(
                             error.clone(),
@@ -365,6 +399,7 @@ pub(crate) async fn preflight_tool_call(
     };
     let ask_reason = match (hook_ask, policy_decision) {
         (_, PermissionDecision::Deny { reason }) => {
+            cancel_guard.disarm();
             return PreflightOutcome::Result {
                 result: denied(&reason),
             };
@@ -381,11 +416,15 @@ pub(crate) async fn preflight_tool_call(
     };
     if let Some(reason) = ask_reason {
         let Some(broker) = &config.permission_broker else {
+            cancel_guard.disarm();
             return PreflightOutcome::Result {
                 result: approval_required(&reason),
             };
         };
         if let Err(outcome) = broker_decision(broker, &request, &tool_cancel).await {
+            if !matches!(*outcome, PreflightOutcome::Cancelled) {
+                cancel_guard.disarm();
+            }
             return *outcome;
         }
         if tool_cancel.is_cancelled() || cancel.is_cancelled() {
@@ -398,6 +437,7 @@ pub(crate) async fn preflight_tool_call(
     }) {
         Ok(sequential) => sequential,
         Err(error) => {
+            cancel_guard.disarm();
             return PreflightOutcome::Result {
                 result: ToolResult::with_error(
                     error.clone(),
@@ -406,6 +446,7 @@ pub(crate) async fn preflight_tool_call(
             };
         }
     };
+    cancel_guard.disarm();
     PreflightOutcome::Execute {
         tool: effective_tool,
         call: ctx,
@@ -453,6 +494,7 @@ async fn execute_tool_call_inner(
         ..
     } = &exec;
     let tool_cancel = ctx.cancel.clone();
+    let mut cancel_guard = ToolCancelGuard::new(tool_cancel.clone());
     if cancel.is_cancelled() || tool_cancel.is_cancelled() {
         return ToolOutcome::Cancelled;
     }
@@ -465,6 +507,7 @@ async fn execute_tool_call_inner(
     let timeout = match guard_sync(ErrorPhase::Tool, "tool timeout", || tool.timeout()) {
         Ok(timeout) => timeout,
         Err(error) => {
+            cancel_guard.disarm();
             return ToolOutcome::Done {
                 result: ToolResult::with_error(
                     error.clone(),
@@ -624,6 +667,7 @@ async fn execute_tool_call_inner(
         let after_payload = match build_payload(after_call, &tool, origins) {
             Ok(payload) => payload,
             Err(error) => {
+                cancel_guard.disarm();
                 return ToolOutcome::Done {
                     result: ToolResult::with_error(
                         error.clone(),
@@ -676,6 +720,7 @@ async fn execute_tool_call_inner(
                 }
                 tool_cancel.cancel();
                 let d = timeout.unwrap_or_default();
+                cancel_guard.disarm();
                 return ToolOutcome::Done {
                     result: ToolResult::error_kind(
                         ErrorKind::ToolTimeout,
@@ -689,5 +734,6 @@ async fn execute_tool_call_inner(
         }
     }
 
+    cancel_guard.disarm();
     ToolOutcome::Done { result }
 }

@@ -109,16 +109,17 @@ where
         let mut end_reason: Option<AgentEndReason> = None;
         let mut run_error: Option<LoomError> = None;
 
-        let mut stream = derived.run(attempt_context.clone(), attempt_input, cancel.clone());
-        while let Some(event) = stream.next().await {
+        let (mut run, _steer) =
+            derived.start(attempt_context.clone(), attempt_input, cancel.clone())?;
+        while let Some(event) = run.next().await {
             if cancel.is_cancelled() {
-                return Err(LoomError::cancel());
+                run.cancel();
             }
             match event {
                 AgentEvent::MessageEnd { message } if message.role == Role::Assistant => {
                     // Tool results are collected from ToolExecutionEnd below so
-                    // an early break on final_answer still flushes them; core's
-                    // echoed User/Tool MessageEnd events must not duplicate them.
+                    // retries preserve every call/result pair; core's echoed
+                    // User/Tool MessageEnd events must not duplicate them.
                     if !pending_tool_results.is_empty() {
                         collected_messages.push(Message::tool_results(std::mem::take(
                             &mut pending_tool_results,
@@ -136,27 +137,10 @@ where
                         let args = captured.lock().unwrap_or_else(|e| e.into_inner()).clone();
                         if let Some(args) = args {
                             captured_answer = Some(args);
-                            // Keep the tool result for this call so a retry
-                            // after typed-deserialization failure never sends
-                            // a dangling assistant tool_call.
-                            pending_tool_results.push(ContentBlock::tool_result(
-                                tool_call_id,
-                                Some(tool_name),
-                                result.content,
-                                result.is_error,
-                            ));
-                            // Dropping the stream early stops sibling calls
-                            // from running; synthesize their results so a retry
-                            // never sends an assistant tool_call without a
-                            // matching tool_result.
-                            if let Some(assistant) = collected_messages.last()
-                                && assistant.role == Role::Assistant
-                            {
-                                fill_unanswered_tool_calls(assistant, &mut pending_tool_results);
-                            }
-                            // Drop the stream early: the tool already recorded
-                            // the answer, no further model turn is needed.
-                            break;
+                            // Finish the current batch (including ToolCallEnd,
+                            // TurnEnd, and AgentEnd hooks), then exit without
+                            // starting another model turn.
+                            run.stop_after_batch();
                         }
                     }
                     pending_tool_results.push(ContentBlock::tool_result(
@@ -167,8 +151,9 @@ where
                     ));
                 }
                 AgentEvent::Error { error } => {
-                    run_error = Some(error);
-                    break;
+                    if run_error.is_none() {
+                        run_error = Some(error);
+                    }
                 }
                 AgentEvent::AgentEnd { reason } => {
                     end_reason = Some(reason);
@@ -177,7 +162,15 @@ where
                 _ => {}
             }
         }
-        drop(stream);
+        drop(run);
+        if let Some(assistant) = collected_messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::Assistant)
+            && captured_answer.is_some()
+        {
+            fill_unanswered_tool_calls(assistant, &mut pending_tool_results);
+        }
         if !pending_tool_results.is_empty() {
             collected_messages.push(Message::tool_results(std::mem::take(
                 &mut pending_tool_results,

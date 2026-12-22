@@ -85,7 +85,7 @@ fn user_and_tool_messages_emit_start_and_end_events() {
         .tool(Arc::new(EchoTool))
         .build();
     let cancel = CancellationToken::new();
-    let events: Vec<AgentEvent> = block_on(agent.run(vec![], "go", cancel).collect());
+    let events: Vec<AgentEvent> = block_on(agent.start(vec![], "go", cancel).unwrap().0.collect());
 
     assert_eq!(
         events.iter().map(describe).collect::<Vec<_>>(),
@@ -146,7 +146,7 @@ fn steered_user_message_events_are_emitted_on_the_next_turn() {
     ]));
     let agent = Agent::builder(provider, "m").build();
     let cancel = CancellationToken::new();
-    let mut run = agent.run(vec![], "start", cancel);
+    let (mut run, steer) = agent.start(vec![], "start", cancel).unwrap();
 
     let mut events = Vec::new();
     loop {
@@ -157,7 +157,7 @@ fn steered_user_message_events_are_emitted_on_the_next_turn() {
         );
         events.push(event);
         if is_assistant_end {
-            agent.steer("steered input");
+            assert!(steer.steer("steered input"));
             break;
         }
     }

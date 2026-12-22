@@ -16,7 +16,13 @@ use loom_testing::ScriptedProvider;
 
 fn run_all(agent: &Agent) -> Vec<AgentEvent> {
     let cancel = CancellationToken::new();
-    block_on(agent.run(vec![], "go", cancel).collect::<Vec<_>>())
+    block_on(
+        agent
+            .start(vec![], "go", cancel)
+            .unwrap()
+            .0
+            .collect::<Vec<_>>(),
+    )
 }
 
 fn tool_result(events: &[AgentEvent], call_id: &str) -> ToolResult {
@@ -730,7 +736,13 @@ fn cancel_from_tool_call_start_hook_prevents_sync_tool_execution() {
     }))
     .build();
 
-    let events = block_on(agent.run(vec![], "go", cancel).collect::<Vec<_>>());
+    let events = block_on(
+        agent
+            .start(vec![], "go", cancel)
+            .unwrap()
+            .0
+            .collect::<Vec<_>>(),
+    );
 
     assert!(executed.lock().unwrap().is_empty());
     assert_eq!(after_calls.load(Ordering::SeqCst), 0);
@@ -769,7 +781,13 @@ fn cancel_from_before_tool_call_hook_prevents_sync_tool_execution() {
     }))
     .build();
 
-    let events = block_on(agent.run(vec![], "go", cancel).collect::<Vec<_>>());
+    let events = block_on(
+        agent
+            .start(vec![], "go", cancel)
+            .unwrap()
+            .0
+            .collect::<Vec<_>>(),
+    );
 
     assert!(executed.lock().unwrap().is_empty());
     assert_eq!(after_calls.load(Ordering::SeqCst), 0);
@@ -823,7 +841,13 @@ fn preflight_failure_result_is_preserved_when_later_call_cancels() {
         }))
         .build();
 
-    let events = block_on(agent.run(vec![], "go", cancel).collect::<Vec<_>>());
+    let events = block_on(
+        agent
+            .start(vec![], "go", cancel)
+            .unwrap()
+            .0
+            .collect::<Vec<_>>(),
+    );
 
     assert!(calc_executed.lock().unwrap().is_empty());
     assert!(b_executed.lock().unwrap().is_empty());
@@ -880,7 +904,13 @@ fn sequential_batch_stops_execution_after_cancellation_but_closes_started_calls(
         }))
         .build();
 
-    let events = block_on(agent.run(vec![], "go", cancel).collect::<Vec<_>>());
+    let events = block_on(
+        agent
+            .start(vec![], "go", cancel)
+            .unwrap()
+            .0
+            .collect::<Vec<_>>(),
+    );
 
     assert_eq!(a_executed.lock().unwrap().len(), 1);
     assert!(b_executed.lock().unwrap().is_empty());

@@ -62,7 +62,9 @@ impl ApprovalRecorder for RecordingApproval {
 struct NoopSteer;
 
 impl SteerSink for NoopSteer {
-    fn steer(&self, _input: AgentInput) {}
+    fn steer(&self, _input: AgentInput) -> bool {
+        true
+    }
 }
 
 struct ScriptedBackend {

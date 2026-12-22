@@ -6,8 +6,7 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use async_trait::async_trait;
 use loom_core::{
-    Agent, AgentInput, CancellationToken, ContentBlock, ContextTrust, Message, MessageProvenance,
-    Role,
+    AgentInput, CancellationToken, ContentBlock, ContextTrust, Message, MessageProvenance, Role,
 };
 use loom_ext::abi::{
     AbiExecutionScope, BackgroundWorkSummary, InputDelivery, InputOutcome, InputRefusal,
@@ -42,7 +41,7 @@ struct SessionAdmissionState {
     consecutive_extension_turns: u32,
     last_trigger: String,
     active_cancel: Option<CancellationToken>,
-    steer_target: Option<Agent>,
+    steer_target: Option<crate::session::SteerHandle>,
     wake_queue: VecDeque<ExtensionWakeEntry>,
     taken_wakes: VecDeque<TakenWake>,
     steered_messages: VecDeque<Message>,
@@ -204,13 +203,13 @@ impl RuntimeInputAdmitter {
             .steerable = steerable;
     }
 
-    pub fn set_steer_target(&self, session_id: &str, agent: Option<Agent>) {
+    pub fn set_steer_target(&self, session_id: &str, handle: Option<crate::session::SteerHandle>) {
         self.sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .entry(session_id.to_string())
             .or_default()
-            .steer_target = agent;
+            .steer_target = handle;
     }
 
     pub fn set_shutdown(&self, session_id: &str, shutdown: bool) {
@@ -343,6 +342,13 @@ impl RuntimeInputAdmitter {
             .get(session_id)
             .is_some_and(|s| s.user_input_pending_local);
         if local {
+            return true;
+        }
+        if self
+            .local_pending_flag
+            .get()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+        {
             return true;
         }
         self.user_input_pending_flag
@@ -655,7 +661,8 @@ impl RuntimeInputAdmitter {
                         None,
                     ));
                 }
-                let Some(target) = target.filter(|_| steerable) else {
+                let Some(target) = target.filter(|handle| steerable && handle.is_accepting())
+                else {
                     return Ok((
                         InputOutcome::Refused(InputRefusal::Transient(
                             TransientRefusal::TurnNotSteerable,
@@ -664,8 +671,19 @@ impl RuntimeInputAdmitter {
                         None,
                     ));
                 };
-                let expected = self.persist_input(session_id, extension_id, request, key)?;
-                target.steer(request.input.clone());
+                let Some(expected) = target.try_steer_extension_with(|| {
+                    let expected = self.persist_input(session_id, extension_id, request, key)?;
+                    Ok((request.input.clone(), expected))
+                })?
+                else {
+                    return Ok((
+                        InputOutcome::Refused(InputRefusal::Transient(
+                            TransientRefusal::TurnNotSteerable,
+                        )),
+                        false,
+                        None,
+                    ));
+                };
                 self.sessions
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())

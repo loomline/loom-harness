@@ -494,7 +494,7 @@ pub async fn run_repl_with_lines_mode<W: Write>(
         let mut new_rules: Vec<PermissionRule> = Vec::new();
         let turn_result = {
             let cancel = CancellationToken::new();
-            let steer = steer_during_turn.then(|| session.steering_handle());
+            let steer = steer_during_turn.then(|| session.prepare_turn_steering());
             let mut renderer = Renderer::new(SharedWriter(Rc::clone(&out)));
             let mut on_event = |event: &loom_core::AgentEvent| renderer.render(event);
             let turn_fut = session.run_turn(input, cancel.clone(), &mut on_event);

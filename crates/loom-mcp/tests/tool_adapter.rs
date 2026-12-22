@@ -168,7 +168,9 @@ async fn progress_notifications_extend_tool_timeout_in_agent_loop() {
         .tool(Arc::new(adapter))
         .build();
     let events: Vec<AgentEvent> = agent
-        .run(vec![], "go", CancellationToken::new())
+        .start(vec![], "go", CancellationToken::new())
+        .unwrap()
+        .0
         .collect()
         .await;
     let end = events

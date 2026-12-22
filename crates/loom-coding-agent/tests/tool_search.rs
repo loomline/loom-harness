@@ -235,7 +235,9 @@ fn agent_tool_search_activates_group_for_next_turn() {
 
     let events = block_on(
         agent
-            .run(vec![], "go", CancellationToken::new())
+            .start(vec![], "go", CancellationToken::new())
+            .unwrap()
+            .0
             .collect::<Vec<_>>(),
     );
     assert!(events.iter().any(|event| matches!(

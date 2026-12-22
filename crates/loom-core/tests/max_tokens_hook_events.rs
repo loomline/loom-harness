@@ -74,7 +74,7 @@ fn max_tokens_synthetic_calls_skip_tool_call_hook_notifications() {
         .build();
 
     let cancel = CancellationToken::new();
-    let events: Vec<AgentEvent> = block_on(agent.run(vec![], "go", cancel).collect());
+    let events: Vec<AgentEvent> = block_on(agent.start(vec![], "go", cancel).unwrap().0.collect());
 
     assert_eq!(
         counter.starts.load(Ordering::SeqCst),

@@ -79,7 +79,13 @@ fn result_text(result: &ToolResult) -> String {
 
 fn run_all(agent: &Agent, context: Vec<Message>, input: &str) -> Vec<AgentEvent> {
     let cancel = CancellationToken::new();
-    block_on(agent.run(context, input, cancel).collect::<Vec<_>>())
+    block_on(
+        agent
+            .start(context, input, cancel)
+            .unwrap()
+            .0
+            .collect::<Vec<_>>(),
+    )
 }
 
 struct EchoTool {
@@ -553,7 +559,7 @@ impl ModelProvider for PendingProvider {
 fn cancellation_during_model_stream_ends_cancelled() {
     let agent = Agent::builder(Arc::new(PendingProvider), "m").build();
     let cancel = CancellationToken::new();
-    let mut run = agent.run(vec![], "hi", cancel.clone());
+    let (mut run, _steer) = agent.start(vec![], "hi", cancel.clone()).unwrap();
 
     assert_eq!(block_on(run.next()), Some(AgentEvent::AgentStart));
     assert_eq!(
@@ -642,7 +648,7 @@ fn cancellation_during_tool_execution_ends_cancelled() {
         .tool(Arc::new(PendingTool))
         .build();
     let cancel = CancellationToken::new();
-    let mut run = agent.run(vec![], "hi", cancel.clone());
+    let (mut run, _steer) = agent.start(vec![], "hi", cancel.clone()).unwrap();
 
     loop {
         match block_on(run.next()) {
@@ -697,7 +703,7 @@ fn steering_injects_user_message_between_turns() {
     ]));
     let agent = Agent::builder(provider.clone(), "m").build();
     let cancel = CancellationToken::new();
-    let mut run = agent.run(vec![], "start", cancel);
+    let (mut run, steer) = agent.start(vec![], "start", cancel).unwrap();
 
     let mut events = Vec::new();
     loop {
@@ -705,7 +711,7 @@ fn steering_injects_user_message_between_turns() {
         let is_end = matches!(event, AgentEvent::MessageEnd { .. });
         events.push(event);
         if is_end {
-            agent.steer("steered input");
+            assert!(steer.steer("steered input"));
             break;
         }
     }

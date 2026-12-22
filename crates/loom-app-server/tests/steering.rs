@@ -241,3 +241,391 @@ async fn steer_targets_active_turn_and_follow_ups_queue_in_order() {
     // snapshot keeps it even though this scripted backend never stored it.
     assert_eq!(load["snapshot"]["messages"].as_array().unwrap().len(), 7);
 }
+
+struct ClosingSteerSink {
+    queue: Arc<std::sync::Mutex<Vec<loom_core::AgentInput>>>,
+    closed: Arc<std::sync::atomic::AtomicBool>,
+    reject_steer: bool,
+}
+
+impl loom_app_server::SteerSink for ClosingSteerSink {
+    fn steer(&self, input: loom_core::AgentInput) -> bool {
+        if self.reject_steer || self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            return false;
+        }
+        self.queue.lock().unwrap().push(input);
+        true
+    }
+
+    fn close(&self) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn drain_undelivered(&self) -> Vec<loom_core::AgentInput> {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        std::mem::take(&mut *self.queue.lock().unwrap())
+    }
+}
+
+struct RaceBackend {
+    session_id: String,
+    store: Arc<loom_session::FileSessionStore>,
+    queue: Arc<std::sync::Mutex<Vec<loom_core::AgentInput>>>,
+    closed: Arc<std::sync::atomic::AtomicBool>,
+    reject_steer: bool,
+    behaviors: std::collections::VecDeque<RaceBehavior>,
+    inputs: Arc<std::sync::Mutex<Vec<loom_core::AgentInput>>>,
+}
+
+enum RaceBehavior {
+    GatedComplete {
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    },
+    GatedCancel {
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    },
+    GatedError {
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    },
+    PersistAndComplete(&'static str),
+}
+
+#[async_trait::async_trait]
+impl loom_app_server::SessionBackend for RaceBackend {
+    fn session_id(&self) -> String {
+        self.session_id.clone()
+    }
+
+    fn model(&self) -> Option<String> {
+        Some("race-model".to_string())
+    }
+
+    fn store(&self) -> Arc<dyn loom_session::SessionStore> {
+        self.store.clone()
+    }
+
+    fn set_permission_broker(&mut self, _broker: Option<Arc<dyn loom_core::PermissionBroker>>) {}
+
+    fn steering_handle(&self) -> Box<dyn loom_app_server::SteerSink> {
+        Box::new(ClosingSteerSink {
+            queue: self.queue.clone(),
+            closed: self.closed.clone(),
+            reject_steer: self.reject_steer,
+        })
+    }
+
+    async fn run_turn(
+        &mut self,
+        input: loom_core::AgentInput,
+        _cancel: loom_core::CancellationToken,
+        on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+    ) -> Result<AgentEndReason, loom_core::LoomError> {
+        self.inputs.lock().unwrap().push(input.clone());
+        match self.behaviors.pop_front().expect("behavior") {
+            RaceBehavior::GatedComplete { started, release } => {
+                on_event(&AgentEvent::AgentStart);
+                on_event(&AgentEvent::TurnStart { turn: 1 });
+                started.notify_one();
+                release.notified().await;
+                on_event(&AgentEvent::MessageEnd {
+                    message: assistant_with_usage("first", None),
+                });
+                on_event(&AgentEvent::TurnEnd { turn: 1 });
+                on_event(&AgentEvent::AgentEnd {
+                    reason: AgentEndReason::Completed,
+                });
+                Ok(AgentEndReason::Completed)
+            }
+            RaceBehavior::GatedCancel { started, release } => {
+                on_event(&AgentEvent::AgentStart);
+                on_event(&AgentEvent::TurnStart { turn: 1 });
+                started.notify_one();
+                release.notified().await;
+                on_event(&AgentEvent::TurnEnd { turn: 1 });
+                on_event(&AgentEvent::AgentEnd {
+                    reason: AgentEndReason::Cancelled,
+                });
+                Ok(AgentEndReason::Cancelled)
+            }
+            RaceBehavior::GatedError { started, release } => {
+                on_event(&AgentEvent::AgentStart);
+                on_event(&AgentEvent::TurnStart { turn: 1 });
+                started.notify_one();
+                release.notified().await;
+                Err(loom_core::LoomError::provider("boom"))
+            }
+            RaceBehavior::PersistAndComplete(reply) => {
+                use loom_session::SessionStore;
+                self.store
+                    .append(
+                        &self.session_id,
+                        loom_session::EntryKind::Message {
+                            message: input.to_user_message(),
+                        },
+                    )
+                    .unwrap();
+                let assistant = assistant_with_usage(reply, None);
+                self.store
+                    .append(
+                        &self.session_id,
+                        loom_session::EntryKind::Message {
+                            message: assistant.clone(),
+                        },
+                    )
+                    .unwrap();
+                on_event(&AgentEvent::AgentStart);
+                on_event(&AgentEvent::TurnStart { turn: 1 });
+                on_event(&AgentEvent::MessageEnd { message: assistant });
+                on_event(&AgentEvent::TurnEnd { turn: 1 });
+                on_event(&AgentEvent::AgentEnd {
+                    reason: AgentEndReason::Completed,
+                });
+                Ok(AgentEndReason::Completed)
+            }
+        }
+    }
+
+    async fn compact(&mut self) -> Result<bool, loom_core::LoomError> {
+        Ok(false)
+    }
+}
+
+struct RaceServer {
+    client: common::TestClient,
+    _handle: tokio::task::JoinHandle<()>,
+    inputs: Arc<std::sync::Mutex<Vec<loom_core::AgentInput>>>,
+    store: Arc<loom_session::FileSessionStore>,
+    _dir: tempfile::TempDir,
+}
+
+fn spawn_race_server(behaviors: Vec<RaceBehavior>, reject_steer: bool) -> RaceServer {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(loom_session::FileSessionStore::new(dir.path()));
+    let inputs = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let behaviors = Arc::new(std::sync::Mutex::new(Some(behaviors)));
+    let store_for_factory = store.clone();
+    let inputs_for_factory = inputs.clone();
+    let factory: loom_app_server::BackendFactory = Arc::new(move |_req| {
+        use loom_session::SessionStore;
+        let session = store_for_factory.create()?;
+        Ok(Box::new(RaceBackend {
+            session_id: session.id,
+            store: store_for_factory.clone(),
+            queue: Arc::new(std::sync::Mutex::new(Vec::new())),
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            reject_steer,
+            behaviors: behaviors
+                .lock()
+                .unwrap()
+                .take()
+                .expect("factory called once")
+                .into(),
+            inputs: inputs_for_factory.clone(),
+        }))
+    });
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (server_read, server_write) = tokio::io::split(server_io);
+    let mut config =
+        loom_app_server::ServerConfig::new(Arc::new(common::MemoryBlobStore::default()));
+    config.server_name = "loom-app-server-race-test".to_string();
+    let handle = tokio::spawn(async move {
+        let _ = loom_app_server::serve(server_read, server_write, config, factory).await;
+    });
+    let client = common::TestClient::new(client_io);
+    RaceServer {
+        client,
+        _handle: handle,
+        inputs,
+        store,
+        _dir: dir,
+    }
+}
+
+#[tokio::test]
+async fn undelivered_steer_at_end_of_turn_is_promoted_to_follow_up_on_completed() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let RaceServer {
+        mut client,
+        inputs,
+        store,
+        ..
+    } = spawn_race_server(
+        vec![
+            RaceBehavior::GatedComplete {
+                started: started.clone(),
+                release: release.clone(),
+            },
+            RaceBehavior::PersistAndComplete("follow-up reply"),
+        ],
+        false,
+    );
+    client.initialize().await;
+    let session_id = create_session(&mut client).await;
+
+    let first = client
+        .call(
+            "session/prompt",
+            prompt_params(&session_id, "first", "follow_up"),
+        )
+        .await;
+    assert_eq!(first["queued"], false);
+    started.notified().await;
+
+    let steer = client
+        .call(
+            "session/prompt",
+            prompt_params(&session_id, "race steer", "steer"),
+        )
+        .await;
+    assert_eq!(steer["queued"], true);
+    assert_eq!(steer["turn_id"], first["turn_id"]);
+
+    release.notify_one();
+    client.until_agent_end().await;
+    tokio::time::timeout(Duration::from_secs(2), client.until_agent_end())
+        .await
+        .expect("promoted follow-up turn must run");
+
+    let seen_inputs = inputs.lock().unwrap().clone();
+    assert_eq!(seen_inputs.len(), 2);
+    assert!(format!("{:?}", seen_inputs[1]).contains("race steer"));
+
+    use loom_session::SessionStore;
+    let projected = store.load(&session_id).unwrap().project().unwrap();
+    assert_eq!(
+        projected
+            .iter()
+            .filter(|m| m.role == Role::User && format!("{m:?}").contains("race steer"))
+            .count(),
+        1,
+        "promoted steer must be persisted once"
+    );
+
+    let load = client
+        .call("session/load", json!({"session_id": session_id}))
+        .await;
+    let messages = load["snapshot"]["messages"].as_array().unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|m| m.to_string().contains("race steer"))
+            .count(),
+        1,
+        "snapshot must not keep a phantom duplicate of promoted steer"
+    );
+}
+
+#[tokio::test]
+async fn steer_rejected_by_closing_sink_routes_directly_to_follow_up() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let RaceServer {
+        mut client, inputs, ..
+    } = spawn_race_server(
+        vec![
+            RaceBehavior::GatedComplete {
+                started: started.clone(),
+                release: release.clone(),
+            },
+            RaceBehavior::PersistAndComplete("second"),
+        ],
+        true,
+    );
+    client.initialize().await;
+    let session_id = create_session(&mut client).await;
+
+    let first = client
+        .call(
+            "session/prompt",
+            prompt_params(&session_id, "first", "follow_up"),
+        )
+        .await;
+    started.notified().await;
+
+    let steer = client
+        .call(
+            "session/prompt",
+            prompt_params(&session_id, "closing steer", "steer"),
+        )
+        .await;
+    assert_eq!(steer["queued"], true);
+    assert_ne!(
+        steer["turn_id"], first["turn_id"],
+        "rejected steer must allocate a follow-up turn id"
+    );
+
+    release.notify_one();
+    client.until_agent_end().await;
+    tokio::time::timeout(Duration::from_secs(2), client.until_agent_end())
+        .await
+        .expect("follow-up turn must run");
+    let seen_inputs = inputs.lock().unwrap().clone();
+    assert_eq!(seen_inputs.len(), 2);
+    assert!(format!("{:?}", seen_inputs[1]).contains("closing steer"));
+}
+
+#[tokio::test]
+async fn undelivered_steer_is_discarded_and_cleaned_on_cancelled_and_error() {
+    for is_error in [false, true] {
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let behavior = if is_error {
+            RaceBehavior::GatedError {
+                started: started.clone(),
+                release: release.clone(),
+            }
+        } else {
+            RaceBehavior::GatedCancel {
+                started: started.clone(),
+                release: release.clone(),
+            }
+        };
+        let RaceServer {
+            mut client, inputs, ..
+        } = spawn_race_server(vec![behavior], false);
+        client.initialize().await;
+        let session_id = create_session(&mut client).await;
+
+        let _first = client
+            .call(
+                "session/prompt",
+                prompt_params(&session_id, "first", "follow_up"),
+            )
+            .await;
+        started.notified().await;
+
+        let steer = client
+            .call(
+                "session/prompt",
+                prompt_params(&session_id, "orphan steer", "steer"),
+            )
+            .await;
+        assert_eq!(steer["queued"], true);
+
+        release.notify_one();
+        client.until_agent_end().await;
+
+        // Wait briefly to ensure no follow-up turn starts.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            inputs.lock().unwrap().len(),
+            1,
+            "undelivered steer must not start a follow-up (is_error={is_error})"
+        );
+        let load = client
+            .call("session/load", json!({"session_id": session_id}))
+            .await;
+        assert_eq!(load["snapshot"]["status"], "idle");
+        let messages = load["snapshot"]["messages"].as_array().unwrap();
+        assert!(
+            messages
+                .iter()
+                .all(|m| !m.to_string().contains("orphan steer")),
+            "pending_user_messages must drop discarded steer (is_error={is_error}): {messages:?}"
+        );
+    }
+}

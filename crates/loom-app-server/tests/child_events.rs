@@ -48,7 +48,9 @@ struct ChildBackend {
 struct NoopSteer;
 
 impl SteerSink for NoopSteer {
-    fn steer(&self, _input: AgentInput) {}
+    fn steer(&self, _input: AgentInput) -> bool {
+        true
+    }
 }
 
 #[async_trait]

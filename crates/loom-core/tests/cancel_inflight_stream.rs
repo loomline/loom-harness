@@ -101,7 +101,11 @@ fn run_and_cancel_after_started(
     started: oneshot::Receiver<()>,
 ) -> Vec<AgentEvent> {
     block_on(async {
-        let collect = agent.run(vec![], "hi", cancel.clone()).collect::<Vec<_>>();
+        let collect = agent
+            .start(vec![], "hi", cancel.clone())
+            .unwrap()
+            .0
+            .collect::<Vec<_>>();
         let canceller = async move {
             started.await.expect("provider stream started");
             cancel.cancel();
@@ -254,8 +258,13 @@ fn cancelled_error_event_without_cancel_token_ends_cancelled() {
             builder = builder.middleware(Arc::new(RetryMiddleware::new(fast_config())));
         }
         let agent = builder.build();
-        let events: Vec<AgentEvent> =
-            block_on(agent.run(vec![], "hi", CancellationToken::new()).collect());
+        let events: Vec<AgentEvent> = block_on(
+            agent
+                .start(vec![], "hi", CancellationToken::new())
+                .unwrap()
+                .0
+                .collect(),
+        );
 
         assert_cancelled_without_error(&events);
     }

@@ -50,6 +50,14 @@ pub trait Middleware: Send + Sync {
     ) -> Result<SystemPrompt, LoomError> {
         next(prompt).await
     }
+
+    /// Called after the loop emits `AgentEvent::MessageEnd` for an assistant
+    /// message and before executing tool calls or starting another model turn.
+    /// Returning `Err` emits `AgentEvent::Error` and exits cleanly with
+    /// `AgentEndReason::Error` while still running `TurnEnd` and `AgentEnd`.
+    async fn after_assistant_message(&self, _message: &Message) -> Result<(), LoomError> {
+        Ok(())
+    }
 }
 
 /// Ordered middleware chain. The first-added middleware is outermost: it
@@ -144,5 +152,12 @@ impl MiddlewareRegistry {
             });
         }
         next(prompt)
+    }
+
+    pub async fn run_after_assistant_message(&self, message: &Message) -> Result<(), LoomError> {
+        for middleware in &self.middlewares {
+            middleware.after_assistant_message(message).await?;
+        }
+        Ok(())
     }
 }

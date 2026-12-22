@@ -140,8 +140,9 @@ impl Hooks {
 struct SupportSteerSink(Arc<Mutex<Vec<AgentInput>>>);
 
 impl SteerSink for SupportSteerSink {
-    fn steer(&self, input: AgentInput) {
+    fn steer(&self, input: AgentInput) -> bool {
         self.0.lock().unwrap().push(input);
+        true
     }
 }
 

@@ -31,7 +31,13 @@ fn request_texts(request: &loom_core::ModelRequest) -> Vec<String> {
 
 fn run_all(agent: &Agent) -> Vec<AgentEvent> {
     let cancel = CancellationToken::new();
-    block_on(agent.run(vec![], "hello", cancel).collect::<Vec<_>>())
+    block_on(
+        agent
+            .start(vec![], "hello", cancel)
+            .unwrap()
+            .0
+            .collect::<Vec<_>>(),
+    )
 }
 
 struct ProbeTool;

@@ -726,7 +726,9 @@ fn agent_applies_loadout_hooks_and_filters_definitions() {
 
     let events = block_on(
         agent
-            .run(vec![], "go", CancellationToken::new())
+            .start(vec![], "go", CancellationToken::new())
+            .unwrap()
+            .0
             .collect::<Vec<_>>(),
     );
     assert_eq!(read_inner.calls(), 0);
@@ -834,7 +836,9 @@ fn calc_provider(arguments: Value) -> Arc<ScriptedProvider> {
 fn run_all(agent: &Agent) -> Vec<AgentEvent> {
     block_on(
         agent
-            .run(vec![], "go", CancellationToken::new())
+            .start(vec![], "go", CancellationToken::new())
+            .unwrap()
+            .0
             .collect::<Vec<_>>(),
     )
 }

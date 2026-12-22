@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use loom_core::ArtifactRef;
 use loom_core::LoomError;
-use loom_core::agent::{Agent, SteeringQueue};
+use loom_core::agent::Agent;
 use loom_core::cancellation::CancellationToken;
 use loom_core::event::ModelEvent;
 use loom_core::hooks::Hook;
@@ -234,7 +234,9 @@ fn content_blocks_flow_through_transform_input_transcript_and_steering() {
         ContentBlock::text("describe"),
         ContentBlock::image("image/png", "QUJD"),
     ]);
-    agent.steer(AgentInput::new(vec![
+    let cancel = CancellationToken::new();
+    let (run, steer) = agent.start(vec![], input, cancel).unwrap();
+    assert!(steer.steer(AgentInput::new(vec![
         ContentBlock::text("steered"),
         ContentBlock::media(
             MediaKind::File,
@@ -243,10 +245,8 @@ fn content_blocks_flow_through_transform_input_transcript_and_steering() {
                 url: "https://example.com/file.txt".into(),
             },
         ),
-    ]));
-
-    let cancel = CancellationToken::new();
-    let events: Vec<_> = block_on(agent.run(vec![], input, cancel).collect());
+    ])));
+    let events: Vec<_> = block_on(run.collect());
     assert!(events.iter().any(|event| matches!(
         event,
         loom_core::AgentEvent::AgentEnd {
@@ -291,22 +291,29 @@ fn content_blocks_flow_through_transform_input_transcript_and_steering() {
 }
 
 #[test]
-fn steering_queue_stores_inputs() {
-    let queue = SteeringQueue::new();
-    assert!(queue.is_empty());
-    queue.push("plain");
-    queue.push(AgentInput::new(vec![ContentBlock::image(
+fn steer_handle_stores_media_inputs_and_closes() {
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
+        Message::assistant_text("done"),
+    )]]));
+    let agent = Agent::builder(provider, "m").build();
+    let (run, steer) = agent
+        .start(vec![], "start", CancellationToken::new())
+        .unwrap();
+    assert!(steer.steer("plain"));
+    assert!(steer.steer(AgentInput::new(vec![ContentBlock::image(
         "image/png",
         "QQ==",
-    )]));
-    assert!(!queue.is_empty());
-    let drained = queue.drain_all();
+    )])));
+    steer.close();
+    assert!(!steer.steer("rejected"));
+    let drained = steer.drain_undelivered();
     assert_eq!(drained.len(), 2);
     assert_eq!(drained[0], AgentInput::text("plain"));
     assert_eq!(
         drained[1].content,
         vec![ContentBlock::image("image/png", "QQ==")]
     );
-    assert!(queue.is_empty());
+    assert!(steer.drain_undelivered().is_empty());
+    drop(run);
     let _ = Value::Null;
 }

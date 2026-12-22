@@ -120,7 +120,7 @@ fn agent_maps_retry_events_and_recovers() {
         .middleware(Arc::new(RetryMiddleware::new(fast_config(2))))
         .build();
     let cancel = CancellationToken::new();
-    let events: Vec<AgentEvent> = block_on(agent.run(vec![], "hi", cancel).collect());
+    let events: Vec<AgentEvent> = block_on(agent.start(vec![], "hi", cancel).unwrap().0.collect());
     assert_eq!(provider.requests().len(), 2);
     assert!(events.iter().any(|event| matches!(
         event,
@@ -303,7 +303,7 @@ fn cancel_during_retry_backoff_ends_agent_cancelled_without_error_event() {
         )))
         .build();
     let cancel = CancellationToken::new();
-    let mut run = agent.run(vec![], "hi", cancel.clone());
+    let (mut run, _steer) = agent.start(vec![], "hi", cancel.clone()).unwrap();
     loop {
         match block_on(run.next()) {
             Some(AgentEvent::RetryStart {

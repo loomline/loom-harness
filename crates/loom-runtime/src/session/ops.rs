@@ -2,7 +2,7 @@
 //! compaction, and metadata.
 
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use loom_core::{CancellationToken, ErrorKind, LoomError, PermissionBroker, PermissionMode};
 #[cfg(feature = "extensions")]
@@ -91,14 +91,11 @@ impl RuntimeSession {
         let previous_catalog = std::mem::replace(&mut self.catalog, new_catalog);
         let previous_resolved = std::mem::replace(&mut self.resolved, new_resolved);
         let previous_provider = std::mem::replace(&mut self.provider, new_provider);
-        let previous_pending =
-            std::mem::replace(&mut self.pending_steering, Arc::new(Mutex::new(Vec::new())));
         if let Err(error) = self.rebuild_agent() {
             self.config = previous_config;
             self.catalog = previous_catalog;
             self.resolved = previous_resolved;
             self.provider = previous_provider;
-            self.pending_steering = previous_pending;
             self.refresh_extension_scope();
             return Err(error);
         }
@@ -115,14 +112,9 @@ impl RuntimeSession {
             self.catalog = previous_catalog;
             self.resolved = previous_resolved;
             self.provider = previous_provider;
-            self.pending_steering = previous_pending;
             let _ = self.rebuild_agent();
             self.refresh_extension_scope();
             return Err(error);
-        }
-        #[cfg(feature = "extensions")]
-        if let Some(controller) = &self.extension_controller {
-            controller.admitter.set_local_user_pending(false);
         }
         Ok(())
     }

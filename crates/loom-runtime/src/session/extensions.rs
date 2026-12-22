@@ -521,7 +521,7 @@ impl RuntimeSession {
                     }));
                 controller
                     .admitter
-                    .set_steer_target(&self.session_id, Some(self.agent.clone()));
+                    .set_steer_target(&self.session_id, Some(self.steering_handle()));
                 controller
                     .nested_tool
                     .register_agent(&self.session_id, self.agent.clone());
@@ -778,7 +778,6 @@ impl RuntimeSession {
 
     fn apply_switch_session(&mut self, session_id: &str) -> Result<(), LoomError> {
         let old_id = self.session_id.clone();
-        let old_pending = self.pending_steering.clone();
         let old_trigger = self.last_trigger();
         let old_groups = self.activated_groups.clone();
         let old_toolkit = self.toolkit.clone();
@@ -798,7 +797,6 @@ impl RuntimeSession {
                 .session_id_shared
                 .lock()
                 .unwrap_or_else(|error| error.into_inner()) = old_id.clone();
-            self.pending_steering = old_pending;
             self.activated_groups = old_groups;
             self.toolkit = old_toolkit;
             self.set_last_trigger(old_trigger);
@@ -838,7 +836,7 @@ impl RuntimeSession {
                 });
             }
         }
-        self.pending_steering = Arc::new(std::sync::Mutex::new(Vec::new()));
+        self.steer_router.reset();
         self.sync_extension_runtime_context();
         self.refresh_extension_scope();
         Ok(())

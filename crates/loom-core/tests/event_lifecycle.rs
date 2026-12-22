@@ -88,7 +88,7 @@ fn assistant_message(event: &AgentEvent) -> Option<&Message> {
 fn cancel_during_stream_finalizes_partial_assistant_message() {
     let agent = Agent::builder(Arc::new(PendingDeltaProvider), "m").build();
     let cancel = CancellationToken::new();
-    let mut run = agent.run(vec![], "hi", cancel.clone());
+    let (mut run, _steer) = agent.start(vec![], "hi", cancel.clone()).unwrap();
 
     loop {
         match block_on(run.next()) {
@@ -128,7 +128,7 @@ fn cancel_during_stream_finalizes_partial_assistant_message() {
 fn error_mid_stream_finalizes_partial_assistant_message() {
     let agent = Agent::builder(Arc::new(DeltaThenErrorProvider), "m").build();
     let cancel = CancellationToken::new();
-    let events: Vec<AgentEvent> = block_on(agent.run(vec![], "hi", cancel).collect());
+    let events: Vec<AgentEvent> = block_on(agent.start(vec![], "hi", cancel).unwrap().0.collect());
 
     let error_index = events
         .iter()
@@ -176,7 +176,7 @@ fn cancel_during_tool_batch_closes_started_tools_and_records_results() {
         }))
         .build();
     let cancel = CancellationToken::new();
-    let mut run = agent.run(vec![], "go", cancel.clone());
+    let (mut run, _steer) = agent.start(vec![], "go", cancel.clone()).unwrap();
 
     let mut starts = 0;
     loop {
@@ -260,7 +260,7 @@ fn cancel_after_assistant_tool_calls_before_execution_still_records_results() {
         }))
         .build();
     let cancel = CancellationToken::new();
-    let mut run = agent.run(vec![], "go", cancel.clone());
+    let (mut run, _steer) = agent.start(vec![], "go", cancel.clone()).unwrap();
     loop {
         match block_on(run.next()) {
             Some(AgentEvent::MessageEnd { message }) if message.role == Role::Assistant => {

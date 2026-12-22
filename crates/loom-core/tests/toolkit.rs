@@ -275,7 +275,9 @@ fn agent_inactive_tool_call_yields_unknown_tool_error() {
 
     let events = block_on(
         agent
-            .run(vec![], "go", CancellationToken::new())
+            .start(vec![], "go", CancellationToken::new())
+            .unwrap()
+            .0
             .collect::<Vec<_>>(),
     );
     assert!(events.iter().any(|event| matches!(
@@ -331,7 +333,9 @@ fn toolkit_takes_precedence_over_plain_tools() {
 
     let _ = block_on(
         agent
-            .run(vec![], "go", CancellationToken::new())
+            .start(vec![], "go", CancellationToken::new())
+            .unwrap()
+            .0
             .collect::<Vec<_>>(),
     );
     let tools_for: Vec<String> = provider.requests()[0]

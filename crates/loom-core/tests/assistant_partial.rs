@@ -68,7 +68,9 @@ fn interrupted_assistant_message_preserves_all_blocks_and_structured_arguments()
 
     let events = block_on(
         agent
-            .run(vec![], "go", CancellationToken::new())
+            .start(vec![], "go", CancellationToken::new())
+            .unwrap()
+            .0
             .collect::<Vec<_>>(),
     );
 
@@ -107,7 +109,9 @@ fn huge_block_index_delta_does_not_panic_or_allocate() {
 
     let events = block_on(
         agent
-            .run(vec![], "go", CancellationToken::new())
+            .start(vec![], "go", CancellationToken::new())
+            .unwrap()
+            .0
             .collect::<Vec<_>>(),
     );
 

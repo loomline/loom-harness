@@ -57,7 +57,9 @@ impl BlobStore for NoBlobs {
 struct NoopSteer;
 
 impl SteerSink for NoopSteer {
-    fn steer(&self, _input: AgentInput) {}
+    fn steer(&self, _input: AgentInput) -> bool {
+        true
+    }
 }
 
 struct MiniBackend {

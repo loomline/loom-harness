@@ -1,6 +1,7 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::future::Either;
 use futures::{FutureExt, StreamExt};
@@ -17,15 +18,13 @@ use crate::middleware::{Middleware, MiddlewareRegistry};
 use crate::permission::{PermissionBroker, PermissionMode, PermissionPolicy};
 use crate::prompt::SystemPrompt;
 use crate::provider::{ModelParams, ModelProvider, ModelRequest, ModelStream};
+use crate::run::{RunControl, RunHandle, SteerHandle};
 use crate::tool::{Tool, ToolDefinition, ToolOrigin};
 use crate::tool_batch::{ToolBatchEvent, ToolCallSpec, run_tool_batch};
 use crate::tool_exec::{
     PreflightOutcome, ToolExec, ToolOutcome, execute_tool_call, preflight_tool_call,
 };
 use crate::toolkit::Toolkit;
-
-/// Stream of events emitted by an [`Agent`] run.
-pub type AgentRun = futures::stream::BoxStream<'static, AgentEvent>;
 
 /// Configuration for an [`Agent`]. `Debug` is omitted because policies and
 /// brokers are trait objects.
@@ -40,34 +39,10 @@ pub struct AgentConfig {
     pub permission_broker: Option<Arc<dyn PermissionBroker>>,
 }
 
-/// Queue of user inputs injected between turns (pi-style steering).
-#[derive(Clone, Default)]
-pub struct SteeringQueue {
-    inner: Arc<Mutex<VecDeque<AgentInput>>>,
-}
-
-impl SteeringQueue {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn push(&self, input: impl Into<AgentInput>) {
-        let mut queue = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        queue.push_back(input.into());
-    }
-
-    pub fn drain_all(&self) -> Vec<AgentInput> {
-        let mut queue = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        queue.drain(..).collect()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        let queue = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        queue.is_empty()
-    }
-}
-
-/// A pi-style minimal agent loop: provider stream + tools + hooks + steering.
+/// A pi-style minimal agent blueprint: provider + tools + hooks + middleware.
+///
+/// Each call to [`Agent::start`] produces a dedicated `(RunHandle, SteerHandle)`
+/// pair. Only one run may be active at a time on an `Agent` (or its clones).
 #[derive(Clone)]
 pub struct Agent {
     provider: Arc<dyn ModelProvider>,
@@ -76,7 +51,7 @@ pub struct Agent {
     hooks: HookRegistry,
     middlewares: MiddlewareRegistry,
     config: AgentConfig,
-    steering: SteeringQueue,
+    in_flight: Arc<AtomicBool>,
 }
 
 /// Builder for [`Agent`].
@@ -180,7 +155,7 @@ impl AgentBuilder {
                 permission_policy: self.permission_policy,
                 permission_broker: self.permission_broker,
             },
-            steering: SteeringQueue::new(),
+            in_flight: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -216,12 +191,8 @@ impl Agent {
             hooks,
             middlewares: MiddlewareRegistry::new(),
             config,
-            steering: SteeringQueue::new(),
+            in_flight: Arc::new(AtomicBool::new(false)),
         }
-    }
-
-    pub fn steer(&self, input: impl Into<AgentInput>) {
-        self.steering.push(input);
     }
 
     /// Current model parameters, for callers that derive a specialized agent.
@@ -233,6 +204,7 @@ impl Agent {
     pub fn with_params(&self, params: ModelParams) -> Agent {
         let mut derived = self.clone();
         derived.config.params = params;
+        derived.in_flight = Arc::new(AtomicBool::new(false));
         derived
     }
 
@@ -240,6 +212,7 @@ impl Agent {
     /// toolkit (preserving group activation state) or its plain tool list.
     pub fn with_additional_tool(&self, tool: Arc<dyn Tool>) -> Agent {
         let mut derived = self.clone();
+        derived.in_flight = Arc::new(AtomicBool::new(false));
         match &mut derived.toolkit {
             Some(toolkit) => derived.toolkit = Some(toolkit.with_tool(tool)),
             None => derived.tools.push(tool),
@@ -252,6 +225,7 @@ impl Agent {
     /// agent uses a toolkit or a plain tool list.
     pub fn with_replaced_tool(&self, tool: Arc<dyn Tool>) -> Agent {
         let mut derived = self.clone();
+        derived.in_flight = Arc::new(AtomicBool::new(false));
         match &mut derived.toolkit {
             Some(toolkit) => derived.toolkit = Some(toolkit.with_replaced_tool(tool)),
             None => {
@@ -336,14 +310,35 @@ impl Agent {
         }
     }
 
-    /// Lazily runs the loop; the returned stream drives execution when polled.
-    pub fn run(
+    /// Starts a run on this agent, returning a dedicated `(RunHandle, SteerHandle)`.
+    ///
+    /// Rejects concurrent runs on the same `Agent` (or clones sharing its
+    /// in-flight guard) with [`ErrorKind::InvalidRequest`]. Dropping the
+    /// returned [`RunHandle`] synchronously cancels the run, closes steering
+    /// acceptance, and releases the in-flight guard.
+    pub fn start(
         &self,
         context: Vec<Message>,
         input: impl Into<AgentInput>,
         cancel: CancellationToken,
-    ) -> AgentRun {
+    ) -> Result<(RunHandle, SteerHandle), LoomError> {
+        if self
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                "agent is already running",
+            ));
+        }
         let agent = self.clone();
+        let in_flight = Arc::clone(&self.in_flight);
+        let run_cancel = cancel.child_token();
+        let control = Arc::new(RunControl::new(run_cancel.clone()));
+        let steering = SteerHandle::new();
+        let steering_for_stream = steering.clone();
+        let control_for_stream = Arc::clone(&control);
         let mut input: AgentInput = input.into();
         // Libraries only emit spans; the host installs any subscriber/exporter.
         // `debug_span!` keeps default filtering quiet so embedding hosts are
@@ -361,8 +356,11 @@ impl Agent {
                 hooks,
                 middlewares,
                 config,
-                steering,
+                in_flight: _,
             } = agent;
+            let steering = steering_for_stream;
+            let control = control_for_stream;
+            let cancel = run_cancel;
             // With no middleware registered the stream definitely comes from
             // the provider; otherwise a poll panic may originate in a
             // middleware-returned stream, so keep the attribution neutral.
@@ -374,6 +372,7 @@ impl Agent {
 
             yield AgentEvent::AgentStart;
             if let Err(e) = guard_hook(hooks.emit(&HookEvent::AgentStart)).await {
+                steering.close();
                 let _ = guard_hook(
                     hooks.emit(&HookEvent::AgentEnd {
                         reason: AgentEndReason::Error,
@@ -386,6 +385,7 @@ impl Agent {
             }
 
             if let Err(e) = guard_hook(hooks.transform_input(&mut input)).await {
+                steering.close();
                 let _ = guard_hook(
                     hooks.emit(&HookEvent::AgentEnd {
                         reason: AgentEndReason::Error,
@@ -808,6 +808,21 @@ impl Agent {
                 }
                 };
 
+                match guarded(
+                    ErrorPhase::Middleware,
+                    "middleware",
+                    middlewares.run_after_assistant_message(&assistant),
+                )
+                .instrument(turn_span.clone())
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) | Err(error) => {
+                        yield AgentEvent::Error { error };
+                        break 'run AgentEndReason::Error;
+                    }
+                }
+
                 let tool_calls: Vec<ToolCallSpec> = assistant
                     .content
                     .iter()
@@ -931,17 +946,28 @@ impl Agent {
                 turn_open = false;
                 yield AgentEvent::TurnEnd { turn };
 
-                if has_tool_calls || !steering.is_empty() {
+                if cancel.is_cancelled() {
+                    break 'run AgentEndReason::Cancelled;
+                }
+                if has_tool_calls && control.stop_after_batch.load(Ordering::Acquire) {
+                    break 'run AgentEndReason::Completed;
+                }
+                if control.stop_after_turn.load(Ordering::Acquire) {
+                    break 'run AgentEndReason::Completed;
+                }
+                if has_tool_calls {
                     continue 'run;
                 }
-
-                break 'run AgentEndReason::Completed;
+                if steering.close_if_empty() {
+                    break 'run AgentEndReason::Completed;
+                }
+                continue 'run;
             };
 
-            // Steering drained for an aborted turn setup is still pending work.
-            for input in undelivered_steers.drain(..) {
-                steering.push(input);
-            }
+            // Atomically close steering and requeue any drained-but-undelivered
+            // inputs ahead of later accepted inputs so `drain_undelivered()`
+            // returns every undelivered steer in arrival order.
+            steering.close_and_requeue(std::mem::take(&mut undelivered_steers));
             if let Some(partial) = assistant.take() {
                 let stop_reason = match &end_reason {
                     AgentEndReason::Cancelled => StopReason::Cancelled,
@@ -978,11 +1004,15 @@ impl Agent {
 
         // The loop body is an `async_stream::stream!`; instrument the boxed
         // stream at each poll instead of holding a span guard across awaits.
-        Box::pin(async_stream::stream! {
+        let stream = Box::pin(async_stream::stream! {
             while let Some(event) = inner.next().instrument(run_span.clone()).await {
                 yield event;
             }
-        })
+        });
+        Ok((
+            RunHandle::new(stream, control, steering.clone(), in_flight),
+            steering,
+        ))
     }
 }
 

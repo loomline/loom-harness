@@ -15,7 +15,13 @@ use loom_testing::ScriptedProvider;
 
 fn run_all(agent: &Agent) -> Vec<AgentEvent> {
     let cancel = CancellationToken::new();
-    block_on(agent.run(vec![], "hello", cancel).collect::<Vec<_>>())
+    block_on(
+        agent
+            .start(vec![], "hello", cancel)
+            .unwrap()
+            .0
+            .collect::<Vec<_>>(),
+    )
 }
 
 fn block_text(content: &[ContentBlock]) -> String {
@@ -387,7 +393,13 @@ fn convert_to_llm_only_rewrites_request_copy_not_working_transcript() {
         ],
     )];
     let cancel = CancellationToken::new();
-    let events = block_on(agent.run(context, "hello", cancel).collect::<Vec<_>>());
+    let events = block_on(
+        agent
+            .start(context, "hello", cancel)
+            .unwrap()
+            .0
+            .collect::<Vec<_>>(),
+    );
     assert_eq!(
         events.last(),
         Some(&AgentEvent::AgentEnd {

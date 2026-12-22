@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 #[cfg(feature = "mcp")]
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 #[cfg(feature = "mcp")]
 use loom_core::Tool;
@@ -248,7 +248,7 @@ impl RuntimeSession {
             self.refresh_extension_scope();
             return Err(error);
         }
-        self.pending_steering = Arc::new(Mutex::new(Vec::new()));
+        self.steer_router.reset();
         self.set_last_trigger("user");
         #[cfg(feature = "extensions")]
         {

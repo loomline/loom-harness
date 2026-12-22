@@ -76,6 +76,11 @@ impl CancellationToken {
         self.inner.is_cancelled()
     }
 
+    /// Returns `true` when both handles refer to the same underlying token.
+    pub fn same_token(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     pub fn cancelled(&self) -> Cancelled<'_> {
         Cancelled {
             inner: &self.inner,

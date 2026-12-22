@@ -50,7 +50,13 @@ fn tags(events: &[AgentEvent]) -> Vec<String> {
 
 fn run_all(agent: &Agent, context: Vec<Message>, input: &str) -> Vec<AgentEvent> {
     let cancel = CancellationToken::new();
-    block_on(agent.run(context, input, cancel).collect::<Vec<_>>())
+    block_on(
+        agent
+            .start(context, input, cancel)
+            .unwrap()
+            .0
+            .collect::<Vec<_>>(),
+    )
 }
 
 fn blocks_text(blocks: &[loom_core::ContentBlock]) -> String {

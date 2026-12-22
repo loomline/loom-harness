@@ -9,8 +9,8 @@ use futures::future::Either;
 use serde_json::{Value, json};
 
 use loom_core::{
-    Agent, AgentEndReason, AgentEvent, AgentRun, CancellationToken, ContentBlock, Hook, HookEvent,
-    LoomError, Message, ModelEvent, Role, Tool, ToolContext, ToolResult,
+    Agent, AgentEndReason, AgentEvent, CancellationToken, ContentBlock, Hook, HookEvent, LoomError,
+    Message, ModelEvent, Role, RunHandle, Tool, ToolContext, ToolResult,
 };
 use loom_testing::ScriptedProvider;
 
@@ -68,7 +68,7 @@ enum Step {
     Timeout,
 }
 
-fn next_within(run: &mut AgentRun, ms: u64) -> Step {
+fn next_within(run: &mut RunHandle, ms: u64) -> Step {
     let next = run.next();
     let delay = futures_timer::Delay::new(Duration::from_millis(ms));
     futures::pin_mut!(next);
@@ -107,7 +107,7 @@ fn parallel_tool_end_events_follow_completion_order_with_source_order_blocks() {
         }))
         .build();
     let cancel = CancellationToken::new();
-    let mut run = agent.run(vec![], "go", cancel);
+    let (mut run, _steer) = agent.start(vec![], "go", cancel).unwrap();
 
     let mut events = Vec::new();
     loop {

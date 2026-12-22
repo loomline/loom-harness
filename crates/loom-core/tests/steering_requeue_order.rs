@@ -66,14 +66,13 @@ fn aborted_turn_setup_requeues_steering_in_arrival_order() {
         }))
         .build();
 
-    agent.steer("first");
-    agent.steer("second");
+    let (run, steer) = agent
+        .start(vec![], "start", CancellationToken::new())
+        .unwrap();
+    assert!(steer.steer("first"));
+    assert!(steer.steer("second"));
 
-    let first_run: Vec<AgentEvent> = block_on(
-        agent
-            .run(vec![], "start", CancellationToken::new())
-            .collect(),
-    );
+    let first_run: Vec<AgentEvent> = block_on(run.collect());
     assert_eq!(
         first_run.last(),
         Some(&AgentEvent::AgentEnd {
@@ -82,12 +81,17 @@ fn aborted_turn_setup_requeues_steering_in_arrival_order() {
         "turn two setup must abort the first run"
     );
     assert_eq!(provider.requests().len(), 1);
+    assert!(!steer.steer("after abort"));
+    let undelivered = steer.drain_undelivered();
+    assert_eq!(undelivered.len(), 2);
 
-    let second_run: Vec<AgentEvent> = block_on(
-        agent
-            .run(vec![], "again", CancellationToken::new())
-            .collect(),
-    );
+    let (second_run_handle, second_steer) = agent
+        .start(vec![], "again", CancellationToken::new())
+        .unwrap();
+    for input in undelivered {
+        assert!(second_steer.steer(input));
+    }
+    let second_run: Vec<AgentEvent> = block_on(second_run_handle.collect());
     assert_eq!(
         second_run.last(),
         Some(&AgentEvent::AgentEnd {

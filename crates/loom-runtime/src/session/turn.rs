@@ -1,12 +1,11 @@
 //! Turn execution and event persistence for `RuntimeSession`.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
 use loom_core::{
-    Agent, AgentEndReason, AgentEvent, AgentInput, CancellationToken, CompactionOutcome,
+    AgentEndReason, AgentEvent, AgentInput, CancellationToken, CompactionOutcome,
     CompactionTrigger, ContentBlock, LoomError, Message, Role,
 };
 #[cfg(feature = "extensions")]
@@ -20,83 +19,66 @@ use super::RuntimeSession;
 use super::build::{select_provider, tool_names_from_definitions};
 use super::compaction::latest_relevant_usage;
 use super::selection;
-
-/// Handle for queueing steering input into the running turn's agent.
-#[derive(Clone)]
-pub struct SteerHandle {
-    pub(crate) agent: Agent,
-    pub(crate) pending: Arc<Mutex<Vec<AgentInput>>>,
-    pub(crate) pending_flag: Option<Arc<AtomicBool>>,
-}
-
-impl SteerHandle {
-    /// Handle for a host-managed child run whose pending queue and shared
-    /// pending flag are owned by the host.
-    pub fn new(
-        agent: Agent,
-        pending: Arc<Mutex<Vec<AgentInput>>>,
-        pending_flag: Option<Arc<AtomicBool>>,
-    ) -> Self {
-        Self {
-            agent,
-            pending,
-            pending_flag,
-        }
-    }
-
-    /// Queue steering input for the running turn. Input reaches the session
-    /// log only if the agent actually delivers it as a user message.
-    pub fn steer(&self, input: impl Into<AgentInput>) {
-        let input = input.into();
-        self.agent.steer(input.clone());
-        self.pending
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push(input);
-        if let Some(flag) = &self.pending_flag {
-            flag.store(true, Ordering::SeqCst);
-        }
-    }
-}
+use super::steer::{SteerHandle, SteerOrigin, SteerRouter};
 
 enum TurnMode {
     Prompt,
     Wake,
 }
 
-/// Ensures turn/steerable flags and active cancellation tokens are cleared even
-/// when a turn exits early on a persist error or cancellation.
-#[cfg(feature = "extensions")]
-struct TurnGuard {
-    controller: Arc<crate::extensions::RuntimeExtensionController>,
-    session_id: String,
+/// Ensures active cancellation token, steering closure, and extension
+/// turn/steerable flags are updated even when a turn exits early on error or
+/// cancellation.
+struct ActiveTurnGuard {
+    active_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    turn_cancel: CancellationToken,
+    steer_router: SteerRouter,
+    #[cfg(feature = "extensions")]
+    ext: Option<(Arc<crate::extensions::RuntimeExtensionController>, String)>,
     finished: bool,
 }
 
-#[cfg(feature = "extensions")]
-impl TurnGuard {
+impl ActiveTurnGuard {
     fn begin(
-        controller: Arc<crate::extensions::RuntimeExtensionController>,
-        session_id: String,
+        active_cancel: Arc<Mutex<Option<CancellationToken>>>,
+        steer_router: SteerRouter,
         cancel: CancellationToken,
+        #[cfg(feature = "extensions")] ext: Option<(
+            Arc<crate::extensions::RuntimeExtensionController>,
+            String,
+        )>,
     ) -> Self {
-        controller
-            .admitter
-            .begin_turn(&session_id, Some(cancel.clone()));
-        controller
-            .session_control
-            .set_active_cancel(session_id.clone(), cancel);
+        steer_router.begin_turn();
+        *active_cancel.lock().unwrap_or_else(|e| e.into_inner()) = Some(cancel.clone());
+        #[cfg(feature = "extensions")]
+        if let Some((controller, session_id)) = &ext {
+            controller
+                .admitter
+                .begin_turn(session_id, Some(cancel.clone()));
+            controller
+                .session_control
+                .set_active_cancel(session_id.clone(), cancel.clone());
+        }
         Self {
-            controller,
-            session_id,
+            active_cancel,
+            turn_cancel: cancel,
+            steer_router,
+            #[cfg(feature = "extensions")]
+            ext,
             finished: false,
         }
     }
 
+    #[cfg(feature = "extensions")]
     fn set_steerable(&self, steerable: bool) {
-        self.controller
-            .admitter
-            .set_steerable(&self.session_id, steerable);
+        if let Some((controller, session_id)) = &self.ext {
+            controller.admitter.set_steerable(session_id, steerable);
+        }
+    }
+
+    #[cfg(feature = "extensions")]
+    fn controller(&self) -> Option<&Arc<crate::extensions::RuntimeExtensionController>> {
+        self.ext.as_ref().map(|(controller, _)| controller)
     }
 
     fn finish(&mut self, interrupted: bool) {
@@ -104,17 +86,27 @@ impl TurnGuard {
             return;
         }
         self.finished = true;
-        self.controller
-            .admitter
-            .finish_turn(&self.session_id, interrupted);
-        self.controller
-            .session_control
-            .clear_active_cancel(&self.session_id);
+        self.steer_router.close_and_stash();
+        {
+            let mut slot = self.active_cancel.lock().unwrap_or_else(|e| e.into_inner());
+            if slot
+                .as_ref()
+                .is_some_and(|current| current.same_token(&self.turn_cancel))
+            {
+                *slot = None;
+            }
+        }
+        #[cfg(feature = "extensions")]
+        if let Some((controller, session_id)) = &self.ext {
+            controller.admitter.finish_turn(session_id, interrupted);
+            controller.session_control.clear_active_cancel(session_id);
+        }
+        #[cfg(not(feature = "extensions"))]
+        let _ = interrupted;
     }
 }
 
-#[cfg(feature = "extensions")]
-impl Drop for TurnGuard {
+impl Drop for ActiveTurnGuard {
     fn drop(&mut self) {
         self.finish(false);
     }
@@ -282,14 +274,15 @@ impl RuntimeSession {
         cancel: CancellationToken,
         on_event: &mut F,
     ) -> Result<AgentEndReason, LoomError> {
-        #[cfg(feature = "extensions")]
-        let turn_guard = self.extension_controller.as_ref().map(|controller| {
-            TurnGuard::begin(
-                Arc::clone(controller),
-                self.session_id.clone(),
-                cancel.clone(),
-            )
-        });
+        let mut turn_guard = ActiveTurnGuard::begin(
+            Arc::clone(&self.active_cancel),
+            self.steer_router.clone(),
+            cancel.clone(),
+            #[cfg(feature = "extensions")]
+            self.extension_controller
+                .as_ref()
+                .map(|controller| (Arc::clone(controller), self.session_id.clone())),
+        );
         self.apply_runtime_model_selection().await?;
         self.refresh_extension_scope();
         #[cfg(feature = "mcp")]
@@ -377,12 +370,10 @@ impl RuntimeSession {
         };
 
         let agent = self.agent.clone();
-        let pending = Arc::clone(&self.pending_steering);
+        let steer_router = self.steer_router.clone();
         self.prompt_capture.reset();
         #[cfg(feature = "extensions")]
-        if let Some(guard) = turn_guard.as_ref() {
-            guard.set_steerable(true);
-        }
+        turn_guard.set_steerable(true);
         #[cfg(feature = "extensions")]
         let composite_for_events = self.composite_host.clone();
         #[cfg(feature = "extensions")]
@@ -397,8 +388,9 @@ impl RuntimeSession {
         let mut end_reason: Option<AgentEndReason> = None;
 
         let run_loop = async {
-            let mut stream = agent.run(context, agent_input, cancel);
-            while let Some(event) = stream.next().await {
+            let (mut run, core_steer) = agent.start(context, agent_input, cancel)?;
+            steer_router.attach(core_steer);
+            while let Some(event) = run.next().await {
                 #[cfg(feature = "extensions")]
                 let lifecycle_event = match &event {
                     AgentEvent::AgentStart => Some(LifecycleEvent::AgentStart),
@@ -462,35 +454,20 @@ impl RuntimeSession {
                             // actually delivered steered inputs as user messages.
                             if expect_initial_echo {
                                 expect_initial_echo = false;
-                            } else {
-                                let delivered = {
-                                    let mut queue =
-                                        pending.lock().unwrap_or_else(|e| e.into_inner());
-                                    if queue.first().is_some_and(|steered| {
-                                        steered.to_user_message() == *message
-                                    }) {
-                                        queue.remove(0);
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                };
+                            } else if let Some(origin) = steer_router.consume_delivered(message) {
                                 #[cfg(feature = "extensions")]
-                                let extension_steered =
-                                    controller_for_events.as_ref().is_some_and(|controller| {
-                                        controller
-                                            .admitter
-                                            .consume_steered_message(&session_id, message)
-                                    });
-                                #[cfg(not(feature = "extensions"))]
-                                let extension_steered = false;
-                                if delivered {
+                                if origin == SteerOrigin::Extension
+                                    && let Some(controller) = &controller_for_events
+                                {
+                                    controller
+                                        .admitter
+                                        .consume_steered_message(&session_id, message);
+                                }
+                                if origin == SteerOrigin::User {
                                     if let Some(hook) = &self.hook_config.background_input_hook {
                                         hook.on_steered(message);
                                     }
-                                    if !loom_session::is_subagent_notification_message(message)
-                                        && !extension_steered
-                                    {
+                                    if !loom_session::is_subagent_notification_message(message) {
                                         store.append(
                                             &session_id,
                                             EntryKind::Message {
@@ -498,12 +475,6 @@ impl RuntimeSession {
                                             },
                                         )?;
                                     }
-                                }
-                                #[cfg(feature = "extensions")]
-                                if let Some(controller) = &controller_for_events {
-                                    controller
-                                        .admitter
-                                        .clear_local_user_pending_if_drained(&pending);
                                 }
                             }
                         } else {
@@ -580,14 +551,13 @@ impl RuntimeSession {
         #[cfg(not(feature = "extensions"))]
         let loop_result = run_loop.await;
         #[cfg(feature = "extensions")]
-        if let Some(mut guard) = turn_guard {
-            guard.set_steerable(false);
-            let interrupted = matches!(end_reason, Some(AgentEndReason::Cancelled));
-            if interrupted {
-                guard.controller.jobs.cancel_session(&self.session_id).await;
-            }
-            guard.finish(interrupted);
+        turn_guard.set_steerable(false);
+        let interrupted = matches!(end_reason, Some(AgentEndReason::Cancelled));
+        #[cfg(feature = "extensions")]
+        if interrupted && let Some(controller) = turn_guard.controller() {
+            controller.jobs.cancel_session(&self.session_id).await;
         }
+        turn_guard.finish(interrupted);
         loop_result?;
 
         if !turn_tool_results.is_empty() {
@@ -657,22 +627,33 @@ impl RuntimeSession {
     }
 
     pub fn steering_handle(&self) -> SteerHandle {
-        #[cfg(feature = "extensions")]
-        let pending_flag = self
-            .extension_controller
-            .as_ref()
-            .map(|controller| controller.admitter.local_user_pending_flag());
-        #[cfg(not(feature = "extensions"))]
-        let pending_flag = None;
-        SteerHandle {
-            agent: self.agent.clone(),
-            pending: Arc::clone(&self.pending_steering),
-            pending_flag,
-        }
+        self.steer_router.handle()
+    }
+
+    /// Re-open steering acceptance for an upcoming turn (clearing any stale
+    /// `Closed` state from the previous turn) and return its handle.
+    pub fn prepare_turn_steering(&self) -> SteerHandle {
+        self.steer_router.begin_turn();
+        self.steer_router.handle()
+    }
+
+    /// Close steering acceptance and drain accepted-but-undelivered user
+    /// steers from the current or just-finished turn in arrival order.
+    pub fn drain_undelivered_steers(&self) -> Vec<AgentInput> {
+        self.steer_router.close_and_drain_undelivered()
     }
 
     /// Cancel the turn currently active on this session, if any.
     pub fn abort_active_turn(&self) -> bool {
+        let local = self
+            .active_cancel
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if let Some(cancel) = local {
+            cancel.cancel();
+            return true;
+        }
         #[cfg(feature = "extensions")]
         if let Some(controller) = &self.extension_controller {
             return controller.session_control.abort_session(&self.session_id);
@@ -680,8 +661,44 @@ impl RuntimeSession {
         false
     }
 
-    /// Queue steering input into the current agent's queue.
-    pub fn steer(&self, input: impl Into<AgentInput>) {
-        self.steering_handle().steer(input);
+    /// Queue steering input into the session's active or starting turn.
+    pub fn steer(&self, input: impl Into<AgentInput>) -> bool {
+        self.steering_handle().steer(input)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_turn_guard_cancels_and_clears_without_extensions() {
+        let active_cancel = Arc::new(Mutex::new(None));
+        let steer_router = SteerRouter::new(None);
+        let cancel = CancellationToken::new();
+        let mut guard = ActiveTurnGuard::begin(
+            Arc::clone(&active_cancel),
+            steer_router.clone(),
+            cancel.clone(),
+            #[cfg(feature = "extensions")]
+            None,
+        );
+        assert!(steer_router.steer_with_origin(AgentInput::text("buffered"), SteerOrigin::User));
+
+        let current = active_cancel.lock().unwrap().clone().expect("active token");
+        current.cancel();
+        assert!(cancel.is_cancelled());
+
+        guard.finish(true);
+        assert!(active_cancel.lock().unwrap().is_none());
+        assert!(!steer_router.is_accepting());
+        assert_eq!(
+            steer_router
+                .close_and_drain_undelivered()
+                .into_iter()
+                .map(|input| input.to_user_message())
+                .collect::<Vec<_>>(),
+            vec![loom_core::Message::user("buffered")]
+        );
     }
 }

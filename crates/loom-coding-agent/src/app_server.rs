@@ -220,6 +220,16 @@ impl SessionBackend for CodingSessionBackend {
         self.session.runtime_backend().steering_handle()
     }
 
+    fn prepare_turn_steering(&mut self) -> Box<dyn SteerSink> {
+        self.session.runtime_backend_mut().prepare_turn_steering()
+    }
+
+    fn drain_undelivered_steers(&mut self) -> Vec<AgentInput> {
+        self.session
+            .runtime_backend_mut()
+            .drain_undelivered_steers()
+    }
+
     fn session_info(&self) -> SessionInfo {
         let mut info = self.session.runtime_backend().session_info();
         info.metadata.insert(

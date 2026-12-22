@@ -29,7 +29,7 @@ impl Hook for FailFirstTurnEndHook {
 }
 
 #[test]
-fn steering_survives_turn_end_hook_failure_for_the_next_run() {
+fn steering_survives_turn_end_hook_failure_in_drain_undelivered() {
     let provider = Arc::new(ScriptedProvider::new(vec![
         vec![ModelEvent::Message(Message::assistant_text("first"))],
         vec![ModelEvent::Message(Message::assistant_text("x"))],
@@ -41,14 +41,16 @@ fn steering_survives_turn_end_hook_failure_for_the_next_run() {
         }))
         .build();
 
-    let mut run = agent.run(vec![], "start", CancellationToken::new());
+    let (mut run, steer) = agent
+        .start(vec![], "start", CancellationToken::new())
+        .unwrap();
     loop {
         let event = block_on(run.next()).expect("event before first message end");
         if matches!(
             &event,
             AgentEvent::MessageEnd { message } if message.role == Role::Assistant
         ) {
-            agent.steer("steered input");
+            assert!(steer.steer("steered input"));
             break;
         }
     }
@@ -59,12 +61,22 @@ fn steering_survives_turn_end_hook_failure_for_the_next_run() {
             reason: AgentEndReason::Error
         }
     )));
-
-    let events: Vec<AgentEvent> = block_on(
-        agent
-            .run(vec![], "second", CancellationToken::new())
-            .collect(),
+    assert!(!steer.steer("after close"));
+    let undelivered = steer.drain_undelivered();
+    assert_eq!(undelivered.len(), 1);
+    assert_eq!(
+        undelivered[0].to_user_message(),
+        Message::user("steered input")
     );
+
+    let (mut second_run, second_steer) = agent
+        .start(vec![], "second", CancellationToken::new())
+        .unwrap();
+    for input in undelivered {
+        assert!(second_steer.steer(input));
+    }
+    let events: Vec<AgentEvent> = block_on(second_run.by_ref().collect());
+    drop(second_run);
     assert_eq!(
         events.last(),
         Some(&AgentEvent::AgentEnd {

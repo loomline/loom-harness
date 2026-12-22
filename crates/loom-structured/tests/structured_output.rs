@@ -663,3 +663,60 @@ fn toolkit_user_tool_named_final_answer_is_replaced_by_structured_output_tool() 
     );
     assert!(requests[0].tools.iter().any(|tool| tool.name == "helper"));
 }
+
+#[test]
+fn final_answer_fires_terminal_hooks_without_extra_model_turn() {
+    use loom_core::event::AgentEndReason;
+    use loom_core::hooks::{Hook, HookEvent};
+    use std::sync::Mutex;
+
+    struct RecordingHook {
+        events: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl Hook for RecordingHook {
+        async fn on_event(&self, event: &HookEvent) -> Result<(), loom_core::LoomError> {
+            let label = match event {
+                HookEvent::ToolCallEnd { tool_name, .. } => format!("tool_end:{tool_name}"),
+                HookEvent::TurnEnd { turn } => format!("turn_end:{turn}"),
+                HookEvent::AgentEnd { reason } => format!("agent_end:{reason:?}"),
+                _ => return Ok(()),
+            };
+            self.events.lock().unwrap().push(label);
+            Ok(())
+        }
+    }
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
+        Message::assistant(vec![ContentBlock::tool_call(
+            "call_final",
+            "final_answer",
+            json!({"answer": 99}),
+        )]),
+    )]]));
+    let agent = Agent::builder(provider.clone(), "test-model")
+        .hook(Arc::new(RecordingHook {
+            events: events.clone(),
+        }))
+        .build();
+
+    let answer: Answer = block_on(loom_structured::run_structured(
+        &agent,
+        vec![],
+        "give me an answer",
+        CancellationToken::new(),
+    ))
+    .unwrap();
+    assert_eq!(answer, Answer { answer: 99 });
+    assert_eq!(provider.requests().len(), 1);
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            "tool_end:final_answer".to_string(),
+            "turn_end:1".to_string(),
+            format!("agent_end:{:?}", AgentEndReason::Completed),
+        ]
+    );
+}

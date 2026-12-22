@@ -22,7 +22,9 @@ use tokio::task::JoinHandle;
 struct NullSteer;
 
 impl SteerSink for NullSteer {
-    fn steer(&self, _input: AgentInput) {}
+    fn steer(&self, _input: AgentInput) -> bool {
+        true
+    }
 }
 
 struct StubBackend {

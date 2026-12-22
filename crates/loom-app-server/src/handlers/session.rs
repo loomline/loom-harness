@@ -606,17 +606,45 @@ async fn try_prompt(
             .expect("active turn checked")
             .turn_id
             .clone();
-        let value = serde_json::to_value(SessionPromptResult {
-            turn_id: Some(turn_id.clone()),
-            queued: true,
-        })
-        .expect("session prompt result serializes");
-        state.send_result(request_id.clone(), value).await;
-        emit_user_message_locked(&shared, &mut runtime_state, &turn_id, &input, false).await;
-        let active = runtime_state.active.as_mut().expect("active turn checked");
-        match active.steer.as_ref() {
-            Some(steer) => steer.steer(input),
-            None => active.pending_steers.push(input),
+        let accepted = {
+            let active = runtime_state.active.as_mut().expect("active turn checked");
+            match active.steer.as_ref() {
+                Some(steer) => {
+                    if steer.steer(input.clone()) {
+                        true
+                    } else {
+                        active.accepting_steer = false;
+                        false
+                    }
+                }
+                None => {
+                    active.pending_steers.push(input.clone());
+                    true
+                }
+            }
+        };
+        if accepted {
+            let value = serde_json::to_value(SessionPromptResult {
+                turn_id: Some(turn_id.clone()),
+                queued: true,
+            })
+            .expect("session prompt result serializes");
+            state.send_result(request_id.clone(), value).await;
+            emit_user_message_locked(&shared, &mut runtime_state, &turn_id, &input, false).await;
+        } else {
+            let follow_up_id = Uuid::new_v4().simple().to_string();
+            runtime_state.follow_ups.push_back(QueuedTurn {
+                turn_id: follow_up_id.clone(),
+                input,
+                wake: false,
+                entry_backed: false,
+            });
+            let value = serde_json::to_value(SessionPromptResult {
+                turn_id: Some(follow_up_id),
+                queued: true,
+            })
+            .expect("session prompt result serializes");
+            state.send_result(request_id.clone(), value).await;
         }
         shared.sync_user_input_pending(&runtime_state);
     } else {
@@ -847,7 +875,9 @@ mod tests {
 
     struct NullSteer;
     impl SteerSink for NullSteer {
-        fn steer(&self, _input: AgentInput) {}
+        fn steer(&self, _input: AgentInput) -> bool {
+            true
+        }
     }
 
     struct MinimalBackend {

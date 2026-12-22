@@ -67,7 +67,13 @@ impl PermissionPolicy for RecordingPolicy {
 
 fn run_all(agent: &Agent, input: &str) -> Vec<AgentEvent> {
     let cancel = CancellationToken::new();
-    block_on(agent.run(vec![], input, cancel).collect::<Vec<_>>())
+    block_on(
+        agent
+            .start(vec![], input, cancel)
+            .unwrap()
+            .0
+            .collect::<Vec<_>>(),
+    )
 }
 
 #[test]

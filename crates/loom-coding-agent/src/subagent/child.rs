@@ -1,13 +1,13 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use futures::StreamExt;
 use loom_core::{
-    Agent, AgentEndReason, AgentEvent, AgentInput, CancellationToken, ContentBlock, ErrorKind,
-    LoomError, Message, PromptSection, Role, ToolDefinition,
+    Agent, AgentEndReason, AgentEvent, CancellationToken, ContentBlock, ErrorKind, LoomError,
+    Message, PromptSection, Role, ToolDefinition,
 };
 use loom_session::{
     EntryKind, MicroCompactionConfig, limit_context_media, microcompact_messages,
@@ -21,7 +21,6 @@ use serde_json::json;
 
 use crate::config::WorktreeCleanup;
 use crate::session_build::tool_names_from_definitions;
-use loom_runtime::session::SteerHandle;
 
 use super::derive::{child_runtime_middlewares, derive_child_context};
 use super::notifications::notifications_for_context;
@@ -504,20 +503,14 @@ impl SubagentHost {
         }
         let agent = builder.build();
         self.set_child_nested_agent(child_session_id, agent.clone());
-        let pending_steering = Arc::new(StdMutex::new(Vec::<AgentInput>::new()));
         let pending_steering_flag = Arc::new(AtomicBool::new(false));
+        let steer_router =
+            loom_runtime::session::SteerRouter::new(Some(pending_steering_flag.clone()));
         self.inner
             .steers
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .insert(
-                child_session_id.to_string(),
-                SteerHandle::new(
-                    agent.clone(),
-                    pending_steering.clone(),
-                    Some(pending_steering_flag.clone()),
-                ),
-            );
+            .insert(child_session_id.to_string(), steer_router.handle());
         let mut steer_guard = SteerGuard::new(&self.inner, child_session_id);
 
         let store = context.store.clone();
@@ -562,7 +555,8 @@ impl SubagentHost {
             &child_workspace,
             &child_model,
         );
-        let mut stream = agent.run(agent_context, prompt, cancel);
+        let (mut stream, core_steer) = agent.start(agent_context, prompt, cancel)?;
+        steer_router.attach(core_steer);
         let mut tool_results: Vec<ContentBlock> = Vec::new();
         let mut result_ids: HashSet<String> = HashSet::new();
         let mut pending_calls: Vec<(String, String)> = Vec::new();
@@ -581,36 +575,16 @@ impl SubagentHost {
                                 // only when actually delivered.
                                 if expect_initial_echo {
                                     expect_initial_echo = false;
-                                } else {
-                                    let delivered = {
-                                        let mut queue = pending_steering
-                                            .lock()
-                                            .unwrap_or_else(|error| error.into_inner());
-                                        if queue.first().is_some_and(|steer| {
-                                            steer.to_user_message() == *message
-                                        }) {
-                                            queue.remove(0);
-                                            let empty = queue.is_empty();
-                                            drop(queue);
-                                            if empty {
-                                                pending_steering_flag
-                                                    .store(false, Ordering::SeqCst);
-                                            }
-                                            true
-                                        } else {
-                                            false
-                                        }
-                                    };
-                                    if delivered
-                                        && !loom_session::is_subagent_notification_message(message)
-                                    {
-                                        store.append(
-                                            child_session_id,
-                                            EntryKind::Message {
-                                                message: message.clone(),
-                                            },
-                                        )?;
-                                    }
+                                } else if let Some(origin) = steer_router.consume_delivered(message)
+                                    && origin == loom_runtime::session::SteerOrigin::User
+                                    && !loom_session::is_subagent_notification_message(message)
+                                {
+                                    store.append(
+                                        child_session_id,
+                                        EntryKind::Message {
+                                            message: message.clone(),
+                                        },
+                                    )?;
                                 }
                             } else {
                                 if message.role == Role::Assistant {

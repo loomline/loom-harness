@@ -114,7 +114,13 @@ fn run_agent(
     }
     let agent = builder.build();
     let cancel = CancellationToken::new();
-    let events = block_on(agent.run(vec![], "go", cancel).collect::<Vec<_>>());
+    let events = block_on(
+        agent
+            .start(vec![], "go", cancel)
+            .unwrap()
+            .0
+            .collect::<Vec<_>>(),
+    );
     (events, provider)
 }
 

@@ -51,7 +51,9 @@ fn unrepresentable_tool_timeout_does_not_panic() {
 
     let events = block_on(
         agent
-            .run(vec![], "go", CancellationToken::new())
+            .start(vec![], "go", CancellationToken::new())
+            .unwrap()
+            .0
             .collect::<Vec<_>>(),
     );
 

@@ -75,7 +75,13 @@ fn cancelled_started_call_emits_tool_call_end_hook() {
         }))
         .build();
 
-    let events = block_on(agent.run(vec![], "go", cancel).collect::<Vec<_>>());
+    let events = block_on(
+        agent
+            .start(vec![], "go", cancel)
+            .unwrap()
+            .0
+            .collect::<Vec<_>>(),
+    );
 
     assert_eq!(
         events.last(),

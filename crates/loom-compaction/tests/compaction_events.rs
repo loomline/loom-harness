@@ -333,7 +333,7 @@ fn compaction_events_map_through_agent() {
         ))
         .build();
     let cancel = CancellationToken::new();
-    let events: Vec<AgentEvent> = block_on(agent.run(vec![], "hi", cancel).collect());
+    let events: Vec<AgentEvent> = block_on(agent.start(vec![], "hi", cancel).unwrap().0.collect());
     let trigger = CompactionTrigger::Overflow { attempt: 1 };
     assert!(events.contains(&AgentEvent::CompactionStart {
         trigger: trigger.clone(),
@@ -443,11 +443,13 @@ fn overflow_compaction_replaces_agent_working_transcript_for_later_turns() {
         .build();
     let events: Vec<AgentEvent> = block_on(
         agent
-            .run(
+            .start(
                 vec![Message::user("old one"), Message::user("old two")],
                 "hi",
                 CancellationToken::new(),
             )
+            .unwrap()
+            .0
             .collect(),
     );
     assert_eq!(

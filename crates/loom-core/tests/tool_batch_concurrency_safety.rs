@@ -77,7 +77,7 @@ fn concurrency_unsafe_parallel_tool_forces_sequential_batch() {
     let agent = Agent::builder(provider, "m").tool(probe).build();
 
     let cancel = CancellationToken::new();
-    let events: Vec<AgentEvent> = block_on(agent.run(vec![], "go", cancel).collect());
+    let events: Vec<AgentEvent> = block_on(agent.start(vec![], "go", cancel).unwrap().0.collect());
 
     assert_eq!(
         max_active.load(Ordering::SeqCst),
@@ -179,7 +179,7 @@ fn parallel_batch_cancels_sibling_tokens_when_hook_fails() {
         .build();
 
     let cancel = CancellationToken::new();
-    let events: Vec<AgentEvent> = block_on(agent.run(vec![], "go", cancel).collect());
+    let events: Vec<AgentEvent> = block_on(agent.start(vec![], "go", cancel).unwrap().0.collect());
 
     let token = started
         .lock()

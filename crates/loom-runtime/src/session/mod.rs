@@ -17,6 +17,7 @@ pub mod ops;
 pub mod reload;
 pub mod seams;
 mod selection;
+pub mod steer;
 pub mod turn;
 
 use std::collections::{HashMap, HashSet};
@@ -25,7 +26,7 @@ use std::sync::{Arc, Mutex};
 
 use loom_artifacts::BlobStore;
 use loom_core::{
-    Agent, AgentInput, ErrorKind, HookRegistry, LoomError, Middleware, ModelProvider,
+    Agent, CancellationToken, ErrorKind, HookRegistry, LoomError, Middleware, ModelProvider,
     PermissionBroker, PermissionMode, SystemPrompt, ThinkingConfig, Tool, ToolOrigin, Toolkit,
     Usage,
 };
@@ -61,7 +62,7 @@ pub use seams::{
     BackgroundInputHook, ExtensionLoadPolicy, ModelConfigValidator, RebuildHook, RebuildView,
     SessionSwitchHook, ShutdownHook, ShutdownHookFn,
 };
-pub use turn::SteerHandle;
+pub use steer::{SteerHandle, SteerOrigin, SteerRouter};
 
 /// Point-in-time context usage for the active session path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,7 +127,8 @@ pub struct RuntimeSession {
     pub(crate) custom_permission_modes: Vec<String>,
     pub(crate) hook_config: RuntimeHooks,
     pub(crate) prompt_capture: PromptCapture,
-    pub(crate) pending_steering: Arc<Mutex<Vec<AgentInput>>>,
+    pub(crate) steer_router: SteerRouter,
+    pub(crate) active_cancel: Arc<Mutex<Option<CancellationToken>>>,
     pub(crate) extension_errors: Vec<String>,
     pub(crate) reported_resource_errors: HashSet<String>,
     pub(crate) activated_groups: Vec<String>,
@@ -360,6 +362,11 @@ impl RuntimeSession {
         let plan_state = hooks.plan_state.clone();
         let hook_config = hooks;
         let user_input_slot = services.user_input_slot().unwrap_or_default();
+        let steer_router = SteerRouter::new(None);
+        #[cfg(feature = "extensions")]
+        if let Some(controller) = &extension_controller {
+            steer_router.set_pending_flag(Some(controller.admitter.local_user_pending_flag()));
+        }
         let mut session = Self {
             workspace,
             config,
@@ -400,7 +407,8 @@ impl RuntimeSession {
             custom_permission_modes,
             hook_config,
             prompt_capture: PromptCapture::new(),
-            pending_steering: Arc::new(Mutex::new(Vec::new())),
+            steer_router,
+            active_cancel: Arc::new(Mutex::new(None)),
             extension_errors,
             reported_resource_errors: HashSet::new(),
             activated_groups: Vec::new(),

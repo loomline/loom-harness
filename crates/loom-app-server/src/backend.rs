@@ -41,7 +41,17 @@ pub struct PlanState {
 
 /// Control surface for injecting steering input into a running turn.
 pub trait SteerSink: Send + Sync {
-    fn steer(&self, input: AgentInput);
+    /// Enqueue steering input for the active turn. Returns `true` if accepted,
+    /// `false` if steering acceptance has closed for the turn.
+    fn steer(&self, input: AgentInput) -> bool;
+
+    /// Close steering acceptance for the active turn. Idempotent.
+    fn close(&self) {}
+
+    /// Drain any accepted-but-undelivered steering inputs in arrival order.
+    fn drain_undelivered(&self) -> Vec<AgentInput> {
+        Vec::new()
+    }
 }
 
 /// Runs a child-event persistence and forwarding critical section while
@@ -449,6 +459,19 @@ pub trait SessionBackend: Send {
     }
 
     fn steering_handle(&self) -> Box<dyn SteerSink>;
+
+    /// Re-open steering acceptance for an upcoming turn and return its sink.
+    /// Called before flushing steers buffered while the turn was starting so
+    /// a `Closed` state from the previous turn never rejects Turn 2+ steers.
+    fn prepare_turn_steering(&mut self) -> Box<dyn SteerSink> {
+        self.steering_handle()
+    }
+
+    /// Closes steering acceptance and drains any accepted-but-undelivered user
+    /// steers from the current or just-finished turn in arrival order.
+    fn drain_undelivered_steers(&mut self) -> Vec<AgentInput> {
+        Vec::new()
+    }
 
     // The explicit `for<'a>` binder is required: `async_trait` hoists elided
     // lifetimes into method generics otherwise, producing a fixed-lifetime

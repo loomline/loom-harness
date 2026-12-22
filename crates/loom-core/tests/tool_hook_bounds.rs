@@ -64,7 +64,11 @@ fn echo_provider() -> Arc<ScriptedProvider> {
 }
 
 fn run_bounded(agent: &Agent, cancel: CancellationToken) -> Vec<AgentEvent> {
-    let run = agent.run(vec![], "go", cancel).collect::<Vec<_>>();
+    let run = agent
+        .start(vec![], "go", cancel)
+        .unwrap()
+        .0
+        .collect::<Vec<_>>();
     let guard = futures_timer::Delay::new(Duration::from_millis(500));
     futures::pin_mut!(run, guard);
     match block_on(futures::future::select(run, guard)) {
@@ -205,7 +209,11 @@ fn after_tool_call_is_bounded_by_cancellation() {
         .build();
     let cancel = CancellationToken::new();
     let cancel_later = cancel.clone();
-    let run = agent.run(vec![], "go", cancel).collect::<Vec<_>>();
+    let run = agent
+        .start(vec![], "go", cancel)
+        .unwrap()
+        .0
+        .collect::<Vec<_>>();
     let canceller = async move {
         futures_timer::Delay::new(Duration::from_millis(20)).await;
         cancel_later.cancel();

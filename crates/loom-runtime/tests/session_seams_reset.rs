@@ -415,9 +415,12 @@ async fn reset_to_new_session_append_failure_deletes_new_session_and_restores_ol
         env.paths(),
         config,
         resolved,
-        Some(Arc::new(ScriptedProvider::new(vec![vec![
-            ModelEvent::Message(Message::assistant_text("after rollback")),
-        ]]))),
+        Some(Arc::new(ScriptedProvider::new(vec![
+            vec![ModelEvent::Message(Message::assistant_text(
+                "after rollback",
+            ))],
+            vec![ModelEvent::Message(Message::assistant_text("after steer"))],
+        ]))),
         options,
         gated_hooks(),
     )
@@ -477,17 +480,19 @@ async fn reset_to_new_session_append_failure_deletes_new_session_and_restores_ol
     assert_eq!(last_scope.session_id, old_id);
     assert_eq!(last_scope.agent_id, None);
 
-    let mut assistant = String::new();
+    let mut assistants = Vec::new();
     session
         .run_turn("continue", CancellationToken::new(), &mut |event| {
             if let loom_core::AgentEvent::MessageEnd { message } = event
                 && message.role == Role::Assistant
             {
-                assistant = text_of_message(message);
+                assistants.push(text_of_message(message));
             }
         })
         .await
         .unwrap();
-    assert_eq!(assistant, "after rollback");
+    // Stale steering preserved across rollback now delivers on turn 2 rather
+    // than being orphaned by `rebuild_agent()`.
+    assert_eq!(assistants, vec!["after rollback", "after steer"]);
     session.shutdown();
 }

@@ -468,7 +468,9 @@ fn agent_truncates_tool_output_and_records_artifact() {
 
     let events = block_on(
         agent
-            .run(vec![], "go", CancellationToken::new())
+            .start(vec![], "go", CancellationToken::new())
+            .unwrap()
+            .0
             .collect::<Vec<_>>(),
     );
     assert!(events.iter().any(|event| matches!(

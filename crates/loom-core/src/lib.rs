@@ -21,6 +21,7 @@ pub mod permission;
 pub mod prompt;
 pub mod provider;
 pub mod retry;
+pub mod run;
 pub mod streaming_json;
 pub mod tool;
 mod tool_batch;
@@ -28,7 +29,7 @@ mod tool_exec;
 pub mod tool_validate;
 pub mod toolkit;
 
-pub use agent::{Agent, AgentBuilder, AgentConfig, AgentRun, SteeringQueue};
+pub use agent::{Agent, AgentBuilder, AgentConfig};
 pub use artifact::ArtifactRef;
 pub use cancellation::CancellationToken;
 pub use error::{ErrorInfo, ErrorKind, ErrorPhase, LoomError};
@@ -66,6 +67,7 @@ pub use provider::{
     ModelParams, ModelProvider, ModelRequest, ModelStream, ThinkingConfig, ToolChoice,
 };
 pub use retry::{RetryConfig, RetryMiddleware, backoff_delay};
+pub use run::{RunHandle, SteerHandle};
 pub use streaming_json::{StreamingJsonParser, parse_partial_json};
 pub use tool::{
     ExecutionMode, Tool, ToolAnnotations, ToolContext, ToolDefinition, ToolExposure, ToolOrigin,

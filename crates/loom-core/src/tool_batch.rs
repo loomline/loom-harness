@@ -74,6 +74,45 @@ pub(crate) enum ToolBatchEvent {
     },
 }
 
+struct CallTokensGuard {
+    tokens: Vec<Option<CancellationToken>>,
+}
+
+impl CallTokensGuard {
+    fn new(count: usize) -> Self {
+        Self {
+            tokens: vec![None; count],
+        }
+    }
+
+    fn set(&mut self, index: usize, token: CancellationToken) {
+        self.tokens[index] = Some(token);
+    }
+
+    fn finish(&mut self, index: usize) {
+        self.tokens[index] = None;
+    }
+
+    fn cancel_unfinished(&self, started: &[bool], ended: &[bool]) {
+        for (index, token) in self.tokens.iter().enumerate() {
+            if started[index]
+                && !ended[index]
+                && let Some(token) = token
+            {
+                token.cancel();
+            }
+        }
+    }
+}
+
+impl Drop for CallTokensGuard {
+    fn drop(&mut self) {
+        for token in self.tokens.iter().flatten() {
+            token.cancel();
+        }
+    }
+}
+
 fn tool_result_block(call: &ToolCallSpec, result: &ToolResult) -> ContentBlock {
     ContentBlock::tool_result(
         call.id.clone(),
@@ -327,7 +366,7 @@ pub(crate) fn run_tool_batch(
                     futures::channel::mpsc::unbounded::<(usize, Value)>();
                 let mut pending = futures::stream::FuturesUnordered::new();
                 let mut pending_count = 0usize;
-                let mut call_tokens: Vec<Option<CancellationToken>> = vec![None; count];
+                let mut call_tokens = CallTokensGuard::new(count);
                 for PreparedCall { index, state } in prepared {
                     match state {
                         PreparedState::Result(result) => {
@@ -359,7 +398,7 @@ pub(crate) fn run_tool_batch(
                         }
                         PreparedState::Execute { tool, call: ctx, .. } => {
                             pending_count += 1;
-                            call_tokens[index] = Some(ctx.cancel.clone());
+                            call_tokens.set(index, ctx.cancel.clone());
                             let exec = exec.clone();
                             let tool = tool.clone();
                             let shared_tx = update_tx.clone();
@@ -449,6 +488,7 @@ pub(crate) fn run_tool_batch(
                                         is_error: result.is_error,
                                     });
                                     ended[index] = true;
+                                    call_tokens.finish(index);
                                     if let Err(e) =
                                         guard_hook(exec.hooks.emit(&HookEvent::ToolCallEnd {
                                             tool_call_id: call.id.clone(),
@@ -484,14 +524,7 @@ pub(crate) fn run_tool_batch(
                 // cancel their call tokens as well; otherwise a sibling tool
                 // that handed its token to background work keeps running.
                 if !matches!(&end, BatchEnd::Completed) {
-                    for index in 0..count {
-                        if started[index]
-                            && !ended[index]
-                            && let Some(token) = &call_tokens[index]
-                        {
-                            token.cancel();
-                        }
-                    }
+                    call_tokens.cancel_unfinished(&started, &ended);
                 }
                 while let Ok((index, update)) = update_rx.try_recv() {
                     let call = &calls[index];

@@ -41,7 +41,13 @@ fn provider_with_call(call_id: &str, tool_name: &str, arguments: Value) -> Arc<S
 
 fn run_all(agent: &Agent, input: &str) -> Vec<AgentEvent> {
     let cancel = CancellationToken::new();
-    block_on(agent.run(vec![], input, cancel).collect::<Vec<_>>())
+    block_on(
+        agent
+            .start(vec![], input, cancel)
+            .unwrap()
+            .0
+            .collect::<Vec<_>>(),
+    )
 }
 
 fn tool_result(events: &[AgentEvent], call_id: &str) -> ToolResult {
@@ -844,7 +850,7 @@ fn cancellation_while_waiting_for_broker_ends_cancelled() {
         .build();
 
     let cancel = CancellationToken::new();
-    let mut run = agent.run(vec![], "go", cancel.clone());
+    let (mut run, _steer) = agent.start(vec![], "go", cancel.clone()).unwrap();
     loop {
         match block_on(run.next()) {
             Some(AgentEvent::ToolExecutionStart { .. }) => {

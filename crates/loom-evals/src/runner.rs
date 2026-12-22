@@ -151,7 +151,10 @@ pub async fn run_scenario_with(scenario: &Scenario, host: &ScenarioHost) -> Scen
     let agent = builder.build();
 
     let cancel = CancellationToken::new();
-    let mut stream = agent.run(Vec::new(), scenario.prompt.clone(), cancel);
+    let (mut stream, _steer) = match agent.start(Vec::new(), scenario.prompt.clone(), cancel) {
+        Ok(pair) => pair,
+        Err(error) => return ScenarioResult::failed(scenario.name.clone(), error.to_string()),
+    };
 
     let mut end_reason: Option<AgentEndReason> = None;
     let mut final_text = String::new();

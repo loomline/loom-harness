@@ -400,6 +400,10 @@ impl CodingSession {
         self.host.session().steering_handle()
     }
 
+    pub fn prepare_turn_steering(&self) -> SteerHandle {
+        self.host.session().prepare_turn_steering()
+    }
+
     pub fn load_session(&self) -> Result<Session, LoomError> {
         self.host.session().load_session()
     }

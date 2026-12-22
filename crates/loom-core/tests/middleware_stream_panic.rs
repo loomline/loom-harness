@@ -38,7 +38,7 @@ fn middleware_returned_stream_panic_is_not_attributed_to_provider() {
         .middleware(Arc::new(PanickingStreamMiddleware))
         .build();
     let cancel = CancellationToken::new();
-    let events: Vec<AgentEvent> = block_on(agent.run(vec![], "hi", cancel).collect());
+    let events: Vec<AgentEvent> = block_on(agent.start(vec![], "hi", cancel).unwrap().0.collect());
 
     let error = events
         .iter()
