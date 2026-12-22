@@ -11,6 +11,7 @@ pub mod build;
 pub mod compaction;
 pub mod extension;
 pub mod extensions;
+pub(crate) mod extensions_load;
 pub mod hooks;
 pub mod mutations;
 pub mod ops;
@@ -40,7 +41,9 @@ use loom_session::{
 
 use crate::catalog::{ResolvedModel, resolved_thinking, try_build_catalog_with_base};
 use crate::config::RuntimeConfig;
+#[cfg(feature = "app-server")]
 use crate::extension_ui::ExtensionUiSlot;
+#[cfg(feature = "mcp")]
 use crate::mcp::{McpManager, McpServerStatus};
 use crate::paths::SessionPaths;
 use crate::services::{SessionOptions, SessionServices};
@@ -51,9 +54,9 @@ pub use compaction::{RuntimeCompactionHandler, latest_relevant_usage};
 pub use extension::{HostExtensionProvider, SessionExtensionProvider};
 use hooks::PlanState;
 pub use hooks::{
-    BaseToolsProvider, CommandHandler, CommandHandlerFn, PlanState as SessionPlanState,
-    PromptAssembler, PromptContext, ProviderPolicy, RuntimeHooks, RuntimeHooks as SessionHooks,
-    SimplePlanState, ToolBuildContext,
+    BaseToolsProvider, CommandHandler, CommandHandlerFn, HostUiDescriptorsProvider,
+    PlanState as SessionPlanState, PromptAssembler, PromptContext, ProviderPolicy, RuntimeHooks,
+    RuntimeHooks as SessionHooks, SimplePlanState, ToolBuildContext,
 };
 pub use seams::{
     BackgroundInputHook, ExtensionLoadPolicy, ModelConfigValidator, RebuildHook, RebuildView,
@@ -107,20 +110,29 @@ pub struct RuntimeSession {
     pub(crate) plan_state: Option<Arc<dyn PlanState>>,
     pub(crate) extension_provider: Option<Arc<dyn SessionExtensionProvider>>,
     pub(crate) extension_host: Option<Arc<dyn loom_ext::ExtensionRuntimeHost>>,
+    #[cfg(feature = "extensions")]
+    pub(crate) composite_host: Option<Arc<loom_ext_host::CompositeExtensionHost>>,
     pub(crate) extensions: Option<crate::extensions::SessionExtensions>,
     pub(crate) session_id_shared: Arc<Mutex<String>>,
+    #[cfg(feature = "app-server")]
     pub(crate) extension_ui_slot: ExtensionUiSlot,
     pub(crate) user_input_slot: Arc<Mutex<Option<Arc<dyn loom_core::UserInputBroker>>>>,
     pub(crate) child_event_sink: Arc<Mutex<Option<ChildEventSink>>>,
+    #[cfg(feature = "app-server")]
     pub(crate) child_event_serializer:
         Arc<Mutex<Option<Arc<dyn loom_app_server::ChildEventSerializer>>>>,
-    pub(crate) extension_runtime: ExtensionRuntime,
+    pub(crate) extension_runtime: Option<Arc<ExtensionRuntime>>,
+    pub(crate) lazy_extension_runtime: std::sync::OnceLock<Arc<ExtensionRuntime>>,
+    pub(crate) last_trigger: Mutex<String>,
+    pub(crate) package_subagents: Vec<loom_subagent::SubagentDefinition>,
+    pub(crate) custom_permission_modes: Vec<String>,
     pub(crate) hook_config: RuntimeHooks,
     pub(crate) prompt_capture: PromptCapture,
     pub(crate) pending_steering: Arc<Mutex<Vec<AgentInput>>>,
     pub(crate) extension_errors: Vec<String>,
     pub(crate) reported_resource_errors: HashSet<String>,
     pub(crate) activated_groups: Vec<String>,
+    #[cfg(feature = "mcp")]
     pub(crate) mcp: Option<McpManager>,
     pub(crate) last_extension_fingerprint: Option<u64>,
     pub(crate) shutdown_called: bool,
@@ -225,26 +237,33 @@ impl RuntimeSession {
         initial_entries: bool,
     ) -> Result<Self, LoomError> {
         let session_id_shared = Arc::new(Mutex::new(session_id.clone()));
+        #[cfg(feature = "app-server")]
         let extension_ui_slot = crate::extension_ui::extension_ui_slot();
-        let extension_runtime = ExtensionRuntime::new(
-            store.clone(),
-            session_id_shared.clone(),
-            config.extension_runtime.clone(),
-        );
-        if !initial_entries {
-            extension_runtime.set_last_trigger("resume");
-        }
+        let initial_trigger = if initial_entries { "user" } else { "resume" };
+        let extensions_enabled =
+            !services.extensions_disabled() && config.extensions_host_enabled();
+        let has_extension_host = extensions_enabled
+            && (services.extension_host_factory().is_some()
+                || hooks.extension_host.is_some()
+                || hooks.extension_provider.is_some());
+        let extension_runtime = has_extension_host.then(|| {
+            let runtime = ExtensionRuntime::new(
+                store.clone(),
+                session_id_shared.clone(),
+                config.extension_runtime.clone(),
+            );
+            runtime.set_last_trigger(initial_trigger);
+            Arc::new(runtime)
+        });
+        let custom_permission_modes = collect_custom_permission_modes(&services, &hooks);
         let initial_scope = {
             let mut scope = session_scope(
                 &session_id,
                 &resolved,
                 &permission_mode,
-                hooks
-                    .plan_state
-                    .as_ref()
-                    .is_some_and(|plan| plan.is_active()),
+                hooks.plan_state.as_ref().map(|plan| plan.is_active()),
             );
-            scope.trigger = Some(extension_runtime.last_trigger());
+            scope.trigger = Some(initial_trigger.to_string());
             scope
         };
         let loaded = extensions::load_session_extensions(extensions::ExtensionLoadInputs {
@@ -255,16 +274,24 @@ impl RuntimeSession {
             store: store.clone(),
             session_id: session_id.clone(),
             session_id_shared: session_id_shared.clone(),
-            extension_runtime: &extension_runtime,
+            extension_runtime: extension_runtime.as_deref(),
+            #[cfg(feature = "app-server")]
             extension_ui_slot: &extension_ui_slot,
             resources,
             scope: initial_scope.clone(),
             hooks: &hooks,
         })?;
         let resources = loaded.resources;
+        let package_subagents = loaded.subagents;
         let extension_host = loaded.host;
         let extensions = loaded.extensions;
         let extension_provider = loaded.provider;
+        #[cfg(feature = "extensions")]
+        let composite_host = if extensions_enabled {
+            services.composite_host()
+        } else {
+            None
+        };
         if let Some(extension_provider) = &extension_provider {
             extension_provider.update_scope(&initial_scope);
         }
@@ -287,7 +314,7 @@ impl RuntimeSession {
             &catalog,
             &mut config,
             &mut resolved,
-            Some(extension_runtime.last_trigger()),
+            Some(initial_trigger.to_string()),
             hooks.env_keys.as_ref().map(|keys| keys.base_url.as_str()),
             &env,
         )?;
@@ -296,12 +323,9 @@ impl RuntimeSession {
                 &session_id,
                 &resolved,
                 &permission_mode,
-                hooks
-                    .plan_state
-                    .as_ref()
-                    .is_some_and(|plan| plan.is_active()),
+                hooks.plan_state.as_ref().map(|plan| plan.is_active()),
             );
-            scope.trigger = Some(extension_runtime.last_trigger());
+            scope.trigger = Some(initial_trigger.to_string());
             scope
         };
         if let Some(extension_provider) = &extension_provider {
@@ -325,6 +349,7 @@ impl RuntimeSession {
                 &hooks,
             )?,
         };
+        #[cfg(feature = "mcp")]
         let mcp = match services.mcp_config().filter(|config| config.has_sources()) {
             Some(config) => Some(McpManager::new_with_oauth_store(
                 config.clone(),
@@ -361,19 +386,28 @@ impl RuntimeSession {
             plan_state,
             extension_provider,
             extension_host,
+            #[cfg(feature = "extensions")]
+            composite_host,
             extensions,
             session_id_shared,
+            #[cfg(feature = "app-server")]
             extension_ui_slot,
             user_input_slot,
             child_event_sink: Arc::new(Mutex::new(None)),
+            #[cfg(feature = "app-server")]
             child_event_serializer: Arc::new(Mutex::new(None)),
             extension_runtime,
+            lazy_extension_runtime: std::sync::OnceLock::new(),
+            last_trigger: Mutex::new(initial_trigger.to_string()),
+            package_subagents,
+            custom_permission_modes,
             hook_config,
             prompt_capture: PromptCapture::new(),
             pending_steering: Arc::new(Mutex::new(Vec::new())),
             extension_errors: Vec::new(),
             reported_resource_errors: HashSet::new(),
             activated_groups: Vec::new(),
+            #[cfg(feature = "mcp")]
             mcp,
             last_extension_fingerprint,
             shutdown_called: false,
@@ -433,6 +467,43 @@ impl RuntimeSession {
 
     pub fn resources(&self) -> &ResourceSet {
         self.resources.as_ref()
+    }
+
+    /// Subagent definitions discovered from accepted packages in topological
+    /// dependency order.
+    pub fn package_subagents(&self) -> &[loom_subagent::SubagentDefinition] {
+        &self.package_subagents
+    }
+
+    /// Host-owned plan state, when configured for this session.
+    pub fn plan_state(&self) -> Option<&Arc<dyn PlanState>> {
+        self.plan_state.as_ref()
+    }
+
+    /// Attached composite extension host, when configured and enabled.
+    #[cfg(feature = "extensions")]
+    pub fn composite_host(&self) -> Option<&Arc<loom_ext_host::CompositeExtensionHost>> {
+        self.composite_host.as_ref()
+    }
+
+    /// Whether `mode` is a builtin permission mode or registered by the host.
+    pub fn is_valid_permission_mode(&self, mode: &str) -> bool {
+        is_allowed_permission_mode(mode, &self.custom_permission_modes)
+    }
+
+    /// Whether the session has no active turn, jobs, or queued extension work.
+    pub fn is_session_idle(&self) -> bool {
+        let ext_idle = self
+            .active_extension_runtime()
+            .is_none_or(|runtime| runtime.is_idle());
+        #[cfg(feature = "extensions")]
+        let composite_idle = self
+            .composite_host
+            .as_ref()
+            .is_none_or(|host| host.is_idle(&self.session_id));
+        #[cfg(not(feature = "extensions"))]
+        let composite_idle = true;
+        ext_idle && composite_idle
     }
 
     pub fn model_catalog(&self) -> &ModelCatalog {
@@ -593,11 +664,13 @@ impl RuntimeSession {
     }
 
     /// Configured MCP manager, or `None` when the host supplied no MCP config.
+    #[cfg(feature = "mcp")]
     pub fn mcp_manager(&self) -> Option<&McpManager> {
         self.mcp.as_ref()
     }
 
     /// Current MCP server statuses; empty when MCP is not configured.
+    #[cfg(feature = "mcp")]
     pub fn mcp_statuses(&self) -> Vec<McpServerStatus> {
         self.mcp
             .as_ref()
@@ -612,6 +685,7 @@ impl RuntimeSession {
             return;
         }
         self.shutdown_called = true;
+        #[cfg(feature = "mcp")]
         if let Some(mcp) = &mut self.mcp {
             mcp.shutdown();
         }
@@ -638,6 +712,30 @@ type PreparedConstruction = (
     ModelCatalog,
 );
 
+pub(crate) fn collect_custom_permission_modes(
+    services: &SessionServices,
+    hooks: &RuntimeHooks,
+) -> Vec<String> {
+    let mut modes = Vec::new();
+    for mode in services
+        .custom_permission_modes()
+        .iter()
+        .chain(hooks.custom_permission_modes.iter())
+    {
+        let trimmed = mode.trim();
+        if !trimmed.is_empty() && !modes.iter().any(|existing: &String| existing == trimmed) {
+            modes.push(trimmed.to_string());
+        }
+    }
+    modes
+}
+
+pub(crate) fn is_allowed_permission_mode(mode: &str, custom_modes: &[String]) -> bool {
+    let trimmed = mode.trim();
+    PermissionMode::BUILTIN_MODES.contains(&trimmed)
+        || custom_modes.iter().any(|custom| custom.trim() == trimmed)
+}
+
 fn prepare_construction(
     config: &RuntimeConfig,
     mut resolved: ResolvedModel,
@@ -646,18 +744,21 @@ fn prepare_construction(
 ) -> Result<PreparedConstruction, LoomError> {
     let catalog = try_build_catalog_with_base(config, services.base_model_catalog().clone())?;
     resolved.params.thinking = resolved_thinking(config)?;
+    let custom_modes = collect_custom_permission_modes(services, hooks);
     let default_mode = hooks
         .default_permission_mode
         .as_deref()
         .unwrap_or(PermissionMode::DEFAULT)
         .trim();
-    if config.permission_mode.is_none() && !PermissionMode::BUILTIN_MODES.contains(&default_mode) {
+    if config.permission_mode.is_none() && !is_allowed_permission_mode(default_mode, &custom_modes)
+    {
         return Err(LoomError::new(
             ErrorKind::InvalidRequest,
             format!("unknown permission mode: {default_mode}"),
         ));
     }
-    let permission_mode = config.resolved_permission_mode(default_mode)?;
+    let permission_mode =
+        config.resolved_permission_mode_with_custom(default_mode, &custom_modes)?;
     let permission_rules = config.permission_rules()?;
     Ok((
         config.clone(),

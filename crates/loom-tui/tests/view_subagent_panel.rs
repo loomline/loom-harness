@@ -70,7 +70,7 @@ fn open_ready(state: &mut AppState, child_messages: Vec<Message>) {
         effects.as_slice(),
         [Effect::LoadSubagentHistory { session_id }] if session_id == "child-panel"
     ));
-    let effects = state.apply_rpc(RpcOutcome::SubagentHistory {
+    let effects = state.apply_rpc(RpcOutcome::ChildSessionHistory {
         session_id: "child-panel".to_string(),
         result: Ok(history_result("child-panel", child_messages)),
     });
@@ -209,7 +209,7 @@ fn loading_and_error_panel_states_render_placeholders_beside_header() {
     assert!(line_text(&panel.header.lines[0]).contains("session child-panel"));
     assert!(panel_lines(&loading).contains("loading..."));
 
-    state.apply_rpc(RpcOutcome::SubagentHistory {
+    state.apply_rpc(RpcOutcome::ChildSessionHistory {
         session_id: "child-panel".to_string(),
         result: Err(rpc_error()),
     });

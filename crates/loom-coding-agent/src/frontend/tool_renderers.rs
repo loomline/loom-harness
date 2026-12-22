@@ -209,7 +209,7 @@ impl ToolRenderer for SubagentToolRenderer {
         )
     }
 
-    fn subagent_session_id(&self, _tool_name: &str, output: &str) -> Option<String> {
+    fn child_session_id(&self, _tool_name: &str, output: &str) -> Option<String> {
         // Keep the last non-empty session line so a newer child reference wins.
         output.lines().rev().find_map(|line| {
             let id = line.trim().strip_prefix(SUBAGENT_SESSION_PREFIX)?.trim();

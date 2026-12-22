@@ -5,24 +5,29 @@
 //! validation succeeds, and roll back candidate state when a rebuild rejects
 //! the result.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use loom_core::LoomError;
 use loom_ext::{ExtensionHostRequest, HostCapabilities};
 use loom_resources::ResourceSet;
+use loom_subagent::SubagentDefinition;
 
-use crate::extensions::{PackageLayer, SessionExtensions};
+use crate::extensions::SessionExtensions;
 
 use super::RuntimeSession;
 use super::build::select_provider;
 use super::extensions::{
-    append_policy_diagnostics, discover_package_layer_for, extra_package_dirs, host_capabilities,
-    merge_session_resources, model_catalog_json,
+    append_policy_diagnostics, host_capabilities, merge_session_resources, model_catalog_json,
 };
+#[cfg(feature = "packages")]
+use super::extensions::{discover_package_layer_for, extra_package_dirs};
 
 pub(crate) struct SessionReloadInputs {
     base: ResourceSet,
-    layer: PackageLayer,
+    package_dirs: Vec<PathBuf>,
+    package_resources: ResourceSet,
+    package_subagents: Vec<SubagentDefinition>,
     capabilities: HostCapabilities,
 }
 
@@ -30,17 +35,26 @@ impl RuntimeSession {
     fn session_reload_inputs(&self) -> SessionReloadInputs {
         let base = self.services.load_base_resources(self.config.trust_project);
         let capabilities = self.session_host_capabilities(&base);
-        let layer = discover_package_layer_for(
-            self.services.layout(),
-            &self.config,
-            &base,
-            capabilities.clone(),
-            self.services.package_validator(),
-            extra_package_dirs(&self.hook_config),
-        );
+        #[cfg(feature = "packages")]
+        let (package_dirs, package_resources, package_subagents) = {
+            let layer = discover_package_layer_for(
+                self.services.layout(),
+                &self.config,
+                &base,
+                capabilities.clone(),
+                self.services.package_validator(),
+                extra_package_dirs(&self.hook_config),
+            );
+            (layer.dirs, layer.resources, layer.subagents)
+        };
+        #[cfg(not(feature = "packages"))]
+        let (package_dirs, package_resources, package_subagents) =
+            (Vec::new(), ResourceSet::default(), Vec::new());
         SessionReloadInputs {
             base,
-            layer,
+            package_dirs,
+            package_resources,
+            package_subagents,
             capabilities,
         }
     }
@@ -50,17 +64,22 @@ impl RuntimeSession {
             resources,
             &self.hook_config,
             self.services.extension_features(),
+            self.services.custom_permission_modes(),
         )
     }
 
-    fn merge_session_resources(&self, base: ResourceSet, layer: PackageLayer) -> ResourceSet {
+    fn merge_session_resources(
+        &self,
+        base: ResourceSet,
+        package_resources: ResourceSet,
+    ) -> ResourceSet {
         merge_session_resources(
             &self.workspace,
             &self.config,
             self.services.config_dir(),
             self.extensions.as_ref(),
             base,
-            layer,
+            package_resources,
             &self.hook_config,
         )
     }
@@ -73,7 +92,7 @@ impl RuntimeSession {
         )
         .with_session_id(self.session_id.clone())
         .with_extension_configs(self.config.extension_configs())
-        .with_package_dirs(inputs.layer.dirs.clone())
+        .with_package_dirs(inputs.package_dirs.clone())
         .with_workspace_trusted(self.config.trust_project)
         .with_model_catalog(model_catalog_json(&self.catalog))
     }
@@ -89,6 +108,17 @@ impl RuntimeSession {
             .as_ref()
             .and_then(|policy| policy.source_fingerprint());
         let previous_generation = self.extension_host.as_ref().map(|host| host.generation());
+        let previous_ext_providers: Vec<String> = self
+            .extension_provider
+            .as_ref()
+            .map(|provider| {
+                provider
+                    .providers()
+                    .into_iter()
+                    .map(|(name, _)| name)
+                    .collect()
+            })
+            .unwrap_or_default();
         let inputs = self.session_reload_inputs();
         if let Some(policy) = &policy
             && (fingerprint.is_none() || fingerprint != self.last_extension_fingerprint)
@@ -104,33 +134,42 @@ impl RuntimeSession {
         }
         let reloaded = if let Some(extensions) = &mut self.extensions {
             extensions
-                .reload_with_package_dirs(inputs.layer.dirs.clone(), Some(inputs.capabilities))
+                .reload_with_package_dirs(inputs.package_dirs.clone(), Some(inputs.capabilities))
         } else if let Some(provider) = &self.extension_provider {
             provider.reload()?
         } else {
             false
         };
-        let mut merged = self.merge_session_resources(inputs.base, inputs.layer);
+        let next_subagents = inputs.package_subagents;
+        let mut merged = self.merge_session_resources(inputs.base, inputs.package_resources);
         append_policy_diagnostics(&mut merged, &self.hook_config);
-        if !reloaded && merged == *self.resources {
+        let subagents_changed = next_subagents != self.package_subagents;
+        if !reloaded && merged == *self.resources && !subagents_changed {
             return Ok(false);
         }
         if reloaded {
             let next_generation = self.extension_host.as_ref().map(|host| host.generation());
-            if next_generation != previous_generation {
-                self.extension_runtime.cancel_all_jobs();
+            if next_generation != previous_generation
+                && let Some(runtime) = self.active_extension_runtime()
+            {
+                runtime.cancel_all_jobs();
                 match next_generation {
                     Some(generation) => {
-                        self.extension_runtime
-                            .clear_stale_ui_descriptors(generation.into());
+                        runtime.clear_stale_ui_descriptors(generation.into());
                     }
-                    None => self.extension_runtime.clear_ui_descriptors(),
+                    None => runtime.clear_ui_descriptors(),
                 }
             }
         }
+        let ext_provider_active = self.extension_provider.as_ref().is_some_and(|provider| {
+            !provider.providers().is_empty()
+                || previous_ext_providers
+                    .iter()
+                    .any(|name| name == &self.resolved.provider)
+        });
         let reselect_provider = match &policy {
             Some(policy) => policy.on_reloaded(self.extension_host.as_ref())?,
-            None => false,
+            None => ext_provider_active,
         };
         if let Some(validator) = &self.hook_config.model_config_validator {
             validator.validate(&self.config, &self.catalog, &self.resolved)?;
@@ -147,6 +186,7 @@ impl RuntimeSession {
             None
         };
         let previous_resources = Arc::clone(&self.resources);
+        let previous_subagents = std::mem::replace(&mut self.package_subagents, next_subagents);
         let previous_provider = Arc::clone(&self.provider);
         self.resources = Arc::new(merged);
         if let Some(provider) = candidate_provider {
@@ -154,6 +194,7 @@ impl RuntimeSession {
         }
         if let Err(error) = self.rebuild_agent() {
             self.resources = previous_resources;
+            self.package_subagents = previous_subagents;
             self.provider = previous_provider;
             self.refresh_extension_scope();
             return Err(error);

@@ -451,12 +451,12 @@ pub fn default_bindings() -> Vec<KeyBinding> {
             KeyStroke::new(KeyCode::F(1), none),
             Action::Help,
         ),
-        // Ctrl+O already toggles expanded tool output, so the subagent panel
-        // uses the free Alt+O binding.
+        // Ctrl+O already toggles expanded tool output, so the child-session
+        // panel uses the free Alt+O binding.
         KeyBinding::action(
             Context::Global,
             KeyStroke::new(KeyCode::Char('o'), alt),
-            Action::ToggleSubagentPanel,
+            Action::ToggleChildPanel,
         ),
         KeyBinding::action(
             Context::Global,

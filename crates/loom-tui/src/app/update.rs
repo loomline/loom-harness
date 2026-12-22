@@ -4,7 +4,7 @@
 use loom_app_client::{
     ActiveTurn, ClientError, ClientEvent, CommandOutputAction, ContextUsage, ExtensionListResult,
     PendingInteractions, PromptContent, SessionCursor, SessionEvent, SessionEventParams,
-    SessionStatus, Snapshot, StreamingBehavior,
+    SessionStatus, Snapshot, StreamingBehavior, methods,
 };
 use loom_protocol::SessionListEntry;
 
@@ -271,13 +271,22 @@ impl AppState {
                 self.report_error("refresh snapshot", &error);
                 Vec::new()
             }
+            RpcOutcome::Commands { session_id, result } => {
+                if session_id == self.session_id {
+                    match result {
+                        Ok(list) => self.set_commands(list.commands),
+                        Err(error) => self.report_error("list commands", &error),
+                    }
+                }
+                Vec::new()
+            }
             RpcOutcome::History {
                 session_id,
                 before_entry_id,
                 result,
             } => self.apply_history_outcome(&session_id, before_entry_id, result),
-            RpcOutcome::SubagentHistory { session_id, result } => {
-                self.apply_subagent_history_outcome(&session_id, result);
+            RpcOutcome::ChildSessionHistory { session_id, result } => {
+                self.apply_child_history_outcome(&session_id, result);
                 Vec::new()
             }
             RpcOutcome::Prompt(Ok(_)) => Vec::new(),
@@ -377,10 +386,17 @@ impl AppState {
             RpcOutcome::CommandRun { name, result } => {
                 match result {
                     Ok(output) => {
+                        // Hidden server commands are omitted from `self.commands`
+                        // by `merge_commands`, so fall back to `server_commands`.
                         let action = self
                             .commands
                             .iter()
                             .find(|command| command.name.eq_ignore_ascii_case(&name))
+                            .or_else(|| {
+                                self.server_commands
+                                    .iter()
+                                    .find(|command| command.name.eq_ignore_ascii_case(&name))
+                            })
                             .map(|command| command.output_action);
                         // Commands with an explicit SubmitToModel action return
                         // prompt text: send it as a user turn. Everything else
@@ -407,9 +423,14 @@ impl AppState {
                         };
                         self.transcript.push_notice(text, NoticeLevel::Dim);
                         // Server commands may mutate session metadata (permission
-                        // mode, plan state, extensions); refresh the snapshot so
-                        // the header and future command visibility stay current.
-                        return vec![Effect::RefreshSnapshot];
+                        // mode, plan state, extensions); refresh both the
+                        // snapshot and command list so the header, palette, and
+                        // dispatch table stay current.
+                        let mut effects = vec![Effect::RefreshSnapshot];
+                        if self.method_supported(methods::COMMAND_LIST) {
+                            effects.push(Effect::RefreshCommands);
+                        }
+                        return effects;
                     }
                     Err(error) => {
                         self.report_error(&format!("/{name}"), &error);
@@ -441,6 +462,9 @@ impl AppState {
                             "extensions unchanged"
                         };
                         self.transcript.push_notice(text, NoticeLevel::Dim);
+                        if reloaded.reloaded && self.method_supported(methods::COMMAND_LIST) {
+                            return vec![Effect::RefreshCommands];
+                        }
                     }
                     Err(error) => self.report_error("reload extensions", &error),
                 }

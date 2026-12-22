@@ -1,20 +1,24 @@
-//! Ordered, best-effort, non-durable extension event bus backed by a dedicated
-//! worker.
+//! Ordered, best-effort, non-durable extension event bus backed by a lazy
+//! async worker.
+//!
+//! No OS thread or task is spawned until the first event is published. Inside
+//! a Tokio runtime, dispatch runs on a spawned task; outside one, it falls back
+//! safely to a single lazily spawned worker thread.
 //!
 //! Events are dispatched in publish order onto the host generation that
 //! produced them. The worker waits briefly while a newer generation is being
 //! published so outgoing events drain before generation advance; events for a
 //! generation the host has already moved past are dropped.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use loom_core::{ErrorKind, LoomError};
 use loom_ext::{BusSink, ExecutionScope, Generation, validate_bus_topic};
 use serde_json::Value;
+use tokio::sync::{Notify, mpsc};
 
 struct PublishItem {
     generation: Generation,
@@ -23,17 +27,27 @@ struct PublishItem {
     scope: Option<ExecutionScope>,
 }
 
-struct HostSlot {
+struct BusState {
     host: Mutex<Option<Weak<dyn loom_ext::ExtensionRuntimeHost>>>,
-    ready: Condvar,
+    ready: Notify,
     closed: AtomicBool,
+    pending: AtomicUsize,
+    drained: Notify,
+}
+
+impl BusState {
+    fn mark_item_done(&self) {
+        if self.pending.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.drained.notify_waiters();
+        }
+    }
 }
 
 /// Runtime-owned [`BusSink`] used by extension hosts for inter-extension
 /// messaging.
 pub struct ExtensionBusSink {
-    tx: Mutex<Sender<PublishItem>>,
-    slot: Arc<HostSlot>,
+    tx: Mutex<Option<mpsc::UnboundedSender<PublishItem>>>,
+    state: Arc<BusState>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -41,27 +55,66 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl ExtensionBusSink {
+    /// Creates an idle bus sink without spawning any thread or async task.
     pub fn new() -> Self {
-        let (tx, rx) = std::sync::mpsc::channel::<PublishItem>();
-        let slot = Arc::new(HostSlot {
-            host: Mutex::new(None),
-            ready: Condvar::new(),
-            closed: AtomicBool::new(false),
-        });
-        let worker_slot = slot.clone();
-        let _ = std::thread::Builder::new()
-            .name("loom-extension-bus".to_string())
-            .spawn(move || run_worker(rx, worker_slot));
         Self {
-            tx: Mutex::new(tx),
-            slot,
+            tx: Mutex::new(None),
+            state: Arc::new(BusState {
+                host: Mutex::new(None),
+                ready: Notify::new(),
+                closed: AtomicBool::new(false),
+                pending: AtomicUsize::new(0),
+                drained: Notify::new(),
+            }),
         }
     }
 
     /// Bind the sink to the session's live extension host.
     pub fn set_host(&self, host: Arc<dyn loom_ext::ExtensionRuntimeHost>) {
-        *lock(&self.slot.host) = Some(Arc::downgrade(&host));
-        self.slot.ready.notify_all();
+        *lock(&self.state.host) = Some(Arc::downgrade(&host));
+        self.state.ready.notify_waiters();
+    }
+
+    /// Wait up to `timeout` for all currently queued or in-flight bus events
+    /// to finish dispatching.
+    pub async fn drain(&self, timeout: Duration) {
+        let state = &self.state;
+        let _ = tokio::time::timeout(timeout, async {
+            loop {
+                let notified = state.drained.notified();
+                if state.pending.load(Ordering::SeqCst) == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await;
+    }
+
+    fn sender(&self) -> mpsc::UnboundedSender<PublishItem> {
+        let mut guard = lock(&self.tx);
+        if let Some(tx) = guard.as_ref() {
+            return tx.clone();
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        let state = self.state.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(run_worker(rx, state));
+        } else {
+            let _ = std::thread::Builder::new()
+                .name("loom-extension-bus".to_string())
+                .spawn(move || {
+                    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                        .enable_time()
+                        .build()
+                    else {
+                        return;
+                    };
+                    runtime.block_on(run_worker(rx, state));
+                });
+        }
+        *guard = Some(tx.clone());
+        tx
     }
 }
 
@@ -73,8 +126,10 @@ impl Default for ExtensionBusSink {
 
 impl Drop for ExtensionBusSink {
     fn drop(&mut self) {
-        self.slot.closed.store(true, Ordering::SeqCst);
-        self.slot.ready.notify_all();
+        self.state.closed.store(true, Ordering::SeqCst);
+        *lock(&self.tx) = None;
+        self.state.ready.notify_waiters();
+        self.state.drained.notify_waiters();
     }
 }
 
@@ -101,42 +156,44 @@ impl BusSink for ExtensionBusSink {
             payload,
             scope,
         };
-        lock(&self.tx)
-            .send(item)
-            .map_err(|_| LoomError::new(ErrorKind::Config, "extension bus sink is unavailable"))?;
+        let tx = self.sender();
+        self.state.pending.fetch_add(1, Ordering::SeqCst);
+        if tx.send(item).is_err() {
+            self.state.mark_item_done();
+            return Err(LoomError::new(
+                ErrorKind::Config,
+                "extension bus sink is unavailable",
+            ));
+        }
         Ok(())
     }
 }
 
-fn run_worker(rx: Receiver<PublishItem>, slot: Arc<HostSlot>) {
-    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()
-    else {
-        return;
-    };
-    while let Ok(item) = rx.recv() {
-        runtime.block_on(dispatch(&slot, item));
+async fn run_worker(mut rx: mpsc::UnboundedReceiver<PublishItem>, state: Arc<BusState>) {
+    while let Some(item) = rx.recv().await {
+        dispatch(&state, item).await;
+        state.mark_item_done();
     }
 }
 
-fn resolve_host(slot: &HostSlot) -> Option<Arc<dyn loom_ext::ExtensionRuntimeHost>> {
+async fn resolve_host(state: &BusState) -> Option<Arc<dyn loom_ext::ExtensionRuntimeHost>> {
     loop {
+        let notified = state.ready.notified();
         {
-            let guard = lock(&slot.host);
+            let guard = lock(&state.host);
             if let Some(weak) = guard.as_ref() {
                 return weak.upgrade();
             }
-            if slot.closed.load(Ordering::SeqCst) {
+            if state.closed.load(Ordering::SeqCst) {
                 return None;
             }
-            let _ = slot.ready.wait_timeout(guard, Duration::from_millis(10));
         }
+        let _ = tokio::time::timeout(Duration::from_millis(10), notified).await;
     }
 }
 
-async fn dispatch(slot: &HostSlot, item: PublishItem) {
-    let Some(host) = resolve_host(slot) else {
+async fn dispatch(state: &BusState, item: PublishItem) {
+    let Some(host) = resolve_host(state).await else {
         return;
     };
     let mut waited = 0;
@@ -179,6 +236,10 @@ mod tests {
     #[tokio::test]
     async fn publish_validates_and_enqueues_before_host_is_set() {
         let sink = ExtensionBusSink::new();
+        assert!(
+            lock(&sink.tx).is_none(),
+            "new bus sink must not spawn a worker before first publish"
+        );
         let error = sink
             .publish("", Generation::new(1), "demo/topic", json!({}), None)
             .await
@@ -196,6 +257,10 @@ mod tests {
             "{}",
             error.message
         );
+        assert!(
+            lock(&sink.tx).is_none(),
+            "rejected publishes must not spawn a worker"
+        );
 
         sink.publish(
             "ext",
@@ -206,5 +271,15 @@ mod tests {
         )
         .await
         .unwrap();
+        assert!(lock(&sink.tx).is_some());
+        // Drain times out cleanly when no host is attached.
+        sink.drain(Duration::from_millis(20)).await;
+    }
+
+    #[tokio::test]
+    async fn drain_returns_immediately_when_idle() {
+        let sink = ExtensionBusSink::new();
+        sink.drain(Duration::from_millis(50)).await;
+        assert_eq!(sink.state.pending.load(Ordering::SeqCst), 0);
     }
 }

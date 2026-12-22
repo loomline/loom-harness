@@ -16,8 +16,9 @@
 //! | `CloseTab` | shell-owned: close the owning tab after confirmation | none |
 //! | `ReloadTranscript` | `session/load` for the current session | `RpcOutcome::Reloaded` |
 //! | `RefreshSnapshot` | `session/load` for the current session | `RpcOutcome::Refreshed` |
+//! | `RefreshCommands` | `command/list` for the current session | `RpcOutcome::Commands` |
 //! | `LoadHistory` | `session/history` for the current session before `before_entry_id` | `RpcOutcome::History` |
-//! | `LoadSubagentHistory` | `session/history` for the related child session with a bounded limit | `RpcOutcome::SubagentHistory` |
+//! | `LoadSubagentHistory` | `session/history` for the related child session with a bounded limit | `RpcOutcome::ChildSessionHistory` |
 //! | `Prompt` | `session/prompt` | `RpcOutcome::Prompt` |
 //! | `Cancel` / `Compact` | `session/cancel` / `session/compact` | `RpcOutcome::Mutation` |
 //! | `SetModel` / `SetThinking` / `SetPermissionMode` / `SetPlan` / `Rename` | matching `session/*` mutation | `RpcOutcome::Mutation` |

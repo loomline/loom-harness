@@ -3,15 +3,23 @@ name = "loom-runtime"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = ["extensions", "packages", "mcp", "app-server"]
+extensions = ["dep:loom-ext-host"]
+packages = ["dep:loom-packages"]
+mcp = ["dep:loom-mcp"]
+app-server = ["dep:loom-app-server"]
+
 [dependencies]
-loom-app-server = { path = "../loom-app-server" }
+loom-app-server = { path = "../loom-app-server", optional = true }
 loom-artifacts = { path = "../loom-artifacts" }
 loom-compaction = { path = "../loom-compaction" }
 loom-core = { path = "../loom-core" }
 loom-ext = { path = "../loom-ext" }
+loom-ext-host = { path = "../loom-ext-host", optional = true }
 loom-layout = { path = "../loom-layout" }
-loom-mcp = { path = "../loom-mcp" }
-loom-packages = { path = "../loom-packages" }
+loom-mcp = { path = "../loom-mcp", optional = true }
+loom-packages = { path = "../loom-packages", optional = true }
 loom-policy = { path = "../loom-policy" }
 loom-protocol = { path = "../loom-protocol" }
 loom-providers = { path = "../loom-providers" }

@@ -450,6 +450,7 @@ fn session_event_variants_and_samples_match_definitions() {
             vec!["extension", "key", "revision", "value"],
         ),
         ("ui_descriptors", vec![]),
+        ("ui_resources", vec![]),
         ("custom", vec![]),
     ];
     let variants = schema["definitions"]["SessionEvent"]["oneOf"]
@@ -519,11 +520,14 @@ fn session_event_variants_and_samples_match_definitions() {
             descriptors: vec![sample_descriptor()],
             render_descriptors: vec![sample_render_descriptor()],
         }),
+        event_params(SessionEvent::UiResources {
+            ui_resources: vec![sample_resource()],
+        }),
     ];
     for sample in &samples {
         validate_definition(&schema, "SessionEventParams", sample);
     }
-    let descriptor_event = samples.last().unwrap();
+    let descriptor_event = &samples[samples.len() - 2];
     assert_eq!(descriptor_event["event"]["type"], "ui_descriptors");
     assert_eq!(
         descriptor_event["event"]["descriptors"][0]["slot"],
@@ -532,6 +536,12 @@ fn session_event_variants_and_samples_match_definitions() {
     assert_eq!(
         descriptor_event["event"]["render_descriptors"][0]["kind"],
         "entry"
+    );
+    let resource_event = samples.last().unwrap();
+    assert_eq!(resource_event["event"]["type"], "ui_resources");
+    assert_eq!(
+        resource_event["event"]["ui_resources"][0]["uri"],
+        "ui://ext/dashboard"
     );
 }
 

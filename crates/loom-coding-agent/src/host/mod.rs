@@ -546,8 +546,10 @@ fn prepare_coding_host(
             resource_loader: options.session.resource_loader.clone(),
             event_sink: options.session.event_sink.clone(),
             extension_host,
+            composite_host: None,
             extensions_disabled,
             extension_features,
+            custom_permission_modes: Vec::new(),
             package_validator: crate::packages::package_validator(),
             user_input_slot: Some(user_input_slot.clone()),
         };

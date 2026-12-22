@@ -3,11 +3,64 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use loom_core::{ErrorKind, LoomError};
+use loom_protocol::error_codes;
 use loom_protocol::jsonrpc::{Request, RpcError};
 use loom_protocol::methods;
 use serde_json::Value;
 
+use crate::error::map_loom_error;
+use crate::facets::REASON_METHOD_NOT_FOUND;
 use crate::server::ConnectionState;
+
+fn is_namespaced_extension_rpc(method: &str) -> bool {
+    let Some(rest) = method.strip_prefix("ext/") else {
+        return false;
+    };
+    let Some((ext_id, rpc_method)) = rest.split_once('/') else {
+        return false;
+    };
+    !ext_id.is_empty() && !rpc_method.is_empty()
+}
+
+fn map_extension_rpc_error(error: LoomError) -> RpcError {
+    if error.kind == ErrorKind::NotFound
+        && error
+            .details
+            .as_ref()
+            .and_then(|details| details.get("reason"))
+            .and_then(Value::as_str)
+            == Some(REASON_METHOD_NOT_FOUND)
+    {
+        return RpcError::with_error_info(error_codes::METHOD_NOT_FOUND, error);
+    }
+    map_loom_error(error, error_codes::INTERNAL_ERROR)
+}
+
+/// Dispatches an unmatched `ext/<id>/<method>` request to the target
+/// session's backend when extensions are enabled; fails closed otherwise.
+pub(super) async fn dispatch_extension_rpc(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+) -> Result<Value, RpcError> {
+    if !state.config.capabilities.extensions || !is_namespaced_extension_rpc(&request.method) {
+        return Err(RpcError::method_not_found(&request.method));
+    }
+    let params = request.params.clone().unwrap_or(Value::Null);
+    let session_id = params
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| RpcError::invalid_params("session_id is required for extension RPC"))?;
+    let runtime = super::session::load_or_get(state, &session_id).await?;
+    let mut backend = runtime.backend.lock().await;
+    let result = match backend.extension_facet_mut() {
+        Some(facet) => facet.call_extension_rpc(&request.method, params).await,
+        None => backend.call_extension_rpc(&request.method, params).await,
+    };
+    result.map_err(map_extension_rpc_error)
+}
 
 /// Result of a registered method handler. `Result` is sent as the request's
 /// JSON-RPC result; `Responded` is for streaming handlers that already sent

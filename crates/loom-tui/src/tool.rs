@@ -79,9 +79,9 @@ pub trait ToolRenderer: Send + Sync {
 
     /// Optional child session id extracted from a finished tool's output.
     ///
-    /// The transcript uses this hook to let a domain renderer expose subagent
-    /// output without hardcoding tool names in the frontend.
-    fn subagent_session_id(&self, _tool_name: &str, _output: &str) -> Option<String> {
+    /// The transcript uses this hook to let a domain renderer expose
+    /// child-session output without hardcoding tool names in the frontend.
+    fn child_session_id(&self, _tool_name: &str, _output: &str) -> Option<String> {
         None
     }
 }
@@ -396,11 +396,10 @@ impl ToolRendererRegistry {
         }
     }
 
-    /// Extract a subagent session id from a tool output using the resolved
+    /// Extract a child session id from a tool output using the resolved
     /// renderer's metadata hook.
-    pub fn subagent_session_id(&self, tool_name: &str, output: &str) -> Option<String> {
-        self.resolve(tool_name)
-            .subagent_session_id(tool_name, output)
+    pub fn child_session_id(&self, tool_name: &str, output: &str) -> Option<String> {
+        self.resolve(tool_name).child_session_id(tool_name, output)
     }
 }
 

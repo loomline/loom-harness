@@ -923,6 +923,11 @@ fn definitions() -> Value {
                     ("render_descriptors", array(reference("UiRenderDescriptor"))),
                 ],
             ),
+            event_variant(
+                "ui_resources",
+                &[],
+                vec![("ui_resources", array(reference("UiResourceDeclaration")))],
+            ),
             event_variant("custom", &[], vec![("data", any())]),
         ]),
     );

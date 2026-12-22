@@ -15,6 +15,10 @@ use super::control::ensure_idle;
 use super::session::load_or_get;
 use super::{parse_params, to_value};
 use crate::error::map_loom_error;
+use crate::runtime::{
+    apply_context_info, emit_extension_state_updates_locked, emit_ui_descriptor_updates_locked,
+    emit_ui_resources_locked,
+};
 use crate::server::ConnectionState;
 
 fn map_backend_error(error: LoomError) -> RpcError {
@@ -67,7 +71,41 @@ pub(super) async fn command_run(
         .run_command(&session_id, &params.name, &params.arguments)
         .await
         .map_err(map_backend_error)?;
+    let context_usage = backend.context_usage();
+    let context_window = backend.context_window();
+    let mut info = backend.session_info();
+    apply_context_info(&mut info, context_window, context_usage);
+    let extension_updates = backend.take_extension_state_updates();
+    let ui_updates = backend.take_ui_descriptor_updates();
     drop(backend);
+    {
+        let mut runtime_state = runtime.shared.state.lock().await;
+        emit_extension_state_updates_locked(&runtime.shared, &mut runtime_state, extension_updates)
+            .await;
+        emit_ui_descriptor_updates_locked(
+            &runtime.shared,
+            &mut runtime_state,
+            runtime.extension_ui.as_ref(),
+            ui_updates,
+        )
+        .await;
+        if !runtime.shared.is_deleted() && !runtime.shared.is_deleting() {
+            runtime_state.context_window = context_window;
+            if info.name.is_none() {
+                info.name = runtime_state.info.name.clone();
+            }
+            if info.model.is_none() {
+                info.model = runtime_state.model.clone();
+            }
+            if info.model.is_some() {
+                runtime_state.model = info.model.clone();
+            }
+            runtime
+                .shared
+                .update_info_locked(&mut runtime_state, info)
+                .await;
+        }
+    }
     to_value(CommandRunResult { output })
 }
 
@@ -117,18 +155,49 @@ pub(super) async fn extension_reload(
     let commands = backend.list_commands(&session_id).await;
     let extensions = backend.list_extensions(&session_id).await;
     let models = backend.models();
+    let extension_updates = backend.take_extension_state_updates();
+    let ui_updates = backend.take_ui_descriptor_updates();
+    let mut new_resources = if state.config.capabilities.extension_ui_enabled() {
+        backend.ui_resources()
+    } else {
+        Vec::new()
+    };
     drop(backend);
+    let had_broker_resources = !state.extension_ui.ui_resources(&session_id).is_empty();
     // Extension generations are immutable; pending UI from the old generation
     // must not survive a reload.
     state
         .extension_ui
         .close_session(&session_id, "extensions_reloaded")
         .await;
+    new_resources.sort_by(|left, right| left.uri.cmp(&right.uri));
+    new_resources.dedup_by(|left, right| left.uri == right.uri);
+    if loom_protocol::ui_descriptors::validate_ui_resources(&new_resources).is_err() {
+        new_resources.clear();
+    }
     {
-        let mut state = runtime.shared.state.lock().await;
-        state.commands = Some(commands);
-        state.extensions = Some(extensions);
-        state.models = Some(models);
+        let mut runtime_state = runtime.shared.state.lock().await;
+        runtime_state.commands = Some(commands);
+        runtime_state.extensions = Some(extensions);
+        runtime_state.models = Some(models);
+        emit_extension_state_updates_locked(&runtime.shared, &mut runtime_state, extension_updates)
+            .await;
+        emit_ui_descriptor_updates_locked(
+            &runtime.shared,
+            &mut runtime_state,
+            runtime.extension_ui.as_ref(),
+            ui_updates,
+        )
+        .await;
+        if runtime_state.ui_resources != new_resources || had_broker_resources {
+            runtime_state.ui_resources = new_resources;
+            emit_ui_resources_locked(
+                &runtime.shared,
+                &mut runtime_state,
+                runtime.extension_ui.as_ref(),
+            )
+            .await;
+        }
     }
     to_value(ExtensionReloadResult { reloaded })
 }

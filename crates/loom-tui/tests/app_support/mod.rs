@@ -212,7 +212,7 @@ impl ToolRenderer for TestSubagentRenderer {
         GenericToolRenderer.render_output(view, expanded, theme, width)
     }
 
-    fn subagent_session_id(&self, _tool_name: &str, output: &str) -> Option<String> {
+    fn child_session_id(&self, _tool_name: &str, output: &str) -> Option<String> {
         output.lines().rev().find_map(|line| {
             line.trim()
                 .strip_prefix("subagent session:")

@@ -569,7 +569,7 @@ impl Runner<'_> {
             &envelope.outcome,
             RpcOutcome::Opened(_) | RpcOutcome::Reloaded(_)
         );
-        let is_subagent_history = matches!(&envelope.outcome, RpcOutcome::SubagentHistory { .. });
+        let is_child_history = matches!(&envelope.outcome, RpcOutcome::ChildSessionHistory { .. });
         let effects = {
             let tab = &mut self.shell.tabs[index];
             let mut effects = tab.state.apply_rpc(envelope.outcome);
@@ -579,7 +579,7 @@ impl Runner<'_> {
                     effects.extend(tab.state.handle_session_event(&params));
                 }
             }
-            if index != active && !is_subagent_history {
+            if index != active && !is_child_history {
                 tab.unread = true;
             }
             effects

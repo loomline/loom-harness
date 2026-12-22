@@ -1,14 +1,21 @@
 //! Runtime session mutations that update host-facing state and rebuild the
 //! agent with rollback when a rebuild hook rejects the candidate.
 
+#[cfg(feature = "mcp")]
 use std::collections::HashMap;
+#[cfg(feature = "mcp")]
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use loom_core::{ErrorKind, LoomError, Tool, ToolOrigin, Toolkit};
+#[cfg(feature = "mcp")]
+use loom_core::Tool;
+#[cfg(feature = "mcp")]
+use loom_core::ToolOrigin;
+use loom_core::{ErrorKind, LoomError, Toolkit};
 use loom_ext::SessionStartReason;
 use loom_policy::PermissionRule;
 
+#[cfg(feature = "mcp")]
 use crate::mcp::{McpConfig, McpManager};
 
 use super::RuntimeSession;
@@ -27,6 +34,7 @@ fn normalize_permission_rule(mut rule: PermissionRule) -> Result<PermissionRule,
     Ok(rule)
 }
 
+#[cfg(feature = "mcp")]
 fn session_mcp_tool_signature(
     tools: &[Arc<dyn Tool>],
     origins: &HashMap<String, ToolOrigin>,
@@ -44,6 +52,7 @@ fn session_mcp_tool_signature(
         .collect()
 }
 
+#[cfg(feature = "mcp")]
 fn session_mcp_group_signature(toolkit: &Toolkit) -> Vec<(String, String, Vec<String>, bool)> {
     toolkit
         .groups()
@@ -60,6 +69,7 @@ fn session_mcp_group_signature(toolkit: &Toolkit) -> Vec<(String, String, Vec<St
         .collect()
 }
 
+#[cfg(feature = "mcp")]
 fn mcp_tool_signature(manager: &McpManager) -> Vec<(String, String, String)> {
     manager
         .tools()
@@ -74,6 +84,7 @@ fn mcp_tool_signature(manager: &McpManager) -> Vec<(String, String, String)> {
         .collect()
 }
 
+#[cfg(feature = "mcp")]
 fn mcp_group_signature(manager: &McpManager) -> Vec<(String, String, Vec<String>, bool)> {
     manager
         .groups()
@@ -128,6 +139,7 @@ impl RuntimeSession {
     /// Point MCP config loading at an explicit user config path and reload
     /// settings. Returns whether the discovered MCP tool or group set changed
     /// and triggered an agent rebuild.
+    #[cfg(feature = "mcp")]
     pub fn set_mcp_user_config_path(&mut self, path: Option<PathBuf>) -> Result<bool, LoomError> {
         let previous_services_config = self.services.mcp_config().cloned();
         if let Some(manager) = self.mcp.as_mut() {
@@ -186,6 +198,19 @@ impl RuntimeSession {
     pub fn reset_to_new_session(&mut self) -> Result<String, LoomError> {
         let new_session = self.store.create()?;
         let new_id = new_session.id;
+        if let Some(snapshot) = self
+            .active_extension_runtime()
+            .and_then(|runtime| runtime.snapshot())
+            && let Err(error) = futures::executor::block_on(loom_ext::check_session_mutation(
+                snapshot.as_ref(),
+                &loom_ext::SessionMutation::Switch {
+                    target_entry_id: new_id.clone(),
+                },
+            ))
+        {
+            let _ = self.store.delete(&new_id);
+            return Err(error);
+        }
         let old_id = self.session_id.clone();
         let old_groups = self.activated_groups.clone();
         let old_toolkit = self.toolkit.clone();
@@ -219,9 +244,11 @@ impl RuntimeSession {
             return Err(error);
         }
         self.pending_steering = Arc::new(Mutex::new(Vec::new()));
-        self.extension_runtime.reset_for_session();
-        self.extension_runtime.set_last_trigger("user");
-        self.extension_runtime.clear_ephemeral_ui_descriptors();
+        if let Some(runtime) = self.active_extension_runtime() {
+            runtime.reset_for_session();
+            runtime.clear_ephemeral_ui_descriptors();
+        }
+        self.set_last_trigger("user");
         if let Some(extensions) = &self.extensions {
             extensions.clear_ephemeral();
             if let Err(error) = extensions.session_start(SessionStartReason::Switch) {
@@ -231,7 +258,9 @@ impl RuntimeSession {
                 );
             }
         }
-        self.extension_runtime.mark_local_user_pending(false);
+        if let Some(runtime) = self.active_extension_runtime() {
+            runtime.mark_local_user_pending(false);
+        }
         self.sync_extension_runtime_context();
         self.refresh_extension_scope();
         Ok(new_id)

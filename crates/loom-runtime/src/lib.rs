@@ -9,12 +9,15 @@
 //! never reads process env/home state, applies application defaults, or embeds
 //! an extension script host.
 
+#[cfg(feature = "app-server")]
 pub mod app_server;
 pub mod catalog;
 pub mod config;
 pub mod context_files;
+#[cfg(feature = "app-server")]
 pub mod extension_ui;
 pub mod extensions;
+#[cfg(feature = "mcp")]
 pub mod mcp;
 pub mod middleware;
 pub mod paths;
@@ -26,15 +29,17 @@ pub mod session;
 pub mod summarizer;
 pub mod tools;
 
+#[cfg(feature = "app-server")]
 pub use app_server::{
     RuntimeSessionBackend, app_server_factory, app_server_factory_with_default_model,
     apply_persisted_model, model_list_summaries,
 };
 pub use catalog::{
     EnvKeys, ResolvedModel, build_catalog, build_catalog_with_base, fallback_model_info,
-    infer_provider_from_id, no_env, resolve_definition_model, resolve_explicit_model,
-    resolve_model, resolve_requested_model, resolved_thinking, try_build_catalog,
-    try_build_catalog_with_base, validate_providers,
+    infer_provider_from_id, no_env, resolve_definition_model,
+    resolve_definition_model_with_providers, resolve_explicit_model, resolve_model,
+    resolve_requested_model, resolved_thinking, try_build_catalog, try_build_catalog_with_base,
+    validate_providers,
 };
 pub use config::{
     CompactionSettings, DEFAULT_MAX_CONTEXT_IMAGES, DEFAULT_READ_MAX_IMAGE_BYTES,
@@ -47,14 +52,20 @@ pub use context_files::{
     ContextFileEntry, ContextFilePolicy, ContextFileStrategy, DEFAULT_CONTEXT_MAX_BYTES,
     LoadedContext, LoadedContextSection, load_context_files, load_context_sections,
 };
+#[cfg(feature = "app-server")]
 pub use extension_ui::{ExtensionUiSlot, SessionExtensionUiBroker, extension_ui_slot};
 pub use extensions::{
-    ExtensionBusSink, ExtensionCacheSink, InstalledPackage, PackageDiagnostic, PackageLayer,
-    PackageLayerOptions, ResourceMergeOptions, ResourcePolicyFn, SessionExtensions,
-    build_package_manager, discover_installed_packages, discover_package_layer,
-    merge_resource_sets, merge_resources, merge_resources_blocking, package_manager_config,
+    ExtensionBusSink, ExtensionCacheSink, ResourceMergeOptions, ResourcePolicyFn,
+    SessionExtensions, merge_resource_sets, merge_resources, merge_resources_blocking,
 };
+#[cfg(feature = "packages")]
+pub use extensions::{
+    InstalledPackage, PackageDiagnostic, PackageLayer, PackageLayerOptions, build_package_manager,
+    discover_installed_packages, discover_package_layer, package_manager_config,
+};
+#[cfg(feature = "packages")]
 pub use loom_packages::PackageValidator;
+#[cfg(feature = "mcp")]
 pub use mcp::{
     FileOAuthTokenStore, MCP_COMMAND_DESCRIPTION, MCP_CONNECT_TIMEOUT, McpCommandOutcome,
     McpConfig, McpManager, McpServerConfig, McpServerState, McpServerStatus, McpSettings,
@@ -76,10 +87,10 @@ pub use services::{
     UserInputSlot, options_api_key_store, session_services,
 };
 pub use session::{
-    CommandHandler, CommandHandlerFn, ContextUsage, HostExtensionProvider, PromptAssembler,
-    PromptContext, RuntimeCompactionHandler, RuntimeHooks, RuntimeSession,
-    SessionExtensionProvider, SessionHooks, SessionPlanState, SessionStatus, SimplePlanState,
-    SteerHandle, latest_relevant_usage,
+    CommandHandler, CommandHandlerFn, ContextUsage, HostExtensionProvider,
+    HostUiDescriptorsProvider, PromptAssembler, PromptContext, RuntimeCompactionHandler,
+    RuntimeHooks, RuntimeSession, SessionExtensionProvider, SessionHooks, SessionPlanState,
+    SessionStatus, SimplePlanState, SteerHandle, latest_relevant_usage,
 };
 pub use summarizer::{ProviderSummarizer, render_transcript};
 pub use tools::{AllowAllToolPolicy, ToolOverlay, ToolOverlayPolicy, overlay_tools};

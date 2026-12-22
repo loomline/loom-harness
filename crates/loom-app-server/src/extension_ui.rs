@@ -245,6 +245,14 @@ impl ExtensionUiShared {
 
     /// Withdraws a resource declared by `session_id`.
     pub fn withdraw_resource(&self, session_id: &str, uri: &str) -> Result<(), LoomError> {
+        self.withdraw_resource_changed(session_id, uri).map(|_| ())
+    }
+
+    pub(crate) fn withdraw_resource_changed(
+        &self,
+        session_id: &str,
+        uri: &str,
+    ) -> Result<bool, LoomError> {
         if !self.capabilities().supports_resources() {
             return Err(ui_resource_unsupported());
         }
@@ -252,13 +260,14 @@ impl ExtensionUiShared {
             .resources
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut removed = false;
         if let Some(entry) = sessions.get_mut(session_id) {
-            entry.remove(uri);
+            removed = entry.remove(uri).is_some();
             if entry.is_empty() {
                 sessions.remove(session_id);
             }
         }
-        Ok(())
+        Ok(removed)
     }
 
     /// Currently declared resources for `session_id`, sorted by URI.
@@ -397,10 +406,10 @@ impl ExtensionUiShared {
 
     async fn show(&self, request: ExtensionUiRequest) -> Result<ExtensionUiHandle, LoomError> {
         validate_ui_document(&request.document)?;
-        if !self.is_enabled() {
+        if !self.capabilities().supports_interactive_modal() {
             return Err(invalid_request(
                 REASON_EXTENSION_UI_UNSUPPORTED,
-                "client does not support extension UI",
+                "client does not support interactive extension UI",
             ));
         }
         if self.outbound_close.is_cancelled() {
@@ -577,6 +586,7 @@ impl ExtensionUiShared {
 pub struct ProtocolExtensionUiBroker {
     shared: Arc<ExtensionUiShared>,
     session_id: String,
+    runtime: Option<Arc<crate::runtime::RuntimeShared>>,
 }
 
 impl ProtocolExtensionUiBroker {
@@ -584,6 +594,19 @@ impl ProtocolExtensionUiBroker {
         Self {
             shared,
             session_id: session_id.into(),
+            runtime: None,
+        }
+    }
+
+    pub(crate) fn with_runtime(
+        shared: Arc<ExtensionUiShared>,
+        session_id: impl Into<String>,
+        runtime: Arc<crate::runtime::RuntimeShared>,
+    ) -> Self {
+        Self {
+            shared,
+            session_id: session_id.into(),
+            runtime: Some(runtime),
         }
     }
 }
@@ -622,10 +645,23 @@ impl ExtensionUiBroker for ProtocolExtensionUiBroker {
         &self,
         declaration: UiResourceDeclaration,
     ) -> Result<(), LoomError> {
-        self.shared.declare_resource(&self.session_id, declaration)
+        self.shared
+            .declare_resource(&self.session_id, declaration)?;
+        if let Some(runtime) = &self.runtime {
+            let mut state = runtime.state.lock().await;
+            crate::runtime::emit_ui_resources_locked(runtime, &mut state, Some(&self.shared)).await;
+        }
+        Ok(())
     }
 
     async fn withdraw_ui_resource(&self, uri: &str) -> Result<(), LoomError> {
-        self.shared.withdraw_resource(&self.session_id, uri)
+        let changed = self
+            .shared
+            .withdraw_resource_changed(&self.session_id, uri)?;
+        if changed && let Some(runtime) = &self.runtime {
+            let mut state = runtime.state.lock().await;
+            crate::runtime::emit_ui_resources_locked(runtime, &mut state, Some(&self.shared)).await;
+        }
+        Ok(())
     }
 }

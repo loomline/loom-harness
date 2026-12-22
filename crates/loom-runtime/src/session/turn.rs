@@ -93,7 +93,7 @@ impl RuntimeSession {
             &self.catalog,
             &mut candidate_config,
             &mut candidate_resolved,
-            Some(self.extension_runtime.last_trigger()),
+            Some(self.last_trigger()),
             self.hook_config
                 .env_keys
                 .as_ref()
@@ -151,10 +151,13 @@ impl RuntimeSession {
         if let Some(hook) = &self.hook_config.background_input_hook {
             hook.before_user_turn();
         }
-        self.extension_runtime.note_user_prompt();
-        self.extension_runtime.set_last_trigger("user");
-        self.extension_runtime
-            .set_root_scope(Some(self.main_scope()));
+        if let Some(runtime) = self.active_extension_runtime() {
+            runtime.note_user_prompt();
+        }
+        self.set_last_trigger("user");
+        if let Some(runtime) = self.active_extension_runtime() {
+            runtime.set_root_scope(Some(self.main_scope()));
+        }
         let sink = self.services.event_sink();
         let mut forward = |event: &AgentEvent| {
             on_event(event);
@@ -177,7 +180,9 @@ impl RuntimeSession {
         cancel: CancellationToken,
         on_event: &mut F,
     ) -> Result<AgentEndReason, LoomError> {
-        let extension_trigger = self.extension_runtime.match_wake_trigger(&input);
+        let extension_trigger = self
+            .active_extension_runtime()
+            .and_then(|runtime| runtime.match_wake_trigger(&input));
         if extension_trigger.is_none()
             && let Some(hook) = &self.hook_config.background_input_hook
         {
@@ -190,9 +195,10 @@ impl RuntimeSession {
                 "background".to_string()
             }
         });
-        self.extension_runtime.set_last_trigger(trigger);
-        self.extension_runtime
-            .set_root_scope(Some(self.main_scope()));
+        self.set_last_trigger(trigger);
+        if let Some(runtime) = self.active_extension_runtime() {
+            runtime.set_root_scope(Some(self.main_scope()));
+        }
         let sink = self.services.event_sink();
         let mut forward = |event: &AgentEvent| {
             on_event(event);
@@ -213,15 +219,20 @@ impl RuntimeSession {
         cancel: CancellationToken,
         on_event: &mut F,
     ) -> Result<AgentEndReason, LoomError> {
-        let mut turn_guard = self.extension_runtime.begin_turn_guard(cancel.clone());
+        let mut turn_guard = self
+            .active_extension_runtime()
+            .map(|runtime| runtime.begin_turn_guard(cancel.clone()));
         self.apply_runtime_model_selection().await?;
         self.refresh_extension_scope();
-        let mcp_changed = match &mut self.mcp {
-            Some(manager) => manager.ensure_ready_with_cancel(&cancel).await,
-            None => false,
-        };
-        if mcp_changed {
-            self.rebuild_agent()?;
+        #[cfg(feature = "mcp")]
+        {
+            let mcp_changed = match &mut self.mcp {
+                Some(manager) => manager.ensure_ready_with_cancel(&cancel).await,
+                None => false,
+            };
+            if mcp_changed {
+                self.rebuild_agent()?;
+            }
         }
         if self.compaction_enabled() {
             let compaction_config = self.config.compaction_config(&self.resolved.info);
@@ -300,8 +311,10 @@ impl RuntimeSession {
         let agent = self.agent.clone();
         let pending = Arc::clone(&self.pending_steering);
         self.prompt_capture.reset();
-        self.extension_runtime.set_steerable(true);
-        let _steerable = SteerableGuard(self.extension_runtime.clone());
+        let _steerable = self.active_extension_runtime().map(|runtime| {
+            runtime.set_steerable(true);
+            SteerableGuard(runtime.as_ref().clone())
+        });
         let mut stream = agent.run(context, agent_input, cancel);
         let mut turn_tool_results: Vec<ContentBlock> = Vec::new();
         let mut result_ids: HashSet<String> = HashSet::new();
@@ -344,8 +357,9 @@ impl RuntimeSession {
                                     false
                                 }
                             };
-                            let extension_steered =
-                                self.extension_runtime.consume_steered_message(message);
+                            let extension_steered = self
+                                .active_extension_runtime()
+                                .is_some_and(|runtime| runtime.consume_steered_message(message));
                             if delivered {
                                 if let Some(hook) = &self.hook_config.background_input_hook {
                                     hook.on_steered(message);
@@ -361,8 +375,9 @@ impl RuntimeSession {
                                     )?;
                                 }
                             }
-                            self.extension_runtime
-                                .clear_local_user_pending_if_drained(&pending);
+                            if let Some(runtime) = self.active_extension_runtime() {
+                                runtime.clear_local_user_pending_if_drained(&pending);
+                            }
                         }
                     } else {
                         if message.role == Role::Assistant {
@@ -418,7 +433,9 @@ impl RuntimeSession {
                     pending_calls.retain(|(id, _)| !result_ids.contains(id));
                 }
                 AgentEvent::AgentEnd { reason } => {
-                    turn_guard.end_reason(Some(reason));
+                    if let Some(guard) = turn_guard.as_mut() {
+                        guard.end_reason(Some(reason));
+                    }
                     end_reason = Some(reason.clone());
                 }
                 _ => {}
@@ -426,8 +443,10 @@ impl RuntimeSession {
             on_event(&event);
         }
         drop(_steerable);
-        turn_guard.end_reason(end_reason.as_ref());
-        turn_guard.finish();
+        if let Some(mut guard) = turn_guard {
+            guard.end_reason(end_reason.as_ref());
+            guard.finish();
+        }
 
         if !turn_tool_results.is_empty() {
             let blocks = std::mem::take(&mut turn_tool_results);
@@ -490,13 +509,16 @@ impl RuntimeSession {
         SteerHandle {
             agent: self.agent.clone(),
             pending: Arc::clone(&self.pending_steering),
-            pending_flag: Some(self.extension_runtime.local_user_pending_flag()),
+            pending_flag: self
+                .active_extension_runtime()
+                .map(|runtime| runtime.local_user_pending_flag()),
         }
     }
 
     /// Cancel the turn currently active on this session, if any.
     pub fn abort_active_turn(&self) -> bool {
-        self.extension_runtime.abort_active_turn()
+        self.active_extension_runtime()
+            .is_some_and(|runtime| runtime.abort_active_turn())
     }
 
     /// Queue steering input into the current agent's queue.

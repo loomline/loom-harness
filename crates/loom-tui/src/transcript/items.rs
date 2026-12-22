@@ -102,10 +102,7 @@ pub(super) fn latest_child_session_id(transcript: &Transcript) -> Option<String>
                 }
             }
             super::CellKind::Tool { name, output, .. } => {
-                if let Some(id) = transcript
-                    .tool_renderers()
-                    .subagent_session_id(name, output)
-                {
+                if let Some(id) = transcript.tool_renderers().child_session_id(name, output) {
                     return Some(id);
                 }
             }

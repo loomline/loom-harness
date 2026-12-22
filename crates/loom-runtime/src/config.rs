@@ -471,11 +471,23 @@ impl RuntimeConfig {
         &self,
         default_mode: &str,
     ) -> Result<PermissionMode, LoomError> {
+        self.resolved_permission_mode_with_custom(default_mode, &[])
+    }
+
+    /// Like [`Self::resolved_permission_mode`], additionally accepting
+    /// host-registered custom mode names.
+    pub fn resolved_permission_mode_with_custom(
+        &self,
+        default_mode: &str,
+        custom_modes: &[String],
+    ) -> Result<PermissionMode, LoomError> {
         match &self.permission_mode {
             None => Ok(PermissionMode::new(default_mode)),
             Some(value) => {
                 let trimmed = value.trim();
-                if PermissionMode::BUILTIN_MODES.contains(&trimmed) {
+                if PermissionMode::BUILTIN_MODES.contains(&trimmed)
+                    || custom_modes.iter().any(|mode| mode.trim() == trimmed)
+                {
                     Ok(PermissionMode::new(trimmed))
                 } else {
                     Err(LoomError::config(format!(

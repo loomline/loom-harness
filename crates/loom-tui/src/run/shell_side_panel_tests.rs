@@ -225,16 +225,18 @@ async fn child_event_buffers_while_loading_and_is_ignored_when_error_or_wrong_se
     assert_eq!(child_panel_cells(&shell, 0), 1);
 
     // The buffered event is applied after the history page arrives.
-    shell.tabs[0].state.apply_rpc(RpcOutcome::SubagentHistory {
-        session_id: "child-1".to_string(),
-        result: Ok(SessionHistoryResult {
+    shell.tabs[0]
+        .state
+        .apply_rpc(RpcOutcome::ChildSessionHistory {
             session_id: "child-1".to_string(),
-            leaf: None,
-            messages: panel_messages("loaded"),
-            next_cursor: None,
-            child_event_cursor: None,
-        }),
-    });
+            result: Ok(SessionHistoryResult {
+                session_id: "child-1".to_string(),
+                leaf: None,
+                messages: panel_messages("loaded"),
+                next_cursor: None,
+                child_event_cursor: None,
+            }),
+        });
     assert_eq!(child_panel_cells(&shell, 0), 2);
     {
         let panel = shell.tabs[0].state.side_panel.as_mut().expect("panel");

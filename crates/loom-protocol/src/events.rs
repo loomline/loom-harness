@@ -293,6 +293,12 @@ pub enum SessionEvent {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         render_descriptors: Vec<crate::ui_descriptors::UiRenderDescriptor>,
     },
+    /// Full replacement of the active session's declared `ui://` resources,
+    /// filtered to the client's negotiated capabilities.
+    UiResources {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ui_resources: Vec<crate::ui_descriptors::UiResourceDeclaration>,
+    },
     /// Opaque host-defined event payload. Hosts use this for events with no
     /// dedicated protocol variant; clients that do not understand it ignore it
     /// while still advancing their durable cursor.

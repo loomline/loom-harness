@@ -17,6 +17,7 @@ use loom_policy::PolicyEngine;
 use crate::catalog::ResolvedModel;
 use crate::config::RuntimeConfig;
 use crate::context_files::load_context_files;
+#[cfg(feature = "mcp")]
 use crate::mcp::McpManager;
 use crate::middleware::{MiddlewareLayer, MiddlewareSlot, order_middlewares};
 use crate::permission::PermissionOverlay;
@@ -198,7 +199,7 @@ pub(crate) fn session_scope(
     session_id: &str,
     resolved: &ResolvedModel,
     permission_mode: &loom_core::PermissionMode,
-    plan_active: bool,
+    plan_active: Option<bool>,
 ) -> ExecutionScope {
     let mut scope = ExecutionScope {
         session_id: session_id.to_string(),
@@ -212,7 +213,9 @@ pub(crate) fn session_scope(
     };
     scope.insert_host("provider", resolved.provider.clone());
     scope.insert_host("permission_mode", permission_mode.as_str().to_string());
-    scope.insert_host("plan_mode", plan_active);
+    if let Some(active) = plan_active {
+        scope.insert_host("plan_mode", active);
+    }
     scope
 }
 
@@ -349,6 +352,8 @@ impl RuntimeSession {
             .as_ref()
             .map(|provider| provider.middlewares())
             .unwrap_or_default();
+        #[allow(unused_mut)]
+        let mut extension_middlewares = extension_middlewares;
 
         let mut merged_hooks = self.hook_config.hooks.clone();
         for hook in extension_hooks.hooks() {
@@ -359,12 +364,28 @@ impl RuntimeSession {
             inner: self.hook_config.tool_policy.as_ref(),
             config: &self.config,
         };
+        #[cfg(feature = "mcp")]
         let mut external_tools = self
             .mcp
             .as_ref()
             .map(McpManager::tools_with_origins)
             .unwrap_or_default();
+        #[cfg(not(feature = "mcp"))]
+        let mut external_tools: Vec<(Arc<dyn Tool>, ToolOrigin)> = Vec::new();
         external_tools.extend(extension_tools);
+        #[cfg(feature = "extensions")]
+        if let Some(composite) = &self.composite_host {
+            let contributions = composite.contributions();
+            for tool in contributions.tools() {
+                external_tools.push((Arc::clone(&tool.tool), tool.to_tool_origin()));
+            }
+            for hook in contributions.hooks() {
+                merged_hooks.add(Arc::clone(hook));
+            }
+            for middleware in contributions.middlewares() {
+                extension_middlewares.push(Arc::clone(&middleware.middleware));
+            }
+        }
         let base_tools = match &self.hook_config.base_tools_provider {
             Some(provider) => provider(&super::ToolBuildContext {
                 resources: &self.resources,
@@ -379,6 +400,7 @@ impl RuntimeSession {
         let tool_origins: HashMap<String, ToolOrigin> = overlay.origins.clone();
         let tools = overlay.tools;
 
+        #[cfg_attr(not(feature = "mcp"), allow(unused_mut))]
         let mut groups: Vec<ToolGroup> = self
             .hook_config
             .tool_groups
@@ -391,6 +413,7 @@ impl RuntimeSession {
                 group
             })
             .collect();
+        #[cfg(feature = "mcp")]
         if let Some(mcp) = &self.mcp {
             for mut group in mcp.groups().iter().cloned() {
                 if let Some(active) = &self.config.tools.active_groups {

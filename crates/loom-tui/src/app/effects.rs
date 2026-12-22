@@ -9,12 +9,12 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use loom_app_client::{
-    AttachmentCommitResult, AttachmentRef, ClientError, CommandInfo, CommandRunResult,
-    ExtensionListResult, ExtensionReloadResult, ExtensionUiAction, ExtensionUiResolveResult,
-    FileSearchCancelResult, FileSearchResult, InteractionResolution, InteractionResolveResult,
-    ModelListResult, ModelSummary, ServerCapabilities, SessionDeleteResult, SessionForkResult,
-    SessionHistoryResult, SessionListResult, SessionLoadResult, SessionPromptResult,
-    SessionSwitchLeafResult, SessionTreeResult, Snapshot,
+    AttachmentCommitResult, AttachmentRef, ClientError, CommandInfo, CommandListResult,
+    CommandRunResult, ExtensionListResult, ExtensionReloadResult, ExtensionUiAction,
+    ExtensionUiResolveResult, FileSearchCancelResult, FileSearchResult, InteractionResolution,
+    InteractionResolveResult, ModelListResult, ModelSummary, ServerCapabilities,
+    SessionDeleteResult, SessionForkResult, SessionHistoryResult, SessionListResult,
+    SessionLoadResult, SessionPromptResult, SessionSwitchLeafResult, SessionTreeResult, Snapshot,
 };
 use loom_protocol::{PromptContent, StreamingBehavior};
 use serde_json::Value as JsonValue;
@@ -111,8 +111,11 @@ pub enum Effect {
     /// Load the current session and refresh metadata, usage, context, and fork
     /// choices while keeping the transcript. Report [`RpcOutcome::Refreshed`].
     RefreshSnapshot,
+    /// Reload the current session's slash-command list via `command/list`.
+    /// Report [`RpcOutcome::Commands`].
+    RefreshCommands,
     /// Fetch a bounded page of persisted child messages via `session/history`
-    /// for the read-only side panel. Report [`RpcOutcome::SubagentHistory`].
+    /// for the read-only side panel. Report [`RpcOutcome::ChildSessionHistory`].
     LoadSubagentHistory {
         /// Child session whose read-only history is loaded for the side panel.
         session_id: String,
@@ -273,6 +276,13 @@ pub enum RpcOutcome {
     Reloaded(Result<SessionLoadResult, ClientError>),
     /// Result of [`Effect::RefreshSnapshot`].
     Refreshed(Result<SessionLoadResult, ClientError>),
+    /// Result of [`Effect::RefreshCommands`].
+    Commands {
+        /// Session whose commands were requested when the effect was queued.
+        session_id: String,
+        /// Command list or client/RPC failure.
+        result: Result<CommandListResult, ClientError>,
+    },
     /// Result of [`Effect::LoadHistory`].
     History {
         /// Session whose older page was requested when the effect was queued.
@@ -283,7 +293,7 @@ pub enum RpcOutcome {
         result: Result<SessionHistoryResult, ClientError>,
     },
     /// Result of [`Effect::LoadSubagentHistory`].
-    SubagentHistory {
+    ChildSessionHistory {
         /// Child session whose history was requested.
         session_id: String,
         /// Chronological messages for the read-only side panel transcript.

@@ -76,7 +76,7 @@ impl ToolRenderer for TestRenderer {
         self.collapsed
     }
 
-    fn subagent_session_id(&self, _tool_name: &str, output: &str) -> Option<String> {
+    fn child_session_id(&self, _tool_name: &str, output: &str) -> Option<String> {
         let marker = self.marker?;
         output.lines().rev().find_map(|line| {
             line.strip_prefix(marker)
@@ -476,7 +476,7 @@ fn registry_generic_fallback_can_be_replaced() {
 }
 
 #[test]
-fn subagent_session_id_comes_only_from_registered_renderer_hook() {
+fn child_session_id_comes_only_from_registered_renderer_hook() {
     let mut registry = ToolRendererRegistry::new();
     registry.register(
         "delegating",
@@ -488,28 +488,23 @@ fn subagent_session_id_comes_only_from_registered_renderer_hook() {
     );
     let output = "started\nchild: child-one\nchild: child-two\n";
     assert_eq!(
-        registry
-            .subagent_session_id("delegating", output)
-            .as_deref(),
+        registry.child_session_id("delegating", output).as_deref(),
         Some("child-two")
     );
     assert_eq!(
         registry
-            .subagent_session_id("team:run", "worker session: child-team")
+            .child_session_id("team:run", "worker session: child-team")
             .as_deref(),
         Some("child-team")
     );
     // Non-matching markers, empty ids, and unregistered tools expose nothing.
     assert_eq!(
-        registry.subagent_session_id("delegating", "worker session: nope"),
+        registry.child_session_id("delegating", "worker session: nope"),
         None
     );
+    assert_eq!(registry.child_session_id("delegating", "child:   "), None);
     assert_eq!(
-        registry.subagent_session_id("delegating", "child:   "),
-        None
-    );
-    assert_eq!(
-        registry.subagent_session_id("plain_tool", "child: hidden"),
+        registry.child_session_id("plain_tool", "child: hidden"),
         None
     );
 }

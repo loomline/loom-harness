@@ -74,18 +74,29 @@ async fn create_runtime(
     if load_stale {
         resolve_stale_pending(store.as_ref(), &session_id)?;
     }
+    let extensions_enabled = state.config.capabilities.extensions;
+    let extension_ui_enabled = state.config.capabilities.extension_ui_enabled();
     let commands = backend.list_commands(&session_id).await;
-    let extensions = backend.list_extensions(&session_id).await;
+    let extensions = if extensions_enabled {
+        backend.list_extensions(&session_id).await
+    } else {
+        Ok((0, Vec::new()))
+    };
     let models = backend.models();
-    let (initial_descriptors, initial_render_descriptors) = backend.client_ui_state();
-    let initial_ui_state =
-        crate::runtime::normalize_ui_state(initial_descriptors, initial_render_descriptors);
-    let mut initial_resources = backend.ui_resources();
-    initial_resources.sort_by(|left, right| left.uri.cmp(&right.uri));
-    initial_resources.dedup_by(|left, right| left.uri == right.uri);
-    if loom_protocol::ui_descriptors::validate_ui_resources(&initial_resources).is_err() {
-        initial_resources.clear();
-    }
+    let (initial_ui_state, initial_resources) = if extension_ui_enabled {
+        let (initial_descriptors, initial_render_descriptors) = backend.client_ui_state();
+        let ui_state =
+            crate::runtime::normalize_ui_state(initial_descriptors, initial_render_descriptors);
+        let mut resources = backend.ui_resources();
+        resources.sort_by(|left, right| left.uri.cmp(&right.uri));
+        resources.dedup_by(|left, right| left.uri == right.uri);
+        if loom_protocol::ui_descriptors::validate_ui_resources(&resources).is_err() {
+            resources.clear();
+        }
+        (ui_state, resources)
+    } else {
+        (None, Vec::new())
+    };
     let shared = Arc::new(
         RuntimeShared::with_journal_and_usage(
             session_id.clone(),
@@ -118,27 +129,39 @@ async fn create_runtime(
     backend.set_permission_broker(Some(broker.clone()));
     backend.set_user_input_broker(Some(broker));
     backend.set_user_input_pending_flag(shared.user_input_pending.clone());
-    // The broker always carries the session id for resource scoping; when
-    // host UI capabilities are disabled the client capability set is cleared
-    // during initialize so broker calls fail closed with `ui_unsupported`.
-    backend.set_extension_ui_broker(Some(Arc::new(ProtocolExtensionUiBroker::new(
-        state.extension_ui.clone(),
-        session_id.clone(),
-    ))));
+    // Attach the extension UI broker only when both extensions and UI
+    // descriptors are enabled on the server.
+    let extension_ui = if extension_ui_enabled {
+        backend.set_extension_ui_broker(Some(Arc::new(ProtocolExtensionUiBroker::with_runtime(
+            state.extension_ui.clone(),
+            session_id.clone(),
+            shared.clone(),
+        ))));
+        Some(state.extension_ui.clone())
+    } else {
+        None
+    };
     let runtime = Arc::new(SessionRuntime {
         shared,
         backend: AsyncMutex::new(backend),
-        extension_ui: Some(state.extension_ui.clone()),
+        extension_ui,
+        extensions_enabled,
         background_tasks: StdMutex::new(Vec::new()),
     });
-    let (wake_tx, mut wake_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-    let (child_tx, mut child_rx) = tokio::sync::mpsc::unbounded_channel::<SessionEventParams>();
-    let translators = Arc::new(StdMutex::new(HashMap::<String, Translator>::new()));
-    {
+    let wake_rx = if extensions_enabled {
+        let (wake_tx, wake_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
         let mut backend = runtime.backend.lock().await;
         backend.set_wake_notifier(Arc::new(move || {
             let _ = wake_tx.send(());
         }));
+        Some(wake_rx)
+    } else {
+        None
+    };
+    let (child_tx, mut child_rx) = tokio::sync::mpsc::unbounded_channel::<SessionEventParams>();
+    let translators = Arc::new(StdMutex::new(HashMap::<String, Translator>::new()));
+    {
+        let mut backend = runtime.backend.lock().await;
         backend.set_child_event_serializer(Arc::new(ConnectionChildEventSerializer {
             lock: state.child_event_sync.clone(),
         }));
@@ -169,14 +192,16 @@ async fn create_runtime(
     // The listener holds only a weak runtime handle: the notifier sender lives
     // inside the backend inside the runtime, so dropping the runtime closes the
     // channel and ends this task.
-    let weak = Arc::downgrade(&runtime);
-    let wake_task = tokio::spawn(async move {
-        while wake_rx.recv().await.is_some() {
-            let Some(runtime) = weak.upgrade() else {
-                break;
-            };
-            crate::turn::handle_wake_signal(&runtime).await;
-        }
+    let wake_task = wake_rx.map(|mut wake_rx| {
+        let weak = Arc::downgrade(&runtime);
+        tokio::spawn(async move {
+            while wake_rx.recv().await.is_some() {
+                let Some(runtime) = weak.upgrade() else {
+                    break;
+                };
+                crate::turn::handle_wake_signal(&runtime).await;
+            }
+        })
     });
     // Child/subagent events are translated per child session and forwarded
     // without registering a runtime or touching the parent's journal.
@@ -196,7 +221,9 @@ async fn create_runtime(
             .background_tasks
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        tasks.push(wake_task);
+        if let Some(wake_task) = wake_task {
+            tasks.push(wake_task);
+        }
         tasks.push(child_task);
     }
     Ok(runtime)
@@ -896,6 +923,7 @@ mod tests {
                     store: store.clone(),
                 })),
                 extension_ui: None,
+                extensions_enabled: true,
                 background_tasks: StdMutex::new(Vec::new()),
             })
         };

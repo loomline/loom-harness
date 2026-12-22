@@ -334,6 +334,7 @@ impl BackendCapabilities {
             | methods::ATTACHMENT_COMMIT
             | methods::ATTACHMENT_ABORT
             | methods::ARTIFACT_READ => self.attachments,
+            _ if method.starts_with("ext/") => self.extensions,
             _ => true,
         };
         if !enabled {
@@ -596,5 +597,47 @@ pub trait SessionBackend: Send {
 
     fn approval_recorder(&self) -> Option<Arc<dyn ApprovalRecorder>> {
         None
+    }
+
+    /// Optional extension lifecycle, state, and namespaced RPC facet.
+    fn extension_facet(&self) -> Option<&dyn crate::facets::ExtensionFacet> {
+        None
+    }
+
+    /// Mutable access to the optional extension facet.
+    fn extension_facet_mut(&mut self) -> Option<&mut dyn crate::facets::ExtensionFacet> {
+        None
+    }
+
+    /// Optional slash-command listing and execution facet.
+    fn command_facet(&self) -> Option<&dyn crate::facets::CommandFacet> {
+        None
+    }
+
+    /// Optional extension UI broker, descriptor, and resource facet.
+    fn ui_facet(&self) -> Option<&dyn crate::facets::UiFacet> {
+        None
+    }
+
+    /// Optional session control facet (model, permission mode, thinking, branching, plan).
+    fn control_facet(&self) -> Option<&dyn crate::facets::ControlFacet> {
+        None
+    }
+
+    /// True when the backend itself has no internal background work keeping the
+    /// session busy. Backends override this to suppress `agent_settled` while
+    /// background work (such as subagents) is still active.
+    fn is_session_idle(&self) -> bool {
+        true
+    }
+
+    /// Dispatches a dynamic namespaced extension RPC (`ext/<id>/<method>`).
+    /// Backends without extension RPC support return a `method_not_found` error.
+    async fn call_extension_rpc(
+        &mut self,
+        method: &str,
+        _params: serde_json::Value,
+    ) -> Result<serde_json::Value, LoomError> {
+        Err(crate::facets::method_not_found_error(method))
     }
 }

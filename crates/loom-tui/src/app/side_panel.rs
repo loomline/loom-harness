@@ -88,7 +88,7 @@ impl AppState {
     /// metadata-declared or most recent child session referenced by the
     /// transcript and requests its history; with no reference it leaves a
     /// notice and stays closed.
-    pub fn toggle_subagent_panel(&mut self) -> Vec<Effect> {
+    pub fn toggle_child_panel(&mut self) -> Vec<Effect> {
         if self.side_panel.is_some() {
             self.side_panel = None;
             return Vec::new();
@@ -136,7 +136,7 @@ impl AppState {
     }
 
     /// Fill the side panel transcript from a `session/history` outcome.
-    pub(crate) fn apply_subagent_history_outcome(
+    pub(crate) fn apply_child_history_outcome(
         &mut self,
         session_id: &str,
         result: Result<SessionHistoryResult, ClientError>,

@@ -65,6 +65,16 @@ pub type BaseToolsProvider = Arc<dyn Fn(&ToolBuildContext<'_>) -> Vec<Arc<dyn To
 /// by an extension provider.
 pub type ProviderPolicy = Arc<dyn Fn(&ResolvedModel) -> Result<(), LoomError> + Send + Sync>;
 
+/// Host callback supplying extra UI descriptors merged with extension-owned UI
+/// descriptors for `ui_descriptor_state`.
+pub type HostUiDescriptorsProvider = Arc<
+    dyn Fn() -> (
+            Vec<loom_ext::UiDescriptor>,
+            Vec<loom_ext::UiRenderDescriptor>,
+        ) + Send
+        + Sync,
+>;
+
 /// Host-owned plan mode state consulted by the permission policy and prompt
 /// assembler.
 pub trait PlanState: Send + Sync {
@@ -182,7 +192,13 @@ pub struct RuntimeHooks {
     /// Host policy checked before building a config-configured provider.
     pub provider_policy: Option<ProviderPolicy>,
     pub default_permission_mode: Option<String>,
+    /// Host-registered custom permission mode names accepted alongside
+    /// `PermissionMode::BUILTIN_MODES`.
+    pub custom_permission_modes: Vec<String>,
     pub plan_state: Option<Arc<dyn PlanState>>,
+    /// Optional callback contributing host-owned UI descriptors without
+    /// wrapping the app-server backend.
+    pub host_ui_descriptors: Option<HostUiDescriptorsProvider>,
     pub extension_provider: Option<Arc<dyn SessionExtensionProvider>>,
     /// Optional extension host backing `extension_provider`; surfaces host
     /// metadata, generations, and reloads to app-server adapters.
@@ -243,7 +259,9 @@ impl Default for RuntimeHooks {
             permission_broker: None,
             provider_policy: None,
             default_permission_mode: Some(PermissionMode::DEFAULT.to_string()),
+            custom_permission_modes: Vec::new(),
             plan_state: None,
+            host_ui_descriptors: None,
             extension_provider: None,
             extension_host: None,
             extension_features: Vec::new(),
@@ -362,8 +380,21 @@ impl RuntimeHooks {
         self
     }
 
+    /// Register host-specific custom permission mode names accepted alongside
+    /// `PermissionMode::BUILTIN_MODES`.
+    pub fn with_custom_permission_modes(mut self, modes: Vec<String>) -> Self {
+        self.custom_permission_modes = modes;
+        self
+    }
+
     pub fn with_plan_state(mut self, plan_state: Arc<dyn PlanState>) -> Self {
         self.plan_state = Some(plan_state);
+        self
+    }
+
+    /// Supply host-owned UI descriptors merged with extension descriptors.
+    pub fn with_host_ui_descriptors(mut self, provider: HostUiDescriptorsProvider) -> Self {
+        self.host_ui_descriptors = Some(provider);
         self
     }
 

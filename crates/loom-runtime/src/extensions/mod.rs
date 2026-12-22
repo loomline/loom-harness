@@ -8,12 +8,14 @@
 
 pub mod bus;
 pub mod cache;
+#[cfg(feature = "packages")]
 pub mod packages;
 pub mod resources;
 pub mod session;
 
 pub use bus::ExtensionBusSink;
 pub use cache::ExtensionCacheSink;
+#[cfg(feature = "packages")]
 pub use packages::{
     InstalledPackage, PackageDiagnostic, PackageLayer, PackageLayerOptions, build_package_manager,
     discover_installed_packages, discover_installed_packages_with_diagnostics,

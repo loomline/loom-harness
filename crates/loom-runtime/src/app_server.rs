@@ -277,20 +277,7 @@ impl SessionBackend for RuntimeSessionBackend {
     }
 
     async fn notify_settled(&mut self, reason: Option<AgentEndReason>, error: Option<LoomError>) {
-        if let Err(control) = self.session.process_extension_control_requests().await {
-            tracing::warn!(
-                error = %control,
-                "extension session control request failed before settled dispatch"
-            );
-        }
-        let trigger = self.session.extension_runtime().last_trigger();
-        let _ = self.session.dispatch_settled(&trigger, reason, error).await;
-        if let Err(control) = self.session.process_extension_control_requests().await {
-            tracing::warn!(
-                error = %control,
-                "extension session control request failed after settled dispatch"
-            );
-        }
+        self.session.notify_settled(reason, error).await;
     }
 
     fn steering_handle(&self) -> Box<dyn SteerSink> {
@@ -302,7 +289,7 @@ impl SessionBackend for RuntimeSessionBackend {
         info.model = Some(self.session.model().to_string());
         info.permission_mode = Some(self.session.permission_mode().as_str().to_string());
         info.thinking_level = self.session.thinking_level().map(str::to_string);
-        info.plan = Some(SessionPlanState {
+        info.plan = self.session.plan_state().map(|_| SessionPlanState {
             active: self.session.is_plan_mode(),
             contents: self.session.plan_contents(),
         });
@@ -399,7 +386,7 @@ impl SessionBackend for RuntimeSessionBackend {
     }
 
     async fn set_permission_mode(&mut self, mode: &str) -> Result<(), LoomError> {
-        if !PermissionMode::BUILTIN_MODES.contains(&mode) {
+        if !self.session.is_valid_permission_mode(mode) {
             return Err(LoomError::new(
                 ErrorKind::InvalidRequest,
                 format!("unknown permission mode: {mode}"),
@@ -457,6 +444,41 @@ impl SessionBackend for RuntimeSessionBackend {
             active: self.session.is_plan_mode(),
             contents: self.session.plan_contents(),
         })
+    }
+
+    fn is_session_idle(&self) -> bool {
+        self.session.is_session_idle()
+    }
+
+    async fn call_extension_rpc(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, LoomError> {
+        #[cfg(feature = "extensions")]
+        if let Some(composite) = self.session.composite_host() {
+            let contributions = composite.contributions();
+            if let Some(rpc) = contributions
+                .rpc_methods()
+                .find(|entry| entry.qualified_name() == method)
+            {
+                let call = loom_ext::abi::ServiceCall {
+                    extension_id: rpc.extension_id.clone(),
+                    generation: composite.current_generation(),
+                    scope: loom_ext::abi::AbiExecutionScope::root(self.session.session_id()),
+                    cancel: loom_core::CancellationToken::new(),
+                    service: rpc.handler.service_name().to_string(),
+                    method: rpc.method.clone(),
+                    params,
+                };
+                return rpc
+                    .handler
+                    .invoke(call)
+                    .await
+                    .map_err(|err| err.to_loom_error());
+            }
+        }
+        Err(loom_app_server::method_not_found_error(method))
     }
 }
 

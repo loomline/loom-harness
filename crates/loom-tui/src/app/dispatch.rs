@@ -348,7 +348,7 @@ impl AppState {
                 self.open_help();
                 effects
             }
-            Action::ToggleSubagentPanel => self.toggle_subagent_panel(),
+            Action::ToggleChildPanel => self.toggle_child_panel(),
             Action::Cancel => {
                 if self.close_side_panel() {
                     Vec::new()

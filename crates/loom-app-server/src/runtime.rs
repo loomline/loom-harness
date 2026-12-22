@@ -382,6 +382,7 @@ pub struct SessionRuntime {
     pub(crate) shared: Arc<RuntimeShared>,
     pub(crate) backend: AsyncMutex<Box<dyn SessionBackend>>,
     pub(crate) extension_ui: Option<Arc<ExtensionUiShared>>,
+    pub(crate) extensions_enabled: bool,
     /// Connection-scoped listener tasks owned by this runtime. Shutdown aborts
     /// them explicitly so no background task outlives the connection.
     pub(crate) background_tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -822,19 +823,14 @@ impl SessionRuntime {
             .extension_ui
             .as_ref()
             .map(|ui| ui.capabilities())
-            .unwrap_or_else(ClientUiCapabilities::all);
+            .unwrap_or_else(ClientUiCapabilities::none);
         let (ui_descriptors, ui_render_descriptors) = filter_descriptors_for_client(
             &capabilities,
             state.ui_descriptors.clone(),
             state.ui_render_descriptors.clone(),
         );
-        let mut ui_resources = state.ui_resources.clone();
-        if let Some(extension_ui) = &self.extension_ui {
-            ui_resources.extend(extension_ui.ui_resources(&self.shared.session_id));
-        }
-        ui_resources.sort_by(|left, right| left.uri.cmp(&right.uri));
-        ui_resources.dedup_by(|left, right| left.uri == right.uri);
-        let ui_resources = filter_resources_for_client(&capabilities, ui_resources);
+        let ui_resources =
+            merged_ui_resources(state, self.extension_ui.as_ref(), &self.shared.session_id);
         Ok(Snapshot {
             session_id: self.shared.session_id.clone(),
             log_epoch: state.log_epoch,
@@ -967,7 +963,7 @@ pub(crate) async fn emit_ui_descriptor_updates_locked(
     state.ui_render_descriptors = render_descriptors.clone();
     let capabilities = extension_ui
         .map(|ui| ui.capabilities())
-        .unwrap_or_else(ClientUiCapabilities::all);
+        .unwrap_or_else(ClientUiCapabilities::none);
     if !capabilities.is_enabled() {
         return;
     }
@@ -981,6 +977,44 @@ pub(crate) async fn emit_ui_descriptor_updates_locked(
                 render_descriptors,
             },
         )
+        .await;
+}
+
+/// Merges backend- and broker-declared `ui://` resources sorted by URI and
+/// filtered to the connected client's negotiated capabilities.
+pub(crate) fn merged_ui_resources(
+    state: &RuntimeState,
+    extension_ui: Option<&Arc<ExtensionUiShared>>,
+    session_id: &str,
+) -> Vec<UiResourceDeclaration> {
+    let capabilities = extension_ui
+        .map(|ui| ui.capabilities())
+        .unwrap_or_else(ClientUiCapabilities::none);
+    let mut ui_resources = state.ui_resources.clone();
+    if let Some(extension_ui) = extension_ui {
+        ui_resources.extend(extension_ui.ui_resources(session_id));
+    }
+    ui_resources.sort_by(|left, right| left.uri.cmp(&right.uri));
+    ui_resources.dedup_by(|left, right| left.uri == right.uri);
+    filter_resources_for_client(&capabilities, ui_resources)
+}
+
+/// Emits a full `ui_resources` replacement event when the client negotiated
+/// rich UI resource support.
+pub(crate) async fn emit_ui_resources_locked(
+    shared: &Arc<RuntimeShared>,
+    state: &mut RuntimeState,
+    extension_ui: Option<&Arc<ExtensionUiShared>>,
+) {
+    let capabilities = extension_ui
+        .map(|ui| ui.capabilities())
+        .unwrap_or_else(ClientUiCapabilities::none);
+    if !capabilities.supports_resources() {
+        return;
+    }
+    let ui_resources = merged_ui_resources(state, extension_ui, &shared.session_id);
+    shared
+        .emit_locked(state, SessionEvent::UiResources { ui_resources })
         .await;
 }
 

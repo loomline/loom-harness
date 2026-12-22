@@ -1,5 +1,6 @@
 //! Thin wrapper around a runtime session with embedded-host ergonomics.
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -9,6 +10,10 @@ use loom_providers::{ModelCatalog, ModelInfo};
 use loom_resources::ResourceSet;
 use loom_runtime::{Clock, RuntimeConfig, RuntimeSession, SessionServices};
 use loom_session::SessionStore;
+
+/// Upper bound on wake continuation turns driven from one `run_turn` call so
+/// misbehaving extensions cannot spin indefinitely inside a single host turn.
+const MAX_SETTLED_WAKE_TURNS: usize = 16;
 
 /// A live session built by an [`crate::EmbeddingBuilder`].
 pub struct EmbeddedSession {
@@ -167,6 +172,58 @@ impl EmbeddedSession {
         self.run_turn_with_settled(input, cancel, on_event).await
     }
 
+    /// Drains pending wake inputs queued by extensions or host background hooks.
+    #[cfg(feature = "app-server")]
+    pub fn take_wake_inputs(&mut self) -> Vec<loom_app_server::WakeInput> {
+        self.session.take_wake_inputs()
+    }
+
+    /// Drains pending extension wake inputs when `app-server` is disabled.
+    #[cfg(not(feature = "app-server"))]
+    pub fn take_wake_inputs(&mut self) -> Vec<loom_ext::extension_session::ExtensionWakeInput> {
+        self.session
+            .extension_runtime_opt()
+            .map(|runtime| runtime.take_wake_inputs())
+            .unwrap_or_default()
+    }
+
+    /// Runs one wake continuation turn for an already-persisted wake input.
+    pub async fn run_wake_turn<F>(
+        &mut self,
+        input: AgentInput,
+        cancel: CancellationToken,
+        on_event: &mut F,
+    ) -> Result<AgentEndReason, LoomError>
+    where
+        F: FnMut(&AgentEvent) + ?Sized,
+    {
+        self.session.run_wake_turn(input, cancel, on_event).await
+    }
+
+    fn drain_wake_agent_inputs(&mut self) -> Vec<AgentInput> {
+        #[cfg(feature = "app-server")]
+        {
+            self.session
+                .take_wake_inputs()
+                .into_iter()
+                .map(|wake| wake.input)
+                .collect()
+        }
+        #[cfg(not(feature = "app-server"))]
+        {
+            self.session
+                .extension_runtime_opt()
+                .map(|runtime| {
+                    runtime
+                        .take_wake_inputs()
+                        .into_iter()
+                        .map(|wake| wake.input)
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+    }
+
     async fn run_turn_with_settled<F>(
         &mut self,
         input: impl Into<AgentInput>,
@@ -176,31 +233,40 @@ impl EmbeddedSession {
     where
         F: FnMut(&AgentEvent) + ?Sized,
     {
-        let result = self.session.run_turn(input, cancel, on_event).await;
+        let result = self.session.run_turn(input, cancel.clone(), on_event).await;
         let (reason, error) = match &result {
             Ok(reason) => (Some(reason.clone()), None),
             Err(error) => (Some(AgentEndReason::Error), Some(error.clone())),
         };
         self.drive_settled(reason, error).await;
+        let mut wake_queue = VecDeque::from(self.drain_wake_agent_inputs());
+        let mut remaining = MAX_SETTLED_WAKE_TURNS;
+        while remaining > 0 && !cancel.is_cancelled() {
+            let Some(wake_input) = wake_queue.pop_front() else {
+                break;
+            };
+            remaining -= 1;
+            let wake_result = self
+                .session
+                .run_wake_turn(wake_input, cancel.clone(), on_event)
+                .await;
+            let (wake_reason, wake_error) = match &wake_result {
+                Ok(reason) => (Some(reason.clone()), None),
+                Err(error) => {
+                    tracing::warn!(error = %error, "embedded wake continuation turn failed");
+                    (Some(AgentEndReason::Error), Some(error.clone()))
+                }
+            };
+            self.drive_settled(wake_reason, wake_error).await;
+            wake_queue.extend(self.drain_wake_agent_inputs());
+        }
         result
     }
 
     async fn drive_settled(&mut self, reason: Option<AgentEndReason>, error: Option<LoomError>) {
-        if let Err(control) = self.session.process_extension_control_requests().await {
-            tracing::warn!(
-                error = %control,
-                "extension session control request failed before settled dispatch"
-            );
-        }
-        let trigger = self.session.extension_runtime().last_trigger();
-        if let Err(error) = self.session.dispatch_settled(&trigger, reason, error).await {
-            tracing::warn!(error = %error, "extension settled dispatch failed");
-        }
-        if let Err(control) = self.session.process_extension_control_requests().await {
-            tracing::warn!(
-                error = %control,
-                "extension session control request failed after settled dispatch"
-            );
-        }
+        // Delegate to RuntimeSession::notify_settled so zero-extension sessions
+        // avoid allocating a lazy ExtensionRuntime and the central is_session_idle()
+        // gate governs dispatch.
+        self.session.notify_settled(reason, error).await;
     }
 }

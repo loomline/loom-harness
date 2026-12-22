@@ -66,11 +66,16 @@ pub async fn initialize(state: &ConnectionState, request: &Request) -> Result<Va
             error,
         ));
     }
+    let caps = &state.config.capabilities;
     let ui_capabilities =
         loom_protocol::ui_descriptors::parse_client_ui_capabilities(params.capabilities.as_ref())
             .map_err(|error| RpcError::with_error_info(error_codes::INVALID_REQUEST, error))?;
-    let ui_capabilities = if state.config.capabilities.extension_ui_enabled() {
-        ui_capabilities
+    let ui_capabilities = if caps.extension_ui_enabled() {
+        ui_capabilities.intersect(
+            caps.ui_descriptors,
+            caps.ui_rich_documents,
+            caps.ui_resources,
+        )
     } else {
         loom_protocol::ui_descriptors::ClientUiCapabilities::none()
     };
@@ -139,6 +144,13 @@ pub async fn dispatch(state: Arc<ConnectionState>, request: Request) {
         return;
     }
     let Some(handler) = state.method_handler(&method) else {
+        if method.starts_with("ext/") {
+            match registry::dispatch_extension_rpc(&state, &request).await {
+                Ok(value) => state.send_result(id, value).await,
+                Err(error) => state.send_error(id, error).await,
+            }
+            return;
+        }
         state
             .send_error(id, RpcError::method_not_found(&method))
             .await;

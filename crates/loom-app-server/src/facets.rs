@@ -1,0 +1,173 @@
+//! Optional capability facets that decompose [`crate::SessionBackend`].
+//!
+//! Backends opt into extension, command, UI, and control surfaces by
+//! implementing only the facets they support and exposing them through the
+//! default accessors on [`crate::SessionBackend`].
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use loom_core::{ErrorKind, LoomError};
+use loom_protocol::ExtensionStateSnapshot;
+use loom_protocol::results::{CommandInfo, ExtensionInfo, ModelSummary};
+use loom_protocol::ui_descriptors::{UiDescriptor, UiRenderDescriptor, UiResourceDeclaration};
+use serde_json::{Value, json};
+
+use crate::backend::PlanState;
+use crate::extension_ui::ExtensionUiBroker;
+
+/// Structured reason tag carried in `LoomError.details` when an extension RPC
+/// method is unknown or unsupported by the backend.
+pub const REASON_METHOD_NOT_FOUND: &str = "method_not_found";
+
+/// Builds the `NotFound` error returned when a backend does not implement a
+/// requested namespaced extension RPC (`ext/<id>/<method>`).
+pub fn method_not_found_error(method: &str) -> LoomError {
+    LoomError::new(
+        ErrorKind::NotFound,
+        format!("extension RPC method not found: {method}"),
+    )
+    .with_details(json!({
+        "reason": REASON_METHOD_NOT_FOUND,
+        "method": method,
+    }))
+}
+
+/// Optional extension lifecycle, state, and namespaced RPC facet.
+#[async_trait]
+pub trait ExtensionFacet: Send {
+    /// Loaded extensions and current host reload generation.
+    async fn list_extensions(
+        &mut self,
+        _session_id: &str,
+    ) -> Result<(u64, Vec<ExtensionInfo>), LoomError> {
+        Ok((0, Vec::new()))
+    }
+
+    /// Reloads host extensions, returning `true` when a new generation was
+    /// published.
+    fn reload_extensions(&mut self) -> bool {
+        false
+    }
+
+    /// Drains extension state updates appended since the previous call.
+    fn take_extension_state_updates(&mut self) -> Vec<ExtensionStateSnapshot> {
+        Vec::new()
+    }
+
+    /// Dispatches a dynamic namespaced extension RPC (`ext/<id>/<method>`).
+    async fn call_extension_rpc(
+        &mut self,
+        method: &str,
+        _params: Value,
+    ) -> Result<Value, LoomError> {
+        Err(method_not_found_error(method))
+    }
+}
+
+/// Optional slash-command listing and execution facet.
+#[async_trait]
+pub trait CommandFacet: Send {
+    /// Commands, skill triggers, and prompt templates exposed by the session.
+    async fn list_commands(&mut self, _session_id: &str) -> Result<Vec<CommandInfo>, LoomError> {
+        Ok(Vec::new())
+    }
+
+    /// Runs a command by name with raw argument text.
+    async fn run_command(
+        &mut self,
+        _session_id: &str,
+        name: &str,
+        _arguments: &str,
+    ) -> Result<String, LoomError> {
+        Err(LoomError::new(
+            ErrorKind::NotFound,
+            format!("unknown command: {name}"),
+        ))
+    }
+}
+
+/// Optional extension UI broker, descriptor, and `ui://` resource facet.
+pub trait UiFacet: Send {
+    /// Installs the broker used for extension custom UI documents and resources.
+    fn set_extension_ui_broker(&mut self, _broker: Option<Arc<dyn ExtensionUiBroker>>) {}
+
+    /// Current declarative UI descriptors and structured render descriptors.
+    fn client_ui_state(&self) -> (Vec<UiDescriptor>, Vec<UiRenderDescriptor>) {
+        (Vec::new(), Vec::new())
+    }
+
+    /// Drains a full descriptor replacement when descriptor state changed.
+    fn take_ui_descriptor_updates(
+        &mut self,
+    ) -> Option<(Vec<UiDescriptor>, Vec<UiRenderDescriptor>)> {
+        None
+    }
+
+    /// Declared optional `ui://` resources for the active session.
+    fn ui_resources(&self) -> Vec<UiResourceDeclaration> {
+        Vec::new()
+    }
+}
+
+/// Optional session control facet (model, permission mode, thinking, branching, plan).
+#[async_trait]
+pub trait ControlFacet: Send {
+    /// Switches the session's active model.
+    async fn set_model(&mut self, _model: &str) -> Result<(), LoomError> {
+        Err(LoomError::new(
+            ErrorKind::InvalidRequest,
+            "backend does not support model selection",
+        ))
+    }
+
+    /// Switches the session's permission mode.
+    async fn set_permission_mode(&mut self, _mode: &str) -> Result<(), LoomError> {
+        Err(LoomError::new(
+            ErrorKind::InvalidRequest,
+            "backend does not support permission modes",
+        ))
+    }
+
+    /// Switches the session's thinking level.
+    async fn set_thinking_level(&mut self, _level: &str) -> Result<(), LoomError> {
+        Err(LoomError::new(
+            ErrorKind::InvalidRequest,
+            "backend does not support thinking levels",
+        ))
+    }
+
+    /// Forks the session at `from_entry_id` (or the current leaf when `None`).
+    async fn fork(&mut self, _from_entry_id: Option<String>) -> Result<(), LoomError> {
+        Err(LoomError::new(
+            ErrorKind::InvalidRequest,
+            "backend does not support fork",
+        ))
+    }
+
+    /// Moves the active leaf to `entry_id`, optionally summarizing the
+    /// abandoned branch.
+    async fn switch_leaf(
+        &mut self,
+        _entry_id: &str,
+        _summarize: bool,
+    ) -> Result<Option<String>, LoomError> {
+        Err(LoomError::new(
+            ErrorKind::InvalidRequest,
+            "backend does not support leaf switching",
+        ))
+    }
+
+    /// Queries or transitions plan mode.
+    async fn plan(&mut self, _active: Option<bool>) -> Result<PlanState, LoomError> {
+        Err(LoomError::new(
+            ErrorKind::InvalidRequest,
+            "backend does not support plan control",
+        ))
+    }
+
+    /// Models selectable through `session/set_model`.
+    fn models(&self) -> Vec<ModelSummary> {
+        Vec::new()
+    }
+}

@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+#[cfg(feature = "app-server")]
 use loom_app_server::WakeInput;
 use loom_core::{
     AgentInput, HookRegistry, LoomError, Message, Middleware, ModelProvider, SystemPrompt, Tool,
@@ -43,6 +44,7 @@ pub trait BackgroundInputHook: Send + Sync {
     }
 
     /// Drain host-owned wake inputs for the next wake turns.
+    #[cfg(feature = "app-server")]
     fn take_wake_inputs(&self) -> Vec<WakeInput> {
         Vec::new()
     }

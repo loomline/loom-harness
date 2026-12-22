@@ -295,7 +295,11 @@ async fn run_turn_task(
         return;
     }
     let commands = backend.list_commands(&shared.session_id).await;
-    let extensions = backend.list_extensions(&shared.session_id).await;
+    let extensions = if runtime.extensions_enabled {
+        backend.list_extensions(&shared.session_id).await
+    } else {
+        Ok((0, Vec::new()))
+    };
     let models = backend.models();
     {
         let mut state = shared.state.lock().await;
@@ -476,7 +480,10 @@ async fn run_turn_task(
     if !shared.is_closed() {
         let idle = {
             let state = shared.state.lock().await;
-            state.active.is_none() && state.follow_ups.is_empty() && !state.compacting
+            state.active.is_none()
+                && state.follow_ups.is_empty()
+                && !state.compacting
+                && backend.is_session_idle()
         };
         if idle {
             backend.notify_settled(settled_reason, settled_error).await;
@@ -605,6 +612,7 @@ mod tests {
                 wake_inputs: vec![WakeInput::new(AgentInput::text("wake steer"))],
             })),
             extension_ui: None,
+            extensions_enabled: true,
             background_tasks: std::sync::Mutex::new(Vec::new()),
         });
         let steers = Arc::new(Mutex::new(Vec::new()));
@@ -675,6 +683,7 @@ mod tests {
                 wake_inputs: vec![WakeInput::entry_backed(AgentInput::text(framed))],
             })),
             extension_ui: None,
+            extensions_enabled: true,
             background_tasks: std::sync::Mutex::new(Vec::new()),
         });
         let steers = Arc::new(Mutex::new(Vec::new()));
@@ -730,6 +739,7 @@ mod tests {
                 ],
             })),
             extension_ui: None,
+            extensions_enabled: true,
             background_tasks: std::sync::Mutex::new(Vec::new()),
         });
         let steers = Arc::new(Mutex::new(Vec::new()));

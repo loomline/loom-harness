@@ -86,13 +86,55 @@ async fn load_subagent_history_effect_reads_child_session_with_bounded_limit() {
         .expect("timeout")
         .expect("join");
     match outcome {
-        RpcOutcome::SubagentHistory {
+        RpcOutcome::ChildSessionHistory {
             session_id,
             result: Ok(page),
         } => {
             assert_eq!(session_id, "child-1");
             assert_eq!(page.session_id, "child-1");
             assert!(page.messages.is_empty());
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn refresh_commands_effect_calls_command_list_for_current_session() {
+    let (client, _events, mut peer) = connect_pair().await;
+    let task = tokio::spawn({
+        let client = client.clone();
+        async move { execute_effect(Effect::RefreshCommands, &client, "parent-session").await }
+    });
+    let request = peer.read_line().await.expect("command/list request");
+    assert_eq!(request["method"], "command/list");
+    assert_eq!(request["params"]["session_id"], "parent-session");
+    peer.send(&json!({
+        "jsonrpc": "2.0",
+        "id": request["id"],
+        "result": {
+            "commands": [
+                {
+                    "name": "lint",
+                    "description": "Run linter",
+                    "kind": "extension",
+                    "output_action": "display"
+                }
+            ]
+        }
+    }))
+    .await;
+    let outcome = timeout(Duration::from_secs(5), task)
+        .await
+        .expect("timeout")
+        .expect("join");
+    match outcome {
+        RpcOutcome::Commands {
+            session_id,
+            result: Ok(list),
+        } => {
+            assert_eq!(session_id, "parent-session");
+            assert_eq!(list.commands.len(), 1);
+            assert_eq!(list.commands[0].name, "lint");
         }
         other => panic!("unexpected outcome: {other:?}"),
     }

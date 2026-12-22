@@ -154,7 +154,7 @@ fn ready_panel(state: &mut AppState, messages: Vec<Message>) {
         effects.as_slice(),
         [Effect::LoadSubagentHistory { session_id }] if session_id == "child-1"
     ));
-    let outcome = state.apply_rpc(RpcOutcome::SubagentHistory {
+    let outcome = state.apply_rpc(RpcOutcome::ChildSessionHistory {
         session_id: "child-1".to_string(),
         result: Ok(history_result("child-1", messages)),
     });
@@ -264,7 +264,7 @@ fn subagent_history_outcome_populates_panel_and_reports_errors() {
     assert!(text.contains("child answer"), "{text}");
 
     // A second outcome while Ready is ignored and does not replace content.
-    state.apply_rpc(RpcOutcome::SubagentHistory {
+    state.apply_rpc(RpcOutcome::ChildSessionHistory {
         session_id: "child-1".to_string(),
         result: Ok(history_result(
             "child-1",
@@ -277,7 +277,7 @@ fn subagent_history_outcome_populates_panel_and_reports_errors() {
     // Error outcome sets Error with the client error text.
     let mut error_state = delegate_state();
     press(&mut error_state, alt_o());
-    error_state.apply_rpc(RpcOutcome::SubagentHistory {
+    error_state.apply_rpc(RpcOutcome::ChildSessionHistory {
         session_id: "child-1".to_string(),
         result: Err(rpc_error()),
     });
@@ -289,7 +289,7 @@ fn subagent_history_outcome_populates_panel_and_reports_errors() {
     // Mismatched successful history marks an error instead of trusting it.
     let mut mismatch = delegate_state();
     press(&mut mismatch, alt_o());
-    mismatch.apply_rpc(RpcOutcome::SubagentHistory {
+    mismatch.apply_rpc(RpcOutcome::ChildSessionHistory {
         session_id: "child-1".to_string(),
         result: Ok(history_result("child-other", vec![assistant_message("x")])),
     });
@@ -302,7 +302,7 @@ fn subagent_history_outcome_populates_panel_and_reports_errors() {
 
     // Outcome for a closed panel is dropped.
     let mut closed = delegate_state();
-    closed.apply_rpc(RpcOutcome::SubagentHistory {
+    closed.apply_rpc(RpcOutcome::ChildSessionHistory {
         session_id: "child-1".to_string(),
         result: Ok(history_result(
             "child-1",
@@ -381,7 +381,7 @@ fn side_panel_events_append_live_messages_and_tools_only_when_ready_and_matching
     // Error panels ignore events.
     let mut failed = delegate_state();
     press(&mut failed, alt_o());
-    failed.apply_rpc(RpcOutcome::SubagentHistory {
+    failed.apply_rpc(RpcOutcome::ChildSessionHistory {
         session_id: "child-1".to_string(),
         result: Err(rpc_error()),
     });
@@ -627,7 +627,7 @@ fn loading_panel_buffers_matching_events_and_applies_after_history_with_cursor_g
             .is_empty()
     );
 
-    state.apply_rpc(RpcOutcome::SubagentHistory {
+    state.apply_rpc(RpcOutcome::ChildSessionHistory {
         session_id: "child-1".to_string(),
         result: Ok(history_result(
             "child-1",
@@ -684,7 +684,7 @@ fn resumed_child_user_prompt_renders_as_user_cell_in_side_panel() {
         11,
         transcript_support::message_end("u-resume", Message::user("resumed child prompt")),
     )));
-    state.apply_rpc(RpcOutcome::SubagentHistory {
+    state.apply_rpc(RpcOutcome::ChildSessionHistory {
         session_id: "child-1".to_string(),
         result: Ok(history_result(
             "child-1",
@@ -751,7 +751,7 @@ fn history_cursor_filters_buffered_events_and_suppresses_replays() {
         assistant_message("history reply 5"),
         assistant_message("history reply 6"),
     ];
-    state.apply_rpc(RpcOutcome::SubagentHistory {
+    state.apply_rpc(RpcOutcome::ChildSessionHistory {
         session_id: "child-1".to_string(),
         result: Ok(history_result_with_cursor("child-1", history, Some(6))),
     });
@@ -793,7 +793,7 @@ fn history_cursor_above_buffered_events_discards_all_replays() {
         4,
         transcript_support::message_end("m-dup", assistant_message("persisted reply")),
     )));
-    state.apply_rpc(RpcOutcome::SubagentHistory {
+    state.apply_rpc(RpcOutcome::ChildSessionHistory {
         session_id: "child-1".to_string(),
         result: Ok(history_result_with_cursor(
             "child-1",

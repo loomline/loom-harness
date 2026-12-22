@@ -201,7 +201,10 @@ async fn package_layer_uses_lockfile_and_semver_active_version() {
     );
 
     let no_user = WorkspaceLayout::new(dir.path().join("other"), ".state");
-    assert!(package_manager_config(&no_user, false, HostCapabilities::standard()).is_err());
+    let project_only =
+        package_manager_config(&no_user, true, HostCapabilities::standard()).unwrap();
+    assert!(project_only.user_root.is_none());
+    assert_eq!(project_only.project_root, no_user.packages_dir());
 
     let untrusted_manager =
         build_package_manager(&layout, false, HostCapabilities::standard(), None, None).unwrap();
@@ -810,7 +813,7 @@ fn package_layer_rejects_manifest_identity_mismatch_and_unknown_runtime() {
         &layout,
         PackageLayerOptions::new(true).with_validator(validator),
     );
-    assert!(layer.dirs.is_empty(), "{:?}", layer.dirs);
+    assert_eq!(layer.dirs, vec![polyglot]);
     let messages: Vec<String> = layer
         .diagnostics
         .iter()
@@ -818,12 +821,11 @@ fn package_layer_rejects_manifest_identity_mismatch_and_unknown_runtime() {
         .collect();
     let joined = messages.join("\n");
     assert!(joined.contains("manifest identity mismatch"), "{joined}");
-    assert!(joined.contains("unsupported runtime"), "{joined}");
     assert!(
-        !calls
+        calls
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .contains(&"polyglot".to_string()),
-        "unknown runtime must be refused before validator parsing"
+        "non-lua runtime must be forwarded to the injected package validator"
     );
 }

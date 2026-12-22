@@ -72,6 +72,10 @@ pub(crate) async fn execute_effect(
         Effect::OpenSession { target } => RpcOutcome::Opened(open_session(client, &target).await),
         Effect::ReloadTranscript => RpcOutcome::Reloaded(client.session_load(session_id).await),
         Effect::RefreshSnapshot => RpcOutcome::Refreshed(client.session_load(session_id).await),
+        Effect::RefreshCommands => RpcOutcome::Commands {
+            session_id: session_id.to_string(),
+            result: client.command_list(session_id).await,
+        },
         Effect::LoadHistory { before_entry_id } => RpcOutcome::History {
             session_id: session_id.to_string(),
             result: client
@@ -79,7 +83,7 @@ pub(crate) async fn execute_effect(
                 .await,
             before_entry_id,
         },
-        Effect::LoadSubagentHistory { session_id: target } => RpcOutcome::SubagentHistory {
+        Effect::LoadSubagentHistory { session_id: target } => RpcOutcome::ChildSessionHistory {
             session_id: target.clone(),
             result: client
                 .session_history(&target, None, Some(SUBAGENT_HISTORY_LIMIT))
@@ -220,12 +224,16 @@ pub(crate) fn failure_outcome(effect: Effect, session_id: &str, error: ClientErr
         Effect::OpenSession { .. } => RpcOutcome::Opened(Err(error)),
         Effect::ReloadTranscript => RpcOutcome::Reloaded(Err(error)),
         Effect::RefreshSnapshot => RpcOutcome::Refreshed(Err(error)),
+        Effect::RefreshCommands => RpcOutcome::Commands {
+            session_id: session_id.to_string(),
+            result: Err(error),
+        },
         Effect::LoadHistory { before_entry_id } => RpcOutcome::History {
             session_id: session_id.to_string(),
             before_entry_id,
             result: Err(error),
         },
-        Effect::LoadSubagentHistory { session_id } => RpcOutcome::SubagentHistory {
+        Effect::LoadSubagentHistory { session_id } => RpcOutcome::ChildSessionHistory {
             session_id,
             result: Err(error),
         },

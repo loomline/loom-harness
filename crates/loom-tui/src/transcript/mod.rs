@@ -514,7 +514,8 @@ impl Transcript {
             | SessionEvent::InteractionPending { .. }
             | SessionEvent::InteractionResolved { .. }
             | SessionEvent::ExtensionState { .. }
-            | SessionEvent::UiDescriptors { .. } => false,
+            | SessionEvent::UiDescriptors { .. }
+            | SessionEvent::UiResources { .. } => false,
             _ => false,
         }
     }

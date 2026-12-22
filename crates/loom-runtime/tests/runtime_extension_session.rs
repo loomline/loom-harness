@@ -345,7 +345,7 @@ async fn preloaded_host_merges_resources_runs_discovery_and_aligns_scope_identit
 }
 
 #[tokio::test]
-async fn discovery_skips_without_config_dir_and_reload_uses_changed_resources() {
+async fn discovery_runs_without_config_dir_and_reload_uses_changed_resources() {
     let env = TestEnv::new();
     let snapshot1 = snapshot_with_extension("fake-ext", 1, |api| {
         api.register_skill(RegisteredSkill::new("ext-skill", "v1", "Version one."))
@@ -366,12 +366,19 @@ async fn discovery_skips_without_config_dir_and_reload_uses_changed_resources() 
     )
     .unwrap();
     assert!(session.extension_host().is_some());
-    assert_eq!(discovery.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(discovery.calls.load(Ordering::SeqCst), 1);
+    assert!(
+        discovery.contexts.lock().unwrap()[0]
+            .config_dir
+            .as_os_str()
+            .is_empty(),
+        "missing config_dir must not promote workspace to user config dir"
+    );
     assert_eq!(
         session.resources().skill("ext-skill").unwrap().body,
         "Version one."
     );
-    assert!(session.resources().skill("hook-skill").is_none());
+    assert!(session.resources().skill("hook-skill").is_some());
 
     let snapshot2 = snapshot_with_extension("fake-ext", 2, |api| {
         api.register_skill(RegisteredSkill::new("ext-skill", "v2", "Version two."))
@@ -380,7 +387,7 @@ async fn discovery_skips_without_config_dir_and_reload_uses_changed_resources() 
     host.set_next_snapshot(snapshot2);
     host.mark_changed();
     assert!(session.reload_extensions());
-    assert_eq!(discovery.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(discovery.calls.load(Ordering::SeqCst), 2);
     assert_eq!(
         session.resources().skill("ext-skill").unwrap().body,
         "Version two."

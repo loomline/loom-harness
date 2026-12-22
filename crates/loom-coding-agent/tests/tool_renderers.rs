@@ -245,33 +245,33 @@ fn delegate_and_subagent_namespace_expose_latest_child_session() {
     let registry = coding_tool_renderers();
     let output = "working\nsubagent session: child-1\nsubagent session: child-2\n";
     assert_eq!(
-        registry.subagent_session_id("delegate", output).as_deref(),
+        registry.child_session_id("delegate", output).as_deref(),
         Some("child-2")
     );
     for name in ["subagent:run", "subagent/spawn"] {
         assert_eq!(
             registry
-                .subagent_session_id(name, "subagent session: child-ns\n")
+                .child_session_id(name, "subagent session: child-ns\n")
                 .as_deref(),
             Some("child-ns"),
             "{name}"
         );
     }
     assert_eq!(
-        registry.subagent_session_id("delegate", "no session line"),
+        registry.child_session_id("delegate", "no session line"),
         None
     );
     assert_eq!(
-        registry.subagent_session_id("delegate", "subagent session:   "),
+        registry.child_session_id("delegate", "subagent session:   "),
         None
     );
     // Unregistered tools expose no session metadata even when the text matches.
     assert_eq!(
-        registry.subagent_session_id("plain_tool", "subagent session: hidden"),
+        registry.child_session_id("plain_tool", "subagent session: hidden"),
         None
     );
     assert_eq!(
-        registry.subagent_session_id("worker", "subagent session: hidden"),
+        registry.child_session_id("worker", "subagent session: hidden"),
         None
     );
 }

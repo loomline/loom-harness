@@ -16,7 +16,9 @@ use loom_artifacts::file::FileBlobStore;
 use loom_core::{AgentEvent, CancellationToken, HookRegistry, ModelProvider};
 use loom_ext::ExtensionHostFactory;
 use loom_layout::WorkspaceLayout;
+#[cfg(feature = "mcp")]
 use loom_mcp::OAuthTokenStore;
+#[cfg(feature = "packages")]
 use loom_packages::PackageValidator;
 use loom_providers::{ApiKeyStore, EnvApiKeyStore, ModelCatalog, RequestHeaderHook};
 use loom_resources::{DefaultResourceLoader, ResourceLoader, ResourceSet};
@@ -25,6 +27,7 @@ use loom_subagent::RolloutBudget;
 
 use crate::catalog::{ResolvedModel, build_catalog_with_base};
 use crate::config::RuntimeConfig;
+#[cfg(feature = "mcp")]
 use crate::mcp::{McpConfig, McpSettings};
 use crate::paths::SessionPaths;
 use crate::provider::RequestHeaderBridge;
@@ -81,9 +84,11 @@ pub struct SessionOptions {
     pub blob_store: Option<Arc<dyn BlobStore>>,
     pub summarizer: Option<Arc<dyn Summarizer>>,
     pub api_key_store: Option<Arc<dyn ApiKeyStore>>,
+    #[cfg(feature = "mcp")]
     pub mcp_oauth_store: Option<Arc<dyn OAuthTokenStore>>,
     /// Host-supplied MCP configuration. `None` disables MCP entirely: no
     /// manager is created and no server connections or background tasks start.
+    #[cfg(feature = "mcp")]
     pub mcp_config: Option<McpConfig>,
     /// Explicit user config directory; overrides `SessionPaths::config_dir`.
     pub config_dir: Option<PathBuf>,
@@ -99,12 +104,19 @@ pub struct SessionOptions {
     pub event_sink: Option<Arc<dyn SessionEventSink>>,
     /// Injected extension host factory.
     pub extension_host: Option<Arc<dyn ExtensionHostFactory>>,
+    /// Optional microkernel composite extension host.
+    #[cfg(feature = "extensions")]
+    pub composite_host: Option<Arc<loom_ext_host::CompositeExtensionHost>>,
     /// Explicit host-wide disable; wins over factory and preloaded hosts.
     pub extensions_disabled: bool,
     /// Host-provided feature names advertised as `feature:<name>` tokens.
     pub extension_features: Vec<String>,
+    /// Host-registered custom permission mode names accepted in addition to
+    /// `PermissionMode::BUILTIN_MODES`.
+    pub custom_permission_modes: Vec<String>,
     /// Optional static validator for package entry scripts; hosts that
     /// understand a script runtime inject it (for example the Lua validator).
+    #[cfg(feature = "packages")]
     pub package_validator: Option<Arc<dyn PackageValidator>>,
     /// Shared user-input slot; when supplied, `set_user_input_broker` writes
     /// this slot so host tools that captured it observe the broker.
@@ -136,6 +148,7 @@ impl SessionOptions {
         self
     }
 
+    #[cfg(feature = "mcp")]
     pub fn with_mcp_oauth_store(mut self, store: Arc<dyn OAuthTokenStore>) -> Self {
         self.mcp_oauth_store = Some(store);
         self
@@ -143,6 +156,7 @@ impl SessionOptions {
 
     /// Supply MCP config from explicit host-chosen paths. The project path is
     /// read only when `project_trusted` is true.
+    #[cfg(feature = "mcp")]
     pub fn with_mcp_config_paths(
         mut self,
         user_config_path: Option<PathBuf>,
@@ -158,12 +172,14 @@ impl SessionOptions {
     }
 
     /// Supply already-parsed MCP server settings without touching files.
+    #[cfg(feature = "mcp")]
     pub fn with_mcp_settings(mut self, settings: McpSettings) -> Self {
         self.mcp_config = Some(McpConfig::settings(settings));
         self
     }
 
     /// Supply a host-constructed MCP config.
+    #[cfg(feature = "mcp")]
     pub fn with_mcp_config(mut self, config: McpConfig) -> Self {
         self.mcp_config = Some(config);
         self
@@ -209,10 +225,30 @@ impl SessionOptions {
         self
     }
 
+    /// Attach a microkernel [`loom_ext_host::CompositeExtensionHost`] to this
+    /// session.
+    #[cfg(feature = "extensions")]
+    pub fn with_composite_host(mut self, host: Arc<loom_ext_host::CompositeExtensionHost>) -> Self {
+        self.composite_host = Some(host);
+        self.extensions_disabled = false;
+        self
+    }
+
+    /// Register host-specific custom permission mode names accepted alongside
+    /// `PermissionMode::BUILTIN_MODES`.
+    pub fn with_custom_permission_modes(mut self, modes: Vec<String>) -> Self {
+        self.custom_permission_modes = modes;
+        self
+    }
+
     /// Disables extensions for this session: no host is created or called and
     /// no extension tools/hooks/middleware load.
     pub fn without_extensions(mut self) -> Self {
         self.extension_host = None;
+        #[cfg(feature = "extensions")]
+        {
+            self.composite_host = None;
+        }
         self.extensions_disabled = true;
         self
     }
@@ -234,6 +270,7 @@ impl SessionOptions {
     }
 
     /// Inject the package entry validator used by package discovery.
+    #[cfg(feature = "packages")]
     pub fn with_package_validator(mut self, validator: Arc<dyn PackageValidator>) -> Self {
         self.package_validator = Some(validator);
         self
@@ -268,7 +305,9 @@ pub struct SessionServices {
     explicit_blob_store: bool,
     summarizer: Option<Arc<dyn Summarizer>>,
     api_key_store: Arc<dyn ApiKeyStore>,
+    #[cfg(feature = "mcp")]
     mcp_oauth_store: Option<Arc<dyn OAuthTokenStore>>,
+    #[cfg(feature = "mcp")]
     mcp_config: Option<McpConfig>,
     clock: Arc<dyn Clock>,
     header_hooks: Arc<Mutex<HookRegistry>>,
@@ -276,8 +315,12 @@ pub struct SessionServices {
     resource_loader: Arc<dyn ResourceLoader>,
     event_sink: Option<Arc<dyn SessionEventSink>>,
     extension_host_factory: Option<Arc<dyn ExtensionHostFactory>>,
+    #[cfg(feature = "extensions")]
+    composite_host: Option<Arc<loom_ext_host::CompositeExtensionHost>>,
     extensions_disabled: bool,
     extension_features: Vec<String>,
+    custom_permission_modes: Vec<String>,
+    #[cfg(feature = "packages")]
     package_validator: Option<Arc<dyn PackageValidator>>,
     user_input_slot: Option<UserInputSlot>,
 }
@@ -308,6 +351,12 @@ impl SessionServices {
         } else {
             options.extension_host
         };
+        #[cfg(feature = "extensions")]
+        let composite_host = if extensions_disabled {
+            None
+        } else {
+            options.composite_host
+        };
         Self {
             paths,
             config_dir,
@@ -317,7 +366,9 @@ impl SessionServices {
             explicit_blob_store,
             summarizer: options.summarizer,
             api_key_store,
+            #[cfg(feature = "mcp")]
             mcp_oauth_store: options.mcp_oauth_store,
+            #[cfg(feature = "mcp")]
             mcp_config: options.mcp_config,
             clock: options
                 .clock
@@ -329,8 +380,12 @@ impl SessionServices {
                 .unwrap_or_else(|| Arc::new(DefaultResourceLoader::new())),
             event_sink: options.event_sink,
             extension_host_factory,
+            #[cfg(feature = "extensions")]
+            composite_host,
             extensions_disabled,
             extension_features: options.extension_features,
+            custom_permission_modes: options.custom_permission_modes,
+            #[cfg(feature = "packages")]
             package_validator: options.package_validator,
             user_input_slot: options.user_input_slot,
         }
@@ -347,6 +402,17 @@ impl SessionServices {
         self.extension_host_factory.clone()
     }
 
+    /// Attached composite extension host, or `None` when absent or disabled.
+    #[cfg(feature = "extensions")]
+    pub fn composite_host(&self) -> Option<Arc<loom_ext_host::CompositeExtensionHost>> {
+        self.composite_host.clone()
+    }
+
+    /// Host-registered custom permission mode names.
+    pub fn custom_permission_modes(&self) -> &[String] {
+        &self.custom_permission_modes
+    }
+
     /// Whether the host explicitly disabled extensions for this session.
     pub fn extensions_disabled(&self) -> bool {
         self.extensions_disabled
@@ -358,6 +424,7 @@ impl SessionServices {
     }
 
     /// Resolved package entry validator, when the host injected one.
+    #[cfg(feature = "packages")]
     pub fn package_validator(&self) -> Option<Arc<dyn PackageValidator>> {
         self.package_validator.clone()
     }
@@ -408,17 +475,20 @@ impl SessionServices {
         self.api_key_store.clone()
     }
 
+    #[cfg(feature = "mcp")]
     pub fn mcp_oauth_store(&self) -> Option<Arc<dyn OAuthTokenStore>> {
         self.mcp_oauth_store.clone()
     }
 
     /// Host-supplied MCP configuration, when one was configured.
+    #[cfg(feature = "mcp")]
     pub fn mcp_config(&self) -> Option<&McpConfig> {
         self.mcp_config.as_ref()
     }
 
     /// Replace the resolved MCP configuration after a runtime session updates
     /// an explicit user config path.
+    #[cfg(feature = "mcp")]
     pub(crate) fn set_mcp_config(&mut self, config: Option<McpConfig>) {
         self.mcp_config = config;
     }

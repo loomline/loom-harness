@@ -16,6 +16,7 @@ pub mod backend;
 pub mod broker;
 pub mod error;
 pub mod extension_ui;
+pub mod facets;
 pub mod handlers;
 pub mod journal;
 pub mod runtime;
@@ -32,6 +33,10 @@ pub use extension_ui::{
     DEFAULT_EXTENSION_UI_TIMEOUT, ExtensionUiBroker, ExtensionUiHandle, ExtensionUiRequest,
     ProtocolExtensionUiBroker, REASON_EXTENSION_UI_UNSUPPORTED, filter_descriptors_for_client,
     filter_resources_for_client,
+};
+pub use facets::{
+    CommandFacet, ControlFacet, ExtensionFacet, REASON_METHOD_NOT_FOUND, UiFacet,
+    method_not_found_error,
 };
 pub use handlers::{MethodHandler, MethodOutcome};
 pub use server::{ServerConfig, SessionListDecorator, serve};

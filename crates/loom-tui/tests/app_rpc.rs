@@ -2,9 +2,10 @@ mod app_support;
 
 use app_support::*;
 use loom_app_client::{
-    ActiveTurn, AttachmentCommitResult, ClientError, CommandKind, CommandRunResult, ExtensionInfo,
-    ExtensionListResult, ExtensionReloadResult, InteractionResolveResult, InteractionResolveStatus,
-    ModelListResult, PromptContent, SessionDeleteResult, SessionEvent, SessionEventParams,
+    ActiveTurn, AttachmentCommitResult, ClientError, CommandKind, CommandListResult,
+    CommandOutputAction, CommandRunResult, ExtensionInfo, ExtensionListResult,
+    ExtensionReloadResult, InteractionResolveResult, InteractionResolveStatus, ModelListResult,
+    PromptContent, ServerCapabilities, SessionDeleteResult, SessionEvent, SessionEventParams,
     SessionForkResult, SessionListResult, SessionLoadResult, SessionPromptResult, SessionStatus,
     Snapshot, StreamingBehavior,
 };
@@ -551,7 +552,10 @@ fn command_run_success_pushes_notice_or_fallback() {
             output: "deployed ok".to_string(),
         }),
     });
-    assert_eq!(effects, vec![Effect::RefreshSnapshot]);
+    assert_eq!(
+        effects,
+        vec![Effect::RefreshSnapshot, Effect::RefreshCommands]
+    );
     assert!(render(&mut state).contains("deployed ok"));
 
     let mut state = new_state();
@@ -561,8 +565,22 @@ fn command_run_success_pushes_notice_or_fallback() {
             output: String::new(),
         }),
     });
-    assert_eq!(effects, vec![Effect::RefreshSnapshot]);
+    assert_eq!(
+        effects,
+        vec![Effect::RefreshSnapshot, Effect::RefreshCommands]
+    );
     assert!(render(&mut state).contains("command completed"));
+
+    // Without advertised command/list, only the snapshot refresh is emitted.
+    let mut no_cmd_list = new_state();
+    no_cmd_list.set_capabilities(ServerCapabilities::default());
+    let effects = no_cmd_list.apply_rpc(RpcOutcome::CommandRun {
+        name: "deploy".to_string(),
+        result: Ok(CommandRunResult {
+            output: "ok".to_string(),
+        }),
+    });
+    assert_eq!(effects, vec![Effect::RefreshSnapshot]);
 }
 
 #[test]
@@ -622,8 +640,95 @@ fn command_run_skill_and_template_submit_prompt_while_extension_shows_notice() {
             output: "deployed ok".to_string(),
         }),
     });
-    assert_eq!(effects, vec![Effect::RefreshSnapshot]);
+    assert_eq!(
+        effects,
+        vec![Effect::RefreshSnapshot, Effect::RefreshCommands]
+    );
     assert!(render(&mut state).contains("deployed ok"));
+}
+
+#[test]
+fn hidden_submit_to_model_command_submits_output_to_model() {
+    let mut state = new_state();
+    let mut hidden_prompt = command("secret", "Hidden prompt command", CommandKind::Extension);
+    hidden_prompt.output_action = CommandOutputAction::SubmitToModel;
+    hidden_prompt.hidden = true;
+    state.set_commands(vec![hidden_prompt]);
+
+    assert!(
+        !state.commands.iter().any(|cmd| cmd.name == "secret"),
+        "hidden command must stay out of visible commands"
+    );
+
+    let effects = state.apply_rpc(RpcOutcome::CommandRun {
+        name: "SECRET".to_string(),
+        result: Ok(CommandRunResult {
+            output: "Generated prompt body".to_string(),
+        }),
+    });
+    assert_eq!(
+        effects,
+        vec![Effect::Prompt {
+            content: vec![PromptContent::Text {
+                text: "Generated prompt body".to_string(),
+            }],
+            behavior: StreamingBehavior::FollowUp,
+        }]
+    );
+    assert!(!render(&mut state).contains("Generated prompt body"));
+}
+
+#[test]
+fn extensions_reloaded_emits_refresh_commands_and_updates_commands() {
+    let mut state = new_state();
+    let effects = state.apply_rpc(RpcOutcome::ExtensionsReloaded(Ok(ExtensionReloadResult {
+        reloaded: false,
+    })));
+    assert!(effects.is_empty());
+    assert!(render(&mut state).contains("extensions unchanged"));
+
+    let effects = state.apply_rpc(RpcOutcome::ExtensionsReloaded(Ok(ExtensionReloadResult {
+        reloaded: true,
+    })));
+    assert_eq!(effects, vec![Effect::RefreshCommands]);
+    assert!(render(&mut state).contains("extensions reloaded"));
+
+    // Stale command list for another session is ignored.
+    let effects = state.apply_rpc(RpcOutcome::Commands {
+        session_id: "other-session".to_string(),
+        result: Ok(CommandListResult {
+            commands: vec![command("stale", "Stale command", CommandKind::Extension)],
+        }),
+    });
+    assert!(effects.is_empty());
+    assert!(!state.commands.iter().any(|cmd| cmd.name == "stale"));
+
+    // Matching session updates merged commands and palette registry.
+    let effects = state.apply_rpc(RpcOutcome::Commands {
+        session_id: state.session_id.clone(),
+        result: Ok(CommandListResult {
+            commands: vec![command("fresh", "Fresh command", CommandKind::Extension)],
+        }),
+    });
+    assert!(effects.is_empty());
+    assert!(state.commands.iter().any(|cmd| cmd.name == "fresh"));
+    assert!(
+        state
+            .palette
+            .commands()
+            .iter()
+            .any(|cmd| cmd.name == "fresh")
+    );
+    assert!(!state.commands.iter().any(|cmd| cmd.name == "model"));
+
+    // Without advertised command/list, reload skips command refresh.
+    let mut no_cmd_list = new_state();
+    no_cmd_list.set_capabilities(ServerCapabilities::default());
+    let effects =
+        no_cmd_list.apply_rpc(RpcOutcome::ExtensionsReloaded(Ok(ExtensionReloadResult {
+            reloaded: true,
+        })));
+    assert!(effects.is_empty());
 }
 
 #[test]

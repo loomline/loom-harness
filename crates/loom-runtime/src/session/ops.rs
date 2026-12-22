@@ -117,12 +117,14 @@ impl RuntimeSession {
             self.refresh_extension_scope();
             return Err(error);
         }
-        self.extension_runtime.mark_local_user_pending(false);
+        if let Some(runtime) = self.active_extension_runtime() {
+            runtime.mark_local_user_pending(false);
+        }
         Ok(())
     }
 
     pub fn set_permission_mode(&mut self, mode: PermissionMode) -> Result<(), LoomError> {
-        if !PermissionMode::BUILTIN_MODES.contains(&mode.as_str()) {
+        if !self.is_valid_permission_mode(mode.as_str()) {
             return Err(LoomError::config(format!(
                 "unknown permission mode: {}",
                 mode.as_str()
@@ -189,12 +191,25 @@ impl RuntimeSession {
         self.reload_extensions_internal()
     }
 
-    /// Commands contributed by the extension provider.
+    /// Commands contributed by the extension provider and composite host.
     pub fn extension_commands(&self) -> Vec<CommandInfo> {
-        self.extension_provider
+        #[cfg_attr(not(feature = "extensions"), allow(unused_mut))]
+        let mut commands = self
+            .extension_provider
             .as_ref()
             .map(|provider| provider.commands())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        #[cfg(feature = "extensions")]
+        if let Some(composite) = &self.composite_host {
+            for command in composite.contributions().commands() {
+                let spec = command.spec();
+                commands.push(CommandInfo {
+                    name: spec.name,
+                    description: spec.description.unwrap_or_default(),
+                });
+            }
+        }
+        commands
     }
 
     /// Available commands: extension commands, then host command handlers,
@@ -214,6 +229,7 @@ impl RuntimeSession {
         for (name, handler) in &self.hook_config.command_handlers {
             push(name.clone(), handler.description().to_string());
         }
+        #[cfg(feature = "mcp")]
         if self.mcp.is_some() {
             push(
                 "mcp".to_string(),
@@ -247,18 +263,52 @@ impl RuntimeSession {
         errors
     }
 
-    /// Run an extension command, host command handler, built-in `/mcp`, skill
-    /// body, or prompt template. Unknown names return `ErrorKind::NotFound`.
+    /// Run an extension command, composite-host command, host command handler,
+    /// built-in `/mcp`, skill body, or prompt template. Drains queued extension
+    /// session controls before returning. Unknown names return
+    /// `ErrorKind::NotFound`.
     pub async fn run_command(&mut self, name: &str, args: &str) -> Result<String, LoomError> {
         self.reload_extensions();
+        let result = self.run_command_inner(name, args).await;
+        self.process_controls_keep_result(result).await
+    }
+
+    async fn run_command_inner(&mut self, name: &str, args: &str) -> Result<String, LoomError> {
         if let Some(provider) = &self.extension_provider
             && let Some(output) = provider.run_command(name, args).await?
         {
             return Ok(output);
         }
+        #[cfg(feature = "extensions")]
+        if let Some(composite) = self.composite_host.clone() {
+            let matching = composite
+                .contributions()
+                .commands()
+                .find(|command| command.spec().name == name)
+                .cloned();
+            if let Some(command) = matching {
+                let main = self.main_scope();
+                let mut scope = loom_ext::abi::AbiExecutionScope::root(&self.session_id)
+                    .with_workspace(self.workspace.clone());
+                for (key, value) in main.host {
+                    scope = scope.with_host_metadata(key, value);
+                }
+                let outcome = command
+                    .execute(
+                        args,
+                        loom_ext::abi::CommandContext {
+                            scope,
+                            cancel: CancellationToken::new(),
+                        },
+                    )
+                    .await?;
+                return Ok(outcome.output.unwrap_or_default());
+            }
+        }
         if let Some(handler) = self.hook_config.command_handlers.get(name) {
             return handler.handle(args).await;
         }
+        #[cfg(feature = "mcp")]
         if name == "mcp" && self.mcp.is_some() {
             return Ok(self.handle_mcp_command(args).await?.output);
         }
@@ -276,6 +326,7 @@ impl RuntimeSession {
 
     /// Handle `/mcp [list|add|remove|disable|enable|reload]` for this session
     /// and rebuild the agent when the tool set changes.
+    #[cfg(feature = "mcp")]
     pub async fn handle_mcp_command(
         &mut self,
         arg: &str,
@@ -362,7 +413,10 @@ impl RuntimeSession {
         if cancel.is_cancelled() {
             return Err(LoomError::cancel());
         }
-        if let Some(snapshot) = self.extension_runtime.snapshot() {
+        if let Some(snapshot) = self
+            .active_extension_runtime()
+            .and_then(|runtime| runtime.snapshot())
+        {
             loom_ext::check_session_mutation(
                 snapshot.as_ref(),
                 &loom_ext::SessionMutation::Tree {
@@ -371,10 +425,14 @@ impl RuntimeSession {
             )
             .await?;
         }
-        self.extension_runtime.cancel_all_jobs();
+        if let Some(runtime) = self.active_extension_runtime() {
+            runtime.cancel_all_jobs();
+        }
         if !summarize {
             let outcome = switch_leaf(self.store.as_ref(), &self.session_id, entry_id)?;
-            let _ = self.extension_runtime.recover_abandoned_jobs();
+            if let Some(runtime) = self.active_extension_runtime() {
+                let _ = runtime.recover_abandoned_jobs();
+            }
             return Ok(summary_text(outcome.summary_entry));
         }
         let summarizer = self.services.summarizer(
@@ -393,7 +451,9 @@ impl RuntimeSession {
             summarizer.as_ref(),
         )
         .await?;
-        let _ = self.extension_runtime.recover_abandoned_jobs();
+        if let Some(runtime) = self.active_extension_runtime() {
+            let _ = runtime.recover_abandoned_jobs();
+        }
         Ok(summary_text(outcome.summary_entry))
     }
 
@@ -410,7 +470,10 @@ impl RuntimeSession {
         if cancel.is_cancelled() {
             return Err(LoomError::cancel());
         }
-        if let Some(snapshot) = self.extension_runtime.snapshot() {
+        if let Some(snapshot) = self
+            .active_extension_runtime()
+            .and_then(|runtime| runtime.snapshot())
+        {
             loom_ext::check_session_mutation(
                 snapshot.as_ref(),
                 &loom_ext::SessionMutation::Fork {
@@ -419,7 +482,9 @@ impl RuntimeSession {
             )
             .await?;
         }
-        self.extension_runtime.cancel_all_jobs();
+        if let Some(runtime) = self.active_extension_runtime() {
+            runtime.cancel_all_jobs();
+        }
         let summarizer = self.services.summarizer(
             Arc::clone(&self.provider),
             &self.resolved,
@@ -436,7 +501,9 @@ impl RuntimeSession {
             summarizer.as_ref(),
         )
         .await?;
-        let _ = self.extension_runtime.recover_abandoned_jobs();
+        if let Some(runtime) = self.active_extension_runtime() {
+            let _ = runtime.recover_abandoned_jobs();
+        }
         Ok(summary_text(outcome.summary_entry))
     }
 

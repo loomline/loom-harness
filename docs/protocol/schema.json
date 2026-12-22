@@ -1309,6 +1309,23 @@
         },
         {
           "properties": {
+            "type": {
+              "const": "ui_resources"
+            },
+            "ui_resources": {
+              "items": {
+                "$ref": "#/definitions/UiResourceDeclaration"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "data": {},
             "type": {
               "const": "custom"

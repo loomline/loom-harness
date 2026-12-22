@@ -338,7 +338,8 @@ impl EventMapper {
             | SessionEvent::CompactionStart { .. }
             | SessionEvent::CompactionEnd { .. }
             | SessionEvent::ExtensionState { .. }
-            | SessionEvent::UiDescriptors { .. } => None,
+            | SessionEvent::UiDescriptors { .. }
+            | SessionEvent::UiResources { .. } => None,
             _ => None,
         }
     }

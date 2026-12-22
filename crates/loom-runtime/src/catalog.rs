@@ -562,6 +562,18 @@ pub fn resolve_definition_model(
     parent_provider: &str,
     reference: &str,
 ) -> Result<ResolvedModel, LoomError> {
+    resolve_definition_model_with_providers(config, catalog, parent_provider, reference, &[])
+}
+
+/// Like [`resolve_definition_model`], additionally accepting extra known
+/// provider names (for example extension-supplied providers).
+pub fn resolve_definition_model_with_providers(
+    config: &RuntimeConfig,
+    catalog: &ModelCatalog,
+    parent_provider: &str,
+    reference: &str,
+    extra_providers: &[&str],
+) -> Result<ResolvedModel, LoomError> {
     let reference = reference.trim();
     if reference.is_empty() {
         return Err(LoomError::config("model reference must not be empty"));
@@ -577,6 +589,7 @@ pub fn resolve_definition_model(
             }
             if !matches!(provider, "anthropic" | "openai" | "openai-responses")
                 && !config.providers.contains_key(provider)
+                && !extra_providers.contains(&provider)
             {
                 return Err(LoomError::config(format!(
                     "unknown provider `{provider}` in model reference `{reference}`"

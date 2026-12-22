@@ -33,8 +33,8 @@ impl ExtensionCacheSink {
     }
 
     fn extension_dir(&self, extension: &str) -> Result<PathBuf, LoomError> {
-        validate_extension_id(extension)?;
-        Ok(self.root.join(extension))
+        let segment = encode_extension_segment(extension)?;
+        Ok(self.root.join(segment))
     }
 
     fn entry_path(&self, extension: &str, key: &str) -> Result<PathBuf, LoomError> {
@@ -129,23 +129,31 @@ impl CacheSink for ExtensionCacheSink {
     }
 }
 
-fn validate_extension_id(extension: &str) -> Result<(), LoomError> {
+fn encode_extension_segment(extension: &str) -> Result<String, LoomError> {
     if extension.is_empty() {
         return Err(LoomError::new(
             ErrorKind::InvalidRequest,
             "extension id must not be empty",
         ));
     }
-    if !extension
-        .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
-    {
+    if extension.contains('\0') {
         return Err(LoomError::new(
             ErrorKind::InvalidRequest,
-            format!("extension id `{extension}` contains invalid cache path characters"),
+            "extension id must not contain NUL",
         ));
     }
-    Ok(())
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(extension.len());
+    for byte in extension.bytes() {
+        if byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' {
+            encoded.push(byte as char);
+        } else {
+            encoded.push('%');
+            encoded.push(HEX[(byte >> 4) as usize] as char);
+            encoded.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    Ok(encoded)
 }
 
 fn validate_cache_key(key: &str) -> Result<(), LoomError> {
@@ -221,14 +229,42 @@ mod tests {
     }
 
     #[test]
+    fn disambiguated_and_special_extension_ids_round_trip_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("cache");
+        let cache = sink(&root);
+
+        for (id, value) in [
+            ("ext@/tmp/a:1", json!({"n": 1})),
+            ("../evil", json!({"n": 2})),
+            ("ext/sub", json!({"n": 3})),
+        ] {
+            cache.cache_set(id, "k", &value).unwrap();
+            assert_eq!(cache.cache_get(id, "k").unwrap(), Some(value.clone()));
+            assert_eq!(cache.cache_list(id).unwrap(), vec!["k"]);
+            let entry_dir = cache.extension_dir(id).unwrap();
+            assert_eq!(
+                entry_dir.parent(),
+                Some(root.as_path()),
+                "encoded segment must stay directly under cache root for {id}"
+            );
+        }
+        assert!(cache.cache_delete("ext@/tmp/a:1", "k").unwrap());
+        assert_eq!(cache.cache_get("ext@/tmp/a:1", "k").unwrap(), None);
+        assert_eq!(
+            cache.cache_get("ext/sub", "k").unwrap(),
+            Some(json!({"n": 3}))
+        );
+    }
+
+    #[test]
     fn invalid_ids_and_keys_are_rejected_without_writes() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("cache");
         let cache = sink(&root);
         for (extension, key) in [
             ("", "key"),
-            ("../evil", "key"),
-            ("ext/sub", "key"),
+            ("bad\0ext", "key"),
             ("ext", ""),
             ("ext", "../x"),
             ("ext", "a/b"),

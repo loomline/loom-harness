@@ -27,14 +27,20 @@
 
 pub mod builder;
 pub mod session;
+#[cfg(feature = "app-server")]
 pub mod ui_bridge;
 
+#[cfg(feature = "app-server")]
+pub use builder::ServerConfigHook;
 pub use builder::{Embedding, EmbeddingBuilder, ExtensionHostOption};
 pub use session::EmbeddedSession;
+#[cfg(feature = "app-server")]
 pub use ui_bridge::{ExtUiBrokerAdapter, ext_document_to_wire};
 
+#[cfg(feature = "app-server")]
 pub use loom_app_server::{
-    BackendFactory, BackendRequest, ExtensionUiBroker as HostExtensionUiBroker, ServerConfig,
+    BackendCapabilities, BackendFactory, BackendRequest,
+    ExtensionUiBroker as HostExtensionUiBroker, ServerConfig, WakeInput,
 };
 pub use loom_artifacts::BlobStore;
 pub use loom_core::{
@@ -43,6 +49,9 @@ pub use loom_core::{
 pub use loom_ext::{
     ExtensionHostFactory, ExtensionHostRequest, ExtensionRuntimeHost, ExtensionUiBroker,
 };
+#[cfg(feature = "extensions")]
+pub use loom_ext_host::CompositeExtensionHost;
+#[cfg(feature = "mcp")]
 pub use loom_mcp::OAuthTokenStore;
 pub use loom_protocol::{ModelSummary, WorkspaceInfo};
 pub use loom_providers::{
@@ -51,11 +60,16 @@ pub use loom_providers::{
 pub use loom_resources::{
     DefaultResourceLoader, ResourceLoader, ResourceSet, ResourceSource, Skill, Theme,
 };
+#[cfg(feature = "packages")]
+pub use loom_runtime::PackageValidator;
 pub use loom_runtime::SessionEventSink;
 pub use loom_runtime::{
-    Clock, CommandHandler, PackageValidator, RuntimeConfig, RuntimeHooks, RuntimeSession,
-    RuntimeSessionBackend, SessionEventSink as EventSink, SessionOptions, SessionPaths,
-    SessionPlanState, SessionServices, SimplePlanState, SystemClock, app_server_factory,
-    build_catalog_with_base, model_list_summaries, options_api_key_store,
+    Clock, CommandHandler, RuntimeConfig, RuntimeHooks, RuntimeSession,
+    SessionEventSink as EventSink, SessionOptions, SessionPaths, SessionPlanState, SessionServices,
+    SimplePlanState, SystemClock, build_catalog_with_base, options_api_key_store,
 };
+#[cfg(feature = "mcp")]
+pub use loom_runtime::{McpConfig, McpSettings};
+#[cfg(feature = "app-server")]
+pub use loom_runtime::{RuntimeSessionBackend, app_server_factory, model_list_summaries};
 pub use loom_session::{SessionStore, Summarizer};

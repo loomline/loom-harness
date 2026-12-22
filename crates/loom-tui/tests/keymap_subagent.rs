@@ -21,7 +21,7 @@ fn default_keymap_binds_alt_o_and_keeps_ctrl_o_for_toggle_tools() {
     ] {
         assert_eq!(
             keymap.resolve(contexts, alt_o),
-            Some(Action::ToggleSubagentPanel)
+            Some(Action::ToggleChildPanel)
         );
     }
     assert_eq!(
@@ -32,16 +32,16 @@ fn default_keymap_binds_alt_o_and_keeps_ctrl_o_for_toggle_tools() {
         Some(Action::ToggleTools)
     );
     assert_eq!(
-        Action::from_id("toggle_subagent_panel"),
-        Some(Action::ToggleSubagentPanel)
+        Action::from_id("toggle_child_panel"),
+        Some(Action::ToggleChildPanel)
     );
-    assert!(Action::ALL.contains(&Action::ToggleSubagentPanel));
+    assert!(Action::ALL.contains(&Action::ToggleChildPanel));
 }
 
 #[test]
-fn toggle_subagent_panel_is_remappable_through_keymap_settings() {
+fn toggle_child_panel_is_remappable_through_keymap_settings() {
     let raw = serde_json::json!({
-        "global": {"toggle_subagent_panel": "f6"}
+        "global": {"toggle_child_panel": "f6"}
     });
     let parsed = settings(raw.clone());
     assert_eq!(
@@ -58,7 +58,7 @@ fn toggle_subagent_panel_is_remappable_through_keymap_settings() {
     for contexts in lists {
         assert_eq!(
             resolved.resolve(contexts, stroke(KeyCode::F(6), KeyModifiers::NONE)),
-            Some(Action::ToggleSubagentPanel)
+            Some(Action::ToggleChildPanel)
         );
         assert_eq!(
             resolved.resolve(contexts, stroke(KeyCode::Char('o'), KeyModifiers::ALT)),
@@ -75,16 +75,16 @@ fn toggle_subagent_panel_is_remappable_through_keymap_settings() {
 }
 
 #[test]
-fn keymap_report_lists_the_toggle_subagent_panel_binding() {
+fn keymap_report_lists_the_toggle_child_panel_binding() {
     let report = keymap_report(&default_keymap());
     assert!(
         report
             .lines()
-            .any(|line| line.contains("toggle_subagent_panel:") && line.contains("Alt+O")),
+            .any(|line| line.contains("toggle_child_panel:") && line.contains("Alt+O")),
         "{report}"
     );
     let resolved = settings(serde_json::json!({
-        "global": {"toggle_subagent_panel": []}
+        "global": {"toggle_child_panel": []}
     }))
     .resolve()
     .expect("unbind resolves");
@@ -92,7 +92,7 @@ fn keymap_report_lists_the_toggle_subagent_panel_binding() {
     assert!(
         report
             .lines()
-            .any(|line| line.contains("toggle_subagent_panel: (disabled)")),
+            .any(|line| line.contains("toggle_child_panel: (disabled)")),
         "{report}"
     );
 }

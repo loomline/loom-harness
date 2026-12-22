@@ -16,7 +16,7 @@ use loom_ext::{CapabilityGrant, ExtensionManifest, HostCapabilities, parse_manif
 use loom_layout::WorkspaceLayout;
 use loom_packages::{
     Lockfile, PackageConfig, PackageManager, PackageValidator, RegistrySource,
-    inspect_package_with_validator,
+    inspect_package_with_validator, verify_and_intersect_capabilities,
 };
 use loom_resources::{
     ResourceFilterSet, ResourceScope, ResourceSet, ResourceSource,
@@ -178,7 +178,7 @@ fn scan_scope_packages(
     root: &Path,
     source: ResourceSource,
     lock_path: &Path,
-) -> (Vec<InstalledPackage>, Vec<PackageDiagnostic>) {
+) -> (Vec<InstalledPackage>, Vec<PackageDiagnostic>, Lockfile) {
     let mut packages = Vec::new();
     let mut diagnostics = Vec::new();
     let lockfile = match Lockfile::load(lock_path) {
@@ -189,7 +189,7 @@ fn scan_scope_packages(
                 path: lock_path.to_path_buf(),
                 message: format!("failed to load package lockfile: {error}"),
             });
-            return (packages, diagnostics);
+            return (packages, diagnostics, Lockfile::new());
         }
     };
     let mut allowed_dirs = std::collections::BTreeSet::new();
@@ -228,6 +228,16 @@ fn scan_scope_packages(
             });
             continue;
         }
+        if entry.linked
+            && let Err(error) = verify_and_intersect_capabilities(entry, &manifest)
+        {
+            diagnostics.push(PackageDiagnostic {
+                package: Some(entry.name.clone()),
+                path: dir,
+                message: error.to_string(),
+            });
+            continue;
+        }
         packages.push(InstalledPackage {
             dir,
             manifest,
@@ -256,10 +266,10 @@ fn scan_scope_packages(
             path: root.to_path_buf(),
             message: "package directory must be a plain directory".to_string(),
         });
-        return (packages, diagnostics);
+        return (packages, diagnostics, lockfile);
     }
     if root_meta.is_none() {
-        return (packages, diagnostics);
+        return (packages, diagnostics, lockfile);
     }
     for package_dir in sorted_children(root) {
         let meta = match fs::symlink_metadata(&package_dir) {
@@ -334,15 +344,17 @@ fn scan_scope_packages(
             }
         }
     }
-    (packages, diagnostics)
+    (packages, diagnostics, lockfile)
 }
 
 fn scan_installed_packages(
     layout: &WorkspaceLayout,
     project_trusted: bool,
 ) -> (Vec<InstalledPackage>, Vec<PackageDiagnostic>) {
-    let mut packages = Vec::new();
+    let mut by_name: std::collections::BTreeMap<String, Vec<InstalledPackage>> =
+        std::collections::BTreeMap::new();
     let mut diagnostics = Vec::new();
+    let mut merged_lock = Lockfile::new();
     let mut roots = Vec::new();
     if let (Some(root), Some(lockfile)) =
         (layout.user_packages_dir(), layout.user_packages_lockfile())
@@ -357,9 +369,69 @@ fn scan_installed_packages(
         ));
     }
     for (root, source, lock_path) in roots {
-        let (scope_packages, scope_diagnostics) = scan_scope_packages(&root, source, &lock_path);
-        packages.extend(scope_packages);
+        let (scope_packages, scope_diagnostics, lockfile) =
+            scan_scope_packages(&root, source, &lock_path);
+        for entry in lockfile.packages() {
+            merged_lock.upsert(entry.clone());
+        }
+        for package in scope_packages {
+            by_name
+                .entry(package.manifest.name.clone())
+                .or_default()
+                .push(package);
+        }
         diagnostics.extend(scope_diagnostics);
+    }
+    let ordered_names = match merged_lock.resolve_dependency_order() {
+        Ok(names) => names,
+        Err(error) => {
+            diagnostics.push(PackageDiagnostic {
+                package: None,
+                path: layout.packages_lockfile(),
+                message: format!("failed to resolve package dependency order: {error}"),
+            });
+            return (Vec::new(), diagnostics);
+        }
+    };
+    let mut packages = Vec::new();
+    for name in &ordered_names {
+        if let Some(entries) = by_name.remove(name) {
+            packages.extend(entries);
+        }
+    }
+    // Preserve any verified entries not present in the merged lock (defensive).
+    for entries in by_name.into_values() {
+        packages.extend(entries);
+    }
+    let scope_of: std::collections::HashMap<String, ResourceSource> = packages
+        .iter()
+        .map(|package| (package.manifest.name.clone(), package.source))
+        .collect();
+    let has_user_dep_on_project = merged_lock.packages().iter().any(|entry| {
+        scope_of.get(&entry.name) == Some(&ResourceSource::User)
+            && entry
+                .dependencies
+                .iter()
+                .any(|dep| scope_of.get(dep) == Some(&ResourceSource::Project))
+    });
+    if !has_user_dep_on_project {
+        let topo_rank: std::collections::HashMap<&str, usize> = ordered_names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| (name.as_str(), index))
+            .collect();
+        packages.sort_by_key(|package| {
+            let scope_rank = match package.source {
+                ResourceSource::Extension => 0usize,
+                ResourceSource::User => 1usize,
+                ResourceSource::Project => 2usize,
+            };
+            let dep_rank = topo_rank
+                .get(package.manifest.name.as_str())
+                .copied()
+                .unwrap_or(usize::MAX);
+            (scope_rank, dep_rank)
+        });
     }
     (packages, diagnostics)
 }
