@@ -52,19 +52,17 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
   loom-testing/        ScriptedProvider, MemorySessionStore, MemoryBlobStore, MockUiBroker fixtures + conformance tests
   loom-ui-contract/    Pure zero-I/O UI contracts shared across extensions, wire protocol, and frontends
                        (descriptors, documents, resources, state status, validation)
-  loom-ext/            Extension manifest/jobs/bus/cache/lifecycle/nested-tool/UI-descriptor contracts, pure
-                       zero-I/O microkernel ABI (abi/: origin, manifest, scope, service, contribution, adapter,
-                       policy), generic ExtensionValue registrations, generation registry, host/api, host_runtime
-                       trait/factory, generic extension_session runtime, extension UI contracts/broker
+  loom-ext/            Pure zero-I/O microkernel extension ABI (abi/: origin, manifest, capability, scope, service,
+                       contribution, adapter, policy, runtime_types); re-exported from crate root
   loom-ext-host/       Optional microkernel extension host: CompositeExtensionHost (3-phase atomic reload),
                        ScopedServiceRouter, StaticRustAdapter, and lazy zero-OS-thread host services
                        (admission, bus, cache, jobs, UI)
   loom-packages/       Package sources, PackageManager, content-addressed lockfile (digests/dependencies/rollback/local links/provenance),
                        lockfile-driven PackageExtensionSource (loom_ext_host::ExtensionSource), static inspect,
                        optional PackageValidator delegation, consent
-  loom-script/         Lua extension layer on loom-ext: per-generation actor VM with reentrant nested-tool bridge,
-                       isolated per-extension VM runtime (isolated/: LuaRuntimeAdapter), hooks/middleware/tools/
-                       ecosystem APIs, context UI bridge (ui.rs), behind `scripting`
+  loom-script/         Lua extension adapter on loom-ext: per-extension isolated OS thread + mlua VM
+                       (isolated/: LuaRuntimeAdapter), built-in loom.json, hooks/middleware/tools/ecosystem
+                       APIs, behind `scripting`
   loom-ext-rpc/        Optional out-of-process JSON-RPC 2.0 extension host and bidirectional RpcRuntimeAdapter
                        (adapter/; language/fault isolation, not a sandbox; bounded abandoned ids/command
                        cancellation, capability/version negotiation)
@@ -169,30 +167,29 @@ frontends.
 - The loop hard-codes no storage, filesystem, or UI: it runs on an injected
   streaming `ModelProvider`, the tool list/toolkit, hooks, middleware,
   permission policy/broker, and steering.
-- `loom-runtime` exposes generic host building blocks and `RuntimeSession`
+  `loom-runtime` exposes generic host building blocks and `RuntimeSession`
   without depending on `loom-coding-agent` or `loom-script`: hosts inject
   tools/groups/policy, prompt parts or an assembler, hooks/middleware,
   permission overlay/broker, plan state, compaction handler, command handlers,
-  extension access through `SessionExtensionProvider`, and extension hosts
-  through `SessionOptions.extension_host` (`ExtensionHostFactory`) or preloaded
-  via `RuntimeHooks::with_extension_host`. The runtime loads the injected host
-  (host-wide/per-session disable wins over injected and preloaded hosts; raw
-  per-extension config including `enabled` reaches the host intact; preloaded
-  hosts receive package discovery, resource merge/reload, session switch
-  notification, and ephemeral reset), builds the generic request (layout, scope,
-  session id, configs, package dirs, trust, model catalog, entry/UI-descriptor/
-  input/model-job/nested-tool/session-control sinks, runtime-provided bus/cache
-  sinks, and the `SessionExtensionUiBroker` slot adapter), merges
-  package/extension resources, enforces mutation checks on fork/tree/switch, and
-  drains queued extension control requests after extension/generation
-  revalidation. It also owns turn/steer/abort/wake/control/settled dispatch,
-  MCP session lifecycle (with host-parameterized explicit config paths),
-  `tool_search`, layered TOML loading (`load_config_file`/`load_config_layers`/
-  `load_layered_toml`), and host seams for background input, model/config
-  validation, extension load policy/preview, rebuild, session switch, shutdown,
-  model/thinking selection, `base_tools_provider`, `provider_policy`,
-  `summarizer_budget`, user-input slot, child-event sink/serializer, and
-  approval recorder. `RuntimeConfig` carries no subagent or git-worktree schema.
+  and extensions through `ExtensionHostSpec` (or a prebuilt
+  `CompositeExtensionHost` / `RuntimeExtensionController`). The runtime loads
+  the configured adapters and discovery sources (host-wide/per-session disable
+  wins over injected and preloaded hosts; raw per-extension config including
+  `enabled` reaches the host intact), wires `loom-ext-host` standard services
+  through `extensions::abi_services` (`RuntimeSessionLogService`,
+  `RuntimeSessionControlService`, `RuntimeInputAdmitter`, `RuntimeJobExecutor`,
+  `RuntimeNestedToolService`, `RuntimeUiBrokerBridge`, `LazyBusService`, and
+  `FsCacheService`/`MemoryCacheService`), merges package/extension resources,
+  enforces mutation checks on fork/tree/switch, and drains queued extension
+  control requests after extension/generation revalidation. It also owns
+  turn/steer/abort/wake/control/settled dispatch, MCP session lifecycle (with
+  host-parameterized explicit config paths), `tool_search`, layered TOML loading
+  (`load_config_file`/`load_config_layers`/`load_layered_toml`), and host seams
+  for background input, model/config validation, extension load policy/preview,
+  rebuild, session switch, shutdown, model/thinking selection,
+  `base_tools_provider`, `provider_policy`, `summarizer_budget`, user-input slot,
+  child-event sink/serializer, and approval recorder. `RuntimeConfig` carries no
+  subagent or git-worktree schema.
   `loom_runtime::RuntimeSessionBackend` implements
   `loom_app_server::SessionBackend` over `RuntimeSession`;
   `app_server_factory` creates or resumes sessions from explicit paths,
@@ -555,34 +552,32 @@ frontends.
   `extensions`, `packages`, `mcp`, and `app-server` as Cargo features (plus
   `scripting` on `loom-embed`) so embedders can compile minimal
   `--no-default-features` builds.
-- Extension hosts are pluggable through `loom-ext::host_runtime`:
-  `ExtensionHostFactory::create` builds an `ExtensionRuntimeHost` for a
-  session request (workspace layout, scope, capabilities, configs, package
-  dirs, and sinks), and `preview` validates without sink side effects. The
-  host owns discovery, lifecycle, reload, scoped views, commands, and
-  metadata; `loom-ext::extension_session` owns the generic session wiring
-  shared by every host. `loom-script` implements the trait with
-  `LoomScriptHostFactory`; `loom-ext` never depends on `loom-script`,
-  `loom-app-server`, or `loom-coding-agent`. `loom-runtime` owns session host
-  loading: `SessionOptions.extension_host` injects a factory, `without_extensions`/
-  `SessionOptions::extensions_disabled` or `RuntimeConfig.extensions_enabled =
-  Some(false)` disables extensions outright (the disable switch wins over
-  injected and preloaded hosts and no host/provider is constructed or called),
-  and raw per-extension config including `enabled` reaches the host intact.
-  Preloaded hosts supplied through `RuntimeHooks::with_extension_host` are
-  first-class: they receive package discovery, resource merge/reload, session
-  switch notification, and ephemeral reset, and a session cannot split across
-  a preloaded host and a factory provider. Coding-agent sessions choose the host
-  through `CodingSession`/`SessionOptions` (`ExtensionHostOption::{Default,
-  Disabled, Custom}`) and inject it into the runtime: `Default` uses the Lua
-  host and bundled `loom-goal` package when `scripting` is enabled and
-  otherwise disables extensions, `Disabled`/`without_extensions` loads no
-  extensions, tools, hooks, middleware, or bundled goal package while turns
-  still run, and `Custom` injects a secondary host factory with explicit
-  package directories only (no bundled goal). `loom-embed` exposes the same
-  `ExtensionHostOption` facade choice and forwards the selected factory
-  through `SessionOptions.extension_host` (`Default` uses
-  `LoomScriptHostFactory` only under `scripting`; it does not depend on
+- Extension hosts are composed through `loom-ext::abi::RuntimeAdapter`,
+  `loom-ext-host::CompositeExtensionHost`, and `loom-runtime::ExtensionHostSpec`:
+  `CompositeExtensionHost` coordinates one or more async runtime adapters
+  (`StaticRustAdapter`, `loom_script::LuaRuntimeAdapter`,
+  `loom_ext_rpc::RpcRuntimeAdapter`, or custom host adapters) under one
+  generation clock with 3-phase atomic reload (preview preserving candidate
+  `load_errors` -> shutdown/drain/cancel outgoing generation -> commit new
+  generation and router state before `session_start`). All service calls route
+  through `loom_ext_host::ScopedServiceRouter`, enforcing generation staleness,
+  capability grants, `ScopePolicy`, provenance stamping, and `ui://` ownership
+  once. `loom-ext` is pure zero-I/O and never depends on `loom-script`,
+  `loom-app-server`, `loom-packages`, or `loom-coding-agent`. `loom-runtime`
+  owns `RuntimeExtensionController` and session host loading:
+  `without_extensions`, `SessionOptions::extensions_disabled`, or
+  `RuntimeConfig.extensions_enabled = Some(false)` disables extensions outright
+  (winning over injected and preloaded hosts so no host/adapter is constructed
+  or called), and raw per-extension config including `enabled` reaches the host
+  intact. Coding-agent `default_extension_host_spec()` registers
+  `coding_builtin_adapter()` (`StaticRustAdapter` with explicit
+  `ExtensionOrigin::Builtin` metadata), `LuaRuntimeAdapter`, and
+  `CodingLuaExtensionSource` with `job_log_namespace = "loom:jobs"` when
+  `scripting` is enabled; `Disabled`/`without_extensions` loads no extensions,
+  tools, hooks, middleware, or bundled goal while turns still run. `loom-embed`
+  exposes `ExtensionHostOption::{Default, Disabled, Custom(Box<ExtensionHostSpec>)}`
+  plus `with_composite_host` and `with_extension_host_spec` (`Default` uses
+  `LuaRuntimeAdapter` only under `scripting`; it never depends on
   `loom-coding-agent` and installs no bundled goal).
 - `loom-runtime::extensions` orchestrates the generic host side of that
   boundary without embedding a script host or application defaults.
@@ -594,38 +589,33 @@ frontends.
   manifests statically with an optional injected `PackageValidator`, accepts
   packages against host capabilities including skills contributed by earlier
   accepted packages, and returns ordered package dirs, merged bundled
-  resources, package subagent definitions, and diagnostics. `SessionExtensions`
-  wraps an optional `ExtensionHostFactory` and its `ExtensionRuntimeHost`
-  (and preloaded hosts through `from_host`): it forwards the request, exposes
-  scoped tools/hooks/middleware/providers/commands/skills/templates/extension
-  values and adapted subagent definitions, dispatches extension events with
-  `ExecutionScope`, tracks lifecycle and runtime errors for host display, and
-  reloads when package dirs or host state change (a failing preview or rebuild
-  leaves the published host and descriptors intact); with no factory it yields
-  empty views while resource merging still applies base, package, registered,
-  discovery-hook, filter, and optional host policy stages. Runtime-owned
-  `ExtensionBusSink`/`ExtensionCacheSink` provide the ordered bus worker and
-  `<state_dir>/cache/extensions` cache; hosts own overlay policy when combining
-  these views with their own tools.
+  resources, package subagent definitions, and diagnostics.
+  `RuntimeExtensionController` bundles the `CompositeExtensionHost` with
+  wired ABI services (`DefaultInputAdmissionService` / `RuntimeInputAdmitter`,
+  `ScopedJobService` / `RuntimeJobExecutor`, `ScopedUiService`,
+  `RuntimeSessionLogService`, `RuntimeSessionControlService`,
+  `RuntimeNestedToolService`, `LazyBusService`, and `FsCacheService` /
+  `MemoryCacheService`); when extensions are disabled or omitted, no controller
+  or background service is constructed while resource merging still applies
+  base, package, registered, discovery-hook, filter, and optional host policy
+  stages.
 - Lua scripts run in `loom-script` (`mlua`) behind the `scripting` cargo
-  feature: each generation owns one actor OS thread with a `!Send` Lua state
-  and local task set, communicating over JSON actor messages; scripts are
-  trusted code with host privileges (capability tokens are not a sandbox).
-  WASM runtimes are deferred. Extension directories are derived by
+  feature: `LuaRuntimeAdapter` runs each extension in its own isolated OS thread
+  and `!Send` `mlua::Lua` VM with zero shared mutable globals across extensions;
+  scripts remain trusted code with host privileges (capability tokens are not a
+  sandbox). WASM runtimes are deferred. Extension directories are derived by
   `extension_dirs(layout, workspace_trusted)`: `<config_dir>/extensions`, then
   `<workspace>/<state_dir>/extensions` (coding-agent: `.loom`) only when
   `trust_project` (sorted; symlinks rejected), plus installed package
-  directories. `ExtensionHost` takes an explicit `WorkspaceLayout`
-  (`load_with_layout`) and never synthesizes a default state directory name;
-  `ExtensionOptions` can replace script roots with `script_dirs`. Loose
-  top-level `*.lua` files are user-trusted synthesized
-  extensions. Reload fingerprints
-  regular files, drains outgoing bus events, runs `session_shutdown(reload)` while
-  the old generation is current, builds and validates the new generation under
-  the state lock (load-time registrations and `append_entry` succeed on the
-  active generation), swaps `current()` before releasing the lock, then runs
-  `session_start(reload)` on the new snapshot without holding it. Preview uses
-  the same load path with inert sinks, never publishes, and dispatches no
+  directories. `discover_lua_specs` takes an explicit `WorkspaceLayout` and
+  never synthesizes a default state directory name. Loose top-level `*.lua`
+  files are user-trusted synthesized extensions. Reload is orchestrated by
+  `CompositeExtensionHost`: it drains outgoing bus events, runs
+  `session_shutdown(reload)` while the old generation is current, cancels
+  outgoing jobs, swaps the published generation and `ScopedServiceRouter`
+  state, and then dispatches `session_start(reload)` against the committed
+  generation. Preview uses
+  the same load path with `PreviewRouter`, never publishes, and dispatches no
   lifecycle events; manifest `runtime` must be absent or `"lua"` before any
   entry executes, and nested/reentrant callbacks share the outer callback
   deadline. Lua-to-JSON conversion keeps integral floats below
@@ -963,39 +953,34 @@ frontends.
   per session, validated and capability-filtered, and cleared on session close,
   delete, unsubscribe, extension reload, and connection shutdown; there is no
   cross-session leakage, message channel, or resource rendering path.
-- Extension-facing custom UI lives in `loom-ext`: `UI_REQUEST = "ui:request"`
-  is part of `STANDARD_CAPABILITIES` (loose scripts receive it automatically,
-  package manifests must declare it, and package consent treats it like other
-  tokens); `loom-ext::ui` mirrors the protocol `UiDocument`/`UiNode`/
-  `UiListItem`/`ExtensionUiAction`/`ExtensionUiResponse` JSON shapes without
-  depending on `loom-protocol`; and `ExtensionUiBroker` (`show`/`update`/
-  `close`/`wait`) with `ExtensionUiRequest { extension, generation, document }`
-  and `ExtensionUiHandle { request_id, extension, generation }` is the host
-  seam. `ExtensionContext` carries an optional broker (`with_ui_broker`) and
-  exposes `show_ui`/`update_ui`/`close_ui`/`wait_ui`/`request_ui`, validating
-  `ui:request`, current generation, broker presence, and handle ownership
-  before broker calls (missing capability -> `Permission`, missing broker ->
-  `Config`, stale generation -> `InvalidRequest` with
-  `stale extension generation`, foreign handle -> `InvalidRequest`);
-  `ExtensionHost` attaches the broker to every extension context. `loom-script`
+- Extension-facing custom UI contracts live in `loom-ui-contract` and
+  `loom-ext::abi`: `UI_REQUEST = "ui:request"` is part of
+  `STANDARD_CAPABILITIES` (loose scripts receive it automatically, package
+  manifests must declare it, and package consent treats it like other tokens);
+  `loom-ui-contract` owns the single shared `UiDocument`/`UiNode`/
+  `UiListItem`/`ExtensionUiAction`/`ExtensionUiResponse` schema used across
+  `loom-ext`, `loom-protocol`, `loom-app-server`, `loom-app-client`, and
+  `loom-tui`; and `loom_ext::abi::UiBrokerBackend` (`show`/`update`/`close`/
+  `wait`/`declare_resource`/`withdraw_resource`) with `ExtensionUiRequest` and
+  `ExtensionUiHandle` is the host seam wired into `ScopedUiService` behind
+  `ScopedServiceRouter`. `ScopedServiceRouter` and `ScopedUiService` validate
+  `ui:request`, current generation, broker presence, URI extension ownership,
+  and handle ownership before broker calls (missing capability -> `Permission`,
+  missing broker -> `Config`, stale generation -> `InvalidRequest` with
+  `stale extension generation`, foreign handle -> `InvalidRequest`). `loom-script`
   exposes `ctx.show_ui(document)`, `ctx.update_ui(handle, document)`,
   `ctx.close_ui(handle, reason?)`, `ctx.wait_ui(handle)`, and blocking
   `ctx.request_ui(document)` on tool, command, hook, event, and middleware
   context tables; hooks/events receive the context table as a second Lua
   argument. Documents are `UiDocument` JSON-shaped Lua tables (empty Lua tables
   normalize to empty arrays in list fields), and handles/responses round-trip as
-  tables. Because Lua callbacks run synchronously on the actor's current-thread
-  Tokio runtime, each broker call runs on a scoped helper OS thread with its
-  own current-thread runtime and is joined: the actor blocks for the broker call
-  (broker wait timeouts bound it, and the Lua callback instruction timeout hook
-  cannot preempt a blocked Rust call). `ExtensionOptions::with_ui_broker`
-  propagates the broker and reloads preserve it. `loom-runtime` stores the UI
+  tables. `loom-runtime` stores the UI
   broker in a session slot installed through
-  `SessionBackend::set_extension_ui_broker`; an always-attached adapter
-  implements `loom_ext::ExtensionUiBroker`, reads the slot at call time,
-  converts types via serde JSON, binds session/extension/generation/request ids,
-  and fails immediately with a structured `Config` error when no broker is
-  installed. The app-server can therefore install its
+  `UiFacet::set_extension_ui_broker` (exposed on `SessionBackend`);
+  `RuntimeUiBrokerBridge` implements `loom_ext::abi::UiBrokerBackend`, reads the
+  slot at call time, converts types via `loom-ui-contract`, binds
+  session/extension/generation/request ids, and fails immediately with a
+  structured `Config` error when no broker is installed. The app-server can therefore install its
   `ProtocolExtensionUiBroker` after session creation, headless/direct sessions
   fail closed without hanging, and reloads keep the adapter attached while
   stale generations fail before any broker call. No protocol methods are added.

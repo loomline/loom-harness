@@ -248,7 +248,7 @@ follow the structures documented in the stub.
 
 ## Extension UI
 
-When the host supplies a `loom_ext::ExtensionUiBroker`:
+When the host supplies a `loom_ext::abi::UiBrokerBackend`:
 
 - `ctx.show_ui(document)` returns a handle `{request_id, extension,
   generation}`; `ctx.update_ui(handle, document)`, `ctx.close_ui(handle,

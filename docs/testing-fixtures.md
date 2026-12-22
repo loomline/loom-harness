@@ -43,7 +43,7 @@ limits like the file store. Clones share state.
 
 ### `MockUiBroker`
 
-Implements `loom_ext::ExtensionUiBroker` and records every call in order as
+Implements `loom_ext::abi::UiBrokerBackend` and records every call in order as
 `MockUiCall::{Show, Update, Close, Wait, DeclareResource, WithdrawResource}`.
 
 - Request ids are deterministic (`ui-1`, `ui-2`, ...).
@@ -82,7 +82,7 @@ show a `SessionEntrySink` over `MemorySessionStore` implementing
   behavior.
 - `crates/loom-secondary-host/tests/` exercises harness-only secondary-host
   composition without `loom-coding-agent`: scripted `RuntimeSession` turns
-  with injected stores and `RuntimeHooks`, a fake `ExtensionHostFactory`, an
+  with injected stores and `RuntimeHooks`, a fake `RuntimeAdapter` / `CompositeExtensionHost`, an
   injected-host-disabled path, a `loom-goal` loading smoke under the
   `scripting` feature, and manifest dependency-boundary assertions.
 

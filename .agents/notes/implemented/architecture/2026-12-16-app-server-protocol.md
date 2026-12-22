@@ -405,9 +405,11 @@ helper OS thread with its own current-thread Tokio runtime and joined so
 synchronous Lua callbacks never block on the actor's current-thread runtime
 (the actor still blocks for the call, bounded by broker wait timeouts; the Lua
 instruction timeout hook cannot preempt it). `loom-runtime` carries the session
-UI broker slot wired through `SessionBackend::set_extension_ui_broker` and an
-always-attached adapter implementing `loom_ext::ExtensionUiBroker`: it reads the
-slot at call time, converts UI types via serde JSON, binds
+UI broker slot wired through `UiFacet::set_extension_ui_broker` (historically
+`SessionBackend::set_extension_ui_broker`) and `RuntimeUiBrokerBridge`
+implementing `loom_ext::abi::UiBrokerBackend` (historically
+`loom_ext::ExtensionUiBroker`): it reads the
+slot at call time, converts UI types via `loom-ui-contract`, binds
 session/extension/generation/request ids, maps responses and errors, and fails
 immediately with a structured `Config` error when no broker is installed
 (headless/direct sessions fail closed). The app-server installs

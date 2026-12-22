@@ -289,6 +289,13 @@ every capability a red line or public documentation promises.
 
 ## Related
 
+- [Microkernel extension architecture redesign](2026-12-21-microkernel-extension-architecture-redesign.md)
+  (supersedes the `ExtensionRuntimeHost`/`ExtensionHostFactory` ABI, legacy
+  `loom-ext` runtime orchestration, and non-feature-gated `loom-runtime` trade-off;
+  `loom-coding-agent` convergence onto `RuntimeSession`, `loom-subagent` and
+  `loom-mcp` ownership, `loom-tui` descriptor-driven UI, durable `seq`/`log_epoch`/
+  `SessionCursor`, `CommandDescriptor.output_action`, `SessionListEntry.relationship`,
+  `SessionInfo.metadata`, `loom-acp`, `request_flavor`, and `path_arg` remain active)
 - [Plugin ecosystem and secondary development](2026-12-19-plugin-ecosystem-and-secondary-development.md)
   (partial supersession: runtime convergence, strict lockfile discovery,
   disable semantics, generalized wire)

@@ -71,8 +71,9 @@ behavior.
   control, bus, cache, UI descriptors, and nested tool execution, with
   builders; `EntrySink::append_entry(&self, namespace, data) ->
   Result<String, LoomError>` returns the new entry id, and
-  `with_ui_broker(Arc<dyn loom_ext::ExtensionUiBroker>)` supplies the host UI
-  broker to every Lua extension context.
+  `with_ui_broker(Arc<dyn loom_ext::abi::UiBrokerBackend>)` (historically
+  `loom_ext::ExtensionUiBroker`) supplies the host UI broker to every Lua
+  extension context.
 - `loom-ext` capability tokens are explicit (`session:write`,
   `event:subscribe`, `tool:register`, `command:register`, `provider:register`,
   `hook:register`, `middleware:register`, `resource:register`,
@@ -242,5 +243,10 @@ while accepting legacy forms avoids breaking existing scripts.
 
 ## Related
 
-[Extension host boundary remediation and secondary-host parity](2026-12-21-extension-host-boundary-remediation.md)
-records audited defects and partial supersession of this note.
+- [Microkernel extension architecture redesign](2026-12-21-microkernel-extension-architecture-redesign.md)
+  supersedes the extension-host ABI, `ExtensionOptions`/`ExtensionHost`
+  orchestration, and `loom_ext::ExtensionUiBroker` (now `UiBrokerBackend`)
+  described here; the Lua hook/decision-table API, `loom` table namespace, and
+  legacy-form compatibility decisions remain active.
+- [Extension host boundary remediation and secondary-host parity](2026-12-21-extension-host-boundary-remediation.md)
+  records audited defects and partial supersession of this note.

@@ -45,7 +45,7 @@ Both `loom-runtime` and `loom-embed` expose granular feature flags:
 - `app-server`: enables `loom-app-server`, `RuntimeSessionBackend`,
   `app_server_factory`, UI broker bridging, and `serve_app_server`.
 - `scripting` (`loom-embed` only): implies `["extensions", "packages",
-  "dep:loom-script"]` and installs `LoomScriptHostFactory` and
+  "dep:loom-script"]` and installs `loom_script::LuaRuntimeAdapter` and
   `LuaPackageValidator` as the defaults.
 
 Use `--no-default-features` on either crate for a minimal core-only build
@@ -150,14 +150,15 @@ services resolve through `loom-runtime` defaults against the explicit paths.
 | `with_mcp_config_paths(user, project, trusted)` | Explicit MCP config file paths (`mcp` feature); project path requires `project_trusted` | None |
 | `with_clock(Arc<dyn Clock>)` | Wall-clock timestamps | `SystemClock` |
 | `with_event_sink(Arc<dyn SessionEventSink>)` | Turn event observer | None (caller callback only) |
-| `with_extension_host(ExtensionHostOption)` | Session extension host choice: `Default`, `Disabled`, or `Custom(Arc<dyn ExtensionHostFactory>)` | `Default` (Lua host with `scripting`, otherwise disabled) |
-| `with_extension_host_factory(Arc<dyn ExtensionHostFactory>)` | Injects a custom extension host (`ExtensionHostOption::Custom`) | None |
+| `with_extension_host(ExtensionHostOption)` | Session extension host choice: `Default`, `Disabled`, or `Custom(Box<ExtensionHostSpec>)` | `Default` (isolated Lua adapter with `scripting`, otherwise no default adapter) |
+| `with_extension_host_spec(ExtensionHostSpec)` | Injects a custom `loom_runtime::ExtensionHostSpec` (`ExtensionHostOption::Custom`) | None |
+| `with_extension_controller(Arc<RuntimeExtensionController>)` | Attaches a prebuilt `loom_runtime::RuntimeExtensionController` (`extensions` feature) | None |
 | `with_composite_host(Arc<CompositeExtensionHost>)` | Attaches a microkernel `CompositeExtensionHost` (`extensions` feature); switches `Disabled` back to `Default` | None |
 | `with_extension_features(iter)` / `with_extension_feature(name)` | Host-provided feature names advertised as `feature:<name>` tokens (`scripting` is added automatically when the default Lua factory is used) | Empty |
 | `with_custom_permission_modes(iter)` | Host-specific permission mode names accepted alongside `PermissionMode::BUILTIN_MODES` and advertised in `BackendCapabilities` | Empty |
 | `with_package_validator(Arc<dyn PackageValidator>)` | Package entry validator override (`packages` feature) | `LuaPackageValidator` with `scripting`, otherwise none |
 | `without_extensions()` | Disables the extension host and clears any attached `CompositeExtensionHost` | Extensions follow `ExtensionHostOption::Default`; `RuntimeConfig.extensions_enabled = Some(false)` disables host-wide |
-| `with_ui_broker(Arc<dyn loom_ext::ExtensionUiBroker>)` | Extension UI broker for directly built sessions (`app-server` feature) | None (extension UI calls fail closed) |
+| `with_ui_broker(Arc<dyn loom_ext::abi::UiBrokerBackend>)` | Extension UI broker for directly built sessions (`app-server` feature) | None (extension UI calls fail closed) |
 | `with_host_ui_broker(Arc<dyn loom_app_server::ExtensionUiBroker>)` | Host/protocol UI broker (`app-server` feature); wins over `with_ui_broker` | Adapts `with_ui_broker` through a serde bridge |
 | `with_journal_dir(Path)` | App-server event journal directory (`app-server` feature) | In-memory journal |
 | `with_server_info(name, version)` | `initialize` server info (`app-server` feature) | `loom-app-server` defaults |
@@ -184,16 +185,18 @@ opt-in. Summarization uses `with_summarizer` when injected, otherwise
 
 ### Extension hosts
 
-Extension hosts implement `loom_ext::ExtensionHostFactory`. The facade's
-`ExtensionHostOption::Default` installs `loom_script::LoomScriptHostFactory`
-only when the `scripting` feature is enabled; otherwise extensions are
-disabled. The runtime itself loads whatever factory is injected through
-`SessionOptions`, builds the `ExtensionHostRequest` (layout, scope, session id,
-extension configs, package dirs, trust flag, model catalog, entry sink, UI
-broker adapter, descriptor/input/job/nested-tool/session-control sinks, and
-runtime-provided bus/cache sinks), and merges package and extension resources.
-Bus and cache sinks are supplied by the runtime rather than being separate
-embedder opt-ins. No bundled package or application extension layer is
+Extension hosts are composed from `loom_ext::abi::RuntimeAdapter`
+implementations inside `loom_ext_host::CompositeExtensionHost` via
+`loom_runtime::ExtensionHostSpec`. The facade's `ExtensionHostOption::Default`
+installs `loom_script::LuaRuntimeAdapter` and `LuaExtensionSource` when the
+`scripting` feature is enabled; without `scripting`, extensions stay enabled
+for preloaded or composite hosts without injecting a default adapter. The
+runtime builds a `RuntimeExtensionController` wiring standard ABI host
+services (`DefaultInputAdmissionService`, `ScopedJobService`,
+`ScopedUiService`, `RuntimeSessionLogService`, `RuntimeSessionControlService`,
+`RuntimeNestedToolService`, `LazyBusService`, and `FsCacheService` /
+`MemoryCacheService`) behind `ScopedServiceRouter`, and merges package and
+extension resources. No bundled package or application extension layer is
 installed by the facade; embedders place packages or extensions in the
 workspace state directory or config directory explicitly.
 

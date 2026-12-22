@@ -230,5 +230,9 @@ flexibility is a stated goal.
 
 ## Related
 
-[Extension host boundary remediation and secondary-host parity](2026-12-21-extension-host-boundary-remediation.md)
-records audited defects and partial supersession of this note.
+- [Microkernel extension architecture redesign](2026-12-21-microkernel-extension-architecture-redesign.md)
+  supersedes the extension-host ABI, single shared actor VM, and `loom-ext`
+  runtime orchestration described here; the Lua-vs-alternatives rationale and
+  trusted-code/no-sandbox constraint remain active.
+- [Extension host boundary remediation and secondary-host parity](2026-12-21-extension-host-boundary-remediation.md)
+  records audited defects and partial supersession of this note.

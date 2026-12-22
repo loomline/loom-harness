@@ -500,7 +500,8 @@ The shipped behavior is covered by deterministic offline tests:
   validation/injection (including host-owned `enabled` and unknown-key
   fail-closed behavior), runtime/event contracts, scoped dispatch, settled
   handlers, model/input sinks, and the extension admission gates with their
-  refusal codes in `src/extension_session/tests/admission.rs` (including
+  refusal codes (historically `src/extension_session/tests/admission.rs`, now
+  owned by `crates/loom-ext-host/src/services/admission.rs`, including
   `InputRefusal::Host { code: "plan_mode", ... }`); refusal serde shapes are
   covered in `tests/runtime_contracts.rs`.
 - `loom-runtime` tests cover runtime extension input admission and plan-mode
@@ -553,5 +554,10 @@ The shipped behavior is covered by deterministic offline tests:
 
 ## Related
 
-[Extension host boundary remediation and secondary-host parity](2026-12-21-extension-host-boundary-remediation.md)
-records audited defects and partial supersession of this note.
+- [Microkernel extension architecture redesign](2026-12-21-microkernel-extension-architecture-redesign.md)
+  supersedes the extension-host ABI, `loom-ext` runtime orchestration, and
+  hardcoded `plan_mode` refusal described here; the `loom-goal` product
+  contract, state transitions, verifier semantics, schema v2 entry kinds, and
+  `config_schema` design remain active.
+- [Extension host boundary remediation and secondary-host parity](2026-12-21-extension-host-boundary-remediation.md)
+  records audited defects and partial supersession of this note.

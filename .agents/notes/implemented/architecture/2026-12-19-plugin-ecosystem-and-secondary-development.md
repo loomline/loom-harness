@@ -442,5 +442,11 @@ the layers they need.
 
 ## Related
 
-[Extension host boundary remediation and secondary-host parity](2026-12-21-extension-host-boundary-remediation.md)
-records audited defects and partial supersession of this note.
+- [Microkernel extension architecture redesign](2026-12-21-microkernel-extension-architecture-redesign.md)
+  supersedes the extension-host ABI, `ExtensionRuntimeHost`/`ExtensionHostFactory`
+  orchestration, single-VM Lua runtime, and legacy 3-capability RPC host
+  described here; the package trust/consent/provenance model, `loom-acp`,
+  `loom-protocol` descriptor/schema design, `loom-resources` filters/themes,
+  `loom-providers` catalog/header hooks, and trusted-code stance remain active.
+- [Extension host boundary remediation and secondary-host parity](2026-12-21-extension-host-boundary-remediation.md)
+  records audited defects and partial supersession of this note.
