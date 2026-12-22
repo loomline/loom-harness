@@ -21,6 +21,7 @@ fn package(
         name: name.to_string(),
         version: version.to_string(),
         source: format!("local:/tmp/{name}"),
+        source_origin: None,
         resolved: ResolvedSource::default(),
         capabilities: Vec::new(),
         installed_path: Some(format!("{name}/{version_segment}")),
@@ -184,7 +185,7 @@ fn dependency_order_is_deterministic_and_missing_or_cycles_fail_closed() {
 }
 
 #[tokio::test]
-async fn cross_scope_dependency_cycle_is_rejected() {
+async fn cross_scope_user_to_project_dependency_is_rejected() {
     let temp = TempDir::new().unwrap();
     let manager = PackageManager::new(test_config(temp.path()).with_project_trusted(true));
     let user_source = temp.path().join("source/userpkg");
@@ -208,33 +209,20 @@ async fn cross_scope_dependency_cycle_is_rejected() {
         .await
         .unwrap();
 
+    let user_lock_path = temp.path().join("config/packages.lock");
+    let old_user_lock = fs::read_to_string(&user_lock_path).unwrap();
     write_package_with_dependencies(&user_source, "userpkg", "1.1.0", &[], &["projpkg"]);
-    manager
+    let error = manager
         .update(PackageScope::User, Some("userpkg"), &Consent::new())
         .await
-        .unwrap();
-
-    let project_lock_path = temp.path().join("workspace/.loom/packages.lock");
-    let old_project_lock = fs::read_to_string(&project_lock_path).unwrap();
-    write_package_with_dependencies(&project_source, "projpkg", "1.1.0", &[], &["userpkg"]);
-    let error = manager
-        .update(PackageScope::Project, Some("projpkg"), &Consent::new())
-        .await
         .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Config, "{error:?}");
     assert!(
-        matches!(error, PackageError::DependencyCycle { .. }),
+        error.to_string().contains("user-scope package"),
         "{error:?}"
     );
-    assert_eq!(
-        fs::read_to_string(&project_lock_path).unwrap(),
-        old_project_lock
-    );
-    assert!(
-        !temp
-            .path()
-            .join("workspace/.loom/packages/projpkg/1.1.0")
-            .exists()
-    );
+    assert_eq!(fs::read_to_string(&user_lock_path).unwrap(), old_user_lock);
+    assert!(!temp.path().join("config/packages/userpkg/1.1.0").exists());
 }
 
 #[tokio::test]

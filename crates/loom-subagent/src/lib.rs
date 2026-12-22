@@ -5,6 +5,7 @@ mod contracts;
 mod definition;
 mod extension;
 mod host;
+mod isolation;
 mod notifications;
 mod runner;
 mod runtime;
@@ -18,7 +19,9 @@ pub use contracts::{
     ChildSessionLauncher, ChildSessionMode, ChildSessionSpec, ChildState, ChildStatus,
     ParentChildRecord, SubAgentEvent, TaskSpawner,
 };
-pub use definition::{SubagentDefinition, SubagentRegistry, validate_definition};
+pub use definition::{
+    SubagentDefinition, SubagentRegistry, merge_subagent_definitions, validate_definition,
+};
 pub use extension::{
     SUBAGENT_DEFINITION_KIND, decode_subagent_definition, encode_subagent_definition,
     register_subagent, subagent_definitions,
@@ -27,6 +30,9 @@ pub use host::{
     ChildDerivationOptions, CoordinatorHandler, DerivedChildContext, ParentContext,
     RESPOND_TO_COORDINATOR_TOOL_NAME, RespondToCoordinatorTool, SUBAGENT_EXCLUDED_TOOLS,
     SubagentPermissionSnapshot, derive_child_context,
+};
+pub use isolation::{
+    ChildExtensionIsolation, ChildJobGuard, ChildScopedHeaderHook, ScopedProviderHeadersFn,
 };
 pub use notifications::{
     ADVISORY_WAKE_TURN_LIMIT, ChildEventForwarder, ChildEventSerializer, ChildEventSink,

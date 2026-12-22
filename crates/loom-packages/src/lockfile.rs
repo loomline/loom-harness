@@ -15,8 +15,9 @@ use serde::{Deserialize, Serialize};
 use crate::digest::{package_tree_digest, validate_digest_format};
 use crate::error::{PackageError, PackageResult, config_error, io_error, prefix_error};
 use crate::fsutil::write_atomic;
-use crate::provenance::{PackageProvenance, validate_provenance};
-use crate::source::ResolvedSource;
+use crate::provenance::{PackageProvenance, validate_provenance, validate_provenance_structure};
+use crate::scope::PackageScope;
+use crate::source::{ResolvedSource, SourceOrigin};
 
 /// Schema version written by this crate.
 pub const LOCKFILE_VERSION: u32 = 1;
@@ -28,6 +29,10 @@ pub struct LockedPackage {
     pub version: String,
     /// Canonical source spec used to resolve/update the package.
     pub source: String,
+    /// Original source kind recorded at install time so updates never replace
+    /// a local/git/archive package with a colliding registry package.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_origin: Option<SourceOrigin>,
     /// Git commit and/or verified archive digest resolved at install time.
     #[serde(default)]
     pub resolved: ResolvedSource,
@@ -63,6 +68,8 @@ pub struct LockedPackage {
 pub struct PackageGeneration {
     pub version: String,
     pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_origin: Option<SourceOrigin>,
     #[serde(default)]
     pub resolved: ResolvedSource,
     #[serde(default)]
@@ -82,6 +89,7 @@ impl PackageGeneration {
         Self {
             version: package.version.clone(),
             source: package.source.clone(),
+            source_origin: package.source_origin,
             resolved: package.resolved.clone(),
             capabilities: package.capabilities.clone(),
             digest: package.digest.clone(),
@@ -108,6 +116,13 @@ fn is_false(value: &bool) -> bool {
 }
 
 impl LockedPackage {
+    /// Source origin recorded at install time, falling back to source-string
+    /// inference for legacy lockfiles without `source_origin`.
+    pub fn effective_source_origin(&self) -> SourceOrigin {
+        self.source_origin
+            .unwrap_or_else(|| SourceOrigin::infer_from_source(&self.source))
+    }
+
     /// Relative install directory inside the scope root.
     pub fn relative_install_path(&self) -> String {
         format!("{}/{}", self.name, self.version)
@@ -441,10 +456,12 @@ impl Lockfile {
                     )));
                 }
             }
-            if let Some(provenance) = &package.provenance
-                && let Some(digest) = &package.digest
-            {
-                validate_provenance(provenance, digest).map_err(|error| {
+            if let Some(provenance) = &package.provenance {
+                let result = match &package.digest {
+                    Some(digest) => validate_provenance(provenance, digest),
+                    None => validate_provenance_structure(provenance),
+                };
+                result.map_err(|error| {
                     prefix_error(error, &format!("package `{}` provenance", package.name))
                 })?;
             }
@@ -675,6 +692,91 @@ pub(crate) fn order_dependency_graph(
             .filter(|position| indegree[*position] > 0)
             .map(|position| names[position].clone())
             .collect();
+        return Err(PackageError::DependencyCycle { packages });
+    }
+    Ok(order)
+}
+
+/// Deterministic topological ordering keyed by `(PackageScope, name)` so
+/// same-name packages in user and project scopes never collide.
+///
+/// Enforces the cross-scope boundary: user-scope packages may only depend on
+/// user-scope packages (project-scope targets are rejected), while
+/// project-scope packages resolve to project scope first and fall back to user
+/// scope.
+pub(crate) fn order_scoped_dependency_graph(
+    edges: &BTreeMap<(PackageScope, String), Vec<String>>,
+) -> PackageResult<Vec<(PackageScope, String)>> {
+    let nodes: Vec<(PackageScope, String)> = edges.keys().cloned().collect();
+    let index: BTreeMap<(&PackageScope, &str), usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(position, (scope, name))| ((scope, name.as_str()), position))
+        .collect();
+    let mut indegree = vec![0usize; nodes.len()];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    for (position, (scope, name)) in nodes.iter().enumerate() {
+        let Some(dependencies) = edges.get(&(*scope, name.clone())) else {
+            continue;
+        };
+        let mut seen = BTreeSet::new();
+        for dependency in dependencies {
+            let target = match scope {
+                PackageScope::User => {
+                    if let Some(&idx) = index.get(&(&PackageScope::User, dependency.as_str())) {
+                        idx
+                    } else if index.contains_key(&(&PackageScope::Project, dependency.as_str())) {
+                        return Err(config_error(format!(
+                            "user-scope package `{name}` must not depend on project-scope package `{dependency}`"
+                        )));
+                    } else {
+                        return Err(PackageError::MissingDependency {
+                            package: name.clone(),
+                            dependency: dependency.clone(),
+                        });
+                    }
+                }
+                PackageScope::Project => {
+                    if let Some(&idx) = index.get(&(&PackageScope::Project, dependency.as_str())) {
+                        idx
+                    } else if let Some(&idx) =
+                        index.get(&(&PackageScope::User, dependency.as_str()))
+                    {
+                        idx
+                    } else {
+                        return Err(PackageError::MissingDependency {
+                            package: name.clone(),
+                            dependency: dependency.clone(),
+                        });
+                    }
+                }
+            };
+            if seen.insert(target) {
+                indegree[position] += 1;
+                dependents[target].push(position);
+            }
+        }
+    }
+    let mut ready: BTreeSet<usize> = (0..nodes.len())
+        .filter(|position| indegree[*position] == 0)
+        .collect();
+    let mut order = Vec::with_capacity(nodes.len());
+    while let Some(current) = ready.pop_first() {
+        order.push(nodes[current].clone());
+        for &dependent in &dependents[current] {
+            indegree[dependent] -= 1;
+            if indegree[dependent] == 0 {
+                ready.insert(dependent);
+            }
+        }
+    }
+    if order.len() != nodes.len() {
+        let mut packages: Vec<String> = (0..nodes.len())
+            .filter(|position| indegree[*position] > 0)
+            .map(|position| nodes[position].1.clone())
+            .collect();
+        packages.sort();
+        packages.dedup();
         return Err(PackageError::DependencyCycle { packages });
     }
     Ok(order)

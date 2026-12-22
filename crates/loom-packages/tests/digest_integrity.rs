@@ -198,6 +198,7 @@ fn lockfile_rejects_malformed_and_missing_digests_and_malformed_links() {
         name: "demo".to_string(),
         version: "1.0.0".to_string(),
         source: "local:/tmp/demo".to_string(),
+        source_origin: None,
         resolved: ResolvedSource::default(),
         capabilities: Vec::new(),
         installed_path: Some("demo/1.0.0".to_string()),
@@ -244,6 +245,7 @@ fn lockfile_rejects_malformed_and_missing_digests_and_malformed_links() {
     let generation = || PackageGeneration {
         version: "0.9.0".to_string(),
         source: "local:/tmp/demo".to_string(),
+        source_origin: None,
         resolved: ResolvedSource::default(),
         capabilities: Vec::new(),
         digest: Some(format!("sha256:{}", "b".repeat(64))),
@@ -274,6 +276,7 @@ fn lockfile_rejects_malformed_and_missing_digests_and_malformed_links() {
             name: "linked".to_string(),
             version: "1.0.0".to_string(),
             source: "local:/tmp/linked".to_string(),
+            source_origin: None,
             resolved: ResolvedSource::default(),
             capabilities: Vec::new(),
             installed_path: None,

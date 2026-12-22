@@ -94,6 +94,7 @@ fn lockfile_roundtrips_provenance_and_rejects_digest_mismatch() {
         name: "demo".to_string(),
         version: "1.0.0".to_string(),
         source: "local:/tmp/demo".to_string(),
+        source_origin: None,
         resolved: ResolvedSource::default(),
         capabilities: vec!["tool:register".to_string()],
         installed_path: Some("demo/1.0.0".to_string()),

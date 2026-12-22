@@ -58,6 +58,17 @@ impl Consent {
     pub fn approves(&self, added: &[String]) -> bool {
         self.accept_all || added.iter().all(|token| self.approved.contains(token))
     }
+
+    /// Combines two consent sets, preserving `accept_all` and every approved
+    /// token from both inputs.
+    pub fn merge(&self, other: &Self) -> Self {
+        let mut approved = self.approved.clone();
+        approved.extend(other.approved.iter().cloned());
+        Self {
+            approved,
+            accept_all: self.accept_all || other.accept_all,
+        }
+    }
 }
 
 /// Project-scope operations fail closed unless the project is trusted.

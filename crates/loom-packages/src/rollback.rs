@@ -21,9 +21,9 @@ impl PackageManager {
     /// returns the restored active entry.
     pub fn rollback(&self, scope: PackageScope, name: &str) -> PackageResult<LockedPackage> {
         self.ensure_scope(scope)?;
-        let root = self.root_path(scope).to_path_buf();
-        let lockfile_path = self.lockfile_path(scope).to_path_buf();
-        with_scope_lock(&lockfile_path, || {
+        let root = self.root_path(scope)?.to_path_buf();
+        let lockfile_path = self.lockfile_path(scope)?.to_path_buf();
+        with_scope_lock(&root, &lockfile_path, false, || {
             let lockfile = self.load_verified_lockfile(scope)?;
             let entry = lockfile.get(name).cloned().ok_or_else(|| {
                 not_found(format!(
@@ -110,6 +110,7 @@ impl PackageManager {
                 name: entry.name.clone(),
                 version: restored_generation.version,
                 source: restored_generation.source,
+                source_origin: restored_generation.source_origin,
                 resolved: restored_generation.resolved,
                 capabilities: installed_capabilities,
                 installed_path: Some(installed_path),

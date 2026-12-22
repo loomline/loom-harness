@@ -133,7 +133,10 @@ async fn reinstall_replaces_atomically_and_failed_install_leaves_old_state() {
     );
     assert_eq!(fs::read_to_string(&lock_path).unwrap(), old_lock);
     assert_eq!(
-        dir_entries(&temp.path().join("config/packages")),
+        dir_entries(&temp.path().join("config/packages"))
+            .into_iter()
+            .filter(|name| name != ".packages.lock.flock")
+            .collect::<Vec<_>>(),
         vec!["demo"]
     );
 
@@ -384,9 +387,17 @@ async fn custom_state_dir_name_is_used_for_project_packages_and_lockfile() {
 }
 
 #[test]
-fn from_layout_requires_user_config_dir() {
+fn from_layout_allows_project_only_when_user_config_dir_absent() {
     let layout = WorkspaceLayout::new("/tmp/loom-pkg-ws", ".custom");
-    let error = PackageConfig::from_layout(&layout).unwrap_err();
+    let config = PackageConfig::from_layout(&layout)
+        .unwrap()
+        .with_project_trusted(true);
+    let manager = PackageManager::new(config);
+    assert_eq!(
+        manager.project_package_dir().unwrap(),
+        std::path::Path::new("/tmp/loom-pkg-ws/.custom/packages")
+    );
+    let error = manager.try_user_package_dir().unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Config);
     assert!(error.to_string().contains("user config directory"));
 }

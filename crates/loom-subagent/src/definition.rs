@@ -224,3 +224,31 @@ impl SubagentRegistry {
         })
     }
 }
+
+/// Merge subagent definitions into a validated [`SubagentRegistry`] with
+/// deterministic `builtin < package/extension < config` precedence.
+///
+/// Later layers replace same-named definitions from earlier layers, and later
+/// items within a layer replace earlier items with the same name.
+pub fn merge_subagent_definitions<B, E, C>(
+    builtins: B,
+    extensions: E,
+    config: C,
+) -> Result<SubagentRegistry, LoomError>
+where
+    B: IntoIterator<Item = SubagentDefinition>,
+    E: IntoIterator<Item = SubagentDefinition>,
+    C: IntoIterator<Item = SubagentDefinition>,
+{
+    let mut registry = SubagentRegistry::new();
+    for definition in builtins {
+        registry.insert(definition)?;
+    }
+    for definition in extensions {
+        registry.insert(definition)?;
+    }
+    for definition in config {
+        registry.insert(definition)?;
+    }
+    Ok(registry)
+}

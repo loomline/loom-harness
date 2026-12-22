@@ -882,6 +882,7 @@ pub fn write_locked_user_package(
         name: package.to_string(),
         version: "1.0.0".to_string(),
         source: format!("local:{}", package_dir.display()),
+        source_origin: None,
         resolved: Default::default(),
         capabilities: Vec::new(),
         installed_path: Some(relative.to_string_lossy().replace('\\', "/")),

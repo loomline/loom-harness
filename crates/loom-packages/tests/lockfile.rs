@@ -16,6 +16,7 @@ fn entry(name: &str, version: &str, capabilities: &[&str]) -> LockedPackage {
         name: name.to_string(),
         version: version.to_string(),
         source: format!("local:/tmp/{name}"),
+        source_origin: None,
         resolved: ResolvedSource::default(),
         capabilities: capabilities.iter().map(|cap| cap.to_string()).collect(),
         installed_path: Some(format!("{name}/{version}")),

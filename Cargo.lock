@@ -1660,9 +1660,12 @@ dependencies = [
 name = "loom-packages"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "flate2",
+ "libc",
  "loom-core",
  "loom-ext",
+ "loom-ext-host",
  "loom-layout",
  "loom-subagent",
  "reqwest",
@@ -1838,6 +1841,7 @@ dependencies = [
  "futures-timer",
  "loom-core",
  "loom-ext",
+ "loom-ext-host",
  "loom-policy",
  "loom-session",
  "serde",

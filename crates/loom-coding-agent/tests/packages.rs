@@ -97,6 +97,7 @@ fn lock_project_package(workspace: &Path, dir: &Path, name: &str, version: &str)
         name: name.to_string(),
         version: version.to_string(),
         source: format!("local:{}", dir.display()),
+        source_origin: None,
         resolved: Default::default(),
         capabilities: Vec::new(),
         installed_path: Some(relative.to_string_lossy().replace('\\', "/")),

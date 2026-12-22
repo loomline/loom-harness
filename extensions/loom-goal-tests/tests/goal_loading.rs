@@ -206,6 +206,7 @@ loom.register_tool{
         name: "loom-goal".to_string(),
         version: "9.9.9".to_string(),
         source: "local:loom-goal".to_string(),
+        source_origin: None,
         resolved: Default::default(),
         capabilities: Vec::new(),
         installed_path: Some("loom-goal/9.9.9".to_string()),

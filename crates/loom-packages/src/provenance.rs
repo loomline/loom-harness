@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::digest::validate_digest_format;
-use crate::error::{PackageResult, config_error};
+use crate::error::{PackageError, PackageResult, config_error};
+use crate::lockfile::LockedPackage;
 
 /// Maximum size of an encoded detached signature.
 pub const MAX_SIGNATURE_BYTES: usize = 16 * 1024;
@@ -21,6 +22,37 @@ pub const MAX_ATTESTATION_STATEMENT_BYTES: usize = 64 * 1024;
 pub const SUPPORTED_SIGNATURE_ALGORITHMS: &[&str] = &["ed25519", "sigstore", "minisign"];
 
 const MAX_IDENTIFIER_BYTES: usize = 512;
+
+/// Host-injectable verifier called whenever a lockfile entry carries
+/// provenance metadata (including linked packages whose `digest` is `None`).
+pub trait ProvenanceVerifier: Send + Sync {
+    fn verify(
+        &self,
+        package: &LockedPackage,
+        digest: Option<&str>,
+        provenance: &PackageProvenance,
+    ) -> Result<(), LoomError>;
+}
+
+/// Default provenance verifier that checks structural bounds and binds
+/// signatures/attestations to the package digest when present.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct StructuralProvenanceVerifier;
+
+impl ProvenanceVerifier for StructuralProvenanceVerifier {
+    fn verify(
+        &self,
+        _package: &LockedPackage,
+        digest: Option<&str>,
+        provenance: &PackageProvenance,
+    ) -> Result<(), LoomError> {
+        match digest {
+            Some(digest) => validate_provenance(provenance, digest),
+            None => validate_provenance_structure(provenance),
+        }
+        .map_err(PackageError::into_loom_error)
+    }
+}
 
 /// Provenance metadata recorded for a package digest.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +92,19 @@ pub fn validate_provenance(
     package_digest: &str,
 ) -> PackageResult<()> {
     validate_digest_format(package_digest)?;
+    validate_provenance_inner(provenance, Some(package_digest))
+}
+
+/// Validates provenance structure without requiring a tree digest (used for
+/// linked developer packages that have no lockfile digest).
+pub fn validate_provenance_structure(provenance: &PackageProvenance) -> PackageResult<()> {
+    validate_provenance_inner(provenance, None)
+}
+
+fn validate_provenance_inner(
+    provenance: &PackageProvenance,
+    package_digest: Option<&str>,
+) -> PackageResult<()> {
     if let Some(publisher) = &provenance.publisher {
         let publisher = publisher.trim();
         if publisher.is_empty() {
@@ -80,7 +125,10 @@ pub fn validate_provenance(
     Ok(())
 }
 
-fn validate_signature(signature: &DetachedSignature, package_digest: &str) -> PackageResult<()> {
+fn validate_signature(
+    signature: &DetachedSignature,
+    package_digest: Option<&str>,
+) -> PackageResult<()> {
     if signature.algorithm.trim().is_empty() {
         return Err(config_error(
             "provenance signature algorithm must not be empty",
@@ -111,7 +159,9 @@ fn validate_signature(signature: &DetachedSignature, package_digest: &str) -> Pa
         )));
     }
     validate_digest_format(&signature.signed_digest)?;
-    if signature.signed_digest != package_digest {
+    if let Some(package_digest) = package_digest
+        && signature.signed_digest != package_digest
+    {
         return Err(config_error(format!(
             "provenance signature signed_digest `{}` does not match package digest `{package_digest}`",
             signature.signed_digest
@@ -120,7 +170,10 @@ fn validate_signature(signature: &DetachedSignature, package_digest: &str) -> Pa
     Ok(())
 }
 
-fn validate_attestation(attestation: &Attestation, package_digest: &str) -> PackageResult<()> {
+fn validate_attestation(
+    attestation: &Attestation,
+    package_digest: Option<&str>,
+) -> PackageResult<()> {
     if attestation.kind.trim().is_empty() {
         return Err(config_error(
             "provenance attestation kind must not be empty",
@@ -132,7 +185,9 @@ fn validate_attestation(attestation: &Attestation, package_digest: &str) -> Pack
         )));
     }
     validate_digest_format(&attestation.subject_digest)?;
-    if attestation.subject_digest != package_digest {
+    if let Some(package_digest) = package_digest
+        && attestation.subject_digest != package_digest
+    {
         return Err(config_error(format!(
             "provenance attestation subject_digest `{}` does not match package digest `{package_digest}`",
             attestation.subject_digest

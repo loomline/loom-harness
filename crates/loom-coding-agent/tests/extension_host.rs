@@ -383,6 +383,7 @@ async fn custom_factory_exposes_tool_hook_middleware_and_command_in_session() {
         name: "explicit".to_string(),
         version: "1.0.0".to_string(),
         source: "local:explicit".to_string(),
+        source_origin: None,
         resolved: Default::default(),
         capabilities: Vec::new(),
         installed_path: Some("explicit/1.0.0".to_string()),

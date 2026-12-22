@@ -12,6 +12,7 @@ use crate::contracts::{
     ChildNotification, ChildNotificationKind, ChildNotificationSink, ChildState, SubAgentEvent,
 };
 use crate::definition::SubagentDefinition;
+use crate::isolation::ChildJobGuard;
 use crate::runner::{
     ChildAgentRunner, ChildRunEndKind, ChildRunResult, ChildRunSpec, invoke_finalize_child,
 };
@@ -185,6 +186,7 @@ pub(super) struct BackgroundRun {
     run_id: u64,
     setup: BackgroundChildRun,
     permit: Option<Permit>,
+    job_guard: Option<ChildJobGuard>,
     finalized: bool,
     finished: bool,
 }
@@ -197,12 +199,16 @@ impl BackgroundRun {
         setup: BackgroundChildRun,
         permit: Option<Permit>,
     ) -> Self {
+        let job_guard = inner
+            .extension_jobs()
+            .map(|jobs| ChildJobGuard::new(child_session_id.clone(), Some(jobs)));
         Self {
             inner,
             child_session_id,
             run_id,
             setup,
             permit,
+            job_guard,
             finalized: false,
             finished: false,
         }
@@ -271,6 +277,9 @@ impl BackgroundRun {
             }
         }
         if let Some(kind) = stale_kind {
+            if let Some(guard) = &self.job_guard {
+                guard.disarm();
+            }
             let _ = self.finalize(kind, result.as_ref().ok());
             return;
         }
@@ -287,6 +296,9 @@ impl BackgroundRun {
             end_kind_for_result(&result, false)
         };
         let finalizer_diff = self.finalize(kind, result.as_ref().ok());
+        if let Some(guard) = &self.job_guard {
+            let _ = guard.cancel_child_jobs_sync();
+        }
         let failure_diff = finalizer_diff.clone();
         let result = match result {
             Ok(mut run_result) => {

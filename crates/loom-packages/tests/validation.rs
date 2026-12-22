@@ -134,7 +134,7 @@ fn inspect_entry_point_invokes_injected_validator() {
 }
 
 #[tokio::test]
-async fn unknown_runtime_is_refused_before_validator_or_install() {
+async fn custom_runtime_is_forwarded_to_validator_and_invalid_runtime_rejected() {
     let temp = TempDir::new().unwrap();
     let source = temp.path().join("source/polyglot");
     write_non_lua_package(&source, "polyglot", "main.py", Some("python"));
@@ -146,13 +146,13 @@ async fn unknown_runtime_is_refused_before_validator_or_install() {
     let error = inspect_package_with_validator(&source, &HostCapabilities::new(), Some(&validator))
         .unwrap_err();
     assert!(
-        error.to_string().contains("unsupported runtime `python`"),
+        error.to_string().contains("custom validation failed: boom"),
         "{error}"
     );
     assert_eq!(
         calls.load(Ordering::SeqCst),
-        0,
-        "unknown runtime must be refused before runtime validation"
+        1,
+        "valid custom runtime must be forwarded to the injected validator"
     );
 
     let manager =
@@ -169,18 +169,29 @@ async fn unknown_runtime_is_refused_before_validator_or_install() {
         .await
         .unwrap_err();
     assert!(
-        error.to_string().contains("unsupported runtime `python`"),
+        error.to_string().contains("custom validation failed: boom"),
         "{error}"
     );
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert!(!temp.path().join("config/packages/polyglot").exists());
 
-    // The manifest parser still records the declared runtime verbatim so
-    // callers can inspect why it was refused.
-    let manifest =
-        parse_manifest_toml(&fs::read_to_string(source.join("manifest.toml")).unwrap()).unwrap();
-    assert_eq!(manifest.runtime.as_deref(), Some("python"));
-    assert!(inspect_package(&source, &HostCapabilities::new()).is_err());
+    // Without a validator, structural inspection succeeds for any valid runtime id.
+    let inspection = inspect_package(&source, &HostCapabilities::new()).unwrap();
+    assert_eq!(inspection.manifest.runtime.as_deref(), Some("python"));
+
+    // Invalid runtime identifiers are rejected before invoking the validator.
+    let bad = temp.path().join("source/bad-runtime");
+    write_non_lua_package(&bad, "bad-runtime", "main.py", Some("bad/runtime"));
+    let calls_bad = Arc::new(AtomicUsize::new(0));
+    let validator_bad = RejectingValidator {
+        calls: calls_bad.clone(),
+        expected_name: "bad-runtime",
+    };
+    let error =
+        inspect_package_with_validator(&bad, &HostCapabilities::new(), Some(&validator_bad))
+            .unwrap_err();
+    assert!(error.to_string().contains("field `runtime`"), "{error}");
+    assert_eq!(calls_bad.load(Ordering::SeqCst), 0);
 }
 
 #[test]

@@ -9,6 +9,7 @@ futures = "0.3"
 futures-timer.workspace = true
 loom-core = { path = "../loom-core" }
 loom-ext = { path = "../loom-ext" }
+loom-ext-host = { path = "../loom-ext-host" }
 loom-policy = { path = "../loom-policy" }
 loom-session = { path = "../loom-session" }
 serde = { version = "1", features = ["derive"] }

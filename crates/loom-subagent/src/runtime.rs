@@ -1,10 +1,11 @@
 use std::collections::{HashMap, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use futures::FutureExt;
+use loom_ext_host::ScopedJobService;
 use serde::{Deserialize, Serialize};
 
 use loom_core::cancellation::CancellationToken;
@@ -16,6 +17,7 @@ use crate::contracts::{
     SubAgentEvent, TaskSpawner,
 };
 use crate::definition::SubagentDefinition;
+use crate::isolation::ChildJobGuard;
 use crate::runner::{ChildAgentRunner, ChildRunResult, ChildRunSpec, SubagentProgress};
 use crate::semaphore::{Semaphore, acquire_cancellable};
 use crate::settings::DEFAULT_MAX_BACKGROUND_CHILDREN;
@@ -101,6 +103,7 @@ struct RuntimeInner {
     semaphore: Semaphore,
     spawner: Option<Arc<dyn TaskSpawner>>,
     budget: Option<Arc<RolloutBudget>>,
+    extension_jobs: OnceLock<Arc<ScopedJobService>>,
     children: Mutex<HashMap<String, BackgroundChild>>,
     max_background_children: AtomicUsize,
     shutdown: AtomicBool,
@@ -180,6 +183,7 @@ impl SubagentRuntime {
                 semaphore,
                 spawner,
                 budget,
+                extension_jobs: OnceLock::new(),
                 children: Mutex::new(HashMap::new()),
                 max_background_children: AtomicUsize::new(DEFAULT_MAX_BACKGROUND_CHILDREN),
                 shutdown: AtomicBool::new(false),
@@ -221,6 +225,17 @@ impl SubagentRuntime {
 
     pub fn budget(&self) -> Option<Arc<RolloutBudget>> {
         self.inner.budget.clone()
+    }
+
+    /// Attach an extension job service so any jobs scoped to a child session
+    /// are cancelled when that child finishes, fails, is stopped, or is dropped.
+    pub fn with_extension_jobs(self, jobs: Arc<ScopedJobService>) -> Self {
+        let _ = self.inner.extension_jobs.set(jobs);
+        self
+    }
+
+    pub fn extension_jobs(&self) -> Option<Arc<ScopedJobService>> {
+        self.inner.extension_jobs()
     }
 
     /// Run one single-level delegation end to end with the default definition
@@ -334,6 +349,10 @@ impl SubagentRuntime {
             }
         };
         let child_session_id = handle.child_session_id.clone();
+        let job_guard = self
+            .inner
+            .extension_jobs()
+            .map(|jobs| ChildJobGuard::new(child_session_id.clone(), Some(jobs)));
         let mut finalizer =
             ForegroundFinalizer::new(runner, child_session_id.clone(), definition, depth);
         emit_foreground(
@@ -380,6 +399,9 @@ impl SubagentRuntime {
         };
         let kind = end_kind_for_result(&result, false);
         let finalizer_diff = finalizer.finalize(kind, result.as_ref().ok());
+        if let Some(guard) = &job_guard {
+            let _ = guard.cancel_child_jobs().await;
+        }
         let outcome = match result {
             Ok(mut result) => {
                 if result.diff_summary.is_none() {
@@ -523,6 +545,10 @@ impl SubagentRuntime {
         };
         if let Some(error) = rollback {
             drop(permit);
+            if let Some(jobs) = self.inner.extension_jobs() {
+                let guard = ChildJobGuard::new(child_session_id.clone(), Some(jobs));
+                let _ = guard.cancel_child_jobs().await;
+            }
             let _ = AssertUnwindSafe(launcher.abort_child(&child_session_id))
                 .catch_unwind()
                 .await;
@@ -842,6 +868,10 @@ impl SubagentRuntime {
         if let Some(token) = token {
             token.cancel();
         }
+        if let Some(jobs) = self.inner.extension_jobs() {
+            let guard = ChildJobGuard::new(child_session_id, Some(jobs));
+            let _ = guard.cancel_child_jobs_sync();
+        }
         Ok(())
     }
 
@@ -875,6 +905,10 @@ impl Drop for SubagentRuntime {
 }
 
 impl RuntimeInner {
+    fn extension_jobs(&self) -> Option<Arc<ScopedJobService>> {
+        self.extension_jobs.get().cloned()
+    }
+
     fn lock_children(&self) -> std::sync::MutexGuard<'_, HashMap<String, BackgroundChild>> {
         self.children.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -909,10 +943,12 @@ impl RuntimeInner {
     }
 
     fn cancel_all_background(&self) {
-        let tokens = {
+        let jobs = self.extension_jobs();
+        let (tokens, child_ids) = {
             let mut children = self.lock_children();
             let mut tokens = Vec::new();
-            for child in children.values_mut() {
+            let mut child_ids = Vec::new();
+            for (child_id, child) in children.iter_mut() {
                 child.pending_resumes.clear();
                 if child.finishing {
                     continue;
@@ -921,12 +957,21 @@ impl RuntimeInner {
                     child.stop_requested = true;
                     child.state = ChildState::Stopped;
                     tokens.push(token);
+                    if jobs.is_some() {
+                        child_ids.push(child_id.clone());
+                    }
                 }
             }
-            tokens
+            (tokens, child_ids)
         };
         for token in tokens {
             token.cancel();
+        }
+        if let Some(jobs) = jobs {
+            for child_id in child_ids {
+                let guard = ChildJobGuard::new(child_id, Some(jobs.clone()));
+                let _ = guard.cancel_child_jobs_sync();
+            }
         }
     }
 }

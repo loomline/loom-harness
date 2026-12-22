@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 /// The caller supplies the user and project roots; project-scope operations
 /// additionally require `project_trusted` so untrusted workspaces cannot
 /// install or remove extensions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PackageScope {
     User,

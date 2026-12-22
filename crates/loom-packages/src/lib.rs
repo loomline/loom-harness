@@ -36,7 +36,9 @@
 //! one previous rollback generation, and developer-mode local links. Writes
 //! are atomic (sibling temp file plus rename).
 
+mod bundled;
 mod digest;
+mod discovery;
 mod error;
 mod fsutil;
 mod http;
@@ -50,20 +52,31 @@ mod provenance;
 mod registry;
 mod rollback;
 mod scope;
+mod scope_lock;
 mod source;
+mod workflow;
 
+pub use bundled::materialize_bundled_package;
 pub use digest::package_tree_digest;
+pub use discovery::{
+    DiscoveredPackage, DiscoveryDiagnostic, PackageDiscoveryReport, PackageExtensionSource,
+};
 pub use error::{PackageError, PackageResult};
 pub use inspect::{PackageInspection, inspect_package, inspect_package_with_validator};
-pub use link::LinkOptions;
+pub use link::{LinkOptions, verify_and_intersect_capabilities};
 pub use lockfile::{LOCKFILE_VERSION, LockedPackage, Lockfile, PackageGeneration};
 pub use manager::{InstallOptions, PackageConfig, PackageManager};
 pub use package::{PackageValidator, ValidatedPackage, parse_subagent_definition};
 pub use policy::{Consent, check_consent, ensure_scope_trusted, granted_capabilities};
 pub use provenance::{
     Attestation, DetachedSignature, MAX_ATTESTATION_STATEMENT_BYTES, MAX_SIGNATURE_BYTES,
-    PackageProvenance, SUPPORTED_SIGNATURE_ALGORITHMS, validate_provenance,
+    PackageProvenance, ProvenanceVerifier, SUPPORTED_SIGNATURE_ALGORITHMS,
+    StructuralProvenanceVerifier, validate_provenance, validate_provenance_structure,
 };
 pub use registry::{RegistryIndex, RegistryPackage, RegistrySource, RegistryVersion};
 pub use scope::PackageScope;
-pub use source::{MaterializedSource, ResolvedSource, SourceSpec, materialize};
+pub use source::{
+    DEFAULT_GIT_TIMEOUT, MaterializedSource, ResolvedSource, SourceOrigin, SourceSpec, materialize,
+    materialize_with_git_timeout,
+};
+pub use workflow::{ConsentSummary, PackageOperation, PackageReport, PackageWorkflow};

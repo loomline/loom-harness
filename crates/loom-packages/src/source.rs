@@ -11,17 +11,52 @@
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
+use std::time::Duration;
 
 use flate2::read::GzDecoder;
 use loom_core::{ErrorKind, LoomError};
 use serde::{Deserialize, Serialize};
+use tokio::process::Command;
 
 use crate::error::{
     PackageResult, config_error, internal_error, invalid_request, io_error, not_found,
 };
-use crate::fsutil::{absolute_path, normalize_sha256, sha256_hex};
+use crate::fsutil::{absolute_path, normalize_sha256, sha256_hex, unique_sibling};
 use crate::http;
+
+/// Default timeout for each git subprocess invoked during source materialization.
+pub const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Origin category recorded on a lockfile entry so updates never replace a
+/// local, git, or direct archive package with an unrelated registry package.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceOrigin {
+    Registry,
+    Git,
+    HttpArchive,
+    LocalPath,
+}
+
+impl SourceOrigin {
+    /// Infers the origin for legacy lockfile entries that predate
+    /// `source_origin`. Only an explicit `registry:` prefix maps to
+    /// [`Self::Registry`]; bare local/git/http strings stay pinned to their
+    /// original source kind.
+    pub fn infer_from_source(source: &str) -> Self {
+        let trimmed = source.trim();
+        if trimmed.starts_with("registry:") {
+            Self::Registry
+        } else if trimmed.starts_with("git+") {
+            Self::Git
+        } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            Self::HttpArchive
+        } else {
+            Self::LocalPath
+        }
+    }
+}
 
 /// Where a package is materialized from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +120,15 @@ impl SourceSpec {
         Ok(Self::Local {
             path: absolute_path(Path::new(spec)),
         })
+    }
+
+    /// Canonical origin category for this source spec.
+    pub fn origin(&self) -> SourceOrigin {
+        match self {
+            Self::Local { .. } => SourceOrigin::LocalPath,
+            Self::Git { .. } => SourceOrigin::Git,
+            Self::Http { .. } => SourceOrigin::HttpArchive,
+        }
     }
 
     /// Canonical source string recorded in the lockfile so updates can
@@ -180,6 +224,16 @@ pub async fn materialize(
     staging: &Path,
     archive_sha256: Option<&str>,
 ) -> PackageResult<MaterializedSource> {
+    materialize_with_git_timeout(spec, staging, archive_sha256, DEFAULT_GIT_TIMEOUT).await
+}
+
+/// Like [`materialize`], with an explicit per-command timeout for git sources.
+pub async fn materialize_with_git_timeout(
+    spec: &SourceSpec,
+    staging: &Path,
+    archive_sha256: Option<&str>,
+    git_timeout: Duration,
+) -> PackageResult<MaterializedSource> {
     match spec {
         SourceSpec::Local { path } => {
             copy_local_package(path, staging)?;
@@ -189,7 +243,7 @@ pub async fn materialize(
             })
         }
         SourceSpec::Git { url, reference } => {
-            let commit = clone_git(url, reference.as_deref(), staging)?;
+            let commit = clone_git(url, reference.as_deref(), staging, git_timeout).await?;
             Ok(MaterializedSource {
                 source: spec.canonical_string(),
                 resolved: ResolvedSource {
@@ -334,7 +388,12 @@ fn copy_tree(from: &Path, to: &Path, root: &Path) -> PackageResult<()> {
     Ok(())
 }
 
-fn clone_git(url: &str, reference: Option<&str>, staging: &Path) -> PackageResult<String> {
+async fn clone_git(
+    url: &str,
+    reference: Option<&str>,
+    staging: &Path,
+    git_timeout: Duration,
+) -> PackageResult<String> {
     let mut clone = Command::new("git");
     clone
         .arg("clone")
@@ -342,7 +401,13 @@ fn clone_git(url: &str, reference: Option<&str>, staging: &Path) -> PackageResul
         .arg("--")
         .arg(url)
         .arg(staging.as_os_str());
-    git_stdout(clone, &format!("git clone of `{url}`"), ErrorKind::Upstream)?;
+    git_stdout(
+        clone,
+        &format!("git clone of `{url}`"),
+        ErrorKind::Upstream,
+        git_timeout,
+    )
+    .await?;
     if let Some(reference) = reference {
         let mut checkout = Command::new("git");
         checkout
@@ -356,7 +421,9 @@ fn clone_git(url: &str, reference: Option<&str>, staging: &Path) -> PackageResul
             checkout,
             &format!("git checkout of ref `{reference}` in `{url}`"),
             ErrorKind::NotFound,
-        )?;
+            git_timeout,
+        )
+        .await?;
     }
     let mut rev_parse = Command::new("git");
     rev_parse
@@ -364,7 +431,13 @@ fn clone_git(url: &str, reference: Option<&str>, staging: &Path) -> PackageResul
         .arg(staging.as_os_str())
         .arg("rev-parse")
         .arg("HEAD");
-    let commit = git_stdout(rev_parse, "git rev-parse HEAD", ErrorKind::Internal)?;
+    let commit = git_stdout(
+        rev_parse,
+        "git rev-parse HEAD",
+        ErrorKind::Internal,
+        git_timeout,
+    )
+    .await?;
     let commit = commit.trim().to_string();
     if commit.len() < 7 || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(internal_error(format!(
@@ -388,13 +461,15 @@ fn clone_git(url: &str, reference: Option<&str>, staging: &Path) -> PackageResul
     Ok(commit)
 }
 
-fn git_stdout(
+async fn git_stdout(
     mut command: Command,
     context: &str,
     failure_kind: ErrorKind,
+    timeout: Duration,
 ) -> PackageResult<String> {
     command.env("GIT_TERMINAL_PROMPT", "0");
-    let output = run_git_command(command)?;
+    command.kill_on_drop(true);
+    let output = run_git_command(command, context, timeout).await?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let message = if stderr.is_empty() {
@@ -407,8 +482,20 @@ fn git_stdout(
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-fn run_git_command(mut command: Command) -> PackageResult<Output> {
-    command.output().map_err(|error| {
+async fn run_git_command(
+    mut command: Command,
+    context: &str,
+    timeout: Duration,
+) -> PackageResult<Output> {
+    let result = tokio::time::timeout(timeout, command.output())
+        .await
+        .map_err(|_| {
+            LoomError::new(
+                ErrorKind::Timeout,
+                format!("{context} timed out after {}s", timeout.as_secs()),
+            )
+        })?;
+    result.map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             config_error("git executable not found; git is required for git package sources")
         } else {
@@ -497,6 +584,8 @@ fn extract_tar_gz(bytes: &[u8], destination: &Path) -> PackageResult<()> {
                 fs::create_dir_all(parent)
                     .map_err(|error| io_error("create archive directory", parent, error))?;
             }
+            #[cfg(unix)]
+            let header_mode = entry.header().mode().ok();
             let mut file = fs::File::create(&out_path)
                 .map_err(|error| io_error("create extracted file", &out_path, error))?;
             let remaining = MAX_ARCHIVE_BYTES.saturating_sub(total_bytes);
@@ -508,6 +597,17 @@ fn extract_tar_gz(bytes: &[u8], destination: &Path) -> PackageResult<()> {
                     "tar.gz archive expands beyond the {MAX_ARCHIVE_BYTES} byte limit"
                 )));
             }
+            #[cfg(unix)]
+            if let Some(mode) = header_mode {
+                let exec_bits = mode & 0o111;
+                if exec_bits != 0 {
+                    use std::os::unix::fs::PermissionsExt;
+                    file.set_permissions(fs::Permissions::from_mode(0o644 | exec_bits))
+                        .map_err(|error| {
+                            io_error("set extracted file permissions", &out_path, error)
+                        })?;
+                }
+            }
             total_bytes += written;
         } else {
             return Err(invalid_request(format!(
@@ -516,6 +616,54 @@ fn extract_tar_gz(bytes: &[u8], destination: &Path) -> PackageResult<()> {
             )));
         }
     }
+    strip_single_wrapper_dir(destination)?;
+    Ok(())
+}
+
+/// Strips one common top-level wrapper directory (for example GitHub release
+/// tarballs) when `manifest.toml` is absent at root and present directly
+/// inside that sole directory.
+fn strip_single_wrapper_dir(destination: &Path) -> PackageResult<()> {
+    if fs::symlink_metadata(destination.join("manifest.toml")).is_ok() {
+        return Ok(());
+    }
+    let mut entries = fs::read_dir(destination)
+        .map_err(|error| io_error("read extracted archive root", destination, error))?;
+    let Some(first) = entries.next() else {
+        return Ok(());
+    };
+    let first =
+        first.map_err(|error| io_error("read extracted archive entry", destination, error))?;
+    if entries.next().is_some() {
+        return Ok(());
+    }
+    let wrapper = first.path();
+    let meta = fs::symlink_metadata(&wrapper)
+        .map_err(|error| io_error("inspect extracted wrapper directory", &wrapper, error))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Ok(());
+    }
+    let nested_manifest = wrapper.join("manifest.toml");
+    let Ok(nested_meta) = fs::symlink_metadata(&nested_manifest) else {
+        return Ok(());
+    };
+    if nested_meta.file_type().is_symlink() || !nested_meta.is_file() {
+        return Ok(());
+    }
+    let temp_wrapper = unique_sibling(destination, "unwrap")?;
+    fs::rename(&wrapper, &temp_wrapper)
+        .map_err(|error| io_error("stage wrapper directory", &wrapper, error))?;
+    let inner_entries = fs::read_dir(&temp_wrapper)
+        .map_err(|error| io_error("read wrapper directory", &temp_wrapper, error))?;
+    for entry in inner_entries {
+        let entry = entry
+            .map_err(|error| io_error("read wrapper directory entry", &temp_wrapper, error))?;
+        let from = entry.path();
+        let to = destination.join(entry.file_name());
+        fs::rename(&from, &to).map_err(|error| io_error("hoist archive entry", &to, error))?;
+    }
+    fs::remove_dir(&temp_wrapper)
+        .map_err(|error| io_error("remove wrapper directory", &temp_wrapper, error))?;
     Ok(())
 }
 

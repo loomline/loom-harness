@@ -3,13 +3,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use loom_ext::{
-    ExtensionManifest, HostCapabilities, HostCompatibility, PackageMetadata, parse_manifest_toml,
-};
+use loom_ext::{ExtensionManifest, HostCapabilities, HostCompatibility, PackageMetadata};
 use serde::Serialize;
 
 use crate::digest::package_tree_digest;
-use crate::error::{PackageResult, io_error, not_found};
+use crate::error::{PackageResult, invalid_request, io_error, not_found};
 use crate::package::{PackageValidator, validate_package};
 use crate::policy::granted_capabilities;
 use crate::provenance::PackageProvenance;
@@ -66,21 +64,30 @@ pub fn inspect_package_with_validator(
     let root_meta = fs::symlink_metadata(root)
         .map_err(|error| io_error("inspect package root", root, error))?;
     if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
-        return Err(crate::error::invalid_request(format!(
+        return Err(invalid_request(format!(
             "package root `{}` must be a plain directory",
             root.display()
         )));
     }
-    if !root.join("manifest.toml").is_file() {
-        return Err(not_found(format!(
-            "package at `{}` is missing manifest.toml at its root",
-            root.display()
+    let manifest_path = root.join("manifest.toml");
+    let manifest_meta = match fs::symlink_metadata(&manifest_path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(not_found(format!(
+                "package at `{}` is missing manifest.toml at its root",
+                root.display()
+            )));
+        }
+        Err(error) => return Err(io_error("inspect manifest.toml", &manifest_path, error)),
+    };
+    if manifest_meta.file_type().is_symlink() || !manifest_meta.is_file() {
+        return Err(invalid_request(format!(
+            "package manifest `{}` must be a regular file",
+            manifest_path.display()
         )));
     }
-    let manifest_source = fs::read_to_string(root.join("manifest.toml"))
-        .map_err(|error| io_error("read manifest.toml", &root.join("manifest.toml"), error))?;
-    let manifest = parse_manifest_toml(&manifest_source)?;
     let validated = validate_package(root, host, validator)?;
+    let manifest = validated.manifest;
     let digest = package_tree_digest(root)?;
     Ok(PackageInspection {
         root: root.to_path_buf(),
