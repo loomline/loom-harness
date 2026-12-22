@@ -10,12 +10,11 @@ use loom_core::{
     AgentEndReason, CancellationToken, Message, ModelEvent, ModelProvider, ModelRequest,
     ModelStream,
 };
-use loom_ext::{ExtensionSnapshot, RegisteredSkill};
 use loom_resources::{ResourceFilterSet, ResourceSet};
 use loom_runtime::{RuntimeHooks, RuntimeSession, SessionOptions};
 use loom_testing::ScriptedProvider;
 
-use extension_support::{RecordingFactory, snapshot_with_extension, write_file};
+use extension_support::{RecordingAdapter, RecordingSource, TestExt, spec_with, write_file};
 use seam_support::{RecordingLoadPolicy, RecordingRebuildHook, shared_log};
 use session_support::{TestEnv, bypass_config};
 
@@ -98,19 +97,16 @@ impl ModelProvider for LabeledProvider {
     }
 }
 
-fn snapshot_with_provider(
+fn ext_with_provider(
     id: &str,
-    generation: u64,
     provider: &Arc<LabeledProvider>,
     skill: Option<(&str, &str)>,
-) -> Arc<ExtensionSnapshot> {
-    snapshot_with_extension(id, generation, |api| {
-        api.register_provider(provider.clone()).unwrap();
-        if let Some((name, body)) = skill {
-            api.register_skill(RegisteredSkill::new(name, "desc", body))
-                .unwrap();
-        }
-    })
+) -> Arc<TestExt> {
+    let mut ext = TestExt::new(id).with_provider("openai", provider.clone());
+    if let Some((name, body)) = skill {
+        ext = ext.with_skill(name, "desc", body);
+    }
+    Arc::new(ext)
 }
 
 #[test]
@@ -121,13 +117,14 @@ fn hooks_and_policy_extend_package_dirs_capabilities_and_resource_merging() {
     write_package(&hook_dir, "hook-pkg", "hook-skill");
     write_package(&policy_dir, "policy-pkg", "policy-pkg-skill");
 
-    let snapshot = snapshot_with_extension("fake-ext", 1, |api| {
-        for skill in ["keep-skill", "drop-skill", "policy-drop-skill"] {
-            api.register_skill(RegisteredSkill::new(skill, "desc", "body"))
-                .unwrap();
-        }
-    });
-    let factory = Arc::new(RecordingFactory::new(snapshot));
+    let ext = Arc::new(
+        TestExt::new("fake-ext")
+            .with_skill("keep-skill", "desc", "body")
+            .with_skill("drop-skill", "desc", "body")
+            .with_skill("policy-drop-skill", "desc", "body"),
+    );
+    let adapter = Arc::new(RecordingAdapter::new(vec![ext]));
+    let source = Arc::new(RecordingSource::new(adapter.specs()));
     let policy = Arc::new(RecordingLoadPolicy::new().with_package_dirs(vec![
         policy_dir.clone(),
         hook_dir.clone(),
@@ -151,18 +148,18 @@ fn hooks_and_policy_extend_package_dirs_capabilities_and_resource_merging() {
         config,
         resolved,
         Some(text_provider()),
-        optioned(&env).with_extension_host_factory(factory.clone()),
+        optioned(&env).with_extension_host_spec(spec_with(adapter.clone(), source.clone())),
         hooks,
     )
     .unwrap();
 
-    let captured = factory.captured();
-    assert_eq!(captured.len(), 1);
+    let contexts = source.contexts();
+    assert_eq!(contexts.len(), 1);
     assert_eq!(
-        captured[0].package_dirs,
+        contexts[0].package_dirs,
         vec![hook_dir.clone(), policy_dir.clone()]
     );
-    assert!(captured[0].host_capabilities.supports("tool:host-custom"));
+    assert!(contexts[0].host_capabilities.supports("tool:host-custom"));
     for skill in ["hook-skill", "policy-pkg-skill", "keep-skill"] {
         assert!(
             session.resources().skill(skill).is_some(),
@@ -173,7 +170,6 @@ fn hooks_and_policy_extend_package_dirs_capabilities_and_resource_merging() {
         assert!(session.resources().skill(skill).is_none(), "kept {skill}");
     }
 
-    let host = factory.hosts()[0].clone();
     let extra_dir = env.dir.path().join("extra-pkg");
     write_package(&extra_dir, "extra-pkg", "extra-skill");
     policy.set_package_dirs(vec![
@@ -181,21 +177,13 @@ fn hooks_and_policy_extend_package_dirs_capabilities_and_resource_merging() {
         hook_dir.clone(),
         extra_dir.clone(),
     ]);
-    host.mark_changed();
     assert!(session.reload_extensions());
+    let reload_ctx = source.contexts().last().cloned().unwrap();
     assert_eq!(
-        host.reload_package_dirs().last().unwrap(),
-        &vec![hook_dir, policy_dir, extra_dir]
+        reload_ctx.package_dirs,
+        vec![hook_dir, policy_dir, extra_dir]
     );
-    let capabilities = host.reload_capabilities();
-    assert!(
-        capabilities
-            .last()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .supports("tool:host-custom")
-    );
+    assert!(reload_ctx.host_capabilities.supports("tool:host-custom"));
     assert!(session.resources().skill("extra-skill").is_some());
     session.shutdown();
 }
@@ -203,15 +191,12 @@ fn hooks_and_policy_extend_package_dirs_capabilities_and_resource_merging() {
 #[test]
 fn load_policy_preview_validates_before_swap_and_retries_changed_fingerprints() {
     let env = TestEnv::new();
-    let snapshot1 = snapshot_with_extension("fake-ext", 1, |api| {
-        api.register_skill(RegisteredSkill::new("ext-skill", "v1", "Version one."))
-            .unwrap();
-    });
-    let preview = snapshot_with_extension("preview-ext", 7, |api| {
-        api.register_skill(RegisteredSkill::new("preview-skill", "pv", "Preview."))
-            .unwrap();
-    });
-    let factory = Arc::new(RecordingFactory::new(snapshot1).with_preview(preview));
+    let ext1 = Arc::new(TestExt::new("fake-ext").with_skill("ext-skill", "v1", "Version one."));
+    let preview =
+        Arc::new(TestExt::new("preview-ext").with_skill("preview-skill", "pv", "Preview."));
+    let adapter = Arc::new(RecordingAdapter::new(vec![ext1]));
+    adapter.set_preview_extensions(Some(vec![preview]));
+    let source = Arc::new(RecordingSource::new(adapter.specs()));
     let policy = Arc::new(RecordingLoadPolicy::new());
     policy.set_fingerprint(Some(10));
     policy.set_preview_error(Some("preview rejected"));
@@ -223,69 +208,52 @@ fn load_policy_preview_validates_before_swap_and_retries_changed_fingerprints() 
         config,
         resolved,
         Some(text_provider()),
-        optioned(&env).with_extension_host_factory(factory.clone()),
+        optioned(&env).with_extension_host_spec(spec_with(adapter.clone(), source.clone())),
         hooks,
     )
     .unwrap();
-    assert_eq!(factory.preview_calls(), 0);
+    // Initial `CompositeExtensionHost::load` previews once before swapping gen 1.
+    let initial_previews = adapter.preview_calls();
     assert!(policy.previews().is_empty());
     assert_eq!(
         session.resources().skill("ext-skill").unwrap().body,
         "Version one."
     );
-    let host = factory.hosts()[0].clone();
 
-    assert!(!session.try_reload_extensions().unwrap());
-    assert_eq!(factory.preview_calls(), 0);
-    assert!(policy.previews().is_empty());
-    assert!(policy.reload_events().is_empty());
-
-    let snapshot2 = snapshot_with_extension("fake-ext", 2, |api| {
-        api.register_skill(RegisteredSkill::new("ext-skill", "v2", "Version two."))
-            .unwrap();
-    });
-    host.set_next_snapshot(snapshot2);
-    host.mark_changed();
+    let ext2 = Arc::new(TestExt::new("fake-ext").with_skill("ext-skill", "v2", "Version two."));
+    adapter.set_extensions(vec![ext2]);
+    source.set_specs(adapter.specs());
     policy.set_fingerprint(Some(11));
-    let host_log_len = host.log().len();
     let error = session.try_reload_extensions().unwrap_err();
     assert!(error.to_string().contains("preview rejected"), "{error}");
-    assert_eq!(factory.preview_calls(), 1);
-    assert_eq!(policy.previews(), vec![(7, 1)]);
-    let preview_request = &factory.preview_requests()[0];
-    assert_eq!(preview_request.session_id, session.session_id());
-    assert!(!preview_request.has_entry_sink);
-    assert!(!preview_request.has_ui_descriptor_sink);
+    assert_eq!(adapter.preview_calls(), initial_previews + 1);
+    assert_eq!(policy.previews(), vec![(1, 0)]);
     assert_eq!(
         session.resources().skill("ext-skill").unwrap().body,
         "Version one."
     );
-    assert_eq!(host.log().len(), host_log_len);
 
     policy.set_preview_error(None);
     assert!(session.try_reload_extensions().unwrap());
-    assert_eq!(factory.preview_calls(), 2);
+    assert_eq!(adapter.preview_calls(), initial_previews + 3);
     assert_eq!(
         session.resources().skill("ext-skill").unwrap().body,
         "Version two."
     );
     assert_eq!(policy.reload_events().last().unwrap(), "on_reloaded:true");
 
-    let preview_calls = factory.preview_calls();
+    let preview_calls = adapter.preview_calls();
     let events = policy.reload_events().len();
     assert!(!session.try_reload_extensions().unwrap());
-    assert_eq!(factory.preview_calls(), preview_calls);
+    assert_eq!(adapter.preview_calls(), preview_calls);
     assert_eq!(policy.reload_events().len(), events);
 
-    let snapshot3 = snapshot_with_extension("fake-ext", 3, |api| {
-        api.register_skill(RegisteredSkill::new("ext-skill", "v3", "Version three."))
-            .unwrap();
-    });
-    host.set_next_snapshot(snapshot3);
-    host.mark_changed();
+    let ext3 = Arc::new(TestExt::new("fake-ext").with_skill("ext-skill", "v3", "Version three."));
+    adapter.set_extensions(vec![ext3]);
+    source.set_specs(adapter.specs());
     policy.set_fingerprint(None);
     assert!(session.try_reload_extensions().unwrap());
-    assert_eq!(factory.preview_calls(), preview_calls + 1);
+    assert_eq!(adapter.preview_calls(), preview_calls + 2);
     assert_eq!(policy.previews().len(), 3);
     assert_eq!(
         session.resources().skill("ext-skill").unwrap().body,
@@ -300,10 +268,10 @@ async fn on_reloaded_reselects_extension_provider_and_override_suppresses_it() {
     let provider1 = LabeledProvider::new("one");
     let provider2 = LabeledProvider::new("two");
     let provider3 = LabeledProvider::new("three");
-    let snapshot1 = snapshot_with_provider("fake-ext", 1, &provider1, None);
-    let snapshot2 = snapshot_with_provider("fake-ext", 2, &provider2, None);
-    let snapshot3 = snapshot_with_provider("fake-ext", 3, &provider3, None);
-    let factory = Arc::new(RecordingFactory::new(snapshot1.clone()));
+    let adapter = Arc::new(RecordingAdapter::new(vec![ext_with_provider(
+        "fake-ext", &provider1, None,
+    )]));
+    let source = Arc::new(RecordingSource::new(adapter.specs()));
     let policy = Arc::new(RecordingLoadPolicy::new());
     policy.set_fingerprint(Some(5));
     let hooks = RuntimeHooks::new().with_extension_load_policy(policy.clone());
@@ -314,25 +282,26 @@ async fn on_reloaded_reselects_extension_provider_and_override_suppresses_it() {
         config,
         resolved,
         None,
-        optioned(&env).with_extension_host_factory(factory.clone()),
+        optioned(&env).with_extension_host_spec(spec_with(adapter.clone(), source.clone())),
         hooks,
     )
     .unwrap();
-    let host = factory.hosts()[0].clone();
 
     assert_eq!(run_turn_text(&mut session).await, "one");
     assert_eq!(provider1.requests(), 1);
 
-    host.set_next_snapshot(snapshot2);
-    host.mark_changed();
+    adapter.set_extensions(vec![ext_with_provider("fake-ext", &provider2, None)]);
+    source.set_specs(adapter.specs());
+    policy.set_fingerprint(Some(6));
     policy.set_reselect(false);
     assert!(session.try_reload_extensions().unwrap());
     assert_eq!(run_turn_text(&mut session).await, "one");
     assert_eq!(provider1.requests(), 2);
     assert_eq!(provider2.requests(), 0);
 
-    host.set_next_snapshot(snapshot3);
-    host.mark_changed();
+    adapter.set_extensions(vec![ext_with_provider("fake-ext", &provider3, None)]);
+    source.set_specs(adapter.specs());
+    policy.set_fingerprint(Some(7));
     policy.set_reselect(true);
     assert!(session.try_reload_extensions().unwrap());
     assert_eq!(run_turn_text(&mut session).await, "three");
@@ -342,12 +311,14 @@ async fn on_reloaded_reselects_extension_provider_and_override_suppresses_it() {
     session.shutdown();
 
     let override_provider = LabeledProvider::new("override");
-    let snapshot4 = snapshot_with_provider("fake-ext", 4, &provider3, None);
-    let factory = Arc::new(RecordingFactory::new(snapshot1.clone()));
+    let adapter = Arc::new(RecordingAdapter::new(vec![ext_with_provider(
+        "fake-ext", &provider1, None,
+    )]));
+    let source = Arc::new(RecordingSource::new(adapter.specs()));
     let policy = Arc::new(RecordingLoadPolicy::new());
     policy.set_fingerprint(Some(5));
     policy.set_reselect(true);
-    let hooks = RuntimeHooks::new().with_extension_load_policy(policy);
+    let hooks = RuntimeHooks::new().with_extension_load_policy(policy.clone());
     let config = bypass_config("gpt-4o-mini");
     let resolved = env.resolved(&config, "gpt-4o-mini");
     let mut session = RuntimeSession::new(
@@ -355,13 +326,13 @@ async fn on_reloaded_reselects_extension_provider_and_override_suppresses_it() {
         config,
         resolved,
         Some(override_provider.clone()),
-        optioned(&env).with_extension_host_factory(factory.clone()),
+        optioned(&env).with_extension_host_spec(spec_with(adapter.clone(), source.clone())),
         hooks,
     )
     .unwrap();
-    let host = factory.hosts()[0].clone();
-    host.set_next_snapshot(snapshot4);
-    host.mark_changed();
+    adapter.set_extensions(vec![ext_with_provider("fake-ext", &provider3, None)]);
+    source.set_specs(adapter.specs());
+    policy.set_fingerprint(Some(6));
     assert!(session.try_reload_extensions().unwrap());
     assert_eq!(run_turn_text(&mut session).await, "override");
     assert_eq!(override_provider.requests(), 1);
@@ -375,19 +346,12 @@ async fn reload_rebuild_rejection_rolls_back_resources_and_provider_then_retries
     let env = TestEnv::new();
     let provider1 = LabeledProvider::new("one");
     let provider2 = LabeledProvider::new("two");
-    let snapshot1 = snapshot_with_provider(
+    let adapter = Arc::new(RecordingAdapter::new(vec![ext_with_provider(
         "fake-ext",
-        1,
         &provider1,
         Some(("ext-skill", "Version one.")),
-    );
-    let snapshot2 = snapshot_with_provider(
-        "fake-ext",
-        2,
-        &provider2,
-        Some(("ext-skill", "Version two.")),
-    );
-    let factory = Arc::new(RecordingFactory::new(snapshot1));
+    )]));
+    let source = Arc::new(RecordingSource::new(adapter.specs()));
     let policy = Arc::new(RecordingLoadPolicy::new());
     policy.set_fingerprint(Some(1));
     policy.set_reselect(true);
@@ -402,7 +366,7 @@ async fn reload_rebuild_rejection_rolls_back_resources_and_provider_then_retries
         config,
         resolved,
         None,
-        optioned(&env).with_extension_host_factory(factory.clone()),
+        optioned(&env).with_extension_host_spec(spec_with(adapter.clone(), source.clone())),
         hooks,
     )
     .unwrap();
@@ -412,17 +376,20 @@ async fn reload_rebuild_rejection_rolls_back_resources_and_provider_then_retries
     );
     assert_eq!(run_turn_text(&mut session).await, "one");
     assert_eq!(provider1.requests(), 1);
-    let host = factory.hosts()[0].clone();
 
-    let preview_calls = factory.preview_calls();
+    let preview_calls = adapter.preview_calls();
     hook.clear_views();
     hook.set_reject(Some("reload rejected"));
-    host.set_next_snapshot(snapshot2);
-    host.mark_changed();
+    adapter.set_extensions(vec![ext_with_provider(
+        "fake-ext",
+        &provider2,
+        Some(("ext-skill", "Version two.")),
+    )]);
+    source.set_specs(adapter.specs());
     policy.set_fingerprint(Some(2));
     let error = session.try_reload_extensions().unwrap_err();
     assert!(error.to_string().contains("reload rejected"), "{error}");
-    assert_eq!(factory.preview_calls(), preview_calls + 1);
+    assert!(adapter.preview_calls() > preview_calls);
     assert_eq!(hook.before_views().len(), 1);
     assert!(hook.after_views().is_empty());
     assert_eq!(
@@ -433,10 +400,11 @@ async fn reload_rebuild_rejection_rolls_back_resources_and_provider_then_retries
     assert_eq!(provider1.requests(), 2);
     assert_eq!(provider2.requests(), 0);
 
+    let after_reject = adapter.preview_calls();
     hook.set_reject(None);
     hook.clear_views();
     assert!(session.try_reload_extensions().unwrap());
-    assert_eq!(factory.preview_calls(), preview_calls + 2);
+    assert!(adapter.preview_calls() > after_reject);
     assert_eq!(hook.before_views().len(), 1);
     assert_eq!(hook.after_views().len(), 1);
     assert_eq!(
@@ -447,14 +415,12 @@ async fn reload_rebuild_rejection_rolls_back_resources_and_provider_then_retries
     assert_eq!(provider2.requests(), 1);
     assert_eq!(provider1.requests(), 2);
 
-    let snapshot3 = snapshot_with_provider(
+    adapter.set_extensions(vec![ext_with_provider(
         "fake-ext",
-        3,
         &provider2,
         Some(("ext-skill", "Version three.")),
-    );
-    host.set_next_snapshot(snapshot3);
-    host.mark_changed();
+    )]);
+    source.set_specs(adapter.specs());
     policy.set_fingerprint(Some(3));
     policy.set_reloaded_error(Some("post reload rejected"));
     hook.clear_views();

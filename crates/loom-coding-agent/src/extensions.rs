@@ -3,12 +3,12 @@
 use std::sync::Arc;
 
 use loom_core::{LoomError, ModelProvider};
-use loom_ext::ExtensionRuntimeHost;
+use loom_ext_host::CompositeExtensionHost;
 use loom_providers::{ApiKeyStore, RequestHeaderHook};
 
 use crate::config::{self, Config, ResolvedModel};
 
-pub(crate) type Extensions = Option<Arc<dyn ExtensionRuntimeHost>>;
+pub(crate) type Extensions = Option<Arc<CompositeExtensionHost>>;
 
 /// Extension-host tool set used by subagent derivation tests.
 #[cfg(test)]
@@ -27,12 +27,12 @@ pub(crate) fn select_provider_lua(
     header_hook: Option<Arc<dyn RequestHeaderHook>>,
 ) -> Result<Arc<dyn ModelProvider>, LoomError> {
     if let Some(host) = extensions.as_ref()
-        && let Some((_, provider)) = host
+        && let Some(entry) = host
+            .contributions()
             .providers()
-            .into_iter()
-            .find(|(name, _)| name == &resolved.provider)
+            .find(|provider| provider.name == resolved.provider)
     {
-        return Ok(provider);
+        return Ok(Arc::clone(&entry.provider));
     }
     config
         .disabled_builtins()

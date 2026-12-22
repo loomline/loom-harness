@@ -13,15 +13,16 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::UnboundedSender;
-use loom_core::{CancellationToken, LoomError, ModelEvent, ToolUpdateSender};
+use loom_core::{CancellationToken, ModelEvent, ToolUpdateSender};
 use loom_ext::abi::{AbiExecutionScope, CapabilityGrant, HostServiceRouter};
 use mlua::{HookTriggers, Lua, Value, VmState};
 use serde_json::Value as JsonValue;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::convert::{LuaReply, json_to_lua, lua_to_json, reply_from_value};
+use crate::convert::{LuaReply, json_to_lua, reply_from_value};
 use crate::isolated::bridge::build_isolated_ctx;
 use crate::isolated::lua_api::{IsolatedRegistration, IsolatedSetupState, setup_isolated_lua};
+use crate::isolated::stream::handle_stream_provider;
 use crate::runtime::CALLBACKS_KEY;
 
 pub(crate) const INSTRUCTION_HOOK_INTERVAL: u32 = 1_024;
@@ -39,6 +40,8 @@ pub(crate) struct ActiveVmCall {
     pub(crate) cancel: CancellationToken,
     pub(crate) updates: Option<ToolUpdateSender>,
     pub(crate) deadline: Option<Instant>,
+    pub(crate) call_id: Option<String>,
+    pub(crate) nested_depth: usize,
 }
 
 enum VmCommand {
@@ -63,6 +66,7 @@ enum VmCommand {
         args: JsonValue,
         call_id: String,
         tool_name: String,
+        nested_depth: usize,
         scope: AbiExecutionScope,
         cancel: CancellationToken,
         cancel_flag: Arc<AtomicBool>,
@@ -85,6 +89,7 @@ enum VmCommand {
         cancel: CancellationToken,
         events: UnboundedSender<ModelEvent>,
     },
+    ClearEphemeral,
     Shutdown,
 }
 
@@ -259,11 +264,15 @@ impl IsolatedVm {
     fn send(&self, command: VmCommand) -> Result<(), String> {
         let sender = self.inner.sender.lock().unwrap_or_else(|e| e.into_inner());
         let Some(sender) = sender.as_ref() else {
-            return Err("isolated lua vm is shut down".to_string());
+            return Err("stale extension generation: isolated lua vm is shut down".to_string());
         };
         sender
             .send(command)
-            .map_err(|_| "isolated lua vm is shut down".to_string())
+            .map_err(|_| "stale extension generation: isolated lua vm is shut down".to_string())
+    }
+
+    pub(crate) fn clear_ephemeral(&self) -> Result<(), String> {
+        self.send(VmCommand::ClearEphemeral)
     }
 
     pub(crate) async fn execute_script(
@@ -286,7 +295,9 @@ impl IsolatedVm {
         })?;
         let outcome = await_with_cancel(&mut rx, &cancel, &cancel_flag)
             .await
-            .map_err(|_| "isolated lua vm stopped before replying".to_string());
+            .map_err(|_| {
+                "stale extension generation: isolated lua vm stopped before replying".to_string()
+            });
         cancel_guard.disarm();
         outcome
     }
@@ -314,9 +325,32 @@ impl IsolatedVm {
         })?;
         let outcome = await_with_cancel(&mut rx, &cancel, &cancel_flag)
             .await
-            .map_err(|_| "isolated lua vm stopped before replying".to_string())?;
+            .map_err(|_| {
+                "stale extension generation: isolated lua vm stopped before replying".to_string()
+            })?;
         cancel_guard.disarm();
         outcome
+    }
+
+    /// Enqueues a lifecycle callback onto the actor's FIFO mailbox without
+    /// waiting for completion. Used for notification events (such as
+    /// `extension_input_result`) that may be emitted while the actor thread is
+    /// blocked inside a synchronous host-service call (`block_on_context`).
+    pub(crate) fn enqueue_invoke(
+        &self,
+        callback_key: String,
+        payload: JsonValue,
+        scope: AbiExecutionScope,
+    ) -> Result<(), String> {
+        let (tx, _rx) = oneshot::channel();
+        self.send(VmCommand::Invoke {
+            callback_key,
+            payload,
+            scope,
+            cancel: CancellationToken::new(),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            reply: tx,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -326,6 +360,7 @@ impl IsolatedVm {
         args: JsonValue,
         call_id: String,
         tool_name: String,
+        nested_depth: usize,
         scope: AbiExecutionScope,
         cancel: CancellationToken,
         updates: Option<ToolUpdateSender>,
@@ -341,6 +376,7 @@ impl IsolatedVm {
             args,
             call_id,
             tool_name,
+            nested_depth,
             scope,
             cancel: cancel.clone(),
             cancel_flag: Arc::clone(&cancel_flag),
@@ -349,7 +385,9 @@ impl IsolatedVm {
         })?;
         let outcome = await_with_cancel(&mut rx, &cancel, &cancel_flag)
             .await
-            .map_err(|_| "isolated lua vm stopped before replying".to_string())?;
+            .map_err(|_| {
+                "stale extension generation: isolated lua vm stopped before replying".to_string()
+            })?;
         cancel_guard.disarm();
         outcome
     }
@@ -377,7 +415,9 @@ impl IsolatedVm {
         })?;
         let outcome = await_with_cancel(&mut rx, &cancel, &cancel_flag)
             .await
-            .map_err(|_| "isolated lua vm stopped before replying".to_string())?;
+            .map_err(|_| {
+                "stale extension generation: isolated lua vm stopped before replying".to_string()
+            })?;
         cancel_guard.disarm();
         outcome
     }
@@ -448,17 +488,165 @@ async fn await_with_cancel<T>(
     }
 }
 
-/// Converts one Lua provider event table into a model event. The legacy
-/// `{ type = "error", error = "message" }` shorthand remains accepted.
-pub(crate) fn parse_provider_event(item: JsonValue, name: &str) -> Result<ModelEvent, String> {
-    if let JsonValue::Object(map) = &item
-        && map.get("type").and_then(JsonValue::as_str) == Some("error")
-        && let Some(JsonValue::String(message)) = map.get("error")
-    {
-        return Ok(ModelEvent::Error(LoomError::provider(message.clone())));
+#[allow(clippy::too_many_arguments)]
+fn dispatch_vm_command(
+    command: VmCommand,
+    lua: &Lua,
+    state: &Rc<RefCell<IsolatedSetupState>>,
+    deadline: &Rc<Cell<Option<Instant>>>,
+    active_cancel: &Rc<RefCell<Option<Arc<AtomicBool>>>>,
+    callback_timeout: Duration,
+    runtime_errors: &Arc<Mutex<Vec<String>>>,
+) -> bool {
+    match command {
+        VmCommand::Shutdown => return true,
+        VmCommand::ClearEphemeral => {
+            state.borrow_mut().ephemeral.clear();
+        }
+        VmCommand::ExecuteScript {
+            source,
+            script,
+            scope,
+            cancel,
+            cancel_flag,
+            reply,
+        } => {
+            let outcome = execute_script_on_vm(
+                lua,
+                state,
+                deadline,
+                active_cancel,
+                callback_timeout,
+                source,
+                script,
+                scope,
+                cancel,
+                cancel_flag,
+            );
+            let _ = reply.send(outcome);
+        }
+        VmCommand::Invoke {
+            callback_key,
+            payload,
+            scope,
+            cancel,
+            cancel_flag,
+            reply,
+        } => {
+            let res = invoke_on_vm(
+                lua,
+                state,
+                deadline,
+                active_cancel,
+                callback_timeout,
+                callback_key,
+                scope,
+                cancel,
+                cancel_flag,
+                None,
+                None,
+                0,
+                |lua, state| {
+                    let event_val = json_to_lua(lua, &payload)
+                        .map_err(|e| format!("failed to convert callback payload: {e}"))?;
+                    let ctx =
+                        build_isolated_ctx(lua, state, None, None).map_err(|e| e.to_string())?;
+                    Ok(vec![event_val, Value::Table(ctx)])
+                },
+            );
+            let _ = reply.send(res);
+        }
+        VmCommand::Tool {
+            callback_key,
+            args,
+            call_id,
+            tool_name,
+            nested_depth,
+            scope,
+            cancel,
+            cancel_flag,
+            updates,
+            reply,
+        } => {
+            let res = invoke_on_vm(
+                lua,
+                state,
+                deadline,
+                active_cancel,
+                callback_timeout,
+                callback_key,
+                scope,
+                cancel,
+                cancel_flag,
+                updates,
+                Some(call_id.clone()),
+                nested_depth,
+                |lua, state| {
+                    let args_val = json_to_lua(lua, &args)
+                        .map_err(|e| format!("failed to convert tool arguments: {e}"))?;
+                    let ctx = build_isolated_ctx(lua, state, Some(&call_id), Some(&tool_name))
+                        .map_err(|e| e.to_string())?;
+                    Ok(vec![args_val, Value::Table(ctx)])
+                },
+            );
+            let _ = reply.send(res);
+        }
+        VmCommand::Command {
+            callback_key,
+            args,
+            scope,
+            cancel,
+            cancel_flag,
+            reply,
+        } => {
+            let res = invoke_on_vm(
+                lua,
+                state,
+                deadline,
+                active_cancel,
+                callback_timeout,
+                callback_key,
+                scope,
+                cancel,
+                cancel_flag,
+                None,
+                None,
+                0,
+                |lua, state| {
+                    let args_val =
+                        Value::String(lua.create_string(&args).map_err(|e| e.to_string())?);
+                    let ctx =
+                        build_isolated_ctx(lua, state, None, None).map_err(|e| e.to_string())?;
+                    Ok(vec![args_val, Value::Table(ctx)])
+                },
+            );
+            let _ = reply.send(res);
+        }
+        VmCommand::StreamProvider {
+            callback_key,
+            name,
+            request,
+            scope,
+            cancel,
+            events,
+        } => {
+            handle_stream_provider(
+                lua,
+                state,
+                deadline,
+                active_cancel,
+                callback_timeout,
+                runtime_errors,
+                callback_key,
+                name,
+                request,
+                scope,
+                cancel,
+                events,
+            );
+        }
     }
-    serde_json::from_value::<ModelEvent>(item)
-        .map_err(|error| format!("invalid model event from extension provider `{name}`: {error}"))
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -473,7 +661,7 @@ async fn run_vm_loop(
     router: Arc<dyn HostServiceRouter>,
     shutdown: Arc<AtomicBool>,
     runtime_errors: Arc<Mutex<Vec<String>>>,
-    mut receiver: mpsc::UnboundedReceiver<VmCommand>,
+    receiver: mpsc::UnboundedReceiver<VmCommand>,
     init_tx: std::sync::mpsc::SyncSender<Result<(), String>>,
 ) {
     let lua = Lua::new();
@@ -489,6 +677,115 @@ async fn run_vm_loop(
         callback_timeout,
         router,
     )));
+    let shared_rx = Rc::new(RefCell::new(receiver));
+    {
+        let pump_lua = lua.clone();
+        let pump_state = Rc::clone(&state);
+        let pump_deadline = Rc::clone(&deadline);
+        let pump_cancel = Rc::clone(&active_cancel);
+        let pump_errors = Arc::clone(&runtime_errors);
+        let pump_shutdown = Arc::clone(&shutdown);
+        let pump_rx = Rc::clone(&shared_rx);
+        state.borrow_mut().router_pump = Some(Rc::new(
+            move |what, call, router, remaining, timeout, cancel_for_timeout| {
+                if remaining.is_zero() {
+                    cancel_for_timeout.cancel();
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "{what}: extension callback timed out after {} ms",
+                        timeout.as_millis()
+                    )));
+                }
+                let (reply_tx, reply_rx) =
+                    std::sync::mpsc::sync_channel::<Result<JsonValue, loom_core::LoomError>>(1);
+                let worker_cancel = cancel_for_timeout.clone();
+                let worker = std::thread::spawn(move || {
+                    let runtime = match tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(rt) => rt,
+                        Err(error) => {
+                            let _ = reply_tx.send(Err(loom_core::LoomError::new(
+                                loom_core::ErrorKind::Internal,
+                                format!("failed to start extension bridge runtime: {error}"),
+                            )));
+                            return;
+                        }
+                    };
+                    let outcome = runtime.block_on(async move {
+                        match tokio::time::timeout(remaining, router.invoke(call)).await {
+                            Ok(result) => result.map_err(|e| e.to_loom_error()),
+                            Err(_) => {
+                                worker_cancel.cancel();
+                                Err(loom_core::LoomError::new(
+                                    loom_core::ErrorKind::Timeout,
+                                    format!(
+                                        "extension callback timed out after {} ms",
+                                        timeout.as_millis()
+                                    ),
+                                ))
+                            }
+                        }
+                    });
+                    let _ = reply_tx.send(outcome);
+                });
+                let wait_until = Instant::now() + remaining;
+                let result = loop {
+                    match reply_rx.try_recv() {
+                        Ok(Ok(value)) => break Ok(value),
+                        Ok(Err(error)) => {
+                            break Err(mlua::Error::RuntimeError(format!(
+                                "{what}: {}",
+                                error.message
+                            )));
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            break Err(mlua::Error::RuntimeError(format!(
+                                "{what}: extension bridge thread panicked"
+                            )));
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    }
+                    if pump_shutdown.load(Ordering::Acquire) {
+                        cancel_for_timeout.cancel();
+                        break Err(mlua::Error::RuntimeError(format!(
+                            "{what}: extension vm shutting down"
+                        )));
+                    }
+                    if Instant::now() >= wait_until {
+                        cancel_for_timeout.cancel();
+                        break Err(mlua::Error::RuntimeError(format!(
+                            "{what}: extension callback timed out after {} ms",
+                            timeout.as_millis()
+                        )));
+                    }
+                    let next_cmd = pump_rx.borrow_mut().try_recv().ok();
+                    if let Some(cmd) = next_cmd {
+                        let stop = dispatch_vm_command(
+                            cmd,
+                            &pump_lua,
+                            &pump_state,
+                            &pump_deadline,
+                            &pump_cancel,
+                            timeout,
+                            &pump_errors,
+                        );
+                        if stop {
+                            pump_shutdown.store(true, Ordering::SeqCst);
+                        }
+                        continue;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                };
+                if result.is_ok() {
+                    let _ = worker.join();
+                } else {
+                    drop(worker);
+                }
+                result
+            },
+        ));
+    }
     if let Err(error) = setup_isolated_lua(&lua, &state) {
         let _ = init_tx.send(Err(error.to_string()));
         return;
@@ -524,147 +821,24 @@ async fn run_vm_loop(
     );
     let _ = init_tx.send(Ok(()));
 
-    while let Some(command) = receiver.recv().await {
+    loop {
+        let next = std::future::poll_fn(|cx| shared_rx.borrow_mut().poll_recv(cx)).await;
+        let Some(command) = next else {
+            break;
+        };
         if shutdown.load(Ordering::Acquire) {
             break;
         }
-        match command {
-            VmCommand::Shutdown => break,
-            VmCommand::ExecuteScript {
-                source,
-                script,
-                scope,
-                cancel,
-                cancel_flag,
-                reply,
-            } => {
-                let outcome = execute_script_on_vm(
-                    &lua,
-                    &state,
-                    &deadline,
-                    &active_cancel,
-                    callback_timeout,
-                    source,
-                    script,
-                    scope,
-                    cancel,
-                    cancel_flag,
-                );
-                let _ = reply.send(outcome);
-            }
-            VmCommand::Invoke {
-                callback_key,
-                payload,
-                scope,
-                cancel,
-                cancel_flag,
-                reply,
-            } => {
-                let res = invoke_on_vm(
-                    &lua,
-                    &state,
-                    &deadline,
-                    &active_cancel,
-                    callback_timeout,
-                    callback_key,
-                    scope,
-                    cancel,
-                    cancel_flag,
-                    None,
-                    |lua, state| {
-                        let event_val = json_to_lua(lua, &payload)
-                            .map_err(|e| format!("failed to convert callback payload: {e}"))?;
-                        let ctx = build_isolated_ctx(lua, state, None, None)
-                            .map_err(|e| e.to_string())?;
-                        Ok(vec![event_val, Value::Table(ctx)])
-                    },
-                );
-                let _ = reply.send(res);
-            }
-            VmCommand::Tool {
-                callback_key,
-                args,
-                call_id,
-                tool_name,
-                scope,
-                cancel,
-                cancel_flag,
-                updates,
-                reply,
-            } => {
-                let res = invoke_on_vm(
-                    &lua,
-                    &state,
-                    &deadline,
-                    &active_cancel,
-                    callback_timeout,
-                    callback_key,
-                    scope,
-                    cancel,
-                    cancel_flag,
-                    updates,
-                    |lua, state| {
-                        let args_val = json_to_lua(lua, &args)
-                            .map_err(|e| format!("failed to convert tool arguments: {e}"))?;
-                        let ctx = build_isolated_ctx(lua, state, Some(&call_id), Some(&tool_name))
-                            .map_err(|e| e.to_string())?;
-                        Ok(vec![args_val, Value::Table(ctx)])
-                    },
-                );
-                let _ = reply.send(res);
-            }
-            VmCommand::Command {
-                callback_key,
-                args,
-                scope,
-                cancel,
-                cancel_flag,
-                reply,
-            } => {
-                let res = invoke_on_vm(
-                    &lua,
-                    &state,
-                    &deadline,
-                    &active_cancel,
-                    callback_timeout,
-                    callback_key,
-                    scope,
-                    cancel,
-                    cancel_flag,
-                    None,
-                    |lua, state| {
-                        let args_val =
-                            Value::String(lua.create_string(&args).map_err(|e| e.to_string())?);
-                        let ctx = build_isolated_ctx(lua, state, None, None)
-                            .map_err(|e| e.to_string())?;
-                        Ok(vec![args_val, Value::Table(ctx)])
-                    },
-                );
-                let _ = reply.send(res);
-            }
-            VmCommand::StreamProvider {
-                callback_key,
-                name,
-                request,
-                scope,
-                cancel,
-                events,
-            } => {
-                handle_stream_provider(
-                    &lua,
-                    &state,
-                    &deadline,
-                    &active_cancel,
-                    callback_timeout,
-                    &runtime_errors,
-                    callback_key,
-                    name,
-                    request,
-                    scope,
-                    cancel,
-                    events,
-                );
-            }
+        if dispatch_vm_command(
+            command,
+            &lua,
+            &state,
+            &deadline,
+            &active_cancel,
+            callback_timeout,
+            &runtime_errors,
+        ) {
+            break;
         }
     }
 }
@@ -698,6 +872,8 @@ fn execute_script_on_vm(
             cancel,
             updates: None,
             deadline: Some(at),
+            call_id: None,
+            nested_depth: 0,
         });
     }
     *active_cancel.borrow_mut() = Some(cancel_flag);
@@ -735,6 +911,8 @@ fn invoke_on_vm<F>(
     cancel: CancellationToken,
     cancel_flag: Arc<AtomicBool>,
     updates: Option<ToolUpdateSender>,
+    call_id: Option<String>,
+    nested_depth: usize,
     build_args: F,
 ) -> Result<LuaReply, String>
 where
@@ -749,6 +927,8 @@ where
         cancel,
         updates,
         deadline: Some(at),
+        call_id,
+        nested_depth,
     });
     let result = (|| {
         let callbacks: mlua::Table = lua
@@ -770,203 +950,16 @@ where
             Err(e) => return Err(e.to_string()),
         };
         let args = build_args(lua, state)?;
-        *active_cancel.borrow_mut() = Some(cancel_flag);
-        deadline.set(Some(at));
+        let prev_cancel = active_cancel.borrow_mut().replace(cancel_flag);
+        let prev_deadline = deadline.replace(Some(at));
         let call_res = func
             .call::<Value>(mlua::MultiValue::from_vec(args))
             .map_err(|e| e.to_string())
             .and_then(reply_from_value);
-        deadline.set(None);
-        *active_cancel.borrow_mut() = None;
+        deadline.set(prev_deadline);
+        *active_cancel.borrow_mut() = prev_cancel;
         call_res
     })();
     state.borrow_mut().active_call = previous;
     result
-}
-
-fn fail_stream(
-    name: &str,
-    message: impl Into<String>,
-    events: &UnboundedSender<ModelEvent>,
-    runtime_errors: &Arc<Mutex<Vec<String>>>,
-) {
-    let message = message.into();
-    runtime_errors
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(format!("provider:{name}: {message}"));
-    let _ = events.unbounded_send(ModelEvent::Error(LoomError::provider(format!(
-        "extension provider `{name}` failed: {message}"
-    ))));
-}
-
-#[allow(clippy::too_many_arguments)]
-fn handle_stream_provider(
-    lua: &Lua,
-    state: &Rc<RefCell<IsolatedSetupState>>,
-    deadline: &Rc<Cell<Option<Instant>>>,
-    active_cancel: &Rc<RefCell<Option<Arc<AtomicBool>>>>,
-    callback_timeout: Duration,
-    runtime_errors: &Arc<Mutex<Vec<String>>>,
-    callback_key: String,
-    name: String,
-    request: JsonValue,
-    scope: AbiExecutionScope,
-    cancel: CancellationToken,
-    events: UnboundedSender<ModelEvent>,
-) {
-    let callbacks: mlua::Table = match lua.named_registry_value(CALLBACKS_KEY) {
-        Ok(table) => table,
-        Err(error) => {
-            fail_stream(&name, error.to_string(), &events, runtime_errors);
-            return;
-        }
-    };
-    let func = match callbacks.get::<Value>(callback_key.as_str()) {
-        Ok(Value::Function(func)) => func,
-        Ok(Value::Nil) => {
-            fail_stream(
-                &name,
-                format!("extension provider callback `{callback_key}` is not registered"),
-                &events,
-                runtime_errors,
-            );
-            return;
-        }
-        Ok(other) => {
-            fail_stream(
-                &name,
-                format!(
-                    "extension provider callback `{callback_key}` is not a function (got {})",
-                    other.type_name()
-                ),
-                &events,
-                runtime_errors,
-            );
-            return;
-        }
-        Err(error) => {
-            fail_stream(&name, error.to_string(), &events, runtime_errors);
-            return;
-        }
-    };
-    let request_value = match json_to_lua(lua, &request) {
-        Ok(value) => value,
-        Err(error) => {
-            fail_stream(
-                &name,
-                format!("failed to convert request: {error}"),
-                &events,
-                runtime_errors,
-            );
-            return;
-        }
-    };
-    let emitted = Rc::new(Cell::new(0usize));
-    let emit_counter = Rc::clone(&emitted);
-    let emit_events = events.clone();
-    let emit_name = name.clone();
-    let emit_fn = match lua.create_function(move |_, item: Value| -> mlua::Result<bool> {
-        let json = lua_to_json(item).map_err(|error| {
-            mlua::Error::RuntimeError(format!(
-                "invalid model event from extension provider `{emit_name}`: {error}"
-            ))
-        })?;
-        let event = parse_provider_event(json, &emit_name).map_err(mlua::Error::RuntimeError)?;
-        emit_counter.set(emit_counter.get() + 1);
-        Ok(emit_events.unbounded_send(event).is_ok())
-    }) {
-        Ok(func) => func,
-        Err(error) => {
-            fail_stream(
-                &name,
-                format!("failed to create emit callback: {error}"),
-                &events,
-                runtime_errors,
-            );
-            return;
-        }
-    };
-
-    let at = Instant::now() + callback_timeout;
-    let cancel_flag = Arc::new(AtomicBool::new(cancel.is_cancelled()));
-    let previous = state.borrow_mut().active_call.replace(ActiveVmCall {
-        scope,
-        cancel,
-        updates: None,
-        deadline: Some(at),
-    });
-    *active_cancel.borrow_mut() = Some(cancel_flag);
-    deadline.set(Some(at));
-    let result = func.call::<Value>((request_value, emit_fn));
-    deadline.set(None);
-    *active_cancel.borrow_mut() = None;
-    state.borrow_mut().active_call = previous;
-
-    match result {
-        Ok(value) => {
-            if emitted.get() > 0 {
-                // Streaming emit takes precedence; ignore a returned array to avoid duplicates.
-            } else {
-                emit_returned(&name, value, &events, runtime_errors);
-            }
-        }
-        Err(error) => fail_stream(&name, error.to_string(), &events, runtime_errors),
-    }
-    // Close the channel immediately so stream consumers do not hang waiting for
-    // Lua GC to drop the `emit` closure that captured a sender clone.
-    events.close_channel();
-}
-
-fn emit_returned(
-    name: &str,
-    value: Value,
-    events: &UnboundedSender<ModelEvent>,
-    runtime_errors: &Arc<Mutex<Vec<String>>>,
-) {
-    let json = match value {
-        Value::Table(_) => match lua_to_json(value) {
-            Ok(json) => json,
-            Err(error) => {
-                fail_stream(name, error, events, runtime_errors);
-                return;
-            }
-        },
-        other => {
-            fail_stream(
-                name,
-                format!(
-                    "stream callback must return a table of events, got {}",
-                    other.type_name()
-                ),
-                events,
-                runtime_errors,
-            );
-            return;
-        }
-    };
-    let items = match json {
-        JsonValue::Array(items) => items,
-        JsonValue::Object(map) if map.is_empty() => Vec::new(),
-        other => {
-            fail_stream(
-                name,
-                format!("stream callback must return an array table of events, got {other}"),
-                events,
-                runtime_errors,
-            );
-            return;
-        }
-    };
-    for item in items {
-        match parse_provider_event(item, name) {
-            Ok(event) => {
-                let _ = events.unbounded_send(event);
-            }
-            Err(message) => {
-                fail_stream(name, message, events, runtime_errors);
-                return;
-            }
-        }
-    }
 }

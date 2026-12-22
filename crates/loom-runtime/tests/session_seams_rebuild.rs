@@ -69,8 +69,8 @@ fn rebuild_hooks_run_in_registration_order_with_candidate_and_committed_views() 
     assert!(before[0].tool_names.iter().any(|tool| tool == "base-tool"));
     assert_eq!(before[0].hook_count, 0);
     assert!(before[0].middleware_count >= 1);
-    assert!(!before[0].has_extension_provider);
-    assert!(!before[0].has_extension_host);
+    assert!(!before[0].has_extension_controller);
+    assert!(!before[0].has_composite_host);
     assert_eq!(second.after_views(), after);
 
     log.lock().unwrap().clear();

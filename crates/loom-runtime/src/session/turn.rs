@@ -9,6 +9,8 @@ use loom_core::{
     Agent, AgentEndReason, AgentEvent, AgentInput, CancellationToken, CompactionOutcome,
     CompactionTrigger, ContentBlock, LoomError, Message, Role,
 };
+#[cfg(feature = "extensions")]
+use loom_ext::abi::LifecycleEvent;
 use loom_session::{
     EntryKind, limit_context_media, microcompact_messages, needs_compaction_with_usage,
     record_prompt_snapshot, record_usage,
@@ -62,13 +64,59 @@ enum TurnMode {
     Wake,
 }
 
-/// Clears the steerable flag even when the turn exits early on a persist
-/// error, so extension input delivery does not stay stuck in steer mode.
-struct SteerableGuard(loom_ext::extension_session::ExtensionRuntime);
+/// Ensures turn/steerable flags and active cancellation tokens are cleared even
+/// when a turn exits early on a persist error or cancellation.
+#[cfg(feature = "extensions")]
+struct TurnGuard {
+    controller: Arc<crate::extensions::RuntimeExtensionController>,
+    session_id: String,
+    finished: bool,
+}
 
-impl Drop for SteerableGuard {
+#[cfg(feature = "extensions")]
+impl TurnGuard {
+    fn begin(
+        controller: Arc<crate::extensions::RuntimeExtensionController>,
+        session_id: String,
+        cancel: CancellationToken,
+    ) -> Self {
+        controller
+            .admitter
+            .begin_turn(&session_id, Some(cancel.clone()));
+        controller
+            .session_control
+            .set_active_cancel(session_id.clone(), cancel);
+        Self {
+            controller,
+            session_id,
+            finished: false,
+        }
+    }
+
+    fn set_steerable(&self, steerable: bool) {
+        self.controller
+            .admitter
+            .set_steerable(&self.session_id, steerable);
+    }
+
+    fn finish(&mut self, interrupted: bool) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        self.controller
+            .admitter
+            .finish_turn(&self.session_id, interrupted);
+        self.controller
+            .session_control
+            .clear_active_cancel(&self.session_id);
+    }
+}
+
+#[cfg(feature = "extensions")]
+impl Drop for TurnGuard {
     fn drop(&mut self) {
-        self.0.set_steerable(false);
+        self.finish(false);
     }
 }
 
@@ -114,7 +162,8 @@ impl RuntimeSession {
                 &self.services,
                 &candidate_config,
                 &candidate_resolved,
-                self.extension_provider.as_ref(),
+                #[cfg(feature = "extensions")]
+                self.composite_host.as_ref(),
                 &self.hook_config,
             )?)
         } else {
@@ -151,12 +200,12 @@ impl RuntimeSession {
         if let Some(hook) = &self.hook_config.background_input_hook {
             hook.before_user_turn();
         }
-        if let Some(runtime) = self.active_extension_runtime() {
-            runtime.note_user_prompt();
-        }
+        self.note_user_prompt();
         self.set_last_trigger("user");
-        if let Some(runtime) = self.active_extension_runtime() {
-            runtime.set_root_scope(Some(self.main_scope()));
+        self.refresh_extension_scope();
+        #[cfg(feature = "extensions")]
+        if let Some(ui) = self.composite_host.as_ref().and_then(|host| host.ui()) {
+            ui.clear_ephemeral_for_session(&self.session_id);
         }
         let sink = self.services.event_sink();
         let mut forward = |event: &AgentEvent| {
@@ -180,25 +229,39 @@ impl RuntimeSession {
         cancel: CancellationToken,
         on_event: &mut F,
     ) -> Result<AgentEndReason, LoomError> {
-        let extension_trigger = self
-            .active_extension_runtime()
-            .and_then(|runtime| runtime.match_wake_trigger(&input));
-        if extension_trigger.is_none()
-            && let Some(hook) = &self.hook_config.background_input_hook
-        {
-            hook.before_wake_turn(&input);
-        }
-        let trigger = extension_trigger.unwrap_or_else(|| {
+        #[cfg(feature = "extensions")]
+        let trigger = {
+            let extension_trigger = self.extension_controller.as_ref().and_then(|controller| {
+                controller
+                    .admitter
+                    .match_wake_trigger(&self.session_id, &input)
+            });
+            if extension_trigger.is_none()
+                && let Some(hook) = &self.hook_config.background_input_hook
+            {
+                hook.before_wake_turn(&input);
+            }
+            extension_trigger.unwrap_or_else(|| {
+                if loom_session::is_subagent_notification_message(&input.to_user_message()) {
+                    "subagent".to_string()
+                } else {
+                    "background".to_string()
+                }
+            })
+        };
+        #[cfg(not(feature = "extensions"))]
+        let trigger = {
+            if let Some(hook) = &self.hook_config.background_input_hook {
+                hook.before_wake_turn(&input);
+            }
             if loom_session::is_subagent_notification_message(&input.to_user_message()) {
                 "subagent".to_string()
             } else {
                 "background".to_string()
             }
-        });
+        };
         self.set_last_trigger(trigger);
-        if let Some(runtime) = self.active_extension_runtime() {
-            runtime.set_root_scope(Some(self.main_scope()));
-        }
+        self.refresh_extension_scope();
         let sink = self.services.event_sink();
         let mut forward = |event: &AgentEvent| {
             on_event(event);
@@ -219,9 +282,14 @@ impl RuntimeSession {
         cancel: CancellationToken,
         on_event: &mut F,
     ) -> Result<AgentEndReason, LoomError> {
-        let mut turn_guard = self
-            .active_extension_runtime()
-            .map(|runtime| runtime.begin_turn_guard(cancel.clone()));
+        #[cfg(feature = "extensions")]
+        let turn_guard = self.extension_controller.as_ref().map(|controller| {
+            TurnGuard::begin(
+                Arc::clone(controller),
+                self.session_id.clone(),
+                cancel.clone(),
+            )
+        });
         self.apply_runtime_model_selection().await?;
         self.refresh_extension_scope();
         #[cfg(feature = "mcp")]
@@ -311,142 +379,216 @@ impl RuntimeSession {
         let agent = self.agent.clone();
         let pending = Arc::clone(&self.pending_steering);
         self.prompt_capture.reset();
-        let _steerable = self.active_extension_runtime().map(|runtime| {
-            runtime.set_steerable(true);
-            SteerableGuard(runtime.as_ref().clone())
-        });
-        let mut stream = agent.run(context, agent_input, cancel);
+        #[cfg(feature = "extensions")]
+        if let Some(guard) = turn_guard.as_ref() {
+            guard.set_steerable(true);
+        }
+        #[cfg(feature = "extensions")]
+        let composite_for_events = self.composite_host.clone();
+        #[cfg(feature = "extensions")]
+        let scope_for_events = self.main_scope();
+        #[cfg(feature = "extensions")]
+        let model_for_events = self.resolved.model.clone();
+        #[cfg(feature = "extensions")]
+        let controller_for_events = self.extension_controller.clone();
         let mut turn_tool_results: Vec<ContentBlock> = Vec::new();
         let mut result_ids: HashSet<String> = HashSet::new();
         let mut pending_calls: Vec<(String, String)> = Vec::new();
         let mut end_reason: Option<AgentEndReason> = None;
 
-        while let Some(event) = stream.next().await {
-            match &event {
-                AgentEvent::ToolExecutionEnd {
-                    tool_call_id,
-                    tool_name,
-                    result,
-                    is_error,
-                } => {
-                    if result_ids.insert(tool_call_id.clone()) {
-                        turn_tool_results.push(ContentBlock::tool_result(
-                            tool_call_id.clone(),
-                            Some(tool_name.clone()),
-                            result.content.clone(),
-                            *is_error,
-                        ));
+        let run_loop = async {
+            let mut stream = agent.run(context, agent_input, cancel);
+            while let Some(event) = stream.next().await {
+                #[cfg(feature = "extensions")]
+                let lifecycle_event = match &event {
+                    AgentEvent::AgentStart => Some(LifecycleEvent::AgentStart),
+                    AgentEvent::TurnStart { turn } => {
+                        Some(LifecycleEvent::TurnStart { turn: *turn })
                     }
-                }
-                AgentEvent::MessageEnd { message } => {
-                    if message.role == Role::User {
-                        // The core agent echoes the initial input and only
-                        // actually delivered steered inputs as user messages.
-                        if expect_initial_echo {
-                            expect_initial_echo = false;
-                        } else {
-                            let delivered = {
-                                let mut queue = pending.lock().unwrap_or_else(|e| e.into_inner());
-                                if queue
-                                    .first()
-                                    .is_some_and(|steered| steered.to_user_message() == *message)
-                                {
-                                    queue.remove(0);
-                                    true
-                                } else {
-                                    false
-                                }
-                            };
-                            let extension_steered = self
-                                .active_extension_runtime()
-                                .is_some_and(|runtime| runtime.consume_steered_message(message));
-                            if delivered {
-                                if let Some(hook) = &self.hook_config.background_input_hook {
-                                    hook.on_steered(message);
-                                }
-                                if !loom_session::is_subagent_notification_message(message)
-                                    && !extension_steered
-                                {
-                                    store.append(
-                                        &session_id,
-                                        EntryKind::Message {
-                                            message: message.clone(),
-                                        },
-                                    )?;
-                                }
-                            }
-                            if let Some(runtime) = self.active_extension_runtime() {
-                                runtime.clear_local_user_pending_if_drained(&pending);
-                            }
+                    AgentEvent::TurnEnd { turn } => Some(LifecycleEvent::TurnEnd { turn: *turn }),
+                    AgentEvent::AgentEnd { reason } => Some(LifecycleEvent::AgentEnd {
+                        reason: reason.clone(),
+                    }),
+                    AgentEvent::MessageStart { message } if message.role == Role::Assistant => {
+                        Some(LifecycleEvent::ModelCallStart {
+                            model: model_for_events.clone(),
+                        })
+                    }
+                    AgentEvent::MessageEnd { message } if message.role == Role::Assistant => {
+                        Some(LifecycleEvent::ModelCallEnd {
+                            message: message.clone(),
+                        })
+                    }
+                    AgentEvent::ToolExecutionStart {
+                        tool_call_id,
+                        tool_name,
+                        arguments,
+                    } => Some(LifecycleEvent::ToolCallStart {
+                        tool_call_id: tool_call_id.clone(),
+                        tool_name: tool_name.clone(),
+                        arguments: arguments.clone(),
+                    }),
+                    AgentEvent::ToolExecutionEnd {
+                        tool_call_id,
+                        tool_name,
+                        is_error,
+                        ..
+                    } => Some(LifecycleEvent::ToolCallEnd {
+                        tool_call_id: tool_call_id.clone(),
+                        tool_name: tool_name.clone(),
+                        is_error: *is_error,
+                    }),
+                    _ => None,
+                };
+                match &event {
+                    AgentEvent::ToolExecutionEnd {
+                        tool_call_id,
+                        tool_name,
+                        result,
+                        is_error,
+                    } => {
+                        if result_ids.insert(tool_call_id.clone()) {
+                            turn_tool_results.push(ContentBlock::tool_result(
+                                tool_call_id.clone(),
+                                Some(tool_name.clone()),
+                                result.content.clone(),
+                                *is_error,
+                            ));
                         }
-                    } else {
-                        if message.role == Role::Assistant {
-                            for block in &message.content {
-                                if let ContentBlock::ToolCall { id, name, .. } = block {
-                                    pending_calls.push((id.clone(), name.clone()));
-                                }
-                            }
-                        }
-                        if message.role == Role::Tool {
-                            let mut delivered = Vec::new();
-                            for block in &message.content {
-                                if let ContentBlock::ToolResult { tool_call_id, .. } = block {
-                                    result_ids.insert(tool_call_id.clone());
-                                    delivered.push(tool_call_id.clone());
-                                }
-                            }
-                            if !delivered.is_empty() {
-                                turn_tool_results.retain(|block| match block {
-                                    ContentBlock::ToolResult { tool_call_id, .. } => {
-                                        !delivered.contains(tool_call_id)
+                    }
+                    AgentEvent::MessageEnd { message } => {
+                        if message.role == Role::User {
+                            // The core agent echoes the initial input and only
+                            // actually delivered steered inputs as user messages.
+                            if expect_initial_echo {
+                                expect_initial_echo = false;
+                            } else {
+                                let delivered = {
+                                    let mut queue =
+                                        pending.lock().unwrap_or_else(|e| e.into_inner());
+                                    if queue.first().is_some_and(|steered| {
+                                        steered.to_user_message() == *message
+                                    }) {
+                                        queue.remove(0);
+                                        true
+                                    } else {
+                                        false
                                     }
-                                    _ => true,
-                                });
+                                };
+                                #[cfg(feature = "extensions")]
+                                let extension_steered =
+                                    controller_for_events.as_ref().is_some_and(|controller| {
+                                        controller
+                                            .admitter
+                                            .consume_steered_message(&session_id, message)
+                                    });
+                                #[cfg(not(feature = "extensions"))]
+                                let extension_steered = false;
+                                if delivered {
+                                    if let Some(hook) = &self.hook_config.background_input_hook {
+                                        hook.on_steered(message);
+                                    }
+                                    if !loom_session::is_subagent_notification_message(message)
+                                        && !extension_steered
+                                    {
+                                        store.append(
+                                            &session_id,
+                                            EntryKind::Message {
+                                                message: message.clone(),
+                                            },
+                                        )?;
+                                    }
+                                }
+                                #[cfg(feature = "extensions")]
+                                if let Some(controller) = &controller_for_events {
+                                    controller
+                                        .admitter
+                                        .clear_local_user_pending_if_drained(&pending);
+                                }
+                            }
+                        } else {
+                            if message.role == Role::Assistant {
+                                for block in &message.content {
+                                    if let ContentBlock::ToolCall { id, name, .. } = block {
+                                        pending_calls.push((id.clone(), name.clone()));
+                                    }
+                                }
+                            }
+                            if message.role == Role::Tool {
+                                let mut delivered = Vec::new();
+                                for block in &message.content {
+                                    if let ContentBlock::ToolResult { tool_call_id, .. } = block {
+                                        result_ids.insert(tool_call_id.clone());
+                                        delivered.push(tool_call_id.clone());
+                                    }
+                                }
+                                if !delivered.is_empty() {
+                                    turn_tool_results.retain(|block| match block {
+                                        ContentBlock::ToolResult { tool_call_id, .. } => {
+                                            !delivered.contains(tool_call_id)
+                                        }
+                                        _ => true,
+                                    });
+                                }
+                            }
+                            store.append(
+                                &session_id,
+                                EntryKind::Message {
+                                    message: message.clone(),
+                                },
+                            )?;
+                            if let Some(usage) = message.usage {
+                                record_usage(
+                                    store.as_ref(),
+                                    &session_id,
+                                    &usage,
+                                    Some(self.resolved.model.as_str()),
+                                )?;
                             }
                         }
-                        store.append(
-                            &session_id,
-                            EntryKind::Message {
-                                message: message.clone(),
-                            },
-                        )?;
-                        if let Some(usage) = message.usage {
-                            record_usage(
-                                store.as_ref(),
+                    }
+                    AgentEvent::TurnEnd { .. } => {
+                        if !turn_tool_results.is_empty() {
+                            let blocks = std::mem::take(&mut turn_tool_results);
+                            store.append(
                                 &session_id,
-                                &usage,
-                                Some(self.resolved.model.as_str()),
+                                EntryKind::Message {
+                                    message: Message::tool_results(blocks),
+                                },
                             )?;
                         }
+                        pending_calls.retain(|(id, _)| !result_ids.contains(id));
                     }
-                }
-                AgentEvent::TurnEnd { .. } => {
-                    if !turn_tool_results.is_empty() {
-                        let blocks = std::mem::take(&mut turn_tool_results);
-                        store.append(
-                            &session_id,
-                            EntryKind::Message {
-                                message: Message::tool_results(blocks),
-                            },
-                        )?;
+                    AgentEvent::AgentEnd { reason } => {
+                        end_reason = Some(reason.clone());
                     }
-                    pending_calls.retain(|(id, _)| !result_ids.contains(id));
+                    _ => {}
                 }
-                AgentEvent::AgentEnd { reason } => {
-                    if let Some(guard) = turn_guard.as_mut() {
-                        guard.end_reason(Some(reason));
-                    }
-                    end_reason = Some(reason.clone());
+                #[cfg(feature = "extensions")]
+                if let (Some(composite), Some(ev)) = (&composite_for_events, lifecycle_event) {
+                    let _ = composite
+                        .dispatch_lifecycle(ev, scope_for_events.clone())
+                        .await;
                 }
-                _ => {}
+                on_event(&event);
             }
-            on_event(&event);
-        }
-        drop(_steerable);
+            Ok::<(), LoomError>(())
+        };
+        #[cfg(feature = "extensions")]
+        let loop_result =
+            crate::extensions::scope_turn_callback(session_id.clone(), run_loop).await;
+        #[cfg(not(feature = "extensions"))]
+        let loop_result = run_loop.await;
+        #[cfg(feature = "extensions")]
         if let Some(mut guard) = turn_guard {
-            guard.end_reason(end_reason.as_ref());
-            guard.finish();
+            guard.set_steerable(false);
+            let interrupted = matches!(end_reason, Some(AgentEndReason::Cancelled));
+            if interrupted {
+                guard.controller.jobs.cancel_session(&self.session_id).await;
+            }
+            guard.finish(interrupted);
         }
+        loop_result?;
 
         if !turn_tool_results.is_empty() {
             let blocks = std::mem::take(&mut turn_tool_results);
@@ -501,24 +643,41 @@ impl RuntimeSession {
             }
         };
         record_prompt_snapshot(store.as_ref(), &session_id, &prompt, &sections, &tools)?;
+        #[cfg(feature = "extensions")]
+        if let Some(composite) = &self.composite_host {
+            let _ = composite
+                .dispatch_lifecycle(
+                    LifecycleEvent::SystemPromptAssembled { prompt },
+                    self.main_scope(),
+                )
+                .await;
+        }
 
         end_reason.ok_or_else(|| LoomError::session("agent stream ended without agent_end"))
     }
 
     pub fn steering_handle(&self) -> SteerHandle {
+        #[cfg(feature = "extensions")]
+        let pending_flag = self
+            .extension_controller
+            .as_ref()
+            .map(|controller| controller.admitter.local_user_pending_flag());
+        #[cfg(not(feature = "extensions"))]
+        let pending_flag = None;
         SteerHandle {
             agent: self.agent.clone(),
             pending: Arc::clone(&self.pending_steering),
-            pending_flag: self
-                .active_extension_runtime()
-                .map(|runtime| runtime.local_user_pending_flag()),
+            pending_flag,
         }
     }
 
     /// Cancel the turn currently active on this session, if any.
     pub fn abort_active_turn(&self) -> bool {
-        self.active_extension_runtime()
-            .is_some_and(|runtime| runtime.abort_active_turn())
+        #[cfg(feature = "extensions")]
+        if let Some(controller) = &self.extension_controller {
+            return controller.session_control.abort_session(&self.session_id);
+        }
+        false
     }
 
     /// Queue steering input into the current agent's queue.

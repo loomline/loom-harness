@@ -6,13 +6,14 @@ use std::sync::atomic::AtomicBool;
 
 use loom_app_server::WakeInput;
 use loom_core::{AgentEndReason, LoomError, NestedToolCallRecord};
-use loom_ext::{BackgroundWorkSummary, ExecutionScope};
+use loom_ext::abi::{AbiExecutionScope, BackgroundWorkSummary};
+use loom_ui_contract::{UiDescriptor, UiRenderDescriptor};
 
 use super::CodingSession;
 
 impl CodingSession {
     /// Build the root execution scope for main-agent extension callbacks.
-    pub fn main_scope(&self) -> ExecutionScope {
+    pub fn main_scope(&self) -> AbiExecutionScope {
         self.host.session().main_scope()
     }
 
@@ -35,23 +36,13 @@ impl CodingSession {
 
     /// Current declarative UI descriptors and render descriptors for this
     /// session, sorted deterministically by their state keys.
-    pub fn ui_descriptor_state(
-        &self,
-    ) -> (
-        Vec<loom_ext::UiDescriptor>,
-        Vec<loom_ext::UiRenderDescriptor>,
-    ) {
+    pub fn ui_descriptor_state(&self) -> (Vec<UiDescriptor>, Vec<UiRenderDescriptor>) {
         self.host.session().ui_descriptor_state()
     }
 
     /// Alias returning the same descriptor state pair as
     /// [`CodingSession::ui_descriptor_state`].
-    pub fn ui_descriptors(
-        &self,
-    ) -> (
-        Vec<loom_ext::UiDescriptor>,
-        Vec<loom_ext::UiRenderDescriptor>,
-    ) {
+    pub fn ui_descriptors(&self) -> (Vec<UiDescriptor>, Vec<UiRenderDescriptor>) {
         self.host.session().ui_descriptor_state()
     }
 
@@ -59,10 +50,7 @@ impl CodingSession {
     /// call.
     pub fn take_ui_descriptor_updates(
         &self,
-    ) -> Option<(
-        Vec<loom_ext::UiDescriptor>,
-        Vec<loom_ext::UiRenderDescriptor>,
-    )> {
+    ) -> Option<(Vec<UiDescriptor>, Vec<UiRenderDescriptor>)> {
         self.host.session().take_ui_descriptor_updates()
     }
 
@@ -87,9 +75,9 @@ impl CodingSession {
         self.host.session().nested_tool_records()
     }
 
-    /// Dispatch `agent_settled` handlers for the current snapshot and admit
+    /// Dispatch `agent_settled` handlers for the current generation and admit
     /// continuation requests through the normal admission gate. Returns how
-    /// many requests were admitted (`Started` or `Queued`).
+    /// many wake inputs were queued.
     pub async fn dispatch_settled(
         &mut self,
         trigger: &str,

@@ -24,8 +24,8 @@ use loom_subagent::{
 use crate::config::{Config, ResolvedModel, build_catalog, build_subagent_registry};
 use crate::context_files::ContextPromptHook;
 use crate::permission::CodingPermissionSnapshot;
-use loom_ext::ExtensionRuntimeHost;
-use loom_ext::extension_session::{ExtensionRuntime, NestedAgentSlot};
+use loom_ext_host::CompositeExtensionHost;
+use loom_runtime::RuntimeExtensionController;
 use loom_runtime::session::SteerHandle;
 
 use derive::derive_child_context;
@@ -89,7 +89,7 @@ pub struct SubagentContext {
     pub extension_hooks: HookRegistry,
     /// Extension host, if any, for deriving scoped child tools, hooks, and
     /// middlewares.
-    pub extension_set: Option<Arc<dyn ExtensionRuntimeHost>>,
+    pub extension_set: Option<Arc<CompositeExtensionHost>>,
 }
 
 impl SubagentContext {
@@ -142,8 +142,7 @@ pub(crate) struct HostInner {
     pub(crate) registry: StdMutex<SubagentRegistry>,
     pub(crate) steers: StdMutex<HashMap<String, SteerHandle>>,
     pub(crate) background: background_tracker::BackgroundTracker,
-    nested_runtime: StdMutex<Option<ExtensionRuntime>>,
-    nested_agents: StdMutex<HashMap<String, NestedAgentSlot>>,
+    extension_controller: StdMutex<Option<Arc<RuntimeExtensionController>>>,
 }
 
 pub(crate) struct HostContexts {
@@ -190,11 +189,20 @@ impl Drop for ChildContextGuard {
                 guard.derived.remove(&self.session_id);
             }
             drop(guard);
-            inner
-                .nested_agents
+            if let Some(controller) = inner
+                .extension_controller
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
-                .remove(&self.session_id);
+                .clone()
+            {
+                controller.nested_tool.unregister_agent(&self.session_id);
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let session_id = self.session_id.clone();
+                    handle.spawn(async move {
+                        controller.clear_session(&session_id).await;
+                    });
+                }
+            }
         }
     }
 }
@@ -237,8 +245,7 @@ impl SubagentHost {
                 registry: StdMutex::new(registry),
                 steers: StdMutex::new(HashMap::new()),
                 background: background_tracker::BackgroundTracker::default(),
-                nested_runtime: StdMutex::new(None),
-                nested_agents: StdMutex::new(HashMap::new()),
+                extension_controller: StdMutex::new(None),
             }),
         })
     }
@@ -247,63 +254,54 @@ impl SubagentHost {
         self.inner.runtime.clone()
     }
 
-    /// Attach the session's extension runtime so derived children route nested
-    /// extension tool calls to their own agent instead of the root agent.
-    pub(crate) fn set_nested_runtime(&self, runtime: ExtensionRuntime) {
+    /// Attach the session's extension controller so derived children register
+    /// their own agent in the scoped nested-tool service and clean up on exit.
+    pub(crate) fn set_extension_controller(
+        &self,
+        controller: Option<Arc<RuntimeExtensionController>>,
+    ) {
         *self
             .inner
-            .nested_runtime
+            .extension_controller
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(runtime);
+            .unwrap_or_else(|error| error.into_inner()) = controller;
     }
 
-    /// Nested tool executor bound to `child_session_id`'s own agent slot.
-    pub(crate) fn nested_sink_for_child(
-        &self,
-        child_session_id: &str,
-    ) -> Option<Arc<dyn loom_ext::NestedToolExecutor>> {
-        let runtime = self
-            .inner
-            .nested_runtime
+    pub(crate) fn extension_host(&self) -> Option<Arc<loom_ext_host::CompositeExtensionHost>> {
+        self.inner
+            .extension_controller
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .clone()?;
-        let slot = {
-            let mut slots = self
-                .inner
-                .nested_agents
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            slots
-                .entry(child_session_id.to_string())
-                .or_insert_with(|| Arc::new(StdMutex::new(None)))
-                .clone()
-        };
-        Some(runtime.nested_sink_for_slot(slot))
+            .as_ref()
+            .map(|controller| controller.host())
     }
 
-    /// Install the agent of a running child into its nested tool slot.
+    /// Install the agent of a running child into the controller's nested tool
+    /// service under `child_session_id`.
     pub(crate) fn set_child_nested_agent(&self, child_session_id: &str, agent: loom_core::Agent) {
-        let slot = {
-            let mut slots = self
-                .inner
-                .nested_agents
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            slots
-                .entry(child_session_id.to_string())
-                .or_insert_with(|| Arc::new(StdMutex::new(None)))
-                .clone()
-        };
-        *slot.lock().unwrap_or_else(|error| error.into_inner()) = Some(agent);
+        if let Some(controller) = self
+            .inner
+            .extension_controller
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+        {
+            controller
+                .nested_tool
+                .register_agent(child_session_id, agent);
+        }
     }
 
     pub(crate) fn clear_child_nested_agent(&self, child_session_id: &str) {
-        self.inner
-            .nested_agents
+        if let Some(controller) = self
+            .inner
+            .extension_controller
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .remove(child_session_id);
+            .clone()
+        {
+            controller.nested_tool.unregister_agent(child_session_id);
+        }
     }
 
     /// Clone the current definitions registry. Definitions are built-in

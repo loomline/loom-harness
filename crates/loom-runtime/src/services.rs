@@ -11,10 +11,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "extensions")]
+use crate::extensions::{ExtensionHostSpec, RuntimeExtensionController};
 use loom_artifacts::BlobStore;
 use loom_artifacts::file::FileBlobStore;
 use loom_core::{AgentEvent, CancellationToken, HookRegistry, ModelProvider};
-use loom_ext::ExtensionHostFactory;
 use loom_layout::WorkspaceLayout;
 #[cfg(feature = "mcp")]
 use loom_mcp::OAuthTokenStore;
@@ -102,12 +103,10 @@ pub struct SessionOptions {
     pub resource_loader: Option<Arc<dyn ResourceLoader>>,
     /// Event observer invoked for every AgentEvent emitted by turns.
     pub event_sink: Option<Arc<dyn SessionEventSink>>,
-    /// Injected extension host factory.
-    pub extension_host: Option<Arc<dyn ExtensionHostFactory>>,
-    /// Optional microkernel composite extension host.
+    /// Injected extension host specification.
     #[cfg(feature = "extensions")]
-    pub composite_host: Option<Arc<loom_ext_host::CompositeExtensionHost>>,
-    /// Explicit host-wide disable; wins over factory and preloaded hosts.
+    pub extension_host: Option<ExtensionHostSpec>,
+    /// Explicit host-wide disable; wins over extension host spec and preloaded hosts.
     pub extensions_disabled: bool,
     /// Host-provided feature names advertised as `feature:<name>` tokens.
     pub extension_features: Vec<String>,
@@ -210,18 +209,31 @@ impl SessionOptions {
         self
     }
 
-    /// Inject an extension host factory for this session.
-    pub fn with_extension_host_factory(mut self, factory: Arc<dyn ExtensionHostFactory>) -> Self {
-        self.extension_host = Some(factory);
+    /// Inject an extension host specification for this session.
+    #[cfg(feature = "extensions")]
+    pub fn with_extension_host_spec(mut self, spec: ExtensionHostSpec) -> Self {
+        self.extension_host = Some(spec);
         self.extensions_disabled = false;
         self
     }
 
     /// Set the extension host explicitly (`None` disables extensions,
     /// including preloaded hosts).
-    pub fn with_extension_host(mut self, factory: Option<Arc<dyn ExtensionHostFactory>>) -> Self {
-        self.extensions_disabled = factory.is_none();
-        self.extension_host = factory;
+    #[cfg(feature = "extensions")]
+    pub fn with_extension_host(mut self, spec: Option<ExtensionHostSpec>) -> Self {
+        self.extensions_disabled = spec.is_none();
+        self.extension_host = spec;
+        self
+    }
+
+    /// Attach a preloaded [`RuntimeExtensionController`] to this session.
+    #[cfg(feature = "extensions")]
+    pub fn with_extension_controller(
+        mut self,
+        controller: Arc<RuntimeExtensionController>,
+    ) -> Self {
+        self.extension_host = Some(ExtensionHostSpec::from_controller(controller));
+        self.extensions_disabled = false;
         self
     }
 
@@ -229,7 +241,7 @@ impl SessionOptions {
     /// session.
     #[cfg(feature = "extensions")]
     pub fn with_composite_host(mut self, host: Arc<loom_ext_host::CompositeExtensionHost>) -> Self {
-        self.composite_host = Some(host);
+        self.extension_host = Some(ExtensionHostSpec::from_composite_host(host));
         self.extensions_disabled = false;
         self
     }
@@ -244,10 +256,9 @@ impl SessionOptions {
     /// Disables extensions for this session: no host is created or called and
     /// no extension tools/hooks/middleware load.
     pub fn without_extensions(mut self) -> Self {
-        self.extension_host = None;
         #[cfg(feature = "extensions")]
         {
-            self.composite_host = None;
+            self.extension_host = None;
         }
         self.extensions_disabled = true;
         self
@@ -314,9 +325,8 @@ pub struct SessionServices {
     base_catalog: ModelCatalog,
     resource_loader: Arc<dyn ResourceLoader>,
     event_sink: Option<Arc<dyn SessionEventSink>>,
-    extension_host_factory: Option<Arc<dyn ExtensionHostFactory>>,
     #[cfg(feature = "extensions")]
-    composite_host: Option<Arc<loom_ext_host::CompositeExtensionHost>>,
+    extension_host: Option<ExtensionHostSpec>,
     extensions_disabled: bool,
     extension_features: Vec<String>,
     custom_permission_modes: Vec<String>,
@@ -346,16 +356,11 @@ impl SessionServices {
             .blob_store
             .unwrap_or_else(|| Arc::new(FileBlobStore::for_layout(&layout)));
         let extensions_disabled = options.extensions_disabled;
-        let extension_host_factory = if extensions_disabled {
+        #[cfg(feature = "extensions")]
+        let extension_host = if extensions_disabled {
             None
         } else {
             options.extension_host
-        };
-        #[cfg(feature = "extensions")]
-        let composite_host = if extensions_disabled {
-            None
-        } else {
-            options.composite_host
         };
         Self {
             paths,
@@ -379,9 +384,8 @@ impl SessionServices {
                 .resource_loader
                 .unwrap_or_else(|| Arc::new(DefaultResourceLoader::new())),
             event_sink: options.event_sink,
-            extension_host_factory,
             #[cfg(feature = "extensions")]
-            composite_host,
+            extension_host,
             extensions_disabled,
             extension_features: options.extension_features,
             custom_permission_modes: options.custom_permission_modes,
@@ -396,16 +400,22 @@ impl SessionServices {
         self.user_input_slot.clone()
     }
 
-    /// Resolved extension host factory, or `None` when extensions are
-    /// disabled.
-    pub fn extension_host_factory(&self) -> Option<Arc<dyn ExtensionHostFactory>> {
-        self.extension_host_factory.clone()
+    /// Resolved extension host specification, or `None` when extensions are
+    /// disabled or unset.
+    #[cfg(feature = "extensions")]
+    pub fn extension_host_spec(&self) -> Option<&ExtensionHostSpec> {
+        self.extension_host.as_ref()
     }
 
-    /// Attached composite extension host, or `None` when absent or disabled.
+    /// Attached preloaded composite extension host, if any.
     #[cfg(feature = "extensions")]
     pub fn composite_host(&self) -> Option<Arc<loom_ext_host::CompositeExtensionHost>> {
-        self.composite_host.clone()
+        self.extension_host.as_ref().and_then(|spec| {
+            spec.preloaded_controller
+                .as_ref()
+                .map(|c| c.host())
+                .or_else(|| spec.preloaded_host.clone())
+        })
     }
 
     /// Host-registered custom permission mode names.

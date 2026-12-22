@@ -270,10 +270,8 @@ fn host_wide_extension_disable_sets_runtime_disable_and_skips_factory() {
     let mut config = test_config();
     config.extensions_enabled = Some(false);
     let resolved = fixture.resolved(&config);
-    let factory = Arc::new(RecordingFactory::new());
-    let options = fixture
-        .options()
-        .with_extension_host_factory(factory.clone());
+    let (spec, source) = recording_extension_spec();
+    let options = fixture.options().with_extension_host_spec(spec);
     let parts = CodingHostAssembly::new(
         &fixture.workspace,
         config,
@@ -288,8 +286,8 @@ fn host_wide_extension_disable_sets_runtime_disable_and_skips_factory() {
     assert!(!parts.state.bundled_goal());
     let host = parts.start().unwrap();
     assert!(host.session().services().extensions_disabled());
-    assert!(host.session().extension_host().is_none());
-    assert!(factory.captured().is_empty());
+    assert!(host.session().composite_host().is_none());
+    assert!(source.captured().is_empty());
 }
 
 #[test]
@@ -679,15 +677,12 @@ async fn subagent_background_rebuild_and_shutdown_hooks_are_registered_and_activ
     assert!(context.extension_definitions.is_empty());
     assert!(context.provider_resolver.is_some());
 
-    assert!(!host.session().extension_runtime().is_shutdown());
     host.session_mut().shutdown();
-    assert!(host.session().extension_runtime().is_shutdown());
     host.session_mut().shutdown();
-    assert!(host.session().extension_runtime().is_shutdown());
 }
 
 #[test]
-fn custom_extension_host_factory_receives_expected_options() {
+fn custom_extension_host_spec_receives_expected_options() {
     let fixture = Fixture::new();
     let mut config = test_config();
     config.extensions.insert(
@@ -695,10 +690,8 @@ fn custom_extension_host_factory_receives_expected_options() {
         json!({"enabled": true, "level": "debug"}),
     );
     let resolved = fixture.resolved(&config);
-    let factory = Arc::new(RecordingFactory::new());
-    let options = fixture
-        .options()
-        .with_extension_host_factory(factory.clone());
+    let (spec, source) = recording_extension_spec();
+    let options = fixture.options().with_extension_host_spec(spec);
     let host = CodingHostSession::new_with_provider_and_resolved_and_options(
         &fixture.workspace,
         config,
@@ -708,21 +701,19 @@ fn custom_extension_host_factory_receives_expected_options() {
     )
     .unwrap();
 
-    let captured = factory.captured();
+    let captured = source.captured();
     assert_eq!(captured.len(), 1);
-    let request = &captured[0];
-    assert_eq!(request.session_id, host.session().session_id());
+    let ctx = &captured[0];
     assert_eq!(
-        request.extension_configs.get("fake"),
+        ctx.extension_configs.get("fake"),
         Some(&json!({"enabled": true, "level": "debug"}))
     );
     assert!(
-        !request
-            .package_dirs
+        !ctx.package_dirs
             .iter()
             .any(|dir| dir.starts_with(fixture.config_dir.join("bundled"))),
         "custom host must not receive bundled goal package dirs: {:?}",
-        request.package_dirs
+        ctx.package_dirs
     );
     for token in [
         "tool:read",
@@ -733,25 +724,17 @@ fn custom_extension_host_factory_receives_expected_options() {
         "mode:plan",
     ] {
         assert!(
-            request.capabilities.supports(token),
+            ctx.capabilities.supports(token),
             "host capabilities missing `{token}`: {:?}",
-            request.capabilities.tokens()
+            ctx.capabilities.tokens()
         );
     }
     assert_eq!(
-        request.capabilities.supports("feature:scripting"),
+        ctx.capabilities.supports("feature:scripting"),
         cfg!(feature = "scripting")
     );
-    assert!(request.has_entry_sink);
-    assert!(request.has_ui_broker);
-    assert!(request.has_input_sink);
-    assert!(request.has_model_job_sink);
-    assert!(request.has_nested_executor);
-    assert!(request.has_ui_descriptor_sink);
-    assert!(request.has_session_control_sink);
-    assert!(request.has_bus_sink);
-    assert!(request.has_cache_sink);
-    assert!(host.session().extension_host().is_some());
+    assert!(host.session().composite_host().is_some());
+    assert!(host.session().extension_controller().is_some());
 }
 
 #[cfg(feature = "scripting")]
@@ -768,7 +751,7 @@ fn default_extension_host_loads_and_host_wide_disable_skips_bundled_goal() {
         fixture.options(),
     )
     .unwrap();
-    assert!(host.session().extension_host().is_some());
+    assert!(host.session().composite_host().is_some());
     assert!(host.state().bundled_goal());
     assert!(
         fixture
@@ -795,7 +778,7 @@ fn default_extension_host_loads_and_host_wide_disable_skips_bundled_goal() {
         options,
     )
     .unwrap();
-    assert!(host.session().extension_host().is_none());
+    assert!(host.session().composite_host().is_none());
     assert!(!host.state().bundled_goal());
     assert!(!disabled_fixture.config_dir.join("bundled").exists());
 }

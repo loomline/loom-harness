@@ -13,22 +13,24 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use async_trait::async_trait;
 use loom_app_server::SessionBackend;
 use loom_core::{ErrorKind, LoomError, ModelEvent};
-use loom_ext::extension_session::SessionControlRequest;
-use loom_ext::{
-    CacheSink, Generation, SessionMutation, SessionMutationDecision, SessionMutationHandler,
+use loom_ext::abi::{
+    AbiExecutionScope, AbiSessionMutationHandler, CacheService, SERVICE_SESSION_CONTROL,
+    SessionMutation, SessionMutationDecision,
 };
+use loom_ext_host::FsCacheService;
 use loom_layout::WorkspaceLayout;
 use loom_packages::{LockedPackage, Lockfile, package_tree_digest};
 use loom_runtime::{
-    ExtensionCacheSink, McpServerConfig, McpSettings, RuntimeHooks, RuntimeSession,
-    RuntimeSessionBackend, SessionOptions, SimplePlanState,
-    resolve_definition_model_with_providers,
+    McpServerConfig, McpSettings, RuntimeHooks, RuntimeSession, RuntimeSessionBackend,
+    SessionOptions, SimplePlanState, resolve_definition_model_with_providers,
 };
 use loom_session::SessionStore;
 use loom_testing::ScriptedProvider;
 use serde_json::json;
 
-use extension_support::{RecordingFactory, RecordingHost, snapshot_with_extension};
+use extension_support::{
+    RecordingAdapter, RecordingSource, TestExt, invoke_service, spec_for_ext, spec_with,
+};
 use session_support::{TestEnv, bypass_config, custom_provider_config};
 
 fn empty_provider() -> Arc<dyn loom_core::ModelProvider> {
@@ -40,11 +42,11 @@ struct VetoSwitchHandler {
 }
 
 #[async_trait]
-impl SessionMutationHandler for VetoSwitchHandler {
+impl AbiSessionMutationHandler for VetoSwitchHandler {
     async fn before_mutation(
         &self,
         mutation: &SessionMutation,
-        _ctx: &loom_ext::ExtensionContext,
+        _scope: &AbiExecutionScope,
     ) -> Result<SessionMutationDecision, LoomError> {
         if matches!(mutation, SessionMutation::Switch { .. }) {
             self.calls.fetch_add(1, Ordering::SeqCst);
@@ -103,7 +105,7 @@ prompt = "Help with {subagent_name}."
 }
 
 #[test]
-fn extensions_disabled_skips_extension_runtime_and_bus_thread() {
+fn extensions_disabled_skips_extension_controller_and_host() {
     let env = TestEnv::new();
     let config = bypass_config("gpt-4o-mini");
     let resolved = env.resolved(&config, "gpt-4o-mini");
@@ -119,10 +121,10 @@ fn extensions_disabled_skips_extension_runtime_and_bus_thread() {
     .unwrap();
 
     assert!(
-        session.extension_runtime_opt().is_none(),
-        "disabled extensions must not eagerly construct ExtensionRuntime"
+        session.extension_controller().is_none(),
+        "disabled extensions must not construct RuntimeExtensionController"
     );
-    assert!(session.extension_host().is_none());
+    assert!(session.composite_host().is_none());
     assert!(session.is_session_idle());
 }
 
@@ -160,11 +162,15 @@ async fn custom_permission_mode_is_accepted_on_session_and_backend() {
 #[test]
 fn plan_state_none_omits_plan_capability_scope_key_and_session_info() {
     let env = TestEnv::new();
-    let snapshot = snapshot_with_extension("fake-ext", 1, |_| {});
-    let factory = Arc::new(RecordingFactory::new(snapshot));
+    let adapter = Arc::new(RecordingAdapter::new(vec![Arc::new(TestExt::new(
+        "fake-ext",
+    ))]));
+    let source = Arc::new(RecordingSource::new(adapter.specs()));
     let config = bypass_config("gpt-4o-mini");
     let resolved = env.resolved(&config, "gpt-4o-mini");
-    let options = env.options().with_extension_host_factory(factory.clone());
+    let options = env
+        .options()
+        .with_extension_host_spec(spec_with(adapter, source.clone()));
     let session = RuntimeSession::new(
         env.paths(),
         config.clone(),
@@ -177,12 +183,11 @@ fn plan_state_none_omits_plan_capability_scope_key_and_session_info() {
 
     let scope = session.main_scope();
     assert!(
-        !scope.host.contains_key("plan_mode"),
-        "scope.host must omit plan_mode when plan_state is None"
+        !scope.host_metadata.contains_key("plan_mode"),
+        "scope.host_metadata must omit plan_mode when plan_state is None"
     );
-    let requests = factory.captured();
     assert!(
-        !requests[0].host_capabilities.supports("mode:plan"),
+        !source.contexts()[0].host_capabilities.supports("mode:plan"),
         "capabilities must omit mode:plan when plan_state is None"
     );
     let backend = RuntimeSessionBackend::new(session);
@@ -191,20 +196,20 @@ fn plan_state_none_omits_plan_capability_scope_key_and_session_info() {
         "SessionInfo.plan must be None when plan_state is None"
     );
 
-    // Sanity check: configuring plan_state restores mode:plan and SessionInfo.plan,
-    // while scope.host stays free of app-specific keys unless the host supplies a
+    // Configuring plan_state restores mode:plan and SessionInfo.plan, while
+    // scope.host stays free of app-specific keys unless the host supplies a
     // ScopeMetadataProvider.
-    let factory2 = Arc::new(RecordingFactory::new(snapshot_with_extension(
+    let adapter2 = Arc::new(RecordingAdapter::new(vec![Arc::new(TestExt::new(
         "fake-ext",
-        1,
-        |_| {},
-    )));
+    ))]));
+    let source2 = Arc::new(RecordingSource::new(adapter2.specs()));
     let session_with_plan = RuntimeSession::new(
         env.paths(),
         config,
         resolved,
         Some(empty_provider()),
-        env.options().with_extension_host_factory(factory2.clone()),
+        env.options()
+            .with_extension_host_spec(spec_with(adapter2, source2.clone())),
         RuntimeHooks::new()
             .with_plan_state(SimplePlanState::shared())
             .with_scope_metadata_provider(|| {
@@ -217,16 +222,19 @@ fn plan_state_none_omits_plan_capability_scope_key_and_session_info() {
     assert!(
         !session_with_plan
             .main_scope()
-            .host
+            .host_metadata
             .contains_key("plan_mode"),
-        "loom-runtime must not hardcode plan_mode into scope.host"
+        "loom-runtime must not hardcode plan_mode into scope.host_metadata"
     );
     assert_eq!(
-        session_with_plan.main_scope().host.get("custom_flag"),
+        session_with_plan
+            .main_scope()
+            .host_metadata
+            .get("custom_flag"),
         Some(&json!(true))
     );
     assert!(
-        factory2.captured()[0]
+        source2.contexts()[0]
             .host_capabilities
             .supports("mode:plan")
     );
@@ -239,7 +247,7 @@ fn plan_state_none_omits_plan_capability_scope_key_and_session_info() {
 }
 
 #[test]
-fn package_subagents_follow_topological_dependency_order_without_host_factory() {
+fn package_subagents_follow_topological_dependency_order_without_host_spec() {
     let env = TestEnv::new();
     let layout =
         WorkspaceLayout::new(&env.workspace, ".host-state").with_config_dir(&env.config_dir);
@@ -317,11 +325,7 @@ fn reset_to_new_session_invokes_vetoable_switch_mutation() {
     let veto = Arc::new(VetoSwitchHandler {
         calls: AtomicUsize::new(0),
     });
-    let veto_hook = veto.clone();
-    let snapshot = snapshot_with_extension("fake-ext", 1, move |api| {
-        api.on_session_mutation(veto_hook).unwrap();
-    });
-    let host = Arc::new(RecordingHost::new(snapshot));
+    let ext = Arc::new(TestExt::new("fake-ext").with_session_mutation(veto.clone()));
     let config = bypass_config("gpt-4o-mini");
     let resolved = env.resolved(&config, "gpt-4o-mini");
     let mut session = RuntimeSession::new(
@@ -329,20 +333,8 @@ fn reset_to_new_session_invokes_vetoable_switch_mutation() {
         config,
         resolved,
         Some(empty_provider()),
-        env.options(),
-        RuntimeHooks::new().with_extension_host(
-            host,
-            loom_ext::ExecutionScope {
-                session_id: "s".to_string(),
-                agent_id: "s".to_string(),
-                parent_session_id: None,
-                agent_kind: loom_ext::AgentKind::Main,
-                model: None,
-                trigger: None,
-                background_work: loom_ext::BackgroundWorkSummary::default(),
-                host: BTreeMap::new(),
-            },
-        ),
+        env.options().with_extension_host_spec(spec_for_ext(ext)),
+        RuntimeHooks::new(),
     )
     .unwrap();
 
@@ -354,26 +346,29 @@ fn reset_to_new_session_invokes_vetoable_switch_mutation() {
     assert_eq!(env.store.list().unwrap().len(), 1);
 }
 
-#[test]
-fn extension_cache_sink_accepts_disambiguated_ids() {
+#[tokio::test]
+async fn fs_cache_service_accepts_disambiguated_ids() {
     let dir = tempfile::tempdir().unwrap();
     let layout = WorkspaceLayout::new(dir.path().join("ws"), ".host-state");
-    let cache = ExtensionCacheSink::new(&layout);
+    let cache = FsCacheService::new(layout.state_dir().join("cache"));
+    let scope = AbiExecutionScope::root("s1");
     let id = "ext@/tmp/a:1";
-    cache.cache_set(id, "state", &json!({"ok": true})).unwrap();
+    cache
+        .set(&scope, id, "state", json!({"ok": true}))
+        .await
+        .unwrap();
     assert_eq!(
-        cache.cache_get(id, "state").unwrap(),
+        cache.get(&scope, id, "state").await.unwrap(),
         Some(json!({"ok": true}))
     );
-    assert_eq!(cache.cache_list(id).unwrap(), vec!["state"]);
-    assert!(cache.cache_delete(id, "state").unwrap());
+    assert!(cache.delete(&scope, id, "state").await.unwrap());
+    assert_eq!(cache.get(&scope, id, "state").await.unwrap(), None);
 }
 
 #[tokio::test]
 async fn run_command_drains_queued_session_controls() {
     let env = TestEnv::new();
-    let snapshot = snapshot_with_extension("fake-ext", 1, |_| {});
-    let factory = Arc::new(RecordingFactory::new(snapshot));
+    let ext = Arc::new(TestExt::new("fake-ext"));
     let config = bypass_config("gpt-4o-mini");
     let resolved = env.resolved(&config, "gpt-4o-mini");
     let mut session = RuntimeSession::new(
@@ -381,19 +376,35 @@ async fn run_command_drains_queued_session_controls() {
         config,
         resolved,
         Some(empty_provider()),
-        env.options().with_extension_host_factory(factory),
+        env.options().with_extension_host_spec(spec_for_ext(ext)),
         RuntimeHooks::new(),
     )
     .unwrap();
 
-    let runtime = session.extension_runtime();
-    runtime.emit_session_control(SessionControlRequest::Shutdown {
-        extension: "fake-ext".to_string(),
-        generation: Generation::new(1),
-    });
-    assert!(!runtime.is_shutdown());
+    let controller = session
+        .extension_controller()
+        .expect("extension controller")
+        .clone();
+    let scope = session.main_scope();
+    invoke_service(
+        &controller.host,
+        "fake-ext",
+        1,
+        scope,
+        SERVICE_SESSION_CONTROL,
+        "shutdown",
+        json!({}),
+    )
+    .await
+    .unwrap();
     let _ = session.run_command("missing-cmd", "").await;
-    assert!(runtime.is_shutdown());
+    assert!(
+        controller
+            .session_control
+            .take_control_requests()
+            .is_empty(),
+        "run_command must drain queued session controls"
+    );
 }
 
 #[test]

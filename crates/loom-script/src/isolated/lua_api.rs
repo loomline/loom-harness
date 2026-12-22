@@ -231,6 +231,17 @@ pub(crate) enum IsolatedRegistration {
     },
 }
 
+pub(crate) type RouterPumpFn = Rc<
+    dyn Fn(
+        &str,
+        loom_ext::abi::ServiceCall,
+        std::sync::Arc<dyn HostServiceRouter>,
+        Duration,
+        Duration,
+        loom_core::CancellationToken,
+    ) -> LuaResult<JsonValue>,
+>;
+
 pub(crate) struct IsolatedSetupState {
     pub(crate) extension_id: String,
     pub(crate) generation: u64,
@@ -241,6 +252,7 @@ pub(crate) struct IsolatedSetupState {
     pub(crate) ephemeral: BTreeMap<String, JsonValue>,
     pub(crate) callback_timeout: Duration,
     pub(crate) router: Arc<dyn HostServiceRouter>,
+    pub(crate) router_pump: Option<RouterPumpFn>,
     pub(crate) active_call: Option<ActiveVmCall>,
     pub(crate) accepting: bool,
     pub(crate) next_seq: u64,
@@ -269,6 +281,7 @@ impl IsolatedSetupState {
             ephemeral: BTreeMap::new(),
             callback_timeout,
             router,
+            router_pump: None,
             active_call: None,
             accepting: false,
             next_seq: 0,

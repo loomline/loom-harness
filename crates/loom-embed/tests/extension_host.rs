@@ -1,25 +1,27 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use async_trait::async_trait;
 use loom_core::{Message, ModelEvent};
 use loom_embed::{
-    Embedding, EmbeddingBuilder, ErrorKind, ExtensionHostFactory, ExtensionHostOption,
-    ExtensionHostRequest, ExtensionRuntimeHost, LoomError, ModelCapabilities, ModelCatalog,
-    ModelInfo, RuntimeConfig,
+    Embedding, EmbeddingBuilder, ErrorKind, ExtensionHostOption, ExtensionHostSpec, LoomError,
+    ModelCapabilities, ModelCatalog, ModelInfo, RuntimeConfig,
 };
+use loom_runtime::{ExtensionSourceContext, ExtensionSourceOutput, RuntimeExtensionSource};
 use loom_testing::{MemoryBlobStore, MemorySessionStore, ScriptedProvider};
 use tempfile::tempdir;
 
-struct RejectingFactory;
+struct RejectingSource;
 
-impl ExtensionHostFactory for RejectingFactory {
-    fn create(
+#[async_trait]
+impl RuntimeExtensionSource for RejectingSource {
+    async fn discover(
         &self,
-        _request: ExtensionHostRequest,
-    ) -> Result<Arc<dyn ExtensionRuntimeHost>, LoomError> {
+        _ctx: &ExtensionSourceContext,
+    ) -> Result<ExtensionSourceOutput, LoomError> {
         Err(LoomError::new(
             ErrorKind::Config,
-            "injected extension factory called",
+            "injected extension source called",
         ))
     }
 }
@@ -60,19 +62,20 @@ fn test_builder(workspace: &std::path::Path) -> EmbeddingBuilder {
 }
 
 #[test]
-fn builder_forwards_custom_extension_host_factory() {
+fn builder_forwards_custom_extension_host_spec() {
     let dir = tempdir().unwrap();
     let workspace = dir.path().join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
-    let builder = test_builder(&workspace).with_extension_host_factory(Arc::new(RejectingFactory));
+    let spec = ExtensionHostSpec::new().with_source(Arc::new(RejectingSource));
+    let builder = test_builder(&workspace).with_extension_host_spec(spec);
     assert!(matches!(
         builder.extension_host_option(),
         ExtensionHostOption::Custom(_)
     ));
     assert!(builder.session_options().extension_host.is_some());
-    let error = builder.build_session().err().expect("factory error");
+    let error = builder.build_session().err().expect("source error");
     assert_eq!(error.kind, ErrorKind::Config);
-    assert_eq!(error.message, "injected extension factory called");
+    assert_eq!(error.message, "injected extension source called");
 }
 
 #[tokio::test]
@@ -96,7 +99,7 @@ async fn builder_without_extensions_disables_host_and_completes_turn() {
     ));
     assert!(builder.session_options().extension_host.is_none());
     let mut session = builder.build_session().expect("disabled session");
-    assert!(session.services().extension_host_factory().is_none());
+    assert!(session.services().extension_host_spec().is_none());
     let mut events = Vec::new();
     let reason = session
         .run_prompt_with_events("hello", &mut |event| events.push(event.clone()))

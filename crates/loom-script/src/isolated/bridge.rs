@@ -65,8 +65,9 @@ pub(crate) fn invoke_router_with_deadline(
     service: &str,
     method: &str,
     params: JsonValue,
+    pump_reentrant: bool,
 ) -> LuaResult<JsonValue> {
-    let (extension_id, generation, router, active, callback_timeout) = {
+    let (extension_id, generation, router, active, callback_timeout, router_pump) = {
         let st = state.borrow();
         (
             st.extension_id.clone(),
@@ -74,6 +75,11 @@ pub(crate) fn invoke_router_with_deadline(
             Arc::clone(&st.router),
             st.active_call(what)?,
             st.callback_timeout,
+            if pump_reentrant {
+                st.router_pump.clone()
+            } else {
+                None
+            },
         )
     };
     let child_cancel = active.cancel.child_token();
@@ -91,6 +97,16 @@ pub(crate) fn invoke_router_with_deadline(
         method: method.to_string(),
         params,
     };
+    if let Some(pump) = router_pump {
+        return pump(
+            what,
+            call,
+            router,
+            remaining,
+            callback_timeout,
+            cancel_for_timeout,
+        );
+    }
     block_on_context(what, async move {
         if remaining.is_zero() {
             cancel_for_timeout.cancel();
@@ -158,11 +174,36 @@ fn log_function(lua: &Lua) -> LuaResult<Function> {
     })
 }
 
+pub(crate) fn normalize_empty_array_field(map: &mut serde_json::Map<String, JsonValue>, key: &str) {
+    if matches!(map.get(key), Some(JsonValue::Object(empty)) if empty.is_empty()) {
+        map.insert(key.to_string(), json!([]));
+    }
+}
+
+fn normalize_ui_resource_arrays(params: &mut JsonValue) {
+    let target = match params.as_object_mut() {
+        Some(map) if map.get("declaration").is_some_and(JsonValue::is_object) => map
+            .get_mut("declaration")
+            .and_then(JsonValue::as_object_mut),
+        Some(map) => Some(map),
+        None => None,
+    };
+    let Some(map) = target else {
+        return;
+    };
+    normalize_empty_array_field(map, "permissions");
+    if let Some(csp) = map.get_mut("csp").and_then(JsonValue::as_object_mut) {
+        for key in ["script_src", "connect_src", "style_src", "img_src"] {
+            normalize_empty_array_field(csp, key);
+        }
+    }
+}
+
 fn validate_bus_topic(topic: &str) -> Result<(), String> {
     if topic.trim().is_empty() {
         return Err("topic must not be empty".to_string());
     }
-    if topic.split('/').any(|seg| seg.trim().is_empty()) {
+    if !topic.contains('/') || topic.split('/').any(|seg| seg.trim().is_empty()) {
         return Err(format!(
             "invalid bus topic `{topic}`: segments must be non-empty and slash-separated"
         ));
@@ -311,7 +352,7 @@ pub(crate) fn install_cache(
     cache.set(
         "get",
         lua.create_function(move |lua, key: Value| {
-            let key = required_key_arg("loom.cache.get", key)?;
+            let key = required_cache_key_arg("loom.cache.get", key)?;
             let out = invoke_router(
                 &st,
                 "loom.cache.get",
@@ -332,7 +373,7 @@ pub(crate) fn install_cache(
     cache.set(
         "set",
         lua.create_function(move |_, (key, value): (Value, Value)| -> LuaResult<bool> {
-            let key = required_key_arg("loom.cache.set", key)?;
+            let key = required_cache_key_arg("loom.cache.set", key)?;
             let value_json =
                 lua_to_json(value).map_err(|e| reg_err(format!("loom.cache.set: {e}")))?;
             invoke_router(
@@ -350,7 +391,7 @@ pub(crate) fn install_cache(
     cache.set(
         "delete",
         lua.create_function(move |lua, key: Value| {
-            let key = required_key_arg("loom.cache.delete", key)?;
+            let key = required_cache_key_arg("loom.cache.delete", key)?;
             let out = invoke_router(
                 &st,
                 "loom.cache.delete",
@@ -442,15 +483,26 @@ pub(crate) fn install_jobs(
         "cancel",
         lua.create_function(move |_, job_id: Value| -> LuaResult<bool> {
             let job_id = required_key_arg("loom.jobs.cancel", job_id)?;
-            let out = invoke_router(
+            match invoke_router(
                 &st,
                 "loom.jobs.cancel",
                 SERVICE_JOBS,
                 "cancel_job",
                 json!({ "job_id": job_id }),
                 None,
-            )?;
-            Ok(extract_bool_ok(&out))
+            ) {
+                Ok(out) => Ok(extract_bool_ok(&out)),
+                Err(err) => {
+                    let message = err.to_string();
+                    if message.contains("cannot cancel job")
+                        || message.contains("not found in session")
+                    {
+                        Ok(false)
+                    } else {
+                        Err(err)
+                    }
+                }
+            }
         })?,
     )?;
     let st = Rc::clone(state);
@@ -501,9 +553,7 @@ pub(crate) fn install_ui(
     let ui = lua.create_table()?;
     for (lua_name, method) in [
         ("descriptor", "set_descriptor"),
-        ("remove_descriptor", "remove_descriptor"),
         ("render_descriptor", "set_render_descriptor"),
-        ("remove_render_descriptor", "remove_render_descriptor"),
         ("clear_descriptors", "clear_descriptors"),
         ("declare_resource", "declare_resource"),
         ("withdraw_resource", "withdraw_resource"),
@@ -513,15 +563,70 @@ pub(crate) fn install_ui(
         ui.set(
             lua_name,
             lua.create_function(move |lua, arg: Value| {
-                let params = match arg {
+                let mut params = match arg {
                     Value::Nil => json!({}),
+                    Value::String(s) if method == "withdraw_resource" => {
+                        json!({ "uri": s.to_string_lossy() })
+                    }
                     other => lua_to_json(other).map_err(|e| reg_err(format!("{what}: {e}")))?,
                 };
+                if method == "declare_resource" {
+                    normalize_ui_resource_arrays(&mut params);
+                }
                 let out = invoke_router(&st, &what, SERVICE_UI, method, params, None)?;
                 json_to_lua(lua, &out)
             })?,
         )?;
     }
+    let st = Rc::clone(state);
+    ui.set(
+        "remove_descriptor",
+        lua.create_function(move |lua, arg: Value| {
+            let params = match arg {
+                Value::String(s) => json!({ "id": s.to_string_lossy() }),
+                other => lua_to_json(other)
+                    .map_err(|e| reg_err(format!("loom.ui.remove_descriptor: {e}")))?,
+            };
+            let out = invoke_router(
+                &st,
+                "loom.ui.remove_descriptor",
+                SERVICE_UI,
+                "remove_descriptor",
+                params,
+                None,
+            )?;
+            json_to_lua(lua, &unwrap_single_field(out, "removed"))
+        })?,
+    )?;
+    let st = Rc::clone(state);
+    ui.set(
+        "remove_render_descriptor",
+        lua.create_function(move |lua, (first, second): (Value, Option<Value>)| {
+            let params = match (first, second) {
+                (Value::String(kind), Some(Value::String(custom_type))) => json!({
+                    "kind": kind.to_string_lossy(),
+                    "custom_type": custom_type.to_string_lossy(),
+                }),
+                (other, None) => lua_to_json(other)
+                    .map_err(|e| reg_err(format!("loom.ui.remove_render_descriptor: {e}")))?,
+                (first, _) => {
+                    return Err(reg_err(format!(
+                        "loom.ui.remove_render_descriptor: expected (kind, custom_type) or table, got {}",
+                        first.type_name()
+                    )));
+                }
+            };
+            let out = invoke_router(
+                &st,
+                "loom.ui.remove_render_descriptor",
+                SERVICE_UI,
+                "remove_render_descriptor",
+                params,
+                None,
+            )?;
+            json_to_lua(lua, &unwrap_single_field(out, "removed"))
+        })?,
+    )?;
     loom.set("ui", ui)?;
     Ok(())
 }
@@ -563,8 +668,11 @@ pub(crate) fn install_session_helpers(
     loom.set(
         "append_content",
         lua.create_function(move |_, arg: Value| -> LuaResult<String> {
-            let payload =
+            let mut payload =
                 lua_to_json(arg).map_err(|e| reg_err(format!("loom.append_content: {e}")))?;
+            if let Some(map) = payload.as_object_mut() {
+                normalize_empty_array_field(map, "content");
+            }
             let out = invoke_router(
                 &st,
                 "loom.append_content",
@@ -611,7 +719,7 @@ pub(crate) fn install_session_helpers(
                 SERVICE_SESSION_LOG,
                 "set_state",
                 params,
-                None,
+                Some(CancellationToken::new()),
             )?;
             Ok(extract_string_or_field(&out, "entry_id"))
         })?,
@@ -637,6 +745,22 @@ pub(crate) fn build_isolated_ctx(
     if let Some(tool_name) = tool_name {
         ctx.set("tool_name", tool_name)?;
     }
+    ctx.set("session_id", active.scope.session_id.as_str())?;
+    let agent_id = active
+        .scope
+        .agent_id
+        .as_deref()
+        .unwrap_or(active.scope.session_id.as_str());
+    ctx.set("agent_id", agent_id)?;
+    if let Some(parent_session_id) = &active.scope.parent_session_id {
+        ctx.set("parent_session_id", parent_session_id.as_str())?;
+    }
+    if let Some(model) = &active.scope.model {
+        ctx.set("model", model.as_str())?;
+    }
+    if let Some(trigger) = &active.scope.trigger {
+        ctx.set("trigger", trigger.as_str())?;
+    }
     if let Some(workspace) = &active.scope.workspace {
         ctx.set("workspace", workspace.to_string_lossy().into_owned())?;
     }
@@ -648,6 +772,12 @@ pub(crate) fn build_isolated_ctx(
     }
     ctx.set("config", json_to_lua(lua, &config)?)?;
     let scope_json = scope_to_lua_json(&active.scope);
+    if let Some(agent_kind) = scope_json.get("agent_kind") {
+        ctx.set("agent_kind", json_to_lua(lua, agent_kind)?)?;
+    }
+    if let Some(background_work) = scope_json.get("background_work") {
+        ctx.set("background_work", json_to_lua(lua, background_work)?)?;
+    }
     if let Some(host) = scope_json.get("host") {
         ctx.set("host", json_to_lua(lua, host)?)?;
     }
@@ -695,6 +825,16 @@ pub(crate) fn required_key_arg(what: &str, value: Value) -> LuaResult<String> {
             other.type_name()
         ))),
     }
+}
+
+fn required_cache_key_arg(what: &str, value: Value) -> LuaResult<String> {
+    let key = required_key_arg(what, value)?;
+    if key.contains('/') || key.contains('\\') || key == "." || key == ".." {
+        return Err(reg_err(format!(
+            "{what}: cache key `{key}` must not contain path separators or traversal segments"
+        )));
+    }
+    Ok(key)
 }
 
 pub(crate) fn unwrap_single_field(value: JsonValue, key: &str) -> JsonValue {

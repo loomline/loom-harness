@@ -10,7 +10,7 @@ use loom_app_server::{
 };
 use loom_core::{CancellationToken, ErrorKind, LoomError};
 use loom_ext::abi::{AbiExecutionScope, ServiceError, UiBrokerBackend};
-use loom_ext::{
+use loom_ui_contract::{
     ExtensionUiHandle, ExtensionUiRequest, ExtensionUiResponse, UiDocument, UiResourceDeclaration,
 };
 
@@ -37,7 +37,7 @@ impl RuntimeUiBrokerBridge {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or_else(|| ServiceError::ServiceUnavailable {
-                service: "ui".to_string(),
+                service: "ui (no UI broker configured)".to_string(),
             })
     }
 

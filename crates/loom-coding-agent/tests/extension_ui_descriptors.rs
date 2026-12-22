@@ -7,8 +7,8 @@ use extension_ecosystem_common::{
     session_with_provider, test_config, write_package, write_script,
 };
 use loom_core::{AgentEndReason, CancellationToken, ContentBlock, ToolContext};
-use loom_ext::{UiDescriptorLevel, UiRenderKind, UiSlot};
 use loom_testing::ScriptedProvider;
+use loom_ui_contract::{UiDescriptorLevel, UiRenderKind, UiSlot};
 use serde_json::json;
 
 const DESCRIPTOR_SCRIPT: &str = r#"

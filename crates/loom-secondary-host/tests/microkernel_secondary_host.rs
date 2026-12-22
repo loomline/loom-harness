@@ -16,12 +16,12 @@ use loom_embed::{
     ModelInfo, RuntimeConfig,
 };
 use loom_ext::abi::{
-    ABI_API_VERSION, AbiExecutionScope, AbiManifest, BusEnvelope, ExtensionContribution,
-    ExtensionLoadSpec, ExtensionOrigin, HostServiceRouter, LifecycleEvent, SERVICE_BUS,
-    SERVICE_INPUT_ADMISSION, SERVICE_SESSION_CONTROL, SERVICE_UI, ServiceCall, ServiceError,
-    ServiceHandler, SessionStartReason,
+    ABI_API_VERSION, AbiExecutionScope, AbiManifest, BusEnvelope, COMMAND_REGISTER, EVENT_PUBLISH,
+    EVENT_SUBSCRIBE, ExtensionContribution, ExtensionLoadSpec, ExtensionOrigin, HostCapabilities,
+    HostServiceRouter, LifecycleEvent, SERVICE_BUS, SERVICE_INPUT_ADMISSION,
+    SERVICE_SESSION_CONTROL, SERVICE_UI, ServiceCall, ServiceError, ServiceHandler,
+    SessionStartReason, TOOL_REGISTER,
 };
-use loom_ext::{COMMAND_REGISTER, EVENT_PUBLISH, EVENT_SUBSCRIBE, HostCapabilities, TOOL_REGISTER};
 use loom_ext_host::{
     CompositeExtensionHost, InMemoryExtensionSource, LazyBusService, NativeExtension,
     ScopedServiceRouter, StaticRustAdapter,
@@ -391,7 +391,7 @@ impl NativeExtension for VoiceNativeExtension {
                 EVENT_SUBSCRIBE.to_string(),
                 VOICE_SPEAK_CAP.to_string(),
             ],
-            optional_requires: vec!["bus:publish".to_string()],
+            optional_requires: vec!["event:publish".to_string()],
             depends_on: Vec::new(),
             config_schema: None,
             sha256: None,
@@ -502,7 +502,7 @@ fn rpc_spec(
                 "ui:request".to_string(),
                 "ui:descriptor".to_string(),
                 "ui:resource".to_string(),
-                "bus:publish".to_string(),
+                "event:publish".to_string(),
             ],
             depends_on: Vec::new(),
             config_schema: None,
@@ -563,12 +563,12 @@ async fn zero_extension_workspace_less_in_memory_host() {
 
     let mut session = builder.build_session().expect("in-memory session");
     assert!(session.workspace().as_os_str().is_empty());
-    assert!(session.session().extension_runtime_opt().is_none());
+    assert!(session.session().extension_controller().is_none());
     assert!(session.session().composite_host().is_none());
 
     let reason = session.run_prompt("ping").await.expect("turn succeeds");
     assert_eq!(reason, AgentEndReason::Completed);
-    assert!(session.session().extension_runtime_opt().is_none());
+    assert!(session.session().extension_controller().is_none());
 
     let server_config = builder.try_server_config().expect("server config");
     assert!(!server_config.capabilities.extensions);
@@ -761,7 +761,7 @@ async fn multi_runtime_native_and_rpc_composite_with_reload_and_subagent_isolati
         "ui:request",
         "ui:descriptor",
         "ui:resource",
-        "bus:publish",
+        "event:publish",
     ];
     let composite = Arc::new(
         CompositeExtensionHost::builder()
@@ -783,7 +783,7 @@ async fn multi_runtime_native_and_rpc_composite_with_reload_and_subagent_isolati
                 name: SERVICE_UI,
                 capability_by_method: vec![
                     ("show", "ui:request"),
-                    ("set_descriptor", "ui:descriptor"),
+                    ("set_descriptor", "ui:request"),
                     ("declare_resource", "ui:resource"),
                 ],
             }))
@@ -846,9 +846,15 @@ async fn multi_runtime_native_and_rpc_composite_with_reload_and_subagent_isolati
             && sid == "composite-session"
             && text == "from-native"
     }));
-    assert!(calls.iter().any(|(ext, generation, sid, text)| {
-        ext == "rpc-voice" && *generation == 1 && sid == "composite-session" && text == "from-rpc"
-    }));
+    assert!(
+        calls.iter().any(|(ext, generation, sid, text)| {
+            ext == "rpc-voice"
+                && *generation == 1
+                && sid == session.session().session_id()
+                && text == "from-rpc"
+        }),
+        "{calls:?}"
+    );
 
     // Publish on gen 1 using the committed grants and reload to gen 2;
     // LazyBusService::drain must deliver the gen-1 envelope before gen 2
@@ -927,9 +933,9 @@ async fn multi_runtime_native_and_rpc_composite_with_reload_and_subagent_isolati
         (SERVICE_SESSION_CONTROL, "compact", "session:control"),
         (SERVICE_INPUT_ADMISSION, "request_input", "turn:request"),
         (SERVICE_UI, "show", "ui:request"),
-        (SERVICE_UI, "set_descriptor", "ui:descriptor"),
+        (SERVICE_UI, "set_descriptor", "ui:request"),
         (SERVICE_UI, "declare_resource", "ui:resource"),
-        (SERVICE_BUS, "publish", "bus:publish"),
+        (SERVICE_BUS, "publish", "event:publish"),
     ] {
         let err = router
             .invoke(ServiceCall {

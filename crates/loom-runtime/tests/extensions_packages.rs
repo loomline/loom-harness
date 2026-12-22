@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use loom_core::LoomError;
-use loom_ext::HostCapabilities;
+use loom_ext::abi::HostCapabilities;
 use loom_layout::WorkspaceLayout;
 use loom_packages::{
     InstallOptions, LockedPackage, Lockfile, PackageResult, PackageScope, PackageValidator,

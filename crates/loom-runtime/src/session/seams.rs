@@ -14,15 +14,15 @@ use loom_core::{
     AgentInput, HookRegistry, LoomError, Message, Middleware, ModelProvider, SystemPrompt, Tool,
     ToolOrigin, Toolkit,
 };
-use loom_ext::{BackgroundWorkSummary, ExtensionRuntimeHost, ExtensionSnapshot};
+use loom_ext::abi::{AdapterPreview, BackgroundWorkSummary, ExtensionContributionSet};
 use loom_policy::PermissionRule;
 use loom_providers::ModelCatalog;
 use loom_resources::{ResourceError, ResourceSet};
 
 use crate::catalog::ResolvedModel;
 use crate::config::RuntimeConfig;
-
-use super::extension::SessionExtensionProvider;
+#[cfg(feature = "extensions")]
+use crate::extensions::RuntimeExtensionController;
 
 /// Host-owned background input state (for example subagent notifications)
 /// coordinated with runtime turns, steering, wake inputs, and shutdown.
@@ -85,8 +85,8 @@ pub trait ExtensionLoadPolicy: Send + Sync {
         None
     }
 
-    /// Validate a throwaway extension snapshot before the live host reloads.
-    fn validate_preview(&self, _snapshot: &ExtensionSnapshot) -> Result<(), LoomError> {
+    /// Validate a throwaway preview before the live host reloads.
+    fn validate_preview(&self, _preview: &AdapterPreview) -> Result<(), LoomError> {
         Ok(())
     }
 
@@ -95,7 +95,7 @@ pub trait ExtensionLoadPolicy: Send + Sync {
     /// installed.
     fn on_reloaded(
         &self,
-        _host: Option<&Arc<dyn ExtensionRuntimeHost>>,
+        _contributions: Option<&ExtensionContributionSet>,
     ) -> Result<bool, LoomError> {
         Ok(false)
     }
@@ -119,8 +119,10 @@ pub struct RebuildView<'a> {
     pub middlewares: &'a [Arc<dyn Middleware>],
     pub system_prompt: &'a SystemPrompt,
     pub plan_active: bool,
-    pub extension_provider: Option<&'a Arc<dyn SessionExtensionProvider>>,
-    pub extension_host: Option<&'a Arc<dyn ExtensionRuntimeHost>>,
+    #[cfg(feature = "extensions")]
+    pub extension_controller: Option<&'a Arc<RuntimeExtensionController>>,
+    #[cfg(feature = "extensions")]
+    pub composite_host: Option<&'a Arc<loom_ext_host::CompositeExtensionHost>>,
 }
 
 /// Host callbacks around runtime session identity switches and resets.

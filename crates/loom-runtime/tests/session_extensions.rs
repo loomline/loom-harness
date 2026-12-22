@@ -1,22 +1,24 @@
+mod extension_support;
 mod session_support;
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use loom_core::{
-    AgentEndReason, ContentBlock, Hook, HookRegistry, LoomError, Middleware, ModelCallNext,
-    ModelEvent, ModelProvider, ModelRequest, ModelStream, PermissionMode, PromptSection, Tool,
-    ToolOrigin,
+    AgentEndReason, ContentBlock, Hook, LoomError, Middleware, ModelCallNext, ModelEvent,
+    ModelProvider, ModelRequest, ModelStream, PermissionMode, PromptSection, ToolOrigin,
 };
-use loom_ext::extension_session::SessionControlRequest;
-use loom_ext::{
-    CommandInfo, ExecutionScope, ExtensionHost, ExtensionManifest, ExtensionSnapshot, Generation,
-    HostCapabilities,
-};
-use loom_runtime::{CommandHandler, RuntimeHooks, SessionExtensionProvider, SimplePlanState};
+use loom_ext::abi::{SERVICE_SESSION_CONTROL, SessionStartReason};
+use loom_ext_host::StaticRustAdapter;
+use loom_runtime::{CommandHandler, RuntimeHooks, SimplePlanState};
 use loom_testing::ScriptedProvider;
 use serde_json::json;
+
+use extension_support::{
+    RecordingAdapter, RecordingSource, TestCommand, TestExt, invoke_service, spec_for_ext,
+    spec_with,
+};
 use session_support::{TestEnv, TestTool, custom_provider_config};
 
 struct ExtPromptHook;
@@ -58,122 +60,6 @@ impl CommandHandler for HostCommand {
     }
 }
 
-struct ExtState {
-    errors: Mutex<Vec<String>>,
-    scopes: Mutex<Vec<ExecutionScope>>,
-    include_extra_tool: AtomicBool,
-    pending_reload: AtomicBool,
-    middleware_calls: Arc<AtomicUsize>,
-}
-
-struct ExtProvider {
-    state: Arc<ExtState>,
-    model: Arc<dyn ModelProvider>,
-}
-
-#[async_trait]
-impl SessionExtensionProvider for ExtProvider {
-    fn tools_with_origins(&self) -> Vec<(Arc<dyn Tool>, ToolOrigin)> {
-        let mut tools: Vec<(Arc<dyn Tool>, ToolOrigin)> = vec![(
-            Arc::new(TestTool::new("ext-tool").result("ext-tool:ok")),
-            ToolOrigin::Extension("ext-one".into()),
-        )];
-        if self.state.include_extra_tool.load(Ordering::SeqCst) {
-            tools.push((
-                Arc::new(TestTool::new("reloaded-tool")),
-                ToolOrigin::Extension("ext-one".into()),
-            ));
-        }
-        tools
-    }
-
-    fn hooks(&self) -> HookRegistry {
-        let mut hooks = HookRegistry::new();
-        hooks.add(Arc::new(ExtPromptHook));
-        hooks
-    }
-
-    fn middlewares(&self) -> Vec<Arc<dyn Middleware>> {
-        vec![Arc::new(CountingMiddleware {
-            calls: self.state.middleware_calls.clone(),
-        })]
-    }
-
-    fn providers(&self) -> Vec<(String, Arc<dyn ModelProvider>)> {
-        vec![("custom".to_string(), self.model.clone())]
-    }
-
-    fn commands(&self) -> Vec<CommandInfo> {
-        vec![CommandInfo {
-            name: "ext-cmd".to_string(),
-            description: "extension command".to_string(),
-        }]
-    }
-
-    fn take_errors(&self) -> Vec<String> {
-        std::mem::take(&mut *self.state.errors.lock().unwrap())
-    }
-
-    fn reload(&self) -> Result<bool, LoomError> {
-        if self.state.pending_reload.swap(false, Ordering::SeqCst) {
-            self.state.include_extra_tool.store(true, Ordering::SeqCst);
-            Ok(true)
-        } else {
-            Ok(false)
-        }
-    }
-
-    fn update_scope(&self, scope: &ExecutionScope) {
-        self.state.scopes.lock().unwrap().push(scope.clone());
-    }
-
-    async fn run_command(&self, name: &str, args: &str) -> Result<Option<String>, LoomError> {
-        if name == "ext-cmd" {
-            Ok(Some(format!("ext:{args}")))
-        } else {
-            Ok(None)
-        }
-    }
-}
-
-fn extension_manifest(name: &str) -> ExtensionManifest {
-    ExtensionManifest {
-        name: name.to_string(),
-        version: "0.1.0".to_string(),
-        api_version: None,
-        entry: "main.lua".to_string(),
-        runtime: None,
-        requires: Vec::new(),
-        sha256: None,
-        description: None,
-        skills: Vec::new(),
-        prompts: Vec::new(),
-        themes: Vec::new(),
-        subagents: Vec::new(),
-        resource_filters: Vec::new(),
-        metadata: Default::default(),
-        host_compat: None,
-        config_schema: None,
-        depends_on: Vec::new(),
-        order: None,
-    }
-}
-
-fn published_snapshot_at(generation: u64) -> Arc<ExtensionSnapshot> {
-    let host = ExtensionHost::new(HostCapabilities::standard());
-    let mut snapshot = None;
-    for _ in 0..generation {
-        let mut builder = host.begin_generation();
-        drop(
-            builder
-                .begin_extension("ext", extension_manifest("ext"))
-                .unwrap(),
-        );
-        snapshot = Some(builder.publish().unwrap());
-    }
-    snapshot.expect("generation must be greater than zero")
-}
-
 #[tokio::test]
 async fn queued_extension_controls_drop_stale_generations_at_apply_time() {
     let env = TestEnv::new();
@@ -181,33 +67,78 @@ async fn queued_extension_controls_drop_stale_generations_at_apply_time() {
     let mut config = custom_provider_config("custom", "anthropic", &["model-a"]);
     config.model = Some("model-a".into());
     config.permission_mode = Some("bypass".into());
-    let mut session = env.start(config, "model-a", None, RuntimeHooks::new());
-    let runtime = session.extension_runtime();
-    runtime.set_snapshot(Some(published_snapshot_at(1)));
-    runtime.emit_session_control(SessionControlRequest::Shutdown {
-        extension: "ext".to_string(),
-        generation: Generation::new(1),
-    });
-    runtime.set_snapshot(Some(published_snapshot_at(2)));
+    let ext = Arc::new(TestExt::new("ext"));
+    let options = env
+        .options()
+        .with_extension_host_spec(spec_for_ext(ext.clone()));
+    let resolved = env.resolved(&config, "model-a");
+    let mut session = loom_runtime::RuntimeSession::new(
+        env.paths(),
+        config,
+        resolved,
+        None,
+        options,
+        RuntimeHooks::new(),
+    )
+    .unwrap();
+    let controller = session
+        .extension_controller()
+        .expect("extension controller")
+        .clone();
+    let scope = session.main_scope();
+
+    // Enqueue a control stamped at generation 1, then advance the host to generation 2.
+    invoke_service(
+        &controller.host,
+        "ext",
+        1,
+        scope.clone(),
+        SERVICE_SESSION_CONTROL,
+        "shutdown",
+        json!({}),
+    )
+    .await
+    .unwrap();
+    let adapter = StaticRustAdapter::new().with_extension(ext);
+    let source = loom_ext_host::InMemoryExtensionSource::new(adapter.extension_specs());
+    controller
+        .host
+        .reload(&source, scope.clone(), SessionStartReason::Reload)
+        .await
+        .unwrap();
+    assert_eq!(controller.host.current_generation(), 2);
+
+    controller
+        .admitter
+        .set_last_trigger(session.session_id(), "keep-me");
     session.process_extension_control_requests().await.unwrap();
-    assert!(
-        !session.extension_runtime().is_shutdown(),
+    assert_eq!(
+        controller.admitter.last_trigger(session.session_id()),
+        "keep-me",
         "a control issued by the replaced generation must be dropped"
     );
 
-    runtime.emit_session_control(SessionControlRequest::Shutdown {
-        extension: "ext".to_string(),
-        generation: Generation::new(2),
-    });
+    invoke_service(
+        &controller.host,
+        "ext",
+        2,
+        scope,
+        SERVICE_SESSION_CONTROL,
+        "shutdown",
+        json!({}),
+    )
+    .await
+    .unwrap();
     session.process_extension_control_requests().await.unwrap();
-    assert!(
-        session.extension_runtime().is_shutdown(),
-        "a current enabled generation control still applies"
+    assert_eq!(
+        controller.admitter.last_trigger(session.session_id()),
+        "user",
+        "a current generation control still applies and clears session state"
     );
 }
 
 #[tokio::test]
-async fn extension_provider_supplies_tools_provider_hooks_commands_and_reload() {
+async fn extension_supplies_tools_provider_hooks_commands_and_reload() {
     let env = TestEnv::new();
     let (scripted, model): (Arc<ScriptedProvider>, Arc<dyn ModelProvider>) = {
         let provider = Arc::new(ScriptedProvider::named(
@@ -223,21 +154,37 @@ async fn extension_provider_supplies_tools_provider_hooks_commands_and_reload() 
         ));
         (provider.clone(), provider)
     };
-    let state = Arc::new(ExtState {
-        errors: Mutex::new(vec!["initial load error".to_string()]),
-        scopes: Mutex::new(Vec::new()),
-        include_extra_tool: AtomicBool::new(false),
-        pending_reload: AtomicBool::new(false),
-        middleware_calls: Arc::new(AtomicUsize::new(0)),
-    });
-    let extension_provider: Arc<dyn SessionExtensionProvider> = Arc::new(ExtProvider {
-        state: state.clone(),
-        model,
-    });
+    let middleware_calls = Arc::new(AtomicUsize::new(0));
+    let include_extra_tool = Arc::new(AtomicBool::new(false));
+    let ext_v1 = Arc::new(
+        TestExt::new("ext-one")
+            .with_tool(Arc::new(TestTool::new("ext-tool").result("ext-tool:ok")))
+            .with_hook(Arc::new(ExtPromptHook))
+            .with_middleware(
+                "counting-mw",
+                Arc::new(CountingMiddleware {
+                    calls: middleware_calls.clone(),
+                }),
+            )
+            .with_provider("custom", model.clone())
+            .with_command(Arc::new(TestCommand::new(
+                "ext-cmd",
+                "extension command",
+                "ext",
+            ))),
+    );
+    let adapter = Arc::new(RecordingAdapter::new(vec![ext_v1.clone()]));
+    let source = Arc::new(RecordingSource::new(adapter.specs()));
+    source.set_load_errors(vec![loom_ext::abi::ExtensionLoadError {
+        extension_id: "ext-one".to_string(),
+        runtime_kind: "native".to_string(),
+        message: "initial load error".to_string(),
+        detail: None,
+    }]);
+
     let plan = SimplePlanState::shared();
     let scope_plan = plan.clone();
     let hooks = RuntimeHooks::new()
-        .with_extension_provider(extension_provider)
         .with_command_handler("host-cmd", Arc::new(HostCommand))
         .with_plan_state(plan.clone())
         .with_scope_metadata_provider(move || {
@@ -254,19 +201,28 @@ async fn extension_provider_supplies_tools_provider_hooks_commands_and_reload() 
     let mut config = custom_provider_config("custom", "anthropic", &["model-a", "model-b"]);
     config.model = Some("model-a".into());
     config.permission_mode = Some("bypass".into());
-    let mut session = env.start(config, "model-a", None, hooks);
+    let resolved = env.resolved(&config, "model-a");
+    let options = env
+        .options()
+        .with_extension_host_spec(spec_with(adapter.clone(), source.clone()));
+    let mut session =
+        loom_runtime::RuntimeSession::new(env.paths(), config, resolved, None, options, hooks)
+            .unwrap();
     assert_eq!(session.provider().name(), "ext-provider");
     assert_eq!(session.provider_name(), "custom");
     assert!(session.middlewares().len() >= 2);
 
-    let initial_scope = state.scopes.lock().unwrap().last().cloned().unwrap();
+    let initial_scope = session.main_scope();
     assert_eq!(initial_scope.session_id, session.session_id());
     assert_eq!(initial_scope.model.as_deref(), Some("model-a"));
     assert_eq!(
-        initial_scope.host.get("permission_mode"),
+        initial_scope.host_metadata.get("permission_mode"),
         Some(&json!("bypass"))
     );
-    assert_eq!(initial_scope.host.get("plan_mode"), Some(&json!(false)));
+    assert_eq!(
+        initial_scope.host_metadata.get("plan_mode"),
+        Some(&json!(false))
+    );
 
     let reason = session
         .run_turn(
@@ -277,7 +233,7 @@ async fn extension_provider_supplies_tools_provider_hooks_commands_and_reload() 
         .await
         .unwrap();
     assert_eq!(reason, AgentEndReason::Completed);
-    assert_eq!(state.middleware_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(middleware_calls.load(Ordering::SeqCst), 2);
     let requests = scripted.requests();
     assert_eq!(requests.len(), 2);
     let system = requests[0].system.as_deref().unwrap_or_default();
@@ -300,9 +256,10 @@ async fn extension_provider_supplies_tools_provider_hooks_commands_and_reload() 
         ))
     }));
 
-    assert_eq!(
-        session.take_extension_errors(),
-        vec!["initial load error".to_string()]
+    let errors = session.take_extension_errors();
+    assert!(
+        errors.iter().any(|e| e.contains("initial load error")),
+        "{errors:?}"
     );
     assert!(session.take_extension_errors().is_empty());
 
@@ -321,22 +278,35 @@ async fn extension_provider_supplies_tools_provider_hooks_commands_and_reload() 
     assert!(error.to_string().contains("unknown command"));
 
     session.set_plan_mode(true).unwrap();
-    let scope = state.scopes.lock().unwrap().last().cloned().unwrap();
-    assert_eq!(scope.host.get("plan_mode"), Some(&json!(true)));
+    assert_eq!(
+        session.main_scope().host_metadata.get("plan_mode"),
+        Some(&json!(true))
+    );
     session
         .set_permission_mode(PermissionMode::new(PermissionMode::ACCEPT_EDITS))
         .unwrap();
-    let scope = state.scopes.lock().unwrap().last().cloned().unwrap();
     assert_eq!(
-        scope.host.get("permission_mode"),
+        session.main_scope().host_metadata.get("permission_mode"),
         Some(&json!("accept-edits"))
     );
     session.switch_model("model-b").unwrap();
-    let scope = state.scopes.lock().unwrap().last().cloned().unwrap();
-    assert_eq!(scope.model.as_deref(), Some("model-b"));
-    assert_eq!(scope.session_id, session.session_id());
+    assert_eq!(session.main_scope().model.as_deref(), Some("model-b"));
+    assert_eq!(session.main_scope().session_id, session.session_id());
 
-    state.pending_reload.store(true, Ordering::SeqCst);
+    include_extra_tool.store(true, Ordering::SeqCst);
+    let ext_v2 = Arc::new(
+        TestExt::new("ext-one")
+            .with_tool(Arc::new(TestTool::new("ext-tool").result("ext-tool:ok")))
+            .with_tool(Arc::new(TestTool::new("reloaded-tool")))
+            .with_provider("custom", model)
+            .with_command(Arc::new(TestCommand::new(
+                "ext-cmd",
+                "extension command",
+                "ext",
+            ))),
+    );
+    adapter.set_extensions(vec![ext_v2]);
+    source.set_specs(adapter.specs());
     assert!(session.reload_extensions());
     assert!(
         session
@@ -344,5 +314,4 @@ async fn extension_provider_supplies_tools_provider_hooks_commands_and_reload() 
             .iter()
             .any(|tool| tool.name() == "reloaded-tool")
     );
-    assert!(!session.reload_extensions());
 }

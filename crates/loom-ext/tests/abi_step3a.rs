@@ -241,7 +241,7 @@ async fn check_session_mutation_stops_on_first_veto_and_fails_closed() {
     let err = check_session_mutation(&set, &mutation, &scope)
         .await
         .unwrap_err();
-    assert_eq!(err.kind, ErrorKind::Permission);
+    assert_eq!(err.kind, ErrorKind::InvalidRequest);
     assert!(err.message.contains("ext-2"), "{}", err.message);
     assert!(err.message.contains("busy work"), "{}", err.message);
     assert_eq!(c2.load(Ordering::SeqCst), 1);
@@ -260,7 +260,7 @@ async fn check_session_mutation_stops_on_first_veto_and_fails_closed() {
     let err = check_session_mutation(&err_set, &mutation, &scope)
         .await
         .unwrap_err();
-    assert_eq!(err.kind, ErrorKind::Internal);
+    assert_eq!(err.kind, ErrorKind::InvalidRequest);
     assert!(err.message.contains("ext-err"), "{}", err.message);
     assert!(err.message.contains("boom"), "{}", err.message);
 }

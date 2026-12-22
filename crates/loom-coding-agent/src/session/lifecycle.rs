@@ -35,7 +35,7 @@ impl CodingSession {
         // A user-issued command is explicit user input: it clears the
         // post-interrupt automatic-input gate and the consecutive extension
         // turn cap before the command runs.
-        self.host.session().extension_runtime().note_user_prompt();
+        self.host.session().note_user_prompt();
         let result = self.host.run_extension_command(name, args).await;
         let result = self
             .host
@@ -60,7 +60,7 @@ impl CodingSession {
     /// names to `ErrorKind::NotFound`.
     pub async fn run_command(&mut self, name: &str, args: &str) -> Result<String, LoomError> {
         // Every user-issued slash command counts as explicit user input.
-        self.host.session().extension_runtime().note_user_prompt();
+        self.host.session().note_user_prompt();
         let result = self.host.run_command(name, args).await;
         let result = self
             .host

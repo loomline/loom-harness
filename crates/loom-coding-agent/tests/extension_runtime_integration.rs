@@ -7,7 +7,7 @@ use std::time::Duration;
 use loom_coding_agent::config::Config;
 use loom_coding_agent::session::CodingSession;
 use loom_core::{AgentEndReason, ModelProvider, PermissionMode};
-use loom_ext::{AgentKind, BackgroundWorkSummary};
+use loom_ext::abi::{AgentKind, BackgroundWorkSummary};
 use loom_session::SubagentNotificationKind;
 use serde_json::json;
 
@@ -40,9 +40,9 @@ fn main_scope_reflects_session_state() {
 
     let scope = session.main_scope();
     assert_eq!(scope.session_id, session.session_id());
-    assert_eq!(scope.agent_id, session.session_id());
+    assert_eq!(scope.agent_id, None);
     assert_eq!(scope.parent_session_id, None);
-    assert_eq!(scope.agent_kind, AgentKind::Main);
+    assert_eq!(scope.agent_kind, AgentKind::Root);
     assert_eq!(scope.model.as_deref(), Some("test-model"));
     assert_eq!(scope.host_str("permission_mode"), Some("dont-ask"));
     assert!(!scope.host_bool("plan_mode").unwrap_or(false));
@@ -78,7 +78,7 @@ fn main_scope_reflects_session_state() {
     assert_ne!(new_id, old_id);
     let scope = session.main_scope();
     assert_eq!(scope.session_id, new_id);
-    assert_eq!(scope.agent_id, new_id);
+    assert_eq!(scope.agent_id, None);
     assert_eq!(scope.trigger.as_deref(), Some("user"));
 }
 

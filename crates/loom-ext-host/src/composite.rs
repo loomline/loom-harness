@@ -498,10 +498,18 @@ impl CompositeExtensionHost {
         let next_generation = outgoing.generation + 1;
 
         // Phase 2: Quiesce outgoing generation while it is still active.
-        if outgoing.generation > 0 {
+        let cancelled_jobs = if outgoing.generation > 0 {
             self.quiesce_generation(&outgoing, &scope, SessionShutdownReason::Reload)
-                .await;
-        }
+                .await
+        } else {
+            Vec::new()
+        };
+
+        // Stage candidate grants on the router before loading so top-level setup
+        // calls inside `execute_script` (append_entry, ui.descriptor) target the
+        // new generation. Committed grants replace them immediately afterward.
+        self.router
+            .sync_generation(next_generation, partitioned.candidate_grants.clone());
 
         // Phase 3: Build, commit, and only then dispatch session_start.
         let mut new_adapters = Vec::new();
@@ -510,7 +518,13 @@ impl CompositeExtensionHost {
         for (runtime_kind, specs) in &partitioned.partitions {
             let adapter = &self.adapters[runtime_kind];
             let loaded = match adapter
-                .load_generation(next_generation, specs, &host_caps, self.router.clone())
+                .load_generation_with_scope(
+                    next_generation,
+                    specs,
+                    &host_caps,
+                    self.router.clone(),
+                    &scope,
+                )
                 .await
             {
                 Ok(loaded) => loaded,
@@ -575,6 +589,11 @@ impl CompositeExtensionHost {
                     "adapter session_start dispatch failed"
                 );
             }
+        }
+        if !cancelled_jobs.is_empty()
+            && let Some(jobs) = &self.jobs
+        {
+            jobs.notify_cancelled_records(cancelled_jobs).await;
         }
 
         Ok(ReloadReport {
@@ -687,7 +706,7 @@ impl CompositeExtensionHost {
         outgoing: &ActiveGeneration,
         scope: &AbiExecutionScope,
         reason: SessionShutdownReason,
-    ) {
+    ) -> Vec<crate::services::JobRecord> {
         for adapter in &outgoing.adapters {
             if let Err(err) = adapter
                 .dispatch_lifecycle(LifecycleEvent::SessionShutdown { reason }, scope.clone())
@@ -709,9 +728,11 @@ impl CompositeExtensionHost {
                 "bus drain failed during generation quiesce"
             );
         }
-        if let Some(jobs) = &self.jobs {
-            jobs.cancel_generation(outgoing.generation).await;
-        }
+        let cancelled_jobs = if let Some(jobs) = &self.jobs {
+            jobs.cancel_generation_records(outgoing.generation).await
+        } else {
+            Vec::new()
+        };
         if let Some(ui) = &self.ui {
             ui.clear_ephemeral_for_generation(outgoing.generation).await;
         }
@@ -724,6 +745,7 @@ impl CompositeExtensionHost {
                 );
             }
         }
+        cancelled_jobs
     }
 
     fn partition_and_validate(
@@ -794,7 +816,7 @@ impl CompositeExtensionHost {
                 return Err(ExtensionLoadError::new(
                     spec.id.clone(),
                     runtime_kind.to_string(),
-                    format!("missing required host capability `{cap}`"),
+                    format!("missing requirement: {cap}"),
                 ));
             }
             if let Some(consented) = &spec.consented_capabilities
@@ -822,6 +844,15 @@ impl CompositeExtensionHost {
     }
 }
 
+fn spec_source(spec: &ExtensionLoadSpec) -> Option<String> {
+    let root = spec.root_dir.as_ref()?;
+    let path = match spec.manifest.entry.as_deref() {
+        Some(entry) if !entry.trim().is_empty() => root.join(entry),
+        _ => root.clone(),
+    };
+    Some(path.display().to_string())
+}
+
 fn build_extension_infos(
     spec_by_id: &HashMap<String, ExtensionLoadSpec>,
     contributions: &ExtensionContributionSet,
@@ -844,7 +875,7 @@ fn build_extension_infos(
                 .unwrap_or_else(|| entry.extension_id.clone()),
             version: spec.map(|s| s.manifest.version.clone()).unwrap_or_default(),
             origin: entry.origin.clone(),
-            source: spec.and_then(|s| s.root_dir.as_ref().map(|p| p.display().to_string())),
+            source: spec.and_then(spec_source),
             api_version: spec.map(|s| s.manifest.api_version.to_string()),
             capabilities,
             errors: Vec::new(),
@@ -867,7 +898,7 @@ fn build_extension_infos(
                 origin: spec.map(|s| s.origin.clone()).unwrap_or_else(|| {
                     loom_ext::abi::ExtensionOrigin::extension(&err.extension_id)
                 }),
-                source: spec.and_then(|s| s.root_dir.as_ref().map(|p| p.display().to_string())),
+                source: spec.and_then(spec_source),
                 api_version: spec.map(|s| s.manifest.api_version.to_string()),
                 capabilities: Vec::new(),
                 errors: vec![err.clone()],

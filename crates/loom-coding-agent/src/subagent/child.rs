@@ -555,6 +555,13 @@ impl SubagentHost {
         )?;
 
         let notifications = notifications_for_context(&context);
+        let child_lifecycle = super::derive::child_lifecycle_target(
+            self,
+            parent_context,
+            child_session_id,
+            &child_workspace,
+            &child_model,
+        );
         let mut stream = agent.run(agent_context, prompt, cancel);
         let mut tool_results: Vec<ContentBlock> = Vec::new();
         let mut result_ids: HashSet<String> = HashSet::new();
@@ -712,6 +719,9 @@ impl SubagentHost {
                 step
             });
             step?;
+            if let Some((host, scope)) = &child_lifecycle {
+                super::derive::forward_child_lifecycle(host, &event, &child_model, scope).await;
+            }
         }
         // The loop no longer consumes steering input; release the handle
         // before tail persistence so concurrent send_message observes the

@@ -8,18 +8,21 @@ use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, ContentBlock, Hook, LoomError,
     Message, ModelEvent, PromptSection, Role, Tool, ToolContext, ToolOrigin, ToolResult,
 };
-use loom_ext::{
-    CommandContext, CommandHandler, ExtensionContext, ExtensionEvent, ExtensionHostRequest,
-    ExtensionStateLevel, ExtensionStateStatus, InputDelivery, RegisteredCommand,
-    RuntimeInputRequest, SettledHandler,
+use loom_ext::abi::{
+    ABI_API_VERSION, AbiCommand, AbiExecutionScope, AbiManifest, COMMAND_REGISTER, CommandContext,
+    CommandOutcome, EVENT_SUBSCRIBE, ExtensionContribution, ExtensionOrigin, HOOK_REGISTER,
+    HostServiceRouter, InputDelivery, InputRequest, LifecycleEvent, RichCommandSpec,
+    SERVICE_INPUT_ADMISSION, SERVICE_SESSION_LOG, STATE_WRITE, ServiceCall, TOOL_REGISTER,
+    TURN_REQUEST, ToolContribution,
 };
-use loom_runtime::{RuntimeHooks, RuntimeSession};
+use loom_ext_host::{NativeExtension, StaticRustAdapter};
+use loom_runtime::{ExtensionHostSpec, RuntimeHooks, RuntimeSession};
 use loom_session::{EntryKind, SessionEntry};
 use loom_testing::ScriptedProvider;
 use serde_json::{Value, json};
 use support::{
-    CapturedHostRequest, HostEnv, STATE_DIR_NAME, SnapshotFactory,
-    extension_host_with_request_sinks, extension_manifest, host_config, write_host_package,
+    CapturedSourceContext, HostEnv, RecordingSource, STATE_DIR_NAME, host_config,
+    write_host_package,
 };
 
 const GOAL_EXTENSION_ID: &str = "goal-ext";
@@ -106,15 +109,45 @@ impl GoalToolKind {
 struct GoalTool {
     kind: GoalToolKind,
     goal: GoalRuntime,
-    context: ExtensionContext,
+    generation: u64,
+    active_scope: Arc<Mutex<Option<AbiExecutionScope>>>,
+    router: Arc<dyn HostServiceRouter>,
 }
 
 impl GoalTool {
-    fn persist(&self, goal: &Value, status: ExtensionStateStatus) -> Result<(), String> {
-        self.context
-            .append_state("current", goal.clone(), Some(status))
+    async fn persist(
+        &self,
+        goal: &Value,
+        status_text: String,
+        level: &str,
+        cancel: CancellationToken,
+    ) -> Result<(), String> {
+        let scope = self
+            .active_scope
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+            .ok_or_else(|| "missing active scope".to_string())?;
+        self.router
+            .invoke(ServiceCall {
+                extension_id: GOAL_EXTENSION_ID.to_string(),
+                generation: self.generation,
+                scope,
+                cancel,
+                service: SERVICE_SESSION_LOG.to_string(),
+                method: "set_state".to_string(),
+                params: json!({
+                    "key": "current",
+                    "value": goal,
+                    "status": {
+                        "text": status_text,
+                        "level": level,
+                    }
+                }),
+            })
+            .await
             .map(|_| ())
-            .map_err(|error| format!("failed to persist goal: {}", error.message))
+            .map_err(|error| format!("failed to persist goal: {error}"))
     }
 }
 
@@ -132,7 +165,7 @@ impl Tool for GoalTool {
         self.kind.parameters()
     }
 
-    async fn execute(&self, args: Value, _ctx: ToolContext) -> ToolResult {
+    async fn execute(&self, args: Value, ctx: ToolContext) -> ToolResult {
         match self.kind {
             GoalToolKind::Create => {
                 let title = args
@@ -140,13 +173,10 @@ impl Tool for GoalTool {
                     .and_then(Value::as_str)
                     .unwrap_or("unnamed");
                 let goal = self.goal.create(title);
-                if let Err(error) = self.persist(
-                    &goal,
-                    ExtensionStateStatus {
-                        text: format!("goal: {title}"),
-                        level: ExtensionStateLevel::Info,
-                    },
-                ) {
+                if let Err(error) = self
+                    .persist(&goal, format!("goal: {title}"), "info", ctx.cancel)
+                    .await
+                {
                     return ToolResult::error(error);
                 }
                 ToolResult::structured(format!("created goal: {title}"), goal)
@@ -167,13 +197,15 @@ impl Tool for GoalTool {
                     return ToolResult::error("no active goal to update");
                 };
                 let title = goal["title"].as_str().unwrap_or("unnamed").to_string();
-                if let Err(error) = self.persist(
-                    &goal,
-                    ExtensionStateStatus {
-                        text: format!("goal: {title} ({status})"),
-                        level: ExtensionStateLevel::Success,
-                    },
-                ) {
+                if let Err(error) = self
+                    .persist(
+                        &goal,
+                        format!("goal: {title} ({status})"),
+                        "success",
+                        ctx.cancel,
+                    )
+                    .await
+                {
                     return ToolResult::error(error);
                 }
                 ToolResult::structured(format!("updated goal: {title} -> {status}"), goal)
@@ -187,15 +219,29 @@ struct GoalCommand {
 }
 
 #[async_trait]
-impl CommandHandler for GoalCommand {
-    async fn execute(&self, _args: &str, _ctx: &CommandContext) -> Result<String, LoomError> {
-        Ok(match self.goal.current() {
+impl AbiCommand for GoalCommand {
+    fn spec(&self) -> RichCommandSpec {
+        let mut spec = RichCommandSpec::new("goal");
+        spec.description = Some("show goal status".to_string());
+        spec
+    }
+
+    async fn execute(
+        &self,
+        _args: &str,
+        _ctx: CommandContext,
+    ) -> Result<CommandOutcome, LoomError> {
+        let output = match self.goal.current() {
             Some(goal) => format!(
                 "goal: {} ({})",
                 goal["title"].as_str().unwrap_or("unnamed"),
                 goal["status"].as_str().unwrap_or("unknown")
             ),
             None => "goal: none".to_string(),
+        };
+        Ok(CommandOutcome {
+            output: Some(output),
+            output_mode: None,
         })
     }
 }
@@ -214,13 +260,26 @@ impl Hook for GoalPromptHook {
     }
 }
 
-struct GoalSettled {
+struct GoalExtension {
     goal: GoalRuntime,
     seen: Arc<Mutex<Vec<String>>>,
     continued: AtomicBool,
+    active_scope: Arc<Mutex<Option<AbiExecutionScope>>>,
 }
 
-impl GoalSettled {
+impl GoalExtension {
+    fn new(
+        seen: Arc<Mutex<Vec<String>>>,
+        active_scope: Arc<Mutex<Option<AbiExecutionScope>>>,
+    ) -> Self {
+        Self {
+            goal: GoalRuntime::new(),
+            seen,
+            continued: AtomicBool::new(false),
+            active_scope,
+        }
+    }
+
     fn active(&self) -> bool {
         self.goal
             .current()
@@ -230,67 +289,108 @@ impl GoalSettled {
 }
 
 #[async_trait]
-impl SettledHandler for GoalSettled {
-    async fn on_settled(
-        &self,
-        event: &ExtensionEvent,
-        _ctx: &ExtensionContext,
-    ) -> Result<Option<RuntimeInputRequest>, LoomError> {
-        self.seen
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push(event.kind().as_str().to_string());
-        if !self.active() || self.continued.swap(true, Ordering::SeqCst) {
-            return Ok(None);
-        }
-        Ok(Some(RuntimeInputRequest::new(
-            "goal-continuation",
-            InputDelivery::StartIfIdle,
-            "goal-settled-1",
-            AgentInput::text(CONTINUATION_TEXT),
-        )))
+impl NativeExtension for GoalExtension {
+    fn id(&self) -> &str {
+        GOAL_EXTENSION_ID
     }
-}
 
-fn build_goal_snapshot(
-    request: &ExtensionHostRequest,
-    seen: Arc<Mutex<Vec<String>>>,
-) -> Arc<loom_ext::ExtensionSnapshot> {
-    let goal = GoalRuntime::new();
-    let host = extension_host_with_request_sinks(request);
-    let mut builder = host.begin_generation();
-    {
-        let mut api = builder
-            .begin_extension(GOAL_EXTENSION_ID, extension_manifest(GOAL_EXTENSION_NAME))
-            .unwrap();
-        let context = api.context().clone();
-        api.register_hook(Arc::new(GoalPromptHook)).unwrap();
+    fn origin(&self) -> ExtensionOrigin {
+        ExtensionOrigin::extension(GOAL_EXTENSION_ID)
+    }
+
+    fn manifest(&self) -> AbiManifest {
+        AbiManifest {
+            id: GOAL_EXTENSION_ID.to_string(),
+            name: GOAL_EXTENSION_NAME.to_string(),
+            version: "1.0.0".to_string(),
+            api_version: ABI_API_VERSION,
+            runtime: Some("native".to_string()),
+            requires: vec![
+                TOOL_REGISTER.to_string(),
+                HOOK_REGISTER.to_string(),
+                COMMAND_REGISTER.to_string(),
+                STATE_WRITE.to_string(),
+                TURN_REQUEST.to_string(),
+                EVENT_SUBSCRIBE.to_string(),
+            ],
+            ..AbiManifest::default()
+        }
+    }
+
+    fn build_contributions(
+        &self,
+        router: Arc<dyn HostServiceRouter>,
+    ) -> Result<ExtensionContribution, LoomError> {
+        self.build_contributions_for(1, router)
+    }
+
+    fn build_contributions_for(
+        &self,
+        generation: u64,
+        router: Arc<dyn HostServiceRouter>,
+    ) -> Result<ExtensionContribution, LoomError> {
+        let mut contrib = ExtensionContribution::new(GOAL_EXTENSION_ID, self.origin());
+        contrib.hooks.push(Arc::new(GoalPromptHook));
         for kind in [
             GoalToolKind::Create,
             GoalToolKind::Get,
             GoalToolKind::Update,
         ] {
-            api.register_tool(Arc::new(GoalTool {
-                kind,
-                goal: goal.clone(),
-                context: context.clone(),
-            }))
-            .unwrap();
+            contrib.tools.push(ToolContribution::new(
+                self.origin(),
+                Arc::new(GoalTool {
+                    kind,
+                    goal: self.goal.clone(),
+                    generation,
+                    active_scope: self.active_scope.clone(),
+                    router: router.clone(),
+                }),
+            ));
         }
-        api.register_command(RegisteredCommand::new(
-            "goal",
-            "show goal status",
-            Arc::new(GoalCommand { goal: goal.clone() }),
-        ))
-        .unwrap();
-        api.on_settled(Arc::new(GoalSettled {
-            goal,
-            seen,
-            continued: AtomicBool::new(false),
-        }))
-        .unwrap();
+        contrib.commands.push(Arc::new(GoalCommand {
+            goal: self.goal.clone(),
+        }));
+        Ok(contrib)
     }
-    builder.publish().unwrap()
+
+    async fn on_lifecycle(
+        &self,
+        event: LifecycleEvent,
+        scope: AbiExecutionScope,
+        generation: u64,
+        router: Arc<dyn HostServiceRouter>,
+    ) -> Result<(), LoomError> {
+        let event_name = match &event {
+            LifecycleEvent::AgentSettled { .. } => "agent_settled",
+            _ => return Ok(()),
+        };
+        self.seen
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(event_name.to_string());
+        if !self.active() || self.continued.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        let req = InputRequest::new(
+            "goal-continuation",
+            InputDelivery::StartIfIdle,
+            "goal-settled-1",
+            AgentInput::text(CONTINUATION_TEXT),
+        );
+        router
+            .invoke(ServiceCall {
+                extension_id: GOAL_EXTENSION_ID.to_string(),
+                generation,
+                scope,
+                cancel: CancellationToken::new(),
+                service: SERVICE_INPUT_ADMISSION.to_string(),
+                method: "request_input".to_string(),
+                params: json!({ "request": req }),
+            })
+            .await
+            .map_err(|error| LoomError::new(loom_core::ErrorKind::Internal, error.to_string()))?;
+        Ok(())
+    }
 }
 
 fn tool_result_texts(events: &[AgentEvent]) -> Vec<(String, String)> {
@@ -342,46 +442,21 @@ fn contains_text(message: &Message, expected: &str) -> bool {
         .any(|block| matches!(block, ContentBlock::Text { text } if text == expected))
 }
 
-async fn start_goal_session(
+fn assert_goal_source_context(
+    ctx: &CapturedSourceContext,
     env: &HostEnv,
-    provider: Arc<ScriptedProvider>,
-    factory: Arc<SnapshotFactory>,
-    config: loom_runtime::RuntimeConfig,
-    extra_package: std::path::PathBuf,
-) -> RuntimeSession {
-    let options = env.options().with_extension_host_factory(factory.clone());
-    let hooks = RuntimeHooks::new().with_package_dir(extra_package);
-    env.start(config, "host-model", Some(provider), options, hooks)
-}
-
-fn assert_goal_factory_request(
-    request: &CapturedHostRequest,
-    env: &HostEnv,
-    session: &RuntimeSession,
     expected_configs: &std::collections::BTreeMap<String, Value>,
     extra_package: &std::path::Path,
 ) {
-    assert_eq!(request.workspace_root, env.workspace);
-    assert_eq!(request.state_dir, env.workspace.join(STATE_DIR_NAME));
-    assert_eq!(request.state_dir_name, STATE_DIR_NAME);
-    assert_eq!(
-        request.config_dir.as_deref(),
-        Some(env.config_dir.as_path())
-    );
-    assert_eq!(request.session_id, session.session_id());
-    assert_eq!(&request.extension_configs, expected_configs);
-    assert_eq!(request.package_dirs, vec![extra_package.to_path_buf()]);
-    assert!(request.workspace_trusted);
-    assert!(request.host_capabilities.supports("tool:register"));
-    assert!(request.host_capabilities.supports("mode:bypass"));
-    assert!(request.has_entry_sink);
-    assert!(request.has_ui_descriptor_sink);
-    assert!(request.has_input_sink);
-    assert!(request.has_model_job_sink);
-    assert!(request.has_nested_tool_executor);
-    assert!(request.has_session_control_sink);
-    assert!(request.has_bus_sink);
-    assert!(request.has_cache_sink);
+    assert_eq!(ctx.workspace_root, env.workspace);
+    assert_eq!(ctx.state_dir, env.workspace.join(STATE_DIR_NAME));
+    assert_eq!(ctx.state_dir_name, STATE_DIR_NAME);
+    assert_eq!(ctx.config_dir.as_deref(), Some(env.config_dir.as_path()));
+    assert_eq!(&ctx.extension_configs, expected_configs);
+    assert_eq!(ctx.package_dirs, vec![extra_package.to_path_buf()]);
+    assert!(ctx.workspace_trusted);
+    assert!(ctx.host_capabilities.supports("tool:register"));
+    assert!(ctx.host_capabilities.supports("mode:bypass"));
 }
 
 #[tokio::test]
@@ -407,10 +482,13 @@ async fn harness_goal_extension_runs_tools_settled_continuation_and_command_surf
         ))],
     ]));
     let settled_seen = Arc::new(Mutex::new(Vec::new()));
-    let seen = settled_seen.clone();
-    let factory = Arc::new(SnapshotFactory::new(move |request| {
-        build_goal_snapshot(request, seen.clone())
-    }));
+    let active_scope = Arc::new(Mutex::new(None));
+    let ext = Arc::new(GoalExtension::new(
+        settled_seen.clone(),
+        active_scope.clone(),
+    ));
+    let adapter = Arc::new(StaticRustAdapter::new().with_extension(ext));
+    let source = Arc::new(RecordingSource::new(adapter.extension_specs()));
     let extra_package = write_host_package(&env.dir.path().join("extra-pkg"), "host-pkg");
     let mut config = host_config("host-model", Some("bypass"));
     config.trust_project = true;
@@ -419,26 +497,21 @@ async fn harness_goal_extension_runs_tools_settled_continuation_and_command_surf
         json!({"enabled": true, "mode": "focus"}),
     );
     let expected_configs = config.extensions.clone();
-    let mut session = start_goal_session(
-        &env,
-        provider.clone(),
-        factory.clone(),
-        config,
-        extra_package.clone(),
-    )
-    .await;
+    let spec = ExtensionHostSpec::new()
+        .with_adapter(adapter)
+        .with_source(source.clone());
+    let options = env.options().with_extension_host_spec(spec);
+    let hooks = RuntimeHooks::new().with_package_dir(extra_package.clone());
+    let mut session: RuntimeSession =
+        env.start(config, "host-model", Some(provider.clone()), options, hooks);
+    *active_scope.lock().unwrap() = Some(session.main_scope());
 
-    assert_eq!(factory.created(), 1);
-    assert!(session.extension_host().is_some());
-    let requests = factory.requests();
-    assert_eq!(requests.len(), 1);
-    assert_goal_factory_request(
-        &requests[0],
-        &env,
-        &session,
-        &expected_configs,
-        &extra_package,
-    );
+    assert_eq!(source.calls(), 1);
+    assert!(session.composite_host().is_some());
+    assert!(session.extension_controller().is_some());
+    let contexts = source.contexts();
+    assert_eq!(contexts.len(), 1);
+    assert_goal_source_context(&contexts[0], &env, &expected_configs, &extra_package);
     let (generation, infos) = session.extension_infos();
     assert_eq!(generation, 1);
     assert_eq!(infos.len(), 1);
@@ -588,7 +661,7 @@ async fn harness_goal_extension_runs_tools_settled_continuation_and_command_surf
         .unwrap();
     assert_eq!(reason, AgentEndReason::Completed);
     assert_eq!(
-        session.extension_runtime().last_trigger(),
+        session.last_trigger(),
         format!("extension:{GOAL_EXTENSION_ID}")
     );
     let provider_requests = provider.requests();

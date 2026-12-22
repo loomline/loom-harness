@@ -255,13 +255,13 @@ pub async fn check_session_mutation(
             Ok(SessionMutationDecision::Continue) => {}
             Ok(SessionMutationDecision::Veto(reason)) => {
                 return Err(LoomError::new(
-                    loom_core::ErrorKind::Permission,
-                    format!("extension `{extension_id}` vetoed session mutation: {reason}"),
+                    loom_core::ErrorKind::InvalidRequest,
+                    format!("session mutation vetoed by extension `{extension_id}`: {reason}"),
                 ));
             }
             Err(error) => {
                 return Err(LoomError::new(
-                    error.kind,
+                    loom_core::ErrorKind::InvalidRequest,
                     format!(
                         "extension `{extension_id}` session mutation handler failed: {}",
                         error.message

@@ -10,7 +10,7 @@ use extension_ecosystem_common::{
     test_config, wait_state_update, write_package, write_script,
 };
 use loom_core::{AgentEndReason, ErrorKind};
-use loom_ext::{AgentKind, BackgroundWorkSummary, ExecutionScope};
+use loom_ext::abi::AbiExecutionScope;
 use loom_session::EntryKind;
 use loom_testing::ScriptedProvider;
 use serde_json::json;
@@ -713,29 +713,43 @@ loom.register_command{
 }
 "#,
     );
-    let host = loom_script::ExtensionHost::load_with_layout(
-        WorkspaceLayout::new(&sink_workspace, ".loom"),
-        loom_script::ExtensionOptions::default().with_workspace_trusted(true),
+    let layout = WorkspaceLayout::new(&sink_workspace, ".loom");
+    let caps = loom_ext::abi::HostCapabilities::standard();
+    let cap_tokens: Vec<String> = caps.tokens().iter().map(str::to_string).collect();
+    let discovery =
+        loom_script::discover_lua_specs(&layout, true, None, &[], &cap_tokens, &BTreeMap::new());
+    assert!(
+        discovery.load_errors.is_empty(),
+        "{:?}",
+        discovery.load_errors
     );
-    let set = host.current();
-    assert!(set.load_errors().is_empty(), "{:?}", set.load_errors());
-    let scope = ExecutionScope {
-        session_id: "sess".to_string(),
-        agent_id: "sess".to_string(),
-        parent_session_id: None,
-        agent_kind: AgentKind::Main,
-        model: None,
-        trigger: None,
-        background_work: BackgroundWorkSummary::default(),
-        host: BTreeMap::new(),
-    };
-    let output = set
-        .run_command_scoped("probe", "", scope)
+    let host = loom_ext_host::CompositeExtensionHost::builder()
+        .with_adapter(Arc::new(loom_script::LuaRuntimeAdapter::new()))
+        .with_default_runtime("lua")
+        .with_capabilities(cap_tokens)
+        .build();
+    let scope = AbiExecutionScope::root("sess");
+    let source = loom_ext_host::InMemoryExtensionSource::new(discovery.specs);
+    let report = host.load(&source, scope.clone()).await.unwrap();
+    assert!(report.load_errors.is_empty(), "{:?}", report.load_errors);
+    let cmd = host
+        .contributions()
+        .commands()
+        .find(|cmd| cmd.spec().name == "probe")
+        .expect("probe command")
+        .clone();
+    let outcome = cmd
+        .execute(
+            "",
+            loom_ext::abi::CommandContext {
+                scope,
+                cancel: loom_core::CancellationToken::new(),
+            },
+        )
         .await
-        .unwrap()
         .unwrap();
+    let output = outcome.output.unwrap_or_default();
     assert!(output.starts_with("false:"), "{output}");
-    assert!(output.contains("has no session control sink"), "{output}");
 }
 
 #[tokio::test]

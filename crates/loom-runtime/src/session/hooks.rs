@@ -15,7 +15,6 @@ use loom_core::{
     ErrorKind, Hook, HookRegistry, LoomError, Middleware, PermissionBroker, PermissionDecision,
     PermissionMode, PermissionRequest, PromptSection, Tool, ToolDefinition, ToolGroup,
 };
-use loom_ext::{ExecutionScope, ExtensionRuntimeHost};
 use loom_resources::{ResourceFilterSet, ResourceSet};
 use loom_subagent::RolloutBudget;
 
@@ -23,12 +22,13 @@ use crate::catalog::{EnvKeys, ResolvedModel};
 use crate::config::RuntimeConfig;
 use crate::context_files::ContextFilePolicy;
 use crate::extensions::ResourcePolicyFn;
+#[cfg(feature = "extensions")]
+use crate::extensions::RuntimeExtensionController;
 use crate::middleware::MiddlewareLayer;
 use crate::permission::PermissionOverlay;
 use crate::prompt::PromptParts;
 use crate::tools::ToolOverlayPolicy;
 
-use super::extension::{HostExtensionProvider, SessionExtensionProvider};
 use super::seams::{
     BackgroundInputHook, ExtensionLoadPolicy, ModelConfigValidator, RebuildHook, SessionSwitchHook,
     ShutdownHook,
@@ -53,8 +53,10 @@ pub struct ToolBuildContext<'a> {
     pub resources: &'a ResourceSet,
     pub config: &'a RuntimeConfig,
     pub resolved: &'a ResolvedModel,
-    pub extension_provider: Option<&'a Arc<dyn SessionExtensionProvider>>,
-    pub extension_host: Option<&'a Arc<dyn ExtensionRuntimeHost>>,
+    #[cfg(feature = "extensions")]
+    pub extension_controller: Option<&'a Arc<RuntimeExtensionController>>,
+    #[cfg(feature = "extensions")]
+    pub composite_host: Option<&'a Arc<loom_ext_host::CompositeExtensionHost>>,
 }
 
 /// Callback producing base tools from candidate session state on every
@@ -66,15 +68,15 @@ pub type BaseToolsProvider = Arc<dyn Fn(&ToolBuildContext<'_>) -> Vec<Arc<dyn To
 pub type ProviderPolicy = Arc<dyn Fn(&ResolvedModel) -> Result<(), LoomError> + Send + Sync>;
 
 /// Host callback supplying extra metadata entries merged into
-/// [`ExecutionScope::host`].
+/// [`loom_ext::abi::AbiExecutionScope::host`].
 pub type ScopeMetadataProvider = Arc<dyn Fn() -> BTreeMap<String, serde_json::Value> + Send + Sync>;
 
 /// Host callback supplying extra UI descriptors merged with extension-owned UI
 /// descriptors for `ui_descriptor_state`.
 pub type HostUiDescriptorsProvider = Arc<
     dyn Fn() -> (
-            Vec<loom_ext::UiDescriptor>,
-            Vec<loom_ext::UiRenderDescriptor>,
+            Vec<loom_ui_contract::UiDescriptor>,
+            Vec<loom_ui_contract::UiRenderDescriptor>,
         ) + Send
         + Sync,
 >;
@@ -206,10 +208,6 @@ pub struct RuntimeHooks {
     /// Optional callback contributing host-owned UI descriptors without
     /// wrapping the app-server backend.
     pub host_ui_descriptors: Option<HostUiDescriptorsProvider>,
-    pub extension_provider: Option<Arc<dyn SessionExtensionProvider>>,
-    /// Optional extension host backing `extension_provider`; surfaces host
-    /// metadata, generations, and reloads to app-server adapters.
-    pub extension_host: Option<Arc<dyn loom_ext::ExtensionRuntimeHost>>,
     /// Host-provided extension feature names advertised as `feature:<name>`.
     pub extension_features: Vec<String>,
     pub command_handlers: BTreeMap<String, Arc<dyn CommandHandler>>,
@@ -270,8 +268,6 @@ impl Default for RuntimeHooks {
             plan_state: None,
             scope_metadata_provider: None,
             host_ui_descriptors: None,
-            extension_provider: None,
-            extension_host: None,
             extension_features: Vec::new(),
             command_handlers: BTreeMap::new(),
             compaction_handler: None,
@@ -400,7 +396,7 @@ impl RuntimeHooks {
         self
     }
 
-    /// Supply host-owned metadata merged into [`ExecutionScope::host`].
+    /// Supply host-owned metadata merged into [`loom_ext::abi::AbiExecutionScope::host`].
     pub fn with_scope_metadata_provider<F>(mut self, provider: F) -> Self
     where
         F: Fn() -> BTreeMap<String, serde_json::Value> + Send + Sync + 'static,
@@ -412,21 +408,6 @@ impl RuntimeHooks {
     /// Supply host-owned UI descriptors merged with extension descriptors.
     pub fn with_host_ui_descriptors(mut self, provider: HostUiDescriptorsProvider) -> Self {
         self.host_ui_descriptors = Some(provider);
-        self
-    }
-
-    pub fn with_extension_provider(mut self, provider: Arc<dyn SessionExtensionProvider>) -> Self {
-        self.extension_provider = Some(provider);
-        self
-    }
-
-    pub fn with_extension_host(
-        mut self,
-        host: Arc<dyn ExtensionRuntimeHost>,
-        scope: ExecutionScope,
-    ) -> Self {
-        self.extension_host = Some(Arc::clone(&host));
-        self.extension_provider = Some(Arc::new(HostExtensionProvider::new(host, scope)));
         self
     }
 

@@ -12,6 +12,7 @@ mod discovery;
 mod hook_parse;
 mod hooks;
 mod lua_api;
+mod stream;
 mod vm;
 
 use std::collections::BTreeSet;
@@ -257,7 +258,17 @@ impl AdapterGeneration for LuaAdapterGeneration {
         scope: AbiExecutionScope,
     ) -> Result<(), LoomError> {
         let (kind, base_payload) = lifecycle_to_payload(&event);
+        let clear_ephemeral = matches!(
+            event,
+            LifecycleEvent::SessionStart {
+                reason: loom_ext::abi::SessionStartReason::Switch,
+                ..
+            }
+        );
         for entry in &self.vms {
+            if clear_ephemeral {
+                let _ = entry.vm.clear_ephemeral();
+            }
             for (registered_kind, event_name, key) in &entry.lifecycle {
                 if *registered_kind != kind {
                     continue;
@@ -266,6 +277,15 @@ impl AdapterGeneration for LuaAdapterGeneration {
                 if let JsonValue::Object(map) = &mut payload {
                     map.insert("type".to_string(), json!(event_name));
                     apply_scope_payload(map, &scope);
+                }
+                if kind == IsolatedLifecycleKind::ExtensionInputResult {
+                    if let Err(error) = entry.vm.enqueue_invoke(key.clone(), payload, scope.clone())
+                    {
+                        entry
+                            .vm
+                            .record_error(format!("lifecycle:{event_name}: {error}"));
+                    }
+                    continue;
                 }
                 match entry
                     .vm
@@ -278,8 +298,14 @@ impl AdapterGeneration for LuaAdapterGeneration {
                     .await
                 {
                     Ok(reply) if kind == IsolatedLifecycleKind::AgentSettled => {
-                        if let Err(err) =
-                            forward_settled_continue(entry, self.generation, &scope, reply).await
+                        if let Err(err) = forward_settled_continue(
+                            entry,
+                            &self.vms,
+                            self.generation,
+                            &scope,
+                            reply,
+                        )
+                        .await
                         {
                             entry.vm.record_error(format!("hook:{event_name}: {err}"));
                         }
@@ -320,7 +346,7 @@ impl AdapterGeneration for LuaAdapterGeneration {
                     )
                     .await
                 {
-                    entry.vm.record_error(format!("bus:{topic}: {error}"));
+                    entry.vm.record_error(format!("hook:bus:{topic}: {error}"));
                 }
             }
         }
@@ -337,6 +363,7 @@ impl AdapterGeneration for LuaAdapterGeneration {
 
 async fn forward_settled_continue(
     entry: &LoadedVmHandlers,
+    all_vms: &[LoadedVmHandlers],
     generation: u64,
     scope: &AbiExecutionScope,
     reply: LuaReply,
@@ -369,6 +396,21 @@ async fn forward_settled_continue(
     if !router.supports_service(SERVICE_INPUT_ADMISSION) {
         return Ok(());
     }
+    let key = input
+        .get("idempotency_key")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if key.is_empty() {
+        emit_settled_refusal(
+            all_vms,
+            scope,
+            "",
+            loom_ext::abi::InputRefusal::Terminal(loom_ext::abi::TerminalRefusal::InvalidInput),
+        );
+        return Ok(());
+    }
     let mut params = input.clone();
     params
         .entry("trigger".to_string())
@@ -376,6 +418,8 @@ async fn forward_settled_continue(
     params
         .entry("delivery".to_string())
         .or_insert_with(|| json!("start_if_idle"));
+    let mut params_value = JsonValue::Object(params);
+    crate::isolated::bridge_ctx::normalize_input_request_params(&mut params_value);
     let call = ServiceCall {
         extension_id: entry.extension_id.clone(),
         generation,
@@ -383,13 +427,57 @@ async fn forward_settled_continue(
         cancel: CancellationToken::new(),
         service: SERVICE_INPUT_ADMISSION.to_string(),
         method: "request_input".to_string(),
-        params: JsonValue::Object(params),
+        params: params_value,
     };
-    router
-        .invoke(call)
-        .await
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+    match router.invoke(call).await {
+        Ok(_) => Ok(()),
+        Err(ServiceError::CapabilityDenied { .. }) => {
+            emit_settled_refusal(
+                all_vms,
+                scope,
+                &key,
+                loom_ext::abi::InputRefusal::Terminal(
+                    loom_ext::abi::TerminalRefusal::CapabilityDenied,
+                ),
+            );
+            Ok(())
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn emit_settled_refusal(
+    all_vms: &[LoadedVmHandlers],
+    scope: &AbiExecutionScope,
+    request_id: &str,
+    refusal: loom_ext::abi::InputRefusal,
+) {
+    let event = LifecycleEvent::ExtensionInputResult {
+        request_id: request_id.to_string(),
+        outcome: loom_ext::abi::InputOutcome::Refused(refusal),
+        detail: None,
+    };
+    let (_, base_payload) = lifecycle_to_payload(&event);
+    for vm_entry in all_vms {
+        for (kind, event_name, key) in &vm_entry.lifecycle {
+            if *kind != IsolatedLifecycleKind::ExtensionInputResult {
+                continue;
+            }
+            let mut payload = base_payload.clone();
+            if let JsonValue::Object(map) = &mut payload {
+                map.insert("type".to_string(), json!(event_name));
+                apply_scope_payload(map, scope);
+            }
+            if let Err(error) = vm_entry
+                .vm
+                .enqueue_invoke(key.clone(), payload, scope.clone())
+            {
+                vm_entry
+                    .vm
+                    .record_error(format!("lifecycle:{event_name}: {error}"));
+            }
+        }
+    }
 }
 
 fn apply_scope_payload(map: &mut Map<String, JsonValue>, scope: &AbiExecutionScope) {
@@ -482,18 +570,30 @@ fn lifecycle_to_payload(event: &LifecycleEvent) -> (IsolatedLifecycleKind, JsonV
             detail,
         } => {
             let outcome_str = match outcome {
-                loom_ext::abi::InputOutcome::Admitted { .. } => "admitted",
+                loom_ext::abi::InputOutcome::Admitted { delivery } => match delivery {
+                    loom_ext::abi::InputDelivery::StartIfIdle => "started",
+                    loom_ext::abi::InputDelivery::Queue => "queued",
+                    loom_ext::abi::InputDelivery::Steer => "steered",
+                },
                 loom_ext::abi::InputOutcome::Refused(_) => "refused",
             };
-            (
-                IsolatedLifecycleKind::ExtensionInputResult,
-                json!({
-                    "request_id": request_id,
-                    "outcome": outcome_str,
-                    "outcome_detail": outcome,
-                    "detail": detail,
-                }),
-            )
+            let reason = match outcome {
+                loom_ext::abi::InputOutcome::Admitted { .. } => None,
+                loom_ext::abi::InputOutcome::Refused(refusal) => match refusal {
+                    loom_ext::abi::InputRefusal::Transient(r) => serde_json::to_value(r).ok(),
+                    loom_ext::abi::InputRefusal::Terminal(r) => serde_json::to_value(r).ok(),
+                },
+            };
+            let mut payload = json!({
+                "request_id": request_id,
+                "outcome": outcome_str,
+                "outcome_detail": outcome,
+                "detail": detail,
+            });
+            if let Some(reason) = reason {
+                payload["reason"] = reason;
+            }
+            (IsolatedLifecycleKind::ExtensionInputResult, payload)
         }
         LifecycleEvent::ModelComplete {
             job_id,
@@ -555,6 +655,7 @@ impl LuaRuntimeAdapter {
         spec: &ExtensionLoadSpec,
         host_capabilities: &BTreeSet<String>,
         router: Arc<dyn HostServiceRouter>,
+        load_scope: Option<&AbiExecutionScope>,
     ) -> Result<(ExtensionContribution, LoadedVmHandlers), ExtensionLoadError> {
         if let Some(runtime) = spec.manifest.runtime.as_deref()
             && runtime != RUNTIME_KIND
@@ -619,9 +720,20 @@ impl LuaRuntimeAdapter {
         )
         .map_err(|msg| ExtensionLoadError::new(&spec.id, RUNTIME_KIND, msg))?;
 
-        let scope = match &spec.root_dir {
-            Some(dir) => AbiExecutionScope::root(&spec.id).with_workspace(dir.clone()),
-            None => AbiExecutionScope::root(&spec.id),
+        let scope = match load_scope {
+            Some(host_scope) => {
+                let mut s = host_scope.clone();
+                if s.workspace.is_none()
+                    && let Some(dir) = &spec.root_dir
+                {
+                    s = s.with_workspace(dir.clone());
+                }
+                s
+            }
+            None => match &spec.root_dir {
+                Some(dir) => AbiExecutionScope::root(&spec.id).with_workspace(dir.clone()),
+                None => AbiExecutionScope::root(&spec.id),
+            },
         };
         let outcome = vm
             .execute_script(entry_path, script, scope, CancellationToken::new())
@@ -778,7 +890,7 @@ impl RuntimeAdapter for LuaRuntimeAdapter {
         let mut preview = AdapterPreview::default();
         for spec in specs {
             match self
-                .load_one(0, spec, host_capabilities, Arc::clone(&router))
+                .load_one(0, spec, host_capabilities, Arc::clone(&router), None)
                 .await
             {
                 Ok((contribution, _vm)) => {
@@ -799,12 +911,44 @@ impl RuntimeAdapter for LuaRuntimeAdapter {
         host_capabilities: &BTreeSet<String>,
         router: Arc<dyn HostServiceRouter>,
     ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
+        self.load_generation_inner(generation, specs, host_capabilities, router, None)
+            .await
+    }
+
+    async fn load_generation_with_scope(
+        &self,
+        generation: u64,
+        specs: &[ExtensionLoadSpec],
+        host_capabilities: &BTreeSet<String>,
+        router: Arc<dyn HostServiceRouter>,
+        scope: &AbiExecutionScope,
+    ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
+        self.load_generation_inner(generation, specs, host_capabilities, router, Some(scope))
+            .await
+    }
+}
+
+impl LuaRuntimeAdapter {
+    async fn load_generation_inner(
+        &self,
+        generation: u64,
+        specs: &[ExtensionLoadSpec],
+        host_capabilities: &BTreeSet<String>,
+        router: Arc<dyn HostServiceRouter>,
+        load_scope: Option<&AbiExecutionScope>,
+    ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
         let mut contributions = ExtensionContributionSet::new();
         let mut load_errors = Vec::new();
         let mut vms = Vec::new();
         for spec in specs {
             match self
-                .load_one(generation, spec, host_capabilities, Arc::clone(&router))
+                .load_one(
+                    generation,
+                    spec,
+                    host_capabilities,
+                    Arc::clone(&router),
+                    load_scope,
+                )
                 .await
             {
                 Ok((contribution, handlers)) => {

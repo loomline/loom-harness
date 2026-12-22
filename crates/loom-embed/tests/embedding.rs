@@ -10,7 +10,7 @@ use loom_embed::{
     ModelCatalog, ModelInfo, ResourceLoader, ResourceSet, ResourceSource, RuntimeConfig,
     SessionEventSink, Skill, Theme, WorkspaceInfo,
 };
-use loom_ext::ExtensionUiBroker as ExtUiBroker;
+use loom_ext::abi::UiBrokerBackend;
 use loom_layout::WorkspaceLayout;
 use loom_mcp::MemoryOAuthTokenStore;
 use loom_protocol::ui::{ExtensionUiAction, UiDocument as WireDocument, UiNode as WireNode};
@@ -291,7 +291,7 @@ async fn builder_injects_all_services_and_isolates_environment() {
         .with_mcp_oauth_store(oauth.clone())
         .with_clock(Arc::new(FixedClock(424_242)))
         .with_event_sink(sink.clone())
-        .with_ui_broker(ui_mock.clone() as Arc<dyn ExtUiBroker>)
+        .with_ui_broker(ui_mock.clone() as Arc<dyn UiBrokerBackend>)
         .with_journal_dir(&journal)
         .with_server_info("embed-server", "1.2.3")
         .with_workspace_info(WorkspaceInfo {
@@ -572,7 +572,7 @@ async fn builder_requires_explicit_state_dir_name_on_every_path() {
 #[tokio::test]
 async fn extension_ui_adapter_bridges_protocol_and_extension_brokers() {
     let mock = Arc::new(MockUiBroker::new());
-    let adapter = ExtUiBrokerAdapter::new(mock.clone() as Arc<dyn ExtUiBroker>);
+    let adapter = ExtUiBrokerAdapter::new(mock.clone() as Arc<dyn UiBrokerBackend>);
     let request = loom_app_server::ExtensionUiRequest {
         session_id: "session-9".to_string(),
         extension: "ui-ext".to_string(),

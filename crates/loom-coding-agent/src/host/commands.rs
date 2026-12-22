@@ -68,16 +68,10 @@ impl CommandHandler for PlanCommandHandler {
             },
             "on" => {
                 plan.set_active(true);
-                if let Some(runtime) = self.state.extension_runtime() {
-                    runtime.set_plan_mode(true);
-                }
                 Ok("plan mode enabled".to_string())
             }
             "off" => {
                 plan.set_active(false);
-                if let Some(runtime) = self.state.extension_runtime() {
-                    runtime.set_plan_mode(false);
-                }
                 Ok("plan mode disabled".to_string())
             }
             _ => Err(LoomError::new(
@@ -135,11 +129,11 @@ impl ExtCommandHandler {
 }
 
 fn extensions_report(state: &CodingHostState) -> String {
-    let Some(host) = state.extension_host() else {
+    let Some(host) = state.composite_host() else {
         return "no extensions loaded".to_string();
     };
-    let mut lines = vec![format!("generation: {}", host.generation())];
-    let extensions = host.extensions();
+    let mut lines = vec![format!("generation: {}", host.current_generation())];
+    let extensions = host.extension_infos();
     if extensions.is_empty() {
         lines.push("no extensions loaded".to_string());
     }
@@ -151,8 +145,8 @@ fn extensions_report(state: &CodingHostState) -> String {
         if let Some(api_version) = &extension.api_version {
             header.push_str(&format!(" (api v{api_version})"));
         }
-        if !extension.source.is_empty() {
-            header.push_str(&format!(" — {}", extension.source));
+        if let Some(source) = &extension.source {
+            header.push_str(&format!(" — {source}"));
         }
         lines.push(header);
         if !extension.capabilities.is_empty() {
@@ -162,7 +156,10 @@ fn extensions_report(state: &CodingHostState) -> String {
             ));
         }
         for error in &extension.errors {
-            lines.push(format!("  error: {error}"));
+            lines.push(format!(
+                "  error: {} ({}): {}",
+                error.extension_id, error.runtime_kind, error.message
+            ));
         }
     }
     lines.join("\n")
@@ -448,7 +445,7 @@ pub(crate) fn host_command_infos(
 /// Built-in extension metadata followed by external extension metadata.
 pub(crate) fn host_extension_infos(session: &RuntimeSession) -> (u64, Vec<ExtensionInfo>) {
     let mut infos = builtin_extension_infos();
-    let generation = if session.extension_host().is_some() {
+    let generation = if session.composite_host().is_some() {
         let (generation, external) = session.extension_infos();
         infos.extend(external);
         generation
@@ -465,10 +462,24 @@ pub(crate) async fn run_extension_only_command(
     name: &str,
     args: &str,
 ) -> Result<Option<String>, LoomError> {
-    if let Some(provider) = session.extension_provider()
-        && let Some(output) = provider.run_command(name, args).await?
-    {
-        return Ok(Some(output));
+    if let Some(composite) = session.composite_host().cloned() {
+        let matching = composite
+            .contributions()
+            .commands()
+            .find(|command| command.spec().name == name)
+            .cloned();
+        if let Some(command) = matching {
+            let outcome = command
+                .execute(
+                    args,
+                    loom_ext::abi::CommandContext {
+                        scope: session.main_scope(),
+                        cancel: loom_core::CancellationToken::new(),
+                    },
+                )
+                .await?;
+            return Ok(Some(outcome.output.unwrap_or_default()));
+        }
     }
     if name == "mcp"
         && !state.disabled_builtins().is_command("mcp")

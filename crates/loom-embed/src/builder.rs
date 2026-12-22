@@ -13,9 +13,8 @@ use loom_artifacts::BlobStore;
 #[cfg(feature = "app-server")]
 use loom_artifacts::file::FileBlobStore;
 use loom_core::{ErrorKind, LoomError, ModelProvider};
-use loom_ext::ExtensionHostFactory;
 #[cfg(feature = "app-server")]
-use loom_ext::ExtensionUiBroker as ExtUiBroker;
+use loom_ext::abi::UiBrokerBackend;
 use loom_layout::WorkspaceLayout;
 #[cfg(feature = "mcp")]
 use loom_mcp::OAuthTokenStore;
@@ -64,20 +63,61 @@ impl ResourceLoader for EmptyResourceLoader {
 /// Session extension host selection for directly built and served sessions.
 #[derive(Clone)]
 pub enum ExtensionHostOption {
-    /// Use the bundled Lua host when the `scripting` feature is enabled;
-    /// otherwise leave extensions enabled for preloaded hosts or a composite
-    /// host without injecting a default factory.
+    /// Use the bundled isolated Lua adapter when the `scripting` feature is
+    /// enabled; otherwise leave extensions enabled for preloaded/composite
+    /// hosts without injecting a default adapter.
     Default,
     /// Disable extension host loading, including preloaded and composite hosts.
     Disabled,
-    /// Install a host-supplied extension factory.
-    Custom(Arc<dyn ExtensionHostFactory>),
+    /// Install a host-supplied [`loom_runtime::ExtensionHostSpec`].
+    #[cfg(feature = "extensions")]
+    Custom(Box<loom_runtime::ExtensionHostSpec>),
 }
 
-fn default_extension_host_factory() -> Option<Arc<dyn ExtensionHostFactory>> {
+#[cfg(feature = "scripting")]
+struct LuaExtensionSource;
+
+#[cfg(feature = "scripting")]
+#[async_trait::async_trait]
+impl loom_runtime::RuntimeExtensionSource for LuaExtensionSource {
+    async fn discover(
+        &self,
+        ctx: &loom_runtime::ExtensionSourceContext,
+    ) -> Result<loom_runtime::ExtensionSourceOutput, LoomError> {
+        let host_caps: Vec<String> = ctx
+            .host_capabilities
+            .tokens()
+            .iter()
+            .map(str::to_string)
+            .collect();
+        let result = loom_script::discover_lua_specs(
+            &ctx.layout,
+            ctx.workspace_trusted,
+            None,
+            &ctx.package_dirs,
+            &host_caps,
+            &ctx.extension_configs,
+        );
+        Ok(loom_runtime::ExtensionSourceOutput::new(result.specs)
+            .with_load_errors(result.load_errors))
+    }
+}
+
+#[cfg(feature = "extensions")]
+fn default_extension_host_spec() -> Option<loom_runtime::ExtensionHostSpec> {
     #[cfg(feature = "scripting")]
     {
-        Some(Arc::new(loom_script::LoomScriptHostFactory::new()))
+        Some(
+            loom_runtime::ExtensionHostSpec::new()
+                .with_default_runtime("lua")
+                .with_adapter_factory(|ctx| {
+                    Arc::new(
+                        loom_script::LuaRuntimeAdapter::new()
+                            .with_model_catalog(ctx.model_catalog.clone()),
+                    )
+                })
+                .with_source(Arc::new(LuaExtensionSource)),
+        )
     }
     #[cfg(not(feature = "scripting"))]
     {
@@ -136,7 +176,7 @@ pub struct EmbeddingBuilder {
     package_validator: Option<Arc<dyn PackageValidator>>,
     hooks: RuntimeHooks,
     #[cfg(feature = "app-server")]
-    ui_broker: Option<Arc<dyn ExtUiBroker>>,
+    ui_broker: Option<Arc<dyn UiBrokerBackend>>,
     #[cfg(feature = "app-server")]
     host_ui_broker: Option<Arc<dyn HostUiBroker>>,
     #[cfg(feature = "app-server")]
@@ -350,10 +390,24 @@ impl EmbeddingBuilder {
         self
     }
 
-    /// Injects a custom extension host factory for sessions built from this
-    /// builder.
-    pub fn with_extension_host_factory(mut self, factory: Arc<dyn ExtensionHostFactory>) -> Self {
-        self.extension_host = Some(ExtensionHostOption::Custom(factory));
+    /// Injects a custom [`loom_runtime::ExtensionHostSpec`] for sessions built
+    /// from this builder.
+    #[cfg(feature = "extensions")]
+    pub fn with_extension_host_spec(mut self, spec: loom_runtime::ExtensionHostSpec) -> Self {
+        self.extension_host = Some(ExtensionHostOption::Custom(Box::new(spec)));
+        self
+    }
+
+    /// Attaches a preloaded [`loom_runtime::RuntimeExtensionController`] to
+    /// sessions built from this builder.
+    #[cfg(feature = "extensions")]
+    pub fn with_extension_controller(
+        mut self,
+        controller: Arc<loom_runtime::RuntimeExtensionController>,
+    ) -> Self {
+        self.extension_host = Some(ExtensionHostOption::Custom(Box::new(
+            loom_runtime::ExtensionHostSpec::from_controller(controller),
+        )));
         self
     }
 
@@ -424,10 +478,10 @@ impl EmbeddingBuilder {
             .unwrap_or(ExtensionHostOption::Default)
     }
 
-    /// Installs an extension-facing UI broker on directly built sessions.
+    /// Installs an ABI UI broker backend on directly built sessions.
     /// Served app-server sessions use the protocol broker instead.
     #[cfg(feature = "app-server")]
-    pub fn with_ui_broker(mut self, broker: Arc<dyn ExtUiBroker>) -> Self {
+    pub fn with_ui_broker(mut self, broker: Arc<dyn UiBrokerBackend>) -> Self {
         self.ui_broker = Some(broker);
         self
     }
@@ -570,22 +624,28 @@ impl EmbeddingBuilder {
         #[cfg_attr(not(feature = "scripting"), allow(unused_mut))]
         let mut features = self.extension_features.clone();
         let mut options = match &ext_option {
-            ExtensionHostOption::Default => match default_extension_host_factory() {
-                Some(factory) => {
-                    #[cfg(feature = "scripting")]
-                    if !features.iter().any(|feature| feature == "scripting") {
-                        features.push("scripting".to_string());
+            ExtensionHostOption::Default => {
+                #[cfg(feature = "extensions")]
+                {
+                    match default_extension_host_spec() {
+                        Some(spec) => {
+                            #[cfg(feature = "scripting")]
+                            if !features.iter().any(|feature| feature == "scripting") {
+                                features.push("scripting".to_string());
+                            }
+                            options.with_extension_host_spec(spec)
+                        }
+                        None => options,
                     }
-                    options.with_extension_host_factory(factory)
                 }
-                // Do not set extensions_disabled: hosts may supply preloaded
-                // extensions through RuntimeHooks or a CompositeExtensionHost.
-                None => options,
-            },
-            ExtensionHostOption::Disabled => options.without_extensions(),
-            ExtensionHostOption::Custom(factory) => {
-                options.with_extension_host_factory(factory.clone())
+                #[cfg(not(feature = "extensions"))]
+                {
+                    options
+                }
             }
+            ExtensionHostOption::Disabled => options.without_extensions(),
+            #[cfg(feature = "extensions")]
+            ExtensionHostOption::Custom(spec) => options.with_extension_host_spec((**spec).clone()),
         };
         #[cfg(feature = "extensions")]
         if !matches!(ext_option, ExtensionHostOption::Disabled)

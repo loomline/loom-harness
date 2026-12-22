@@ -229,8 +229,8 @@ async fn lua_content_visibility_provenance_reads_projection_and_branch_persisten
             assert_eq!(
                 provenance,
                 MessageProvenance {
-                    source: "ext:custom".to_string(),
-                    trust: ContextTrust::Trusted,
+                    source: "extension:content".to_string(),
+                    trust: ContextTrust::Untrusted,
                     kind: "audit".to_string(),
                 }
             );
@@ -252,7 +252,7 @@ async fn lua_content_visibility_provenance_reads_projection_and_branch_persisten
                 provenance,
                 MessageProvenance {
                     source: "extension:content".to_string(),
-                    trust: ContextTrust::Trusted,
+                    trust: ContextTrust::Untrusted,
                     kind: "user_note".to_string(),
                 }
             );
@@ -310,13 +310,13 @@ async fn lua_content_visibility_provenance_reads_projection_and_branch_persisten
     );
     assert!(
         read.contains(&format!(
-            "{model_id}|model_note|model_only|ext:custom|trusted|audit|1"
+            "{model_id}|model_note|model_only|extension:content|untrusted|audit|1"
         )),
         "{read}"
     );
     assert!(
         read.contains(&format!(
-            "{user_id}|user_note|user_only|extension:content|trusted|user_note|1"
+            "{user_id}|user_note|user_only|extension:content|untrusted|user_note|1"
         )),
         "{read}"
     );
@@ -359,8 +359,8 @@ async fn lua_content_visibility_provenance_reads_projection_and_branch_persisten
     assert_eq!(
         message_with_text(&model_messages, "model only").provenance,
         Some(MessageProvenance {
-            source: "ext:custom".to_string(),
-            trust: ContextTrust::Trusted,
+            source: "extension:content".to_string(),
+            trust: ContextTrust::Untrusted,
             kind: "audit".to_string(),
         })
     );
@@ -379,7 +379,7 @@ async fn lua_content_visibility_provenance_reads_projection_and_branch_persisten
         message_with_text(&client_messages, "user only").provenance,
         Some(MessageProvenance {
             source: "extension:content".to_string(),
-            trust: ContextTrust::Trusted,
+            trust: ContextTrust::Untrusted,
             kind: "user_note".to_string(),
         })
     );
@@ -398,8 +398,8 @@ async fn lua_content_visibility_provenance_reads_projection_and_branch_persisten
     assert_eq!(
         message_with_text(&requests[0].messages, "model only").provenance,
         Some(MessageProvenance {
-            source: "ext:custom".to_string(),
-            trust: ContextTrust::Trusted,
+            source: "extension:content".to_string(),
+            trust: ContextTrust::Untrusted,
             kind: "audit".to_string(),
         })
     );
@@ -410,9 +410,6 @@ async fn lua_content_visibility_provenance_reads_projection_and_branch_persisten
         ("empty_content", "`content` must not be empty"),
         ("missing_type", "`custom_type` is required"),
         ("bad_content", "invalid `content`"),
-        ("bad_trust", "invalid `provenance.trust` value `maybe`"),
-        ("blank_source", "`provenance.source` must not be blank"),
-        ("bad_provenance", "invalid `provenance`"),
         ("bad_after", "after entry not on active path"),
     ];
     for (command, needle) in errors {
@@ -422,6 +419,26 @@ async fn lua_content_visibility_provenance_reads_projection_and_branch_persisten
             "{command}: expected `{needle}`, got `{}`",
             error.message
         );
+    }
+    // Under authoritative router provenance stamping, caller-supplied
+    // `provenance` fields (even invalid/spoofed `trust`, blank `source`, or
+    // non-object values) are unconditionally overwritten with
+    // `source = "extension:content"` and `trust = untrusted`.
+    for command in ["bad_trust", "blank_source", "bad_provenance"] {
+        session.run_command(command, "").await.unwrap();
+        let last = session
+            .load_session()
+            .unwrap()
+            .entries
+            .pop()
+            .expect("appended extension content entry");
+        match last.kind {
+            EntryKind::ExtensionContent { provenance, .. } => {
+                assert_eq!(provenance.source, "extension:content", "{command}");
+                assert_eq!(provenance.trust, ContextTrust::Untrusted, "{command}");
+            }
+            other => panic!("{command}: unexpected entry {other:?}"),
+        }
     }
 
     assert_eq!(session.switch_leaf(&model_id, false).await.unwrap(), None);

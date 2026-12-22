@@ -37,6 +37,7 @@ struct SessionAdmissionState {
     active_turn: bool,
     steerable: bool,
     interrupted: bool,
+    shutdown: bool,
     user_input_pending_local: bool,
     consecutive_extension_turns: u32,
     last_trigger: String,
@@ -53,6 +54,7 @@ impl Default for SessionAdmissionState {
             active_turn: false,
             steerable: false,
             interrupted: false,
+            shutdown: false,
             user_input_pending_local: false,
             consecutive_extension_turns: 0,
             last_trigger: "user".to_string(),
@@ -75,8 +77,10 @@ pub struct RuntimeInputAdmitter {
     waker: RwLock<Option<WakerFn>>,
     background_source: RwLock<Option<BackgroundSourceFn>>,
     user_input_pending_flag: RwLock<Option<Arc<AtomicBool>>>,
+    local_pending_flag: std::sync::OnceLock<Arc<AtomicBool>>,
     host_ref: RwLock<Option<Weak<CompositeExtensionHost>>>,
     next_request_id: AtomicU64,
+    last_request_ids: Mutex<HashMap<(String, String, String), String>>,
 }
 
 impl RuntimeInputAdmitter {
@@ -93,8 +97,10 @@ impl RuntimeInputAdmitter {
             waker: RwLock::new(None),
             background_source: RwLock::new(None),
             user_input_pending_flag: RwLock::new(None),
+            local_pending_flag: std::sync::OnceLock::new(),
             host_ref: RwLock::new(None),
             next_request_id: AtomicU64::new(0),
+            last_request_ids: Mutex::new(HashMap::new()),
         }
     }
 
@@ -111,6 +117,31 @@ impl RuntimeInputAdmitter {
             .background_source
             .write()
             .unwrap_or_else(|e| e.into_inner()) = source;
+    }
+
+    pub fn local_user_pending_flag(&self) -> Arc<AtomicBool> {
+        self.local_pending_flag
+            .get_or_init(|| Arc::new(AtomicBool::new(false)))
+            .clone()
+    }
+
+    pub fn set_local_user_pending(&self, pending: bool) {
+        self.local_user_pending_flag()
+            .store(pending, Ordering::SeqCst);
+    }
+
+    pub fn clear_local_user_pending_if_drained(&self, pending: &Mutex<Vec<AgentInput>>) {
+        let empty = pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        if empty {
+            self.set_local_user_pending(false);
+        }
+    }
+
+    pub fn user_input_pending_flag_shared(&self) -> Option<Arc<AtomicBool>> {
+        self.user_input_pending_flag
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn set_user_input_pending_flag(&self, flag: Option<Arc<AtomicBool>>) {
@@ -180,6 +211,15 @@ impl RuntimeInputAdmitter {
             .entry(session_id.to_string())
             .or_default()
             .steer_target = agent;
+    }
+
+    pub fn set_shutdown(&self, session_id: &str, shutdown: bool) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(session_id.to_string())
+            .or_default()
+            .shutdown = shutdown;
     }
 
     pub fn note_user_prompt(&self, session_id: &str) {
@@ -288,6 +328,10 @@ impl RuntimeInputAdmitter {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(session_id);
+        self.last_request_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(sid, _, _), _| sid != session_id);
         self.admission.clear_session(session_id);
     }
 
@@ -360,7 +404,36 @@ impl RuntimeInputAdmitter {
         Ok(request.input.to_user_message())
     }
 
-    async fn emit_result(&self, scope: &AbiExecutionScope, outcome: &InputOutcome) {
+    fn allocate_request_id(
+        &self,
+        session_id: &str,
+        extension_id: &str,
+        idempotency_key: &str,
+    ) -> String {
+        let req_id = format!(
+            "req-{}",
+            self.next_request_id.fetch_add(1, Ordering::SeqCst) + 1
+        );
+        self.last_request_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                (
+                    session_id.to_string(),
+                    extension_id.to_string(),
+                    idempotency_key.to_string(),
+                ),
+                req_id.clone(),
+            );
+        req_id
+    }
+
+    async fn emit_result(
+        &self,
+        scope: &AbiExecutionScope,
+        request_id: String,
+        outcome: &InputOutcome,
+    ) {
         let host = self
             .host_ref
             .read()
@@ -370,10 +443,6 @@ impl RuntimeInputAdmitter {
         let Some(host) = host else {
             return;
         };
-        let request_id = format!(
-            "req-{}",
-            self.next_request_id.fetch_add(1, Ordering::SeqCst) + 1
-        );
         let _ = host
             .dispatch_lifecycle(
                 LifecycleEvent::ExtensionInputResult {
@@ -414,12 +483,19 @@ impl RuntimeInputAdmitter {
             ));
         }
 
-        let interrupted = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(session_id)
-            .is_some_and(|s| s.interrupted);
+        let (interrupted, shutdown) = {
+            let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            sessions
+                .get(session_id)
+                .map_or((false, false), |s| (s.interrupted, s.shutdown))
+        };
+        if shutdown {
+            return Ok((
+                InputOutcome::Refused(InputRefusal::Transient(TransientRefusal::Cancelled)),
+                false,
+                None,
+            ));
+        }
         if interrupted {
             return Ok((
                 InputOutcome::Refused(InputRefusal::Transient(TransientRefusal::Interrupted)),
@@ -617,15 +693,34 @@ impl InputAdmitter for RuntimeInputAdmitter {
         extension_id: &str,
         request: &InputRequest,
     ) -> Result<InputOutcome, ServiceError> {
+        let request_id =
+            self.allocate_request_id(&scope.session_id, extension_id, &request.idempotency_key);
         let (outcome, wake, pending_len) = self.evaluate_admission(scope, extension_id, request)?;
         if let Some(len) = pending_len {
             self.admission.set_pending_wakes(&scope.session_id, len);
         }
-        self.emit_result(scope, &outcome).await;
+        self.emit_result(scope, request_id, &outcome).await;
         if wake {
             self.notify_waker();
         }
         Ok(outcome)
+    }
+
+    fn request_id_for(
+        &self,
+        scope: &AbiExecutionScope,
+        extension_id: &str,
+        idempotency_key: &str,
+    ) -> Option<String> {
+        self.last_request_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(
+                scope.session_id.clone(),
+                extension_id.to_string(),
+                idempotency_key.to_string(),
+            ))
+            .cloned()
     }
 }
 

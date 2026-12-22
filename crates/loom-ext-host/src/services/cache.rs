@@ -164,6 +164,29 @@ impl CacheService for MemoryCacheService {
             .remove(&entry_key)
             .is_some())
     }
+
+    async fn list(
+        &self,
+        scope: &AbiExecutionScope,
+        extension_id: &str,
+    ) -> Result<Vec<String>, ServiceError> {
+        validate_non_empty("extension_id", extension_id)?;
+        let session_seg = encode_cache_segment(&scope.session_id);
+        let ext_seg = encode_cache_segment(extension_id);
+        let mut keys = Vec::new();
+        for (sess, ext, encoded_key) in self
+            .entries
+            .read()
+            .expect("memory cache lock poisoned")
+            .keys()
+        {
+            if sess == &session_seg && ext == &ext_seg {
+                keys.push(decode_cache_segment(encoded_key)?);
+            }
+        }
+        keys.sort();
+        Ok(keys)
+    }
 }
 
 #[async_trait]
@@ -197,7 +220,7 @@ impl FsCacheService {
 
     fn entry_path(
         &self,
-        scope: &AbiExecutionScope,
+        _scope: &AbiExecutionScope,
         extension_id: &str,
         key: &str,
     ) -> Result<PathBuf, ServiceError> {
@@ -205,7 +228,6 @@ impl FsCacheService {
         validate_non_empty("key", key)?;
         Ok(self
             .root
-            .join(encode_cache_segment(&scope.session_id))
             .join(encode_cache_segment(extension_id))
             .join(format!("{}.json", encode_cache_segment(key))))
     }
@@ -282,6 +304,46 @@ impl CacheService for FsCacheService {
             ))),
         }
     }
+
+    async fn list(
+        &self,
+        _scope: &AbiExecutionScope,
+        extension_id: &str,
+    ) -> Result<Vec<String>, ServiceError> {
+        validate_non_empty("extension_id", extension_id)?;
+        let dir = self.root.join(encode_cache_segment(extension_id));
+        let mut entries = match fs::read_dir(&dir).await {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(ServiceError::Internal(format!(
+                    "failed to read cache directory `{}`: {err}",
+                    dir.display()
+                )));
+            }
+        };
+        let mut keys = Vec::new();
+        while let Some(entry) = entries.next_entry().await.map_err(|err| {
+            ServiceError::Internal(format!(
+                "failed to read cache directory `{}`: {err}",
+                dir.display()
+            ))
+        })? {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(encoded) = name.strip_suffix(".json") else {
+                continue;
+            };
+            keys.push(decode_cache_segment(encoded)?);
+        }
+        keys.sort();
+        Ok(keys)
+    }
 }
 
 #[async_trait]
@@ -301,7 +363,7 @@ impl ServiceHandler for FsCacheService {
 
 fn cache_required_capability(method: &str) -> Option<&'static str> {
     match method {
-        "get" => Some("cache:read"),
+        "get" | "list" => Some("cache:read"),
         "set" | "delete" => Some("cache:write"),
         _ => None,
     }
@@ -311,6 +373,10 @@ async fn dispatch_cache_call(
     service: &impl CacheService,
     call: ServiceCall,
 ) -> Result<Value, ServiceError> {
+    if call.method == "list" {
+        let keys = service.list(&call.scope, &call.extension_id).await?;
+        return Ok(json!({ "keys": keys }));
+    }
     let key = call
         .params
         .get("key")

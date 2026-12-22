@@ -13,7 +13,8 @@ use std::sync::Arc;
 
 use loom_core::NestedToolLimits;
 use loom_ext::abi::{
-    HostCapabilities, InputAdmissionPredicate, RuntimeAdapter, ServiceHandler, UiBrokerBackend,
+    HostCapabilities, InputAdmissionPredicate, MODEL_CALL, RuntimeAdapter, ServiceHandler,
+    UiBrokerBackend,
 };
 use loom_ext_host::{
     CompositeExtensionHost, DefaultInputAdmissionService, ExtensionRuntimeSettings, FsCacheService,
@@ -68,6 +69,12 @@ impl RuntimeExtensionController {
 
     pub fn host(&self) -> Arc<CompositeExtensionHost> {
         Arc::clone(&self.host)
+    }
+
+    /// Returns the controller's `RuntimeExtensionController` cache/log namespace
+    /// and exposes `is_idle`.
+    pub fn is_idle(&self, session_id: &str) -> bool {
+        self.host.is_idle(session_id)
     }
 
     /// Cancels active jobs and clears per-session admission, control, state,
@@ -205,14 +212,19 @@ impl RuntimeExtensionControllerBuilder {
         ));
         admission.set_admitter(Arc::clone(&admitter) as Arc<dyn loom_ext_host::InputAdmitter>);
 
-        let mut jobs = ScopedJobService::new();
+        let mut jobs =
+            ScopedJobService::new().with_capabilities(MODEL_CALL, MODEL_CALL, MODEL_CALL);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            jobs = jobs.with_runtime_handle(handle);
+        }
         if let Some(namespace) = self.job_log_namespace {
             jobs = jobs.with_log_namespace(namespace);
         }
         let jobs = Arc::new(jobs);
-        let job_executor = Arc::new(RuntimeJobExecutor::new(
+        let job_executor = Arc::new(RuntimeJobExecutor::with_log_namespace(
             Arc::clone(&self.store),
             self.settings.clone(),
+            jobs.log_namespace(),
         ));
         job_executor.set_model_context(self.model_context);
         job_executor.set_usage_observer(self.usage_observer);
@@ -228,7 +240,11 @@ impl RuntimeExtensionControllerBuilder {
         let nested_tool = Arc::new(RuntimeNestedToolService::with_limits(
             self.nested_tool_limits,
         ));
-        let bus = Arc::new(LazyBusService::new());
+        let mut bus = LazyBusService::new();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            bus = bus.with_runtime_handle(handle);
+        }
+        let bus = Arc::new(bus);
         let cache: Arc<dyn ServiceHandler> = match self.cache_root {
             Some(root) => Arc::new(FsCacheService::new(root)),
             None => Arc::new(MemoryCacheService::new()),

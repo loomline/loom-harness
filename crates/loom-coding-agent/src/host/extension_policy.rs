@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 
 use loom_core::LoomError;
-use loom_ext::{ExtensionRuntimeHost, ExtensionSnapshot};
+use loom_ext::abi::{AdapterPreview, ExtensionContributionSet};
 use loom_resources::{ResourceError, ResourceSet};
 
 use crate::config;
@@ -99,12 +99,14 @@ impl ExtensionLoadPolicy for CodingExtensionLoadPolicy {
         ))
     }
 
-    fn validate_preview(&self, snapshot: &ExtensionSnapshot) -> Result<(), LoomError> {
+    fn validate_preview(&self, preview: &AdapterPreview) -> Result<(), LoomError> {
         let config = self.state.config();
         let base = self.base_resources();
         let layer = self.package_layer(&base);
         let mut definitions = layer.subagents;
-        definitions.extend(loom_subagent::subagent_definitions(snapshot));
+        definitions.extend(loom_subagent::subagent_definitions_from_contributions(
+            &preview.contributions,
+        ));
         let mut candidate = self.state.subagent().snapshot().ok_or_else(|| {
             LoomError::new(
                 loom_core::ErrorKind::Internal,
@@ -120,7 +122,7 @@ impl ExtensionLoadPolicy for CodingExtensionLoadPolicy {
 
     fn on_reloaded(
         &self,
-        _host: Option<&std::sync::Arc<dyn ExtensionRuntimeHost>>,
+        _contributions: Option<&ExtensionContributionSet>,
     ) -> Result<bool, LoomError> {
         let base = self.base_resources();
         let layer = self.package_layer(&base);

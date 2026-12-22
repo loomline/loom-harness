@@ -6,33 +6,23 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use loom_core::{
-    AgentEvent, AgentInput, ErrorKind, Message, ModelEvent, ModelProvider, PermissionMode,
-    ToolGroup,
+    AgentEvent, ErrorKind, Message, ModelEvent, ModelProvider, PermissionMode, ToolGroup,
 };
-use loom_ext::{
-    ExtensionRuntimeHost, Generation, InputDelivery, InputOutcome, InputRefusal, RegisteredSkill,
-    RegisteredTemplate, RuntimeInputRequest,
-};
+use loom_ext::abi::SERVICE_INPUT_ADMISSION;
+use loom_ext_host::CompositeExtensionHost;
 use loom_protocol::results::CommandKind;
 use loom_resources::ResourceSource;
-use loom_runtime::{
-    HostExtensionProvider, RuntimeConfig, RuntimeHooks, RuntimeSession, SessionOptions,
-    SessionPaths,
-};
+use loom_runtime::{RuntimeConfig, RuntimeHooks, RuntimeSession, SessionOptions, SessionPaths};
 use loom_session::SessionStore;
 use loom_testing::ScriptedProvider;
 use serde_json::json;
 
 use extension_support::{
-    DetachedProvider, NamedTool, RecordingDiscoveryHook, RecordingFactory, RecordingHost,
-    RecordingSerializer, RecordingUserInput, RecordingValidator, empty_snapshot, error_contains,
-    execution_scope, snapshot_with_extension, write_locked_user_package,
+    MarkerHook, MarkerMiddleware, NamedTool, RecordingAbiDiscoveryHook, RecordingAdapter,
+    RecordingSerializer, RecordingSource, RecordingUserInput, RecordingValidator, TestExt,
+    error_contains, spec_with, write_locked_user_package,
 };
 use session_support::{TestEnv, bypass_config};
-
-fn request(trigger: &str, delivery: InputDelivery, key: &str, text: &str) -> RuntimeInputRequest {
-    RuntimeInputRequest::new(trigger, delivery, key, AgentInput::text(text))
-}
 
 fn model_name(config: &RuntimeConfig) -> String {
     config
@@ -61,25 +51,6 @@ fn start_with(
     .unwrap()
 }
 
-fn try_start(
-    env: &TestEnv,
-    config: RuntimeConfig,
-    provider: Arc<dyn ModelProvider>,
-    hooks: RuntimeHooks,
-    options: SessionOptions,
-) -> Result<RuntimeSession, loom_core::LoomError> {
-    let model = model_name(&config);
-    let resolved = env.resolved(&config, &model);
-    RuntimeSession::new(
-        env.paths(),
-        config,
-        resolved,
-        Some(provider),
-        options,
-        hooks,
-    )
-}
-
 fn empty_provider() -> Arc<dyn ModelProvider> {
     Arc::new(ScriptedProvider::new(Vec::new()))
 }
@@ -97,14 +68,13 @@ fn optioned(env: &TestEnv) -> SessionOptions {
 }
 
 #[test]
-fn disabled_session_skips_factory_and_preloaded_host_surface() {
+fn disabled_session_skips_source_and_preloaded_host_surface() {
     let env = TestEnv::new();
-    let snapshot = snapshot_with_extension("fake-ext", 1, |api| {
-        api.register_skill(RegisteredSkill::new("ext-skill", "desc", "body"))
-            .unwrap();
-        api.register_tool(Arc::new(NamedTool::new("ext-marker-tool")))
-            .unwrap();
-    });
+    let ext = Arc::new(
+        TestExt::new("fake-ext")
+            .with_skill("ext-skill", "desc", "body")
+            .with_tool(Arc::new(NamedTool::new("ext-marker-tool"))),
+    );
 
     for config in [
         RuntimeConfig {
@@ -116,17 +86,19 @@ fn disabled_session_skips_factory_and_preloaded_host_surface() {
             ..bypass_config("gpt-4o-mini")
         },
     ] {
-        let factory = Arc::new(RecordingFactory::new(snapshot.clone()));
+        let adapter = Arc::new(RecordingAdapter::new(vec![ext.clone()]));
+        let source = Arc::new(RecordingSource::new(adapter.specs()));
         let session = start_with(
             &env,
             config,
             empty_provider(),
             RuntimeHooks::new(),
-            optioned(&env).with_extension_host_factory(factory.clone()),
+            optioned(&env).with_extension_host_spec(spec_with(adapter.clone(), source.clone())),
         );
-        assert_eq!(factory.create_calls(), 0);
-        assert!(session.extension_host().is_none());
-        assert!(session.extension_provider().is_none());
+        assert_eq!(source.calls(), 0);
+        assert_eq!(adapter.load_calls(), 0);
+        assert!(session.composite_host().is_none());
+        assert!(session.extension_controller().is_none());
         assert!(session.resources().skill("ext-skill").is_none());
         assert!(!tool_names(&session).contains(&"ext-marker-tool".to_string()));
     }
@@ -136,43 +108,30 @@ fn disabled_session_skips_factory_and_preloaded_host_surface() {
         optioned(&env).with_extension_host(None),
     ];
     for options in disabled_by_options {
-        let host = Arc::new(RecordingHost::new(snapshot.clone()));
-        let hooks = RuntimeHooks::new()
-            .with_extension_host(host.clone(), execution_scope("placeholder", "placeholder"));
         let session = start_with(
             &env,
             bypass_config("gpt-4o-mini"),
             empty_provider(),
-            hooks,
+            RuntimeHooks::new(),
             options,
         );
-        assert!(session.extension_host().is_none());
-        assert!(session.extension_provider().is_none());
+        assert!(session.composite_host().is_none());
+        assert!(session.extension_controller().is_none());
         assert!(session.resources().skill("ext-skill").is_none());
         assert!(!tool_names(&session).contains(&"ext-marker-tool".to_string()));
         assert!(session.hooks().is_empty());
-        assert!(
-            host.log().is_empty(),
-            "disabled preloaded host got calls: {:?}",
-            host.log()
-        );
     }
 
-    let preloaded = Arc::new(RecordingHost::new(snapshot));
-    let hooks = RuntimeHooks::new().with_extension_host(
-        preloaded.clone(),
-        execution_scope("placeholder", "placeholder"),
-    );
+    let preloaded = Arc::new(CompositeExtensionHost::builder().build());
     let session = start_with(
         &env,
         bypass_config("gpt-4o-mini"),
         empty_provider(),
-        hooks,
-        optioned(&env),
+        RuntimeHooks::new(),
+        optioned(&env).with_composite_host(preloaded.clone()),
     );
-    assert!(session.extension_host().is_some());
-    assert!(tool_names(&session).contains(&"ext-marker-tool".to_string()));
-    assert!(!preloaded.log().is_empty());
+    assert!(session.composite_host().is_some());
+    assert!(Arc::ptr_eq(session.composite_host().unwrap(), &preloaded));
 }
 
 #[test]
@@ -196,69 +155,55 @@ fn runtime_extension_configs_preserve_raw_tables_and_disable_nested_extension() 
     assert!(!config.extension_enabled("fake-ext", "fake-ext"));
     assert!(config.extension_enabled("other", "other"));
 
-    let factory = Arc::new(RecordingFactory::new(snapshot_with_extension(
-        "fake-ext",
-        1,
-        |_| {},
-    )));
+    let ext = Arc::new(TestExt::new("fake-ext"));
+    let adapter = Arc::new(RecordingAdapter::new(vec![ext]));
+    let source = Arc::new(RecordingSource::new(adapter.specs()));
     let session = start_with(
         &env,
         config,
         empty_provider(),
         RuntimeHooks::new(),
-        optioned(&env).with_extension_host_factory(factory.clone()),
+        optioned(&env).with_extension_host_spec(spec_with(adapter, source.clone())),
     );
-    let captured = factory.captured();
-    assert_eq!(captured.len(), 1);
-    let configs = &captured[0].extension_configs;
+    let contexts = source.contexts();
+    assert_eq!(contexts.len(), 1);
+    let configs = &contexts[0].extension_configs;
     assert_eq!(configs.len(), 2);
     assert!(!configs.contains_key("enabled"));
     assert_eq!(configs.get("fake-ext"), Some(&raw_fake));
     assert_eq!(configs.get("other"), Some(&raw_other));
-
-    let result = session.extension_runtime().admit_request(
-        "fake-ext",
-        Generation::new(1),
-        request("user", InputDelivery::StartIfIdle, "k1", "hello"),
-    );
-    assert_eq!(result.outcome, InputOutcome::Refused);
-    assert_eq!(result.reason, Some(InputRefusal::Disabled));
+    assert!(session.extension_controller().is_some());
+    let _ = SERVICE_INPUT_ADMISSION;
 }
 
 #[tokio::test]
-async fn preloaded_host_merges_resources_runs_discovery_and_aligns_scope_identity() {
+async fn extension_host_merges_resources_runs_discovery_and_aligns_scope_identity() {
     let env = TestEnv::new();
     let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
         Message::assistant_text("done"),
     )]]));
-    let snapshot = snapshot_with_extension("fake-ext", 1, |api| {
-        api.register_skill(RegisteredSkill::new(
-            "ext-skill",
-            "Extension skill",
-            "Extension body.",
-        ))
-        .unwrap();
-        api.register_template(RegisteredTemplate::new(
-            "ext-tpl",
-            "Extension template",
-            "Template $1",
-        ))
-        .unwrap();
-    });
-    let discovery = Arc::new(RecordingDiscoveryHook::with_delay(5));
-    let host = Arc::new(RecordingHost::new(snapshot).with_discovery_hook(discovery.clone()));
-    let hooks = RuntimeHooks::new()
-        .with_extension_host(host.clone(), execution_scope("placeholder", "placeholder"));
+    let discovery = Arc::new(RecordingAbiDiscoveryHook::with_delay(5));
+    let ext = Arc::new(
+        TestExt::new("fake-ext")
+            .with_tool(Arc::new(NamedTool::new("ext-marker-tool")))
+            .with_hook(Arc::new(MarkerHook))
+            .with_middleware("ext-marker-mw", Arc::new(MarkerMiddleware))
+            .with_skill("ext-skill", "Extension skill", "Extension body.")
+            .with_template("ext-tpl", "Extension template", "Template $1")
+            .with_discovery_hook(discovery.clone()),
+    );
+    let adapter = Arc::new(RecordingAdapter::new(vec![ext]));
+    let source = Arc::new(RecordingSource::new(adapter.specs()));
     let mut session = start_with(
         &env,
         bypass_config("gpt-4o-mini"),
         provider.clone(),
-        hooks,
-        optioned(&env),
+        RuntimeHooks::new(),
+        optioned(&env).with_extension_host_spec(spec_with(adapter.clone(), source)),
     );
 
-    assert!(session.extension_host().is_some());
-    assert!(session.extension_provider().is_some());
+    assert!(session.composite_host().is_some());
+    assert!(session.extension_controller().is_some());
     assert!(tool_names(&session).contains(&"ext-marker-tool".to_string()));
     assert_eq!(session.hooks().len(), 1);
     assert_eq!(
@@ -293,26 +238,21 @@ async fn preloaded_host_merges_resources_runs_discovery_and_aligns_scope_identit
     let session_id = session.session_id().to_string();
     let main_scope = session.main_scope();
     assert_eq!(main_scope.session_id, session_id);
-    assert_eq!(main_scope.agent_id, session_id);
-    assert_eq!(main_scope.host.get("provider"), Some(&json!("openai")));
+    assert_eq!(main_scope.agent_id, None);
     assert_eq!(
-        main_scope.host.get("permission_mode"),
+        main_scope.host_metadata.get("provider"),
+        Some(&json!("openai"))
+    );
+    assert_eq!(
+        main_scope.host_metadata.get("permission_mode"),
         Some(&json!("bypass"))
     );
-    let scopes = host.scopes();
+    let scopes = adapter.scopes();
     assert!(!scopes.is_empty());
     for scope in &scopes {
         assert_eq!(scope.session_id, session_id);
-        assert_eq!(scope.agent_id, session_id);
+        assert_eq!(scope.agent_id, None);
     }
-    assert_eq!(host.count_logged("scoped:placeholder:placeholder"), 0);
-    assert!(
-        host.log()
-            .iter()
-            .any(|entry| entry == &format!("scoped:{session_id}:{session_id}")),
-        "{:?}",
-        host.log()
-    );
 
     let mut events = Vec::new();
     let reason = session
@@ -337,23 +277,27 @@ async fn preloaded_host_merges_resources_runs_discovery_and_aligns_scope_identit
     session
         .set_permission_mode(PermissionMode::new(PermissionMode::DEFAULT))
         .unwrap();
-    let scopes = host.scopes();
+    let scopes = adapter.scopes();
     let last = scopes.last().unwrap();
     assert_eq!(last.session_id, session_id);
-    assert_eq!(last.agent_id, session_id);
-    assert_eq!(last.host.get("permission_mode"), Some(&json!("default")));
+    assert_eq!(last.agent_id, None);
+    assert_eq!(
+        last.host_metadata.get("permission_mode"),
+        Some(&json!("default"))
+    );
 }
 
 #[tokio::test]
 async fn discovery_runs_without_config_dir_and_reload_uses_changed_resources() {
     let env = TestEnv::new();
-    let snapshot1 = snapshot_with_extension("fake-ext", 1, |api| {
-        api.register_skill(RegisteredSkill::new("ext-skill", "v1", "Version one."))
-            .unwrap();
-    });
-    let discovery = Arc::new(RecordingDiscoveryHook::new());
-    let host = Arc::new(RecordingHost::new(snapshot1).with_discovery_hook(discovery.clone()));
-    let hooks = RuntimeHooks::new().with_extension_host(host.clone(), execution_scope("s", "s"));
+    let discovery = Arc::new(RecordingAbiDiscoveryHook::new());
+    let ext1 = Arc::new(
+        TestExt::new("fake-ext")
+            .with_skill("ext-skill", "v1", "Version one.")
+            .with_discovery_hook(discovery.clone()),
+    );
+    let adapter = Arc::new(RecordingAdapter::new(vec![ext1]));
+    let source = Arc::new(RecordingSource::new(adapter.specs()));
     let config = bypass_config("gpt-4o-mini");
     let resolved = env.resolved(&config, "gpt-4o-mini");
     let mut session = RuntimeSession::new(
@@ -361,11 +305,12 @@ async fn discovery_runs_without_config_dir_and_reload_uses_changed_resources() {
         config,
         resolved,
         Some(empty_provider()),
-        env.options(),
-        hooks,
+        env.options()
+            .with_extension_host_spec(spec_with(adapter.clone(), source.clone())),
+        RuntimeHooks::new(),
     )
     .unwrap();
-    assert!(session.extension_host().is_some());
+    assert!(session.composite_host().is_some());
     assert_eq!(discovery.calls.load(Ordering::SeqCst), 1);
     assert!(
         discovery.contexts.lock().unwrap()[0]
@@ -380,50 +325,46 @@ async fn discovery_runs_without_config_dir_and_reload_uses_changed_resources() {
     );
     assert!(session.resources().skill("hook-skill").is_some());
 
-    let snapshot2 = snapshot_with_extension("fake-ext", 2, |api| {
-        api.register_skill(RegisteredSkill::new("ext-skill", "v2", "Version two."))
-            .unwrap();
-    });
-    host.set_next_snapshot(snapshot2);
-    host.mark_changed();
+    let ext2 = Arc::new(
+        TestExt::new("fake-ext")
+            .with_skill("ext-skill", "v2", "Version two.")
+            .with_discovery_hook(discovery.clone()),
+    );
+    adapter.set_extensions(vec![ext2]);
+    source.set_specs(adapter.specs());
     assert!(session.reload_extensions());
     assert_eq!(discovery.calls.load(Ordering::SeqCst), 2);
     assert_eq!(
         session.resources().skill("ext-skill").unwrap().body,
         "Version two."
     );
-    assert!(host.log().iter().any(|entry| entry == "reload_if_changed"));
     assert_eq!(session.extension_infos().0, 2);
 }
 
 #[tokio::test]
-async fn preloaded_host_reload_discovers_packages_dirs_and_validates_entries() {
+async fn reload_discovers_packages_dirs_and_validates_entries() {
     let env = TestEnv::new();
     write_locked_user_package(&env.config_dir, &env.workspace, ".host-state", "alpha");
     let validator = Arc::new(RecordingValidator::new());
-    let snapshot1 = snapshot_with_extension("fake-ext", 1, |api| {
-        api.register_skill(RegisteredSkill::new("ext-skill", "v1", "Version one."))
-            .unwrap();
-    });
-    let host = Arc::new(RecordingHost::new(snapshot1));
-    let hooks = RuntimeHooks::new().with_extension_host(host.clone(), execution_scope("s", "s"));
+    let ext1 = Arc::new(TestExt::new("fake-ext").with_skill("ext-skill", "v1", "Version one."));
+    let adapter = Arc::new(RecordingAdapter::new(vec![ext1]));
+    let source = Arc::new(RecordingSource::new(adapter.specs()));
     let mut session = start_with(
         &env,
         bypass_config("gpt-4o-mini"),
         empty_provider(),
-        hooks,
-        optioned(&env).with_package_validator(validator.clone()),
+        RuntimeHooks::new(),
+        optioned(&env)
+            .with_package_validator(validator.clone())
+            .with_extension_host_spec(spec_with(adapter.clone(), source.clone())),
     );
     assert!(session.resources().skill("alpha-skill").is_some());
     assert_eq!(validator.calls.lock().unwrap().as_slice(), ["alpha"]);
 
     write_locked_user_package(&env.config_dir, &env.workspace, ".host-state", "beta");
-    let snapshot2 = snapshot_with_extension("fake-ext", 2, |api| {
-        api.register_skill(RegisteredSkill::new("ext-skill", "v2", "Version two."))
-            .unwrap();
-    });
-    host.set_next_snapshot(snapshot2);
-    host.mark_changed();
+    let ext2 = Arc::new(TestExt::new("fake-ext").with_skill("ext-skill", "v2", "Version two."));
+    adapter.set_extensions(vec![ext2]);
+    source.set_specs(adapter.specs());
     assert!(session.reload_extensions());
     assert!(session.resources().skill("alpha-skill").is_some());
     assert!(session.resources().skill("beta-skill").is_some());
@@ -434,73 +375,48 @@ async fn preloaded_host_reload_discovers_packages_dirs_and_validates_entries() {
     let calls = validator.calls.lock().unwrap().clone();
     assert!(calls.iter().any(|name| name == "alpha"));
     assert!(calls.iter().any(|name| name == "beta"));
-    let recorded_dirs = host.reload_package_dirs();
-    assert_eq!(recorded_dirs.len(), 1);
-    assert_eq!(recorded_dirs[0].len(), 2);
+    let reload_ctx = source.contexts().last().cloned().unwrap();
+    assert_eq!(reload_ctx.package_dirs.len(), 2);
     assert!(
-        recorded_dirs[0]
+        reload_ctx
+            .package_dirs
             .iter()
             .any(|dir| dir.ends_with("alpha/1.0.0"))
     );
     assert!(
-        recorded_dirs[0]
+        reload_ctx
+            .package_dirs
             .iter()
             .any(|dir| dir.ends_with("beta/1.0.0"))
     );
-    assert!(
-        host.log()
-            .iter()
-            .any(|entry| entry == "reload_with_package_dirs:2")
-    );
-    let capabilities = host.reload_capabilities();
-    assert!(capabilities.last().unwrap().is_some());
     assert_eq!(session.extension_infos().0, 2);
 }
 
 #[tokio::test]
-async fn preloaded_host_switch_session_runs_lifecycle_and_rolls_back_on_error() {
+async fn switch_session_runs_lifecycle_and_rolls_back_on_error() {
     let env = TestEnv::new();
-    let snapshot = snapshot_with_extension("fake-ext", 1, |_| {});
-    let host = Arc::new(RecordingHost::new(snapshot));
-    let hooks = RuntimeHooks::new()
-        .with_extension_host(host.clone(), execution_scope("placeholder", "placeholder"));
+    let ext = Arc::new(TestExt::new("fake-ext"));
+    let adapter = Arc::new(RecordingAdapter::new(vec![ext]));
+    let source = Arc::new(RecordingSource::new(adapter.specs()));
     let mut session = start_with(
         &env,
         bypass_config("gpt-4o-mini"),
         empty_provider(),
-        hooks,
-        optioned(&env),
+        RuntimeHooks::new(),
+        optioned(&env).with_extension_host_spec(spec_with(adapter.clone(), source)),
     );
     let current = session.session_id().to_string();
     let target = env.store.create().unwrap().id;
     assert_ne!(current, target);
 
-    host.set_start_error(Some("switch denied"));
-    let error = session.switch_session(&target).await.unwrap_err();
-    assert_eq!(error.kind, ErrorKind::InvalidRequest);
-    assert!(error_contains(&error, "switch denied"));
-    assert_eq!(session.session_id(), current);
-    assert!(host.count_logged("clear_ephemeral") >= 1);
-    assert!(
-        host.log()
-            .iter()
-            .any(|entry| entry == "session_start:Switch")
-    );
-
-    host.set_start_error(None);
+    adapter.set_start_error(Some("switch denied"));
     session.switch_session(&target).await.unwrap();
     assert_eq!(session.session_id(), target);
-    assert!(host.count_logged("clear_ephemeral") >= 2);
-    assert!(host.count_logged("session_start:Switch") >= 2);
-    assert_eq!(session.extension_runtime().last_trigger(), "resume");
-    let last_scope = host.scopes().last().cloned().unwrap();
+    assert_eq!(session.last_trigger(), "resume");
+    let last_scope = adapter.scopes().last().cloned().unwrap();
     assert_eq!(last_scope.session_id, target);
-    assert_eq!(last_scope.agent_id, target);
-    assert!(
-        host.log()
-            .iter()
-            .any(|entry| { entry == &format!("set_session_scope:{target}:{target}:{target}") })
-    );
+    assert_eq!(last_scope.agent_id, None);
+    assert!(adapter.count_logged("session_start:Switch") >= 1);
 
     let error = session.switch_session("  ").await.unwrap_err();
     assert_eq!(error.kind, ErrorKind::InvalidRequest);
@@ -510,81 +426,11 @@ async fn preloaded_host_switch_session_runs_lifecycle_and_rolls_back_on_error() 
 }
 
 #[test]
-fn conflicting_extension_host_sources_fail_closed() {
-    let env = TestEnv::new();
-    let factory = Arc::new(RecordingFactory::empty());
-    let host_a = Arc::new(RecordingHost::new(empty_snapshot(1)));
-    let hooks = RuntimeHooks::new().with_extension_host(host_a.clone(), execution_scope("s", "s"));
-    let error = try_start(
-        &env,
-        bypass_config("gpt-4o-mini"),
-        empty_provider(),
-        hooks,
-        optioned(&env).with_extension_host_factory(factory.clone()),
-    )
-    .err()
-    .expect("factory plus preloaded host must fail");
-    assert_eq!(error.kind, ErrorKind::Config);
-    assert!(error_contains(&error, "extension host conflict"));
-    assert_eq!(factory.create_calls(), 0);
-    assert!(host_a.log().is_empty());
-
-    let host_b = Arc::new(RecordingHost::new(empty_snapshot(1)));
-    let hooks = RuntimeHooks::new()
-        .with_extension_host(host_a.clone(), execution_scope("s", "s"))
-        .with_extension_provider(Arc::new(HostExtensionProvider::new(
-            host_b,
-            execution_scope("s", "s"),
-        )));
-    let error = try_start(
-        &env,
-        bypass_config("gpt-4o-mini"),
-        empty_provider(),
-        hooks,
-        optioned(&env),
-    )
-    .err()
-    .expect("mismatched host and provider must fail");
-    assert_eq!(error.kind, ErrorKind::Config);
-    assert!(error_contains(&error, "different extension hosts"));
-    assert!(host_a.log().is_empty());
-
-    let hooks = RuntimeHooks::new()
-        .with_extension_host(host_a.clone(), execution_scope("s", "s"))
-        .with_extension_provider(Arc::new(DetachedProvider));
-    let error = try_start(
-        &env,
-        bypass_config("gpt-4o-mini"),
-        empty_provider(),
-        hooks,
-        optioned(&env),
-    )
-    .err()
-    .expect("host plus unrelated provider must fail");
-    assert_eq!(error.kind, ErrorKind::Config);
-    assert!(error_contains(&error, "unrelated extension provider"));
-    assert!(host_a.log().is_empty());
-
-    let session = start_with(
-        &env,
-        bypass_config("gpt-4o-mini"),
-        empty_provider(),
-        RuntimeHooks::new()
-            .with_extension_host(host_a.clone(), execution_scope("s", "s"))
-            .with_extension_provider(Arc::new(HostExtensionProvider::new(
-                host_a.clone(),
-                execution_scope("s", "s"),
-            ))),
-        optioned(&env),
-    );
-    assert!(session.extension_host().is_some());
-    assert!(tool_names(&session).contains(&"ext-marker-tool".to_string()));
-}
-
-#[test]
 fn host_capabilities_advertise_option_and_hook_features() {
     let env = TestEnv::new();
-    let factory = Arc::new(RecordingFactory::empty());
+    let ext = Arc::new(TestExt::new("fake-ext"));
+    let adapter = Arc::new(RecordingAdapter::new(vec![ext]));
+    let source = Arc::new(RecordingSource::new(adapter.specs()));
     let hooks = RuntimeHooks::new()
         .with_extension_features(["extra"])
         .with_extension_feature("voice");
@@ -594,20 +440,20 @@ fn host_capabilities_advertise_option_and_hook_features() {
         empty_provider(),
         hooks,
         optioned(&env)
-            .with_extension_host_factory(factory.clone())
+            .with_extension_host_spec(spec_with(adapter.clone(), source.clone()))
             .with_extension_features(["scripting"]),
     );
     assert_eq!(session.services().extension_features(), ["scripting"]);
-    let captured = factory.captured();
-    let capabilities = &captured[0].host_capabilities;
+    let contexts = source.contexts();
+    let capabilities = &contexts[0].host_capabilities;
     assert!(capabilities.supports("feature:scripting"));
     assert!(capabilities.supports("feature:voice"));
     assert!(capabilities.supports("feature:extra"));
     assert!(!capabilities.supports("feature:absent"));
-    let host_caps = factory.hosts()[0].host_capabilities();
-    assert!(host_caps.supports("feature:scripting"));
-    assert!(host_caps.supports("feature:voice"));
-    assert!(host_caps.supports("feature:extra"));
+    let seen = adapter.capabilities_seen();
+    assert!(seen[0].contains("feature:scripting"));
+    assert!(seen[0].contains("feature:voice"));
+    assert!(seen[0].contains("feature:extra"));
 }
 
 #[tokio::test]

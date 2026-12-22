@@ -14,9 +14,28 @@ use loom_core::{
     ContentBlock, ErrorKind, LoomError, Message, ModelEvent, ModelProvider, ModelRequest,
     ModelStream,
 };
-use loom_ext::{Generation, JobInfo, JobStatus};
+use loom_ext_host::JobStatus;
 use loom_session::EntryKind;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct JobInfo {
+    job_id: String,
+    extension_id: String,
+    generation: u64,
+    session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    branch: Option<String>,
+    purpose: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    idempotency_key: Option<String>,
+    status: JobStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    result: Option<Message>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<LoomError>,
+}
 
 const JOBS_EXT_SCRIPT: &str = r##"
 local function split(s, sep)
@@ -294,6 +313,9 @@ fn append_durable_job(
     info: &JobInfo,
 ) -> String {
     let mut data = serde_json::to_value(info).unwrap();
+    if data["status"] == "pending" {
+        data["status"] = json!("started");
+    }
     data.as_object_mut()
         .unwrap()
         .insert("record".to_string(), json!("job"));
@@ -313,7 +335,7 @@ fn job_info(session_id: &str, job_id: &str, branch: Option<String>, status: JobS
     JobInfo {
         job_id: job_id.to_string(),
         extension_id: "jobs_ext".to_string(),
-        generation: Generation::new(1),
+        generation: 1,
         session_id: session_id.to_string(),
         branch,
         purpose: "recover".to_string(),
@@ -614,7 +636,7 @@ async fn resume_cancels_abandoned_jobs_and_hydrates_terminal_history() {
         &session_id,
         "job-orphan",
         Some(branch.id.clone()),
-        JobStatus::Started,
+        JobStatus::Pending,
     );
     append_durable_job(store.as_ref(), &session_id, &orphan);
     let malformed_entry = store
@@ -827,7 +849,7 @@ async fn fork_cancels_pending_jobs_and_recovers_inherited_started_records() {
         &session2_id,
         "job-inherited",
         Some(assistant_one),
-        JobStatus::Started,
+        JobStatus::Pending,
     );
     append_durable_job(store.as_ref(), &session2_id, &inherited);
     assert_eq!(
@@ -896,7 +918,7 @@ async fn switch_leaf_recovery_and_cancel_cleanup_write_bound_session() {
         &session_id,
         "job-switch",
         Some(assistant_one.clone()),
-        JobStatus::Started,
+        JobStatus::Pending,
     );
     let started_entry = append_durable_job(store.as_ref(), &session_id, &inherited);
     store

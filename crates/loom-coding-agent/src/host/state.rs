@@ -14,14 +14,13 @@ use loom_core::{
     ErrorKind, HookRegistry, LoomError, ModelEvent, ModelProvider, ModelRequest, ModelStream,
     PermissionMode, ToolOrigin,
 };
-use loom_ext::ExtensionRuntimeHost;
-use loom_ext::extension_session::ExtensionRuntime;
+use loom_ext_host::CompositeExtensionHost;
 use loom_policy::PermissionRule;
 use loom_providers::ModelCapabilities;
-use loom_runtime::RuntimeSession;
 use loom_runtime::catalog::ResolvedModel;
 use loom_runtime::config::RuntimeConfig;
 use loom_runtime::session::{RebuildView, SessionSwitchHook};
+use loom_runtime::{RuntimeExtensionController, RuntimeSession};
 use loom_session::SessionStore;
 use loom_subagent::{RolloutBudget, SubagentDefinition};
 
@@ -107,8 +106,8 @@ struct CodingHostInner {
     bundled_goal: bool,
     package_subagents: Mutex<Vec<SubagentDefinition>>,
     package_diagnostics: Mutex<Vec<String>>,
-    extension_runtime: Mutex<Option<ExtensionRuntime>>,
-    extension_host: Mutex<Option<Arc<dyn ExtensionRuntimeHost>>>,
+    extension_controller: Mutex<Option<Arc<RuntimeExtensionController>>>,
+    composite_host: Mutex<Option<Arc<CompositeExtensionHost>>>,
     permission_mode: Mutex<PermissionMode>,
     permission_rules: Mutex<Vec<PermissionRule>>,
     media_capabilities: Mutex<ModelCapabilities>,
@@ -146,8 +145,8 @@ impl CodingHostState {
                 bundled_goal: init.bundled_goal,
                 package_subagents: Mutex::new(init.package_subagents),
                 package_diagnostics: Mutex::new(init.package_diagnostics),
-                extension_runtime: Mutex::new(None),
-                extension_host: Mutex::new(None),
+                extension_controller: Mutex::new(None),
+                composite_host: Mutex::new(None),
                 permission_mode: Mutex::new(init.permission_mode),
                 permission_rules: Mutex::new(init.permission_rules),
                 media_capabilities: Mutex::new(init.media_capabilities),
@@ -299,17 +298,17 @@ impl CodingHostState {
             .clone()
     }
 
-    pub fn extension_runtime(&self) -> Option<ExtensionRuntime> {
+    pub fn extension_controller(&self) -> Option<Arc<RuntimeExtensionController>> {
         self.inner
-            .extension_runtime
+            .extension_controller
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
     }
 
-    pub fn extension_host(&self) -> Option<Arc<dyn ExtensionRuntimeHost>> {
+    pub fn composite_host(&self) -> Option<Arc<CompositeExtensionHost>> {
         self.inner
-            .extension_host
+            .composite_host
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
@@ -385,12 +384,12 @@ impl CodingHostState {
 
     pub(crate) fn merged_extension_definitions(
         &self,
-        extension_host: Option<&Arc<dyn ExtensionRuntimeHost>>,
+        composite_host: Option<&Arc<CompositeExtensionHost>>,
     ) -> Vec<SubagentDefinition> {
         let mut definitions = self.package_subagents();
-        if let Some(host) = extension_host {
-            definitions.extend(loom_subagent::subagent_definitions(
-                host.snapshot().as_ref(),
+        if let Some(host) = composite_host {
+            definitions.extend(loom_subagent::subagent_definitions_from_contributions(
+                &host.contributions(),
             ));
         }
         definitions
@@ -398,7 +397,7 @@ impl CodingHostState {
 
     pub(crate) fn provider_resolver(
         &self,
-        extension_host: Option<Arc<dyn ExtensionRuntimeHost>>,
+        composite_host: Option<Arc<CompositeExtensionHost>>,
     ) -> ProviderResolver {
         // The resolver is stored in the subagent context held by the state's
         // subagent host, so it holds a weak reference to break that cycle.
@@ -415,7 +414,7 @@ impl CodingHostState {
                 };
                 let state = CodingHostState { inner };
                 let config = state.config();
-                let extensions: crate::extensions::Extensions = extension_host.clone();
+                let extensions: crate::extensions::Extensions = composite_host.clone();
                 let services = state.services();
                 crate::extensions::select_provider_lua(
                     &extensions,
@@ -431,18 +430,19 @@ impl CodingHostState {
     /// Bind state to the constructed runtime session and refresh the initial
     /// subagent context from its selected provider, resources, and host.
     pub(crate) fn bind_runtime_session(&self, session: &RuntimeSession) -> Result<(), LoomError> {
-        let runtime = session.extension_runtime();
+        let controller = session.extension_controller().cloned();
+        let composite_host = session.composite_host().cloned();
         *self
             .inner
-            .extension_runtime
+            .extension_controller
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(runtime.clone());
+            .unwrap_or_else(|error| error.into_inner()) = controller.clone();
         *self
             .inner
-            .extension_host
+            .composite_host
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = session.extension_host();
-        self.inner.subagent.set_nested_runtime(runtime);
+            .unwrap_or_else(|error| error.into_inner()) = composite_host;
+        self.inner.subagent.set_extension_controller(controller);
         *self
             .inner
             .provider
@@ -502,16 +502,22 @@ impl CodingHostState {
     ) -> Result<(), LoomError> {
         let config = self.config();
         let resolved = session.resolved_model().clone();
-        let extension_provider = session.extension_provider();
-        let extension_hooks = extension_provider
-            .as_ref()
-            .map(|provider| provider.hooks())
-            .unwrap_or_default();
-        let extension_middlewares = extension_provider
-            .as_ref()
-            .map(|provider| provider.middlewares())
-            .unwrap_or_default();
-        let extension_set = session.extension_host();
+        let extension_set = session.composite_host().cloned();
+        let (extension_hooks, extension_middlewares) = match &extension_set {
+            Some(host) => {
+                let contributions = host.contributions();
+                let mut hooks = HookRegistry::new();
+                for hook in contributions.hooks() {
+                    hooks.add(Arc::clone(hook));
+                }
+                let middlewares = contributions
+                    .middlewares()
+                    .map(|m| Arc::clone(&m.middleware))
+                    .collect();
+                (hooks, middlewares)
+            }
+            None => (HookRegistry::new(), Vec::new()),
+        };
         let context = SubagentContext {
             workspace: self.inner.workspace.clone(),
             services: Some(self.inner.services.clone()),
@@ -554,14 +560,22 @@ impl CodingHostState {
     /// hooks to validate before commit and refresh after commit.
     pub(crate) fn subagent_context_from_view(&self, view: &RebuildView<'_>) -> SubagentContext {
         let config = coding_config_from_runtime(&self.config(), view.config);
-        let extension_provider = view.extension_provider;
-        let extension_hooks = extension_provider
-            .map(|provider| provider.hooks())
-            .unwrap_or_default();
-        let extension_middlewares = extension_provider
-            .map(|provider| provider.middlewares())
-            .unwrap_or_default();
-        let extension_set = view.extension_host.cloned();
+        let extension_set = view.composite_host.cloned();
+        let (extension_hooks, extension_middlewares) = match &extension_set {
+            Some(host) => {
+                let contributions = host.contributions();
+                let mut hooks = HookRegistry::new();
+                for hook in contributions.hooks() {
+                    hooks.add(Arc::clone(hook));
+                }
+                let middlewares = contributions
+                    .middlewares()
+                    .map(|m| Arc::clone(&m.middleware))
+                    .collect();
+                (hooks, middlewares)
+            }
+            None => (HookRegistry::new(), Vec::new()),
+        };
         let toolkit = view.toolkit.clone();
         let builtin_tool_names = builtin_tool_names_from_pairs(
             view.tools_with_origins

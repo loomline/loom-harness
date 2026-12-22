@@ -5,11 +5,12 @@ use loom_core::ModelEvent;
 use loom_embed::{
     EmbeddingBuilder, ModelCapabilities, ModelCatalog, ModelInfo, RuntimeConfig, SessionEventSink,
 };
-use loom_ext::{ExtensionUiBroker as ExtUiBroker, UiNode};
+use loom_ext::abi::UiBrokerBackend;
 use loom_providers::Modality;
 use loom_testing::{
     MemoryBlobStore, MemorySessionStore, MockUiBroker, MockUiCall, ScriptedProvider,
 };
+use loom_ui_contract::UiNode;
 use tempfile::tempdir;
 
 const UI_SCRIPT: &str = r#"
@@ -75,7 +76,7 @@ async fn builder_installs_extension_ui_broker_on_sessions() {
         .with_session_store(Arc::new(MemorySessionStore::new()))
         .with_blob_store(Arc::new(MemoryBlobStore::new()))
         .with_event_sink(sink)
-        .with_ui_broker(mock.clone() as Arc<dyn ExtUiBroker>)
+        .with_ui_broker(mock.clone() as Arc<dyn UiBrokerBackend>)
         .build_session()
         .expect("session");
 
@@ -92,7 +93,9 @@ async fn builder_installs_extension_ui_broker_on_sessions() {
     match &calls[0] {
         MockUiCall::Show(request) => {
             assert_eq!(request.extension, "ui");
-            assert_eq!(request.generation, 1);
+            // `run_command` triggers reload when no load policy fingerprint is set,
+            // so the active generation may exceed 1; assert it matches the live host.
+            assert_eq!(request.generation, session.session().extension_infos().0);
             assert_eq!(request.document.title.as_deref(), Some("Embed"));
             assert!(matches!(
                 request.document.body.as_slice(),

@@ -293,7 +293,7 @@ impl NativeExtension for ShutdownPublisher {
     }
 
     fn manifest(&self) -> AbiManifest {
-        make_manifest(&self.id, &["bus:publish"])
+        make_manifest(&self.id, &["event:publish"])
     }
 
     fn build_contributions(
@@ -355,7 +355,7 @@ async fn reload_drains_session_shutdown_bus_events_before_advancing_generation()
     );
     let host = CompositeExtensionHost::builder()
         .with_adapter(native.clone())
-        .with_capabilities(["bus:publish"])
+        .with_capabilities(["event:publish"])
         .with_lazy_bus(bus.clone())
         .build();
 
@@ -417,7 +417,7 @@ async fn subagent_scope_denies_control_turn_ui_and_routes_allowed_services_to_ch
         ("session_control", "rename", "session:control"),
         ("input_admission", "request_input", "turn:request"),
         ("ui", "show", "ui:request"),
-        ("ui", "set_descriptor", "ui:descriptor"),
+        ("ui", "set_descriptor", "ui:request"),
         ("ui", "declare_resource", "ui:resource"),
     ] {
         let err = router

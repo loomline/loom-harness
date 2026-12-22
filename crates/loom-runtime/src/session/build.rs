@@ -1,6 +1,7 @@
 //! Agent assembly and rebuilds for `RuntimeSession`.
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -11,7 +12,7 @@ use loom_core::{
     PermissionDecision, PermissionPolicy, PermissionRequest, PromptSection, RetryMiddleware,
     SystemPrompt, SystemPromptNext, Tool, ToolDefinition, ToolGroup, ToolOrigin,
 };
-use loom_ext::{AgentKind, BackgroundWorkSummary, ExecutionScope};
+use loom_ext::abi::AbiExecutionScope;
 use loom_policy::PolicyEngine;
 
 use crate::catalog::ResolvedModel;
@@ -28,7 +29,6 @@ use crate::tools::{ToolOverlayPolicy, overlay_tools};
 
 use super::RuntimeSession;
 use super::compaction::RuntimeCompactionHandler;
-use super::extension::SessionExtensionProvider;
 use super::hooks::{PlanState, PromptContext, RuntimeHooks};
 use super::seams::RebuildView;
 
@@ -197,24 +197,28 @@ pub(crate) fn tool_names_from_definitions(definitions: &[ToolDefinition]) -> Vec
 
 pub(crate) fn session_scope(
     session_id: &str,
+    workspace: &Path,
+    config_dir: Option<&Path>,
     resolved: &ResolvedModel,
     permission_mode: &loom_core::PermissionMode,
+    trigger: &str,
     metadata: BTreeMap<String, serde_json::Value>,
-) -> ExecutionScope {
-    let mut scope = ExecutionScope {
-        session_id: session_id.to_string(),
-        agent_id: session_id.to_string(),
-        parent_session_id: None,
-        agent_kind: AgentKind::Main,
-        model: Some(resolved.model.clone()),
-        trigger: Some("user".to_string()),
-        background_work: BackgroundWorkSummary::default(),
-        host: BTreeMap::new(),
-    };
-    scope.insert_host("provider", resolved.provider.clone());
-    scope.insert_host("permission_mode", permission_mode.as_str().to_string());
+) -> AbiExecutionScope {
+    let mut scope = AbiExecutionScope::root(session_id)
+        .with_model(resolved.model.clone())
+        .with_trigger(trigger.to_string())
+        .with_host_metadata("provider", resolved.provider.clone())
+        .with_host_metadata("permission_mode", permission_mode.as_str().to_string());
+    if !workspace.as_os_str().is_empty() {
+        scope = scope.with_workspace(workspace.to_path_buf());
+    }
+    if let Some(dir) = config_dir
+        && !dir.as_os_str().is_empty()
+    {
+        scope = scope.with_host_metadata("config_dir", dir.to_string_lossy().into_owned());
+    }
     for (key, value) in metadata {
-        scope.insert_host(key, value);
+        scope = scope.with_host_metadata(key, value);
     }
     scope
 }
@@ -225,16 +229,19 @@ pub(crate) fn select_provider(
     services: &SessionServices,
     config: &RuntimeConfig,
     resolved: &ResolvedModel,
-    extension_provider: Option<&Arc<dyn SessionExtensionProvider>>,
+    #[cfg(feature = "extensions")] composite_host: Option<
+        &Arc<loom_ext_host::CompositeExtensionHost>,
+    >,
     hooks: &RuntimeHooks,
 ) -> Result<Arc<dyn ModelProvider>, LoomError> {
-    if let Some(provider) = extension_provider
-        && let Some((_, provider)) = provider
+    #[cfg(feature = "extensions")]
+    if let Some(host) = composite_host
+        && let Some(entry) = host
+            .contributions()
             .providers()
-            .into_iter()
-            .find(|(name, _)| name == &resolved.provider)
+            .find(|provider| provider.name == resolved.provider)
     {
-        return Ok(provider);
+        return Ok(Arc::clone(&entry.provider));
     }
     if let Some(policy) = &hooks.provider_policy {
         policy(resolved)?;
@@ -250,14 +257,15 @@ pub(crate) fn select_provider(
 
 impl RuntimeSession {
     pub(crate) fn refresh_extension_scope(&self) {
-        if let Some(provider) = &self.extension_provider {
-            provider.update_scope(&self.main_scope());
+        #[cfg(feature = "extensions")]
+        if let Some(host) = &self.composite_host {
+            host.set_active_scope(self.main_scope());
         }
     }
 
     fn build_middlewares(
         &self,
-        extension_middlewares: &[Arc<dyn Middleware>],
+        extension_middlewares: &[MiddlewareLayer],
     ) -> Vec<Arc<dyn Middleware>> {
         let mut layers = self.hook_config.middlewares.clone();
         if !self.config.is_middleware_disabled("retry") {
@@ -310,13 +318,7 @@ impl RuntimeSession {
                 Arc::new(middleware),
             ));
         }
-        for (index, middleware) in extension_middlewares.iter().enumerate() {
-            layers.push(MiddlewareLayer::new(
-                MiddlewareSlot::Extension,
-                format!("extension:{index}"),
-                Arc::clone(middleware),
-            ));
-        }
+        layers.extend(extension_middlewares.iter().cloned());
         for (index, middleware) in self.hook_config.extra_middlewares.iter().enumerate() {
             layers.push(MiddlewareLayer::new(
                 MiddlewareSlot::Extension,
@@ -339,26 +341,10 @@ impl RuntimeSession {
                 active_groups.push(group);
             }
         }
-        let extension_provider = self.extension_provider.clone();
-        let extension_tools = extension_provider
-            .as_ref()
-            .map(|provider| provider.tools_with_origins())
-            .unwrap_or_default();
-        let extension_hooks = extension_provider
-            .as_ref()
-            .map(|provider| provider.hooks())
-            .unwrap_or_default();
-        let extension_middlewares = extension_provider
-            .as_ref()
-            .map(|provider| provider.middlewares())
-            .unwrap_or_default();
-        #[allow(unused_mut)]
-        let mut extension_middlewares = extension_middlewares;
-
+        #[cfg_attr(not(feature = "extensions"), allow(unused_mut))]
         let mut merged_hooks = self.hook_config.hooks.clone();
-        for hook in extension_hooks.hooks() {
-            merged_hooks.add(Arc::clone(hook));
-        }
+        #[allow(unused_mut)]
+        let mut extension_middlewares: Vec<MiddlewareLayer> = Vec::new();
 
         let tool_policy = HostToolPolicy {
             inner: self.hook_config.tool_policy.as_ref(),
@@ -371,8 +357,8 @@ impl RuntimeSession {
             .map(McpManager::tools_with_origins)
             .unwrap_or_default();
         #[cfg(not(feature = "mcp"))]
+        #[cfg_attr(not(feature = "extensions"), allow(unused_mut))]
         let mut external_tools: Vec<(Arc<dyn Tool>, ToolOrigin)> = Vec::new();
-        external_tools.extend(extension_tools);
         #[cfg(feature = "extensions")]
         if let Some(composite) = &self.composite_host {
             let contributions = composite.contributions();
@@ -383,7 +369,11 @@ impl RuntimeSession {
                 merged_hooks.add(Arc::clone(hook));
             }
             for middleware in contributions.middlewares() {
-                extension_middlewares.push(Arc::clone(&middleware.middleware));
+                extension_middlewares.push(MiddlewareLayer::new(
+                    MiddlewareSlot::Extension,
+                    middleware.id.clone(),
+                    Arc::clone(&middleware.middleware),
+                ));
             }
         }
         let base_tools = match &self.hook_config.base_tools_provider {
@@ -391,8 +381,10 @@ impl RuntimeSession {
                 resources: &self.resources,
                 config: &self.config,
                 resolved: &self.resolved,
-                extension_provider: self.extension_provider.as_ref(),
-                extension_host: self.extension_host.as_ref(),
+                #[cfg(feature = "extensions")]
+                extension_controller: self.extension_controller.as_ref(),
+                #[cfg(feature = "extensions")]
+                composite_host: self.composite_host.as_ref(),
             }),
             None => self.hook_config.base_tools.clone(),
         };
@@ -525,8 +517,10 @@ impl RuntimeSession {
             middlewares: &middlewares,
             system_prompt: &system_prompt,
             plan_active,
-            extension_provider: self.extension_provider.as_ref(),
-            extension_host: self.extension_host.as_ref(),
+            #[cfg(feature = "extensions")]
+            extension_controller: self.extension_controller.as_ref(),
+            #[cfg(feature = "extensions")]
+            composite_host: self.composite_host.as_ref(),
         };
         for hook in &self.hook_config.rebuild_hooks {
             if let Err(error) = hook.before_commit(&candidate_view) {
@@ -564,8 +558,10 @@ impl RuntimeSession {
             middlewares: &self.middlewares,
             system_prompt: &self.system_prompt,
             plan_active,
-            extension_provider: self.extension_provider.as_ref(),
-            extension_host: self.extension_host.as_ref(),
+            #[cfg(feature = "extensions")]
+            extension_controller: self.extension_controller.as_ref(),
+            #[cfg(feature = "extensions")]
+            composite_host: self.composite_host.as_ref(),
         };
         for hook in &self.hook_config.rebuild_hooks {
             hook.after_commit(&committed_view);

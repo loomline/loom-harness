@@ -9,13 +9,10 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use loom_core::{
     Hook, LoomError, Message, Middleware, ModelCallNext, ModelEvent, ModelProvider, ModelRequest,
-    ModelStream, PromptSection, Tool, ToolAnnotations, ToolContext, ToolOrigin, ToolResult,
+    ModelStream, PromptSection, Tool, ToolAnnotations, ToolContext, ToolResult,
 };
-use loom_ext::{
-    AgentKind, CommandInfo, ExecutionScope, ExtensionHost, ExtensionHostError,
-    ExtensionHostFactory, ExtensionHostInfo, ExtensionHostRequest, ExtensionRuntimeHost,
-    ExtensionSnapshot, HostCapabilities, NestedToolExecutor, ScopedExtensionRuntime,
-    SessionShutdownReason, SessionStartReason,
+use loom_ext::abi::{
+    ABI_API_VERSION, AbiExecutionScope, AbiManifest, HostCapabilities, STANDARD_CAPABILITIES,
 };
 use loom_runtime::{
     EnvKeys, ProviderModelConfig, ProviderSettings, ResolvedModel, RuntimeConfig, RuntimeHooks,
@@ -27,17 +24,8 @@ use tempfile::TempDir;
 
 pub const STATE_DIR_NAME: &str = ".secondary-state";
 
-pub fn execution_scope(session: &str, agent: &str) -> ExecutionScope {
-    ExecutionScope {
-        session_id: session.to_string(),
-        agent_id: agent.to_string(),
-        parent_session_id: None,
-        agent_kind: AgentKind::Main,
-        model: Some("host-model".to_string()),
-        trigger: Some("user".to_string()),
-        background_work: Default::default(),
-        host: Default::default(),
-    }
+pub fn execution_scope(session: &str) -> AbiExecutionScope {
+    AbiExecutionScope::root(session)
 }
 
 /// Writes a static package manifest, entry, and skill under `dir`.
@@ -219,119 +207,68 @@ impl Middleware for CountingMiddleware {
     }
 }
 
-pub fn extension_manifest(name: &str) -> loom_ext::ExtensionManifest {
-    loom_ext::ExtensionManifest {
+pub fn abi_manifest(name: &str, runtime: &str) -> AbiManifest {
+    AbiManifest {
+        id: name.to_string(),
         name: name.to_string(),
         version: "1.0.0".to_string(),
-        api_version: None,
-        entry: loom_ext::DEFAULT_ENTRY.to_string(),
-        runtime: None,
-        requires: loom_ext::STANDARD_CAPABILITIES
+        api_version: ABI_API_VERSION,
+        runtime: Some(runtime.to_string()),
+        requires: STANDARD_CAPABILITIES
             .iter()
             .map(|token| (*token).to_string())
             .collect(),
-        sha256: None,
-        description: None,
-        skills: Vec::new(),
-        prompts: Vec::new(),
-        themes: Vec::new(),
-        subagents: Vec::new(),
-        resource_filters: Vec::new(),
-        metadata: Default::default(),
-        host_compat: None,
-        config_schema: None,
-        depends_on: Vec::new(),
-        order: None,
+        ..AbiManifest::default()
     }
 }
 
-/// Builds a snapshot with one extension registered through a harness-only
-/// `ExtensionHost`, without request sinks attached.
-pub fn snapshot_with_extension<F>(id: &str, name: &str, setup: F) -> Arc<ExtensionSnapshot>
-where
-    F: FnOnce(&mut loom_ext::ExtensionApi<'_>),
-{
-    let host = ExtensionHost::new(HostCapabilities::standard());
-    let mut builder = host.begin_generation();
-    {
-        let mut api = builder
-            .begin_extension(id, extension_manifest(name))
-            .unwrap();
-        setup(&mut api);
-    }
-    builder.publish().unwrap()
+#[derive(Clone, Debug, PartialEq)]
+pub struct CapturedSourceContext {
+    pub workspace_root: PathBuf,
+    pub state_dir: PathBuf,
+    pub state_dir_name: String,
+    pub config_dir: Option<PathBuf>,
+    pub extension_configs: BTreeMap<String, Value>,
+    pub package_dirs: Vec<PathBuf>,
+    pub workspace_trusted: bool,
+    pub host_capabilities: HostCapabilities,
 }
 
-/// Builds an `ExtensionHost` wired to the sinks supplied by the runtime in an
-/// `ExtensionHostRequest`, matching how a real host would load extensions.
-pub fn extension_host_with_request_sinks(request: &ExtensionHostRequest) -> ExtensionHost {
-    let mut host = ExtensionHost::new(request.host_capabilities.clone());
-    if let Some(sink) = &request.entry_sink {
-        host = host.with_entry_sink(sink.clone());
-    }
-    if let Some(broker) = &request.ui_broker {
-        host = host.with_ui_broker(broker.clone());
-    }
-    if let Some(sink) = &request.ui_descriptor_sink {
-        host = host.with_ui_descriptor_sink(sink.clone());
-    }
-    if let Some(sink) = &request.input_sink {
-        host = host.with_input_sink(sink.clone());
-    }
-    if let Some(sink) = &request.model_job_sink {
-        host = host.with_model_job_sink(sink.clone());
-    }
-    if let Some(sink) = &request.session_control_sink {
-        host = host.with_session_control_sink(sink.clone());
-    }
-    if let Some(sink) = &request.bus_sink {
-        host = host.with_bus_sink(sink.clone());
-    }
-    if let Some(sink) = &request.cache_sink {
-        host = host.with_cache_sink(sink.clone());
-    }
-    if let Some(executor) = &request.nested_tool_executor {
-        host = host.with_nested_tool_executor(executor.clone());
-    }
-    host.with_extension_configs(request.extension_configs.clone())
-}
-
-struct SnapshotScoped {
-    snapshot: Arc<ExtensionSnapshot>,
-}
-
-impl ScopedExtensionRuntime for SnapshotScoped {
-    fn tools(&self) -> Vec<Arc<dyn Tool>> {
-        self.snapshot.tools()
-    }
-
-    fn tools_with_origins(&self) -> Vec<(Arc<dyn Tool>, ToolOrigin)> {
-        self.snapshot.tools_with_origins()
-    }
-
-    fn hooks(&self) -> Vec<Arc<dyn Hook>> {
-        self.snapshot.hooks()
-    }
-
-    fn middlewares(&self) -> Vec<Arc<dyn Middleware>> {
-        self.snapshot.middlewares()
+impl CapturedSourceContext {
+    pub fn from_context(ctx: &loom_runtime::ExtensionSourceContext) -> Self {
+        Self {
+            workspace_root: ctx.layout.workspace_root().to_path_buf(),
+            state_dir: ctx.layout.state_dir(),
+            state_dir_name: ctx.layout.state_dir_name().to_string(),
+            config_dir: ctx.layout.config_dir().map(PathBuf::from),
+            extension_configs: ctx.extension_configs.clone(),
+            package_dirs: ctx.package_dirs.clone(),
+            workspace_trusted: ctx.workspace_trusted,
+            host_capabilities: ctx.host_capabilities.clone(),
+        }
     }
 }
 
-/// Harness-only `ExtensionRuntimeHost` serving one published snapshot.
-pub struct SnapshotHost {
-    snapshot: Arc<ExtensionSnapshot>,
-    capabilities: HostCapabilities,
+pub struct RecordingSource {
+    specs: Vec<loom_ext::abi::ExtensionLoadSpec>,
+    contexts: Mutex<Vec<CapturedSourceContext>>,
     calls: AtomicUsize,
 }
 
-impl SnapshotHost {
-    pub fn new(snapshot: Arc<ExtensionSnapshot>, capabilities: HostCapabilities) -> Self {
+impl RecordingSource {
+    pub fn new(specs: Vec<loom_ext::abi::ExtensionLoadSpec>) -> Self {
         Self {
-            snapshot,
-            capabilities,
+            specs,
+            contexts: Mutex::new(Vec::new()),
             calls: AtomicUsize::new(0),
         }
+    }
+
+    pub fn contexts(&self) -> Vec<CapturedSourceContext> {
+        self.contexts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     pub fn calls(&self) -> usize {
@@ -340,219 +277,17 @@ impl SnapshotHost {
 }
 
 #[async_trait]
-impl ExtensionRuntimeHost for SnapshotHost {
-    fn snapshot(&self) -> Arc<ExtensionSnapshot> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        self.snapshot.clone()
-    }
-
-    fn extensions(&self) -> Vec<ExtensionHostInfo> {
-        self.snapshot
-            .extensions()
-            .into_iter()
-            .map(|info| ExtensionHostInfo {
-                id: info.id.as_str().to_string(),
-                name: info.name,
-                version: info.version,
-                source: "harness-fixture".to_string(),
-                api_version: Some("1".to_string()),
-                capabilities: Vec::new(),
-                errors: Vec::new(),
-            })
-            .collect()
-    }
-
-    fn load_errors(&self) -> Vec<ExtensionHostError> {
-        self.snapshot
-            .errors()
-            .into_iter()
-            .map(|error| ExtensionHostError {
-                source: error
-                    .extension_id
-                    .as_ref()
-                    .map(|id| id.as_str().to_string())
-                    .unwrap_or_else(|| "harness-fixture".to_string()),
-                message: error.message,
-            })
-            .collect()
-    }
-
-    fn take_runtime_errors(&self) -> Vec<ExtensionHostError> {
-        Vec::new()
-    }
-
-    fn host_capabilities(&self) -> HostCapabilities {
-        self.capabilities.clone()
-    }
-
-    fn set_session_scope(&self, _session_id: String, _scope: ExecutionScope) {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-    }
-
-    fn clear_ephemeral(&self) {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-    }
-
-    fn session_start(&self, _reason: SessionStartReason) -> Result<(), LoomError> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-
-    fn session_shutdown(&self, _reason: SessionShutdownReason) -> Result<(), LoomError> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-
-    fn reload_if_changed(&self) -> bool {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        false
-    }
-
-    fn reload(&self) -> Arc<ExtensionSnapshot> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        self.snapshot.clone()
-    }
-
-    fn reload_with_package_dirs(
+impl loom_runtime::RuntimeExtensionSource for RecordingSource {
+    async fn discover(
         &self,
-        _package_dirs: Vec<PathBuf>,
-        _host_capabilities: Option<HostCapabilities>,
-    ) -> Arc<ExtensionSnapshot> {
+        ctx: &loom_runtime::ExtensionSourceContext,
+    ) -> Result<loom_runtime::ExtensionSourceOutput, LoomError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        self.snapshot.clone()
-    }
-
-    fn scoped(&self, _scope: ExecutionScope) -> Arc<dyn ScopedExtensionRuntime> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        Arc::new(SnapshotScoped {
-            snapshot: self.snapshot.clone(),
-        })
-    }
-
-    fn scoped_with_nested_executor(
-        &self,
-        scope: ExecutionScope,
-        _executor: Arc<dyn NestedToolExecutor>,
-    ) -> Arc<dyn ScopedExtensionRuntime> {
-        self.scoped(scope)
-    }
-
-    fn providers(&self) -> Vec<(String, Arc<dyn ModelProvider>)> {
-        self.snapshot.providers()
-    }
-
-    fn commands(&self) -> Vec<CommandInfo> {
-        self.snapshot.command_infos()
-    }
-
-    async fn run_command_scoped(
-        &self,
-        name: &str,
-        args: &str,
-        scope: ExecutionScope,
-    ) -> Result<Option<String>, LoomError> {
-        self.snapshot.run_command_scoped(name, args, &scope).await
-    }
-
-    fn resource_discovery_hooks(&self) -> Vec<Arc<dyn loom_resources::ResourceDiscoveryHook>> {
-        Vec::new()
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct CapturedHostRequest {
-    pub workspace_root: PathBuf,
-    pub state_dir: PathBuf,
-    pub state_dir_name: String,
-    pub config_dir: Option<PathBuf>,
-    pub session_id: String,
-    pub extension_configs: BTreeMap<String, Value>,
-    pub package_dirs: Vec<PathBuf>,
-    pub workspace_trusted: bool,
-    pub host_capabilities: HostCapabilities,
-    pub has_entry_sink: bool,
-    pub has_ui_descriptor_sink: bool,
-    pub has_input_sink: bool,
-    pub has_model_job_sink: bool,
-    pub has_nested_tool_executor: bool,
-    pub has_session_control_sink: bool,
-    pub has_bus_sink: bool,
-    pub has_cache_sink: bool,
-}
-
-impl CapturedHostRequest {
-    fn from_request(request: &ExtensionHostRequest) -> Self {
-        Self {
-            workspace_root: request.layout.workspace_root().to_path_buf(),
-            state_dir: request.layout.state_dir(),
-            state_dir_name: request.layout.state_dir_name().to_string(),
-            config_dir: request.layout.config_dir().map(PathBuf::from),
-            session_id: request.session_id.clone(),
-            extension_configs: request.extension_configs.clone(),
-            package_dirs: request.package_dirs.clone(),
-            workspace_trusted: request.workspace_trusted,
-            host_capabilities: request.host_capabilities.clone(),
-            has_entry_sink: request.entry_sink.is_some(),
-            has_ui_descriptor_sink: request.ui_descriptor_sink.is_some(),
-            has_input_sink: request.input_sink.is_some(),
-            has_model_job_sink: request.model_job_sink.is_some(),
-            has_nested_tool_executor: request.nested_tool_executor.is_some(),
-            has_session_control_sink: request.session_control_sink.is_some(),
-            has_bus_sink: request.bus_sink.is_some(),
-            has_cache_sink: request.cache_sink.is_some(),
-        }
-    }
-}
-
-type SnapshotBuilder = dyn Fn(&ExtensionHostRequest) -> Arc<ExtensionSnapshot> + Send + Sync;
-
-/// Factory that builds the request-dependent snapshot through `build` and
-/// wraps it in a [`SnapshotHost`], recording every creation request.
-pub struct SnapshotFactory {
-    build: Box<SnapshotBuilder>,
-    requests: Mutex<Vec<CapturedHostRequest>>,
-    created: AtomicUsize,
-}
-
-impl SnapshotFactory {
-    pub fn new<F>(build: F) -> Self
-    where
-        F: Fn(&ExtensionHostRequest) -> Arc<ExtensionSnapshot> + Send + Sync + 'static,
-    {
-        Self {
-            build: Box::new(build),
-            requests: Mutex::new(Vec::new()),
-            created: AtomicUsize::new(0),
-        }
-    }
-
-    pub fn requests(&self) -> Vec<CapturedHostRequest> {
-        self.requests
+        self.contexts
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .clone()
-    }
-
-    pub fn created(&self) -> usize {
-        self.created.load(Ordering::SeqCst)
-    }
-}
-
-impl ExtensionHostFactory for SnapshotFactory {
-    fn create(
-        &self,
-        request: ExtensionHostRequest,
-    ) -> Result<Arc<dyn ExtensionRuntimeHost>, LoomError> {
-        self.created.fetch_add(1, Ordering::SeqCst);
-        self.requests
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push(CapturedHostRequest::from_request(&request));
-        let snapshot = (self.build)(&request);
-        Ok(Arc::new(SnapshotHost::new(
-            snapshot,
-            request.host_capabilities.clone(),
-        )))
+            .push(CapturedSourceContext::from_context(ctx));
+        Ok(loom_runtime::ExtensionSourceOutput::new(self.specs.clone()))
     }
 }
 

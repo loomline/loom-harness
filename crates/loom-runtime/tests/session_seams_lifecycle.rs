@@ -9,14 +9,15 @@ use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, ContentBlock, Message, ModelEvent,
     Role,
 };
-use loom_ext::{
-    Generation, InputDelivery, InputOutcome, ModelCompleteRequest, RuntimeInputRequest,
+use loom_ext::abi::{
+    InputDelivery, InputOutcome, InputRequest, SERVICE_INPUT_ADMISSION, SERVICE_JOBS,
 };
 use loom_runtime::RuntimeHooks;
 use loom_session::SessionStore;
 use loom_testing::ScriptedProvider;
+use serde_json::json;
 
-use extension_support::{HangingProvider, RecordingFactory, snapshot_with_extension};
+use extension_support::{HangingProvider, TestExt, invoke_service, spec_for_ext};
 use seam_support::{RecordingBackground, RecordingShutdownHook, RecordingValidator, text_of};
 use session_support::{TestEnv, bypass_config};
 
@@ -115,7 +116,7 @@ async fn background_input_hook_tracks_turns_steering_wake_inputs_and_shutdown() 
         background.events(),
         vec!["before_wake_turn:background wake"]
     );
-    assert_eq!(session.extension_runtime().last_trigger(), "background");
+    assert_eq!(session.last_trigger(), "background");
 
     session.shutdown();
     session.shutdown();
@@ -133,15 +134,11 @@ async fn background_input_hook_tracks_turns_steering_wake_inputs_and_shutdown() 
 #[tokio::test]
 async fn background_summary_and_wake_inputs_merge_extension_and_host_work() {
     let env = TestEnv::new();
-    let factory = Arc::new(RecordingFactory::new(snapshot_with_extension(
-        "fake-ext",
-        1,
-        |_| {},
-    )));
+    let ext = Arc::new(TestExt::new("fake-ext"));
     let options = env
         .options()
         .with_config_dir(env.config_dir.clone())
-        .with_extension_host_factory(factory);
+        .with_extension_host_spec(spec_for_ext(ext));
     let provider = Arc::new(HangingProvider::new());
     let background = Arc::new(RecordingBackground::new());
     background.set_active(2);
@@ -159,34 +156,56 @@ async fn background_summary_and_wake_inputs_merge_extension_and_host_work() {
         hooks,
     )
     .unwrap();
-    let runtime = session.extension_runtime();
-    let generation = Generation::new(1);
-    runtime
-        .submit_model_complete(
-            "fake-ext",
-            generation,
-            ModelCompleteRequest {
-                purpose: "summary-test".to_string(),
-                system: None,
-                messages: vec![Message::user("job input")],
-                max_tokens: None,
-                idempotency_key: Some("job-1".to_string()),
-            },
-        )
-        .unwrap();
-    assert_eq!(runtime.active_job_count(), 1);
-    let queued = runtime.admit_request(
+    let controller = session
+        .extension_controller()
+        .expect("extension controller")
+        .clone();
+    let scope = session.main_scope();
+    let session_id = session.session_id().to_string();
+
+    invoke_service(
+        &controller.host,
         "fake-ext",
-        generation,
-        RuntimeInputRequest::new(
-            "user",
-            InputDelivery::Queue,
-            "ext-q",
-            AgentInput::text("ext-first"),
-        ),
+        1,
+        scope.clone(),
+        SERVICE_JOBS,
+        "submit_model_job",
+        json!({
+            "request": {
+                "purpose": "summary-test",
+                "messages": [Message::user("job input")],
+                "idempotency_key": "job-1"
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(controller.jobs.active_job_count(&session_id), 1);
+
+    let req = InputRequest::new(
+        "user",
+        InputDelivery::Queue,
+        "ext-q",
+        AgentInput::text("ext-first"),
     );
-    assert_eq!(queued.outcome, InputOutcome::Queued);
-    assert!(queued.wake);
+    let out = invoke_service(
+        &controller.host,
+        "fake-ext",
+        1,
+        scope,
+        SERVICE_INPUT_ADMISSION,
+        "request_input",
+        serde_json::to_value(&req).unwrap(),
+    )
+    .await
+    .unwrap();
+    let outcome: InputOutcome = serde_json::from_value(out).unwrap();
+    assert_eq!(
+        outcome,
+        InputOutcome::Admitted {
+            delivery: InputDelivery::Queue
+        }
+    );
 
     let summary = session.background_work_summary();
     assert_eq!(summary.active, 3);
@@ -203,8 +222,8 @@ async fn background_summary_and_wake_inputs_merge_extension_and_host_work() {
     assert_eq!(summary.queued, 0);
     assert_eq!(summary.active, 3);
 
-    runtime.cancel_all_jobs();
-    assert_eq!(runtime.active_job_count(), 0);
+    controller.jobs.cancel_session(&session_id).await;
+    assert_eq!(controller.jobs.active_job_count(&session_id), 0);
 }
 
 #[test]

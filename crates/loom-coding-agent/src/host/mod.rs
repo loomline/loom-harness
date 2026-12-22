@@ -364,7 +364,7 @@ fn prepare_coding_host(
         }
     }
     crate::config::validate_subagent_config(&config, &catalog, &resolved.provider)?;
-    let factory = services.extension_host_factory_for(&config);
+    let extension_host_spec = services.extension_host_spec_for(&config);
     let bundled_goal = services.use_bundled_goal_for(&config);
     let base_resources = services.load_base_resources(config.trust_project);
     let (permission_rules, user_config_path, default_input_slot) =
@@ -411,7 +411,7 @@ fn prepare_coding_host(
             ))
         };
         let (package_subagents, package_diagnostics): (Vec<SubagentDefinition>, Vec<String>) =
-            if factory.is_some() && config.extensions_host_enabled() {
+            if extension_host_spec.is_some() && config.extensions_host_enabled() {
                 let layout =
                     crate::config::workspace_layout_with_config_dir(&workspace, &config_dir);
                 let layer = crate::packages::discover_package_layer_with_base_and_bundled(
@@ -473,6 +473,7 @@ fn prepare_coding_host(
         };
         let media_capabilities = resolved.info.effective_capabilities().clone();
         let pending_approval_rules = Arc::new(Mutex::new(Vec::new()));
+        let plan_for_ext = plan.clone();
         let state = CodingHostState::new(CodingHostStateInit {
             workspace: workspace.clone(),
             config: config.clone(),
@@ -527,7 +528,18 @@ fn prepare_coding_host(
         let extension_host = if extensions_disabled {
             None
         } else {
-            factory.clone()
+            extension_host_spec.clone().map(|spec| {
+                spec.with_service(Arc::new(
+                    crate::builtins::CodingPlanService::from_plan_mode(plan_for_ext.clone()),
+                ))
+                .with_predicate(Arc::new(
+                    crate::builtins::CodingPlanInputPredicate::from_plan_mode(plan_for_ext),
+                ))
+                .with_capabilities([
+                    crate::builtins::CODING_PLAN_READ_CAP,
+                    crate::builtins::CODING_PLAN_WRITE_CAP,
+                ])
+            })
         };
         let runtime_options = RuntimeSessionOptions {
             session_store: Some(pinned_store.clone()),
@@ -546,7 +558,6 @@ fn prepare_coding_host(
             resource_loader: options.session.resource_loader.clone(),
             event_sink: options.session.event_sink.clone(),
             extension_host,
-            composite_host: None,
             extensions_disabled,
             extension_features,
             custom_permission_modes: Vec::new(),

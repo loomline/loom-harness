@@ -58,8 +58,15 @@ fn attach_core_ctx(
     ctx.set(
         "request_input",
         lua.create_function(move |lua, arg: Value| {
-            let params =
+            let mut params =
                 lua_to_json(arg).map_err(|e| reg_err(format!("ctx.request_input: {e}")))?;
+            let idempotency_key = params
+                .get("idempotency_key")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            normalize_input_request_params(&mut params);
             let out = invoke_router(
                 &st,
                 "ctx.request_input",
@@ -68,6 +75,18 @@ fn attach_core_ctx(
                 params,
                 None,
             )?;
+            if out.is_object() && out.get("status").is_some() {
+                if let Some(req_id) = out
+                    .get("request_id")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    return json_to_lua(lua, &JsonValue::String(req_id.to_string()));
+                }
+                if let Some(key) = idempotency_key {
+                    return json_to_lua(lua, &JsonValue::String(key));
+                }
+            }
             json_to_lua(lua, &out)
         })?,
     )?;
@@ -90,20 +109,40 @@ fn attach_core_ctx(
                         value => value,
                     },
                 };
-                let opts = match options {
-                    None | Some(Value::Nil) => json!({}),
-                    Some(other) => {
-                        lua_to_json(other).map_err(|e| reg_err(format!("ctx.execute_tool: {e}")))?
-                    }
-                };
+        let active = st.borrow().active_call("ctx.execute_tool")?;
+        let call_id = active.call_id.clone();
+        let next_depth = active.nested_depth.saturating_add(1);
+        let opts = match options {
+            None | Some(Value::Nil) => json!({}),
+            Some(other) => {
+                lua_to_json(other).map_err(|e| reg_err(format!("ctx.execute_tool: {e}")))?
+            }
+        };
+        let mut opts_map = match opts {
+            JsonValue::Object(map) => map,
+            _ => serde_json::Map::new(),
+        };
+        if let Some(parent_id) = call_id {
+            opts_map
+                .entry("parent_call_id".to_string())
+                .or_insert_with(|| JsonValue::String(parent_id));
+        }
+        opts_map
+            .entry("depth".to_string())
+            .or_insert_with(|| json!(next_depth));
                 let out = invoke_router_with_deadline(
                     &st,
                     "ctx.execute_tool",
                     SERVICE_NESTED_TOOL,
                     "execute",
-                    json!({ "name": tool_name, "arguments": arguments, "options": opts }),
+                    json!({ "name": tool_name, "arguments": arguments, "options": JsonValue::Object(opts_map) }),
+                    true,
                 )?;
-                json_to_lua(lua, &out)
+                if let Ok(result) = serde_json::from_value::<loom_core::ToolResult>(out.clone()) {
+                    crate::tool::tool_result_to_lua(lua, &result)
+                } else {
+                    json_to_lua(lua, &out)
+                }
             },
         )?,
     )?;
@@ -152,8 +191,11 @@ fn attach_session_log_ctx(
     ctx.set(
         "append_content",
         lua.create_function(move |_, arg: Value| -> LuaResult<String> {
-            let payload =
+            let mut payload =
                 lua_to_json(arg).map_err(|e| reg_err(format!("ctx.append_content: {e}")))?;
+            if let Some(map) = payload.as_object_mut() {
+                crate::isolated::bridge::normalize_empty_array_field(map, "content");
+            }
             let out = invoke_router(
                 &st,
                 "ctx.append_content",
@@ -363,7 +405,7 @@ fn attach_session_log_ctx(
                 ),
                 _ => {
                     return Err(reg_err(
-                        "ctx.set_session_metadata: expected table or (namespace, key, value)",
+                        "ctx.set_session_metadata: expected a table argument or namespace, key, value",
                     ));
                 }
             };
@@ -401,7 +443,7 @@ fn attach_session_log_ctx(
                 ),
                 _ => {
                     return Err(reg_err(
-                        "ctx.remove_session_metadata: expected table or (namespace, key)",
+                        "ctx.remove_session_metadata: expected a table argument or namespace, key",
                     ));
                 }
             };
@@ -469,6 +511,7 @@ fn attach_session_control_ctx(
                 SERVICE_SESSION_CONTROL,
                 "wait_for_idle",
                 params,
+                false,
             )?;
             json_to_lua(lua, &out)
         })?,
@@ -766,6 +809,34 @@ fn optional_table_json(what: &str, value: Option<Value>) -> LuaResult<JsonValue>
     match value {
         None | Some(Value::Nil) => Ok(json!({})),
         Some(other) => lua_to_json(other).map_err(|e| reg_err(format!("{what}: {e}"))),
+    }
+}
+
+pub(crate) fn normalize_input_request_params(params: &mut JsonValue) {
+    let Some(map) = params.as_object_mut() else {
+        return;
+    };
+    let Some(input) = map.get_mut("input") else {
+        return;
+    };
+    match input {
+        JsonValue::String(text) => {
+            *input = json!({
+                "content": [{ "type": "text", "text": text.clone() }]
+            });
+        }
+        JsonValue::Array(blocks) => {
+            *input = json!({ "content": blocks.clone() });
+        }
+        JsonValue::Object(obj) if !obj.contains_key("content") => {
+            if obj.is_empty() {
+                *input = json!({ "content": [] });
+            } else {
+                let block = JsonValue::Object(obj.clone());
+                *input = json!({ "content": [block] });
+            }
+        }
+        _ => {}
     }
 }
 

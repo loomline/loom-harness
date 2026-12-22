@@ -513,7 +513,7 @@ fn invalid_installed_packages_do_not_contribute_resources_or_capabilities() {
     write_file(
         &bad_sha.join("manifest.toml"),
         &format!(
-            "name = \"bad-sha\"\nversion = \"1.0.0\"\nsha256 = \"{}\"\nskills = [\"s.md\"]\n",
+            "name = \"bad-sha\"\nversion = \"1.0.0\"\nentry = \"main.lua\"\nsha256 = \"{}\"\nskills = [\"s.md\"]\n",
             "0".repeat(64)
         ),
     );

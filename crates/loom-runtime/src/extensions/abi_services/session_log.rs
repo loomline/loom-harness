@@ -121,21 +121,16 @@ impl RuntimeSessionLogService {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
                 ServiceError::InvalidParams(
-                    "session_log.append_content requires non-empty `custom_type`".to_string(),
+                    "session_log.append_content: `custom_type` is required and must be a non-empty string"
+                        .to_string(),
                 )
             })?;
         let visibility = parse_content_visibility(body.get("visibility"))?;
         let content = parse_content_blocks(body)?;
 
+        let kind = validate_provenance_and_extract_kind(body.get("provenance"), custom_type)?;
         // Always enforce authoritative extension provenance even if a caller
         // attempted to spoof source or trust fields.
-        let kind = body
-            .get("provenance")
-            .and_then(|p| p.get("kind"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("extension_content")
-            .to_string();
         let provenance = MessageProvenance {
             source: format!("extension:{}", call.extension_id),
             trust: ContextTrust::Untrusted,
@@ -314,8 +309,17 @@ impl RuntimeSessionLogService {
                 Ok(json!({ "metadata": loom_session::session_metadata(&session, ns) }))
             }
             "set_session_metadata" => {
-                let ns = required_str(&call.params, "namespace", "set_session_metadata")?;
-                let key = required_str(&call.params, "key", "set_session_metadata")?;
+                let ns = call
+                    .params
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let key = call.params.get("key").and_then(Value::as_str).unwrap_or("");
+                if ns.trim().is_empty() || key.trim().is_empty() {
+                    return Err(ServiceError::InvalidParams(
+                        "metadata namespace and key must not be empty".to_string(),
+                    ));
+                }
                 let value = call.params.get("value").cloned().unwrap_or(Value::Null);
                 let entry = loom_session::set_session_metadata(
                     self.store.as_ref(),
@@ -328,8 +332,17 @@ impl RuntimeSessionLogService {
                 Ok(json!({ "entry_id": entry.id }))
             }
             "remove_session_metadata" => {
-                let ns = required_str(&call.params, "namespace", "remove_session_metadata")?;
-                let key = required_str(&call.params, "key", "remove_session_metadata")?;
+                let ns = call
+                    .params
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let key = call.params.get("key").and_then(Value::as_str).unwrap_or("");
+                if ns.trim().is_empty() || key.trim().is_empty() {
+                    return Err(ServiceError::InvalidParams(
+                        "metadata namespace and key must not be empty".to_string(),
+                    ));
+                }
                 let entry =
                     loom_session::remove_session_metadata(self.store.as_ref(), session_id, ns, key)
                         .map_err(map_loom_error)?;
@@ -399,16 +412,81 @@ fn parse_content_visibility(
     }
 }
 
+fn validate_provenance_and_extract_kind(
+    value: Option<&Value>,
+    default_kind: &str,
+) -> Result<String, ServiceError> {
+    let Some(raw) = value.filter(|v| !v.is_null()) else {
+        return Ok(default_kind.to_string());
+    };
+    let Some(map) = raw.as_object() else {
+        return Err(ServiceError::InvalidParams(
+            "invalid `provenance`: expected object".to_string(),
+        ));
+    };
+    if let Some(source) = map.get("source").filter(|v| !v.is_null()) {
+        let Some(text) = source.as_str() else {
+            return Err(ServiceError::InvalidParams(
+                "invalid `provenance.source`: expected string".to_string(),
+            ));
+        };
+        if text.trim().is_empty() {
+            return Err(ServiceError::InvalidParams(
+                "`provenance.source` must not be blank".to_string(),
+            ));
+        }
+    }
+    if let Some(trust) = map.get("trust").filter(|v| !v.is_null()) {
+        let Some(text) = trust.as_str() else {
+            return Err(ServiceError::InvalidParams(
+                "invalid `provenance.trust`: expected string".to_string(),
+            ));
+        };
+        if !matches!(text, "trusted" | "untrusted") {
+            return Err(ServiceError::InvalidParams(format!(
+                "invalid `provenance.trust` value `{text}`: expected trusted or untrusted"
+            )));
+        }
+    }
+    let kind = match map.get("kind").filter(|v| !v.is_null()) {
+        None => default_kind.to_string(),
+        Some(Value::String(text)) if !text.trim().is_empty() => text.clone(),
+        Some(_) => {
+            return Err(ServiceError::InvalidParams(
+                "invalid `provenance.kind`: expected non-empty string".to_string(),
+            ));
+        }
+    };
+    Ok(kind)
+}
+
 fn parse_content_blocks(body: &Value) -> Result<Vec<ContentBlock>, ServiceError> {
     if let Some(content) = body.get("content") {
         if let Some(text) = content.as_str() {
+            if text.is_empty() {
+                return Err(ServiceError::InvalidParams(
+                    "`content` must not be empty".to_string(),
+                ));
+            }
             return Ok(vec![ContentBlock::text(text)]);
         }
-        return serde_json::from_value::<Vec<ContentBlock>>(content.clone()).map_err(|err| {
-            ServiceError::InvalidParams(format!("invalid `content` blocks: {err}"))
-        });
+        let blocks =
+            serde_json::from_value::<Vec<ContentBlock>>(content.clone()).map_err(|err| {
+                ServiceError::InvalidParams(format!("invalid `content` blocks: {err}"))
+            })?;
+        if blocks.is_empty() {
+            return Err(ServiceError::InvalidParams(
+                "`content` must not be empty".to_string(),
+            ));
+        }
+        return Ok(blocks);
     }
     if let Some(text) = body.get("text").and_then(Value::as_str) {
+        if text.is_empty() {
+            return Err(ServiceError::InvalidParams(
+                "`content` must not be empty".to_string(),
+            ));
+        }
         return Ok(vec![ContentBlock::text(text)]);
     }
     Err(ServiceError::InvalidParams(

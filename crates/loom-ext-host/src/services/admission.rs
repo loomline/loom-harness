@@ -27,6 +27,17 @@ pub trait InputAdmitter: Send + Sync {
         extension_id: &str,
         request: &InputRequest,
     ) -> Result<InputOutcome, ServiceError>;
+
+    /// Returns the host-allocated request id for the most recent admission of
+    /// `(session_id, extension_id, idempotency_key)`, if the admitter assigns one.
+    fn request_id_for(
+        &self,
+        _scope: &AbiExecutionScope,
+        _extension_id: &str,
+        _idempotency_key: &str,
+    ) -> Option<String> {
+        None
+    }
 }
 
 /// Runtime activity flags used to compute true session idleness.
@@ -317,10 +328,24 @@ impl ServiceHandler for DefaultInputAdmissionService {
                 let request: InputRequest = serde_json::from_value(raw_request).map_err(|err| {
                     ServiceError::InvalidParams(format!("invalid input request payload: {err}"))
                 })?;
+                let idempotency_key = request.idempotency_key.clone();
                 let outcome = self
                     .request_input(&call.scope, &call.extension_id, request)
                     .await?;
-                serde_json::to_value(outcome).map_err(|err| ServiceError::Internal(err.to_string()))
+                let mut value = serde_json::to_value(outcome)
+                    .map_err(|err| ServiceError::Internal(err.to_string()))?;
+                if let Some(admitter) = self
+                    .admitter
+                    .read()
+                    .expect("admitter lock poisoned")
+                    .as_ref()
+                    && let Some(req_id) =
+                        admitter.request_id_for(&call.scope, &call.extension_id, &idempotency_key)
+                    && let Some(obj) = value.as_object_mut()
+                {
+                    obj.insert("request_id".to_string(), Value::String(req_id));
+                }
+                Ok(value)
             }
             "receipt" => {
                 let key = call

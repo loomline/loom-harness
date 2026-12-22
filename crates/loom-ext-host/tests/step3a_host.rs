@@ -407,7 +407,7 @@ async fn composite_host_exposes_infos_errors_scopes_mutations_and_services() {
         )
         .await
         .unwrap_err();
-    assert_eq!(err.kind, ErrorKind::Permission);
+    assert_eq!(err.kind, ErrorKind::InvalidRequest);
     assert!(err.message.contains("veto-ext"));
     assert!(err.message.contains("unsaved"));
 

@@ -46,9 +46,7 @@ pub use loom_artifacts::BlobStore;
 pub use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, LoomError, ModelProvider,
 };
-pub use loom_ext::{
-    ExtensionHostFactory, ExtensionHostRequest, ExtensionRuntimeHost, ExtensionUiBroker,
-};
+pub use loom_ext::abi::*;
 #[cfg(feature = "extensions")]
 pub use loom_ext_host::CompositeExtensionHost;
 #[cfg(feature = "mcp")]
@@ -68,6 +66,8 @@ pub use loom_runtime::{
     SessionEventSink as EventSink, SessionOptions, SessionPaths, SessionPlanState, SessionServices,
     SimplePlanState, SystemClock, build_catalog_with_base, options_api_key_store,
 };
+#[cfg(feature = "extensions")]
+pub use loom_runtime::{ExtensionHostSpec, RuntimeExtensionController};
 #[cfg(feature = "mcp")]
 pub use loom_runtime::{McpConfig, McpSettings};
 #[cfg(feature = "app-server")]

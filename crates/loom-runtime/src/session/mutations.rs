@@ -12,7 +12,8 @@ use loom_core::Tool;
 #[cfg(feature = "mcp")]
 use loom_core::ToolOrigin;
 use loom_core::{ErrorKind, LoomError, Toolkit};
-use loom_ext::SessionStartReason;
+#[cfg(feature = "extensions")]
+use loom_ext::abi::{LifecycleEvent, SessionMutation, SessionStartReason};
 use loom_policy::PermissionRule;
 
 #[cfg(feature = "mcp")]
@@ -198,18 +199,22 @@ impl RuntimeSession {
     pub fn reset_to_new_session(&mut self) -> Result<String, LoomError> {
         let new_session = self.store.create()?;
         let new_id = new_session.id;
-        if let Some(snapshot) = self
-            .active_extension_runtime()
-            .and_then(|runtime| runtime.snapshot())
-            && let Err(error) = futures::executor::block_on(loom_ext::check_session_mutation(
-                snapshot.as_ref(),
-                &loom_ext::SessionMutation::Switch {
-                    target_entry_id: new_id.clone(),
-                },
-            ))
-        {
-            let _ = self.store.delete(&new_id);
-            return Err(error);
+        #[cfg(feature = "extensions")]
+        if let Some(host) = self.composite_host.clone() {
+            let scope = self.main_scope();
+            let target = new_id.clone();
+            if let Err(error) = crate::extensions::spec::block_on_runtime(async move {
+                host.check_session_mutation(
+                    &SessionMutation::Switch {
+                        target_entry_id: target,
+                    },
+                    &scope,
+                )
+                .await
+            }) {
+                let _ = self.store.delete(&new_id);
+                return Err(error);
+            }
         }
         let old_id = self.session_id.clone();
         let old_groups = self.activated_groups.clone();
@@ -244,22 +249,33 @@ impl RuntimeSession {
             return Err(error);
         }
         self.pending_steering = Arc::new(Mutex::new(Vec::new()));
-        if let Some(runtime) = self.active_extension_runtime() {
-            runtime.reset_for_session();
-            runtime.clear_ephemeral_ui_descriptors();
-        }
         self.set_last_trigger("user");
-        if let Some(extensions) = &self.extensions {
-            extensions.clear_ephemeral();
-            if let Err(error) = extensions.session_start(SessionStartReason::Switch) {
-                tracing::warn!(
-                    error = %error,
-                    "extension session_start after reset failed"
-                );
+        #[cfg(feature = "extensions")]
+        {
+            if let Some(controller) = &self.extension_controller {
+                let controller_owned = Arc::clone(controller);
+                let old_id_owned = old_id.clone();
+                crate::extensions::spec::block_on_runtime(async move {
+                    controller_owned.clear_session(&old_id_owned).await;
+                });
+                controller.ui.reset_descriptors_for_session(&new_id);
+                controller.admitter.set_local_user_pending(false);
             }
-        }
-        if let Some(runtime) = self.active_extension_runtime() {
-            runtime.mark_local_user_pending(false);
+            if let Some(host) = &self.composite_host {
+                let host = Arc::clone(host);
+                let scope = self.main_scope();
+                let target_id = new_id.clone();
+                let _ = crate::extensions::spec::block_on_runtime(async move {
+                    host.dispatch_lifecycle(
+                        LifecycleEvent::SessionStart {
+                            reason: SessionStartReason::Switch,
+                            session_id: Some(target_id),
+                        },
+                        scope,
+                    )
+                    .await
+                });
+            }
         }
         self.sync_extension_runtime_context();
         self.refresh_extension_scope();

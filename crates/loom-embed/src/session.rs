@@ -180,11 +180,14 @@ impl EmbeddedSession {
 
     /// Drains pending extension wake inputs when `app-server` is disabled.
     #[cfg(not(feature = "app-server"))]
-    pub fn take_wake_inputs(&mut self) -> Vec<loom_ext::extension_session::ExtensionWakeInput> {
-        self.session
-            .extension_runtime_opt()
-            .map(|runtime| runtime.take_wake_inputs())
-            .unwrap_or_default()
+    pub fn take_wake_inputs(&mut self) -> Vec<loom_ext::abi::ExtensionWakeInput> {
+        #[cfg(feature = "extensions")]
+        if let Some(controller) = self.session.extension_controller() {
+            return controller
+                .admitter
+                .take_wake_inputs(self.session.session_id());
+        }
+        Vec::new()
     }
 
     /// Runs one wake continuation turn for an already-persisted wake input.
@@ -211,16 +214,16 @@ impl EmbeddedSession {
         }
         #[cfg(not(feature = "app-server"))]
         {
-            self.session
-                .extension_runtime_opt()
-                .map(|runtime| {
-                    runtime
-                        .take_wake_inputs()
-                        .into_iter()
-                        .map(|wake| wake.input)
-                        .collect()
-                })
-                .unwrap_or_default()
+            #[cfg(feature = "extensions")]
+            if let Some(controller) = self.session.extension_controller() {
+                return controller
+                    .admitter
+                    .take_wake_inputs(self.session.session_id())
+                    .into_iter()
+                    .map(|wake| wake.input)
+                    .collect();
+            }
+            Vec::new()
         }
     }
 

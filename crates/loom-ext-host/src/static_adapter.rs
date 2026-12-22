@@ -281,7 +281,7 @@ impl StaticRustAdapter {
                 return Err(ExtensionLoadError::new(
                     spec.id.clone(),
                     NATIVE_RUNTIME_KIND,
-                    format!("missing required host capability `{cap}`"),
+                    format!("missing requirement: {cap}"),
                 ));
             }
             if let Some(consented) = &spec.consented_capabilities

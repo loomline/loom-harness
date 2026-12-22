@@ -53,25 +53,27 @@ pub use context_files::{
     LoadedContext, LoadedContextSection, load_context_files, load_context_sections,
 };
 #[cfg(feature = "app-server")]
-pub use extension_ui::{ExtensionUiSlot, SessionExtensionUiBroker, extension_ui_slot};
+pub use extension_ui::{ExtensionUiSlot, extension_ui_slot};
 #[cfg(all(feature = "extensions", feature = "app-server"))]
 pub use extensions::RuntimeUiBrokerBridge;
+#[cfg(feature = "extensions")]
 pub use extensions::{
-    ExtensionBusSink, ExtensionCacheSink, ResourceMergeOptions, ResourcePolicyFn,
-    SessionExtensions, merge_resource_sets, merge_resources, merge_resources_blocking,
+    CompositeRuntimeSource, ExtensionAdapterFactory, ExtensionHostSpec, ExtensionSourceContext,
+    ExtensionSourceOutput, InMemoryRuntimeSource, JOB_RECORD_KIND, ModelRuntimeContext,
+    QueuedControlRequest, RuntimeExtensionController, RuntimeExtensionControllerBuilder,
+    RuntimeExtensionSource, RuntimeInputAdmitter, RuntimeJobExecutor, RuntimeNestedToolService,
+    RuntimeSessionControlService, RuntimeSessionLogService, UsageObserver, abi_services,
+    build_model_complete_sink, default_host_capabilities, recover_abandoned_jobs,
+    scope_turn_callback,
 };
 #[cfg(feature = "packages")]
 pub use extensions::{
     InstalledPackage, PackageDiagnostic, PackageLayer, PackageLayerOptions, build_package_manager,
     discover_installed_packages, discover_package_layer, package_manager_config,
 };
-#[cfg(feature = "extensions")]
 pub use extensions::{
-    JOB_RECORD_KIND, ModelRuntimeContext, QueuedControlRequest, RuntimeExtensionController,
-    RuntimeExtensionControllerBuilder, RuntimeInputAdmitter, RuntimeJobExecutor,
-    RuntimeNestedToolService, RuntimeSessionControlService, RuntimeSessionLogService,
-    UsageObserver, abi_services, build_model_complete_sink, default_host_capabilities,
-    recover_abandoned_jobs, scope_turn_callback,
+    ResourceMergeOptions, ResourcePolicyFn, merge_resource_sets, merge_resources,
+    merge_resources_blocking,
 };
 #[cfg(feature = "packages")]
 pub use loom_packages::PackageValidator;
@@ -97,10 +99,10 @@ pub use services::{
     UserInputSlot, options_api_key_store, session_services,
 };
 pub use session::{
-    CommandHandler, CommandHandlerFn, ContextUsage, HostExtensionProvider,
-    HostUiDescriptorsProvider, PromptAssembler, PromptContext, RuntimeCompactionHandler,
-    RuntimeHooks, RuntimeSession, ScopeMetadataProvider, SessionExtensionProvider, SessionHooks,
-    SessionPlanState, SessionStatus, SimplePlanState, SteerHandle, latest_relevant_usage,
+    CommandHandler, CommandHandlerFn, ContextUsage, HostUiDescriptorsProvider, PromptAssembler,
+    PromptContext, RuntimeCompactionHandler, RuntimeHooks, RuntimeSession, ScopeMetadataProvider,
+    SessionHooks, SessionPlanState, SessionStatus, SimplePlanState, SteerHandle,
+    latest_relevant_usage,
 };
 pub use summarizer::{ProviderSummarizer, render_transcript};
 pub use tools::{AllowAllToolPolicy, ToolOverlay, ToolOverlayPolicy, overlay_tools};

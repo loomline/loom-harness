@@ -12,7 +12,8 @@ use async_trait::async_trait;
 use futures::future::BoxFuture;
 use loom_core::LoomError;
 use loom_ext::abi::{
-    AbiExecutionScope, BusEnvelope, BusService, ServiceCall, ServiceError, ServiceHandler,
+    AbiExecutionScope, BusEnvelope, BusService, EVENT_PUBLISH, ServiceCall, ServiceError,
+    ServiceHandler,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -34,6 +35,7 @@ pub struct LazyBusService {
     capacity: usize,
     sender: Mutex<Option<mpsc::Sender<BusCommand>>>,
     dispatcher: Arc<RwLock<Option<BusDispatcher>>>,
+    runtime_handle: RwLock<Option<tokio::runtime::Handle>>,
 }
 
 impl LazyBusService {
@@ -46,7 +48,20 @@ impl LazyBusService {
             capacity: capacity.max(1),
             sender: Mutex::new(None),
             dispatcher: Arc::new(RwLock::new(None)),
+            runtime_handle: RwLock::new(None),
         }
+    }
+
+    pub fn with_runtime_handle(self, handle: tokio::runtime::Handle) -> Self {
+        self.set_runtime_handle(Some(handle));
+        self
+    }
+
+    pub fn set_runtime_handle(&self, handle: Option<tokio::runtime::Handle>) {
+        *self
+            .runtime_handle
+            .write()
+            .expect("bus runtime handle lock poisoned") = handle;
     }
 
     /// Attaches or replaces the downstream envelope dispatcher.
@@ -71,7 +86,12 @@ impl LazyBusService {
         }
         let (tx, mut rx) = mpsc::channel::<BusCommand>(self.capacity);
         let dispatcher = self.dispatcher.clone();
-        tokio::spawn(async move {
+        let runtime_handle = self
+            .runtime_handle
+            .read()
+            .expect("bus runtime handle lock poisoned")
+            .clone();
+        let task = async move {
             while let Some(cmd) = rx.recv().await {
                 match cmd {
                     BusCommand::Deliver(envelope) => {
@@ -90,7 +110,12 @@ impl LazyBusService {
                     }
                 }
             }
-        });
+        };
+        if let Some(handle) = runtime_handle {
+            handle.spawn(task);
+        } else {
+            tokio::spawn(task);
+        }
         *guard = Some(tx.clone());
         tx
     }
@@ -162,7 +187,7 @@ impl ServiceHandler for LazyBusService {
 
     fn required_capability(&self, method: &str) -> Option<&str> {
         match method {
-            "publish" => Some("bus:publish"),
+            "publish" => Some(EVENT_PUBLISH),
             "drain" => Some("bus:drain"),
             _ => None,
         }

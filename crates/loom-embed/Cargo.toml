@@ -25,6 +25,7 @@ loom-resources = { path = "../loom-resources" }
 loom-runtime = { path = "../loom-runtime", default-features = false }
 loom-script = { path = "../loom-script", optional = true }
 loom-session = { path = "../loom-session" }
+loom-ui-contract = { path = "../loom-ui-contract" }
 async-trait = "0.1"
 futures = "0.3"
 serde_json = "1"

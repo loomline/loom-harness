@@ -34,19 +34,19 @@ impl SteerSink for SessionSteerSink {
     }
 }
 
-fn protocol_ui_slot(slot: loom_ext::UiSlot) -> loom_protocol::ui_descriptors::UiSlot {
+fn protocol_ui_slot(slot: loom_ui_contract::UiSlot) -> loom_protocol::ui_descriptors::UiSlot {
     use loom_protocol::ui_descriptors::UiSlot as Wire;
     match slot {
-        loom_ext::UiSlot::Status => Wire::Status,
-        loom_ext::UiSlot::Widget => Wire::Widget,
-        loom_ext::UiSlot::Header => Wire::Header,
-        loom_ext::UiSlot::Footer => Wire::Footer,
-        loom_ext::UiSlot::Toast => Wire::Toast,
+        loom_ui_contract::UiSlot::Status => Wire::Status,
+        loom_ui_contract::UiSlot::Widget => Wire::Widget,
+        loom_ui_contract::UiSlot::Header => Wire::Header,
+        loom_ui_contract::UiSlot::Footer => Wire::Footer,
+        loom_ui_contract::UiSlot::Toast => Wire::Toast,
     }
 }
 
 fn protocol_ui_descriptor(
-    descriptor: loom_ext::UiDescriptor,
+    descriptor: loom_ui_contract::UiDescriptor,
 ) -> loom_protocol::ui_descriptors::UiDescriptor {
     use loom_protocol::ui_descriptors::UiDescriptorLevel as WireLevel;
     loom_protocol::ui_descriptors::UiDescriptor {
@@ -57,10 +57,10 @@ fn protocol_ui_descriptor(
         title: descriptor.title,
         detail: descriptor.detail,
         level: descriptor.level.map(|level| match level {
-            loom_ext::UiDescriptorLevel::Info => WireLevel::Info,
-            loom_ext::UiDescriptorLevel::Warning => WireLevel::Warning,
-            loom_ext::UiDescriptorLevel::Error => WireLevel::Error,
-            loom_ext::UiDescriptorLevel::Success => WireLevel::Success,
+            loom_ui_contract::UiDescriptorLevel::Info => WireLevel::Info,
+            loom_ui_contract::UiDescriptorLevel::Warning => WireLevel::Warning,
+            loom_ui_contract::UiDescriptorLevel::Error => WireLevel::Error,
+            loom_ui_contract::UiDescriptorLevel::Success => WireLevel::Success,
         }),
         progress: descriptor.progress.map(|progress| {
             loom_protocol::ui_descriptors::UiDescriptorProgress {
@@ -74,13 +74,13 @@ fn protocol_ui_descriptor(
 }
 
 fn protocol_ui_render_descriptor(
-    descriptor: loom_ext::UiRenderDescriptor,
+    descriptor: loom_ui_contract::UiRenderDescriptor,
 ) -> loom_protocol::ui_descriptors::UiRenderDescriptor {
     use loom_protocol::ui_descriptors::UiRenderKind as Wire;
     let kind = match descriptor.kind {
-        loom_ext::UiRenderKind::Message => Wire::Message,
-        loom_ext::UiRenderKind::Entry => Wire::Entry,
-        loom_ext::UiRenderKind::Tool => Wire::Tool,
+        loom_ui_contract::UiRenderKind::Message => Wire::Message,
+        loom_ui_contract::UiRenderKind::Entry => Wire::Entry,
+        loom_ui_contract::UiRenderKind::Tool => Wire::Tool,
     };
     loom_protocol::ui_descriptors::UiRenderDescriptor {
         extension: descriptor.extension,
@@ -96,8 +96,8 @@ fn protocol_ui_render_descriptor(
 
 fn protocol_ui_state(
     (descriptors, render_descriptors): (
-        Vec<loom_ext::UiDescriptor>,
-        Vec<loom_ext::UiRenderDescriptor>,
+        Vec<loom_ui_contract::UiDescriptor>,
+        Vec<loom_ui_contract::UiRenderDescriptor>,
     ),
 ) -> (
     Vec<loom_protocol::ui_descriptors::UiDescriptor>,

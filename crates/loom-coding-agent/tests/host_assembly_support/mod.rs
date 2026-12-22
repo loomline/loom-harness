@@ -6,13 +6,16 @@ use loom_coding_agent::config::{self, Config, ModelOverride};
 use loom_coding_agent::host::CodingHostSession;
 use loom_coding_agent::session::SessionOptions;
 use loom_core::{
-    ContentBlock, LoomError, Message, ModelEvent, ModelProvider, PermissionMode, PermissionRequest,
-    Role, ToolAnnotations, ToolOrigin,
+    ContentBlock, LoomError, Message, ModelEvent, PermissionMode, PermissionRequest, Role,
+    ToolAnnotations,
 };
-use loom_ext::{
-    CommandInfo, ExecutionScope, ExtensionHostError, ExtensionHostFactory, ExtensionHostInfo,
-    ExtensionHostRequest, ExtensionRuntimeHost, ExtensionSnapshot, Generation, HostCapabilities,
-    ScopedExtensionRuntime,
+use loom_ext::abi::{
+    ABI_API_VERSION, AbiManifest, ExtensionContribution, ExtensionLoadSpec, ExtensionOrigin,
+    HostCapabilities, HostServiceRouter, STANDARD_CAPABILITIES,
+};
+use loom_ext_host::{NativeExtension, StaticRustAdapter};
+use loom_runtime::{
+    ExtensionHostSpec, ExtensionSourceContext, ExtensionSourceOutput, RuntimeExtensionSource,
 };
 use loom_testing::{MemoryBlobStore, MemorySessionStore};
 use tempfile::TempDir;
@@ -128,174 +131,91 @@ pub fn request(
 }
 
 #[derive(Clone, Debug)]
-pub struct CapturedRequest {
-    pub session_id: String,
+pub struct CapturedSourceContext {
     pub extension_configs: BTreeMap<String, serde_json::Value>,
     pub package_dirs: Vec<PathBuf>,
     pub capabilities: HostCapabilities,
-    pub has_entry_sink: bool,
-    pub has_ui_broker: bool,
-    pub has_input_sink: bool,
-    pub has_model_job_sink: bool,
-    pub has_nested_executor: bool,
-    pub has_ui_descriptor_sink: bool,
-    pub has_session_control_sink: bool,
-    pub has_bus_sink: bool,
-    pub has_cache_sink: bool,
 }
 
-struct EmptyScoped;
-
-impl ScopedExtensionRuntime for EmptyScoped {
-    fn tools(&self) -> Vec<Arc<dyn loom_core::Tool>> {
-        Vec::new()
-    }
-
-    fn tools_with_origins(&self) -> Vec<(Arc<dyn loom_core::Tool>, ToolOrigin)> {
-        Vec::new()
-    }
-
-    fn hooks(&self) -> Vec<Arc<dyn loom_core::Hook>> {
-        Vec::new()
-    }
-
-    fn middlewares(&self) -> Vec<Arc<dyn loom_core::Middleware>> {
-        Vec::new()
-    }
-}
-
-struct RecordingHost {
-    snapshot: Arc<ExtensionSnapshot>,
-}
+struct RecordingExt;
 
 #[async_trait::async_trait]
-impl ExtensionRuntimeHost for RecordingHost {
-    fn snapshot(&self) -> Arc<ExtensionSnapshot> {
-        self.snapshot.clone()
+impl NativeExtension for RecordingExt {
+    fn id(&self) -> &str {
+        "recording"
     }
 
-    fn extensions(&self) -> Vec<ExtensionHostInfo> {
-        Vec::new()
+    fn origin(&self) -> ExtensionOrigin {
+        ExtensionOrigin::extension("recording")
     }
 
-    fn load_errors(&self) -> Vec<ExtensionHostError> {
-        Vec::new()
-    }
-
-    fn take_runtime_errors(&self) -> Vec<ExtensionHostError> {
-        Vec::new()
-    }
-
-    fn host_capabilities(&self) -> HostCapabilities {
-        HostCapabilities::standard()
-    }
-
-    fn set_session_scope(&self, _session_id: String, _scope: ExecutionScope) {}
-
-    fn clear_ephemeral(&self) {}
-
-    fn session_start(&self, _reason: loom_ext::SessionStartReason) -> Result<(), LoomError> {
-        Ok(())
-    }
-
-    fn session_shutdown(&self, _reason: loom_ext::SessionShutdownReason) -> Result<(), LoomError> {
-        Ok(())
-    }
-
-    fn reload_if_changed(&self) -> bool {
-        false
-    }
-
-    fn reload(&self) -> Arc<ExtensionSnapshot> {
-        self.snapshot.clone()
-    }
-
-    fn reload_with_package_dirs(
-        &self,
-        _package_dirs: Vec<PathBuf>,
-        _host_capabilities: Option<HostCapabilities>,
-    ) -> Arc<ExtensionSnapshot> {
-        self.snapshot.clone()
-    }
-
-    fn scoped(&self, _scope: ExecutionScope) -> Arc<dyn ScopedExtensionRuntime> {
-        Arc::new(EmptyScoped)
-    }
-
-    fn scoped_with_nested_executor(
-        &self,
-        _scope: ExecutionScope,
-        _executor: Arc<dyn loom_ext::NestedToolExecutor>,
-    ) -> Arc<dyn ScopedExtensionRuntime> {
-        Arc::new(EmptyScoped)
-    }
-
-    fn providers(&self) -> Vec<(String, Arc<dyn ModelProvider>)> {
-        Vec::new()
-    }
-
-    fn commands(&self) -> Vec<CommandInfo> {
-        Vec::new()
-    }
-
-    async fn run_command_scoped(
-        &self,
-        _name: &str,
-        _args: &str,
-        _scope: ExecutionScope,
-    ) -> Result<Option<String>, LoomError> {
-        Ok(None)
-    }
-
-    fn resource_discovery_hooks(&self) -> Vec<Arc<dyn loom_resources::ResourceDiscoveryHook>> {
-        Vec::new()
-    }
-}
-
-pub struct RecordingFactory {
-    requests: Mutex<Vec<CapturedRequest>>,
-}
-
-impl RecordingFactory {
-    pub fn new() -> Self {
-        Self {
-            requests: Mutex::new(Vec::new()),
+    fn manifest(&self) -> AbiManifest {
+        AbiManifest {
+            id: "recording".to_string(),
+            name: "recording".to_string(),
+            version: "1.0.0".to_string(),
+            api_version: ABI_API_VERSION,
+            runtime: Some("native".to_string()),
+            requires: STANDARD_CAPABILITIES
+                .iter()
+                .map(|token| (*token).to_string())
+                .collect(),
+            ..AbiManifest::default()
         }
     }
 
-    pub fn captured(&self) -> Vec<CapturedRequest> {
-        self.requests
+    fn build_contributions(
+        &self,
+        _router: Arc<dyn HostServiceRouter>,
+    ) -> Result<ExtensionContribution, LoomError> {
+        Ok(ExtensionContribution::new("recording", self.origin()))
+    }
+}
+
+pub struct RecordingSource {
+    specs: Vec<ExtensionLoadSpec>,
+    contexts: Mutex<Vec<CapturedSourceContext>>,
+}
+
+impl RecordingSource {
+    pub fn new(specs: Vec<ExtensionLoadSpec>) -> Self {
+        Self {
+            specs,
+            contexts: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn captured(&self) -> Vec<CapturedSourceContext> {
+        self.contexts
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
     }
 }
 
-impl ExtensionHostFactory for RecordingFactory {
-    fn create(
+#[async_trait::async_trait]
+impl RuntimeExtensionSource for RecordingSource {
+    async fn discover(
         &self,
-        request: ExtensionHostRequest,
-    ) -> Result<Arc<dyn ExtensionRuntimeHost>, LoomError> {
-        self.requests
+        ctx: &ExtensionSourceContext,
+    ) -> Result<ExtensionSourceOutput, LoomError> {
+        self.contexts
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .push(CapturedRequest {
-                session_id: request.session_id.clone(),
-                extension_configs: request.extension_configs.clone(),
-                package_dirs: request.package_dirs.clone(),
-                capabilities: request.host_capabilities.clone(),
-                has_entry_sink: request.entry_sink.is_some(),
-                has_ui_broker: request.ui_broker.is_some(),
-                has_input_sink: request.input_sink.is_some(),
-                has_model_job_sink: request.model_job_sink.is_some(),
-                has_nested_executor: request.nested_tool_executor.is_some(),
-                has_ui_descriptor_sink: request.ui_descriptor_sink.is_some(),
-                has_session_control_sink: request.session_control_sink.is_some(),
-                has_bus_sink: request.bus_sink.is_some(),
-                has_cache_sink: request.cache_sink.is_some(),
+            .push(CapturedSourceContext {
+                extension_configs: ctx.extension_configs.clone(),
+                package_dirs: ctx.package_dirs.clone(),
+                capabilities: ctx.host_capabilities.clone(),
             });
-        Ok(Arc::new(RecordingHost {
-            snapshot: Arc::new(ExtensionSnapshot::empty(Generation::new(7))),
-        }))
+        Ok(ExtensionSourceOutput::new(self.specs.clone()))
     }
+}
+
+pub fn recording_extension_spec() -> (ExtensionHostSpec, Arc<RecordingSource>) {
+    let adapter = Arc::new(StaticRustAdapter::new().with_extension(Arc::new(RecordingExt)));
+    let source = Arc::new(RecordingSource::new(adapter.extension_specs()));
+    let spec = ExtensionHostSpec::new()
+        .with_adapter(adapter)
+        .with_source(source.clone());
+    (spec, source)
 }

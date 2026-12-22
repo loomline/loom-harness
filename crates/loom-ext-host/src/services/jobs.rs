@@ -45,6 +45,10 @@ pub struct JobRecord {
     pub extension_id: String,
     pub generation: u64,
     pub namespace: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
     pub request: Value,
     pub status: JobStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -56,6 +60,66 @@ pub struct JobRecord {
 /// Optional async executor backing submitted jobs.
 #[async_trait]
 pub trait JobExecutor: Send + Sync {
+    /// Optional synchronous preflight validation run before a job is accepted,
+    /// persisted, or spawned. Errors reject submission immediately.
+    fn validate(&self, _record: &JobRecord) -> Result<(), ServiceError> {
+        Ok(())
+    }
+
+    /// Optional synchronous hook to enrich a newly accepted `JobRecord`
+    /// (for example, binding the active session branch) before idempotency
+    /// lookup, persistence, and spawning.
+    fn prepare(&self, _record: &mut JobRecord) {}
+
+    /// Optional hook invoked synchronously immediately after a new job is
+    /// accepted into memory and before its background task starts.
+    fn on_started(&self, _record: &JobRecord) {}
+
+    /// Optional hook invoked synchronously when an active job transitions to
+    /// `Cancelled` via `cancel_job`, `cancel_session`, or `cancel_generation`.
+    fn on_cancelled(&self, _record: &JobRecord) {}
+
+    /// Optional idempotency lookup returning an existing `job_id` from durable
+    /// history for `(scope.session_id, extension_id, branch, idempotency_key)`.
+    fn find_idempotent(
+        &self,
+        _scope: &AbiExecutionScope,
+        _extension_id: &str,
+        _branch: Option<&str>,
+        _idempotency_key: &str,
+    ) -> Option<String> {
+        None
+    }
+
+    /// Optional lookup returning a hydrated job JSON view from durable history
+    /// scoped to `(scope.session_id, extension_id, job_id)`.
+    fn lookup_durable(
+        &self,
+        _scope: &AbiExecutionScope,
+        _extension_id: Option<&str>,
+        _job_id: &str,
+    ) -> Option<Value> {
+        None
+    }
+
+    /// Optional lookup returning all hydrated job JSON views from durable
+    /// history visible on `scope.session_id`'s active branch.
+    fn list_durable(&self, _scope: &AbiExecutionScope, _extension_id: Option<&str>) -> Vec<Value> {
+        Vec::new()
+    }
+
+    /// Formats an in-memory `JobRecord` as the JSON view returned by
+    /// `get_job` / `list_jobs`.
+    fn format_record(&self, record: &JobRecord) -> Option<Value> {
+        serde_json::to_value(record).ok()
+    }
+
+    /// Returns whether an in-memory `JobRecord` is visible on the active
+    /// branch of `scope.session_id`.
+    fn is_visible_on_active_branch(&self, _scope: &AbiExecutionScope, _record: &JobRecord) -> bool {
+        true
+    }
+
     async fn run(&self, record: JobRecord, cancel: CancellationToken) -> Result<Value, String>;
 }
 
@@ -73,29 +137,61 @@ struct JobEntry {
 /// Session- and generation-isolated [`JobService`].
 pub struct ScopedJobService {
     log_namespace: String,
+    submit_capability: String,
+    cancel_capability: String,
+    read_capability: String,
     next_id: AtomicU64,
     entries: Arc<RwLock<HashMap<(String, String), JobEntry>>>,
     executor: RwLock<Option<Arc<dyn JobExecutor>>>,
     completion_sink: Arc<RwLock<Option<JobCompletionSink>>>,
     generation_check: Arc<RwLock<Option<ActiveGenerationCheck>>>,
     idle_notify: Arc<RwLock<Option<Arc<Notify>>>>,
+    runtime_handle: RwLock<Option<tokio::runtime::Handle>>,
 }
 
 impl ScopedJobService {
     pub fn new() -> Self {
         Self {
             log_namespace: DEFAULT_JOB_LOG_NAMESPACE.to_string(),
+            submit_capability: "jobs:submit".to_string(),
+            cancel_capability: "jobs:cancel".to_string(),
+            read_capability: "jobs:read".to_string(),
             next_id: AtomicU64::new(1),
             entries: Arc::new(RwLock::new(HashMap::new())),
             executor: RwLock::new(None),
             completion_sink: Arc::new(RwLock::new(None)),
             generation_check: Arc::new(RwLock::new(None)),
             idle_notify: Arc::new(RwLock::new(None)),
+            runtime_handle: RwLock::new(None),
         }
+    }
+
+    pub fn with_runtime_handle(self, handle: tokio::runtime::Handle) -> Self {
+        self.set_runtime_handle(Some(handle));
+        self
+    }
+
+    pub fn set_runtime_handle(&self, handle: Option<tokio::runtime::Handle>) {
+        *self
+            .runtime_handle
+            .write()
+            .expect("job runtime handle lock poisoned") = handle;
     }
 
     pub fn with_log_namespace(mut self, namespace: impl Into<String>) -> Self {
         self.log_namespace = namespace.into();
+        self
+    }
+
+    pub fn with_capabilities(
+        mut self,
+        submit: impl Into<String>,
+        cancel: impl Into<String>,
+        read: impl Into<String>,
+    ) -> Self {
+        self.submit_capability = submit.into();
+        self.cancel_capability = cancel.into();
+        self.read_capability = read.into();
         self
     }
 
@@ -133,42 +229,88 @@ impl ScopedJobService {
         notify_idle_waiters(&self.idle_notify);
     }
 
-    /// Cancels all active jobs belonging to `generation`.
-    pub async fn cancel_generation(&self, generation: u64) -> usize {
-        let mut cancelled = 0usize;
+    /// Cancels all active jobs belonging to `generation` without firing the
+    /// completion sink, returning the cancelled job records so a reload
+    /// coordinator can deliver cancellation notices after the new generation
+    /// has committed and run `session_start`.
+    pub async fn cancel_generation_records(&self, generation: u64) -> Vec<JobRecord> {
+        let mut cancelled = Vec::new();
         {
             let mut entries = self.entries.write().expect("job entries lock poisoned");
             for entry in entries.values_mut() {
                 if entry.record.generation == generation && entry.record.status.is_active() {
                     entry.cancel.cancel();
                     entry.record.status = JobStatus::Cancelled;
-                    cancelled += 1;
+                    cancelled.push(entry.record.clone());
                 }
             }
         }
-        if cancelled > 0 {
+        if !cancelled.is_empty() {
+            if let Some(executor) = self
+                .executor
+                .read()
+                .expect("job executor lock poisoned")
+                .clone()
+            {
+                for record in &cancelled {
+                    executor.on_cancelled(record);
+                }
+            }
             self.notify_idle();
         }
         cancelled
     }
 
+    /// Delivers previously cancelled job records to the installed completion
+    /// sink.
+    pub async fn notify_cancelled_records(&self, records: Vec<JobRecord>) {
+        if records.is_empty() {
+            return;
+        }
+        let sink = self
+            .completion_sink
+            .read()
+            .expect("job completion sink lock poisoned")
+            .clone();
+        if let Some(sink) = sink {
+            for record in records {
+                sink(record).await;
+            }
+        }
+    }
+
+    /// Cancels all active jobs belonging to `generation`.
+    pub async fn cancel_generation(&self, generation: u64) -> usize {
+        self.cancel_generation_records(generation).await.len()
+    }
+
     /// Cancels all active jobs belonging to `session_id`.
     pub async fn cancel_session(&self, session_id: &str) -> usize {
-        let mut cancelled = 0usize;
+        let mut cancelled = Vec::new();
         {
             let mut entries = self.entries.write().expect("job entries lock poisoned");
             for ((entry_session, _), entry) in entries.iter_mut() {
                 if entry_session == session_id && entry.record.status.is_active() {
                     entry.cancel.cancel();
                     entry.record.status = JobStatus::Cancelled;
-                    cancelled += 1;
+                    cancelled.push(entry.record.clone());
                 }
             }
         }
-        if cancelled > 0 {
+        if !cancelled.is_empty() {
+            if let Some(executor) = self
+                .executor
+                .read()
+                .expect("job executor lock poisoned")
+                .clone()
+            {
+                for record in &cancelled {
+                    executor.on_cancelled(record);
+                }
+            }
             self.notify_idle();
         }
-        cancelled
+        cancelled.len()
     }
 
     /// Counts currently active (`Pending` or `Running`) jobs for `session_id`.
@@ -299,26 +441,86 @@ impl JobService for ScopedJobService {
         generation: u64,
         request: Value,
     ) -> Result<String, ServiceError> {
+        let idempotency_key = match request.get("idempotency_key") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(raw)) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(ServiceError::InvalidParams(
+                        "job `idempotency_key` must be a non-empty string".to_string(),
+                    ));
+                }
+                Some(trimmed.to_string())
+            }
+            Some(_) => {
+                return Err(ServiceError::InvalidParams(
+                    "job `idempotency_key` must be a string".to_string(),
+                ));
+            }
+        };
         let requested_id = request
             .get("job_id")
             .and_then(Value::as_str)
             .filter(|id| !id.trim().is_empty())
             .map(ToOwned::to_owned);
-        let job_id = requested_id
-            .unwrap_or_else(|| format!("job-{}", self.next_id.fetch_add(1, Ordering::Relaxed)));
-        let key = (scope.session_id.clone(), job_id.clone());
-        let cancel = CancellationToken::new();
-        let record = JobRecord {
-            job_id: job_id.clone(),
+        let executor = self
+            .executor
+            .read()
+            .expect("job executor lock poisoned")
+            .clone();
+
+        let mut probe_record = JobRecord {
+            job_id: String::new(),
             session_id: scope.session_id.clone(),
             extension_id: extension_id.to_string(),
             generation,
             namespace: self.log_namespace.clone(),
+            branch: None,
+            idempotency_key: idempotency_key.clone(),
             request,
             status: JobStatus::Pending,
             result: None,
             error: None,
         };
+        if let Some(executor) = executor.as_ref() {
+            executor.prepare(&mut probe_record);
+            executor.validate(&probe_record)?;
+        }
+
+        if let Some(idem_key) = idempotency_key.as_deref() {
+            let in_memory_match = self
+                .entries
+                .read()
+                .expect("job entries lock poisoned")
+                .values()
+                .find(|entry| {
+                    entry.record.session_id == scope.session_id
+                        && entry.record.extension_id == extension_id
+                        && entry.record.idempotency_key.as_deref() == Some(idem_key)
+                        && entry.record.branch == probe_record.branch
+                })
+                .map(|entry| entry.record.job_id.clone());
+            if let Some(existing_id) = in_memory_match {
+                return Ok(existing_id);
+            }
+            if let Some(executor) = executor.as_ref()
+                && let Some(existing_id) = executor.find_idempotent(
+                    scope,
+                    extension_id,
+                    probe_record.branch.as_deref(),
+                    idem_key,
+                )
+            {
+                return Ok(existing_id);
+            }
+        }
+
+        let job_id = requested_id
+            .unwrap_or_else(|| format!("job-{}", self.next_id.fetch_add(1, Ordering::Relaxed)));
+        probe_record.job_id = job_id.clone();
+        let key = (scope.session_id.clone(), job_id.clone());
+        let cancel = CancellationToken::new();
+        let record = probe_record;
 
         {
             let mut entries = self.entries.write().expect("job entries lock poisoned");
@@ -337,12 +539,8 @@ impl JobService for ScopedJobService {
             );
         }
 
-        let executor = self
-            .executor
-            .read()
-            .expect("job executor lock poisoned")
-            .clone();
         if let Some(executor) = executor {
+            executor.on_started(&record);
             {
                 let mut entries = self.entries.write().expect("job entries lock poisoned");
                 if let Some(entry) = entries.get_mut(&key)
@@ -357,7 +555,12 @@ impl JobService for ScopedJobService {
             let idle_notify = self.idle_notify.clone();
             let session_id = scope.session_id.clone();
             let spawned_job_id = job_id.clone();
-            tokio::spawn(async move {
+            let runtime_handle = self
+                .runtime_handle
+                .read()
+                .expect("job runtime handle lock poisoned")
+                .clone();
+            let job_future = async move {
                 let outcome = executor.run(record, cancel).await;
                 let completed = finalize_job(
                     &entries,
@@ -376,7 +579,25 @@ impl JobService for ScopedJobService {
                         sink(completed).await;
                     }
                 }
-            });
+            };
+            // Always spawn onto the host's captured runtime handle when set;
+            // calling `tokio::spawn` directly inside synchronous Lua bridge
+            // helpers (e.g. `block_on_context`) attaches the job to an
+            // ephemeral current-thread runtime that drops before the job runs.
+            if let Some(handle) = runtime_handle {
+                handle.spawn(job_future);
+            } else {
+                let _ = std::thread::Builder::new()
+                    .name("loom-ext-job".to_string())
+                    .spawn(move || {
+                        if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                        {
+                            rt.block_on(job_future);
+                        }
+                    });
+            }
         }
 
         Ok(job_id)
@@ -388,8 +609,32 @@ impl JobService for ScopedJobService {
         extension_id: &str,
         job_id: &str,
     ) -> Result<(), ServiceError> {
+        let _ = self.cancel_job_checked(scope, extension_id, job_id)?;
+        Ok(())
+    }
+
+    async fn get_job(
+        &self,
+        scope: &AbiExecutionScope,
+        job_id: &str,
+    ) -> Result<Option<Value>, ServiceError> {
+        self.get_job_for(scope, None, job_id).await
+    }
+
+    async fn list_jobs(&self, scope: &AbiExecutionScope) -> Result<Vec<Value>, ServiceError> {
+        self.list_jobs_for(scope, None).await
+    }
+}
+
+impl ScopedJobService {
+    fn cancel_job_checked(
+        &self,
+        scope: &AbiExecutionScope,
+        extension_id: &str,
+        job_id: &str,
+    ) -> Result<bool, ServiceError> {
         let key = (scope.session_id.clone(), job_id.to_string());
-        let mut transitioned = false;
+        let mut transitioned_record = None;
         {
             let mut entries = self.entries.write().expect("job entries lock poisoned");
             let Some(entry) = entries.get_mut(&key) else {
@@ -407,45 +652,103 @@ impl JobService for ScopedJobService {
             entry.cancel.cancel();
             if entry.record.status.is_active() {
                 entry.record.status = JobStatus::Cancelled;
-                transitioned = true;
+                transitioned_record = Some(entry.record.clone());
             }
         }
-        if transitioned {
+        if let Some(record) = transitioned_record {
+            if let Some(executor) = self
+                .executor
+                .read()
+                .expect("job executor lock poisoned")
+                .clone()
+            {
+                executor.on_cancelled(&record);
+            }
             self.notify_idle();
+            Ok(true)
+        } else {
+            Ok(false)
         }
-        Ok(())
     }
 
-    async fn get_job(
+    async fn get_job_for(
         &self,
         scope: &AbiExecutionScope,
+        extension_id: Option<&str>,
         job_id: &str,
     ) -> Result<Option<Value>, ServiceError> {
-        let record = self.get_record(&scope.session_id, job_id);
-        match record {
-            Some(record) => serde_json::to_value(record)
+        let executor = self
+            .executor
+            .read()
+            .expect("job executor lock poisoned")
+            .clone();
+        if let Some(record) = self.get_record(&scope.session_id, job_id) {
+            if let Some(ext) = extension_id
+                && record.extension_id != ext
+            {
+                return Ok(None);
+            }
+            if let Some(executor) = executor.as_ref() {
+                if !executor.is_visible_on_active_branch(scope, &record) {
+                    return Ok(None);
+                }
+                return Ok(executor.format_record(&record));
+            }
+            return serde_json::to_value(record)
                 .map(Some)
-                .map_err(|err| ServiceError::Internal(err.to_string())),
-            None => Ok(None),
+                .map_err(|err| ServiceError::Internal(err.to_string()));
         }
+        if let Some(executor) = executor.as_ref() {
+            return Ok(executor.lookup_durable(scope, extension_id, job_id));
+        }
+        Ok(None)
     }
 
-    async fn list_jobs(&self, scope: &AbiExecutionScope) -> Result<Vec<Value>, ServiceError> {
-        let mut records: Vec<JobRecord> = self
+    async fn list_jobs_for(
+        &self,
+        scope: &AbiExecutionScope,
+        extension_id: Option<&str>,
+    ) -> Result<Vec<Value>, ServiceError> {
+        let executor = self
+            .executor
+            .read()
+            .expect("job executor lock poisoned")
+            .clone();
+        let mut by_id: std::collections::BTreeMap<String, Value> =
+            std::collections::BTreeMap::new();
+        if let Some(executor) = executor.as_ref() {
+            for value in executor.list_durable(scope, extension_id) {
+                if let Some(id) = value.get("job_id").and_then(Value::as_str) {
+                    by_id.insert(id.to_string(), value);
+                }
+            }
+        }
+        let records: Vec<JobRecord> = self
             .entries
             .read()
             .expect("job entries lock poisoned")
             .iter()
-            .filter(|((entry_session, _), _)| entry_session == &scope.session_id)
+            .filter(|((entry_session, _), entry)| {
+                entry_session == &scope.session_id
+                    && extension_id.is_none_or(|ext| entry.record.extension_id == ext)
+            })
             .map(|(_, entry)| entry.record.clone())
             .collect();
-        records.sort_by(|a, b| a.job_id.cmp(&b.job_id));
-        records
-            .into_iter()
-            .map(|record| {
-                serde_json::to_value(record).map_err(|err| ServiceError::Internal(err.to_string()))
-            })
-            .collect()
+        for record in records {
+            if let Some(executor) = executor.as_ref() {
+                if !executor.is_visible_on_active_branch(scope, &record) {
+                    continue;
+                }
+                if let Some(value) = executor.format_record(&record) {
+                    by_id.insert(record.job_id.clone(), value);
+                }
+            } else {
+                let value = serde_json::to_value(&record)
+                    .map_err(|err| ServiceError::Internal(err.to_string()))?;
+                by_id.insert(record.job_id.clone(), value);
+            }
+        }
+        Ok(by_id.into_values().collect())
     }
 }
 
@@ -457,9 +760,9 @@ impl ServiceHandler for ScopedJobService {
 
     fn required_capability(&self, method: &str) -> Option<&str> {
         match method {
-            "submit_model_job" => Some("jobs:submit"),
-            "cancel_job" => Some("jobs:cancel"),
-            "get_job" | "list_jobs" => Some("jobs:read"),
+            "submit_model_job" => Some(self.submit_capability.as_str()),
+            "cancel_job" => Some(self.cancel_capability.as_str()),
+            "get_job" | "list_jobs" => Some(self.read_capability.as_str()),
             _ => None,
         }
     }
@@ -481,9 +784,8 @@ impl ServiceHandler for ScopedJobService {
                     .ok_or_else(|| {
                         ServiceError::InvalidParams("jobs.cancel_job requires `job_id`".into())
                     })?;
-                self.cancel_job(&call.scope, &call.extension_id, job_id)
-                    .await?;
-                Ok(json!({ "ok": true }))
+                let ok = self.cancel_job_checked(&call.scope, &call.extension_id, job_id)?;
+                Ok(json!({ "ok": ok }))
             }
             "get_job" => {
                 let job_id = call
@@ -493,11 +795,15 @@ impl ServiceHandler for ScopedJobService {
                     .ok_or_else(|| {
                         ServiceError::InvalidParams("jobs.get_job requires `job_id`".into())
                     })?;
-                let job = self.get_job(&call.scope, job_id).await?;
+                let job = self
+                    .get_job_for(&call.scope, Some(&call.extension_id), job_id)
+                    .await?;
                 Ok(json!({ "job": job }))
             }
             "list_jobs" => {
-                let jobs = self.list_jobs(&call.scope).await?;
+                let jobs = self
+                    .list_jobs_for(&call.scope, Some(&call.extension_id))
+                    .await?;
                 Ok(json!({ "jobs": jobs }))
             }
             other => Err(ServiceError::NotFound(format!(

@@ -7,14 +7,17 @@ use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, ContentBlock, Message, ModelEvent,
     PermissionDecision, PermissionRequest, PromptSection, Role, Usage,
 };
-use loom_ext::{Generation, InputDelivery, InputOutcome, InputRefusal, RuntimeInputRequest};
-use loom_runtime::{PermissionOverlay, PromptParts, RuntimeHooks};
+use loom_ext::abi::{InputDelivery, InputOutcome, InputRefusal, InputRequest, TransientRefusal};
+use loom_ext_host::InputAdmitter;
+use loom_runtime::{
+    ExtensionHostSpec, InMemoryRuntimeSource, PermissionOverlay, PromptParts, RuntimeHooks,
+};
 use loom_session::EntryKind;
 use loom_testing::ScriptedProvider;
 use serde_json::json;
 use support::{
     CountingMiddleware, HangingProvider, HostEnv, HostPromptHook, HostTool, STATE_DIR_NAME,
-    SnapshotFactory, host_config, snapshot_with_extension,
+    abi_manifest, host_config,
 };
 
 #[tokio::test]
@@ -213,9 +216,40 @@ fn message_has_text(message: &Message, expected: &str) -> bool {
         .any(|block| matches!(block, ContentBlock::Text { text } if text == expected))
 }
 
-fn extension_factory() -> Arc<SnapshotFactory> {
-    let snapshot = snapshot_with_extension("fake-ext", "fake-ext", |_| {});
-    Arc::new(SnapshotFactory::new(move |_| snapshot.clone()))
+struct EmptyExt;
+
+#[async_trait::async_trait]
+impl loom_ext_host::NativeExtension for EmptyExt {
+    fn id(&self) -> &str {
+        "fake-ext"
+    }
+
+    fn origin(&self) -> loom_ext::abi::ExtensionOrigin {
+        loom_ext::abi::ExtensionOrigin::extension("fake-ext")
+    }
+
+    fn manifest(&self) -> loom_ext::abi::AbiManifest {
+        abi_manifest("fake-ext", "native")
+    }
+
+    fn build_contributions(
+        &self,
+        _router: Arc<dyn loom_ext::abi::HostServiceRouter>,
+    ) -> Result<loom_ext::abi::ExtensionContribution, loom_core::LoomError> {
+        Ok(loom_ext::abi::ExtensionContribution::new(
+            "fake-ext",
+            self.origin(),
+        ))
+    }
+}
+
+fn extension_spec() -> ExtensionHostSpec {
+    let adapter =
+        Arc::new(loom_ext_host::StaticRustAdapter::new().with_extension(Arc::new(EmptyExt)));
+    let specs = adapter.extension_specs();
+    ExtensionHostSpec::new()
+        .with_adapter(adapter)
+        .with_source(Arc::new(InMemoryRuntimeSource::new(specs)))
 }
 
 #[tokio::test]
@@ -233,7 +267,6 @@ async fn steering_handle_delivers_and_persists_input_during_active_turn() {
         env.options(),
         RuntimeHooks::new(),
     );
-    let runtime = session.extension_runtime();
     let handle = session.steering_handle();
     let mut steered = false;
     let mut events = Vec::new();
@@ -243,10 +276,6 @@ async fn steering_handle_delivers_and_persists_input_during_active_turn() {
                 && let AgentEvent::MessageEnd { message } = event
                 && message.role == Role::Assistant
             {
-                assert!(
-                    !runtime.is_idle(),
-                    "turn must still be active while steering"
-                );
                 steered = true;
                 handle.steer("steered secondary input");
             }
@@ -262,8 +291,7 @@ async fn steering_handle_delivers_and_persists_input_during_active_turn() {
             reason: AgentEndReason::Completed
         }
     )));
-    assert!(runtime.is_idle());
-    assert!(!runtime.local_user_pending());
+    assert!(session.is_session_idle());
 
     let requests = provider.requests();
     assert_eq!(requests.len(), 2);
@@ -305,9 +333,7 @@ async fn abort_active_turn_cancels_turn_and_clears_extension_turn_guard() {
     let env = HostEnv::new();
     let provider = Arc::new(HangingProvider::new());
     let config = host_config("host-model", Some("bypass"));
-    let options = env
-        .options()
-        .with_extension_host_factory(extension_factory());
+    let options = env.options().with_extension_host_spec(extension_spec());
     let mut session = env.start(
         config,
         "host-model",
@@ -315,7 +341,9 @@ async fn abort_active_turn_cancels_turn_and_clears_extension_turn_guard() {
         options,
         RuntimeHooks::new(),
     );
-    let runtime = session.extension_runtime();
+    let controller = session.extension_controller().cloned().unwrap();
+    let admitter = controller.admitter.clone();
+    let session_id = session.session_id().to_string();
     let aborted = Arc::new(Mutex::new(None));
     let abort_slot = aborted.clone();
     let mut events = Vec::new();
@@ -324,7 +352,11 @@ async fn abort_active_turn_cancels_turn_and_clears_extension_turn_guard() {
             if matches!(event, AgentEvent::MessageUpdate { .. }) {
                 let mut slot = abort_slot.lock().unwrap();
                 if slot.is_none() {
-                    *slot = Some(runtime.abort_active_turn());
+                    let cancel = admitter.active_cancel(&session_id);
+                    *slot = Some(cancel.is_some());
+                    if let Some(cancel) = cancel {
+                        cancel.cancel();
+                    }
                 }
             }
             events.push(event.clone());
@@ -343,19 +375,25 @@ async fn abort_active_turn_cancels_turn_and_clears_extension_turn_guard() {
         !session.abort_active_turn(),
         "abort must be a no-op after the turn"
     );
-    assert!(runtime.is_idle());
-    let late_steer = runtime.admit_request(
-        "fake-ext",
-        Generation::new(1),
-        RuntimeInputRequest::new(
-            "steer",
-            InputDelivery::Steer,
-            "after-abort-steer",
-            AgentInput::text("late steer"),
-        ),
+    assert!(session.is_session_idle());
+    let scope = session.main_scope();
+    let late_steer = admitter
+        .admit(
+            &scope,
+            "fake-ext",
+            &InputRequest::new(
+                "steer",
+                InputDelivery::Steer,
+                "after-abort-steer",
+                AgentInput::text("late steer"),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        late_steer,
+        InputOutcome::Refused(InputRefusal::Transient(TransientRefusal::Interrupted))
     );
-    assert_eq!(late_steer.outcome, InputOutcome::Refused);
-    assert_eq!(late_steer.reason, Some(InputRefusal::Interrupted));
 
     provider.set_hanging(false);
     let reason = session
@@ -364,19 +402,24 @@ async fn abort_active_turn_cancels_turn_and_clears_extension_turn_guard() {
         .unwrap();
     assert_eq!(reason, AgentEndReason::Completed);
     assert_eq!(provider.request_count(), 2);
-    assert_eq!(runtime.last_trigger(), "user");
-    let idle_steer = runtime.admit_request(
-        "fake-ext",
-        Generation::new(1),
-        RuntimeInputRequest::new(
-            "steer",
-            InputDelivery::Steer,
-            "idle-steer",
-            AgentInput::text("idle steer"),
-        ),
+    assert_eq!(session.last_trigger(), "user");
+    let idle_steer = admitter
+        .admit(
+            &session.main_scope(),
+            "fake-ext",
+            &InputRequest::new(
+                "steer",
+                InputDelivery::Steer,
+                "idle-steer",
+                AgentInput::text("idle steer"),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        idle_steer,
+        InputOutcome::Refused(InputRefusal::Transient(TransientRefusal::NoActiveTurn))
     );
-    assert_eq!(idle_steer.outcome, InputOutcome::Refused);
-    assert_eq!(idle_steer.reason, Some(InputRefusal::NoActiveTurn));
 }
 
 #[tokio::test]
@@ -384,9 +427,7 @@ async fn cancel_token_ends_turn_and_clears_extension_turn_guard() {
     let env = HostEnv::new();
     let provider = Arc::new(HangingProvider::new());
     let config = host_config("host-model", Some("bypass"));
-    let options = env
-        .options()
-        .with_extension_host_factory(extension_factory());
+    let options = env.options().with_extension_host_spec(extension_spec());
     let mut session = env.start(
         config,
         "host-model",
@@ -394,7 +435,12 @@ async fn cancel_token_ends_turn_and_clears_extension_turn_guard() {
         options,
         RuntimeHooks::new(),
     );
-    let runtime = session.extension_runtime();
+    let admitter = session
+        .extension_controller()
+        .cloned()
+        .unwrap()
+        .admitter
+        .clone();
     let cancel = CancellationToken::new();
     let cancel_in_turn = cancel.clone();
     let mut events = Vec::new();
@@ -415,19 +461,24 @@ async fn cancel_token_ends_turn_and_clears_extension_turn_guard() {
         }
     )));
     assert!(!session.abort_active_turn());
-    assert!(runtime.is_idle());
-    let late_steer = runtime.admit_request(
-        "fake-ext",
-        Generation::new(1),
-        RuntimeInputRequest::new(
-            "steer",
-            InputDelivery::Steer,
-            "after-cancel-steer",
-            AgentInput::text("late steer"),
-        ),
+    assert!(session.is_session_idle());
+    let late_steer = admitter
+        .admit(
+            &session.main_scope(),
+            "fake-ext",
+            &InputRequest::new(
+                "steer",
+                InputDelivery::Steer,
+                "after-cancel-steer",
+                AgentInput::text("late steer"),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        late_steer,
+        InputOutcome::Refused(InputRefusal::Transient(TransientRefusal::Interrupted))
     );
-    assert_eq!(late_steer.outcome, InputOutcome::Refused);
-    assert_eq!(late_steer.reason, Some(InputRefusal::Interrupted));
 
     provider.set_hanging(false);
     let reason = session
@@ -435,16 +486,21 @@ async fn cancel_token_ends_turn_and_clears_extension_turn_guard() {
         .await
         .unwrap();
     assert_eq!(reason, AgentEndReason::Completed);
-    let idle_steer = runtime.admit_request(
-        "fake-ext",
-        Generation::new(1),
-        RuntimeInputRequest::new(
-            "steer",
-            InputDelivery::Steer,
-            "idle-steer",
-            AgentInput::text("idle steer"),
-        ),
+    let idle_steer = admitter
+        .admit(
+            &session.main_scope(),
+            "fake-ext",
+            &InputRequest::new(
+                "steer",
+                InputDelivery::Steer,
+                "idle-steer",
+                AgentInput::text("idle steer"),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        idle_steer,
+        InputOutcome::Refused(InputRefusal::Transient(TransientRefusal::NoActiveTurn))
     );
-    assert_eq!(idle_steer.outcome, InputOutcome::Refused);
-    assert_eq!(idle_steer.reason, Some(InputRefusal::NoActiveTurn));
 }

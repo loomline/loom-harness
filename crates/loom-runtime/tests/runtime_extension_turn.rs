@@ -7,19 +7,21 @@ use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, ContentBlock, Message, ModelEvent,
     ModelProvider, Role,
 };
-use loom_ext::{
-    Generation, InputDelivery, InputOutcome, InputRefusal, JobStatus, ModelCompleteRequest,
-    RuntimeInputRequest,
+use loom_ext::abi::{
+    InputDelivery, InputOutcome, InputRefusal, InputRequest, SERVICE_INPUT_ADMISSION, SERVICE_JOBS,
+    TransientRefusal,
 };
+use loom_ext_host::JobStatus;
 use loom_runtime::{RuntimeHooks, RuntimeSession, SessionOptions};
 use loom_session::EntryKind;
 use loom_testing::ScriptedProvider;
+use serde_json::json;
 
-use extension_support::{HangingProvider, RecordingFactory, snapshot_with_extension};
+use extension_support::{HangingProvider, TestExt, invoke_service, spec_for_ext};
 use session_support::{TestEnv, bypass_config};
 
-fn request(trigger: &str, delivery: InputDelivery, key: &str, text: &str) -> RuntimeInputRequest {
-    RuntimeInputRequest::new(trigger, delivery, key, AgentInput::text(text))
+fn request(trigger: &str, delivery: InputDelivery, key: &str, text: &str) -> InputRequest {
+    InputRequest::new(trigger, delivery, key, AgentInput::text(text))
 }
 
 fn start_with(
@@ -40,14 +42,11 @@ fn start_with(
     .unwrap()
 }
 
-fn optioned_with_factory(env: &TestEnv, factory: Arc<RecordingFactory>) -> SessionOptions {
+fn optioned_with_ext(env: &TestEnv) -> SessionOptions {
+    let ext = Arc::new(TestExt::new("fake-ext"));
     env.options()
         .with_config_dir(env.config_dir.clone())
-        .with_extension_host_factory(factory)
-}
-
-fn snapshot() -> Arc<loom_ext::ExtensionSnapshot> {
-    snapshot_with_extension("fake-ext", 1, |_| {})
+        .with_extension_host_spec(spec_for_ext(ext))
 }
 
 fn scripted_provider(responses: Vec<Message>) -> Arc<ScriptedProvider> {
@@ -74,16 +73,19 @@ fn is_plain_user_message(entry: &loom_session::SessionEntry, text: &str) -> bool
     )
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn steered_extension_input_reaches_next_model_call_without_duplicate_entry() {
     let env = TestEnv::new();
     let provider = scripted_provider(vec![
         Message::assistant_text("first"),
         Message::assistant_text("second"),
     ]);
-    let factory = Arc::new(RecordingFactory::new(snapshot()));
-    let mut session = start_with(&env, provider.clone(), optioned_with_factory(&env, factory));
-    let runtime = session.extension_runtime();
+    let mut session = start_with(&env, provider.clone(), optioned_with_ext(&env));
+    let controller = session
+        .extension_controller()
+        .expect("extension controller")
+        .clone();
+    let scope = session.main_scope();
     let admission = Arc::new(Mutex::new(None));
     let mut steered = false;
     let reason = session
@@ -93,17 +95,31 @@ async fn steered_extension_input_reaches_next_model_call_without_duplicate_entry
                 && message.role == Role::Assistant
             {
                 steered = true;
-                let result = runtime.admit_request(
-                    "fake-ext",
-                    Generation::new(1),
-                    request(
-                        "user-steer",
-                        InputDelivery::Steer,
-                        "steer-1",
-                        "steered extension input",
-                    ),
-                );
-                *admission.lock().unwrap() = Some((result.outcome, result.reason, result.wake));
+                let controller = controller.clone();
+                let scope = scope.clone();
+                let result = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async move {
+                        let req = request(
+                            "user-steer",
+                            InputDelivery::Steer,
+                            "steer-1",
+                            "steered extension input",
+                        );
+                        let value = invoke_service(
+                            &controller.host,
+                            "fake-ext",
+                            1,
+                            scope,
+                            SERVICE_INPUT_ADMISSION,
+                            "request_input",
+                            serde_json::to_value(&req).unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                        serde_json::from_value::<InputOutcome>(value).unwrap()
+                    })
+                });
+                *admission.lock().unwrap() = Some(result);
             }
         })
         .await
@@ -112,7 +128,9 @@ async fn steered_extension_input_reaches_next_model_call_without_duplicate_entry
     assert!(steered);
     assert_eq!(
         admission.lock().unwrap().clone(),
-        Some((InputOutcome::Started, None, false))
+        Some(InputOutcome::Admitted {
+            delivery: InputDelivery::Steer
+        })
     );
 
     let requests = provider.requests();
@@ -161,19 +179,22 @@ async fn steered_extension_input_reaches_next_model_call_without_duplicate_entry
         projected[2].content,
         vec![ContentBlock::text("steered extension input")]
     );
-    assert_eq!(runtime.last_trigger(), "user");
+    assert_eq!(session.last_trigger(), "user");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queued_extension_input_waits_for_follow_up_wake_turn() {
     let env = TestEnv::new();
     let provider = scripted_provider(vec![
         Message::assistant_text("first"),
         Message::assistant_text("second"),
     ]);
-    let factory = Arc::new(RecordingFactory::new(snapshot()));
-    let mut session = start_with(&env, provider.clone(), optioned_with_factory(&env, factory));
-    let runtime = session.extension_runtime();
+    let mut session = start_with(&env, provider.clone(), optioned_with_ext(&env));
+    let controller = session
+        .extension_controller()
+        .expect("extension controller")
+        .clone();
+    let scope = session.main_scope();
     let admission = Arc::new(Mutex::new(None));
     let mut queued = false;
     let reason = session
@@ -183,17 +204,31 @@ async fn queued_extension_input_waits_for_follow_up_wake_turn() {
                 && message.role == Role::Assistant
             {
                 queued = true;
-                let result = runtime.admit_request(
-                    "fake-ext",
-                    Generation::new(1),
-                    request(
-                        "note",
-                        InputDelivery::Queue,
-                        "queue-1",
-                        "queued extension input",
-                    ),
-                );
-                *admission.lock().unwrap() = Some((result.outcome, result.reason, result.wake));
+                let controller = controller.clone();
+                let scope = scope.clone();
+                let result = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async move {
+                        let req = request(
+                            "note",
+                            InputDelivery::Queue,
+                            "queue-1",
+                            "queued extension input",
+                        );
+                        let value = invoke_service(
+                            &controller.host,
+                            "fake-ext",
+                            1,
+                            scope,
+                            SERVICE_INPUT_ADMISSION,
+                            "request_input",
+                            serde_json::to_value(&req).unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                        serde_json::from_value::<InputOutcome>(value).unwrap()
+                    })
+                });
+                *admission.lock().unwrap() = Some(result);
             }
         })
         .await
@@ -202,7 +237,9 @@ async fn queued_extension_input_waits_for_follow_up_wake_turn() {
     assert!(queued);
     assert_eq!(
         admission.lock().unwrap().clone(),
-        Some((InputOutcome::Queued, None, true))
+        Some(InputOutcome::Admitted {
+            delivery: InputDelivery::Queue
+        })
     );
     assert_eq!(provider.requests().len(), 1, "queued input must not steer");
 
@@ -215,7 +252,7 @@ async fn queued_extension_input_waits_for_follow_up_wake_turn() {
         .await
         .unwrap();
     assert_eq!(reason, AgentEndReason::Completed);
-    assert_eq!(runtime.last_trigger(), "extension:fake-ext");
+    assert_eq!(session.last_trigger(), "extension:fake-ext");
 
     let requests = provider.requests();
     assert_eq!(requests.len(), 2);
@@ -264,24 +301,32 @@ async fn queued_extension_input_waits_for_follow_up_wake_turn() {
 async fn cancelled_turn_marks_interrupted_and_cancels_extension_jobs() {
     let env = TestEnv::new();
     let provider = Arc::new(HangingProvider::new());
-    let factory = Arc::new(RecordingFactory::new(snapshot()));
-    let mut session = start_with(&env, provider.clone(), optioned_with_factory(&env, factory));
-    let runtime = session.extension_runtime();
-    let generation = Generation::new(1);
-    let job_id = runtime
-        .submit_model_complete(
-            "fake-ext",
-            generation,
-            ModelCompleteRequest {
-                purpose: "background-summary".to_string(),
-                system: None,
-                messages: vec![Message::user("job input")],
-                max_tokens: None,
-                idempotency_key: Some("job-1".to_string()),
-            },
-        )
-        .unwrap();
-    assert_eq!(runtime.active_job_count(), 1);
+    let mut session = start_with(&env, provider.clone(), optioned_with_ext(&env));
+    let controller = session
+        .extension_controller()
+        .expect("extension controller")
+        .clone();
+    let scope = session.main_scope();
+    let session_id = session.session_id().to_string();
+    let submitted = invoke_service(
+        &controller.host,
+        "fake-ext",
+        1,
+        scope.clone(),
+        SERVICE_JOBS,
+        "submit_model_job",
+        json!({
+            "request": {
+                "purpose": "background-summary",
+                "messages": [Message::user("job input")],
+                "idempotency_key": "job-1"
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let job_id = submitted["job_id"].as_str().unwrap().to_string();
+    assert_eq!(controller.jobs.active_job_count(&session_id), 1);
 
     let cancel = CancellationToken::new();
     let cancel_in_turn = cancel.clone();
@@ -302,30 +347,39 @@ async fn cancelled_turn_marks_interrupted_and_cancels_extension_jobs() {
             reason: AgentEndReason::Cancelled
         }
     )));
-    assert_eq!(runtime.active_job_count(), 0);
-    let info = runtime
-        .job_status("fake-ext", generation, &job_id)
-        .unwrap()
+    assert_eq!(controller.jobs.active_job_count(&session_id), 0);
+    let record = controller
+        .jobs
+        .get_record(&session_id, &job_id)
         .expect("job record retained");
-    assert_eq!(info.status, JobStatus::Cancelled);
     assert_eq!(
-        info.status,
+        record.status,
         JobStatus::Cancelled,
         "turn cancellation must cancel active extension jobs"
     );
 
-    let refused = runtime.admit_request(
+    let refused_val = invoke_service(
+        &controller.host,
         "fake-ext",
-        generation,
-        request(
+        1,
+        scope,
+        SERVICE_INPUT_ADMISSION,
+        "request_input",
+        serde_json::to_value(request(
             "user",
             InputDelivery::StartIfIdle,
             "after-cancel",
             "blocked",
-        ),
+        ))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let refused: InputOutcome = serde_json::from_value(refused_val).unwrap();
+    assert_eq!(
+        refused,
+        InputOutcome::Refused(InputRefusal::Transient(TransientRefusal::Interrupted))
     );
-    assert_eq!(refused.outcome, InputOutcome::Refused);
-    assert_eq!(refused.reason, Some(InputRefusal::Interrupted));
 
     provider.set_hanging(false);
     let reason = session
@@ -333,38 +387,48 @@ async fn cancelled_turn_marks_interrupted_and_cancels_extension_jobs() {
         .await
         .unwrap();
     assert_eq!(reason, AgentEndReason::Completed);
-    assert_eq!(runtime.last_trigger(), "user");
+    assert_eq!(session.last_trigger(), "user");
 }
 
 #[tokio::test]
 async fn abort_active_turn_cancels_extension_jobs_and_clears_active_cancel() {
     let env = TestEnv::new();
     let provider = Arc::new(HangingProvider::new());
-    let factory = Arc::new(RecordingFactory::new(snapshot()));
-    let mut session = start_with(&env, provider.clone(), optioned_with_factory(&env, factory));
-    let runtime = session.extension_runtime();
-    let generation = Generation::new(1);
-    let job_id = runtime
-        .submit_model_complete(
-            "fake-ext",
-            generation,
-            ModelCompleteRequest {
-                purpose: "background-summary".to_string(),
-                system: None,
-                messages: vec![Message::user("job input")],
-                max_tokens: None,
-                idempotency_key: Some("job-abort".to_string()),
-            },
-        )
-        .unwrap();
-    assert_eq!(runtime.active_job_count(), 1);
+    let mut session = start_with(&env, provider.clone(), optioned_with_ext(&env));
+    let controller = session
+        .extension_controller()
+        .expect("extension controller")
+        .clone();
+    let scope = session.main_scope();
+    let session_id = session.session_id().to_string();
+    let submitted = invoke_service(
+        &controller.host,
+        "fake-ext",
+        1,
+        scope.clone(),
+        SERVICE_JOBS,
+        "submit_model_job",
+        json!({
+            "request": {
+                "purpose": "background-summary",
+                "messages": [Message::user("job input")],
+                "idempotency_key": "job-abort"
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let job_id = submitted["job_id"].as_str().unwrap().to_string();
+    assert_eq!(controller.jobs.active_job_count(&session_id), 1);
 
     let aborted = Arc::new(Mutex::new(None));
     let abort_result = aborted.clone();
+    let abort_ctrl = controller.clone();
+    let abort_sid = session_id.clone();
     let reason = session
         .run_turn("start", CancellationToken::new(), &mut |event| {
             if matches!(event, AgentEvent::MessageUpdate { .. }) {
-                let aborted_now = runtime.abort_active_turn();
+                let aborted_now = abort_ctrl.session_control.abort_session(&abort_sid);
                 let mut slot = abort_result.lock().unwrap();
                 if slot.is_none() {
                     *slot = Some(aborted_now);
@@ -375,29 +439,42 @@ async fn abort_active_turn_cancels_extension_jobs_and_clears_active_cancel() {
         .unwrap();
     assert_eq!(reason, AgentEndReason::Cancelled);
     assert_eq!(*aborted.lock().unwrap(), Some(true));
-    assert_eq!(runtime.active_job_count(), 0);
-    let info = runtime
-        .job_status("fake-ext", generation, &job_id)
-        .unwrap()
+    assert_eq!(controller.jobs.active_job_count(&session_id), 0);
+    let record = controller
+        .jobs
+        .get_record(&session_id, &job_id)
         .expect("job record retained");
-    assert_eq!(info.status, JobStatus::Cancelled);
+    assert_eq!(record.status, JobStatus::Cancelled);
     assert!(!session.abort_active_turn());
-    let refused = runtime.admit_request(
+    let refused_val = invoke_service(
+        &controller.host,
         "fake-ext",
-        generation,
-        request("user", InputDelivery::StartIfIdle, "after-abort", "blocked"),
+        1,
+        scope,
+        SERVICE_INPUT_ADMISSION,
+        "request_input",
+        serde_json::to_value(request(
+            "user",
+            InputDelivery::StartIfIdle,
+            "after-abort",
+            "blocked",
+        ))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let refused: InputOutcome = serde_json::from_value(refused_val).unwrap();
+    assert_eq!(
+        refused,
+        InputOutcome::Refused(InputRefusal::Transient(TransientRefusal::Interrupted))
     );
-    assert_eq!(refused.outcome, InputOutcome::Refused);
-    assert_eq!(refused.reason, Some(InputRefusal::Interrupted));
 }
 
 #[tokio::test]
 async fn run_wake_turn_without_extension_match_uses_background_trigger() {
     let env = TestEnv::new();
     let provider = scripted_provider(vec![Message::assistant_text("woken")]);
-    let factory = Arc::new(RecordingFactory::new(snapshot()));
-    let mut session = start_with(&env, provider, optioned_with_factory(&env, factory));
-    let runtime = session.extension_runtime();
+    let mut session = start_with(&env, provider, optioned_with_ext(&env));
     let reason = session
         .run_wake_turn(
             AgentInput::text("background wake"),
@@ -407,7 +484,7 @@ async fn run_wake_turn_without_extension_match_uses_background_trigger() {
         .await
         .unwrap();
     assert_eq!(reason, AgentEndReason::Completed);
-    assert_eq!(runtime.last_trigger(), "background");
+    assert_eq!(session.last_trigger(), "background");
     let projected = session.project().unwrap();
     let roles: Vec<Role> = projected.iter().map(|message| message.role).collect();
     assert_eq!(roles, vec![Role::Assistant]);

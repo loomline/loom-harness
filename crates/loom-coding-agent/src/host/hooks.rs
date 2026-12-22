@@ -14,7 +14,7 @@ use loom_core::{
     CancellationToken, CompactionTrigger, HookRegistry, LoomError, Message, Middleware,
     ModelCallNext, ModelRequest, ModelStream, PermissionBroker, PermissionMode, Tool, ToolOrigin,
 };
-use loom_ext::BackgroundWorkSummary;
+use loom_ext::abi::BackgroundWorkSummary;
 use loom_providers::ModelCatalog;
 use loom_resources::{ResourceSet, SkillTool};
 use loom_runtime::session::{
@@ -151,10 +151,6 @@ struct CodingShutdownHook {
 
 impl ShutdownHook for CodingShutdownHook {
     fn shutdown(&self) {
-        if let Some(runtime) = self.state.extension_runtime() {
-            runtime.set_shutdown();
-            runtime.cancel_all_jobs();
-        }
         self.state.subagent().shutdown();
     }
 }
@@ -195,7 +191,7 @@ fn delegate_description_for(
     candidate.params = context.resolved.params.clone();
     candidate.model_info = Some(context.resolved.info.clone());
     candidate.resources = Arc::new(context.resources.clone());
-    candidate.extension_definitions = state.merged_extension_definitions(context.extension_host);
+    candidate.extension_definitions = state.merged_extension_definitions(context.composite_host);
     let catalog = match &candidate.services {
         Some(services) => services.build_model_catalog(&candidate.config),
         None => crate::config::build_catalog(&candidate.config),

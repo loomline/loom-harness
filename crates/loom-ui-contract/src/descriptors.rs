@@ -212,7 +212,7 @@ pub fn validate_ui_descriptors(descriptors: &[UiDescriptor]) -> Result<(), UiCon
         return Err(UiContractError::invalid(
             reason,
             "ui_descriptors",
-            format!("descriptor count exceeds {MAX_UI_DESCRIPTORS}"),
+            format!("UI descriptor limit reached: maximum {MAX_UI_DESCRIPTORS} entries"),
         ));
     }
     let mut seen = BTreeSet::new();
@@ -270,7 +270,9 @@ pub fn validate_ui_render_descriptors(
         return Err(UiContractError::invalid(
             reason,
             "ui_render_descriptors",
-            format!("render descriptor count exceeds {MAX_UI_RENDER_DESCRIPTORS}"),
+            format!(
+                "UI render descriptor limit reached: maximum {MAX_UI_RENDER_DESCRIPTORS} entries"
+            ),
         ));
     }
     let mut seen = BTreeSet::new();

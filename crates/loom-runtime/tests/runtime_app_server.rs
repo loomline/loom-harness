@@ -260,10 +260,7 @@ async fn backend_run_wake_turn_delegates_to_session_wake_semantics() {
         })
         .collect();
     assert_eq!(plain_user_messages, vec!["start".to_string()]);
-    assert_eq!(
-        backend.session().extension_runtime().last_trigger(),
-        "background"
-    );
+    assert_eq!(backend.session().last_trigger(), "background");
 }
 
 #[tokio::test]

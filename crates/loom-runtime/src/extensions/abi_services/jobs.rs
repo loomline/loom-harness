@@ -1,7 +1,7 @@
 //! Auxiliary model job executor plugged into [`ScopedJobService`].
 
-use std::collections::BTreeMap;
-use std::sync::{Arc, RwLock, Weak};
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -9,7 +9,7 @@ use loom_core::{
     CancellationToken, ErrorKind, LoomError, Message, ModelEvent, ModelParams, ModelProvider,
     ModelRequest, Usage,
 };
-use loom_ext::abi::{AbiExecutionScope, LifecycleEvent};
+use loom_ext::abi::{AbiExecutionScope, LifecycleEvent, ServiceError};
 use loom_ext_host::{
     CompositeExtensionHost, ExtensionRuntimeSettings, JobCompletionSink, JobExecutor, JobRecord,
     JobStatus,
@@ -37,17 +37,31 @@ pub struct ModelRuntimeContext {
 pub struct RuntimeJobExecutor {
     store: Arc<dyn SessionStore>,
     settings: ExtensionRuntimeSettings,
+    log_namespace: String,
     model_context: RwLock<Option<ModelRuntimeContext>>,
     usage_observer: RwLock<Option<UsageObserver>>,
+    started_written: Mutex<HashSet<(String, String)>>,
+    terminal_written: Mutex<HashSet<(String, String)>>,
 }
 
 impl RuntimeJobExecutor {
     pub fn new(store: Arc<dyn SessionStore>, settings: ExtensionRuntimeSettings) -> Self {
+        Self::with_log_namespace(store, settings, loom_ext_host::DEFAULT_JOB_LOG_NAMESPACE)
+    }
+
+    pub fn with_log_namespace(
+        store: Arc<dyn SessionStore>,
+        settings: ExtensionRuntimeSettings,
+        log_namespace: impl Into<String>,
+    ) -> Self {
         Self {
             store,
             settings,
+            log_namespace: log_namespace.into(),
             model_context: RwLock::new(None),
             usage_observer: RwLock::new(None),
+            started_written: Mutex::new(HashSet::new()),
+            terminal_written: Mutex::new(HashSet::new()),
         }
     }
 
@@ -88,8 +102,29 @@ impl RuntimeJobExecutor {
         record: &JobRecord,
         status: &str,
         result: Option<&Value>,
-        error: Option<&str>,
+        error: Option<&Value>,
     ) {
+        let key = (record.session_id.clone(), record.job_id.clone());
+        let is_started = status == "started";
+        let is_terminal = matches!(status, "completed" | "failed" | "cancelled");
+        if is_started
+            && !self
+                .started_written
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key.clone())
+        {
+            return;
+        }
+        if is_terminal
+            && !self
+                .terminal_written
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key)
+        {
+            return;
+        }
         let purpose = record
             .request
             .get("purpose")
@@ -104,11 +139,17 @@ impl RuntimeJobExecutor {
             "purpose": purpose,
             "status": status,
         });
+        if let Some(branch) = record.branch.as_deref() {
+            data["branch"] = Value::String(branch.to_string());
+        }
+        if let Some(idem_key) = record.idempotency_key.as_deref() {
+            data["idempotency_key"] = Value::String(idem_key.to_string());
+        }
         if let Some(result) = result {
             data["result"] = result.clone();
         }
         if let Some(error) = error {
-            data["error"] = Value::String(error.to_string());
+            data["error"] = error.clone();
         }
         if let Err(err) = self.store.append(
             &record.session_id,
@@ -125,10 +166,182 @@ impl RuntimeJobExecutor {
             );
         }
     }
+
+    fn load_branch_jobs(
+        &self,
+        session_id: &str,
+        extension_id: Option<&str>,
+    ) -> BTreeMap<String, Value> {
+        let mut jobs = BTreeMap::new();
+        let Ok(session) = self.store.load(session_id) else {
+            return jobs;
+        };
+        let Ok(path) = session.current_path() else {
+            return jobs;
+        };
+        for entry in &path {
+            if let EntryKind::Custom {
+                namespace: Some(ns),
+                data,
+            } = &entry.kind
+                && ns == &self.log_namespace
+                && let Some(job_id) = data.get("job_id").and_then(Value::as_str)
+                && data
+                    .get("extension_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|ext| extension_id.is_none_or(|wanted| wanted == ext))
+            {
+                let mut view = data.clone();
+                if let Some(obj) = view.as_object_mut() {
+                    obj.remove("record");
+                }
+                jobs.insert(job_id.to_string(), view);
+            }
+        }
+        jobs
+    }
+}
+
+fn active_branch_head(
+    store: &dyn SessionStore,
+    session_id: &str,
+    namespace: &str,
+) -> Option<String> {
+    let session = store.load(session_id).ok()?;
+    let path = session.current_path().ok()?;
+    path.iter()
+        .rev()
+        .find(|entry| {
+            !matches!(
+                &entry.kind,
+                EntryKind::Custom {
+                    namespace: Some(ns),
+                    ..
+                } if ns == namespace
+            )
+        })
+        .map(|entry| entry.id.clone())
+}
+
+fn branch_contains_entry(store: &dyn SessionStore, session_id: &str, entry_id: &str) -> bool {
+    let Ok(session) = store.load(session_id) else {
+        return false;
+    };
+    let Ok(path) = session.current_path() else {
+        return false;
+    };
+    path.iter().any(|entry| entry.id == entry_id)
 }
 
 #[async_trait]
 impl JobExecutor for RuntimeJobExecutor {
+    fn prepare(&self, record: &mut JobRecord) {
+        record.branch =
+            active_branch_head(self.store.as_ref(), &record.session_id, &record.namespace);
+    }
+
+    fn validate(&self, record: &JobRecord) -> Result<(), ServiceError> {
+        let context = self.model_context().ok_or_else(|| {
+            ServiceError::Internal(
+                "no model context configured for extension model jobs".to_string(),
+            )
+        })?;
+        parse_model_job_request(&record.request, context.max_output_tokens)
+            .map(|_| ())
+            .map_err(ServiceError::InvalidParams)
+    }
+
+    fn on_started(&self, record: &JobRecord) {
+        self.append_job_entry(record, "started", None, None);
+    }
+
+    fn on_cancelled(&self, record: &JobRecord) {
+        self.append_job_entry(record, "cancelled", None, None);
+    }
+
+    fn find_idempotent(
+        &self,
+        scope: &AbiExecutionScope,
+        extension_id: &str,
+        branch: Option<&str>,
+        idempotency_key: &str,
+    ) -> Option<String> {
+        self.load_branch_jobs(&scope.session_id, Some(extension_id))
+            .into_values()
+            .find(|job| {
+                job.get("idempotency_key").and_then(Value::as_str) == Some(idempotency_key)
+                    && job.get("branch").and_then(Value::as_str) == branch
+            })
+            .and_then(|job| {
+                job.get("job_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+    }
+
+    fn lookup_durable(
+        &self,
+        scope: &AbiExecutionScope,
+        extension_id: Option<&str>,
+        job_id: &str,
+    ) -> Option<Value> {
+        self.load_branch_jobs(&scope.session_id, extension_id)
+            .remove(job_id)
+    }
+
+    fn list_durable(&self, scope: &AbiExecutionScope, extension_id: Option<&str>) -> Vec<Value> {
+        self.load_branch_jobs(&scope.session_id, extension_id)
+            .into_values()
+            .collect()
+    }
+
+    fn is_visible_on_active_branch(&self, scope: &AbiExecutionScope, record: &JobRecord) -> bool {
+        match record.branch.as_deref() {
+            Some(branch) => branch_contains_entry(self.store.as_ref(), &scope.session_id, branch),
+            None => true,
+        }
+    }
+
+    fn format_record(&self, record: &JobRecord) -> Option<Value> {
+        let purpose = record
+            .request
+            .get("purpose")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let status = match record.status {
+            JobStatus::Pending | JobStatus::Running => "started",
+            JobStatus::Completed => "completed",
+            JobStatus::Failed => "failed",
+            JobStatus::Cancelled => "cancelled",
+        };
+        let mut view = json!({
+            "job_id": record.job_id,
+            "extension_id": record.extension_id,
+            "generation": record.generation,
+            "session_id": record.session_id,
+            "purpose": purpose,
+            "status": status,
+        });
+        if let Some(branch) = record.branch.as_deref() {
+            view["branch"] = Value::String(branch.to_string());
+        }
+        if let Some(idem_key) = record.idempotency_key.as_deref() {
+            view["idempotency_key"] = Value::String(idem_key.to_string());
+        }
+        if let Some(result) = record.result.as_ref() {
+            view["result"] = result.clone();
+        }
+        if record.status == JobStatus::Failed
+            && let Some(err_msg) = record.error.as_deref()
+        {
+            let err_json = serde_json::to_value(LoomError::new(ErrorKind::Upstream, err_msg)).ok();
+            if let Some(err_json) = err_json {
+                view["error"] = err_json;
+            }
+        }
+        Some(view)
+    }
+
     async fn run(&self, record: JobRecord, cancel: CancellationToken) -> Result<Value, String> {
         let context = self
             .model_context()
@@ -180,7 +393,9 @@ impl JobExecutor for RuntimeJobExecutor {
                 Ok(value)
             }
             JobOutcome::Failed(error) => {
-                self.append_job_entry(&record, "failed", None, Some(&error));
+                let err_json = serde_json::to_value(LoomError::new(ErrorKind::Upstream, &error))
+                    .unwrap_or_else(|_| Value::String(error.clone()));
+                self.append_job_entry(&record, "failed", None, Some(&err_json));
                 Err(error)
             }
             JobOutcome::Cancelled => {
@@ -260,12 +475,44 @@ pub fn recover_abandoned_jobs(
             latest.insert(job_id.to_string(), data.clone());
         }
     }
+    let branch_head = path
+        .iter()
+        .rev()
+        .find(|entry| {
+            !matches!(
+                &entry.kind,
+                EntryKind::Custom {
+                    namespace: Some(ns),
+                    ..
+                } if ns == namespace
+            )
+        })
+        .map(|entry| entry.id.clone());
+    let mut terminal_ids: HashSet<String> = HashSet::new();
+    for entry in &session.entries {
+        if let EntryKind::Custom {
+            namespace: Some(ns),
+            data,
+        } = &entry.kind
+            && ns == namespace
+            && let Some(job_id) = data.get("job_id").and_then(Value::as_str)
+            && matches!(
+                data.get("status").and_then(Value::as_str).unwrap_or(""),
+                "completed" | "failed" | "cancelled"
+            )
+        {
+            terminal_ids.insert(job_id.to_string());
+        }
+    }
     let mut recovered = 0usize;
-    for (_job_id, mut data) in latest {
+    for (job_id, mut data) in latest {
         let status = data.get("status").and_then(Value::as_str).unwrap_or("");
-        if matches!(status, "started" | "pending" | "running") {
+        if matches!(status, "started" | "pending" | "running") && !terminal_ids.contains(&job_id) {
             data["status"] = Value::String("cancelled".to_string());
             data["reason"] = Value::String("resumed".to_string());
+            if let Some(branch) = branch_head.as_deref() {
+                data["branch"] = Value::String(branch.to_string());
+            }
             if let Some(obj) = data.as_object_mut() {
                 obj.remove("result");
                 obj.remove("error");

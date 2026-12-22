@@ -22,6 +22,7 @@ pub mod contribution;
 pub mod manifest;
 pub mod origin;
 pub mod policy;
+pub mod runtime_types;
 pub mod scope;
 pub mod service;
 
@@ -55,6 +56,10 @@ pub use manifest::{
 pub use origin::{ExtensionId, ExtensionOrigin};
 pub use policy::{
     BuiltinDisableSet, BuiltinKind, BuiltinPolicy, BuiltinPolicyEntry, parse_builtin_selector,
+};
+pub use runtime_types::{
+    DEFAULT_MAX_CONSECUTIVE_TURNS, DEFAULT_MAX_PENDING_INPUTS, DEFAULT_MODEL_JOB_TIMEOUT_MS,
+    ExtensionRuntimeSettings, ExtensionWakeInput, SessionControlRequest,
 };
 pub use scope::{
     AbiExecutionScope, AgentKind, BackgroundWorkSummary, ScopePolicy, validate_capability_token,

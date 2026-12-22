@@ -250,4 +250,19 @@ pub trait RuntimeAdapter: Send + Sync {
         host_capabilities: &BTreeSet<String>,
         router: Arc<dyn HostServiceRouter>,
     ) -> Result<Box<dyn AdapterGeneration>, LoomError>;
+
+    /// Loads `specs` with the host's initial session execution scope so
+    /// top-level script setup calls (such as `append_entry` or UI descriptors)
+    /// target the real session instead of a placeholder extension scope.
+    async fn load_generation_with_scope(
+        &self,
+        generation: u64,
+        specs: &[ExtensionLoadSpec],
+        host_capabilities: &BTreeSet<String>,
+        router: Arc<dyn HostServiceRouter>,
+        _scope: &AbiExecutionScope,
+    ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
+        self.load_generation(generation, specs, host_capabilities, router)
+            .await
+    }
 }

@@ -395,6 +395,14 @@ pub trait CacheService: Send + Sync {
         extension_id: &str,
         key: &str,
     ) -> Result<bool, ServiceError>;
+
+    async fn list(
+        &self,
+        _scope: &AbiExecutionScope,
+        _extension_id: &str,
+    ) -> Result<Vec<String>, ServiceError> {
+        Ok(Vec::new())
+    }
 }
 
 /// Optional service for executing nested tool calls under the current scope.

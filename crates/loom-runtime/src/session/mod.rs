@@ -9,7 +9,6 @@
 
 pub mod build;
 pub mod compaction;
-pub mod extension;
 pub mod extensions;
 pub(crate) mod extensions_load;
 pub mod hooks;
@@ -30,7 +29,6 @@ use loom_core::{
     PermissionBroker, PermissionMode, SystemPrompt, ThinkingConfig, Tool, ToolOrigin, Toolkit,
     Usage,
 };
-use loom_ext::extension_session::ExtensionRuntime;
 use loom_policy::PermissionRule;
 use loom_providers::{ModelCatalog, ModelInfo};
 use loom_resources::ResourceSet;
@@ -43,6 +41,8 @@ use crate::catalog::{ResolvedModel, resolved_thinking, try_build_catalog_with_ba
 use crate::config::RuntimeConfig;
 #[cfg(feature = "app-server")]
 use crate::extension_ui::ExtensionUiSlot;
+#[cfg(feature = "extensions")]
+use crate::extensions::{ExtensionHostSpec, RuntimeExtensionController};
 #[cfg(feature = "mcp")]
 use crate::mcp::{McpManager, McpServerStatus};
 use crate::paths::SessionPaths;
@@ -51,7 +51,6 @@ use crate::services::{SessionOptions, SessionServices};
 use build::{PromptCapture, session_scope, tool_names_from_definitions};
 
 pub use compaction::{RuntimeCompactionHandler, latest_relevant_usage};
-pub use extension::{HostExtensionProvider, SessionExtensionProvider};
 use hooks::PlanState;
 pub use hooks::{
     BaseToolsProvider, CommandHandler, CommandHandlerFn, HostUiDescriptorsProvider,
@@ -108,11 +107,12 @@ pub struct RuntimeSession {
     pub(crate) permission_rules: Vec<PermissionRule>,
     pub(crate) permission_broker: Option<Arc<dyn PermissionBroker>>,
     pub(crate) plan_state: Option<Arc<dyn PlanState>>,
-    pub(crate) extension_provider: Option<Arc<dyn SessionExtensionProvider>>,
-    pub(crate) extension_host: Option<Arc<dyn loom_ext::ExtensionRuntimeHost>>,
+    #[cfg(feature = "extensions")]
+    pub(crate) extension_controller: Option<Arc<RuntimeExtensionController>>,
     #[cfg(feature = "extensions")]
     pub(crate) composite_host: Option<Arc<loom_ext_host::CompositeExtensionHost>>,
-    pub(crate) extensions: Option<crate::extensions::SessionExtensions>,
+    #[cfg(feature = "extensions")]
+    pub(crate) extension_spec: Option<ExtensionHostSpec>,
     pub(crate) session_id_shared: Arc<Mutex<String>>,
     #[cfg(feature = "app-server")]
     pub(crate) extension_ui_slot: ExtensionUiSlot,
@@ -121,8 +121,6 @@ pub struct RuntimeSession {
     #[cfg(feature = "app-server")]
     pub(crate) child_event_serializer:
         Arc<Mutex<Option<Arc<dyn loom_app_server::ChildEventSerializer>>>>,
-    pub(crate) extension_runtime: Option<Arc<ExtensionRuntime>>,
-    pub(crate) lazy_extension_runtime: std::sync::OnceLock<Arc<ExtensionRuntime>>,
     pub(crate) last_trigger: Mutex<String>,
     pub(crate) package_subagents: Vec<loom_subagent::SubagentDefinition>,
     pub(crate) custom_permission_modes: Vec<String>,
@@ -134,6 +132,7 @@ pub struct RuntimeSession {
     pub(crate) activated_groups: Vec<String>,
     #[cfg(feature = "mcp")]
     pub(crate) mcp: Option<McpManager>,
+    #[cfg_attr(not(feature = "extensions"), allow(dead_code))]
     pub(crate) last_extension_fingerprint: Option<u64>,
     pub(crate) shutdown_called: bool,
 }
@@ -240,21 +239,6 @@ impl RuntimeSession {
         #[cfg(feature = "app-server")]
         let extension_ui_slot = crate::extension_ui::extension_ui_slot();
         let initial_trigger = if initial_entries { "user" } else { "resume" };
-        let extensions_enabled =
-            !services.extensions_disabled() && config.extensions_host_enabled();
-        let has_extension_host = extensions_enabled
-            && (services.extension_host_factory().is_some()
-                || hooks.extension_host.is_some()
-                || hooks.extension_provider.is_some());
-        let extension_runtime = has_extension_host.then(|| {
-            let runtime = ExtensionRuntime::new(
-                store.clone(),
-                session_id_shared.clone(),
-                config.extension_runtime.clone(),
-            );
-            runtime.set_last_trigger(initial_trigger);
-            Arc::new(runtime)
-        });
         let custom_permission_modes = collect_custom_permission_modes(&services, &hooks);
         let initial_scope = {
             let metadata = hooks
@@ -262,9 +246,15 @@ impl RuntimeSession {
                 .as_ref()
                 .map(|provider| provider())
                 .unwrap_or_default();
-            let mut scope = session_scope(&session_id, &resolved, &permission_mode, metadata);
-            scope.trigger = Some(initial_trigger.to_string());
-            scope
+            session_scope(
+                &session_id,
+                &workspace,
+                services.config_dir(),
+                &resolved,
+                &permission_mode,
+                initial_trigger,
+                metadata,
+            )
         };
         let loaded = extensions::load_session_extensions(extensions::ExtensionLoadInputs {
             workspace: &workspace,
@@ -273,8 +263,6 @@ impl RuntimeSession {
             services: &services,
             store: store.clone(),
             session_id: session_id.clone(),
-            session_id_shared: session_id_shared.clone(),
-            extension_runtime: extension_runtime.as_deref(),
             #[cfg(feature = "app-server")]
             extension_ui_slot: &extension_ui_slot,
             resources,
@@ -283,21 +271,22 @@ impl RuntimeSession {
         })?;
         let resources = loaded.resources;
         let package_subagents = loaded.subagents;
-        let extension_host = loaded.host;
-        let extensions = loaded.extensions;
-        let extension_provider = loaded.provider;
+        let extension_errors = loaded.extension_errors;
         #[cfg(feature = "extensions")]
-        let composite_host = if extensions_enabled {
-            services.composite_host()
-        } else {
-            None
-        };
-        if let Some(extension_provider) = &extension_provider {
-            extension_provider.update_scope(&initial_scope);
+        let extension_controller = loaded.controller;
+        #[cfg(feature = "extensions")]
+        let composite_host = loaded.composite_host;
+        #[cfg(feature = "extensions")]
+        let extension_spec = loaded.spec;
+        #[cfg(feature = "extensions")]
+        if let Some(host) = &composite_host {
+            host.set_active_scope(initial_scope.clone());
         }
+        #[cfg_attr(not(feature = "extensions"), allow(unused_mut))]
         let mut selection_hooks = hooks.hooks.clone();
-        if let Some(provider) = &extension_provider {
-            for hook in provider.hooks().hooks() {
+        #[cfg(feature = "extensions")]
+        if let Some(host) = &composite_host {
+            for hook in host.contributions().hooks() {
                 selection_hooks.add(Arc::clone(hook));
             }
         }
@@ -318,18 +307,26 @@ impl RuntimeSession {
             hooks.env_keys.as_ref().map(|keys| keys.base_url.as_str()),
             &env,
         )?;
+        #[cfg_attr(not(feature = "extensions"), allow(unused_variables))]
         let selected_scope = {
             let metadata = hooks
                 .scope_metadata_provider
                 .as_ref()
                 .map(|provider| provider())
                 .unwrap_or_default();
-            let mut scope = session_scope(&session_id, &resolved, &permission_mode, metadata);
-            scope.trigger = Some(initial_trigger.to_string());
-            scope
+            session_scope(
+                &session_id,
+                &workspace,
+                services.config_dir(),
+                &resolved,
+                &permission_mode,
+                initial_trigger,
+                metadata,
+            )
         };
-        if let Some(extension_provider) = &extension_provider {
-            extension_provider.update_scope(&selected_scope);
+        #[cfg(feature = "extensions")]
+        if let Some(host) = &composite_host {
+            host.set_active_scope(selected_scope);
         }
         if let Some(validator) = &hooks.model_config_validator {
             validator.validate(&config, &catalog, &resolved)?;
@@ -345,7 +342,8 @@ impl RuntimeSession {
                 &services,
                 &config,
                 &resolved,
-                extension_provider.as_ref(),
+                #[cfg(feature = "extensions")]
+                composite_host.as_ref(),
                 &hooks,
             )?,
         };
@@ -384,11 +382,12 @@ impl RuntimeSession {
             permission_rules,
             permission_broker,
             plan_state,
-            extension_provider,
-            extension_host,
+            #[cfg(feature = "extensions")]
+            extension_controller,
             #[cfg(feature = "extensions")]
             composite_host,
-            extensions,
+            #[cfg(feature = "extensions")]
+            extension_spec,
             session_id_shared,
             #[cfg(feature = "app-server")]
             extension_ui_slot,
@@ -396,15 +395,13 @@ impl RuntimeSession {
             child_event_sink: Arc::new(Mutex::new(None)),
             #[cfg(feature = "app-server")]
             child_event_serializer: Arc::new(Mutex::new(None)),
-            extension_runtime,
-            lazy_extension_runtime: std::sync::OnceLock::new(),
             last_trigger: Mutex::new(initial_trigger.to_string()),
             package_subagents,
             custom_permission_modes,
             hook_config,
             prompt_capture: PromptCapture::new(),
             pending_steering: Arc::new(Mutex::new(Vec::new())),
-            extension_errors: Vec::new(),
+            extension_errors,
             reported_resource_errors: HashSet::new(),
             activated_groups: Vec::new(),
             #[cfg(feature = "mcp")]
@@ -469,8 +466,7 @@ impl RuntimeSession {
         self.resources.as_ref()
     }
 
-    /// Subagent definitions discovered from accepted packages in topological
-    /// dependency order.
+    /// Subagent definitions discovered from accepted packages and extensions.
     pub fn package_subagents(&self) -> &[loom_subagent::SubagentDefinition] {
         &self.package_subagents
     }
@@ -478,6 +474,12 @@ impl RuntimeSession {
     /// Host-owned plan state, when configured for this session.
     pub fn plan_state(&self) -> Option<&Arc<dyn PlanState>> {
         self.plan_state.as_ref()
+    }
+
+    /// Attached extension controller, when configured and enabled.
+    #[cfg(feature = "extensions")]
+    pub fn extension_controller(&self) -> Option<&Arc<RuntimeExtensionController>> {
+        self.extension_controller.as_ref()
     }
 
     /// Attached composite extension host, when configured and enabled.
@@ -493,17 +495,14 @@ impl RuntimeSession {
 
     /// Whether the session has no active turn, jobs, or queued extension work.
     pub fn is_session_idle(&self) -> bool {
-        let ext_idle = self
-            .active_extension_runtime()
-            .is_none_or(|runtime| runtime.is_idle());
         #[cfg(feature = "extensions")]
-        let composite_idle = self
+        let ext_idle = self
             .composite_host
             .as_ref()
             .is_none_or(|host| host.is_idle(&self.session_id));
         #[cfg(not(feature = "extensions"))]
-        let composite_idle = true;
-        ext_idle && composite_idle
+        let ext_idle = true;
+        ext_idle
     }
 
     pub fn model_catalog(&self) -> &ModelCatalog {
@@ -607,10 +606,6 @@ impl RuntimeSession {
         &self.middlewares
     }
 
-    pub fn extension_provider(&self) -> Option<Arc<dyn SessionExtensionProvider>> {
-        self.extension_provider.clone()
-    }
-
     pub fn active_tool_definitions(&self) -> Vec<loom_core::ToolDefinition> {
         self.toolkit.active_definitions()
     }
@@ -688,6 +683,14 @@ impl RuntimeSession {
         #[cfg(feature = "mcp")]
         if let Some(mcp) = &mut self.mcp {
             mcp.shutdown();
+        }
+        #[cfg(feature = "extensions")]
+        if let Some(controller) = &self.extension_controller {
+            let session_id = self.session_id.clone();
+            let controller = Arc::clone(controller);
+            crate::extensions::spec::block_on_runtime(async move {
+                controller.clear_session(&session_id).await;
+            });
         }
         if let Some(hook) = &self.hook_config.background_input_hook {
             hook.shutdown();

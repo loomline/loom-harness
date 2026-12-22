@@ -38,42 +38,45 @@ const CODING_BUILTIN_SPECS: &[(&str, &str, &[&str])] = &[
     (
         "context",
         "Coding-agent instruction file context hook",
-        &[loom_ext::HOOK_REGISTER],
+        &[loom_ext::abi::HOOK_REGISTER],
     ),
     (
         "plan",
         "Coding-agent plan mode tools and prompt hook",
-        &[loom_ext::TOOL_REGISTER, loom_ext::HOOK_REGISTER],
+        &[loom_ext::abi::TOOL_REGISTER, loom_ext::abi::HOOK_REGISTER],
     ),
     (
         "ask_user",
         "Coding-agent interactive user prompt tool",
-        &[loom_ext::TOOL_REGISTER],
+        &[loom_ext::abi::TOOL_REGISTER],
     ),
     (
         "delegate",
         "Coding-agent subagent delegation tools",
-        &[loom_ext::TOOL_REGISTER],
+        &[loom_ext::abi::TOOL_REGISTER],
     ),
     (
         "skill",
         "Coding-agent skill invocation tool",
-        &[loom_ext::TOOL_REGISTER],
+        &[loom_ext::abi::TOOL_REGISTER],
     ),
     (
         "tool_search",
         "Coding-agent deferred tool search",
-        &[loom_ext::TOOL_REGISTER],
+        &[loom_ext::abi::TOOL_REGISTER],
     ),
     (
         "mcp",
         "Coding-agent MCP integration tools and command",
-        &[loom_ext::TOOL_REGISTER, loom_ext::COMMAND_REGISTER],
+        &[
+            loom_ext::abi::TOOL_REGISTER,
+            loom_ext::abi::COMMAND_REGISTER,
+        ],
     ),
     (
         "compaction",
         "Coding-agent context compaction middleware",
-        &[loom_ext::MIDDLEWARE_REGISTER],
+        &[loom_ext::abi::MIDDLEWARE_REGISTER],
     ),
 ];
 

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use loom_core::{LoomError, PermissionMode};
-use loom_ext::HostCapabilities;
+use loom_ext::abi::HostCapabilities;
 use loom_layout::WorkspaceLayout;
 use loom_packages::{PackageManager, PackageValidator, RegistrySource};
 use loom_resources::{ResourceError, ResourceSet, load_resources};

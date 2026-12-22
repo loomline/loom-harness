@@ -7,7 +7,10 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 use loom_core::CancellationToken;
 pub use loom_ext::abi::UiBrokerBackend;
-use loom_ext::abi::{AbiExecutionScope, ServiceCall, ServiceError, ServiceHandler, UiService};
+use loom_ext::abi::{
+    AbiExecutionScope, ServiceCall, ServiceError, ServiceHandler, UI_REQUEST, UI_RESOURCE,
+    UiService,
+};
 use loom_ui_contract::{
     ExtensionUiHandle, ExtensionUiRequest, ExtensionUiResponse, UiDescriptor, UiDocument,
     UiRenderDescriptor, UiRenderKind, UiResourceDeclaration, parse_ui_resource_uri,
@@ -21,6 +24,7 @@ struct SessionUiState {
     descriptors: BTreeMap<(String, String), (u64, UiDescriptor)>,
     render_descriptors: BTreeMap<(String, UiRenderKind, String), (u64, UiRenderDescriptor)>,
     resources: BTreeMap<String, (u64, UiResourceDeclaration)>,
+    dirty: bool,
 }
 
 /// Session-scoped [`UiService`] validating bounds at write time so offending
@@ -54,9 +58,13 @@ impl ScopedUiService {
     pub async fn clear_ephemeral_for_generation(&self, generation: u64) {
         let mut sessions = self.sessions.write().expect("ui sessions lock poisoned");
         for state in sessions.values_mut() {
+            let before = state.descriptors.len();
             state
                 .descriptors
                 .retain(|_, (entry_gen, desc)| !(desc.ephemeral && *entry_gen == generation));
+            if state.descriptors.len() != before {
+                state.dirty = true;
+            }
         }
     }
 
@@ -64,8 +72,80 @@ impl ScopedUiService {
     pub fn clear_ephemeral_for_session(&self, session_id: &str) {
         let mut sessions = self.sessions.write().expect("ui sessions lock poisoned");
         if let Some(state) = sessions.get_mut(session_id) {
+            let before = state.descriptors.len();
             state.descriptors.retain(|_, (_, desc)| !desc.ephemeral);
+            if state.descriptors.len() != before {
+                state.dirty = true;
+            }
         }
+    }
+
+    /// Removes descriptors and render descriptors from generations older than `generation`.
+    pub fn clear_stale_descriptors_for_generation(&self, session_id: &str, generation: u64) {
+        let mut sessions = self.sessions.write().expect("ui sessions lock poisoned");
+        if let Some(state) = sessions.get_mut(session_id) {
+            let before_desc = state.descriptors.len();
+            let before_render = state.render_descriptors.len();
+            state
+                .descriptors
+                .retain(|_, (entry_gen, _)| *entry_gen == generation);
+            state
+                .render_descriptors
+                .retain(|_, (entry_gen, _)| *entry_gen == generation);
+            if state.descriptors.len() != before_desc
+                || state.render_descriptors.len() != before_render
+            {
+                state.dirty = true;
+            }
+        }
+    }
+
+    /// Removes all descriptors and render descriptors owned by extensions for `session_id`.
+    pub fn clear_descriptors_for_session(&self, session_id: &str) {
+        let mut sessions = self.sessions.write().expect("ui sessions lock poisoned");
+        if let Some(state) = sessions.get_mut(session_id) {
+            let changed = !state.descriptors.is_empty() || !state.render_descriptors.is_empty();
+            state.descriptors.clear();
+            state.render_descriptors.clear();
+            if changed {
+                state.dirty = true;
+            }
+        }
+    }
+
+    /// Removes all descriptors and render descriptors for `session_id` and
+    /// unconditionally marks the session dirty so hosts emit a replacement.
+    pub fn reset_descriptors_for_session(&self, session_id: &str) {
+        let mut sessions = self.sessions.write().expect("ui sessions lock poisoned");
+        let state = sessions.entry(session_id.to_string()).or_default();
+        state.descriptors.clear();
+        state.render_descriptors.clear();
+        state.dirty = true;
+    }
+
+    /// Drains a full descriptor replacement if state changed since the last drain.
+    pub fn take_updates_for_session(
+        &self,
+        session_id: &str,
+    ) -> Option<(Vec<UiDescriptor>, Vec<UiRenderDescriptor>)> {
+        let mut sessions = self.sessions.write().expect("ui sessions lock poisoned");
+        let state = sessions.get_mut(session_id)?;
+        if !state.dirty {
+            return None;
+        }
+        state.dirty = false;
+        Some((
+            state
+                .descriptors
+                .values()
+                .map(|(_, desc)| desc.clone())
+                .collect(),
+            state
+                .render_descriptors
+                .values()
+                .map(|(_, desc)| desc.clone())
+                .collect(),
+        ))
     }
 
     /// Removes all descriptors, render descriptors, and resources for `session_id`.
@@ -127,7 +207,7 @@ impl ScopedUiService {
             .expect("ui broker lock poisoned")
             .clone()
             .ok_or_else(|| ServiceError::ServiceUnavailable {
-                service: "ui".to_string(),
+                service: "ui (no UI broker configured)".to_string(),
             })
     }
 
@@ -164,6 +244,7 @@ impl ScopedUiService {
             .map_err(|err| ServiceError::InvalidParams(err.to_string()))?;
 
         state.descriptors.insert(key, (generation, descriptor));
+        state.dirty = true;
         Ok(())
     }
 
@@ -204,6 +285,7 @@ impl ScopedUiService {
         state
             .render_descriptors
             .insert(key, (generation, descriptor));
+        state.dirty = true;
         Ok(())
     }
 
@@ -399,10 +481,14 @@ impl UiService for ScopedUiService {
         let Some(state) = sessions.get_mut(&scope.session_id) else {
             return Ok(false);
         };
-        Ok(state
+        let removed = state
             .descriptors
             .remove(&(extension_id.to_string(), id.to_string()))
-            .is_some())
+            .is_some();
+        if removed {
+            state.dirty = true;
+        }
+        Ok(removed)
     }
 
     async fn set_render_descriptor(
@@ -425,10 +511,14 @@ impl UiService for ScopedUiService {
         let Some(state) = sessions.get_mut(&scope.session_id) else {
             return Ok(false);
         };
-        Ok(state
+        let removed = state
             .render_descriptors
             .remove(&(extension_id.to_string(), kind, custom_type.to_string()))
-            .is_some())
+            .is_some();
+        if removed {
+            state.dirty = true;
+        }
+        Ok(removed)
     }
 
     async fn clear_descriptors(
@@ -440,12 +530,18 @@ impl UiService for ScopedUiService {
         let Some(state) = sessions.get_mut(&scope.session_id) else {
             return Ok(());
         };
+        let before_desc = state.descriptors.len();
+        let before_render = state.render_descriptors.len();
         state
             .descriptors
             .retain(|(owner, _), _| owner != extension_id);
         state
             .render_descriptors
             .retain(|(owner, _, _), _| owner != extension_id);
+        if state.descriptors.len() != before_desc || state.render_descriptors.len() != before_render
+        {
+            state.dirty = true;
+        }
         Ok(())
     }
 }
@@ -458,13 +554,16 @@ impl ServiceHandler for ScopedUiService {
 
     fn required_capability(&self, method: &str) -> Option<&str> {
         match method {
-            "show" | "update" | "close" | "wait" => Some("ui:request"),
-            "set_descriptor"
+            "show"
+            | "update"
+            | "close"
+            | "wait"
+            | "set_descriptor"
             | "remove_descriptor"
             | "set_render_descriptor"
             | "remove_render_descriptor"
-            | "clear_descriptors" => Some("ui:descriptor"),
-            "declare_resource" | "withdraw_resource" => Some("ui:resource"),
+            | "clear_descriptors" => Some(UI_REQUEST),
+            "declare_resource" | "withdraw_resource" => Some(UI_RESOURCE),
             _ => None,
         }
     }
@@ -525,11 +624,15 @@ impl ServiceHandler for ScopedUiService {
                     .map_err(|err| ServiceError::Internal(err.to_string()))
             }
             "declare_resource" => {
-                let raw = call
+                let mut raw = call
                     .params
                     .get("declaration")
                     .cloned()
                     .unwrap_or(call.params);
+                if let Some(map) = raw.as_object_mut() {
+                    map.entry("extension".to_string())
+                        .or_insert_with(|| Value::String(call.extension_id.clone()));
+                }
                 let declaration: UiResourceDeclaration = serde_json::from_value(raw)
                     .map_err(|err| ServiceError::InvalidParams(err.to_string()))?;
                 self.declare_resource_with_generation(
@@ -554,11 +657,15 @@ impl ServiceHandler for ScopedUiService {
                 Ok(json!({ "ok": true }))
             }
             "set_descriptor" => {
-                let raw = call
+                let mut raw = call
                     .params
                     .get("descriptor")
                     .cloned()
                     .unwrap_or(call.params);
+                if let Some(map) = raw.as_object_mut() {
+                    map.entry("extension".to_string())
+                        .or_insert_with(|| Value::String(call.extension_id.clone()));
+                }
                 let descriptor: UiDescriptor = serde_json::from_value(raw)
                     .map_err(|err| ServiceError::InvalidParams(err.to_string()))?;
                 self.set_descriptor_with_generation(
@@ -583,11 +690,15 @@ impl ServiceHandler for ScopedUiService {
                 Ok(json!({ "removed": removed }))
             }
             "set_render_descriptor" => {
-                let raw = call
+                let mut raw = call
                     .params
                     .get("descriptor")
                     .cloned()
                     .unwrap_or(call.params);
+                if let Some(map) = raw.as_object_mut() {
+                    map.entry("extension".to_string())
+                        .or_insert_with(|| Value::String(call.extension_id.clone()));
+                }
                 let descriptor: UiRenderDescriptor = serde_json::from_value(raw)
                     .map_err(|err| ServiceError::InvalidParams(err.to_string()))?;
                 self.set_render_descriptor_with_generation(

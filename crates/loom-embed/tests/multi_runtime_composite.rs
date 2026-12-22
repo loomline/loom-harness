@@ -17,14 +17,11 @@ use loom_embed::{
     ModelInfo, RuntimeConfig,
 };
 use loom_ext::abi::{
-    ABI_API_VERSION, AbiExecutionScope, AbiManifest, BusEnvelope, BusService, CommandContext,
-    ExtensionContribution, ExtensionLoadSpec, ExtensionOrigin, HostServiceRouter, SERVICE_BUS,
-    SERVICE_INPUT_ADMISSION, SERVICE_SESSION_CONTROL, SERVICE_UI, ServiceCall, ServiceError,
-    ServiceHandler, SessionStartReason, ToolContribution,
-};
-use loom_ext::{
-    COMMAND_REGISTER, EVENT_PUBLISH, EVENT_SUBSCRIBE, HOOK_REGISTER, STATE_WRITE, TOOL_REGISTER,
-    UI_REQUEST,
+    ABI_API_VERSION, AbiExecutionScope, AbiManifest, BusEnvelope, BusService, COMMAND_REGISTER,
+    CommandContext, EVENT_PUBLISH, EVENT_SUBSCRIBE, ExtensionContribution, ExtensionLoadSpec,
+    ExtensionOrigin, HOOK_REGISTER, HostServiceRouter, SERVICE_BUS, SERVICE_INPUT_ADMISSION,
+    SERVICE_SESSION_CONTROL, SERVICE_UI, STATE_WRITE, ServiceCall, ServiceError, ServiceHandler,
+    SessionStartReason, TOOL_REGISTER, ToolContribution, UI_REQUEST,
 };
 use loom_ext_host::{
     InMemoryExtensionSource, LazyBusService, NativeExtension, ScopedServiceRouter,
@@ -464,7 +461,7 @@ impl NativeExtension for NativeVoiceExt {
                 EVENT_SUBSCRIBE.to_string(),
                 VOICE_SPEAK_CAP.to_string(),
             ],
-            optional_requires: vec!["bus:publish".to_string()],
+            optional_requires: vec!["event:publish".to_string()],
             depends_on: Vec::new(),
             config_schema: None,
             sha256: None,
@@ -618,7 +615,7 @@ fn rpc_spec(script_path: &Path, bus_log: &Path) -> ExtensionLoadSpec {
                 "ui:request".to_string(),
                 "ui:descriptor".to_string(),
                 "ui:resource".to_string(),
-                "bus:publish".to_string(),
+                "event:publish".to_string(),
             ],
             depends_on: Vec::new(),
             config_schema: None,
@@ -709,7 +706,7 @@ async fn three_runtime_composite_native_lua_hello_and_rpc_with_services_reload_a
         "turn:request",
         "ui:descriptor",
         "ui:resource",
-        "bus:publish",
+        "event:publish",
     ];
     let composite = Arc::new(
         CompositeExtensionHost::builder()
@@ -732,7 +729,7 @@ async fn three_runtime_composite_native_lua_hello_and_rpc_with_services_reload_a
                 name: SERVICE_UI,
                 capability_by_method: vec![
                     ("show", "ui:request"),
-                    ("set_descriptor", "ui:descriptor"),
+                    ("set_descriptor", "ui:request"),
                     ("declare_resource", "ui:resource"),
                 ],
             }))
@@ -949,9 +946,9 @@ async fn three_runtime_composite_native_lua_hello_and_rpc_with_services_reload_a
     for (service, method, expected_cap) in [
         (SERVICE_INPUT_ADMISSION, "request_input", "turn:request"),
         (SERVICE_UI, "show", "ui:request"),
-        (SERVICE_UI, "set_descriptor", "ui:descriptor"),
+        (SERVICE_UI, "set_descriptor", "ui:request"),
         (SERVICE_UI, "declare_resource", "ui:resource"),
-        (SERVICE_BUS, "publish", "bus:publish"),
+        (SERVICE_BUS, "publish", "event:publish"),
     ] {
         let err = router
             .invoke(ServiceCall {

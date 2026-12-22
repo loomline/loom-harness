@@ -7,10 +7,10 @@ use loom_coding_agent::builtins::{
     CodingPlanService, PLAN_MODE_ACTIVE_CODE, coding_builtin_adapter,
 };
 use loom_core::{AgentInput, CancellationToken};
-use loom_ext::HostCapabilities;
 use loom_ext::abi::{
-    AbiExecutionScope, ExtensionOrigin, HostServiceRouter, InputDelivery, InputOutcome,
-    InputRefusal, InputRequest, ServiceCall, ServiceError, TransientRefusal,
+    AbiExecutionScope, COMMAND_REGISTER, ExtensionOrigin, HOOK_REGISTER, HostCapabilities,
+    HostServiceRouter, InputDelivery, InputOutcome, InputRefusal, InputRequest,
+    MIDDLEWARE_REGISTER, ServiceCall, ServiceError, TOOL_REGISTER, TransientRefusal,
 };
 use loom_ext_host::{
     CompositeExtensionHost, DefaultInputAdmissionService, InMemoryExtensionSource,
@@ -38,10 +38,10 @@ async fn coding_builtin_adapter_loads_all_builtins_with_explicit_origin() {
     let host = CompositeExtensionHost::builder()
         .with_adapter(adapter)
         .with_capabilities([
-            loom_ext::HOOK_REGISTER,
-            loom_ext::TOOL_REGISTER,
-            loom_ext::COMMAND_REGISTER,
-            loom_ext::MIDDLEWARE_REGISTER,
+            HOOK_REGISTER,
+            TOOL_REGISTER,
+            COMMAND_REGISTER,
+            MIDDLEWARE_REGISTER,
         ])
         .build();
 

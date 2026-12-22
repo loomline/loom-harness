@@ -26,6 +26,7 @@ loom-providers = { path = "../loom-providers" }
 loom-resources = { path = "../loom-resources" }
 loom-session = { path = "../loom-session" }
 loom-subagent = { path = "../loom-subagent" }
+loom-ui-contract = { path = "../loom-ui-contract" }
 async-trait = "0.1"
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }

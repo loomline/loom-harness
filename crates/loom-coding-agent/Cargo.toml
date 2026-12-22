@@ -30,6 +30,7 @@ loom-providers = { path = "../loom-providers" }
 loom-resources = { path = "../loom-resources" }
 loom-runtime = { path = "../loom-runtime" }
 loom-session = { path = "../loom-session" }
+loom-ui-contract = { path = "../loom-ui-contract" }
 loom-script = { path = "../loom-script", optional = true }
 async-trait = "0.1"
 async-stream = "0.3"

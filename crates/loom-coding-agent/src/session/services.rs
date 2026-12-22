@@ -14,12 +14,13 @@ use std::sync::{Arc, Mutex};
 
 use loom_artifacts::BlobStore;
 use loom_core::{CancellationToken, HookRegistry, ModelProvider};
-use loom_ext::ExtensionHostFactory;
 use loom_layout::WorkspaceLayout;
 use loom_mcp::OAuthTokenStore;
 use loom_providers::{ApiKeyStore, EnvApiKeyStore, ModelCatalog, RequestHeaderHook};
 use loom_resources::{ResourceLoader, ResourceSet};
-use loom_runtime::SessionServices as RuntimeSessionServices;
+use loom_runtime::{
+    ExtensionHostSpec, RuntimeExtensionController, SessionServices as RuntimeSessionServices,
+};
 use loom_session::{SessionStore, Summarizer};
 use loom_subagent::RolloutBudget;
 
@@ -30,16 +31,16 @@ pub use loom_runtime::{Clock, SessionEventSink, SystemClock};
 
 /// Extension host choice for a session.
 ///
-/// `Default` resolves to the bundled Lua host when the `scripting` feature is
-/// enabled and to no extensions otherwise. Secondary hosts can inject their
-/// own [`ExtensionHostFactory`] or disable extensions without changing cargo
-/// features.
+/// `Default` resolves to coding-agent's native built-in adapter plus the
+/// isolated Lua adapter when the `scripting` feature is enabled. Secondary
+/// hosts can inject their own [`ExtensionHostSpec`] or disable extensions
+/// without changing cargo features.
 #[derive(Clone, Default)]
 pub enum ExtensionHostOption {
     #[default]
     Default,
     Disabled,
-    Custom(Arc<dyn ExtensionHostFactory>),
+    Custom(Box<ExtensionHostSpec>),
 }
 
 impl fmt::Debug for ExtensionHostOption {
@@ -47,7 +48,7 @@ impl fmt::Debug for ExtensionHostOption {
         match self {
             Self::Default => f.write_str("Default"),
             Self::Disabled => f.write_str("Disabled"),
-            Self::Custom(_) => f.write_str("Custom(<factory>)"),
+            Self::Custom(_) => f.write_str("Custom(<spec>)"),
         }
     }
 }
@@ -131,9 +132,26 @@ impl SessionOptions {
         self
     }
 
-    /// Selects a custom extension host factory for this session.
-    pub fn with_extension_host_factory(mut self, factory: Arc<dyn ExtensionHostFactory>) -> Self {
-        self.extension_host = ExtensionHostOption::Custom(factory);
+    /// Selects a custom [`ExtensionHostSpec`] for this session.
+    pub fn with_extension_host_spec(mut self, spec: ExtensionHostSpec) -> Self {
+        self.extension_host = ExtensionHostOption::Custom(Box::new(spec));
+        self
+    }
+
+    /// Attaches a preloaded [`RuntimeExtensionController`] for this session.
+    pub fn with_extension_controller(
+        mut self,
+        controller: Arc<RuntimeExtensionController>,
+    ) -> Self {
+        self.extension_host =
+            ExtensionHostOption::Custom(Box::new(ExtensionHostSpec::from_controller(controller)));
+        self
+    }
+
+    /// Attaches a preloaded [`loom_ext_host::CompositeExtensionHost`] for this session.
+    pub fn with_composite_host(mut self, host: Arc<loom_ext_host::CompositeExtensionHost>) -> Self {
+        self.extension_host =
+            ExtensionHostOption::Custom(Box::new(ExtensionHostSpec::from_composite_host(host)));
         self
     }
 
@@ -199,14 +217,14 @@ impl SessionServices {
         let explicit_config_dir = config_dir.is_some();
         let config_dir = config_dir.unwrap_or_else(|| crate::session_build::config_dir(&workspace));
         let explicit_blob_store = blob_store.is_some();
-        let (extension_host_factory, bundled_goal) = match extension_host {
+        let (extension_host_spec, bundled_goal) = match extension_host {
             ExtensionHostOption::Default => {
-                let factory = crate::extension_host::default_extension_host_factory();
-                let bundled_goal = factory.is_some();
-                (factory, bundled_goal)
+                let spec = crate::extension_host::default_extension_host_spec();
+                let bundled_goal = cfg!(feature = "scripting") && spec.is_some();
+                (spec, bundled_goal)
             }
             ExtensionHostOption::Disabled => (None, false),
-            ExtensionHostOption::Custom(factory) => (Some(factory), false),
+            ExtensionHostOption::Custom(spec) => (Some(*spec), false),
         };
         let paths =
             loom_runtime::SessionPaths::new(workspace, crate::config::DEFAULT_STATE_DIR_NAME)
@@ -227,8 +245,7 @@ impl SessionServices {
             model_catalog,
             resource_loader,
             event_sink,
-            extension_host: extension_host_factory,
-            composite_host: None,
+            extension_host: extension_host_spec,
             extensions_disabled: false,
             extension_features,
             custom_permission_modes: Vec::new(),
@@ -246,20 +263,17 @@ impl SessionServices {
         }
     }
 
-    /// Resolved extension host factory, or `None` when extensions are
+    /// Resolved extension host specification, or `None` when extensions are
     /// disabled or no default host is compiled in.
-    pub fn extension_host_factory(&self) -> Option<Arc<dyn ExtensionHostFactory>> {
-        self.inner.extension_host_factory()
+    pub fn extension_host_spec(&self) -> Option<&ExtensionHostSpec> {
+        self.inner.extension_host_spec()
     }
 
-    /// Extension host factory honoring the session's host-wide `[extensions]
-    /// enabled` switch, including for injected custom hosts.
-    pub fn extension_host_factory_for(
-        &self,
-        config: &Config,
-    ) -> Option<Arc<dyn ExtensionHostFactory>> {
+    /// Extension host specification honoring the session's host-wide
+    /// `[extensions] enabled` switch, including for injected custom hosts.
+    pub fn extension_host_spec_for(&self, config: &Config) -> Option<ExtensionHostSpec> {
         if config.extensions_host_enabled() {
-            self.extension_host_factory()
+            self.extension_host_spec().cloned()
         } else {
             None
         }

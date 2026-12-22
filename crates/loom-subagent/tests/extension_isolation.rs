@@ -140,7 +140,7 @@ fn setup_router(allow_bus_relay: bool) -> (ScopedServiceRouter, Arc<MemoryCacheS
         name: SERVICE_UI,
         cap_for: |method| match method {
             "show" => Some("ui:request"),
-            "set_descriptor" => Some("ui:descriptor"),
+            "set_descriptor" => Some("ui:request"),
             "declare_resource" => Some("ui:resource"),
             _ => None,
         },
@@ -213,9 +213,9 @@ async fn child_scope_fails_closed_on_restricted_caps_and_isolates_cache_and_log(
         (SERVICE_SESSION_CONTROL, "rename", "session:control"),
         (SERVICE_INPUT_ADMISSION, "request_input", "turn:request"),
         (SERVICE_UI, "show", "ui:request"),
-        (SERVICE_UI, "set_descriptor", "ui:descriptor"),
+        (SERVICE_UI, "set_descriptor", "ui:request"),
         (SERVICE_UI, "declare_resource", "ui:resource"),
-        (SERVICE_BUS, "publish", "bus:publish"),
+        (SERVICE_BUS, "publish", "event:publish"),
     ];
     for (service, method, expected_cap) in denied_calls {
         let params = if service == SERVICE_BUS {

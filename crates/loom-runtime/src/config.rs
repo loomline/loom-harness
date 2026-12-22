@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use loom_core::{LoomError, ModelParams, PermissionDecision, PermissionMode, RetryConfig};
-use loom_ext::extension_session::ExtensionRuntimeSettings;
+use loom_ext::abi::ExtensionRuntimeSettings;
 use loom_policy::PermissionRule;
 use loom_providers::{Modality, ModelCapabilities, ModelInfo, ModelPricing, OpenAiRequestFlavor};
 use loom_session::CompactionConfig;

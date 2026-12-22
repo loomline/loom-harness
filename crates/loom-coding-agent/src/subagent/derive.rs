@@ -1,6 +1,6 @@
 //! Child context derivation from the immediate parent's effective state.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -10,7 +10,7 @@ use loom_core::{
     HookRegistry, LoomError, Middleware, RetryMiddleware, Tool, ToolExposure, ToolOrigin,
     ToolScope, Toolkit,
 };
-use loom_ext::{AgentKind, BackgroundWorkSummary, ExecutionScope, ScopedExtensionRuntime};
+use loom_ext::abi::AbiExecutionScope;
 use loom_providers::ModelInfo;
 use loom_session::Summarizer;
 use loom_subagent::{
@@ -155,52 +155,61 @@ pub(crate) fn derive_child_context(
             }
         };
 
-    let child_scope = ExecutionScope {
-        session_id: child_session_id.to_string(),
-        agent_id: child_session_id.to_string(),
-        parent_session_id: Some(parent.session_id.clone()),
-        agent_kind: AgentKind::Subagent,
-        model: Some(model.clone()),
-        trigger: Some("subagent".to_string()),
-        background_work: BackgroundWorkSummary::default(),
-        host: BTreeMap::from([
-            (
-                "permission_mode".to_string(),
-                serde_json::Value::String(permission_snapshot.mode().as_str().to_string()),
-            ),
-            (
-                "plan_mode".to_string(),
-                serde_json::Value::Bool(parent.permission_snapshot.is_plan_mode()),
-            ),
-        ]),
-    };
-    let child_scoped: Option<Arc<dyn ScopedExtensionRuntime>> =
-        parent.extension_set.as_ref().map(|extension_host| {
-            match host.nested_sink_for_child(child_session_id) {
-                Some(executor) => {
-                    extension_host.scoped_with_nested_executor(child_scope.clone(), executor)
-                }
-                None => extension_host.scoped(child_scope.clone()),
-            }
-        });
+    let parent_scope = AbiExecutionScope::root(&parent.session_id)
+        .with_workspace(parent.workspace.clone())
+        .with_model(parent.model.clone());
+    let child_scope = AbiExecutionScope::child(&parent_scope, child_session_id)
+        .with_agent_id(child_session_id)
+        .with_workspace(child_workspace.clone())
+        .with_model(model.clone())
+        .with_trigger("subagent")
+        .with_host_metadata(
+            "permission_mode",
+            serde_json::Value::String(permission_snapshot.mode().as_str().to_string()),
+        )
+        .with_host_metadata(
+            "plan_mode",
+            serde_json::Value::Bool(parent.permission_snapshot.is_plan_mode()),
+        );
+    let root_session_id = host
+        .snapshot()
+        .map(|root| root.session_id)
+        .unwrap_or_else(|| parent.session_id.clone());
+    let mut child_event_scope = child_scope.clone();
+    // Root-extension hooks/middlewares inherited by children read/write the
+    // root session's state while staying tagged as `AgentKind::Subagent` with
+    // `agent_id = child_session_id`; child tools still use `child_scope`.
+    child_event_scope.session_id = root_session_id;
+    child_event_scope.agent_id = Some(child_session_id.to_string());
+    let child_scoped = parent
+        .extension_set
+        .as_ref()
+        .map(|extension_host| extension_host.scoped_contributions(child_scope.clone()));
+    let child_hook_scoped = parent
+        .extension_set
+        .as_ref()
+        .map(|extension_host| extension_host.scoped_contributions(child_event_scope));
     let parent_extension_tool_names: HashSet<String> = parent
         .extension_set
         .as_ref()
         .map(|extension_host| {
             extension_host
-                .snapshot()
+                .contributions()
                 .tools()
-                .into_iter()
-                .map(|tool| tool.name().to_string())
+                .map(|tool| tool.tool.name().to_string())
                 .collect()
         })
         .unwrap_or_default();
     let child_extension_tools: HashMap<String, (Arc<dyn Tool>, ToolOrigin)> = child_scoped
         .as_ref()
         .map(|set| {
-            set.tools_with_origins()
-                .into_iter()
-                .map(|(tool, origin)| (tool.name().to_string(), (tool, origin)))
+            set.tools()
+                .map(|tool| {
+                    (
+                        tool.tool.name().to_string(),
+                        (Arc::clone(&tool.tool), tool.to_tool_origin()),
+                    )
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -314,13 +323,17 @@ pub(crate) fn derive_child_context(
         .context_hook
         .as_ref()
         .map(|template| Arc::new(template.for_workspace(&child_workspace)));
-    let (extension_hooks, middlewares) = match &child_scoped {
+    let (extension_hooks, middlewares) = match &child_hook_scoped {
         Some(scoped) => {
             let mut extension_hooks = HookRegistry::new();
             for hook in scoped.hooks() {
-                extension_hooks.add(hook);
+                extension_hooks.add(Arc::clone(hook));
             }
-            (extension_hooks, scoped.middlewares())
+            let middlewares = scoped
+                .middlewares()
+                .map(|m| Arc::clone(&m.middleware))
+                .collect();
+            (extension_hooks, middlewares)
         }
         None => (parent.extension_hooks.clone(), derived.middlewares),
     };
@@ -461,6 +474,89 @@ fn workspace_tool(
         _ => return None,
     };
     Some(wrap_child_tool(tool, config))
+}
+
+pub(crate) fn child_lifecycle_target(
+    host: &SubagentHost,
+    parent_context: &SubagentContext,
+    child_session_id: &str,
+    child_workspace: &Path,
+    child_model: &str,
+) -> Option<(
+    Arc<loom_ext_host::CompositeExtensionHost>,
+    AbiExecutionScope,
+)> {
+    let extension_host = host.extension_host()?;
+    let root_session_id = host
+        .snapshot()
+        .map(|root| root.session_id)
+        .unwrap_or_else(|| parent_context.session_id.clone());
+    let mut scope = AbiExecutionScope::child(
+        &AbiExecutionScope::root(&parent_context.session_id)
+            .with_workspace(parent_context.workspace.clone())
+            .with_model(parent_context.model.clone()),
+        child_session_id,
+    )
+    .with_workspace(child_workspace.to_path_buf())
+    .with_model(child_model.to_string())
+    .with_trigger("subagent");
+    // Route root lifecycle listeners against the root session's state while
+    // preserving child identity and `AgentKind::Subagent` so extensions can
+    // attribute child usage without treating child events as main-turn work.
+    scope.session_id = root_session_id;
+    scope.agent_id = Some(child_session_id.to_string());
+    Some((extension_host, scope))
+}
+
+pub(crate) fn child_agent_event_to_lifecycle(
+    event: &loom_core::AgentEvent,
+    child_model: &str,
+) -> Option<loom_ext::abi::LifecycleEvent> {
+    use loom_core::{AgentEvent, Role};
+    use loom_ext::abi::LifecycleEvent;
+    match event {
+        AgentEvent::MessageStart { message } if message.role == Role::Assistant => {
+            Some(LifecycleEvent::ModelCallStart {
+                model: child_model.to_string(),
+            })
+        }
+        AgentEvent::MessageEnd { message } if message.role == Role::Assistant => {
+            Some(LifecycleEvent::ModelCallEnd {
+                message: message.clone(),
+            })
+        }
+        AgentEvent::ToolExecutionStart {
+            tool_call_id,
+            tool_name,
+            arguments,
+        } => Some(LifecycleEvent::ToolCallStart {
+            tool_call_id: tool_call_id.clone(),
+            tool_name: tool_name.clone(),
+            arguments: arguments.clone(),
+        }),
+        AgentEvent::ToolExecutionEnd {
+            tool_call_id,
+            tool_name,
+            is_error,
+            ..
+        } => Some(LifecycleEvent::ToolCallEnd {
+            tool_call_id: tool_call_id.clone(),
+            tool_name: tool_name.clone(),
+            is_error: *is_error,
+        }),
+        _ => None,
+    }
+}
+
+pub(crate) async fn forward_child_lifecycle(
+    host: &loom_ext_host::CompositeExtensionHost,
+    event: &loom_core::AgentEvent,
+    child_model: &str,
+    scope: &AbiExecutionScope,
+) {
+    if let Some(lifecycle) = child_agent_event_to_lifecycle(event, child_model) {
+        let _ = host.dispatch_lifecycle(lifecycle, scope.clone()).await;
+    }
 }
 
 #[cfg(test)]

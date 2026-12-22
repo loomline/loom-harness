@@ -1,28 +1,32 @@
 //! Phase 4 regression tests for `loom-embed`.
 
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(feature = "extensions")]
+use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(feature = "extensions")]
 use async_trait::async_trait;
-use loom_core::{
-    AgentEndReason, AgentInput, Hook, LoomError, Message, Middleware, ModelEvent, ModelProvider,
-    Tool, ToolOrigin,
-};
-#[cfg(any(feature = "app-server", not(feature = "scripting")))]
+use loom_core::{AgentEndReason, LoomError, Message, ModelEvent};
+#[cfg(feature = "extensions")]
+use loom_core::{AgentInput, CancellationToken};
+#[cfg(feature = "app-server")]
 use loom_embed::RuntimeHooks;
 use loom_embed::{
     EmbeddingBuilder, ErrorKind, ExtensionHostOption, MemoryApiKeyStore, ModelCapabilities,
     ModelCatalog, ModelInfo, RuntimeConfig,
 };
-use loom_ext::{
-    CommandInfo, EVENT_SUBSCRIBE, ExecutionScope, ExtensionContext, ExtensionEvent, ExtensionHost,
-    ExtensionHostError, ExtensionHostFactory, ExtensionHostInfo, ExtensionHostRequest,
-    ExtensionManifest, ExtensionRuntimeHost, ExtensionSnapshot, HostCapabilities, InputDelivery,
-    NestedToolExecutor, RuntimeInputRequest, ScopedExtensionRuntime, SessionShutdownReason,
-    SessionStartReason, SettledHandler, TURN_REQUEST,
+#[cfg(feature = "extensions")]
+use loom_embed::{ExtensionHostSpec, LifecycleEvent};
+#[cfg(feature = "extensions")]
+use loom_ext::abi::{
+    ABI_API_VERSION, AbiExecutionScope, AbiManifest, EVENT_SUBSCRIBE, ExtensionContribution,
+    ExtensionOrigin, HostServiceRouter, InputDelivery, InputRequest, SERVICE_INPUT_ADMISSION,
+    ServiceCall, TURN_REQUEST,
 };
-use loom_resources::ResourceDiscoveryHook;
+#[cfg(feature = "extensions")]
+use loom_ext_host::{NativeExtension, StaticRustAdapter};
+#[cfg(feature = "extensions")]
+use loom_runtime::InMemoryRuntimeSource;
 use loom_testing::{MemoryBlobStore, MemorySessionStore, ScriptedProvider};
 use tempfile::tempdir;
 
@@ -114,14 +118,16 @@ async fn in_memory_builder_runs_turn_without_state_dir_or_workspace_root() {
     ));
 
     let mut session = builder.build_session().expect("in-memory session");
-    assert!(session.session().extension_runtime_opt().is_none());
+    #[cfg(feature = "extensions")]
+    assert!(session.session().extension_controller().is_none());
     assert!(session.workspace().as_os_str().is_empty());
 
     let reason = session.run_prompt("hello").await.expect("in-memory turn");
     assert_eq!(reason, AgentEndReason::Completed);
+    #[cfg(feature = "extensions")]
     assert!(
-        session.session().extension_runtime_opt().is_none(),
-        "in-memory zero-extension turn must not allocate a lazy ExtensionRuntime"
+        session.session().extension_controller().is_none(),
+        "in-memory zero-extension turn must not allocate an extension controller"
     );
     assert!(!store.entries("session-1").unwrap().is_empty());
 
@@ -287,140 +293,14 @@ fn extension_features_and_custom_permission_modes_are_forwarded() {
     );
 }
 
-struct EmptyScoped;
-
-impl ScopedExtensionRuntime for EmptyScoped {
-    fn tools(&self) -> Vec<Arc<dyn Tool>> {
-        Vec::new()
-    }
-
-    fn tools_with_origins(&self) -> Vec<(Arc<dyn Tool>, ToolOrigin)> {
-        Vec::new()
-    }
-
-    fn hooks(&self) -> Vec<Arc<dyn Hook>> {
-        Vec::new()
-    }
-
-    fn middlewares(&self) -> Vec<Arc<dyn Middleware>> {
-        Vec::new()
-    }
-}
-
-struct StaticRuntimeHost {
-    host: ExtensionHost,
-    scope_calls: AtomicUsize,
-}
-
-#[async_trait]
-impl ExtensionRuntimeHost for StaticRuntimeHost {
-    fn snapshot(&self) -> Arc<ExtensionSnapshot> {
-        self.host.current()
-    }
-
-    fn extensions(&self) -> Vec<ExtensionHostInfo> {
-        Vec::new()
-    }
-
-    fn load_errors(&self) -> Vec<ExtensionHostError> {
-        Vec::new()
-    }
-
-    fn take_runtime_errors(&self) -> Vec<ExtensionHostError> {
-        Vec::new()
-    }
-
-    fn host_capabilities(&self) -> HostCapabilities {
-        self.host.host_capabilities()
-    }
-
-    fn set_session_scope(&self, _session_id: String, _scope: ExecutionScope) {
-        self.scope_calls.fetch_add(1, Ordering::SeqCst);
-    }
-
-    fn clear_ephemeral(&self) {}
-
-    fn session_start(&self, _reason: SessionStartReason) -> Result<(), LoomError> {
-        Ok(())
-    }
-
-    fn session_shutdown(&self, _reason: SessionShutdownReason) -> Result<(), LoomError> {
-        Ok(())
-    }
-
-    fn reload_if_changed(&self) -> bool {
-        false
-    }
-
-    fn reload(&self) -> Arc<ExtensionSnapshot> {
-        self.host.current()
-    }
-
-    fn reload_with_package_dirs(
-        &self,
-        _package_dirs: Vec<PathBuf>,
-        _host_capabilities: Option<HostCapabilities>,
-    ) -> Arc<ExtensionSnapshot> {
-        self.host.current()
-    }
-
-    fn scoped(&self, _scope: ExecutionScope) -> Arc<dyn ScopedExtensionRuntime> {
-        Arc::new(EmptyScoped)
-    }
-
-    fn scoped_with_nested_executor(
-        &self,
-        _scope: ExecutionScope,
-        _executor: Arc<dyn NestedToolExecutor>,
-    ) -> Arc<dyn ScopedExtensionRuntime> {
-        Arc::new(EmptyScoped)
-    }
-
-    fn providers(&self) -> Vec<(String, Arc<dyn ModelProvider>)> {
-        Vec::new()
-    }
-
-    fn commands(&self) -> Vec<CommandInfo> {
-        Vec::new()
-    }
-
-    async fn run_command_scoped(
-        &self,
-        _name: &str,
-        _args: &str,
-        _scope: ExecutionScope,
-    ) -> Result<Option<String>, LoomError> {
-        Ok(None)
-    }
-
-    fn resource_discovery_hooks(&self) -> Vec<Arc<dyn ResourceDiscoveryHook>> {
-        Vec::new()
-    }
-}
-
-#[cfg(not(feature = "scripting"))]
+#[cfg(all(feature = "extensions", not(feature = "scripting")))]
 #[test]
 fn default_host_option_without_scripting_keeps_preloaded_host_enabled() {
     let dir = tempdir().unwrap();
     let workspace = dir.path().join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
 
-    let host = Arc::new(StaticRuntimeHost {
-        host: ExtensionHost::new(HostCapabilities::standard()),
-        scope_calls: AtomicUsize::new(0),
-    });
-    let scope = ExecutionScope {
-        session_id: "session-1".to_string(),
-        agent_id: "main".to_string(),
-        parent_session_id: None,
-        agent_kind: loom_ext::AgentKind::Main,
-        model: Some("embed-model".to_string()),
-        trigger: None,
-        background_work: loom_ext::BackgroundWorkSummary::default(),
-        host: Default::default(),
-    };
-    let hooks = RuntimeHooks::default().with_extension_host(host.clone(), scope);
-
+    let composite = Arc::new(loom_embed::CompositeExtensionHost::builder().build());
     let session = EmbeddingBuilder::new(&workspace)
         .with_state_dir_name(".state")
         .with_config(base_config())
@@ -429,15 +309,15 @@ fn default_host_option_without_scripting_keeps_preloaded_host_enabled() {
         .with_blob_store(Arc::new(MemoryBlobStore::new()))
         .with_api_key_store(memory_keys())
         .with_provider(Arc::new(ScriptedProvider::new(vec![])))
-        .with_hooks(hooks)
+        .with_composite_host(Arc::clone(&composite))
         .build_session()
         .expect("preloaded host session");
 
-    assert!(session.session().extension_host().is_some());
-    assert!(
-        host.scope_calls.load(Ordering::SeqCst) >= 1,
-        "preloaded host must receive session scope updates"
-    );
+    let attached = session
+        .session()
+        .composite_host()
+        .expect("composite host stays enabled without scripting");
+    assert!(Arc::ptr_eq(attached, &composite));
 }
 
 #[cfg(feature = "extensions")]
@@ -458,7 +338,7 @@ fn with_composite_host_attaches_host_to_embedded_session() {
         .with_provider(Arc::new(ScriptedProvider::new(vec![])))
         .with_composite_host(Arc::clone(&composite));
 
-    assert!(builder.session_options().composite_host.is_some());
+    assert!(builder.session_options().extension_host.is_some());
     let session = builder.build_session().expect("composite session");
     let attached = session
         .session()
@@ -467,82 +347,90 @@ fn with_composite_host_attaches_host_to_embedded_session() {
     assert!(Arc::ptr_eq(attached, &composite));
 }
 
-struct WakeOnceSettled {
+#[cfg(feature = "extensions")]
+struct WakeOnceExt {
     fired: Arc<AtomicBool>,
 }
 
+#[cfg(feature = "extensions")]
 #[async_trait]
-impl SettledHandler for WakeOnceSettled {
-    async fn on_settled(
-        &self,
-        _event: &ExtensionEvent,
-        _ctx: &ExtensionContext,
-    ) -> Result<Option<RuntimeInputRequest>, LoomError> {
-        if self.fired.swap(true, Ordering::SeqCst) {
-            return Ok(None);
+impl NativeExtension for WakeOnceExt {
+    fn id(&self) -> &str {
+        "wake-ext"
+    }
+
+    fn origin(&self) -> ExtensionOrigin {
+        ExtensionOrigin::extension("wake-ext")
+    }
+
+    fn manifest(&self) -> AbiManifest {
+        AbiManifest {
+            id: "wake-ext".to_string(),
+            name: "wake-ext".to_string(),
+            version: "1.0.0".to_string(),
+            api_version: ABI_API_VERSION,
+            runtime: Some("native".to_string()),
+            requires: vec![EVENT_SUBSCRIBE.to_string(), TURN_REQUEST.to_string()],
+            ..AbiManifest::default()
         }
-        Ok(Some(RuntimeInputRequest::new(
-            "wake-test",
-            InputDelivery::StartIfIdle,
-            "wake-once-key",
-            AgentInput::text("continue from settled"),
-        )))
     }
-}
 
-struct WakeFactory {
-    fired: Arc<AtomicBool>,
-}
-
-fn wake_manifest() -> ExtensionManifest {
-    ExtensionManifest {
-        name: "wake-ext".to_string(),
-        version: "1.0.0".to_string(),
-        api_version: None,
-        entry: loom_ext::DEFAULT_ENTRY.to_string(),
-        runtime: None,
-        requires: vec![EVENT_SUBSCRIBE.to_string(), TURN_REQUEST.to_string()],
-        sha256: None,
-        description: None,
-        skills: Vec::new(),
-        prompts: Vec::new(),
-        themes: Vec::new(),
-        subagents: Vec::new(),
-        resource_filters: Vec::new(),
-        metadata: Default::default(),
-        host_compat: None,
-        config_schema: None,
-        depends_on: Vec::new(),
-        order: None,
-    }
-}
-
-impl ExtensionHostFactory for WakeFactory {
-    fn create(
+    fn build_contributions(
         &self,
-        request: ExtensionHostRequest,
-    ) -> Result<Arc<dyn ExtensionRuntimeHost>, LoomError> {
-        let host = ExtensionHost::new(request.host_capabilities.clone());
-        let mut builder = host.begin_generation();
+        _router: Arc<dyn HostServiceRouter>,
+    ) -> Result<ExtensionContribution, LoomError> {
+        Ok(ExtensionContribution::new("wake-ext", self.origin()))
+    }
+
+    async fn on_lifecycle(
+        &self,
+        event: LifecycleEvent,
+        scope: AbiExecutionScope,
+        generation: u64,
+        router: Arc<dyn HostServiceRouter>,
+    ) -> Result<(), LoomError> {
+        if matches!(event, LifecycleEvent::AgentSettled { .. })
+            && !self.fired.swap(true, Ordering::SeqCst)
         {
-            let mut api = builder.begin_extension("wake-ext", wake_manifest())?;
-            api.on_settled(Arc::new(WakeOnceSettled {
-                fired: Arc::clone(&self.fired),
-            }))?;
+            let req = InputRequest::new(
+                "wake-test",
+                InputDelivery::StartIfIdle,
+                "wake-once-key",
+                AgentInput::text("continue from settled"),
+            );
+            let _ = router
+                .invoke(ServiceCall {
+                    extension_id: "wake-ext".to_string(),
+                    generation,
+                    scope,
+                    cancel: CancellationToken::new(),
+                    service: SERVICE_INPUT_ADMISSION.to_string(),
+                    method: "request_input".to_string(),
+                    params: serde_json::to_value(&req).unwrap(),
+                })
+                .await
+                .map_err(|err| err.to_loom_error())?;
         }
-        builder.publish()?;
-        Ok(Arc::new(StaticRuntimeHost {
-            host,
-            scope_calls: AtomicUsize::new(0),
-        }))
+        Ok(())
     }
 }
 
+#[cfg(feature = "extensions")]
 #[tokio::test]
 async fn run_turn_with_settled_drives_admitted_wake_continuation_turn() {
     let dir = tempdir().unwrap();
     let workspace = dir.path().join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
+
+    let ext = Arc::new(WakeOnceExt {
+        fired: Arc::new(AtomicBool::new(false)),
+    });
+    let adapter = Arc::new(StaticRustAdapter::new().with_extension(ext));
+    let source = Arc::new(InMemoryRuntimeSource::new(adapter.extension_specs()));
+    let spec = ExtensionHostSpec::new()
+        .with_default_runtime("native")
+        .with_adapter(adapter)
+        .with_source(source);
 
     let provider = Arc::new(ScriptedProvider::new(vec![
         response("primary reply"),
@@ -557,9 +445,7 @@ async fn run_turn_with_settled_drives_admitted_wake_continuation_turn() {
         .with_blob_store(Arc::new(MemoryBlobStore::new()))
         .with_api_key_store(memory_keys())
         .with_provider(provider.clone())
-        .with_extension_host_factory(Arc::new(WakeFactory {
-            fired: Arc::new(AtomicBool::new(false)),
-        }))
+        .with_extension_host_spec(spec)
         .build_session()
         .expect("wake session");
 

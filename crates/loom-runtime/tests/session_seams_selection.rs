@@ -5,7 +5,7 @@ mod session_support;
 use std::sync::{Arc, Mutex};
 
 use loom_core::{
-    AgentInput, CancellationToken, HookRegistry, LoomError, Message, ModelEvent, ModelParams,
+    AgentInput, CancellationToken, LoomError, Message, ModelEvent, ModelParams,
     ModelSelectionAction, ThinkingConfig,
 };
 use loom_runtime::{
@@ -14,7 +14,8 @@ use loom_runtime::{
 use loom_session::SessionStore;
 use loom_testing::ScriptedProvider;
 
-use seam_support::{RecordingExtensionProvider, RecordingSelectionHook, shared_log};
+use extension_support::{TestExt, spec_for_ext};
+use seam_support::{RecordingSelectionHook, shared_log};
 use session_support::{TestEnv, bypass_config, custom_provider_config};
 
 #[derive(Clone, Default)]
@@ -175,12 +176,9 @@ fn selection_hooks_use_resume_trigger_and_include_extension_provider_hooks() {
     }));
     let host_hook = selection_hook("host", log.clone(), controls.clone(), false);
     let extension_hook = selection_hook("ext", log.clone(), controls.clone(), false);
-    let mut registry = HookRegistry::new();
-    registry.add(extension_hook);
-    let extension_provider = Arc::new(RecordingExtensionProvider::new(registry));
-    let hooks = RuntimeHooks::new()
-        .with_hook(host_hook)
-        .with_extension_provider(extension_provider);
+    let ext = Arc::new(TestExt::new("select-ext").with_hook(extension_hook));
+    let hooks = RuntimeHooks::new().with_hook(host_hook);
+    let options = env.options().with_extension_host_spec(spec_for_ext(ext));
     let mut config = custom_provider_config("custom", "anthropic", &["model-a", "model-b"]);
     config.model = Some("model-a".into());
     config.permission_mode = Some("bypass".into());
@@ -191,7 +189,7 @@ fn selection_hooks_use_resume_trigger_and_include_extension_provider_hooks() {
         resolved,
         created.id,
         Some(Arc::new(ScriptedProvider::new(Vec::new()))),
-        env.options(),
+        options,
         hooks,
     )
     .unwrap();
@@ -324,7 +322,7 @@ async fn preturn_and_switch_selection_hooks_apply_and_rejections_roll_back() {
     assert_eq!(reason, loom_core::AgentEndReason::Completed);
     assert_eq!(session.model(), "model-b");
     assert_eq!(provider.requests()[1].model, "model-b");
-    assert_eq!(session.extension_runtime().last_trigger(), "background");
+    assert_eq!(session.last_trigger(), "background");
 }
 
 #[test]

@@ -1,22 +1,28 @@
 //! Extension host loading, capability advertising, and package-layer
 //! assembly for [`RuntimeSession`](super::RuntimeSession).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(feature = "extensions")]
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use loom_core::{ErrorKind, LoomError, PermissionMode};
-use loom_ext::extension_session::{ExtensionRuntime, SessionEntrySink};
-use loom_ext::{
-    ExecutionScope, ExtensionHostFactory, ExtensionHostRequest, ExtensionRuntimeHost,
-    HostCapabilities,
-};
+use loom_core::LoomError;
+#[cfg(feature = "extensions")]
+use loom_core::PermissionMode;
+#[cfg(feature = "extensions")]
+use loom_ext::abi::HostCapabilities;
+use loom_ext::abi::{AbiExecutionScope, ExtensionContributionSet};
 use loom_resources::{ResourceDiscoveryContext, ResourceSet};
 use loom_subagent::SubagentDefinition;
 
 #[cfg(feature = "app-server")]
-use crate::extension_ui::{ExtensionUiSlot, SessionExtensionUiBroker};
+use crate::extension_ui::ExtensionUiSlot;
+use crate::extensions::ResourceMergeOptions;
+#[cfg(feature = "extensions")]
 use crate::extensions::{
-    ExtensionBusSink, ExtensionCacheSink, ResourceMergeOptions, SessionExtensions,
+    ExtensionHostSpec, ExtensionSourceContext, RuntimeExtensionController,
+    default_host_capabilities, recover_abandoned_jobs, spec::StaticExtensionSource,
+    spec::block_on_runtime,
 };
 #[cfg(feature = "packages")]
 use crate::extensions::{PackageLayer, PackageLayerOptions, discover_package_layer};
@@ -28,23 +34,30 @@ use loom_packages::PackageValidator;
 use loom_resources::ResourceError;
 
 pub(crate) struct LoadedSessionExtensions {
-    pub(crate) extensions: Option<SessionExtensions>,
-    pub(crate) host: Option<Arc<dyn ExtensionRuntimeHost>>,
-    pub(crate) provider: Option<Arc<dyn super::SessionExtensionProvider>>,
+    #[cfg(feature = "extensions")]
+    pub(crate) controller: Option<Arc<RuntimeExtensionController>>,
+    #[cfg(feature = "extensions")]
+    pub(crate) composite_host: Option<Arc<loom_ext_host::CompositeExtensionHost>>,
+    #[cfg(feature = "extensions")]
+    pub(crate) spec: Option<ExtensionHostSpec>,
     pub(crate) resources: Arc<ResourceSet>,
     pub(crate) subagents: Vec<SubagentDefinition>,
+    pub(crate) extension_errors: Vec<String>,
 }
 
+#[cfg(feature = "extensions")]
 pub(crate) fn model_catalog_json(catalog: &loom_providers::ModelCatalog) -> serde_json::Value {
     let models: Vec<_> = catalog.iter().cloned().collect();
     serde_json::to_value(models).unwrap_or(serde_json::Value::Null)
 }
 
+#[cfg(feature = "extensions")]
 pub(crate) fn host_capabilities(
     resources: &ResourceSet,
     hooks: &super::RuntimeHooks,
     features: &[String],
     custom_modes: &[String],
+    extra_capabilities: &[String],
 ) -> HostCapabilities {
     let modes = PermissionMode::BUILTIN_MODES
         .iter()
@@ -53,8 +66,11 @@ pub(crate) fn host_capabilities(
         .chain(hooks.plan_state.is_some().then(|| "plan".to_string()))
         .chain(custom_modes.iter().cloned())
         .chain(hooks.custom_permission_modes.iter().cloned());
-    HostCapabilities::standard()
-        .with_modes(modes)
+    #[cfg(feature = "extensions")]
+    let base = default_host_capabilities();
+    #[cfg(not(feature = "extensions"))]
+    let base = HostCapabilities::standard();
+    base.with_modes(modes)
         .with_skills(resources.skills.iter().map(|skill| skill.name.clone()))
         .with_tools(
             hooks
@@ -69,6 +85,7 @@ pub(crate) fn host_capabilities(
                 .cloned()
                 .chain(hooks.extension_features.iter().cloned()),
         )
+        .with_capabilities(extra_capabilities.iter().cloned())
 }
 
 /// Host-supplied extra package roots from runtime hooks and the active
@@ -117,6 +134,7 @@ pub(crate) fn discover_package_layer_for(
     layer
 }
 
+#[cfg(feature = "extensions")]
 pub(crate) fn append_policy_diagnostics(resources: &mut ResourceSet, hooks: &super::RuntimeHooks) {
     let Some(policy) = hooks.extension_load_policy.as_ref() else {
         return;
@@ -146,21 +164,34 @@ fn resource_discovery_context(
     }
 }
 
-pub(crate) fn merge_session_resources(
-    workspace: &Path,
-    config: &crate::config::RuntimeConfig,
-    config_dir: Option<&Path>,
-    extensions: Option<&SessionExtensions>,
-    base: ResourceSet,
-    package_resources: ResourceSet,
-    hooks: &super::RuntimeHooks,
-) -> ResourceSet {
+pub(crate) struct ResourceMergeInputs<'a> {
+    pub(crate) workspace: &'a Path,
+    pub(crate) config: &'a crate::config::RuntimeConfig,
+    pub(crate) config_dir: Option<&'a Path>,
+    pub(crate) contributions: Option<&'a ExtensionContributionSet>,
+    pub(crate) scope: &'a AbiExecutionScope,
+    pub(crate) base: ResourceSet,
+    pub(crate) package_resources: ResourceSet,
+    pub(crate) hooks: &'a super::RuntimeHooks,
+}
+
+pub(crate) fn merge_session_resources(inputs: ResourceMergeInputs<'_>) -> ResourceSet {
+    let ResourceMergeInputs {
+        workspace,
+        config,
+        config_dir,
+        contributions,
+        scope,
+        base,
+        package_resources,
+        hooks,
+    } = inputs;
     let layer_empty = package_resources.skills.is_empty()
         && package_resources.templates.is_empty()
         && package_resources.themes.is_empty()
         && package_resources.errors.is_empty();
     let has_post_processing = !hooks.resource_filters.is_empty() || hooks.resource_policy.is_some();
-    if extensions.is_none() && layer_empty && !has_post_processing {
+    if contributions.is_none() && layer_empty && !has_post_processing {
         return base;
     }
     let mut options = ResourceMergeOptions::new(base)
@@ -168,12 +199,22 @@ pub(crate) fn merge_session_resources(
         .with_discovery_context(resource_discovery_context(workspace, config, config_dir));
     options.filters = hooks.resource_filters.clone();
     options.policy = hooks.resource_policy.clone();
-    match extensions {
-        Some(extensions) => extensions.merge_resources(options),
-        None => crate::extensions::merge_resources_blocking(None, options),
+    #[cfg(feature = "extensions")]
+    {
+        crate::extensions::resources::merge_resources_with_scope_blocking(
+            contributions,
+            options,
+            scope.clone(),
+        )
+    }
+    #[cfg(not(feature = "extensions"))]
+    {
+        let _ = (contributions, scope);
+        crate::extensions::merge_resources_blocking(None, options)
     }
 }
 
+#[cfg_attr(not(feature = "extensions"), allow(dead_code))]
 pub(crate) struct ExtensionLoadInputs<'a> {
     pub(crate) workspace: &'a Path,
     pub(crate) config: &'a crate::config::RuntimeConfig,
@@ -181,68 +222,14 @@ pub(crate) struct ExtensionLoadInputs<'a> {
     pub(crate) services: &'a crate::services::SessionServices,
     pub(crate) store: Arc<dyn loom_session::SessionStore>,
     pub(crate) session_id: String,
-    pub(crate) session_id_shared: Arc<std::sync::Mutex<String>>,
-    pub(crate) extension_runtime: Option<&'a ExtensionRuntime>,
     #[cfg(feature = "app-server")]
     pub(crate) extension_ui_slot: &'a ExtensionUiSlot,
     pub(crate) resources: Arc<ResourceSet>,
-    pub(crate) scope: ExecutionScope,
+    pub(crate) scope: AbiExecutionScope,
     pub(crate) hooks: &'a super::RuntimeHooks,
 }
 
-fn build_host_request(
-    inputs: &ExtensionLoadInputs<'_>,
-    capabilities: HostCapabilities,
-    package_dirs: Vec<PathBuf>,
-) -> (ExtensionHostRequest, Arc<ExtensionBusSink>) {
-    let bus_sink = Arc::new(ExtensionBusSink::new());
-    let cache_sink: Arc<dyn loom_ext::CacheSink> =
-        Arc::new(ExtensionCacheSink::new(inputs.services.layout()));
-    let mut request = ExtensionHostRequest::new(
-        inputs.services.layout().clone(),
-        inputs.scope.clone(),
-        capabilities,
-    )
-    .with_session_id(inputs.session_id.clone())
-    .with_extension_configs(inputs.config.extension_configs())
-    .with_package_dirs(package_dirs)
-    .with_workspace_trusted(inputs.config.trust_project)
-    .with_model_catalog(model_catalog_json(inputs.catalog))
-    .with_bus_sink(bus_sink.clone())
-    .with_cache_sink(cache_sink);
-    #[cfg(feature = "app-server")]
-    {
-        request = request.with_ui_broker(Arc::new(SessionExtensionUiBroker::new(
-            inputs.extension_ui_slot.clone(),
-            inputs.session_id_shared.clone(),
-        )));
-    }
-    if let Some(runtime) = inputs.extension_runtime {
-        request = request
-            .with_entry_sink(Arc::new(SessionEntrySink::new(
-                inputs.store.clone(),
-                inputs.session_id_shared.clone(),
-                runtime.clone(),
-            )))
-            .with_ui_descriptor_sink(Arc::new(runtime.clone()))
-            .with_input_sink(Arc::new(runtime.clone()))
-            .with_model_job_sink(Arc::new(runtime.clone()))
-            .with_nested_tool_executor(Arc::new(runtime.clone()))
-            .with_session_control_sink(Arc::new(runtime.clone()));
-    }
-    (request, bus_sink)
-}
-
-enum HostSource {
-    Factory(Arc<dyn ExtensionHostFactory>),
-    Preloaded {
-        host: Arc<dyn ExtensionRuntimeHost>,
-        provider: Option<Arc<dyn super::SessionExtensionProvider>>,
-    },
-    ProviderOnly(Arc<dyn super::SessionExtensionProvider>),
-    None,
-}
-
+#[cfg(feature = "extensions")]
 fn discover_packages(
     inputs: &ExtensionLoadInputs<'_>,
     capabilities: &HostCapabilities,
@@ -266,136 +253,207 @@ fn discover_packages(
     }
 }
 
-/// Loads a host-injected extension host factory or adopts a preloaded host as
-/// a first-class session host, merging package/extension resources. Disabled
-/// sessions and config-disabled hosts return no host, perform no package
-/// discovery, and make no extension host calls.
+/// Loads extensions through [`ExtensionHostSpec`] onto a
+/// [`RuntimeExtensionController`] + [`loom_ext_host::CompositeExtensionHost`],
+/// merging package and extension resources. Disabled sessions and hosts
+/// without an extension spec return no controller, run zero abandoned-job
+/// scans, and perform no package discovery.
 pub(crate) fn load_session_extensions(
     inputs: ExtensionLoadInputs<'_>,
 ) -> Result<LoadedSessionExtensions, LoomError> {
-    if inputs.services.extensions_disabled() || !inputs.config.extensions_host_enabled() {
-        let resources = merge_session_resources(
-            inputs.workspace,
-            inputs.config,
-            inputs.services.config_dir(),
-            None,
-            inputs.resources.as_ref().clone(),
-            ResourceSet::default(),
-            inputs.hooks,
-        );
+    #[cfg(not(feature = "extensions"))]
+    let disabled = true;
+    #[cfg(feature = "extensions")]
+    let disabled =
+        inputs.services.extensions_disabled() || !inputs.config.extensions_host_enabled();
+
+    if disabled {
+        let resources = merge_session_resources(ResourceMergeInputs {
+            workspace: inputs.workspace,
+            config: inputs.config,
+            config_dir: inputs.services.config_dir(),
+            contributions: None,
+            scope: &inputs.scope,
+            base: inputs.resources.as_ref().clone(),
+            package_resources: ResourceSet::default(),
+            hooks: inputs.hooks,
+        });
         return Ok(LoadedSessionExtensions {
-            extensions: None,
-            host: None,
-            provider: None,
+            #[cfg(feature = "extensions")]
+            controller: None,
+            #[cfg(feature = "extensions")]
+            composite_host: None,
+            #[cfg(feature = "extensions")]
+            spec: None,
             resources: Arc::new(resources),
             subagents: Vec::new(),
+            extension_errors: Vec::new(),
         });
     }
 
-    let factory = inputs.services.extension_host_factory();
-    let preloaded_host = inputs.hooks.extension_host.clone();
-    let preloaded_provider = inputs.hooks.extension_provider.clone();
-    if factory.is_some() && (preloaded_host.is_some() || preloaded_provider.is_some()) {
-        return Err(LoomError::new(
-            ErrorKind::Config,
-            "extension host conflict: session options supply a factory while runtime hooks supply an extension host or provider",
-        ));
+    #[cfg(feature = "extensions")]
+    {
+        let Some(spec) = inputs.services.extension_host_spec().cloned() else {
+            let capabilities = host_capabilities(
+                &inputs.resources,
+                inputs.hooks,
+                inputs.services.extension_features(),
+                inputs.services.custom_permission_modes(),
+                &[],
+            );
+            let (_package_dirs, package_resources, package_subagents) =
+                discover_packages(&inputs, &capabilities);
+            let mut merged = merge_session_resources(ResourceMergeInputs {
+                workspace: inputs.workspace,
+                config: inputs.config,
+                config_dir: inputs.services.config_dir(),
+                contributions: None,
+                scope: &inputs.scope,
+                base: inputs.resources.as_ref().clone(),
+                package_resources,
+                hooks: inputs.hooks,
+            });
+            append_policy_diagnostics(&mut merged, inputs.hooks);
+            return Ok(LoadedSessionExtensions {
+                controller: None,
+                composite_host: None,
+                spec: None,
+                resources: Arc::new(merged),
+                subagents: package_subagents,
+                extension_errors: Vec::new(),
+            });
+        };
+        let capabilities = host_capabilities(
+            &inputs.resources,
+            inputs.hooks,
+            inputs.services.extension_features(),
+            inputs.services.custom_permission_modes(),
+            &spec.extra_capabilities,
+        );
+        let (package_dirs, package_resources, package_subagents) =
+            discover_packages(&inputs, &capabilities);
+        let source_ctx = ExtensionSourceContext {
+            layout: inputs.services.layout().clone(),
+            workspace_trusted: inputs.config.trust_project,
+            package_dirs,
+            host_capabilities: capabilities.clone(),
+            extension_configs: inputs.config.extension_configs(),
+            model_catalog: model_catalog_json(inputs.catalog),
+        };
+
+        let mut extension_errors = Vec::new();
+        let (controller, composite_host) = if let Some(preloaded) =
+            spec.preloaded_controller.clone()
+        {
+            #[cfg(feature = "app-server")]
+            preloaded
+                .ui
+                .set_broker(Arc::new(crate::extensions::RuntimeUiBrokerBridge::new(
+                    inputs.extension_ui_slot.clone(),
+                )));
+            let host = preloaded.host();
+            let _ = recover_abandoned_jobs(
+                inputs.store.as_ref(),
+                &inputs.session_id,
+                preloaded.jobs.log_namespace(),
+            );
+            (Some(preloaded), Some(host))
+        } else if let Some(host) = spec.preloaded_host.clone() {
+            (None, Some(host))
+        } else {
+            let cache_root = (!inputs.workspace.as_os_str().is_empty()).then(|| {
+                inputs
+                    .services
+                    .layout()
+                    .state_dir()
+                    .join("cache")
+                    .join("extensions")
+            });
+            let mut builder = RuntimeExtensionController::builder(Arc::clone(&inputs.store))
+                .with_capabilities(capabilities)
+                .with_settings(inputs.config.extension_runtime.clone())
+                .with_cache_root(cache_root);
+            #[cfg(feature = "app-server")]
+            {
+                builder = builder.with_ui_broker(Arc::new(
+                    crate::extensions::RuntimeUiBrokerBridge::new(inputs.extension_ui_slot.clone()),
+                ));
+            }
+            if let Some(default_runtime) = &spec.default_runtime {
+                builder = builder.with_default_runtime(default_runtime.clone());
+            }
+            if let Some(policy) = &spec.reload_policy {
+                builder = builder.with_reload_policy(Arc::clone(policy));
+            }
+            if let Some(namespace) = &spec.job_log_namespace {
+                builder = builder.with_job_log_namespace(namespace.clone());
+            }
+            if let Some(limits) = spec.nested_tool_limits {
+                builder = builder.with_nested_tool_limits(limits);
+            }
+            for predicate in &spec.predicates {
+                builder = builder.with_admission_predicate(Arc::clone(predicate));
+            }
+            for service in &spec.custom_services {
+                builder = builder.with_service(Arc::clone(service));
+            }
+            for adapter in spec.resolve_adapters(&source_ctx) {
+                builder = builder.with_adapter(adapter);
+            }
+            let controller = Arc::new(builder.build());
+            let _ = recover_abandoned_jobs(
+                inputs.store.as_ref(),
+                &inputs.session_id,
+                controller.jobs.log_namespace(),
+            );
+            let output = block_on_runtime(spec.discover(&source_ctx))?;
+            for err in output.load_errors {
+                extension_errors.push(format!(
+                    "{} ({}): {}",
+                    err.extension_id, err.runtime_kind, err.message
+                ));
+            }
+            let static_source = StaticExtensionSource::new(output.specs);
+            let report =
+                block_on_runtime(controller.host.load(&static_source, inputs.scope.clone()))?;
+            for err in report.load_errors {
+                extension_errors.push(format!(
+                    "{} ({}): {}",
+                    err.extension_id, err.runtime_kind, err.message
+                ));
+            }
+            let host = controller.host();
+            (Some(controller), Some(host))
+        };
+
+        let contributions = composite_host.as_ref().map(|host| host.contributions());
+        let mut subagents = package_subagents;
+        if let Some(contributions) = contributions.as_ref() {
+            subagents.extend(loom_subagent::subagent_definitions_from_contributions(
+                contributions,
+            ));
+        }
+        let mut merged = merge_session_resources(ResourceMergeInputs {
+            workspace: inputs.workspace,
+            config: inputs.config,
+            config_dir: inputs.services.config_dir(),
+            contributions: contributions.as_ref(),
+            scope: &inputs.scope,
+            base: inputs.resources.as_ref().clone(),
+            package_resources,
+            hooks: inputs.hooks,
+        });
+        append_policy_diagnostics(&mut merged, inputs.hooks);
+        Ok(LoadedSessionExtensions {
+            controller,
+            composite_host,
+            spec: Some(spec),
+            resources: Arc::new(merged),
+            subagents,
+            extension_errors,
+        })
     }
 
-    let host_source = if let Some(factory) = factory {
-        HostSource::Factory(factory)
-    } else {
-        match (preloaded_host, preloaded_provider) {
-            (Some(host), Some(provider)) => match provider.extension_host() {
-                Some(provider_host) if Arc::ptr_eq(&host, &provider_host) => {
-                    HostSource::Preloaded {
-                        host,
-                        provider: Some(provider),
-                    }
-                }
-                Some(_) => {
-                    return Err(LoomError::new(
-                        ErrorKind::Config,
-                        "extension host conflict: runtime hooks host and provider reference different extension hosts",
-                    ));
-                }
-                None => {
-                    return Err(LoomError::new(
-                        ErrorKind::Config,
-                        "extension host conflict: runtime hooks supply a host and an unrelated extension provider",
-                    ));
-                }
-            },
-            (Some(host), None) => HostSource::Preloaded {
-                host,
-                provider: None,
-            },
-            (None, Some(provider)) => match provider.extension_host() {
-                Some(host) => HostSource::Preloaded {
-                    host,
-                    provider: Some(provider),
-                },
-                None => HostSource::ProviderOnly(provider),
-            },
-            (None, None) => HostSource::None,
-        }
-    };
-
-    let capabilities = host_capabilities(
-        &inputs.resources,
-        inputs.hooks,
-        inputs.services.extension_features(),
-        inputs.services.custom_permission_modes(),
-    );
-    // Discover pure-resource packages even when no extension host factory is installed.
-    let (package_dirs, package_resources, subagents) = discover_packages(&inputs, &capabilities);
-
-    let (extensions, host, provider) = match host_source {
-        HostSource::ProviderOnly(provider) => (None, None, Some(provider)),
-        HostSource::None => (None, None, None),
-        HostSource::Factory(factory) => {
-            let (request, bus_sink) = build_host_request(&inputs, capabilities, package_dirs);
-            let extensions = SessionExtensions::load(Some(factory), request)?;
-            let host = extensions.host_arc();
-            if let Some(host) = &host {
-                bus_sink.set_host(host.clone());
-            }
-            let provider = host.clone().map(|host| {
-                Arc::new(super::HostExtensionProvider::new(
-                    host,
-                    inputs.scope.clone(),
-                )) as Arc<dyn super::SessionExtensionProvider>
-            });
-            (Some(extensions), host, provider)
-        }
-        HostSource::Preloaded { host, provider } => {
-            let (request, bus_sink) = build_host_request(&inputs, capabilities, package_dirs);
-            let extensions = SessionExtensions::from_host(host.clone(), request);
-            bus_sink.set_host(host.clone());
-            let provider = provider.unwrap_or_else(|| {
-                Arc::new(super::HostExtensionProvider::new(
-                    host.clone(),
-                    inputs.scope.clone(),
-                )) as Arc<dyn super::SessionExtensionProvider>
-            });
-            (Some(extensions), Some(host), Some(provider))
-        }
-    };
-    let mut merged = merge_session_resources(
-        inputs.workspace,
-        inputs.config,
-        inputs.services.config_dir(),
-        extensions.as_ref(),
-        inputs.resources.as_ref().clone(),
-        package_resources,
-        inputs.hooks,
-    );
-    append_policy_diagnostics(&mut merged, inputs.hooks);
-    Ok(LoadedSessionExtensions {
-        host,
-        provider,
-        resources: Arc::new(merged),
-        extensions,
-        subagents,
-    })
+    #[cfg(not(feature = "extensions"))]
+    unreachable!()
 }

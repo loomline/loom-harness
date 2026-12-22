@@ -8,17 +8,15 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use loom_app_server::WakeInput;
 use loom_core::{
-    AgentInput, ErrorKind, Hook, HookRegistry, LoomError, Message, ModelSelectionAction,
-    ModelSelectionContext,
+    AgentInput, ErrorKind, Hook, LoomError, Message, ModelSelectionAction, ModelSelectionContext,
 };
-use loom_ext::{BackgroundWorkSummary, ExtensionRuntimeHost, ExtensionSnapshot};
+use loom_ext::abi::{AdapterPreview, BackgroundWorkSummary, ExtensionContributionSet};
 use loom_policy::PermissionRule;
 use loom_providers::ModelCatalog;
 use loom_runtime::catalog::ResolvedModel;
 use loom_runtime::config::RuntimeConfig;
 use loom_runtime::session::{
     BackgroundInputHook, ExtensionLoadPolicy, ModelConfigValidator, RebuildHook, RebuildView,
-    SessionExtensionProvider,
 };
 
 pub struct RecordingBackground {
@@ -177,8 +175,8 @@ pub struct RebuildSnapshot {
     pub tool_names: Vec<String>,
     pub system_prompt: String,
     pub plan_active: bool,
-    pub has_extension_provider: bool,
-    pub has_extension_host: bool,
+    pub has_extension_controller: bool,
+    pub has_composite_host: bool,
     pub skill_names: Vec<String>,
     pub hook_count: usize,
     pub middleware_count: usize,
@@ -202,8 +200,8 @@ impl RebuildSnapshot {
                 .collect(),
             system_prompt: view.system_prompt.render(),
             plan_active: view.plan_active,
-            has_extension_provider: view.extension_provider.is_some(),
-            has_extension_host: view.extension_host.is_some(),
+            has_extension_controller: view.extension_controller.is_some(),
+            has_composite_host: view.composite_host.is_some(),
             skill_names: view
                 .resources
                 .skills
@@ -376,11 +374,11 @@ impl ExtensionLoadPolicy for RecordingLoadPolicy {
         *self.fingerprint.lock().unwrap()
     }
 
-    fn validate_preview(&self, snapshot: &ExtensionSnapshot) -> Result<(), LoomError> {
-        self.previews
-            .lock()
-            .unwrap()
-            .push((snapshot.generation().get(), snapshot.extensions().len()));
+    fn validate_preview(&self, preview: &AdapterPreview) -> Result<(), LoomError> {
+        self.previews.lock().unwrap().push((
+            preview.contributions.resources().count() as u64,
+            preview.load_errors.len(),
+        ));
         self.reload_events
             .lock()
             .unwrap()
@@ -391,11 +389,14 @@ impl ExtensionLoadPolicy for RecordingLoadPolicy {
         Ok(())
     }
 
-    fn on_reloaded(&self, host: Option<&Arc<dyn ExtensionRuntimeHost>>) -> Result<bool, LoomError> {
+    fn on_reloaded(
+        &self,
+        contributions: Option<&ExtensionContributionSet>,
+    ) -> Result<bool, LoomError> {
         self.reload_events
             .lock()
             .unwrap()
-            .push(format!("on_reloaded:{}", host.is_some()));
+            .push(format!("on_reloaded:{}", contributions.is_some()));
         self.on_reloaded
             .lock()
             .unwrap()
@@ -526,20 +527,4 @@ pub fn rule(tool: &str) -> PermissionRule {
 
 pub fn shared_log() -> Arc<Mutex<Vec<String>>> {
     Arc::new(Mutex::new(Vec::new()))
-}
-
-pub struct RecordingExtensionProvider {
-    hooks: HookRegistry,
-}
-
-impl RecordingExtensionProvider {
-    pub fn new(hooks: HookRegistry) -> Self {
-        Self { hooks }
-    }
-}
-
-impl SessionExtensionProvider for RecordingExtensionProvider {
-    fn hooks(&self) -> HookRegistry {
-        self.hooks.clone()
-    }
 }

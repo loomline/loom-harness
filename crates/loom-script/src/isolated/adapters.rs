@@ -117,6 +117,7 @@ impl Tool for IsolatedTool {
                 args,
                 ctx.call_id,
                 ctx.tool_name,
+                ctx.nested_depth,
                 self.resolve_scope(),
                 ctx.cancel,
                 ctx.updates,
@@ -489,10 +490,10 @@ impl AbiCommand for IsolatedCommand {
             .map_err(|msg| {
                 self.vm
                     .record_error(format!("command:{}: {msg}", self.spec.name));
-                LoomError::new(
-                    ErrorKind::Internal,
-                    format!("extension command `{}` failed: {msg}", self.spec.name),
-                )
+                LoomError::tool(format!(
+                    "extension command `{}` failed: {msg}",
+                    self.spec.name
+                ))
             })?;
         let output = match reply {
             LuaReply::Nil => None,

@@ -1,8 +1,8 @@
 #![allow(dead_code)]
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -10,84 +10,681 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::StreamExt;
 use loom_core::{
-    AgentEvent, ErrorKind, Hook, LoomError, Message, Middleware, ModelProvider, ModelRequest,
-    ModelStream, PromptSection, SystemPrompt, SystemPromptNext, Tool, ToolContext, ToolOrigin,
+    AgentEvent, CancellationToken, ErrorKind, Hook, LoomError, Message, Middleware, ModelProvider,
+    ModelRequest, ModelStream, PromptSection, SystemPrompt, SystemPromptNext, Tool, ToolContext,
     ToolResult, UserInputBroker,
 };
-use loom_ext::{
-    AgentKind, BusHandler, BusSink, CacheSink, CommandInfo, ExecutionScope, ExtensionContext,
-    ExtensionEvent, ExtensionHost, ExtensionHostError, ExtensionHostFactory, ExtensionHostInfo,
-    ExtensionHostRequest, ExtensionManifest, ExtensionRuntimeHost, ExtensionSnapshot, Generation,
-    HostCapabilities, NestedToolExecutor, RuntimeInputRequest, STANDARD_CAPABILITIES,
-    ScopedExtensionRuntime, SessionMutation, SessionMutationDecision, SessionMutationHandler,
-    SessionShutdownReason, SessionStartReason, SettledHandler,
+use loom_ext::abi::{
+    ABI_API_VERSION, AbiCommand, AbiExecutionScope, AbiManifest, AbiResourceDiscoveryHook,
+    AbiSessionMutationHandler, AdapterGeneration, AdapterPreview, BusEnvelope, CommandContext,
+    CommandOutcome, ExtensionContribution, ExtensionContributionSet, ExtensionLoadError,
+    ExtensionLoadSpec, ExtensionOrigin, HostServiceRouter, LifecycleEvent, NamedMiddleware,
+    ProviderContribution, ResourceContribution, ResourceKind, RichCommandSpec, RuntimeAdapter,
+    SERVICE_INPUT_ADMISSION, SERVICE_JOBS, SERVICE_SESSION_CONTROL, SERVICE_SESSION_LOG,
+    SERVICE_UI, STANDARD_CAPABILITIES, ServiceCall, ServiceError, SessionMutation,
+    SessionMutationDecision, SessionStartReason, ToolContribution,
 };
+use loom_ext_host::{CompositeExtensionHost, NativeExtension, StaticRustAdapter};
 use loom_packages::{
     LockedPackage, Lockfile, PackageResult, PackageValidator, package_tree_digest,
 };
 use loom_resources::{
-    DiscoveredResources, PromptContribution, ResourceDiscoveryContext, ResourceDiscoveryHook,
-    ResourceFilterSet, ResourceSet, SkillContribution,
+    DiscoveredResources, PromptContribution, ResourceDiscoveryContext, ResourceSet,
+    SkillContribution,
+};
+use loom_runtime::{
+    ExtensionHostSpec, ExtensionSourceContext, ExtensionSourceOutput, RuntimeExtensionSource,
 };
 use serde_json::{Value, json};
 
-pub fn manifest(name: &str) -> ExtensionManifest {
-    ExtensionManifest {
-        name: name.to_string(),
+pub fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+pub fn standard_requires() -> Vec<String> {
+    STANDARD_CAPABILITIES
+        .iter()
+        .copied()
+        .chain([
+            "jobs:submit",
+            "jobs:cancel",
+            "jobs:read",
+            "turn:read",
+            "ui:descriptor",
+        ])
+        .map(str::to_string)
+        .collect()
+}
+
+pub fn ext_manifest(id: &str, requires: Vec<String>) -> AbiManifest {
+    AbiManifest {
+        id: id.to_string(),
+        name: id.to_string(),
         version: "1.0.0".to_string(),
-        api_version: None,
-        entry: loom_ext::DEFAULT_ENTRY.to_string(),
-        runtime: None,
-        requires: STANDARD_CAPABILITIES
-            .iter()
-            .map(|token| (*token).to_string())
-            .collect(),
-        sha256: None,
-        description: None,
-        skills: Vec::new(),
-        prompts: Vec::new(),
-        themes: Vec::new(),
-        subagents: Vec::new(),
-        resource_filters: Vec::new(),
-        metadata: Default::default(),
-        host_compat: None,
-        config_schema: None,
-        depends_on: Vec::new(),
-        order: None,
+        api_version: ABI_API_VERSION,
+        runtime: Some("native".to_string()),
+        requires,
+        ..AbiManifest::default()
     }
 }
 
-pub fn snapshot_with_extension<F>(id: &str, generation: u64, setup: F) -> Arc<ExtensionSnapshot>
-where
-    F: FnOnce(&mut loom_ext::ExtensionApi<'_>),
-{
-    let host = ExtensionHost::new(HostCapabilities::standard());
-    for _ in 1..generation {
-        let builder = host.begin_generation();
-        builder.publish().unwrap();
+pub fn ext_spec(id: &str, requires: Vec<String>) -> ExtensionLoadSpec {
+    ExtensionLoadSpec {
+        id: id.to_string(),
+        origin: ExtensionOrigin::extension(id),
+        manifest: ext_manifest(id, requires),
+        root_dir: None,
+        config: json!({}),
+        consented_capabilities: None,
     }
-    let mut builder = host.begin_generation();
+}
+
+pub fn skill_resource(name: &str, description: &str, body: &str) -> ResourceContribution {
+    ResourceContribution {
+        kind: ResourceKind::Skill,
+        name: name.to_string(),
+        path: None,
+        content: Some(body.to_string()),
+        metadata: json!({ "description": description }),
+    }
+}
+
+pub fn template_resource(name: &str, description: &str, body: &str) -> ResourceContribution {
+    ResourceContribution {
+        kind: ResourceKind::Prompt,
+        name: name.to_string(),
+        path: None,
+        content: Some(body.to_string()),
+        metadata: json!({ "description": description }),
+    }
+}
+
+pub fn theme_resource(name: &str, description: &str, data: Value) -> ResourceContribution {
+    ResourceContribution {
+        kind: ResourceKind::Theme,
+        name: name.to_string(),
+        path: None,
+        content: None,
+        metadata: json!({ "description": description, "data": data }),
+    }
+}
+
+pub async fn invoke_service(
+    host: &CompositeExtensionHost,
+    extension_id: &str,
+    generation: u64,
+    scope: AbiExecutionScope,
+    service: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value, ServiceError> {
+    host.router()
+        .invoke(ServiceCall {
+            extension_id: extension_id.to_string(),
+            generation,
+            scope,
+            cancel: CancellationToken::new(),
+            service: service.to_string(),
+            method: method.to_string(),
+            params,
+        })
+        .await
+}
+
+pub fn all_service_caps() -> Vec<String> {
+    standard_requires()
+}
+
+pub fn spec_with(
+    adapter: Arc<dyn RuntimeAdapter>,
+    source: Arc<dyn RuntimeExtensionSource>,
+) -> ExtensionHostSpec {
+    ExtensionHostSpec::new()
+        .with_default_runtime("native")
+        .with_adapter(adapter)
+        .with_source(source)
+}
+
+pub fn spec_for_ext(ext: Arc<dyn NativeExtension>) -> ExtensionHostSpec {
+    let adapter = Arc::new(StaticRustAdapter::new().with_extension(ext));
+    let source = Arc::new(RecordingSource::new(adapter.extension_specs()));
+    spec_with(adapter, source)
+}
+
+pub fn simple_ext_spec(id: &str) -> ExtensionHostSpec {
+    let ext = Arc::new(TestExt::new(id));
+    spec_for_ext(ext)
+}
+
+pub fn service_names() -> [&'static str; 5] {
+    [
+        SERVICE_INPUT_ADMISSION,
+        SERVICE_JOBS,
+        SERVICE_SESSION_CONTROL,
+        SERVICE_SESSION_LOG,
+        SERVICE_UI,
+    ]
+}
+
+type LifecycleFn = Arc<
+    dyn Fn(
+            LifecycleEvent,
+            AbiExecutionScope,
+            u64,
+            Arc<dyn HostServiceRouter>,
+        ) -> futures::future::BoxFuture<'static, Result<(), LoomError>>
+        + Send
+        + Sync,
+>;
+
+type BusFn = Arc<
+    dyn Fn(
+            BusEnvelope,
+            Arc<dyn HostServiceRouter>,
+        ) -> futures::future::BoxFuture<'static, Result<(), LoomError>>
+        + Send
+        + Sync,
+>;
+
+pub struct TestExt {
+    id: String,
+    manifest: AbiManifest,
+    tools: Vec<Arc<dyn Tool>>,
+    hooks: Vec<Arc<dyn Hook>>,
+    middlewares: Vec<NamedMiddleware>,
+    providers: Vec<ProviderContribution>,
+    commands: Vec<Arc<dyn AbiCommand>>,
+    resources: Vec<ResourceContribution>,
+    discovery_hooks: Vec<Arc<dyn AbiResourceDiscoveryHook>>,
+    session_mutations: Vec<Arc<dyn AbiSessionMutationHandler>>,
+    bus_topics: Vec<String>,
+    lifecycle_handler: Option<LifecycleFn>,
+    bus_handler: Option<BusFn>,
+}
+
+impl TestExt {
+    pub fn new(id: &str) -> Self {
+        Self {
+            id: id.to_string(),
+            manifest: ext_manifest(id, all_service_caps()),
+            tools: Vec::new(),
+            hooks: Vec::new(),
+            middlewares: Vec::new(),
+            providers: Vec::new(),
+            commands: Vec::new(),
+            resources: Vec::new(),
+            discovery_hooks: Vec::new(),
+            session_mutations: Vec::new(),
+            bus_topics: Vec::new(),
+            lifecycle_handler: None,
+            bus_handler: None,
+        }
+    }
+
+    pub fn with_requires(mut self, requires: Vec<String>) -> Self {
+        self.manifest.requires = requires;
+        self
+    }
+
+    pub fn with_tool(mut self, tool: Arc<dyn Tool>) -> Self {
+        self.tools.push(tool);
+        self
+    }
+
+    pub fn with_hook(mut self, hook: Arc<dyn Hook>) -> Self {
+        self.hooks.push(hook);
+        self
+    }
+
+    pub fn with_middleware(mut self, id: impl Into<String>, mw: Arc<dyn Middleware>) -> Self {
+        self.middlewares.push(NamedMiddleware::new(id, mw));
+        self
+    }
+
+    pub fn with_provider(
+        mut self,
+        name: impl Into<String>,
+        provider: Arc<dyn ModelProvider>,
+    ) -> Self {
+        self.providers
+            .push(ProviderContribution::new(name, provider));
+        self
+    }
+
+    pub fn with_command(mut self, command: Arc<dyn AbiCommand>) -> Self {
+        self.commands.push(command);
+        self
+    }
+
+    pub fn with_resource(mut self, resource: ResourceContribution) -> Self {
+        self.resources.push(resource);
+        self
+    }
+
+    pub fn with_skill(self, name: &str, description: &str, body: &str) -> Self {
+        self.with_resource(skill_resource(name, description, body))
+    }
+
+    pub fn with_template(self, name: &str, description: &str, body: &str) -> Self {
+        self.with_resource(template_resource(name, description, body))
+    }
+
+    pub fn with_discovery_hook(mut self, hook: Arc<dyn AbiResourceDiscoveryHook>) -> Self {
+        self.discovery_hooks.push(hook);
+        self
+    }
+
+    pub fn with_session_mutation(mut self, handler: Arc<dyn AbiSessionMutationHandler>) -> Self {
+        self.session_mutations.push(handler);
+        self
+    }
+
+    pub fn with_bus_topic(mut self, topic: impl Into<String>) -> Self {
+        self.bus_topics.push(topic.into());
+        self
+    }
+
+    pub fn with_lifecycle<F, Fut>(mut self, f: F) -> Self
+    where
+        F: Fn(LifecycleEvent, AbiExecutionScope, u64, Arc<dyn HostServiceRouter>) -> Fut
+            + Send
+            + Sync
+            + 'static,
+        Fut: std::future::Future<Output = Result<(), LoomError>> + Send + 'static,
     {
-        let mut api = builder.begin_extension(id, manifest(id)).unwrap();
-        setup(&mut api);
+        self.lifecycle_handler = Some(Arc::new(move |ev, scope, generation, router| {
+            Box::pin(f(ev, scope, generation, router))
+        }));
+        self
     }
-    builder.publish().unwrap()
+
+    pub fn with_bus_handler<F, Fut>(mut self, f: F) -> Self
+    where
+        F: Fn(BusEnvelope, Arc<dyn HostServiceRouter>) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<(), LoomError>> + Send + 'static,
+    {
+        self.bus_handler = Some(Arc::new(move |env, router| Box::pin(f(env, router))));
+        self
+    }
 }
 
-pub fn empty_snapshot(generation: u64) -> Arc<ExtensionSnapshot> {
-    Arc::new(ExtensionSnapshot::empty(Generation::new(generation)))
+#[async_trait]
+impl NativeExtension for TestExt {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn origin(&self) -> ExtensionOrigin {
+        ExtensionOrigin::extension(&self.id)
+    }
+
+    fn manifest(&self) -> AbiManifest {
+        self.manifest.clone()
+    }
+
+    fn build_contributions(
+        &self,
+        _router: Arc<dyn HostServiceRouter>,
+    ) -> Result<ExtensionContribution, LoomError> {
+        let mut contribution = ExtensionContribution::new(&self.id, self.origin());
+        for tool in &self.tools {
+            contribution
+                .tools
+                .push(ToolContribution::new(self.origin(), tool.clone()));
+        }
+        contribution.hooks.extend(self.hooks.iter().cloned());
+        contribution
+            .middlewares
+            .extend(self.middlewares.iter().cloned());
+        contribution
+            .providers
+            .extend(self.providers.iter().cloned());
+        contribution.commands.extend(self.commands.iter().cloned());
+        contribution
+            .resources
+            .extend(self.resources.iter().cloned());
+        contribution
+            .resource_discovery_hooks
+            .extend(self.discovery_hooks.iter().cloned());
+        contribution.session_mutations.extend(
+            self.session_mutations
+                .iter()
+                .map(|handler| (self.id.clone(), handler.clone())),
+        );
+        Ok(contribution)
+    }
+
+    async fn on_lifecycle(
+        &self,
+        event: LifecycleEvent,
+        scope: AbiExecutionScope,
+        generation: u64,
+        router: Arc<dyn HostServiceRouter>,
+    ) -> Result<(), LoomError> {
+        if let Some(handler) = &self.lifecycle_handler {
+            handler(event, scope, generation, router).await?;
+        }
+        Ok(())
+    }
+
+    async fn on_bus(
+        &self,
+        envelope: BusEnvelope,
+        router: Arc<dyn HostServiceRouter>,
+    ) -> Result<(), LoomError> {
+        if let Some(handler) = &self.bus_handler {
+            handler(envelope, router).await?;
+        }
+        Ok(())
+    }
 }
 
-pub fn execution_scope(session: &str, agent: &str) -> ExecutionScope {
-    ExecutionScope {
-        session_id: session.to_string(),
-        agent_id: agent.to_string(),
-        parent_session_id: None,
-        agent_kind: AgentKind::Main,
-        model: Some("test-model".to_string()),
-        trigger: Some("user".to_string()),
-        background_work: Default::default(),
-        host: BTreeMap::new(),
+pub struct TestCommand {
+    spec: RichCommandSpec,
+    prefix: String,
+}
+
+impl TestCommand {
+    pub fn new(name: &str, description: &str, prefix: &str) -> Self {
+        Self {
+            spec: RichCommandSpec {
+                name: name.to_string(),
+                description: Some(description.to_string()),
+                ..RichCommandSpec::new(name)
+            },
+            prefix: prefix.to_string(),
+        }
+    }
+}
+
+#[async_trait]
+impl AbiCommand for TestCommand {
+    fn spec(&self) -> RichCommandSpec {
+        self.spec.clone()
+    }
+
+    async fn execute(&self, args: &str, _ctx: CommandContext) -> Result<CommandOutcome, LoomError> {
+        Ok(CommandOutcome {
+            output: Some(format!("{}:{args}", self.prefix)),
+            output_mode: None,
+        })
+    }
+}
+
+pub struct RecordingSource {
+    specs: Mutex<Vec<ExtensionLoadSpec>>,
+    load_errors: Mutex<Vec<ExtensionLoadError>>,
+    contexts: Mutex<Vec<ExtensionSourceContext>>,
+    calls: AtomicUsize,
+}
+
+impl RecordingSource {
+    pub fn new(specs: Vec<ExtensionLoadSpec>) -> Self {
+        Self {
+            specs: Mutex::new(specs),
+            load_errors: Mutex::new(Vec::new()),
+            contexts: Mutex::new(Vec::new()),
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn set_specs(&self, specs: Vec<ExtensionLoadSpec>) {
+        *lock(&self.specs) = specs;
+    }
+
+    pub fn set_load_errors(&self, errors: Vec<ExtensionLoadError>) {
+        *lock(&self.load_errors) = errors;
+    }
+
+    pub fn contexts(&self) -> Vec<ExtensionSourceContext> {
+        lock(&self.contexts).clone()
+    }
+
+    pub fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl RuntimeExtensionSource for RecordingSource {
+    async fn discover(
+        &self,
+        ctx: &ExtensionSourceContext,
+    ) -> Result<ExtensionSourceOutput, LoomError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        lock(&self.contexts).push(ctx.clone());
+        let specs = lock(&self.specs).clone();
+        let errors = lock(&self.load_errors).clone();
+        Ok(ExtensionSourceOutput::new(specs).with_load_errors(errors))
+    }
+}
+
+pub struct RecordingAdapter {
+    runtime_kind: String,
+    extensions: Mutex<Vec<Arc<dyn NativeExtension>>>,
+    preview_extensions: Mutex<Option<Vec<Arc<dyn NativeExtension>>>>,
+    load_errors: Mutex<Vec<ExtensionLoadError>>,
+    runtime_errors: Mutex<Vec<ExtensionLoadError>>,
+    log: Arc<Mutex<Vec<String>>>,
+    scopes: Arc<Mutex<Vec<AbiExecutionScope>>>,
+    capabilities_seen: Mutex<Vec<BTreeSet<String>>>,
+    preview_calls: AtomicUsize,
+    load_calls: AtomicUsize,
+    start_error: Arc<Mutex<Option<String>>>,
+}
+
+impl RecordingAdapter {
+    pub fn new(extensions: Vec<Arc<dyn NativeExtension>>) -> Self {
+        Self {
+            runtime_kind: "native".to_string(),
+            extensions: Mutex::new(extensions),
+            preview_extensions: Mutex::new(None),
+            load_errors: Mutex::new(Vec::new()),
+            runtime_errors: Mutex::new(Vec::new()),
+            log: Arc::new(Mutex::new(Vec::new())),
+            scopes: Arc::new(Mutex::new(Vec::new())),
+            capabilities_seen: Mutex::new(Vec::new()),
+            preview_calls: AtomicUsize::new(0),
+            load_calls: AtomicUsize::new(0),
+            start_error: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn empty() -> Self {
+        Self::new(Vec::new())
+    }
+
+    pub fn set_extensions(&self, extensions: Vec<Arc<dyn NativeExtension>>) {
+        *lock(&self.extensions) = extensions;
+    }
+
+    pub fn set_preview_extensions(&self, extensions: Option<Vec<Arc<dyn NativeExtension>>>) {
+        *lock(&self.preview_extensions) = extensions;
+    }
+
+    pub fn set_load_errors(&self, errors: Vec<ExtensionLoadError>) {
+        *lock(&self.load_errors) = errors;
+    }
+
+    pub fn set_runtime_errors(&self, errors: Vec<ExtensionLoadError>) {
+        *lock(&self.runtime_errors) = errors;
+    }
+
+    pub fn set_start_error(&self, message: Option<&str>) {
+        *lock(&self.start_error) = message.map(str::to_string);
+    }
+
+    pub fn specs(&self) -> Vec<ExtensionLoadSpec> {
+        lock(&self.extensions)
+            .iter()
+            .map(|ext| ExtensionLoadSpec {
+                id: ext.id().to_string(),
+                origin: ext.origin(),
+                manifest: ext.manifest(),
+                root_dir: None,
+                config: json!({}),
+                consented_capabilities: None,
+            })
+            .collect()
+    }
+
+    pub fn log(&self) -> Vec<String> {
+        lock(&self.log).clone()
+    }
+
+    pub fn scopes(&self) -> Vec<AbiExecutionScope> {
+        lock(&self.scopes).clone()
+    }
+
+    pub fn capabilities_seen(&self) -> Vec<BTreeSet<String>> {
+        lock(&self.capabilities_seen).clone()
+    }
+
+    pub fn preview_calls(&self) -> usize {
+        self.preview_calls.load(Ordering::SeqCst)
+    }
+
+    pub fn load_calls(&self) -> usize {
+        self.load_calls.load(Ordering::SeqCst)
+    }
+
+    pub fn count_logged(&self, needle: &str) -> usize {
+        lock(&self.log)
+            .iter()
+            .filter(|entry| entry.contains(needle))
+            .count()
+    }
+}
+
+struct RecordingGeneration {
+    inner: Box<dyn AdapterGeneration>,
+    log: Arc<Mutex<Vec<String>>>,
+    scopes: Arc<Mutex<Vec<AbiExecutionScope>>>,
+    start_error: Arc<Mutex<Option<String>>>,
+    runtime_errors: Mutex<Vec<ExtensionLoadError>>,
+}
+
+#[async_trait]
+impl AdapterGeneration for RecordingGeneration {
+    fn generation(&self) -> u64 {
+        self.inner.generation()
+    }
+
+    fn contributions(&self) -> &ExtensionContributionSet {
+        self.inner.contributions()
+    }
+
+    fn load_errors(&self) -> &[ExtensionLoadError] {
+        self.inner.load_errors()
+    }
+
+    fn set_active_scope(&self, scope: AbiExecutionScope) {
+        lock(&self.log).push(format!("set_active_scope:{}", scope.session_id));
+        lock(&self.scopes).push(scope.clone());
+        self.inner.set_active_scope(scope);
+    }
+
+    fn scoped_contributions(&self, scope: AbiExecutionScope) -> ExtensionContributionSet {
+        lock(&self.log).push(format!("scoped:{}", scope.session_id));
+        self.inner.scoped_contributions(scope)
+    }
+
+    fn take_runtime_errors(&self) -> Vec<ExtensionLoadError> {
+        std::mem::take(&mut *lock(&self.runtime_errors))
+    }
+
+    async fn dispatch_lifecycle(
+        &self,
+        event: LifecycleEvent,
+        scope: AbiExecutionScope,
+    ) -> Result<(), LoomError> {
+        let label = match &event {
+            LifecycleEvent::SessionStart { reason, .. } => format!("session_start:{reason:?}"),
+            LifecycleEvent::SessionShutdown { reason } => format!("session_shutdown:{reason:?}"),
+            LifecycleEvent::AgentSettled { .. } => "agent_settled".to_string(),
+            other => format!("{other:?}"),
+        };
+        lock(&self.log).push(label);
+        if matches!(
+            event,
+            LifecycleEvent::SessionStart {
+                reason: SessionStartReason::Switch,
+                ..
+            }
+        ) && let Some(msg) = lock(&self.start_error).clone()
+        {
+            return Err(LoomError::new(ErrorKind::InvalidRequest, msg));
+        }
+        self.inner.dispatch_lifecycle(event, scope).await
+    }
+
+    async fn dispatch_bus(&self, envelope: BusEnvelope) -> Result<(), LoomError> {
+        self.inner.dispatch_bus(envelope).await
+    }
+
+    async fn shutdown(&self, grace: Duration) -> Result<(), LoomError> {
+        lock(&self.log).push("shutdown".to_string());
+        self.inner.shutdown(grace).await
+    }
+}
+
+#[async_trait]
+impl RuntimeAdapter for RecordingAdapter {
+    fn runtime_kind(&self) -> &str {
+        &self.runtime_kind
+    }
+
+    async fn preview(
+        &self,
+        specs: &[ExtensionLoadSpec],
+        host_capabilities: &BTreeSet<String>,
+    ) -> Result<AdapterPreview, LoomError> {
+        self.preview_calls.fetch_add(1, Ordering::SeqCst);
+        lock(&self.log).push("preview".to_string());
+        let preview_override = lock(&self.preview_extensions).clone();
+        let effective_exts = preview_override
+            .clone()
+            .unwrap_or_else(|| lock(&self.extensions).clone());
+        let mut static_adapter = StaticRustAdapter::new();
+        for ext in effective_exts {
+            static_adapter = static_adapter.with_extension(ext);
+        }
+        let effective_specs = if preview_override.is_some() || specs.is_empty() {
+            static_adapter.extension_specs()
+        } else {
+            specs.to_vec()
+        };
+        static_adapter
+            .preview(&effective_specs, host_capabilities)
+            .await
+    }
+
+    async fn load_generation(
+        &self,
+        generation: u64,
+        specs: &[ExtensionLoadSpec],
+        host_capabilities: &BTreeSet<String>,
+        router: Arc<dyn HostServiceRouter>,
+    ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
+        self.load_calls.fetch_add(1, Ordering::SeqCst);
+        lock(&self.log).push(format!("load_generation:{generation}"));
+        lock(&self.capabilities_seen).push(host_capabilities.clone());
+        let exts = lock(&self.extensions).clone();
+        let mut static_adapter = StaticRustAdapter::new();
+        for ext in exts {
+            static_adapter = static_adapter.with_extension(ext);
+        }
+        let inner = static_adapter
+            .load_generation(generation, specs, host_capabilities, router)
+            .await?;
+        let runtime_errors = std::mem::take(&mut *lock(&self.runtime_errors));
+        Ok(Box::new(RecordingGeneration {
+            inner,
+            log: Arc::clone(&self.log),
+            scopes: Arc::clone(&self.scopes),
+            start_error: Arc::clone(&self.start_error),
+            runtime_errors: Mutex::new(runtime_errors),
+        }))
     }
 }
 
@@ -120,7 +717,7 @@ impl Tool for NamedTool {
     }
 }
 
-struct MarkerHook;
+pub struct MarkerHook;
 
 #[async_trait]
 impl Hook for MarkerHook {
@@ -134,7 +731,7 @@ impl Hook for MarkerHook {
     }
 }
 
-struct MarkerMiddleware;
+pub struct MarkerMiddleware;
 
 #[async_trait]
 impl Middleware for MarkerMiddleware {
@@ -152,414 +749,13 @@ impl Middleware for MarkerMiddleware {
     }
 }
 
-struct MarkerScoped {
-    marker: bool,
-}
-
-impl ScopedExtensionRuntime for MarkerScoped {
-    fn tools(&self) -> Vec<Arc<dyn Tool>> {
-        if self.marker {
-            vec![Arc::new(NamedTool::new("ext-marker-tool"))]
-        } else {
-            Vec::new()
-        }
-    }
-
-    fn tools_with_origins(&self) -> Vec<(Arc<dyn Tool>, ToolOrigin)> {
-        self.tools()
-            .into_iter()
-            .map(|tool| (tool, ToolOrigin::extension("fake-ext")))
-            .collect()
-    }
-
-    fn hooks(&self) -> Vec<Arc<dyn Hook>> {
-        if self.marker {
-            vec![Arc::new(MarkerHook)]
-        } else {
-            Vec::new()
-        }
-    }
-
-    fn middlewares(&self) -> Vec<Arc<dyn Middleware>> {
-        if self.marker {
-            vec![Arc::new(MarkerMiddleware)]
-        } else {
-            Vec::new()
-        }
-    }
-}
-
-pub struct RecordingHost {
-    snapshot: Mutex<Arc<ExtensionSnapshot>>,
-    next_snapshot: Mutex<Option<Arc<ExtensionSnapshot>>>,
-    capabilities: HostCapabilities,
-    marker: bool,
-    changed: AtomicBool,
-    log: Mutex<Vec<String>>,
-    scopes: Mutex<Vec<ExecutionScope>>,
-    discovery_hooks: Vec<Arc<dyn ResourceDiscoveryHook>>,
-    start_error: Mutex<Option<String>>,
-    reload_package_dirs: Mutex<Vec<Vec<PathBuf>>>,
-    reload_capabilities: Mutex<Vec<Option<HostCapabilities>>>,
-}
-
-impl RecordingHost {
-    pub fn new(snapshot: Arc<ExtensionSnapshot>) -> Self {
-        Self::with_capabilities(snapshot, HostCapabilities::standard())
-    }
-
-    pub fn with_capabilities(
-        snapshot: Arc<ExtensionSnapshot>,
-        capabilities: HostCapabilities,
-    ) -> Self {
-        Self {
-            snapshot: Mutex::new(snapshot),
-            next_snapshot: Mutex::new(None),
-            capabilities,
-            marker: true,
-            changed: AtomicBool::new(false),
-            log: Mutex::new(Vec::new()),
-            scopes: Mutex::new(Vec::new()),
-            discovery_hooks: Vec::new(),
-            start_error: Mutex::new(None),
-            reload_package_dirs: Mutex::new(Vec::new()),
-            reload_capabilities: Mutex::new(Vec::new()),
-        }
-    }
-
-    pub fn with_discovery_hook(mut self, hook: Arc<dyn ResourceDiscoveryHook>) -> Self {
-        self.discovery_hooks.push(hook);
-        self
-    }
-
-    pub fn without_marker(mut self) -> Self {
-        self.marker = false;
-        self
-    }
-
-    pub fn set_start_error(&self, message: Option<&str>) {
-        *lock(&self.start_error) = message.map(str::to_string);
-    }
-
-    pub fn set_next_snapshot(&self, snapshot: Arc<ExtensionSnapshot>) {
-        *lock(&self.next_snapshot) = Some(snapshot);
-    }
-
-    pub fn mark_changed(&self) {
-        self.changed.store(true, Ordering::SeqCst);
-    }
-
-    pub fn log(&self) -> Vec<String> {
-        lock(&self.log).clone()
-    }
-
-    pub fn scopes(&self) -> Vec<ExecutionScope> {
-        lock(&self.scopes).clone()
-    }
-
-    pub fn reload_package_dirs(&self) -> Vec<Vec<PathBuf>> {
-        lock(&self.reload_package_dirs).clone()
-    }
-
-    pub fn reload_capabilities(&self) -> Vec<Option<HostCapabilities>> {
-        lock(&self.reload_capabilities).clone()
-    }
-
-    pub fn count_logged(&self, needle: &str) -> usize {
-        lock(&self.log)
-            .iter()
-            .filter(|entry| entry.contains(needle))
-            .count()
-    }
-
-    fn record(&self, entry: impl Into<String>) {
-        lock(&self.log).push(entry.into());
-    }
-
-    fn advance(&self) -> Arc<ExtensionSnapshot> {
-        let next = lock(&self.next_snapshot).take();
-        let mut guard = lock(&self.snapshot);
-        let snapshot = next.unwrap_or_else(|| {
-            let generation = guard.generation().get() + 1;
-            empty_snapshot(generation)
-        });
-        *guard = snapshot.clone();
-        snapshot
-    }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|error| error.into_inner())
-}
-
-#[async_trait]
-impl ExtensionRuntimeHost for RecordingHost {
-    fn snapshot(&self) -> Arc<ExtensionSnapshot> {
-        lock(&self.snapshot).clone()
-    }
-
-    fn extensions(&self) -> Vec<ExtensionHostInfo> {
-        self.snapshot()
-            .extensions()
-            .into_iter()
-            .map(|info| ExtensionHostInfo {
-                id: info.id.as_str().to_string(),
-                name: info.name,
-                version: info.version,
-                source: "test-extension".to_string(),
-                api_version: Some("1".to_string()),
-                capabilities: Vec::new(),
-                errors: Vec::new(),
-            })
-            .collect()
-    }
-
-    fn load_errors(&self) -> Vec<ExtensionHostError> {
-        self.snapshot()
-            .errors()
-            .into_iter()
-            .map(|error| ExtensionHostError {
-                source: error
-                    .extension_id
-                    .as_ref()
-                    .map(|id| id.as_str().to_string())
-                    .unwrap_or_else(|| "test-extension".to_string()),
-                message: error.message,
-            })
-            .collect()
-    }
-
-    fn take_runtime_errors(&self) -> Vec<ExtensionHostError> {
-        Vec::new()
-    }
-
-    fn host_capabilities(&self) -> HostCapabilities {
-        self.capabilities.clone()
-    }
-
-    fn set_session_scope(&self, session_id: String, scope: ExecutionScope) {
-        self.record(format!(
-            "set_session_scope:{session_id}:{}:{}",
-            scope.session_id, scope.agent_id
-        ));
-        lock(&self.scopes).push(scope);
-    }
-
-    fn clear_ephemeral(&self) {
-        self.record("clear_ephemeral");
-    }
-
-    fn session_start(&self, reason: SessionStartReason) -> Result<(), LoomError> {
-        self.record(format!("session_start:{reason:?}"));
-        if let Some(message) = lock(&self.start_error).clone() {
-            return Err(LoomError::new(ErrorKind::InvalidRequest, message));
-        }
-        Ok(())
-    }
-
-    fn session_shutdown(&self, reason: SessionShutdownReason) -> Result<(), LoomError> {
-        self.record(format!("session_shutdown:{reason:?}"));
-        Ok(())
-    }
-
-    fn reload_if_changed(&self) -> bool {
-        self.record("reload_if_changed");
-        if self.changed.swap(false, Ordering::SeqCst) {
-            self.advance();
-            true
-        } else {
-            false
-        }
-    }
-
-    fn reload(&self) -> Arc<ExtensionSnapshot> {
-        self.record("reload");
-        self.advance()
-    }
-
-    fn reload_with_package_dirs(
-        &self,
-        package_dirs: Vec<PathBuf>,
-        host_capabilities: Option<HostCapabilities>,
-    ) -> Arc<ExtensionSnapshot> {
-        self.record(format!("reload_with_package_dirs:{}", package_dirs.len()));
-        lock(&self.reload_package_dirs).push(package_dirs);
-        lock(&self.reload_capabilities).push(host_capabilities);
-        self.advance()
-    }
-
-    fn scoped(&self, scope: ExecutionScope) -> Arc<dyn ScopedExtensionRuntime> {
-        self.record(format!("scoped:{}:{}", scope.session_id, scope.agent_id));
-        Arc::new(MarkerScoped {
-            marker: self.marker,
-        })
-    }
-
-    fn scoped_with_nested_executor(
-        &self,
-        scope: ExecutionScope,
-        _executor: Arc<dyn NestedToolExecutor>,
-    ) -> Arc<dyn ScopedExtensionRuntime> {
-        self.scoped(scope)
-    }
-
-    fn providers(&self) -> Vec<(String, Arc<dyn ModelProvider>)> {
-        self.snapshot().providers()
-    }
-
-    fn commands(&self) -> Vec<CommandInfo> {
-        self.snapshot().command_infos()
-    }
-
-    async fn run_command_scoped(
-        &self,
-        name: &str,
-        args: &str,
-        scope: ExecutionScope,
-    ) -> Result<Option<String>, LoomError> {
-        self.snapshot().run_command_scoped(name, args, &scope).await
-    }
-
-    fn resource_discovery_hooks(&self) -> Vec<Arc<dyn ResourceDiscoveryHook>> {
-        self.discovery_hooks.clone()
-    }
-}
-
-#[derive(Clone)]
-pub struct CapturedRequest {
-    pub session_id: String,
-    pub scope: ExecutionScope,
-    pub workspace: PathBuf,
-    pub state_dir: PathBuf,
-    pub config_dir: Option<PathBuf>,
-    pub extension_configs: BTreeMap<String, Value>,
-    pub host_capabilities: HostCapabilities,
-    pub package_dirs: Vec<PathBuf>,
-    pub workspace_trusted: bool,
-    pub has_model_catalog: bool,
-    pub has_entry_sink: bool,
-    pub has_ui_broker: bool,
-    pub has_ui_descriptor_sink: bool,
-    pub has_input_sink: bool,
-    pub has_model_job_sink: bool,
-    pub has_nested_tool_executor: bool,
-    pub has_session_control_sink: bool,
-    pub bus_sink: Option<Arc<dyn BusSink>>,
-    pub cache_sink: Option<Arc<dyn CacheSink>>,
-}
-
-pub struct RecordingFactory {
-    snapshot: Mutex<Option<Arc<ExtensionSnapshot>>>,
-    preview: Mutex<Option<Arc<ExtensionSnapshot>>>,
-    hosts: Mutex<Vec<Arc<RecordingHost>>>,
-    captured: Mutex<Vec<CapturedRequest>>,
-    preview_requests: Mutex<Vec<CapturedRequest>>,
-    create_calls: AtomicUsize,
-    preview_calls: AtomicUsize,
-}
-
-impl RecordingFactory {
-    pub fn new(snapshot: Arc<ExtensionSnapshot>) -> Self {
-        Self {
-            snapshot: Mutex::new(Some(snapshot)),
-            preview: Mutex::new(None),
-            hosts: Mutex::new(Vec::new()),
-            captured: Mutex::new(Vec::new()),
-            preview_requests: Mutex::new(Vec::new()),
-            create_calls: AtomicUsize::new(0),
-            preview_calls: AtomicUsize::new(0),
-        }
-    }
-
-    pub fn empty() -> Self {
-        Self::new(empty_snapshot(1))
-    }
-
-    pub fn with_preview(self, snapshot: Arc<ExtensionSnapshot>) -> Self {
-        *lock(&self.preview) = Some(snapshot);
-        self
-    }
-
-    pub fn captured(&self) -> Vec<CapturedRequest> {
-        lock(&self.captured).clone()
-    }
-
-    pub fn preview_requests(&self) -> Vec<CapturedRequest> {
-        lock(&self.preview_requests).clone()
-    }
-
-    pub fn hosts(&self) -> Vec<Arc<RecordingHost>> {
-        lock(&self.hosts).clone()
-    }
-
-    pub fn create_calls(&self) -> usize {
-        self.create_calls.load(Ordering::SeqCst)
-    }
-
-    pub fn preview_calls(&self) -> usize {
-        self.preview_calls.load(Ordering::SeqCst)
-    }
-}
-
-fn capture_request(request: &ExtensionHostRequest) -> CapturedRequest {
-    CapturedRequest {
-        session_id: request.session_id.clone(),
-        scope: request.scope.clone(),
-        workspace: request.layout.workspace_root().to_path_buf(),
-        state_dir: request.layout.state_dir(),
-        config_dir: request.layout.config_dir().map(PathBuf::from),
-        extension_configs: request.extension_configs.clone(),
-        host_capabilities: request.host_capabilities.clone(),
-        package_dirs: request.package_dirs.clone(),
-        workspace_trusted: request.workspace_trusted,
-        has_model_catalog: request.model_catalog.is_some(),
-        has_entry_sink: request.entry_sink.is_some(),
-        has_ui_broker: request.ui_broker.is_some(),
-        has_ui_descriptor_sink: request.ui_descriptor_sink.is_some(),
-        has_input_sink: request.input_sink.is_some(),
-        has_model_job_sink: request.model_job_sink.is_some(),
-        has_nested_tool_executor: request.nested_tool_executor.is_some(),
-        has_session_control_sink: request.session_control_sink.is_some(),
-        bus_sink: request.bus_sink.clone(),
-        cache_sink: request.cache_sink.clone(),
-    }
-}
-
-impl ExtensionHostFactory for RecordingFactory {
-    fn create(
-        &self,
-        request: ExtensionHostRequest,
-    ) -> Result<Arc<dyn ExtensionRuntimeHost>, LoomError> {
-        self.create_calls.fetch_add(1, Ordering::SeqCst);
-        let snapshot = lock(&self.snapshot)
-            .clone()
-            .unwrap_or_else(|| empty_snapshot(1));
-        let host = Arc::new(RecordingHost::with_capabilities(
-            snapshot,
-            request.host_capabilities.clone(),
-        ));
-        lock(&self.hosts).push(host.clone());
-        lock(&self.captured).push(capture_request(&request));
-        Ok(host)
-    }
-
-    fn preview(&self, request: &ExtensionHostRequest) -> Result<Arc<ExtensionSnapshot>, LoomError> {
-        self.preview_calls.fetch_add(1, Ordering::SeqCst);
-        lock(&self.preview_requests).push(capture_request(request));
-        if let Some(snapshot) = lock(&self.preview).clone() {
-            return Ok(snapshot);
-        }
-        Ok(Arc::new(ExtensionSnapshot::empty(Generation::new(0))))
-    }
-}
-
-pub struct RecordingDiscoveryHook {
+pub struct RecordingAbiDiscoveryHook {
     pub contexts: Mutex<Vec<ResourceDiscoveryContext>>,
     pub calls: AtomicUsize,
     pub delay_ms: u64,
 }
 
-impl RecordingDiscoveryHook {
+impl RecordingAbiDiscoveryHook {
     pub fn new() -> Self {
         Self {
             contexts: Mutex::new(Vec::new()),
@@ -577,18 +773,20 @@ impl RecordingDiscoveryHook {
 }
 
 #[async_trait]
-impl ResourceDiscoveryHook for RecordingDiscoveryHook {
+impl AbiResourceDiscoveryHook for RecordingAbiDiscoveryHook {
     async fn discover(
         &self,
-        context: &ResourceDiscoveryContext,
-        _filter: &ResourceFilterSet,
-    ) -> Result<DiscoveredResources, LoomError> {
+        context: Value,
+        _scope: &AbiExecutionScope,
+    ) -> Result<Value, LoomError> {
         if self.delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
         }
-        lock(&self.contexts).push(context.clone());
+        let parsed: ResourceDiscoveryContext = serde_json::from_value(context)
+            .map_err(|err| LoomError::new(ErrorKind::InvalidRequest, err.to_string()))?;
+        lock(&self.contexts).push(parsed);
         self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(DiscoveredResources {
+        let discovered = DiscoveredResources {
             skills: vec![SkillContribution {
                 name: "hook-skill".to_string(),
                 description: "Hook skill".to_string(),
@@ -600,7 +798,9 @@ impl ResourceDiscoveryHook for RecordingDiscoveryHook {
                 body: "Hook $1".to_string(),
             }],
             themes: Vec::new(),
-        })
+        };
+        serde_json::to_value(discovered)
+            .map_err(|err| LoomError::new(ErrorKind::Internal, err.to_string()))
     }
 }
 
@@ -691,11 +891,11 @@ impl RecordingMutation {
 }
 
 #[async_trait]
-impl SessionMutationHandler for RecordingMutation {
+impl AbiSessionMutationHandler for RecordingMutation {
     async fn before_mutation(
         &self,
         mutation: &SessionMutation,
-        _ctx: &ExtensionContext,
+        _scope: &AbiExecutionScope,
     ) -> Result<SessionMutationDecision, LoomError> {
         if self.delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
@@ -705,96 +905,6 @@ impl SessionMutationHandler for RecordingMutation {
             Some(reason) => SessionMutationDecision::Veto(reason.clone()),
             None => SessionMutationDecision::Continue,
         })
-    }
-}
-
-pub struct RecordingSettled {
-    pub seen: Mutex<Vec<String>>,
-    pub request: Option<RuntimeInputRequest>,
-    pub delay_ms: u64,
-}
-
-impl RecordingSettled {
-    pub fn returning(request: RuntimeInputRequest) -> Self {
-        Self {
-            seen: Mutex::new(Vec::new()),
-            request: Some(request),
-            delay_ms: 0,
-        }
-    }
-
-    pub fn with_delay(mut self, delay_ms: u64) -> Self {
-        self.delay_ms = delay_ms;
-        self
-    }
-}
-
-#[async_trait]
-impl SettledHandler for RecordingSettled {
-    async fn on_settled(
-        &self,
-        event: &ExtensionEvent,
-        _ctx: &ExtensionContext,
-    ) -> Result<Option<RuntimeInputRequest>, LoomError> {
-        if self.delay_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
-        }
-        lock(&self.seen).push(event.kind().as_str().to_string());
-        Ok(self.request.clone())
-    }
-}
-
-#[derive(Default)]
-pub struct RecordingBusHandler {
-    pub entries: Mutex<Vec<(String, Value)>>,
-}
-
-#[async_trait]
-impl BusHandler for RecordingBusHandler {
-    async fn handle(
-        &self,
-        topic: &str,
-        payload: &Value,
-        _scope: Option<&ExecutionScope>,
-        _ctx: &ExtensionContext,
-    ) -> Result<(), LoomError> {
-        lock(&self.entries).push((topic.to_string(), payload.clone()));
-        Ok(())
-    }
-}
-
-pub struct DetachedProvider;
-
-#[async_trait]
-impl loom_runtime::SessionExtensionProvider for DetachedProvider {}
-
-pub struct PendingProvider {
-    pub requests: Mutex<Vec<ModelRequest>>,
-}
-
-impl PendingProvider {
-    pub fn new() -> Self {
-        Self {
-            requests: Mutex::new(Vec::new()),
-        }
-    }
-}
-
-impl ModelProvider for PendingProvider {
-    fn name(&self) -> &str {
-        "pending"
-    }
-
-    fn stream(&self, request: ModelRequest) -> ModelStream {
-        lock(&self.requests).push(request);
-        futures::stream::once(async {
-            loom_core::ModelEvent::TextDelta {
-                index: 0,
-                delta: "partial".to_string(),
-            }
-        })
-        .chain(futures::stream::pending())
-        .boxed()
     }
 }
 

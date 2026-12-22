@@ -1,0 +1,220 @@
+//! Provider stream callback execution for isolated per-extension Lua VMs.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use futures::channel::mpsc::UnboundedSender;
+use loom_core::{CancellationToken, LoomError, ModelEvent};
+use loom_ext::abi::AbiExecutionScope;
+use mlua::{Lua, Value};
+use serde_json::Value as JsonValue;
+
+use crate::convert::{json_to_lua, lua_to_json};
+use crate::isolated::lua_api::IsolatedSetupState;
+use crate::isolated::vm::ActiveVmCall;
+use crate::runtime::CALLBACKS_KEY;
+
+/// Converts one Lua provider event table into a model event. The legacy
+/// `{ type = "error", error = "message" }` shorthand remains accepted.
+pub(crate) fn parse_provider_event(item: JsonValue, name: &str) -> Result<ModelEvent, String> {
+    if let JsonValue::Object(map) = &item
+        && map.get("type").and_then(JsonValue::as_str) == Some("error")
+        && let Some(JsonValue::String(message)) = map.get("error")
+    {
+        return Ok(ModelEvent::Error(LoomError::provider(message.clone())));
+    }
+    serde_json::from_value::<ModelEvent>(item)
+        .map_err(|error| format!("invalid model event from extension provider `{name}`: {error}"))
+}
+
+fn fail_stream(
+    name: &str,
+    message: impl Into<String>,
+    events: &UnboundedSender<ModelEvent>,
+    runtime_errors: &Arc<Mutex<Vec<String>>>,
+) {
+    let message = message.into();
+    runtime_errors
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(format!("provider:{name}: {message}"));
+    let _ = events.unbounded_send(ModelEvent::Error(LoomError::provider(format!(
+        "extension provider `{name}` failed: {message}"
+    ))));
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn handle_stream_provider(
+    lua: &Lua,
+    state: &Rc<RefCell<IsolatedSetupState>>,
+    deadline: &Rc<Cell<Option<Instant>>>,
+    active_cancel: &Rc<RefCell<Option<Arc<AtomicBool>>>>,
+    callback_timeout: Duration,
+    runtime_errors: &Arc<Mutex<Vec<String>>>,
+    callback_key: String,
+    name: String,
+    request: JsonValue,
+    scope: AbiExecutionScope,
+    cancel: CancellationToken,
+    events: UnboundedSender<ModelEvent>,
+) {
+    let callbacks: mlua::Table = match lua.named_registry_value(CALLBACKS_KEY) {
+        Ok(table) => table,
+        Err(error) => {
+            fail_stream(&name, error.to_string(), &events, runtime_errors);
+            return;
+        }
+    };
+    let func = match callbacks.get::<Value>(callback_key.as_str()) {
+        Ok(Value::Function(func)) => func,
+        Ok(Value::Nil) => {
+            fail_stream(
+                &name,
+                format!("extension provider callback `{callback_key}` is not registered"),
+                &events,
+                runtime_errors,
+            );
+            return;
+        }
+        Ok(other) => {
+            fail_stream(
+                &name,
+                format!(
+                    "extension provider callback `{callback_key}` is not a function (got {})",
+                    other.type_name()
+                ),
+                &events,
+                runtime_errors,
+            );
+            return;
+        }
+        Err(error) => {
+            fail_stream(&name, error.to_string(), &events, runtime_errors);
+            return;
+        }
+    };
+    let request_value = match json_to_lua(lua, &request) {
+        Ok(value) => value,
+        Err(error) => {
+            fail_stream(
+                &name,
+                format!("failed to convert request: {error}"),
+                &events,
+                runtime_errors,
+            );
+            return;
+        }
+    };
+    let emitted = Rc::new(Cell::new(0usize));
+    let emit_counter = Rc::clone(&emitted);
+    let emit_events = events.clone();
+    let emit_name = name.clone();
+    let emit_fn = match lua.create_function(move |_, item: Value| -> mlua::Result<bool> {
+        let json = lua_to_json(item).map_err(|error| {
+            mlua::Error::RuntimeError(format!(
+                "invalid model event from extension provider `{emit_name}`: {error}"
+            ))
+        })?;
+        let event = parse_provider_event(json, &emit_name).map_err(mlua::Error::RuntimeError)?;
+        emit_counter.set(emit_counter.get() + 1);
+        Ok(emit_events.unbounded_send(event).is_ok())
+    }) {
+        Ok(func) => func,
+        Err(error) => {
+            fail_stream(
+                &name,
+                format!("failed to create emit callback: {error}"),
+                &events,
+                runtime_errors,
+            );
+            return;
+        }
+    };
+
+    let at = Instant::now() + callback_timeout;
+    let cancel_flag = Arc::new(AtomicBool::new(cancel.is_cancelled()));
+    let previous = state.borrow_mut().active_call.replace(ActiveVmCall {
+        scope,
+        cancel,
+        updates: None,
+        deadline: Some(at),
+        call_id: None,
+        nested_depth: 0,
+    });
+    *active_cancel.borrow_mut() = Some(cancel_flag);
+    deadline.set(Some(at));
+    let result = func.call::<Value>((request_value, emit_fn));
+    deadline.set(None);
+    *active_cancel.borrow_mut() = None;
+    state.borrow_mut().active_call = previous;
+
+    match result {
+        Ok(value) => {
+            if emitted.get() > 0 {
+                // Streaming emit takes precedence; ignore a returned array to avoid duplicates.
+            } else {
+                emit_returned(&name, value, &events, runtime_errors);
+            }
+        }
+        Err(error) => fail_stream(&name, error.to_string(), &events, runtime_errors),
+    }
+    // Close the channel immediately so stream consumers do not hang waiting for
+    // Lua GC to drop the `emit` closure that captured a sender clone.
+    events.close_channel();
+}
+
+fn emit_returned(
+    name: &str,
+    value: Value,
+    events: &UnboundedSender<ModelEvent>,
+    runtime_errors: &Arc<Mutex<Vec<String>>>,
+) {
+    let json = match value {
+        Value::Table(_) => match lua_to_json(value) {
+            Ok(json) => json,
+            Err(error) => {
+                fail_stream(name, error, events, runtime_errors);
+                return;
+            }
+        },
+        other => {
+            fail_stream(
+                name,
+                format!(
+                    "stream callback must return a table of events, got {}",
+                    other.type_name()
+                ),
+                events,
+                runtime_errors,
+            );
+            return;
+        }
+    };
+    let items = match json {
+        JsonValue::Array(items) => items,
+        JsonValue::Object(map) if map.is_empty() => Vec::new(),
+        other => {
+            fail_stream(
+                name,
+                format!("stream callback must return an array table of events, got {other}"),
+                events,
+                runtime_errors,
+            );
+            return;
+        }
+    };
+    for item in items {
+        match parse_provider_event(item, name) {
+            Ok(event) => {
+                let _ = events.unbounded_send(event);
+            }
+            Err(message) => {
+                fail_stream(name, message, events, runtime_errors);
+                return;
+            }
+        }
+    }
+}

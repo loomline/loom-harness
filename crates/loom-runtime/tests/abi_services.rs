@@ -20,10 +20,6 @@ use loom_ext::abi::{
     SERVICE_NESTED_TOOL, SERVICE_SESSION_CONTROL, SERVICE_SESSION_LOG, SERVICE_UI, ServiceCall,
     ServiceError, TerminalRefusal, TransientRefusal,
 };
-use loom_ext::{
-    ExtensionUiAction, ExtensionUiResponse, UiDescriptor, UiDocument, UiNode,
-    UiResourceDeclaration, UiSlot,
-};
 use loom_ext_host::{
     ExtensionRuntimeSettings, InMemoryExtensionSource, NativeExtension, SessionControlRequest,
     StaticRustAdapter,
@@ -33,6 +29,10 @@ use loom_runtime::abi_services::{
 };
 use loom_session::{EntryKind, SessionStore};
 use loom_testing::{MemorySessionStore, MockUiBroker, ScriptedProvider};
+use loom_ui_contract::{
+    ExtensionUiAction, ExtensionUiResponse, UiDescriptor, UiDocument, UiNode,
+    UiResourceDeclaration, UiSlot,
+};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
@@ -218,6 +218,7 @@ fn all_caps() -> &'static [&'static str] {
         "session:control",
         "turn:request",
         "turn:read",
+        "model:call",
         "jobs:submit",
         "jobs:cancel",
         "jobs:read",

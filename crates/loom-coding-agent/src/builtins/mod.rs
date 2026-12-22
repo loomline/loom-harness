@@ -26,7 +26,7 @@ fn builtin_info(name: &str, capabilities: &[&str]) -> ExtensionInfo {
         name: format!("{BUILTIN_SOURCE}:{name}"),
         version: env!("CARGO_PKG_VERSION").to_string(),
         source: Some(BUILTIN_SOURCE.to_string()),
-        api_version: Some(loom_ext::EXTENSION_API_VERSION.to_string()),
+        api_version: Some(loom_ext::abi::ABI_API_VERSION.to_string()),
         capabilities: capabilities
             .iter()
             .map(|token| (*token).to_string())
@@ -38,17 +38,23 @@ fn builtin_info(name: &str, capabilities: &[&str]) -> ExtensionInfo {
 /// Protocol metadata for the built-in extension layer, in registration order.
 pub(crate) fn builtin_extension_infos() -> Vec<ExtensionInfo> {
     vec![
-        builtin_info("context", &[loom_ext::HOOK_REGISTER]),
-        builtin_info("plan", &[loom_ext::TOOL_REGISTER, loom_ext::HOOK_REGISTER]),
-        builtin_info("ask_user", &[loom_ext::TOOL_REGISTER]),
-        builtin_info("delegate", &[loom_ext::TOOL_REGISTER]),
-        builtin_info("skill", &[loom_ext::TOOL_REGISTER]),
-        builtin_info("tool_search", &[loom_ext::TOOL_REGISTER]),
+        builtin_info("context", &[loom_ext::abi::HOOK_REGISTER]),
+        builtin_info(
+            "plan",
+            &[loom_ext::abi::TOOL_REGISTER, loom_ext::abi::HOOK_REGISTER],
+        ),
+        builtin_info("ask_user", &[loom_ext::abi::TOOL_REGISTER]),
+        builtin_info("delegate", &[loom_ext::abi::TOOL_REGISTER]),
+        builtin_info("skill", &[loom_ext::abi::TOOL_REGISTER]),
+        builtin_info("tool_search", &[loom_ext::abi::TOOL_REGISTER]),
         builtin_info(
             "mcp",
-            &[loom_ext::TOOL_REGISTER, loom_ext::COMMAND_REGISTER],
+            &[
+                loom_ext::abi::TOOL_REGISTER,
+                loom_ext::abi::COMMAND_REGISTER,
+            ],
         ),
-        builtin_info("compaction", &[loom_ext::MIDDLEWARE_REGISTER]),
+        builtin_info("compaction", &[loom_ext::abi::MIDDLEWARE_REGISTER]),
     ]
 }
 
