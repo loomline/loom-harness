@@ -4,10 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use loom_core::{ErrorKind, ErrorPhase, LoomError};
 use loom_ext::abi::{
-    ABI_API_VERSION, AbiExecutionScope, CommandOutputMode, RichCommandSpec, ServiceError,
-};
-use loom_ext::{
-    COMMAND_REGISTER, EVENT_SUBSCRIBE, HOOK_REGISTER, MIDDLEWARE_REGISTER, TOOL_REGISTER,
+    ABI_API_VERSION, AbiExecutionScope, COMMAND_REGISTER, CommandOutputMode, EVENT_SUBSCRIBE,
+    HOOK_REGISTER, MIDDLEWARE_REGISTER, RichCommandSpec, ServiceError, TOOL_REGISTER,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

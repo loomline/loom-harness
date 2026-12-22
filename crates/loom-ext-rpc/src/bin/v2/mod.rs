@@ -15,10 +15,12 @@ const CANCELLED_CODE: i64 = -32800;
 
 struct V2Config {
     init_mode: String,
+    tool_mode: String,
     spawn_grandchild: bool,
     grandchild_pid_file: Option<PathBuf>,
     pid_file: Option<PathBuf>,
     ignore_shutdown: bool,
+    shutdown_delay_ms: u64,
 }
 
 struct CancelSignal {
@@ -31,6 +33,7 @@ struct V2Shared {
     next_id: AtomicU64,
     pending: Mutex<HashMap<u64, mpsc::Sender<Value>>>,
     cancels: Mutex<HashMap<String, Arc<CancelSignal>>>,
+    cancels_received: Mutex<Vec<String>>,
     lifecycle: Mutex<Vec<Value>>,
     bus: Mutex<Vec<Value>>,
     init_params: Mutex<Option<Value>>,
@@ -81,12 +84,14 @@ impl V2Shared {
 fn parse_v2_config(args: &[String]) -> V2Config {
     let mut cfg = V2Config {
         init_mode: std::env::var("LOOM_RPC_FIXTURE_INIT_MODE").unwrap_or_else(|_| "normal".into()),
+        tool_mode: std::env::var("LOOM_RPC_FIXTURE_TOOL_MODE").unwrap_or_else(|_| "normal".into()),
         spawn_grandchild: false,
         grandchild_pid_file: None,
         pid_file: std::env::var("LOOM_RPC_FIXTURE_PID_FILE")
             .ok()
             .map(PathBuf::from),
         ignore_shutdown: false,
+        shutdown_delay_ms: 0,
     };
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -94,6 +99,11 @@ fn parse_v2_config(args: &[String]) -> V2Config {
             "--init-mode" | "--v2-init-mode" => {
                 if let Some(v) = iter.next() {
                     cfg.init_mode = v.clone();
+                }
+            }
+            "--tool-mode" | "--v2-tool-mode" => {
+                if let Some(v) = iter.next() {
+                    cfg.tool_mode = v.clone();
                 }
             }
             "--pid-file" => {
@@ -108,6 +118,11 @@ fn parse_v2_config(args: &[String]) -> V2Config {
             }
             "--v2-spawn-grandchild" => cfg.spawn_grandchild = true,
             "--ignore-shutdown" => cfg.ignore_shutdown = true,
+            "--shutdown-delay-ms" => {
+                if let Some(v) = iter.next() {
+                    cfg.shutdown_delay_ms = v.parse().unwrap_or(0);
+                }
+            }
             _ => {}
         }
     }
@@ -137,21 +152,60 @@ fn spawn_grandchild_inheriting_stdio(pid_file: Option<&PathBuf>) -> Option<u32> 
 }
 
 fn v2_init_result(init_mode: &str) -> Value {
-    if init_mode == "contradictory-read-only" {
-        return json!({
-            "tools": [{
-                "name": "bad_ro",
-                "description": "Contradictory read_only metadata",
-                "read_only": true,
-                "annotations": { "read_only_hint": false }
-            }],
-            "commands": [],
-            "events": [],
-            "hooks": [],
-            "middlewares": [],
-            "protocol_version": 1,
-            "api_version": 1
-        });
+    match init_mode {
+        "contradictory-read-only" => {
+            return json!({
+                "tools": [{
+                    "name": "bad_ro",
+                    "description": "Contradictory read_only metadata",
+                    "read_only": true,
+                    "annotations": { "read_only_hint": false }
+                }],
+                "commands": [],
+                "events": [],
+                "hooks": [],
+                "middlewares": [],
+                "protocol_version": 1,
+                "api_version": 1
+            });
+        }
+        "read-only-tool" => {
+            return json!({
+                "tools": [
+                    {
+                        "name": "readonly_probe",
+                        "description": "Read-only tool without explicit annotations",
+                        "read_only": true
+                    },
+                    {
+                        "name": "write_probe",
+                        "description": "Writable tool without explicit annotations",
+                        "read_only": false
+                    }
+                ],
+                "commands": [],
+                "events": []
+            });
+        }
+        "invalid-result" => {
+            return json!({ "tools": "not-an-array", "commands": [] });
+        }
+        "protocol-mismatch" => {
+            return json!({ "tools": [], "commands": [], "protocol_version": 2 });
+        }
+        "api-mismatch" => {
+            return json!({ "tools": [], "commands": [], "api_version": 2 });
+        }
+        "unsupported-hook" => {
+            return json!({ "tools": [], "commands": [], "hooks": ["not_a_real_hook"] });
+        }
+        "invalid-tool" => {
+            return json!({ "tools": [{ "name": "   " }], "commands": [] });
+        }
+        "invalid-command" => {
+            return json!({ "tools": [], "commands": [{ "name": "   " }] });
+        }
+        _ => {}
     }
     json!({
         "tools": [
@@ -160,10 +214,20 @@ fn v2_init_result(init_mode: &str) -> Value {
                 "description": "Echo text",
                 "parameters": {
                     "type": "object",
-                    "properties": { "text": { "type": "string" } },
+                    "properties": {
+                        "text": { "type": "string" },
+                        "blocks": { "type": "boolean" }
+                    },
                     "additionalProperties": true
                 },
-                "read_only": true
+                "execution_mode": "parallel",
+                "timeout_ms": 5000,
+                "read_only": true,
+                "concurrency_safe": true,
+                "scope": "all",
+                "exposure": "direct",
+                "namespace": "fixture",
+                "default_active": true
             },
             {
                 "name": "sleep",
@@ -172,7 +236,30 @@ fn v2_init_result(init_mode: &str) -> Value {
                     "type": "object",
                     "properties": { "ms": { "type": "integer" } }
                 },
-                "read_only": false
+                "execution_mode": "parallel",
+                "read_only": false,
+                "concurrency_safe": true,
+                "scope": "all",
+                "exposure": "direct"
+            },
+            {
+                "name": "fail",
+                "description": "Return an error result",
+                "parameters": { "type": "object", "properties": {} },
+                "execution_mode": "sequential",
+                "read_only": false,
+                "concurrency_safe": false,
+                "scope": "main",
+                "exposure": "deferred",
+                "namespace": "fixture",
+                "default_active": false,
+                "annotations": { "destructive_hint": true }
+            },
+            {
+                "name": "crash",
+                "description": "Exit the fixture process mid-call",
+                "parameters": { "type": "object", "properties": {} },
+                "execution_mode": "parallel"
             },
             {
                 "name": "call_service",
@@ -215,6 +302,8 @@ fn v2_init_result(init_mode: &str) -> Value {
             { "name": "lifecycle", "description": "Return received lifecycle events" },
             { "name": "bus", "description": "Return received bus envelopes" },
             { "name": "init_info", "description": "Return received initialize params" },
+            { "name": "cancels", "description": "Return received cancellation call ids" },
+            { "name": "sleep", "description": "Sleep until cancelled" },
             { "name": "shutdown_seen", "description": "Return whether shutdown notification arrived" }
         ],
         "events": ["session_start"],
@@ -246,6 +335,9 @@ pub(crate) fn run(args: &[String]) {
     if let Some(path) = &config.pid_file {
         let _ = std::fs::write(path, std::process::id().to_string());
     }
+    if config.init_mode == "exit" {
+        std::process::exit(3);
+    }
     if config.spawn_grandchild {
         let _ = spawn_grandchild_inheriting_stdio(config.grandchild_pid_file.as_ref());
     }
@@ -254,6 +346,7 @@ pub(crate) fn run(args: &[String]) {
         next_id: AtomicU64::new(10_000),
         pending: Mutex::new(HashMap::new()),
         cancels: Mutex::new(HashMap::new()),
+        cancels_received: Mutex::new(Vec::new()),
         lifecycle: Mutex::new(Vec::new()),
         bus: Mutex::new(Vec::new()),
         init_params: Mutex::new(None),
@@ -302,6 +395,9 @@ pub(crate) fn run(args: &[String]) {
             thread::sleep(Duration::from_secs(1));
         }
     }
+    if config.shutdown_delay_ms > 0 {
+        thread::sleep(Duration::from_millis(config.shutdown_delay_ms));
+    }
 }
 
 fn handle_request(
@@ -314,13 +410,26 @@ fn handle_request(
     match method {
         "initialize" => {
             *shared.init_params.lock().unwrap_or_else(|e| e.into_inner()) = Some(params.clone());
-            let result = v2_init_result(&config.init_mode);
-            shared.respond_result(&id, result);
+            match config.init_mode.as_str() {
+                "fail" => shared.respond_error(&id, -32000, "init failed"),
+                "hang" => {}
+                "malformed" => {
+                    if let Ok(mut out) = shared.out.lock() {
+                        let _ = out.write_all(b"this is not json\n");
+                        let _ = out.flush();
+                    }
+                }
+                _ => {
+                    let result = v2_init_result(&config.init_mode);
+                    shared.respond_result(&id, result);
+                }
+            }
         }
         "tool/call" => {
-            thread::spawn(move || handle_tool_call(shared, id, params));
+            let tool_mode = config.tool_mode.clone();
+            thread::spawn(move || handle_tool_call(shared, &tool_mode, id, params));
         }
-        "command/call" => handle_command_call(&shared, &id, params),
+        "command/call" => handle_command_call(shared, id, params),
         "hook/call" => handle_hook_call(&shared, &id, params),
         "middleware/model_call" => handle_middleware(&shared, &id, params),
         "rpc/call" => {
@@ -338,7 +447,22 @@ fn handle_request(
     }
 }
 
-fn handle_tool_call(shared: Arc<V2Shared>, id: Value, params: Value) {
+fn handle_tool_call(shared: Arc<V2Shared>, tool_mode: &str, id: Value, params: Value) {
+    match tool_mode {
+        "malformed" => {
+            if let Ok(mut out) = shared.out.lock() {
+                let _ = out.write_all(b"this is not json\n");
+                let _ = out.flush();
+            }
+            return;
+        }
+        "wrong-id" => {
+            // Emit a spurious unknown response id first, then fulfill the real request.
+            shared.respond_result(&json!(9_999_999), json!({}));
+        }
+        "exit" => std::process::exit(9),
+        _ => {}
+    }
     let call_id = params
         .get("call_id")
         .and_then(Value::as_str)
@@ -356,14 +480,30 @@ fn handle_tool_call(shared: Arc<V2Shared>, id: Value, params: Value) {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            let content = if args.get("blocks").and_then(Value::as_bool) == Some(true) {
+                json!([{ "type": "text", "text": text }])
+            } else {
+                Value::String(text)
+            };
             shared.respond_result(
                 &id,
                 json!({
-                    "content": text,
+                    "content": content,
                     "structured_output": { "scope": params.get("scope"), "args": args }
                 }),
             );
         }
+        "fail" => {
+            shared.respond_result(
+                &id,
+                json!({
+                    "content": "fixture failure",
+                    "is_error": true,
+                    "error": "fixture failure"
+                }),
+            );
+        }
+        "crash" => std::process::exit(7),
         "sleep" => {
             let ms = args.get("ms").and_then(Value::as_u64).unwrap_or(5_000);
             let signal = Arc::new(CancelSignal {
@@ -394,7 +534,11 @@ fn handle_tool_call(shared: Arc<V2Shared>, id: Value, params: Value) {
                         "method": "tool/progress",
                         "params": {
                             "call_id": call_id,
-                            "update": { "phase": "sleeping", "elapsed_ms": start.elapsed().as_millis() as u64 }
+                            "update": {
+                                "call_id": call_id,
+                                "phase": "sleeping",
+                                "elapsed_ms": start.elapsed().as_millis() as u64
+                            }
                         }
                     }));
                     next_progress = now + Duration::from_millis(20);
@@ -492,7 +636,7 @@ fn handle_tool_call(shared: Arc<V2Shared>, id: Value, params: Value) {
     }
 }
 
-fn handle_command_call(shared: &V2Shared, id: &Value, params: Value) {
+fn handle_command_call(shared: Arc<V2Shared>, id: Value, params: Value) {
     let command = params.get("command").and_then(Value::as_str).unwrap_or("");
     let args = params.get("args").and_then(Value::as_str).unwrap_or("");
     let output = match command {
@@ -522,13 +666,62 @@ fn handle_command_call(shared: &V2Shared, id: &Value, params: Value) {
             .clone()
             .map(|v| v.to_string())
             .unwrap_or_default(),
+        "cancels" => {
+            let items = shared
+                .cancels_received
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            serde_json::to_string(&items).unwrap_or_else(|_| "[]".into())
+        }
+        "sleep" => {
+            let call_id = params
+                .get("call_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let ms = args.trim().parse::<u64>().unwrap_or(5_000);
+            let signal = Arc::new(CancelSignal {
+                cancelled: Mutex::new(false),
+                ready: Condvar::new(),
+            });
+            shared
+                .cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(call_id.clone(), Arc::clone(&signal));
+            thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_millis(ms);
+                let cancelled = loop {
+                    if *signal.cancelled.lock().unwrap_or_else(|e| e.into_inner()) {
+                        break true;
+                    }
+                    if Instant::now() >= deadline {
+                        break false;
+                    }
+                    let guard = signal.cancelled.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = signal.ready.wait_timeout(guard, Duration::from_millis(20));
+                };
+                if cancelled {
+                    shared.respond_error(&id, CANCELLED_CODE, "cancelled");
+                } else {
+                    shared.respond_result(&id, json!({ "output": format!("slept {ms}ms") }));
+                }
+                shared
+                    .cancels
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&call_id);
+            });
+            return;
+        }
         "shutdown_seen" => shared.shutdown_seen.load(Ordering::SeqCst).to_string(),
         other => {
-            shared.respond_error(id, -32602, &format!("unknown command `{other}`"));
+            shared.respond_error(&id, -32602, &format!("unknown command `{other}`"));
             return;
         }
     };
-    shared.respond_result(id, json!({ "output": output }));
+    shared.respond_result(&id, json!({ "output": output }));
 }
 
 fn handle_hook_call(shared: &V2Shared, id: &Value, params: Value) {
@@ -609,16 +802,22 @@ fn handle_middleware(shared: &V2Shared, id: &Value, params: Value) {
 fn handle_notification(shared: &V2Shared, method: &str, params: Value) {
     match method {
         "$/cancel" => {
-            if let Some(call_id) = params.get("call_id").and_then(Value::as_str)
-                && let Some(signal) = shared
+            if let Some(call_id) = params.get("call_id").and_then(Value::as_str) {
+                shared
+                    .cancels_received
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(call_id.to_string());
+                if let Some(signal) = shared
                     .cancels
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .get(call_id)
                     .cloned()
-            {
-                *signal.cancelled.lock().unwrap_or_else(|e| e.into_inner()) = true;
-                signal.ready.notify_all();
+                {
+                    *signal.cancelled.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    signal.ready.notify_all();
+                }
             }
         }
         "lifecycle/notify" => {

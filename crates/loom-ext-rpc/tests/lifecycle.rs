@@ -1,543 +1,348 @@
 mod common;
 
 use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, Instant};
 
-use futures::executor::block_on;
-use loom_core::{CancellationToken, ErrorKind, ErrorPhase, ToolContext};
-use loom_ext::{
-    CapabilityGrant, ExtensionContext, ExtensionHost, ExtensionId, Generation, GenerationClock,
+use loom_core::{CancellationToken, ErrorKind, ToolContext};
+use loom_ext::abi::{
+    ABI_API_VERSION, AbiExecutionScope, AbiManifest, CommandContext, ExtensionLoadSpec,
+    ExtensionOrigin, RuntimeAdapter,
 };
-use loom_ext_rpc::{
-    DEFAULT_SHUTDOWN_GRACE, RpcLimits, RpcProcess, RpcProcessConfig, load_rpc_generation,
-    register_rpc_extension,
-};
-use serde_json::json;
+use loom_ext_rpc::{DEFAULT_SHUTDOWN_GRACE, RPC_RUNTIME_KIND, RpcRuntimeAdapter};
+use serde_json::{Value, json};
 
 use common::{
-    REQUIRES, execute_tool, find_tool, fixture_config, load, manifest_with_requires, process_alive,
-    read_pid, run_command, standard_options, text_content, wait_until,
+    NoopRouter, STANDARD_CAPS, caps, find_tool, load, process_alive, read_pid, run_command,
+    text_content, tool_context, v2_spec, v2_spec_with_limits, wait_until,
 };
 
-#[test]
-fn cancellation_returns_promptly_sends_cancel_and_ignores_late_response() {
-    let (_host, snapshot, _extension) = load("fixture-cancel", &[]);
-    let sleep = find_tool(&snapshot, "sleep");
+#[tokio::test]
+async fn cancellation_returns_promptly_sends_cancel_and_stays_usable() {
+    let (_adapter, generation) = load("fixture-cancel", &[]).await;
+    let sleep = find_tool(generation.as_ref(), "sleep");
     let token = CancellationToken::new();
-    let canceller_token = token.clone();
-    let canceller = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(60));
-        canceller_token.cancel();
+    let canceller = token.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        canceller.cancel();
     });
-    let context = ToolContext {
-        call_id: "cancel-1".to_string(),
-        tool_name: "sleep".to_string(),
-        cancel: token,
-        updates: None,
-        nested_depth: 0,
-    };
     let started = Instant::now();
-    let result = block_on(sleep.execute(json!({"ms": 5000}), context));
+    let result = sleep
+        .execute(
+            json!({"ms": 5000}),
+            ToolContext {
+                call_id: "cancel-1".to_string(),
+                tool_name: "sleep".to_string(),
+                cancel: token,
+                updates: None,
+                nested_depth: 0,
+            },
+        )
+        .await;
     let elapsed = started.elapsed();
-    canceller.join().unwrap();
     assert!(result.is_error);
     assert_eq!(result.error_kind_of(), Some(ErrorKind::Cancelled));
     assert_eq!(text_content(&result), "extension tool `sleep` cancelled");
     assert!(elapsed < Duration::from_secs(1), "cancel took {elapsed:?}");
 
     let cancels: Vec<String> =
-        serde_json::from_str(&run_command(&snapshot, "cancels", "")).unwrap();
+        serde_json::from_str(&run_command(generation.as_ref(), "cancels", "").await).unwrap();
     assert!(
         cancels.contains(&"cancel-1".to_string()),
         "child did not receive $/cancel: {cancels:?}"
     );
 
-    let echo = find_tool(&snapshot, "echo");
-    thread::sleep(Duration::from_millis(40));
-    let after = execute_tool(&echo, json!({"text": "after cancel"}), "cancel-2");
+    let echo = find_tool(generation.as_ref(), "echo");
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let after = echo
+        .execute(json!({"text": "after cancel"}), tool_context("cancel-2"))
+        .await;
     assert!(!after.is_error, "{:?}", after.error);
     assert_eq!(text_content(&after), "after cancel");
+
+    generation.shutdown(Duration::from_secs(1)).await.unwrap();
 }
 
-#[test]
-fn command_cancellation_sends_cancel_and_returns_promptly() {
-    let (_host, snapshot, _extension) =
-        load("fixture-command-cancel", &["--init-mode", "command-sleep"]);
-    let command = snapshot
-        .find_command("sleep")
-        .expect("sleep command should be registered");
+#[tokio::test]
+async fn command_cancellation_sends_cancel_and_returns_promptly() {
+    let (_adapter, generation) = load("fixture-command-cancel", &[]).await;
+    let command = generation
+        .contributions()
+        .commands()
+        .find(|c| c.spec().name == "sleep")
+        .expect("sleep command should be registered")
+        .clone();
     let token = CancellationToken::new();
-    let canceller_token = token.clone();
-    let canceller = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(60));
-        canceller_token.cancel();
+    let canceller = token.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        canceller.cancel();
     });
-    let context = ExtensionContext::new(
-        ExtensionId::from("fixture-command-cancel"),
-        Generation::ZERO,
-        CapabilityGrant::default(),
-        Arc::new(GenerationClock::new(Generation::ZERO)),
-    )
-    .with_cancel_token(token);
     let started = Instant::now();
-    let error = block_on(command.handler.execute("5000", &context))
+    let error = command
+        .execute(
+            "5000",
+            CommandContext {
+                scope: AbiExecutionScope::root("test-sess"),
+                cancel: token,
+            },
+        )
+        .await
         .expect_err("cancelled command must fail");
     let elapsed = started.elapsed();
-    canceller.join().unwrap();
     assert_eq!(error.kind, ErrorKind::Cancelled);
-    assert!(error.message.contains("cancelled"), "{}", error.message);
     assert!(elapsed < Duration::from_secs(1), "cancel took {elapsed:?}");
 
-    let cancels: Vec<String> = serde_json::from_str(&run_command(&snapshot, "cancels", ""))
-        .expect("cancels command output");
-    assert_eq!(
-        cancels.len(),
-        1,
-        "child did not receive one $/cancel: {cancels:?}"
-    );
+    let cancels: Vec<String> =
+        serde_json::from_str(&run_command(generation.as_ref(), "cancels", "").await).unwrap();
+    assert_eq!(cancels.len(), 1, "expected one $/cancel: {cancels:?}");
     assert!(
-        cancels[0].starts_with("rpc-command-sleep-"),
+        cancels[0].starts_with("rpc-abi-cmd-sleep-"),
         "unexpected command call id: {cancels:?}"
     );
-    assert_eq!(run_command(&snapshot, "ping", ""), "pong");
+    assert_eq!(run_command(generation.as_ref(), "ping", "").await, "pong");
+
+    generation.shutdown(Duration::from_secs(1)).await.unwrap();
 }
 
-#[test]
-fn command_cancellation_uses_active_tool_call_token_fallback() {
-    let (_host, snapshot, _extension) = load(
-        "fixture-command-active-cancel",
-        &["--init-mode", "command-sleep"],
-    );
-    let command = snapshot
-        .find_command("sleep")
-        .expect("sleep command should be registered");
-    let token = CancellationToken::new();
-    let canceller_token = token.clone();
-    let canceller = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(60));
-        canceller_token.cancel();
-    });
-    let context = ExtensionContext::new(
-        ExtensionId::from("fixture-command-active-cancel"),
-        Generation::ZERO,
-        CapabilityGrant::default(),
-        Arc::new(GenerationClock::new(Generation::ZERO)),
+#[tokio::test]
+async fn explicit_shutdown_exits_and_is_idempotent() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_path = dir.path().join("shutdown.pid");
+    let pid_arg = pid_path.to_string_lossy().into_owned();
+    let (_adapter, generation) = load("fixture-shutdown", &["--pid-file", &pid_arg]).await;
+    let pid = read_pid(&pid_path).expect("child pid recorded");
+    assert!(process_alive(pid));
+
+    generation.shutdown(DEFAULT_SHUTDOWN_GRACE).await.unwrap();
+    assert!(wait_until(Duration::from_secs(2), || !process_alive(pid)));
+    // Second shutdown is a safe no-op.
+    generation.shutdown(DEFAULT_SHUTDOWN_GRACE).await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_kills_child_that_ignores_shutdown_after_grace_and_reaps() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_path = dir.path().join("ignore.pid");
+    let pid_arg = pid_path.to_string_lossy().into_owned();
+    let (_adapter, generation) = load(
+        "fixture-ignore-shutdown",
+        &["--ignore-shutdown", "--pid-file", &pid_arg],
     )
-    .with_active_tool_call("nested-command-1", 0, token);
-    let started = Instant::now();
-    let error = block_on(command.handler.execute("5000", &context))
-        .expect_err("cancelled command must fail");
-    let elapsed = started.elapsed();
-    canceller.join().unwrap();
-    assert_eq!(error.kind, ErrorKind::Cancelled);
-    assert!(elapsed < Duration::from_secs(1), "cancel took {elapsed:?}");
-}
-
-#[test]
-fn explicit_shutdown_closes_stdin_exits_zero_and_is_idempotent() {
-    let (host, _snapshot, extension) = load("fixture-shutdown", &[]);
-    let process = extension.process();
-    let pid = extension.pid();
+    .await;
+    let pid = read_pid(&pid_path).expect("child pid recorded");
     assert!(process_alive(pid));
-    extension.shutdown();
-    assert!(extension.has_exited());
-    assert_eq!(extension.exit_code(), Some(0));
-    assert!(!process_alive(pid));
-    extension.shutdown();
-    assert!(extension.has_exited());
-    drop(extension);
-    assert!(process.has_exited());
-    drop(process);
-    drop(host);
-}
 
-#[test]
-fn drop_kills_child_that_ignores_shutdown_after_grace_and_reaps() {
-    let (_host, _snapshot, extension) = load("fixture-ignore-shutdown", &["--ignore-shutdown"]);
-    let process = extension.process();
-    let pid = extension.pid();
-    assert!(process_alive(pid));
+    let grace = Duration::from_millis(300);
     let started = Instant::now();
-    drop(extension);
+    generation.shutdown(grace).await.unwrap();
     let elapsed = started.elapsed();
     assert!(
-        elapsed >= DEFAULT_SHUTDOWN_GRACE.saturating_sub(Duration::from_millis(50)),
+        elapsed >= grace.saturating_sub(Duration::from_millis(50)),
         "shutdown grace was not honored: {elapsed:?}"
     );
     assert!(
         elapsed < Duration::from_secs(3),
         "shutdown took too long: {elapsed:?}"
     );
-    assert!(process.has_exited());
-    let exit = process.exit_status().expect("exit status recorded");
-    assert!(!exit.success);
     assert!(wait_until(Duration::from_secs(2), || !process_alive(pid)));
-    drop(process);
 }
 
-#[test]
-fn drop_closes_stdin_and_leaves_no_child_behind() {
-    let (_host, _snapshot, extension) = load("fixture-drop", &[]);
-    let process = extension.process();
-    let pid = extension.pid();
+#[tokio::test]
+async fn drop_without_shutdown_leaves_no_child_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_path = dir.path().join("drop.pid");
+    let pid_arg = pid_path.to_string_lossy().into_owned();
+    let (_adapter, generation) = load("fixture-drop", &["--pid-file", &pid_arg]).await;
+    let pid = read_pid(&pid_path).expect("child pid recorded");
     assert!(process_alive(pid));
-    drop(extension);
-    assert!(process.has_exited());
-    assert_eq!(process.exit_code(), Some(0));
-    assert!(!process_alive(pid));
-    drop(process);
+
+    drop(generation);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && process_alive(pid) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !process_alive(pid),
+        "child should be terminated and reaped after drop"
+    );
 }
 
-#[test]
-fn shutdown_grace_starts_after_stdin_is_closed() {
-    // The child stalls 500 ms before reading stdin and then takes 1200 ms to
-    // exit after EOF. A frame larger than the pipe buffer keeps the writer
-    // thread blocked until the child drains it, so stdin closes only after the
-    // stall. The 1500 ms grace covers the exit delay from that point, but not
-    // from the moment shutdown was requested.
-    let grace = Duration::from_millis(1500);
-    let limits = RpcLimits {
-        shutdown_grace: grace,
-        ..RpcLimits::default()
-    };
-    let process = RpcProcess::spawn(
-        fixture_config(&["--stdin-stall-ms", "500", "--shutdown-delay-ms", "1200"]),
-        limits,
+#[tokio::test]
+async fn shutdown_grace_waits_for_slow_child_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_path = dir.path().join("delay.pid");
+    let pid_arg = pid_path.to_string_lossy().into_owned();
+    let (_adapter, generation) = load(
+        "fixture-delay",
+        &["--shutdown-delay-ms", "400", "--pid-file", &pid_arg],
     )
-    .unwrap();
-    let pid = process.pid();
-    process
-        .notify(
-            "event",
-            json!({
-                "kind": "session_start",
-                "event": {"type": "session_start"},
-                "padding": "x".repeat(256 * 1024),
-            }),
-        )
-        .unwrap();
-    // Give the writer thread time to block on the unread frame.
-    thread::sleep(Duration::from_millis(50));
-    process.shutdown();
-    assert!(process.has_exited());
-    assert_eq!(process.exit_code(), Some(0));
-    assert!(!process_alive(pid));
-}
+    .await;
+    let pid = read_pid(&pid_path).expect("child pid recorded");
 
-#[test]
-fn default_shutdown_grace_waits_for_slow_child_exit() {
-    let process = RpcProcess::spawn(
-        fixture_config(&["--shutdown-delay-ms", "400"]),
-        RpcLimits::default(),
-    )
-    .unwrap();
-    let pid = process.pid();
     let started = Instant::now();
-    process.shutdown();
+    generation.shutdown(DEFAULT_SHUTDOWN_GRACE).await.unwrap();
     let elapsed = started.elapsed();
     assert!(
         elapsed >= Duration::from_millis(350),
         "child exit delay was not honored: {elapsed:?}"
     );
-    assert!(process.has_exited());
-    assert_eq!(process.exit_code(), Some(0));
-    assert!(!process_alive(pid));
+    assert!(wait_until(Duration::from_secs(2), || !process_alive(pid)));
 }
 
-#[test]
-fn startup_error_response_fails_closed_without_publishing_generation() {
-    let host = ExtensionHost::default();
-    let error = block_on(load_rpc_generation(
-        &host,
-        standard_options("fixture-init-fail", &["--init-mode", "fail"]),
-    ))
-    .expect_err("initialize error must fail load");
-    assert_eq!(error.kind, ErrorKind::Upstream);
-    assert_eq!(error.phase, Some(ErrorPhase::Protocol));
-    assert!(error.message.contains("initialize"));
-    assert!(error.message.contains("init failed"));
-    let snapshot = host.current();
-    assert!(snapshot.extensions().is_empty());
-    assert!(snapshot.tools().is_empty());
-    assert!(snapshot.command_infos().is_empty());
-}
-
-#[test]
-fn startup_exit_fails_closed_and_reaps_child() {
+#[tokio::test]
+async fn startup_error_response_fails_closed_and_reaps_child() {
     let dir = tempfile::tempdir().unwrap();
-    let pid_path = dir.path().join("fixture.pid");
+    let pid_path = dir.path().join("init-fail.pid");
     let pid_arg = pid_path.to_string_lossy().into_owned();
-    let host = ExtensionHost::default();
-    let error = block_on(load_rpc_generation(
-        &host,
-        standard_options(
-            "fixture-init-exit",
-            &["--init-mode", "exit", "--pid-file", &pid_arg],
-        ),
-    ))
-    .expect_err("early child exit must fail load");
-    assert_eq!(error.kind, ErrorKind::Upstream);
-    assert!(
-        error.message.contains("extension process exited"),
-        "unexpected error: {}",
-        error.message
+    let adapter = RpcRuntimeAdapter::new();
+    let spec = v2_spec(
+        "fixture-init-fail",
+        STANDARD_CAPS,
+        &["--init-mode", "fail", "--pid-file", &pid_arg],
     );
-    let pid = read_pid(&pid_path).expect("fixture pid file");
+    let generation = adapter
+        .load_generation(1, &[spec], &caps(STANDARD_CAPS), Arc::new(NoopRouter))
+        .await
+        .unwrap();
+    assert_eq!(generation.load_errors().len(), 1);
+    let msg = &generation.load_errors()[0].message;
+    assert!(msg.contains("initialize"), "{msg}");
+    assert!(msg.contains("init failed"), "{msg}");
+    let pid = read_pid(&pid_path).expect("child pid recorded");
     assert!(wait_until(Duration::from_secs(2), || !process_alive(pid)));
-    assert!(host.current().extensions().is_empty());
+    assert!(generation.contributions().is_empty());
 }
 
-#[test]
-fn startup_timeout_fails_closed_cleans_child_and_rejects_late_response() {
+#[tokio::test]
+async fn startup_exit_fails_closed_and_reaps_child() {
     let dir = tempfile::tempdir().unwrap();
-    let pid_path = dir.path().join("fixture.pid");
+    let pid_path = dir.path().join("init-exit.pid");
     let pid_arg = pid_path.to_string_lossy().into_owned();
-    let host = ExtensionHost::default();
-    let options = standard_options(
+    let adapter = RpcRuntimeAdapter::new();
+    let spec = v2_spec(
+        "fixture-init-exit",
+        STANDARD_CAPS,
+        &["--init-mode", "exit", "--pid-file", &pid_arg],
+    );
+    let generation = adapter
+        .load_generation(1, &[spec], &caps(STANDARD_CAPS), Arc::new(NoopRouter))
+        .await
+        .unwrap();
+    assert_eq!(generation.load_errors().len(), 1);
+    let msg = &generation.load_errors()[0].message;
+    assert!(msg.contains("extension process exited"), "{msg}");
+    let pid = read_pid(&pid_path).expect("child pid recorded");
+    assert!(wait_until(Duration::from_secs(2), || !process_alive(pid)));
+    assert!(generation.contributions().is_empty());
+}
+
+#[tokio::test]
+async fn startup_timeout_fails_closed_and_reaps_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_path = dir.path().join("init-hang.pid");
+    let pid_arg = pid_path.to_string_lossy().into_owned();
+    let adapter = RpcRuntimeAdapter::new();
+    let limits = json!({
+        "max_message_bytes": 1024 * 1024,
+        "request_timeout_ms": 5000,
+        "startup_timeout_ms": 120,
+        "shutdown_grace_ms": 300,
+        "max_stderr_line_bytes": 4096
+    });
+    let spec = v2_spec_with_limits(
         "fixture-init-hang",
+        STANDARD_CAPS,
         &["--init-mode", "hang", "--pid-file", &pid_arg],
-    )
-    .with_startup_timeout(Duration::from_millis(120));
+        limits,
+    );
     let started = Instant::now();
-    let error =
-        block_on(load_rpc_generation(&host, options)).expect_err("hanging init must time out");
+    let generation = adapter
+        .load_generation(1, &[spec], &caps(STANDARD_CAPS), Arc::new(NoopRouter))
+        .await
+        .unwrap();
     let elapsed = started.elapsed();
-    assert_eq!(error.kind, ErrorKind::Timeout);
-    assert!(error.message.contains("initialize"));
-    assert!(error.message.contains("timed out"));
+    assert_eq!(generation.load_errors().len(), 1);
+    let msg = &generation.load_errors()[0].message;
+    assert!(msg.contains("initialize"), "{msg}");
+    assert!(msg.contains("timed out"), "{msg}");
     assert!(elapsed < Duration::from_secs(1), "timeout took {elapsed:?}");
-    let pid = read_pid(&pid_path).expect("fixture pid file");
+    let pid = read_pid(&pid_path).expect("child pid recorded");
     assert!(wait_until(Duration::from_secs(2), || !process_alive(pid)));
-    assert!(host.current().extensions().is_empty());
+    assert!(generation.contributions().is_empty());
 }
 
-#[test]
-fn startup_malformed_and_wrong_id_responses_fail_closed_and_cleanup() {
-    for (mode, expected) in [
+#[tokio::test]
+async fn startup_malformed_and_invalid_results_fail_closed_and_reap() {
+    let cases = [
         ("malformed", "invalid JSON-RPC message"),
-        ("wrong-id", "unexpected JSON-RPC response id"),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let pid_path = dir.path().join("fixture.pid");
-        let pid_arg = pid_path.to_string_lossy().into_owned();
-        let host = ExtensionHost::default();
-        let error = block_on(load_rpc_generation(
-            &host,
-            standard_options(
-                &format!("fixture-init-{mode}"),
-                &["--init-mode", mode, "--pid-file", &pid_arg],
-            ),
-        ))
-        .expect_err("protocol violation must fail load");
-        assert_eq!(error.kind, ErrorKind::Upstream, "mode {mode}");
-        assert_eq!(error.phase, Some(ErrorPhase::Protocol), "mode {mode}");
-        assert!(
-            error.message.contains(expected),
-            "mode {mode}: {}",
-            error.message
-        );
-        let pid = read_pid(&pid_path).expect("fixture pid file");
-        assert!(
-            wait_until(Duration::from_secs(2), || !process_alive(pid)),
-            "mode {mode}: child not reaped"
-        );
-        assert!(host.current().extensions().is_empty());
-    }
-}
-
-#[test]
-fn startup_invalid_initialize_result_is_rejected_and_cleaned_up() {
-    let dir = tempfile::tempdir().unwrap();
-    let pid_path = dir.path().join("fixture.pid");
-    let pid_arg = pid_path.to_string_lossy().into_owned();
-    let host = ExtensionHost::default();
-    let error = block_on(load_rpc_generation(
-        &host,
-        standard_options(
-            "fixture-init-invalid",
-            &["--init-mode", "invalid-result", "--pid-file", &pid_arg],
-        ),
-    ))
-    .expect_err("invalid initialize result must fail load");
-    assert_eq!(error.kind, ErrorKind::Upstream);
-    assert_eq!(error.phase, Some(ErrorPhase::Protocol));
-    assert!(error.message.contains("invalid initialize result"));
-    let pid = read_pid(&pid_path).expect("fixture pid file");
-    assert!(wait_until(Duration::from_secs(2), || !process_alive(pid)));
-    assert!(host.current().extensions().is_empty());
-}
-
-#[test]
-fn startup_rejects_mismatched_negotiated_protocol_or_api_version() {
-    for (mode, expected) in [
+        ("invalid-result", "invalid initialize result"),
         ("protocol-mismatch", "unsupported protocol version 2"),
-        ("api-mismatch", "unsupported extension API version 2"),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let pid_path = dir.path().join("fixture.pid");
-        let pid_arg = pid_path.to_string_lossy().into_owned();
-        let host = ExtensionHost::default();
-        let error = block_on(load_rpc_generation(
-            &host,
-            standard_options(
-                &format!("fixture-init-{mode}"),
-                &["--init-mode", mode, "--pid-file", &pid_arg],
-            ),
-        ))
-        .expect_err("mismatched negotiated version must fail load");
-        assert_eq!(error.kind, ErrorKind::Upstream, "mode {mode}");
-        assert_eq!(error.phase, Some(ErrorPhase::Protocol), "mode {mode}");
-        assert!(
-            error.message.contains("invalid initialize result"),
-            "mode {mode}: {}",
-            error.message
-        );
-        assert!(
-            error.message.contains(expected),
-            "mode {mode}: {}",
-            error.message
-        );
-        let pid = read_pid(&pid_path).expect("fixture pid file");
-        assert!(
-            wait_until(Duration::from_secs(2), || !process_alive(pid)),
-            "mode {mode}: child not reaped"
-        );
-        assert!(host.current().extensions().is_empty());
-    }
-}
-
-#[test]
-fn startup_rejects_unknown_events_hooks_and_invalid_descriptors() {
-    for (mode, expected) in [
-        ("unknown-event", "unknown event kind"),
-        ("hooks", "hook descriptors are not supported"),
+        ("api-mismatch", "unsupported ABI api_version 2"),
+        ("unsupported-hook", "unsupported RPC hook"),
         ("invalid-tool", "name` must not be empty"),
-    ] {
+        ("invalid-command", "name` must not be empty"),
+    ];
+    let adapter = RpcRuntimeAdapter::new();
+    for (mode, expected) in cases {
         let dir = tempfile::tempdir().unwrap();
-        let pid_path = dir.path().join("fixture.pid");
+        let pid_path = dir.path().join("init.pid");
         let pid_arg = pid_path.to_string_lossy().into_owned();
-        let host = ExtensionHost::default();
-        let error = block_on(load_rpc_generation(
-            &host,
-            standard_options(
-                &format!("fixture-init-{mode}"),
-                &["--init-mode", mode, "--pid-file", &pid_arg],
-            ),
-        ))
-        .expect_err("invalid initialize descriptors must fail load");
-        assert_eq!(error.kind, ErrorKind::Upstream, "mode {mode}");
-        assert_eq!(error.phase, Some(ErrorPhase::Protocol), "mode {mode}");
-        assert!(
-            error.message.contains(expected),
-            "mode {mode}: {}",
-            error.message
+        let spec = v2_spec(
+            &format!("fixture-init-{mode}"),
+            STANDARD_CAPS,
+            &["--init-mode", mode, "--pid-file", &pid_arg],
         );
-        let pid = read_pid(&pid_path).expect("fixture pid file");
+        let generation = adapter
+            .load_generation(1, &[spec], &caps(STANDARD_CAPS), Arc::new(NoopRouter))
+            .await
+            .unwrap();
+        assert_eq!(generation.load_errors().len(), 1, "mode {mode}");
+        assert!(
+            generation.load_errors()[0].message.contains(expected),
+            "mode {mode}: {}",
+            generation.load_errors()[0].message
+        );
+        let pid = read_pid(&pid_path).expect("child pid recorded");
         assert!(
             wait_until(Duration::from_secs(2), || !process_alive(pid)),
             "mode {mode}: child not reaped"
         );
-        assert!(host.current().extensions().is_empty());
+        assert!(generation.contributions().is_empty());
     }
 }
 
-#[test]
-fn low_level_rpc_process_supports_requests_notifications_and_shutdown() {
-    let process = RpcProcess::spawn(fixture_config(&[]), RpcLimits::default()).unwrap();
-    let pid = process.pid();
-    let timeout = Duration::from_secs(2);
-    let initialize = block_on(process.request(
-        "initialize",
-        json!({
-            "protocol_version": 1,
-            "api_version": 1,
-            "extension_id": "fixture-low-level",
-            "generation": 1,
-            "capabilities": [],
-            "config": null,
-            "workspace": "/tmp"
-        }),
-        timeout,
-    ))
-    .unwrap();
-    assert_eq!(initialize["tools"].as_array().unwrap().len(), 4);
-
-    let echo = block_on(process.request(
-        "tool/call",
-        json!({
-            "call_id": "low-1",
-            "tool_name": "echo",
-            "arguments": {"text": "raw"}
-        }),
-        timeout,
-    ))
-    .unwrap();
-    assert_eq!(echo["content"], json!("raw"));
-    assert_eq!(echo["structured_output"]["text"], json!("raw"));
-
-    process
-        .notify(
-            "event",
-            json!({
-                "kind": "session_start",
-                "event": {"type": "session_start", "reason": "initial"}
-            }),
-        )
-        .unwrap();
-    let events = block_on(process.request(
-        "command/call",
-        json!({"command": "events", "args": ""}),
-        timeout,
-    ))
-    .unwrap();
-    let events: serde_json::Value =
-        serde_json::from_str(events["output"].as_str().unwrap()).unwrap();
-    assert_eq!(events.as_array().unwrap().len(), 1);
-    assert_eq!(events[0]["kind"], json!("session_start"));
-
-    let missing = block_on(process.request("unknown/method", json!({}), timeout));
-    let error = missing.unwrap_err();
-    assert_eq!(error.kind, ErrorKind::Upstream);
-    assert_eq!(error.phase, Some(ErrorPhase::Protocol));
-    assert!(error.message.contains("-32601"));
-
-    process.shutdown();
-    assert!(process.has_exited());
-    assert_eq!(process.exit_code(), Some(0));
-    assert!(!process_alive(pid));
-}
-
-#[test]
-fn spawn_rejects_empty_command_and_missing_binary() {
-    let error = RpcProcess::spawn(RpcProcessConfig::new("   "), RpcLimits::default()).unwrap_err();
-    assert_eq!(error.kind, ErrorKind::Config);
-
-    let error = RpcProcess::spawn(
-        RpcProcessConfig::new("/definitely/not/a/loom-rpc-fixture-binary"),
-        RpcLimits::default(),
-    )
-    .unwrap_err();
-    assert_eq!(error.kind, ErrorKind::Config);
-}
-
-#[test]
-fn register_rejects_mismatched_extension_id_before_spawn() {
-    let dir = tempfile::tempdir().unwrap();
-    let pid_path = dir.path().join("fixture.pid");
-    let pid_arg = pid_path.to_string_lossy().into_owned();
-    let host = ExtensionHost::default();
-    let mut builder = host.begin_generation();
-    let manifest = manifest_with_requires("fixture-id", &REQUIRES);
-    let mut api = builder
-        .begin_extension("builder-id", manifest.clone())
-        .unwrap();
-    let options =
-        loom_ext_rpc::RpcExtensionOptions::new(manifest, fixture_config(&["--pid-file", &pid_arg]))
-            .with_extension_id("requested-id");
-    let error = block_on(register_rpc_extension(&mut api, options))
-        .expect_err("mismatched extension id must fail");
-    assert_eq!(error.kind, ErrorKind::Config);
-    assert!(error.message.contains("does not match"));
-    assert!(!pid_path.exists());
+#[tokio::test]
+async fn spawn_rejects_empty_command_and_missing_binary() {
+    let adapter = RpcRuntimeAdapter::new();
+    for (id, command) in [
+        ("empty-cmd", json!(["   "])),
+        (
+            "missing-bin",
+            json!(["/definitely/not/a/loom-rpc-fixture-binary"]),
+        ),
+    ] {
+        let spec = ExtensionLoadSpec {
+            id: id.to_string(),
+            origin: ExtensionOrigin::extension(id),
+            manifest: AbiManifest {
+                id: id.to_string(),
+                name: id.to_string(),
+                version: "0.1.0".to_string(),
+                api_version: ABI_API_VERSION,
+                runtime: Some(RPC_RUNTIME_KIND.to_string()),
+                runtime_config: json!({ "command": command }),
+                ..AbiManifest::default()
+            },
+            root_dir: None,
+            config: Value::Null,
+            consented_capabilities: None,
+        };
+        let generation = adapter
+            .load_generation(1, &[spec], &caps(STANDARD_CAPS), Arc::new(NoopRouter))
+            .await
+            .unwrap();
+        assert_eq!(generation.load_errors().len(), 1, "case {id}");
+        assert!(generation.contributions().is_empty());
+    }
 }

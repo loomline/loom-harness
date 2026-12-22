@@ -12,7 +12,6 @@ use loom_core::{
     ContentBlock, ErrorKind, ErrorPhase, ExecutionMode, LoomError, ToolAnnotations, ToolExposure,
     ToolResult, ToolScope,
 };
-use loom_ext::{ExecutionScope, Generation};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -29,45 +28,6 @@ pub mod error_codes {
     pub const METHOD_NOT_FOUND: i64 = -32601;
     pub const INVALID_PARAMS: i64 = -32602;
     pub const INTERNAL_ERROR: i64 = -32603;
-}
-
-/// Parameters of the host-to-extension `initialize` request.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct InitializeParams {
-    pub protocol_version: u32,
-    pub api_version: u32,
-    pub extension_id: String,
-    pub generation: u64,
-    #[serde(default)]
-    pub capabilities: Vec<String>,
-    #[serde(default)]
-    pub config: Value,
-    pub workspace: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scope: Option<ExecutionScope>,
-}
-
-/// Result of the host-to-extension `initialize` request.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct InitializeResult {
-    pub tools: Vec<ToolDescriptor>,
-    pub commands: Vec<CommandDescriptor>,
-    /// Reserved for future hook adapters. A non-empty value is rejected by
-    /// this host rather than silently ignored.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub hooks: Vec<Value>,
-    pub events: Vec<String>,
-    /// Protocol version accepted by the extension. Absent means the version
-    /// sent in the initialize request is accepted.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub protocol_version: Option<u32>,
-    /// Extension API version accepted by the extension. Absent means the
-    /// version sent in the initialize request is accepted.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub api_version: Option<u32>,
 }
 
 /// Tool metadata advertised by an extension during initialization.
@@ -169,34 +129,6 @@ impl ToolDescriptor {
     }
 }
 
-/// Command metadata advertised by an extension during initialization.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommandDescriptor {
-    pub name: String,
-    #[serde(default)]
-    pub description: String,
-}
-
-impl CommandDescriptor {
-    pub(crate) fn validate(&self) -> Result<(), String> {
-        if self.name.trim().is_empty() {
-            return Err("command descriptor `name` must not be empty".to_string());
-        }
-        Ok(())
-    }
-}
-
-/// Parameters of the host-to-extension `tool/call` request.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ToolCallParams {
-    pub call_id: String,
-    pub tool_name: String,
-    #[serde(default)]
-    pub arguments: Value,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub deadline_ms: Option<u64>,
-}
-
 /// Result of the host-to-extension `tool/call` request.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -292,17 +224,6 @@ fn blocks_summary(blocks: &[ContentBlock]) -> String {
     }
 }
 
-/// Parameters of the host-to-extension `command/call` request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommandCallParams {
-    pub command: String,
-    #[serde(default)]
-    pub args: String,
-    /// Correlates `$/cancel` notifications with this command call.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub call_id: String,
-}
-
 /// Result of the host-to-extension `command/call` request.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -322,13 +243,6 @@ pub struct ProgressParams {
     pub call_id: String,
     #[serde(default)]
     pub update: Value,
-}
-
-/// Parameters of the host-to-extension `event` notification.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct EventNotificationParams {
-    pub kind: String,
-    pub event: Value,
 }
 
 /// JSON-RPC error object.
@@ -577,29 +491,6 @@ pub fn error_response_envelope(id: &Value, error: &RpcErrorObject) -> Value {
         "id": id,
         "error": error,
     })
-}
-
-impl InitializeParams {
-    /// Convenience constructor used by hosts and tests.
-    pub fn new(
-        extension_id: impl Into<String>,
-        generation: Generation,
-        capabilities: Vec<String>,
-        config: Value,
-        workspace: impl Into<String>,
-    ) -> Self {
-        Self {
-            protocol_version: RPC_PROTOCOL_VERSION,
-            api_version: loom_ext::EXTENSION_API_VERSION,
-            extension_id: extension_id.into(),
-            generation: generation.get(),
-            capabilities,
-            config,
-            workspace: workspace.into(),
-            session_id: None,
-            scope: None,
-        }
-    }
 }
 
 #[cfg(test)]

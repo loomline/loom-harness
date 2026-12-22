@@ -1,9 +1,10 @@
 //! Optional out-of-process extension host over JSON-RPC 2.0 on stdio.
 //!
-//! `loom-ext-rpc` lets non-Lua extensions run as separate processes while
-//! reusing the manifest, capability grant, config schema, tool metadata,
-//! tool-schema validation, cancellation, and event contracts from
-//! `loom-ext` and `loom-core`.
+//! `loom-ext-rpc` implements [`loom_ext::abi::RuntimeAdapter`] as
+//! [`RpcRuntimeAdapter`], letting non-Lua extensions run as separate processes
+//! while reusing the ABI manifest, capability negotiation, config schema, tool
+//! metadata, cancellation, hook, middleware, bus, and host-service contracts
+//! from `loom-ext::abi` and `loom-core`.
 //!
 //! # Security boundary
 //!
@@ -18,30 +19,25 @@
 //!
 //! # Lifecycle
 //!
-//! [`register_rpc_extension`] validates the manifest, capability grant, and
-//! config, spawns the child, sends the `initialize` handshake, and registers
-//! the advertised tools, commands, and event handlers through a
-//! capability-checked [`loom_ext::ExtensionApi`]. [`load_rpc_generation`] is a
-//! convenience wrapper that begins and publishes an extension generation on an
-//! [`loom_ext::ExtensionHost`]. [`RpcProcess`] is the lower-level transport and
-//! process handle.
+//! [`RpcRuntimeAdapter`] validates manifests, config schemas, and capability
+//! grants against explicit host capabilities, spawns each child in its own OS
+//! process group, performs the bidirectional `initialize` handshake, and
+//! returns an [`RpcAdapterGeneration`] exposing typed tools, commands, hooks,
+//! middlewares, custom slots, and namespaced RPC methods.
 //!
-//! Cancellation sends `$/cancel` with the tool `call_id`, returns a cancelled
+//! Cancellation sends `$/cancel` on a prioritized lane, returns a cancelled
 //! result promptly, and ignores late child responses. Timeouts, protocol
 //! errors, child crashes, and process exits fail closed with structured
-//! [`loom_core::LoomError`] values. Dropping [`RpcExtension`] or
-//! [`RpcProcess`] closes stdin, waits the shutdown grace period, then kills and
-//! reaps the child; there is no automatic restart.
+//! [`loom_core::LoomError`] values. Shutting down an [`RpcAdapterGeneration`]
+//! notifies each child, closes stdin, waits the shutdown grace period, and
+//! terminates the process group so orphaned grandchildren cannot hang teardown.
+//! Dropping a generation without shutting it down kills the process group as a
+//! synchronous backstop. There is no automatic restart.
 
 pub mod adapter;
 mod codec;
-mod command;
-mod connection;
-mod event;
-mod extension;
 mod process;
 mod protocol;
-mod tool;
 
 pub use adapter::{
     AbiCommandCallParams, AbiCommandDescriptor, AbiInitializeParams, AbiInitializeResult,
@@ -51,17 +47,8 @@ pub use adapter::{
     RpcLimitsConfig, RpcMethodDescriptor, RpcRuntimeAdapter, SUPPORTED_RPC_HOOKS,
     ServiceInvokeParams, UNSUPPORTED_RPC_CAPABILITIES,
 };
-pub use extension::{
-    DEFAULT_REQUEST_TIMEOUT, DEFAULT_STARTUP_TIMEOUT, RpcExtension, RpcExtensionOptions,
-    load_rpc_generation, register_rpc_extension,
-};
-pub use process::{
-    DEFAULT_MAX_STDERR_LINE_BYTES, DEFAULT_SHUTDOWN_GRACE, RpcExit, RpcLimits, RpcProcess,
-    RpcProcessConfig,
-};
+pub use process::{DEFAULT_MAX_STDERR_LINE_BYTES, DEFAULT_SHUTDOWN_GRACE, RpcExit};
 pub use protocol::{
-    CANCELLED_ERROR_CODE, CancelParams, CommandCallParams, CommandCallResult, CommandDescriptor,
-    EventNotificationParams, InitializeParams, InitializeResult, ProgressParams,
-    RPC_PROTOCOL_VERSION, RpcErrorObject, RpcId, ToolCallParams, ToolCallResult, ToolDescriptor,
-    error_codes,
+    CANCELLED_ERROR_CODE, CancelParams, CommandCallResult, ProgressParams, RPC_PROTOCOL_VERSION,
+    RpcErrorObject, RpcId, ToolCallResult, ToolDescriptor, error_codes,
 };

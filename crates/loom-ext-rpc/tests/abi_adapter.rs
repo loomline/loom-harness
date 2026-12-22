@@ -11,12 +11,10 @@ use loom_core::{
     ModelRequest, PromptSection, ToolCallContext, ToolContext, ToolUpdateSender,
 };
 use loom_ext::abi::{
-    ABI_API_VERSION, AbiExecutionScope, AbiManifest, BusEnvelope, CommandContext,
-    ExtensionLoadSpec, ExtensionOrigin, HostServiceRouter, LifecycleEvent, RuntimeAdapter,
-    ServiceCall, ServiceError, SessionStartReason,
-};
-use loom_ext::{
-    COMMAND_REGISTER, EVENT_SUBSCRIBE, HOOK_REGISTER, MIDDLEWARE_REGISTER, TOOL_REGISTER,
+    ABI_API_VERSION, AbiExecutionScope, AbiManifest, BusEnvelope, COMMAND_REGISTER, CommandContext,
+    EVENT_SUBSCRIBE, ExtensionLoadSpec, ExtensionOrigin, HOOK_REGISTER, HostServiceRouter,
+    LifecycleEvent, MIDDLEWARE_REGISTER, RuntimeAdapter, ServiceCall, ServiceError,
+    SessionStartReason, TOOL_REGISTER,
 };
 use loom_ext_rpc::{RPC_RUNTIME_KIND, RpcRuntimeAdapter};
 use serde_json::{Value, json};

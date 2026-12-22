@@ -1,8 +1,11 @@
 //! Newline-delimited JSON framing for JSON-RPC 2.0 messages.
 
+#[cfg(test)]
 use std::io::BufRead;
 
-use loom_core::{ErrorKind, ErrorPhase, LoomError};
+#[cfg(test)]
+use loom_core::ErrorKind;
+use loom_core::{ErrorPhase, LoomError};
 use serde_json::Value;
 
 use crate::protocol::DEFAULT_MAX_MESSAGE_BYTES;
@@ -34,6 +37,7 @@ impl LfCodec {
 
     /// Reads the next non-empty line and parses it as JSON. Returns `Ok(None)`
     /// only on EOF with no buffered partial line.
+    #[cfg(test)]
     pub(crate) fn read_frame<R: BufRead>(
         &self,
         reader: &mut R,
@@ -81,6 +85,7 @@ impl LfCodec {
         }
     }
 
+    #[cfg(test)]
     fn parse_line(&self, line: &[u8]) -> Result<Value, LoomError> {
         serde_json::from_slice(line)
             .map_err(|error| protocol_error(format!("invalid JSON-RPC message: {error}")))
@@ -101,7 +106,7 @@ impl Default for LfCodec {
 }
 
 fn protocol_error(message: impl Into<String>) -> LoomError {
-    LoomError::new(ErrorKind::Upstream, message).with_phase(ErrorPhase::Protocol)
+    LoomError::new(loom_core::ErrorKind::Upstream, message).with_phase(ErrorPhase::Protocol)
 }
 
 #[cfg(test)]

@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use loom_core::LoomError;
-use loom_ext::abi::{ExtensionLoadSpec, validate_capability_token};
-use loom_ext::{validate_config, validate_config_schema};
+use loom_ext::abi::{
+    ExtensionLoadSpec, validate_capability_token, validate_config, validate_config_schema,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::process::{DEFAULT_MAX_STDERR_LINE_BYTES, DEFAULT_SHUTDOWN_GRACE};

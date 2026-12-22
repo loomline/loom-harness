@@ -1,63 +1,133 @@
 #![allow(dead_code)]
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use loom_core::{CancellationToken, Tool, ToolContext, ToolResult, ToolUpdateSender};
-use loom_ext::{
-    COMMAND_REGISTER, EVENT_SUBSCRIBE, ExtensionHost, ExtensionManifest, ExtensionSnapshot,
+use loom_ext::abi::{
+    ABI_API_VERSION, AbiExecutionScope, AbiManifest, AdapterGeneration, COMMAND_REGISTER,
+    CommandContext, EVENT_SUBSCRIBE, ExtensionLoadSpec, ExtensionOrigin, HOOK_REGISTER,
+    HostServiceRouter, MIDDLEWARE_REGISTER, RuntimeAdapter, ServiceCall, ServiceError,
     TOOL_REGISTER,
 };
-use loom_ext_rpc::{RpcExtension, RpcExtensionOptions, RpcProcessConfig, load_rpc_generation};
-use serde_json::Value;
+use loom_ext_rpc::{RPC_RUNTIME_KIND, RpcRuntimeAdapter};
+use serde_json::{Value, json};
 
-pub const REQUIRES: [&str; 3] = [TOOL_REGISTER, COMMAND_REGISTER, EVENT_SUBSCRIBE];
+pub const STANDARD_CAPS: &[&str] = &[
+    TOOL_REGISTER,
+    COMMAND_REGISTER,
+    EVENT_SUBSCRIBE,
+    HOOK_REGISTER,
+    MIDDLEWARE_REGISTER,
+    "custom:echo",
+];
 
-pub fn manifest_with_requires(name: &str, requires: &[&str]) -> ExtensionManifest {
-    ExtensionManifest {
-        name: name.to_string(),
-        version: "0.1.0".to_string(),
-        api_version: None,
-        entry: loom_ext::DEFAULT_ENTRY.to_string(),
-        runtime: None,
-        requires: requires.iter().map(|token| token.to_string()).collect(),
-        sha256: None,
-        description: Some("RPC fixture extension".to_string()),
-        skills: Vec::new(),
-        prompts: Vec::new(),
-        themes: Vec::new(),
-        subagents: Vec::new(),
-        resource_filters: Vec::new(),
-        metadata: Default::default(),
-        host_compat: None,
-        config_schema: None,
-        depends_on: Vec::new(),
-        order: None,
+pub fn caps(tokens: &[&str]) -> BTreeSet<String> {
+    tokens.iter().map(|s| (*s).to_string()).collect()
+}
+
+pub fn v2_spec(id: &str, requires: &[&str], extra_args: &[&str]) -> ExtensionLoadSpec {
+    v2_spec_with_limits(id, requires, extra_args, default_limits_json())
+}
+
+pub fn default_limits_json() -> Value {
+    json!({
+        "max_message_bytes": 1024 * 1024,
+        "request_timeout_ms": 5000,
+        "startup_timeout_ms": 5000,
+        "shutdown_grace_ms": 300,
+        "max_stderr_line_bytes": 4096
+    })
+}
+
+pub fn v2_spec_with_limits(
+    id: &str,
+    requires: &[&str],
+    extra_args: &[&str],
+    limits: Value,
+) -> ExtensionLoadSpec {
+    let mut args = vec!["--v2"];
+    args.extend_from_slice(extra_args);
+    ExtensionLoadSpec {
+        id: id.to_string(),
+        origin: ExtensionOrigin::extension(id),
+        manifest: AbiManifest {
+            id: id.to_string(),
+            name: id.to_string(),
+            version: "0.1.0".to_string(),
+            api_version: ABI_API_VERSION,
+            runtime: Some(RPC_RUNTIME_KIND.to_string()),
+            runtime_config: json!({
+                "command": [env!("CARGO_BIN_EXE_loom-rpc-fixture")],
+                "args": args,
+                "limits": limits
+            }),
+            entry: None,
+            description: Some("V2 bidirectional RPC fixture".to_string()),
+            requires: requires.iter().map(|s| (*s).to_string()).collect(),
+            optional_requires: Vec::new(),
+            depends_on: Vec::new(),
+            config_schema: None,
+            sha256: None,
+            ..AbiManifest::default()
+        },
+        root_dir: None,
+        config: Value::Null,
+        consented_capabilities: None,
     }
 }
 
-pub fn fixture_config(args: &[&str]) -> RpcProcessConfig {
-    RpcProcessConfig::new(env!("CARGO_BIN_EXE_loom-rpc-fixture")).args(args.iter().copied())
+pub struct NoopRouter;
+
+#[async_trait]
+impl HostServiceRouter for NoopRouter {
+    async fn invoke(&self, call: ServiceCall) -> Result<Value, ServiceError> {
+        Err(ServiceError::ServiceUnavailable {
+            service: call.service,
+        })
+    }
+
+    fn supports_service(&self, _service: &str) -> bool {
+        false
+    }
+
+    fn service_names(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
-pub fn options_with_requires(name: &str, requires: &[&str], args: &[&str]) -> RpcExtensionOptions {
-    RpcExtensionOptions::new(manifest_with_requires(name, requires), fixture_config(args))
+pub async fn load(
+    id: &str,
+    extra_args: &[&str],
+) -> (RpcRuntimeAdapter, Box<dyn AdapterGeneration>) {
+    let adapter = RpcRuntimeAdapter::new().with_default_scope(AbiExecutionScope::root("test-sess"));
+    let router = Arc::new(NoopRouter);
+    let spec = v2_spec(id, STANDARD_CAPS, extra_args);
+    let generation = adapter
+        .load_generation(1, &[spec], &caps(STANDARD_CAPS), router)
+        .await
+        .expect("load_generation should succeed");
+    assert!(
+        generation.load_errors().is_empty(),
+        "unexpected load errors: {:?}",
+        generation.load_errors()
+    );
+    (adapter, generation)
 }
 
-pub fn standard_options(name: &str, args: &[&str]) -> RpcExtensionOptions {
-    options_with_requires(name, &REQUIRES, args)
-}
-
-pub fn load(name: &str, args: &[&str]) -> (ExtensionHost, Arc<ExtensionSnapshot>, RpcExtension) {
-    let host = ExtensionHost::default();
-    let extension =
-        futures::executor::block_on(load_rpc_generation(&host, standard_options(name, args)))
-            .expect("fixture extension should load");
-    let snapshot = host.current();
-    (host, snapshot, extension)
+pub fn find_tool(generation: &dyn AdapterGeneration, name: &str) -> Arc<dyn Tool> {
+    generation
+        .contributions()
+        .tools()
+        .find(|t| t.tool.name() == name)
+        .unwrap_or_else(|| panic!("tool `{name}` is not registered"))
+        .tool
+        .clone()
 }
 
 pub fn tool_context(call_id: &str) -> ToolContext {
@@ -77,22 +147,25 @@ pub fn tool_context_with_updates(call_id: &str, sender: ToolUpdateSender) -> Too
     }
 }
 
-pub fn find_tool(snapshot: &ExtensionSnapshot, name: &str) -> Arc<dyn Tool> {
-    snapshot
-        .tools()
-        .into_iter()
-        .find(|tool| tool.name() == name)
-        .unwrap_or_else(|| panic!("tool `{name}` is not registered"))
-}
-
-pub fn execute_tool(tool: &Arc<dyn Tool>, args: Value, call_id: &str) -> ToolResult {
-    futures::executor::block_on(tool.execute(args, tool_context(call_id)))
-}
-
-pub fn run_command(snapshot: &ExtensionSnapshot, name: &str, args: &str) -> String {
-    futures::executor::block_on(snapshot.run_command(name, args))
-        .expect("command should not fail")
+pub async fn run_command(generation: &dyn AdapterGeneration, name: &str, args: &str) -> String {
+    let command = generation
+        .contributions()
+        .commands()
+        .find(|c| c.spec().name == name)
         .unwrap_or_else(|| panic!("command `{name}` is not registered"))
+        .clone();
+    command
+        .execute(
+            args,
+            CommandContext {
+                scope: AbiExecutionScope::root("test-sess"),
+                cancel: CancellationToken::new(),
+            },
+        )
+        .await
+        .expect("command should not fail")
+        .output
+        .unwrap_or_default()
 }
 
 pub fn text_content(result: &ToolResult) -> String {
@@ -138,7 +211,6 @@ pub fn process_alive(pid: u32) -> bool {
 }
 
 #[cfg(not(unix))]
-pub fn process_alive(pid: u32) -> bool {
-    let _ = pid;
+pub fn process_alive(_pid: u32) -> bool {
     false
 }

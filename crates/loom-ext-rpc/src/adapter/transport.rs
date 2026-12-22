@@ -9,7 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use loom_core::{CancellationToken, ErrorKind, ErrorPhase, LoomError, ToolUpdateSender};
@@ -157,10 +157,11 @@ struct TransportInner {
     exited: AtomicBool,
     exit: Mutex<Option<RpcExit>>,
     exit_notify: Notify,
-    kill_notify: Notify,
+    kill_notify: Arc<Notify>,
     shutdown_started: AtomicBool,
     shutdown_lock: tokio::sync::Mutex<()>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    supervisor_task: Mutex<Option<JoinHandle<()>>>,
 }
 
 /// Cloneable handle to one running async bidirectional RPC extension process.
@@ -177,6 +178,7 @@ impl Drop for TransportInner {
         if !self.exited.load(Ordering::SeqCst) {
             #[cfg(unix)]
             crate::process::kill_process_group(self.pid, libc::SIGKILL);
+            self.kill_notify.notify_one();
             let _ = self.exited.swap(true, Ordering::SeqCst);
         }
         let tasks = {
@@ -186,6 +188,13 @@ impl Drop for TransportInner {
         for handle in tasks {
             handle.abort();
         }
+        // Leave `supervisor_task` running so it can reap the killed child via
+        // `child.wait().await` instead of leaking a zombie.
+        let _ = self
+            .supervisor_task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
     }
 }
 
@@ -240,6 +249,7 @@ impl RpcAsyncTransport {
 
         let (frame_tx, frame_rx) = mpsc::channel::<WriterCmd>(WRITER_QUEUE_CAPACITY);
         let (cancel_tx, cancel_rx) = mpsc::channel::<Vec<u8>>(CANCEL_QUEUE_CAPACITY);
+        let kill_notify = Arc::new(Notify::new());
         let inner = Arc::new(TransportInner {
             extension_id,
             generation,
@@ -265,24 +275,40 @@ impl RpcAsyncTransport {
             exited: AtomicBool::new(false),
             exit: Mutex::new(None),
             exit_notify: Notify::new(),
-            kill_notify: Notify::new(),
+            kill_notify: Arc::clone(&kill_notify),
             shutdown_started: AtomicBool::new(false),
             shutdown_lock: tokio::sync::Mutex::new(()),
             tasks: Mutex::new(Vec::new()),
+            supervisor_task: Mutex::new(None),
         });
 
-        let writer_task = tokio::spawn(writer_loop(Arc::clone(&inner), stdin, frame_rx, cancel_rx));
+        let writer_task = tokio::spawn(writer_loop(
+            Arc::downgrade(&inner),
+            inner.extension_id.clone(),
+            stdin,
+            frame_rx,
+            cancel_rx,
+        ));
         let stderr_task = tokio::spawn(stderr_loop(
             stderr,
             inner.extension_id.clone(),
             inner.limits.max_stderr_line_bytes,
         ));
-        let reader_task = tokio::spawn(reader_loop(Arc::clone(&inner), stdout));
-        let supervisor_task = tokio::spawn(supervisor_loop(Arc::clone(&inner), child));
+        let reader_task = tokio::spawn(reader_loop(
+            Arc::downgrade(&inner),
+            inner.limits.max_message_bytes,
+            stdout,
+        ));
+        let supervisor_task =
+            tokio::spawn(supervisor_loop(Arc::downgrade(&inner), kill_notify, child));
         {
             let mut tasks = inner.tasks.lock().unwrap_or_else(|e| e.into_inner());
-            tasks.extend([writer_task, stderr_task, reader_task, supervisor_task]);
+            tasks.extend([writer_task, stderr_task, reader_task]);
         }
+        *inner
+            .supervisor_task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(supervisor_task);
         Ok(Self { inner })
     }
 
@@ -379,7 +405,7 @@ impl RpcAsyncTransport {
             if !self.inner.exited.load(Ordering::SeqCst) {
                 #[cfg(unix)]
                 crate::process::kill_process_group(self.inner.pid, libc::SIGKILL);
-                self.inner.kill_notify.notify_waiters();
+                self.inner.kill_notify.notify_one();
                 let _ = self.inner.wait_for_exit(TASK_JOIN_TIMEOUT).await;
             }
         } else {
@@ -399,10 +425,19 @@ impl RpcAsyncTransport {
             .with_phase(ErrorPhase::Transport),
         );
 
-        let tasks = {
+        let mut tasks = {
             let mut guard = self.inner.tasks.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *guard)
         };
+        if let Some(supervisor) = self
+            .inner
+            .supervisor_task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            tasks.push(supervisor);
+        }
         for mut handle in tasks {
             if tokio::time::timeout(TASK_JOIN_TIMEOUT, &mut handle)
                 .await
@@ -764,7 +799,8 @@ impl TransportInner {
 }
 
 async fn writer_loop(
-    inner: Arc<TransportInner>,
+    inner: Weak<TransportInner>,
+    extension_id: String,
     mut stdin: ChildStdin,
     mut frame_rx: mpsc::Receiver<WriterCmd>,
     mut cancel_rx: mpsc::Receiver<Vec<u8>>,
@@ -776,7 +812,9 @@ async fn writer_loop(
                 match maybe_cancel {
                     Some(bytes) => {
                         if let Err(error) = write_and_flush(&mut stdin, &bytes).await {
-                            inner.fail_closed(write_error(&inner.extension_id, error));
+                            if let Some(inner) = inner.upgrade() {
+                                inner.fail_closed(write_error(&extension_id, error));
+                            }
                             break;
                         }
                     }
@@ -787,7 +825,9 @@ async fn writer_loop(
                 match maybe_cmd {
                     Some(WriterCmd::Frame(bytes)) => {
                         if let Err(error) = write_and_flush(&mut stdin, &bytes).await {
-                            inner.fail_closed(write_error(&inner.extension_id, error));
+                            if let Some(inner) = inner.upgrade() {
+                                inner.fail_closed(write_error(&extension_id, error));
+                            }
                             break;
                         }
                     }
@@ -813,9 +853,8 @@ fn write_error(extension_id: &str, error: std::io::Error) -> LoomError {
     .with_phase(ErrorPhase::Transport)
 }
 
-async fn reader_loop(inner: Arc<TransportInner>, stdout: ChildStdout) {
+async fn reader_loop(inner: Weak<TransportInner>, max_bytes: usize, stdout: ChildStdout) {
     let mut reader = BufReader::new(stdout);
-    let max_bytes = inner.limits.max_message_bytes;
     let mut line = Vec::new();
     loop {
         match read_bounded_json_line(&mut reader, &mut line, max_bytes).await {
@@ -823,6 +862,9 @@ async fn reader_loop(inner: Arc<TransportInner>, stdout: ChildStdout) {
                 if raw.iter().all(|b| b.is_ascii_whitespace()) {
                     continue;
                 }
+                let Some(inner) = inner.upgrade() else {
+                    break;
+                };
                 let value: Value = match serde_json::from_slice(raw) {
                     Ok(value) => value,
                     Err(error) => {
@@ -897,50 +939,59 @@ async fn reader_loop(inner: Arc<TransportInner>, stdout: ChildStdout) {
                 }
             }
             Ok(None) => {
-                inner.fail_closed(
-                    LoomError::new(
-                        ErrorKind::Upstream,
-                        format!(
-                            "extension process exited: stdout closed for `{}`",
-                            inner.extension_id
-                        ),
-                    )
-                    .with_phase(ErrorPhase::Transport),
-                );
+                if let Some(inner) = inner.upgrade() {
+                    inner.fail_closed(
+                        LoomError::new(
+                            ErrorKind::Upstream,
+                            format!(
+                                "extension process exited: stdout closed for `{}`",
+                                inner.extension_id
+                            ),
+                        )
+                        .with_phase(ErrorPhase::Transport),
+                    );
+                }
                 break;
             }
             Err(error) => {
-                inner.fail_closed(error);
+                if let Some(inner) = inner.upgrade() {
+                    inner.fail_closed(error);
+                }
                 break;
             }
         }
     }
 }
 
-async fn supervisor_loop(inner: Arc<TransportInner>, mut child: Child) {
+async fn supervisor_loop(inner: Weak<TransportInner>, kill_notify: Arc<Notify>, mut child: Child) {
     let status = tokio::select! {
         status = child.wait() => status,
-        _ = inner.kill_notify.notified() => {
+        _ = kill_notify.notified() => {
             let _ = child.start_kill();
             match tokio::time::timeout(TASK_JOIN_TIMEOUT, child.wait()).await {
                 Ok(status) => status,
                 Err(_) => {
-                    inner.exited.store(true, Ordering::SeqCst);
-                    inner.exit_notify.notify_waiters();
-                    inner.fail_closed(
-                        LoomError::new(
-                            ErrorKind::Upstream,
-                            format!(
-                                "extension process exited: timed out reaping `{}`",
-                                inner.extension_id
-                            ),
-                        )
-                        .with_phase(ErrorPhase::Transport),
-                    );
+                    if let Some(inner) = inner.upgrade() {
+                        inner.exited.store(true, Ordering::SeqCst);
+                        inner.exit_notify.notify_waiters();
+                        inner.fail_closed(
+                            LoomError::new(
+                                ErrorKind::Upstream,
+                                format!(
+                                    "extension process exited: timed out reaping `{}`",
+                                    inner.extension_id
+                                ),
+                            )
+                            .with_phase(ErrorPhase::Transport),
+                        );
+                    }
                     return;
                 }
             }
         }
+    };
+    let Some(inner) = inner.upgrade() else {
+        return;
     };
     match status {
         Ok(status) => {
