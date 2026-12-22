@@ -5,7 +5,7 @@ use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use loom_ext::HostCapabilities;
+use loom_ext::abi::HostCapabilities;
 use semver::Version;
 
 use crate::digest::package_tree_digest;
@@ -80,7 +80,7 @@ pub(crate) fn installed_previous_package(
             )
             .ok()
             .and_then(|source| parse_package_manifest(&source).ok())
-            .map(|parsed| normalized_dependencies(&parsed.manifest.depends_on))
+            .map(|manifest| normalized_dependencies(&manifest.depends_on))
             .unwrap_or_default();
             (Vec::new(), deps)
         }

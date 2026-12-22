@@ -131,7 +131,7 @@ struct CountingValidator {
 impl loom_embed::PackageValidator for CountingValidator {
     fn validate(
         &self,
-        _manifest: &loom_ext::ExtensionManifest,
+        _manifest: &loom_ext::abi::AbiManifest,
         _package_dir: &std::path::Path,
     ) -> loom_packages::PackageResult<()> {
         self.calls.fetch_add(1, Ordering::SeqCst);
@@ -166,8 +166,8 @@ fn package_validator_defaults_to_lua_with_scripting_and_can_be_overridden() {
         .session_options()
         .package_validator
         .expect("explicit validator overrides the default");
-    let manifest =
-        loom_ext::parse_manifest_toml("name = \"pkg\"\nversion = \"1.0.0\"\n").expect("manifest");
+    let manifest = loom_ext::abi::parse_abi_manifest_toml("name = \"pkg\"\nversion = \"1.0.0\"\n")
+        .expect("manifest");
     overridden
         .validate(&manifest, &workspace)
         .expect("validator");

@@ -475,7 +475,7 @@ struct RecordingValidator {
 impl PackageValidator for RecordingValidator {
     fn validate(
         &self,
-        manifest: &loom_ext::ExtensionManifest,
+        manifest: &loom_ext::abi::AbiManifest,
         _package_dir: &Path,
     ) -> PackageResult<()> {
         self.calls

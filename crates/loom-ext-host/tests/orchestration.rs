@@ -37,6 +37,7 @@ fn make_manifest(id: &str, requires: &[&str]) -> AbiManifest {
         depends_on: Vec::new(),
         config_schema: None,
         sha256: None,
+        ..AbiManifest::default()
     }
 }
 

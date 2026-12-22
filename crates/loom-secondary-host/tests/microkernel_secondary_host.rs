@@ -395,6 +395,7 @@ impl NativeExtension for VoiceNativeExtension {
             depends_on: Vec::new(),
             config_schema: None,
             sha256: None,
+            ..AbiManifest::default()
         }
     }
 
@@ -506,6 +507,7 @@ fn rpc_spec(
             depends_on: Vec::new(),
             config_schema: None,
             sha256: None,
+            ..AbiManifest::default()
         },
         root_dir: None,
         config: json!({}),

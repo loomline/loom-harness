@@ -6,8 +6,10 @@
 use std::path::Path;
 
 use loom_core::LoomError;
-use loom_ext::ExtensionManifest;
+use loom_ext::abi::AbiManifest;
 use loom_packages::{PackageError, PackageResult, PackageValidator};
+
+const DEFAULT_LUA_ENTRY: &str = "main.lua";
 
 /// Compiles `source` as a Lua chunk and discards the compiled function.
 /// Runtime errors and side effects never execute; only syntax errors fail.
@@ -48,7 +50,7 @@ impl LuaPackageValidator {
 }
 
 impl PackageValidator for LuaPackageValidator {
-    fn validate(&self, manifest: &ExtensionManifest, package_dir: &Path) -> PackageResult<()> {
+    fn validate(&self, manifest: &AbiManifest, package_dir: &Path) -> PackageResult<()> {
         if manifest
             .runtime
             .as_deref()
@@ -56,17 +58,18 @@ impl PackageValidator for LuaPackageValidator {
         {
             return Ok(());
         }
-        let entry_path = package_dir.join(&manifest.entry);
+        let entry = manifest.entry.as_deref().unwrap_or(DEFAULT_LUA_ENTRY);
+        let entry_path = package_dir.join(entry);
         let source = std::fs::read_to_string(&entry_path).map_err(|error| {
             PackageError::Loom(LoomError::config(format!(
-                "package `{}` entry `{}` could not be read: {error}",
-                manifest.name, manifest.entry
+                "package `{}` entry `{entry}` could not be read: {error}",
+                manifest.name
             )))
         })?;
         validate_lua_syntax(&source).map_err(|error| {
             PackageError::Loom(LoomError::config(format!(
-                "package `{}` entry `{}` has invalid Lua syntax: {}",
-                manifest.name, manifest.entry, error.message
+                "package `{}` entry `{entry}` has invalid Lua syntax: {}",
+                manifest.name, error.message
             )))
         })
     }

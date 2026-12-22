@@ -87,6 +87,7 @@ fn make_spec(id: &str, dir: &Path, entry: &str, script: &str) -> ExtensionLoadSp
             depends_on: Vec::new(),
             config_schema: None,
             sha256: None,
+            ..AbiManifest::default()
         },
         root_dir: Some(ext_dir),
         config: json!({}),
@@ -340,6 +341,7 @@ async fn loom_hello_example_loads_and_executes_with_normalized_required() {
             depends_on: Vec::new(),
             config_schema: None,
             sha256: None,
+            ..AbiManifest::default()
         },
         root_dir: Some(hello_dir),
         config: json!({}),

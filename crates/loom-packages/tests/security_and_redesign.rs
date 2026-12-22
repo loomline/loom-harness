@@ -215,9 +215,10 @@ async fn in_place_edited_linked_package_triggers_consent_and_fails_closed() {
     );
 
     // Direct capability intersection fails closed.
-    let edited_manifest =
-        loom_ext::parse_manifest_toml(&fs::read_to_string(pkg_dir.join("manifest.toml")).unwrap())
-            .unwrap();
+    let edited_manifest = loom_ext::abi::parse_abi_manifest_toml(
+        &fs::read_to_string(pkg_dir.join("manifest.toml")).unwrap(),
+    )
+    .unwrap();
     let intersect_err = verify_and_intersect_capabilities(&locked, &edited_manifest).unwrap_err();
     assert_eq!(intersect_err.kind, ErrorKind::Permission);
     assert!(

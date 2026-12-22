@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use loom_ext::{ExtensionManifest, HostCapabilities, HostCompatibility, PackageMetadata};
+use loom_ext::abi::{AbiManifest, HostCapabilities, HostCompatibility, PackageMetadata};
 use serde::Serialize;
 
 use crate::digest::package_tree_digest;
@@ -25,8 +25,9 @@ pub struct PackageInspection {
     pub description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_version: Option<String>,
-    pub entry: String,
-    pub manifest: ExtensionManifest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
+    pub manifest: AbiManifest,
     pub requires: Vec<String>,
     pub capabilities: Vec<String>,
     pub skills: Vec<String>,
@@ -94,7 +95,7 @@ pub fn inspect_package_with_validator(
         name: manifest.name.clone(),
         version: manifest.version.clone(),
         description: manifest.description.clone(),
-        api_version: manifest.api_version.clone(),
+        api_version: manifest.api_version_range.clone(),
         entry: manifest.entry.clone(),
         requires: manifest.requires.clone(),
         capabilities: granted_capabilities(&validated.grant),
@@ -103,10 +104,14 @@ pub fn inspect_package_with_validator(
         themes: manifest.themes.clone(),
         subagents: manifest.subagents.clone(),
         resource_filters: manifest.resource_filters.clone(),
-        depends_on: manifest.depends_on.clone(),
+        depends_on: manifest
+            .depends_on
+            .iter()
+            .map(|dep| dep.name.clone())
+            .collect(),
         metadata: manifest.metadata.clone(),
         host_compat: manifest.host_compat.clone(),
-        config_schema: manifest.config_schema.clone(),
+        config_schema: manifest.config_schema_path.clone(),
         digest,
         provenance: None,
         source: None,

@@ -118,7 +118,7 @@ fn layer_contains_package(layer: &RuntimePackageLayer, name: &str) -> bool {
     layer.dirs.iter().any(|dir| {
         std::fs::read_to_string(dir.join("manifest.toml"))
             .ok()
-            .and_then(|source| loom_ext::parse_manifest_toml(&source).ok())
+            .and_then(|source| loom_ext::abi::parse_abi_manifest_toml(&source).ok())
             .is_some_and(|manifest| manifest.name == name)
     })
 }

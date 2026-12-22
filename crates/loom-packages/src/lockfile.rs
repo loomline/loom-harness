@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use loom_ext::{ExtensionManifest, validate_capability_token};
+use loom_ext::abi::{AbiManifest, validate_capability_token};
 use serde::{Deserialize, Serialize};
 
 use crate::digest::{package_tree_digest, validate_digest_format};
@@ -217,7 +217,7 @@ impl LockedPackage {
 
     /// Checks that the installed package manifest declares the same identity
     /// (name and version) as this lockfile entry.
-    pub fn verify_manifest_identity(&self, manifest: &ExtensionManifest) -> PackageResult<()> {
+    pub fn verify_manifest_identity(&self, manifest: &AbiManifest) -> PackageResult<()> {
         if manifest.name != self.name || manifest.version != self.version {
             return Err(config_error(format!(
                 "manifest identity mismatch for package `{}` {}: installed tree declares `{}` {}",

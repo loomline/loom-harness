@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use loom_ext::HostCapabilities;
+use loom_ext::abi::{DependencySpec, HostCapabilities};
 use loom_layout::WorkspaceLayout;
 
 use crate::digest::package_tree_digest;
@@ -980,8 +980,8 @@ impl PackageManager {
     }
 }
 
-pub(crate) fn normalized_dependencies(dependencies: &[String]) -> Vec<String> {
-    let mut normalized: Vec<String> = dependencies.to_vec();
+pub(crate) fn normalized_dependencies(dependencies: &[DependencySpec]) -> Vec<String> {
+    let mut normalized: Vec<String> = dependencies.iter().map(|dep| dep.name.clone()).collect();
     normalized.sort();
     normalized.dedup();
     normalized

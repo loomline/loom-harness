@@ -36,7 +36,7 @@ pub fn manifest_toml(
     if let Some(api_version) = api_version {
         text.push_str(&format!("api_version = \"{api_version}\"\n"));
     }
-    if entry != "main.lua" {
+    if !entry.is_empty() {
         text.push_str(&format!("entry = \"{entry}\"\n"));
     }
     if let Some(sha256) = sha256 {

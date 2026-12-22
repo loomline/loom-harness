@@ -14,11 +14,15 @@ use loom_ui_contract::{
 use serde_json::json;
 
 use super::adapter::{AdapterPreview, ExtensionLoadError};
+use super::capability::{CapabilityGrant, HostCapabilities, SESSION_READ, TOOL_REGISTER};
 use super::contribution::{
     ExtensionContribution, ExtensionContributionSet, RpcMethodContribution, ToolContribution,
     validate_tool_read_only_consistency,
 };
-use super::manifest::{ABI_API_VERSION, DependencySpec, parse_abi_manifest_toml};
+use super::manifest::{
+    ABI_API_VERSION, AbiManifest, ApiVersionRange, DependencySpec, HOST_VERSION, HostCompatibility,
+    parse_abi_manifest_toml, topological_abi_extension_order,
+};
 use super::origin::{ExtensionId, ExtensionOrigin};
 use super::policy::{BuiltinDisableSet, BuiltinKind, BuiltinPolicy, BuiltinPolicyEntry};
 use super::scope::{AbiExecutionScope, AgentKind, ScopePolicy};
@@ -277,8 +281,24 @@ fn abi_manifest_rejects_invalid_fields() {
             "name = \"foo\"\nversion = \"1.0.0\"\nsha256 = \"abcd\"",
         ),
         (
-            "non-object config_schema",
-            "name = \"foo\"\nversion = \"1.0.0\"\nconfig_schema = \"not-an-object\"",
+            "non-object non-string config_schema",
+            "name = \"foo\"\nversion = \"1.0.0\"\nconfig_schema = 123",
+        ),
+        (
+            "escaping config_schema path",
+            "name = \"foo\"\nversion = \"1.0.0\"\nconfig_schema = \"../escape.json\"",
+        ),
+        (
+            "invalid subagent extension",
+            "name = \"foo\"\nversion = \"1.0.0\"\nsubagents = [\"agents/helper.md\"]",
+        ),
+        (
+            "invalid resource filter",
+            "name = \"foo\"\nversion = \"1.0.0\"\nresource_filters = [\"bad-rule\"]",
+        ),
+        (
+            "incompatible min host version",
+            "name = \"foo\"\nversion = \"1.0.0\"\n[host_compat]\nmin_host_version = \"99.0.0\"",
         ),
     ];
 
@@ -776,4 +796,235 @@ async fn ui_service_uses_typed_contract_payloads() {
             .unwrap()
     );
     service.clear_descriptors(&scope, "demo").await.unwrap();
+}
+
+#[test]
+fn abi_manifest_accepts_integer_and_string_api_version() {
+    let int_ver =
+        parse_abi_manifest_toml("name = \"ext\"\nversion = \"1.0.0\"\napi_version = 2").unwrap();
+    assert_eq!(int_ver.api_version, 2);
+    assert_eq!(int_ver.api_version_range, None);
+    int_ver.check_api_version(2).unwrap();
+    assert!(int_ver.check_api_version(1).is_err());
+
+    let exact_str =
+        parse_abi_manifest_toml("name = \"ext\"\nversion = \"1.0.0\"\napi_version = \"1\"")
+            .unwrap();
+    assert_eq!(exact_str.api_version, 1);
+    assert_eq!(exact_str.api_version_range.as_deref(), Some("1"));
+    exact_str.check_api_version(1).unwrap();
+    assert!(exact_str.check_api_version(2).is_err());
+
+    let caret =
+        parse_abi_manifest_toml("name = \"ext\"\nversion = \"1.0.0\"\napi_version = \"^1\"")
+            .unwrap();
+    assert_eq!(caret.api_version, 1);
+    assert_eq!(caret.api_version_range.as_deref(), Some("^1"));
+    caret.check_api_version(1).unwrap();
+    assert!(caret.check_api_version(2).is_err());
+    assert_eq!(ApiVersionRange::parse("^2").unwrap().to_string(), ">=2,<3");
+
+    let range =
+        parse_abi_manifest_toml("name = \"ext\"\nversion = \"1.0.0\"\napi_version = \">=1, <=2\"")
+            .unwrap();
+    assert_eq!(range.api_version, 1);
+    assert_eq!(range.api_version_range.as_deref(), Some(">=1, <=2"));
+    range.check_api_version(1).unwrap();
+    range.check_api_version(2).unwrap();
+    assert!(range.check_api_version(3).is_err());
+
+    let zero_str =
+        parse_abi_manifest_toml("name = \"ext\"\nversion = \"1.0.0\"\napi_version = \"0\"")
+            .unwrap();
+    assert!(zero_str.check_api_version(1).is_err());
+
+    for bad in [
+        "api_version = \"not-a-range\"",
+        "api_version = true",
+        "api_version = 0",
+        "api_version = -1",
+    ] {
+        assert!(
+            parse_abi_manifest_toml(&format!("name = \"ext\"\nversion = \"1.0.0\"\n{bad}"))
+                .is_err(),
+            "expected `{bad}` to fail"
+        );
+    }
+}
+
+#[test]
+fn abi_manifest_accepts_config_schema_path_and_inline_table() {
+    let path_schema = parse_abi_manifest_toml(
+        r#"
+name = "path-schema"
+version = "1.0.0"
+config_schema = "config.schema.json"
+"#,
+    )
+    .unwrap();
+    assert_eq!(path_schema.config_schema, None);
+    assert_eq!(
+        path_schema.config_schema_path.as_deref(),
+        Some("config.schema.json")
+    );
+
+    let inline_schema = parse_abi_manifest_toml(
+        r#"
+name = "inline-schema"
+version = "1.0.0"
+
+[config_schema]
+type = "object"
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        inline_schema.config_schema,
+        Some(json!({ "type": "object" }))
+    );
+    assert_eq!(inline_schema.config_schema_path, None);
+
+    assert!(
+        parse_abi_manifest_toml(
+            r#"
+name = "ambiguous"
+version = "1.0.0"
+config_schema = "a.json"
+config_schema_path = "b.json"
+"#,
+        )
+        .is_err()
+    );
+    assert!(
+        parse_abi_manifest_toml(
+            r#"
+name = "ambiguous-table"
+version = "1.0.0"
+config_schema_path = "b.json"
+
+[config_schema]
+type = "object"
+"#,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn abi_manifest_parses_package_metadata_resources_and_host_compat() {
+    let manifest = parse_abi_manifest_toml(&format!(
+        r#"
+name = "pkg-ext"
+version = "1.2.3"
+order = -5
+skills = ["skills/alpha/SKILL.md"]
+prompts = ["prompts/review.md"]
+themes = ["themes/dark.toml"]
+subagents = ["agents/helper.toml", "agents/scout.json"]
+resource_filters = ["+package:skills/alpha", "!prompts/hidden"]
+
+[metadata]
+homepage = "https://example.com"
+repository = "https://example.com/repo"
+license = "MIT"
+changelog = "CHANGELOG.md"
+
+[host_compat]
+min_host_version = "{HOST_VERSION}"
+max_api_version = "{ABI_API_VERSION}"
+"#
+    ))
+    .unwrap();
+    assert_eq!(manifest.order, Some(-5));
+    assert_eq!(manifest.skills, vec!["skills/alpha/SKILL.md"]);
+    assert_eq!(manifest.prompts, vec!["prompts/review.md"]);
+    assert_eq!(manifest.themes, vec!["themes/dark.toml"]);
+    assert_eq!(
+        manifest.subagents,
+        vec!["agents/helper.toml", "agents/scout.json"]
+    );
+    assert_eq!(
+        manifest.resource_filters,
+        vec!["+package:skills/alpha", "!prompts/hidden"]
+    );
+    assert_eq!(manifest.metadata.license.as_deref(), Some("MIT"));
+    assert_eq!(
+        manifest.host_compat,
+        Some(HostCompatibility {
+            min_host_version: Some(HOST_VERSION.to_string()),
+            max_host_version: None,
+            max_api_version: Some(ABI_API_VERSION.to_string()),
+        })
+    );
+    manifest.check_host_compatibility(HOST_VERSION).unwrap();
+    assert!(manifest.check_host_compatibility("0.0.0").is_err());
+
+    let encoded = serde_json::to_string(&manifest).unwrap();
+    let decoded: AbiManifest = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded, manifest);
+}
+
+#[test]
+fn capability_grant_from_abi_manifest_checks_host_support() {
+    let mut manifest = AbiManifest::minimal("grant-test", "1.0.0");
+    manifest.requires = vec![SESSION_READ.to_string(), TOOL_REGISTER.to_string()];
+    let grant =
+        CapabilityGrant::from_abi_manifest(&manifest, &HostCapabilities::standard()).unwrap();
+    assert!(grant.contains(SESSION_READ));
+    assert!(grant.contains(TOOL_REGISTER));
+
+    manifest.requires.push("custom:missing".to_string());
+    let err =
+        CapabilityGrant::from_abi_manifest(&manifest, &HostCapabilities::standard()).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Config);
+    assert!(err.message.contains("grant-test"));
+    assert!(err.message.contains("custom:missing"));
+}
+
+#[test]
+fn topological_abi_extension_order_resolves_and_rejects_cycles() {
+    let make = |name: &str, deps: &[&str], order: Option<i64>| {
+        let mut m = AbiManifest::minimal(name, "1.0.0");
+        m.depends_on = deps.iter().map(|d| DependencySpec::new(*d)).collect();
+        m.order = order;
+        m
+    };
+    let ordered = topological_abi_extension_order(&[
+        ("c".to_string(), make("c", &["b"], None)),
+        ("b".to_string(), make("b", &["a"], None)),
+        ("a".to_string(), make("a", &[], None)),
+    ])
+    .unwrap();
+    assert_eq!(ordered, vec!["a", "b", "c"]);
+
+    let ties = topological_abi_extension_order(&[
+        ("d".to_string(), make("d", &[], Some(1))),
+        ("b".to_string(), make("b", &[], Some(0))),
+        ("a".to_string(), make("a", &[], None)),
+        ("c".to_string(), make("c", &[], Some(-1))),
+    ])
+    .unwrap();
+    assert_eq!(ties, vec!["c", "a", "b", "d"]);
+
+    let mut dotted = AbiManifest::minimal("base", "1.0.0");
+    dotted.id = "acme.base".to_string();
+    let app = make("app", &["acme.base"], None);
+    let dotted_order = topological_abi_extension_order(&[
+        ("app-id".to_string(), app),
+        ("base-id".to_string(), dotted),
+    ])
+    .unwrap();
+    assert_eq!(dotted_order, vec!["base-id", "app-id"]);
+
+    assert!(
+        topological_abi_extension_order(&[("a".to_string(), make("a", &["missing"], None))])
+            .is_err()
+    );
+    assert!(
+        topological_abi_extension_order(&[
+            ("a".to_string(), make("a", &["b"], None)),
+            ("b".to_string(), make("b", &["a"], None)),
+        ])
+        .is_err()
+    );
 }

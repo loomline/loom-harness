@@ -482,7 +482,7 @@ fn format_inspection(inspection: &PackageInspection) -> String {
         format!("root: {}", inspection.root.display()),
         format!(
             "manifest: entry={} api_version={} description={}",
-            inspection.entry,
+            inspection.entry.as_deref().unwrap_or("none"),
             inspection.api_version.as_deref().unwrap_or("default"),
             inspection.description.as_deref().unwrap_or("none")
         ),

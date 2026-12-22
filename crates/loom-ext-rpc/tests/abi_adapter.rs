@@ -64,6 +64,7 @@ fn v2_spec(id: &str, requires: &[&str], extra_args: &[&str]) -> ExtensionLoadSpe
             depends_on: Vec::new(),
             config_schema: None,
             sha256: None,
+            ..AbiManifest::default()
         },
         root_dir: None,
         config: Value::Null,

@@ -11,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use loom_core::{ErrorKind, LoomError};
-use loom_ext::ExtensionManifest;
+use loom_ext::abi::AbiManifest;
 
 use crate::error::{PackageResult, invalid_request, io_error, permission_error};
 use crate::fsutil::remove_path_best_effort;
@@ -28,7 +28,7 @@ use crate::source::SourceOrigin;
 /// any required capability was not previously consented.
 pub fn verify_and_intersect_capabilities(
     entry: &LockedPackage,
-    manifest: &ExtensionManifest,
+    manifest: &AbiManifest,
 ) -> Result<BTreeSet<String>, LoomError> {
     let locked: BTreeSet<&str> = entry.capabilities.iter().map(String::as_str).collect();
     let mut unconsented: Vec<String> = manifest
@@ -106,7 +106,11 @@ impl PackageManager {
         let manifest = validated.manifest;
         check_expected_name(name_or_path, &manifest.name, path, &canonical)?;
         let capabilities = granted_capabilities(&validated.grant);
-        let mut dependencies = manifest.depends_on.clone();
+        let mut dependencies: Vec<String> = manifest
+            .depends_on
+            .iter()
+            .map(|dep| dep.name.clone())
+            .collect();
         dependencies.sort();
         dependencies.dedup();
         let entry = LockedPackage {

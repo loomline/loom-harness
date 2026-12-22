@@ -12,7 +12,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use loom_core::LoomError;
-use loom_ext::{CapabilityGrant, ExtensionManifest, HostCapabilities, parse_manifest_toml};
+use loom_ext::abi::{AbiManifest, CapabilityGrant, HostCapabilities, parse_abi_manifest_toml};
 use loom_layout::WorkspaceLayout;
 use loom_packages::{
     Lockfile, PackageConfig, PackageManager, PackageValidator, RegistrySource,
@@ -31,7 +31,7 @@ use super::resources::merge_resource_sets;
 #[derive(Debug, Clone)]
 pub struct InstalledPackage {
     pub dir: PathBuf,
-    pub manifest: ExtensionManifest,
+    pub manifest: AbiManifest,
     pub source: ResourceSource,
 }
 
@@ -155,7 +155,7 @@ fn sorted_children(dir: &Path) -> Vec<PathBuf> {
     paths
 }
 
-fn read_installed_manifest(dir: &Path) -> Result<ExtensionManifest, String> {
+fn read_installed_manifest(dir: &Path) -> Result<AbiManifest, String> {
     let manifest_path = dir.join("manifest.toml");
     let meta = fs::symlink_metadata(&manifest_path)
         .map_err(|error| format!("failed to read `{}`: {error}", manifest_path.display()))?;
@@ -167,7 +167,7 @@ fn read_installed_manifest(dir: &Path) -> Result<ExtensionManifest, String> {
     }
     let text = fs::read_to_string(&manifest_path)
         .map_err(|error| format!("failed to read `{}`: {error}", manifest_path.display()))?;
-    parse_manifest_toml(&text).map_err(|error| error.message)
+    parse_abi_manifest_toml(&text).map_err(|error| error.message)
 }
 
 /// Scans installed packages for one scope root. The lockfile is authoritative:
@@ -646,7 +646,9 @@ pub fn discover_package_layer(
         let mut next = Vec::new();
         let mut progressed = false;
         for candidate in pending {
-            if CapabilityGrant::from_manifest(&candidate.package.manifest, &capabilities).is_ok() {
+            if CapabilityGrant::from_abi_manifest(&candidate.package.manifest, &capabilities)
+                .is_ok()
+            {
                 accepted.push(candidate);
                 progressed = true;
             } else {
@@ -662,7 +664,7 @@ pub fn discover_package_layer(
         let capabilities = capability_pool(&options, &accepted);
         for candidate in pending {
             if let Err(error) =
-                CapabilityGrant::from_manifest(&candidate.package.manifest, &capabilities)
+                CapabilityGrant::from_abi_manifest(&candidate.package.manifest, &capabilities)
             {
                 diagnostics.push(PackageDiagnostic {
                     package: Some(candidate.package.manifest.name.clone()),

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use loom_core::LoomError;
-use loom_ext::{ExtensionManifest, HostCapabilities, parse_manifest_toml};
+use loom_ext::abi::{AbiManifest, HostCapabilities, parse_abi_manifest_toml};
 use loom_packages::{
     InstallOptions, PackageError, PackageManager, PackageScope, PackageValidator, inspect_package,
     inspect_package_with_validator,
@@ -23,12 +23,14 @@ struct RejectingValidator {
 impl PackageValidator for RejectingValidator {
     fn validate(
         &self,
-        manifest: &ExtensionManifest,
+        manifest: &AbiManifest,
         package_dir: &Path,
     ) -> loom_packages::PackageResult<()> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         assert_eq!(manifest.name, self.expected_name);
-        assert!(package_dir.join(&manifest.entry).is_file());
+        if let Some(entry) = manifest.entry.as_deref() {
+            assert!(package_dir.join(entry).is_file());
+        }
         Err(PackageError::Loom(LoomError::config(
             "custom validation failed: boom",
         )))
@@ -196,21 +198,21 @@ async fn custom_runtime_is_forwarded_to_validator_and_invalid_runtime_rejected()
 
 #[test]
 fn manifest_runtime_field_parses_and_round_trips() {
-    let manifest = parse_manifest_toml(
+    let manifest = parse_abi_manifest_toml(
         "name = \"ext\"\nversion = \"1.0.0\"\nruntime = \"lua\"\nentry = \"script.lua\"\n",
     )
     .unwrap();
     assert_eq!(manifest.runtime.as_deref(), Some("lua"));
-    assert_eq!(manifest.entry, "script.lua");
+    assert_eq!(manifest.entry.as_deref(), Some("script.lua"));
 
     let encoded = toml::to_string(&manifest).unwrap();
-    let decoded = parse_manifest_toml(&encoded).unwrap();
+    let decoded = parse_abi_manifest_toml(&encoded).unwrap();
     assert_eq!(decoded, manifest);
 
-    let minimal = parse_manifest_toml("name = \"ext\"\nversion = \"1.0.0\"").unwrap();
+    let minimal = parse_abi_manifest_toml("name = \"ext\"\nversion = \"1.0.0\"").unwrap();
     assert_eq!(minimal.runtime, None);
     let minimal_toml = toml::to_string(&minimal).unwrap();
-    assert!(!minimal_toml.contains("runtime"), "{minimal_toml}");
+    assert!(!minimal_toml.contains("\nruntime ="), "{minimal_toml}");
 }
 
 #[test]

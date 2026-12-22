@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use loom_ext::parse_manifest_toml;
+use loom_ext::abi::parse_abi_manifest_toml;
 use loom_packages::PackageValidator;
 use loom_script::LuaPackageValidator;
 use tempfile::tempdir;
@@ -23,7 +23,7 @@ fn lua_validator_rejects_invalid_lua_entries() {
             "name = \"broken-pkg\"\nversion = \"1.0.0\"\n{runtime_line}entry = \"main.lua\"\n"
         );
         write_package(&dir, &manifest_source, "main.lua", "function broken(\n");
-        let manifest = parse_manifest_toml(&manifest_source).unwrap();
+        let manifest = parse_abi_manifest_toml(&manifest_source).unwrap();
         let error = validator.validate(&manifest, &dir).unwrap_err();
         let message = error.to_string();
         assert!(
@@ -42,7 +42,7 @@ fn lua_validator_accepts_valid_lua_without_executing_it() {
     let manifest_source = "name = \"good-pkg\"\nversion = \"1.0.0\"\nruntime = \"lua\"\n";
     let dir = temp.path().join("good");
     write_package(&dir, manifest_source, "main.lua", source);
-    let manifest = parse_manifest_toml(manifest_source).unwrap();
+    let manifest = parse_abi_manifest_toml(manifest_source).unwrap();
     validator.validate(&manifest, &dir).unwrap();
 }
 
@@ -54,6 +54,6 @@ fn lua_validator_skips_other_runtimes() {
         "name = \"python-pkg\"\nversion = \"1.0.0\"\nruntime = \"python\"\nentry = \"main.py\"\n";
     let dir = temp.path().join("python");
     write_package(&dir, manifest_source, "main.py", "def broken(:\n");
-    let manifest = parse_manifest_toml(manifest_source).unwrap();
+    let manifest = parse_abi_manifest_toml(manifest_source).unwrap();
     validator.validate(&manifest, &dir).unwrap();
 }

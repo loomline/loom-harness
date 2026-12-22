@@ -1,13 +1,13 @@
 //! Capability policy: scope trust and update consent.
 //!
 //! Host-supported capabilities are checked during package validation by
-//! `CapabilityGrant::from_manifest`; this module covers the additional
+//! `CapabilityGrant::from_abi_manifest`; this module covers the additional
 //! package-manager policy: project trust and consent for capabilities added by
 //! an update or by installing over an existing lock entry.
 
 use std::collections::BTreeSet;
 
-use loom_ext::CapabilityGrant;
+use loom_ext::abi::CapabilityGrant;
 
 use crate::error::{PackageError, PackageResult, permission_error};
 use crate::scope::PackageScope;

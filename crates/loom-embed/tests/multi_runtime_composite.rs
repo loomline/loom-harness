@@ -468,6 +468,7 @@ impl NativeExtension for NativeVoiceExt {
             depends_on: Vec::new(),
             config_schema: None,
             sha256: None,
+            ..AbiManifest::default()
         }
     }
 
@@ -542,6 +543,7 @@ fn loom_hello_spec() -> ExtensionLoadSpec {
             depends_on: Vec::new(),
             config_schema: None,
             sha256: None,
+            ..AbiManifest::default()
         },
         root_dir: Some(root),
         config: json!({}),
@@ -570,6 +572,7 @@ fn lua_spec(id: &str, dir: &Path, script: &str, requires: Vec<&str>) -> Extensio
             depends_on: Vec::new(),
             config_schema: None,
             sha256: None,
+            ..AbiManifest::default()
         },
         root_dir: Some(ext_dir),
         config: json!({}),
@@ -620,6 +623,7 @@ fn rpc_spec(script_path: &Path, bus_log: &Path) -> ExtensionLoadSpec {
             depends_on: Vec::new(),
             config_schema: None,
             sha256: None,
+            ..AbiManifest::default()
         },
         root_dir: None,
         config: json!({}),

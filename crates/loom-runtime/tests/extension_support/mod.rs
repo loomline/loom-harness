@@ -651,7 +651,11 @@ impl RecordingValidator {
 }
 
 impl PackageValidator for RecordingValidator {
-    fn validate(&self, manifest: &ExtensionManifest, _package_dir: &Path) -> PackageResult<()> {
+    fn validate(
+        &self,
+        manifest: &loom_ext::abi::AbiManifest,
+        _package_dir: &Path,
+    ) -> PackageResult<()> {
         lock(&self.calls).push(manifest.name.clone());
         Ok(())
     }

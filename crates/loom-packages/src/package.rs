@@ -11,18 +11,15 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use loom_ext::{
-    CapabilityGrant, EXTENSION_API_VERSION, ExtensionManifest, HOST_VERSION, HostCapabilities,
-    parse_manifest_toml, validate_config_schema,
+use loom_ext::abi::{
+    ABI_API_VERSION, AbiManifest, CapabilityGrant, HOST_VERSION, HostCapabilities,
+    parse_abi_manifest_toml, validate_config_schema,
 };
 use loom_subagent::SubagentDefinition;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::error::{PackageResult, config_error, invalid_request, io_error, not_found};
 use crate::fsutil::sha256_file_hex;
-
-/// Runtime identifier that keeps legacy implicit entry file requirements.
-const LEGACY_SCRIPT_RUNTIME: &str = "lua";
 
 /// Optional host-supplied validation run after structural package checks.
 ///
@@ -32,28 +29,20 @@ const LEGACY_SCRIPT_RUNTIME: &str = "lua";
 /// RPC in `loom-ext-rpc`) inject a validator to reject invalid packages;
 /// without one, only structural checks run.
 pub trait PackageValidator: Send + Sync {
-    fn validate(&self, manifest: &ExtensionManifest, package_dir: &Path) -> PackageResult<()>;
+    fn validate(&self, manifest: &AbiManifest, package_dir: &Path) -> PackageResult<()>;
 }
 
 impl<T: PackageValidator + ?Sized> PackageValidator for Arc<T> {
-    fn validate(&self, manifest: &ExtensionManifest, package_dir: &Path) -> PackageResult<()> {
+    fn validate(&self, manifest: &AbiManifest, package_dir: &Path) -> PackageResult<()> {
         (**self).validate(manifest, package_dir)
     }
-}
-
-/// Parsed manifest plus runtime-neutral metadata preserved from raw TOML.
-#[derive(Debug, Clone)]
-pub(crate) struct ParsedManifest {
-    pub(crate) manifest: ExtensionManifest,
-    pub(crate) runtime_config: Value,
-    pub(crate) has_explicit_entry: bool,
 }
 
 /// A package tree that passed manifest, entry, checksum, static resource, and
 /// capability validation.
 #[derive(Debug, Clone)]
 pub struct ValidatedPackage {
-    pub manifest: ExtensionManifest,
+    pub manifest: AbiManifest,
     pub grant: CapabilityGrant,
 }
 
@@ -91,102 +80,9 @@ pub(crate) fn read_regular_file_to_string(path: &Path, context: &str) -> Package
     Ok(content)
 }
 
-/// Parses a package manifest while supporting both `runtime = "<kind>"` plus
-/// `[runtime_config]` and `[runtime]` tables with `kind = "<kind>"`.
-pub(crate) fn parse_package_manifest(source: &str) -> PackageResult<ParsedManifest> {
-    let mut raw: toml::Value = toml::from_str(source).map_err(|error| {
-        config_error(format!(
-            "invalid extension manifest: failed to parse TOML: {error}"
-        ))
-    })?;
-    let Some(table) = raw.as_table_mut() else {
-        return Err(config_error(
-            "invalid extension manifest: expected a TOML table",
-        ));
-    };
-    let has_explicit_entry = table.contains_key("entry");
-    let mut runtime_config = Value::Object(Map::new());
-    let mut normalized_source: Option<String> = None;
-    let has_runtime_config = table.contains_key("runtime_config");
-    match table.get("runtime").cloned() {
-        Some(toml::Value::Table(mut runtime_table)) => {
-            if has_runtime_config {
-                return Err(config_error(
-                    "invalid extension manifest: cannot specify both `[runtime]` table and `runtime_config`",
-                ));
-            }
-            let kind = match runtime_table.remove("kind") {
-                Some(toml::Value::String(kind)) => Some(kind),
-                Some(_) => {
-                    return Err(config_error(
-                        "invalid extension manifest: field `runtime.kind` must be a string",
-                    ));
-                }
-                None => None,
-            };
-            runtime_config =
-                serde_json::to_value(toml::Value::Table(runtime_table)).map_err(|error| {
-                    config_error(format!(
-                        "invalid extension manifest: failed to convert `[runtime]` to JSON: {error}"
-                    ))
-                })?;
-            match kind {
-                Some(kind) => {
-                    table.insert("runtime".to_string(), toml::Value::String(kind));
-                }
-                None => {
-                    table.remove("runtime");
-                }
-            }
-            normalized_source = Some(toml::to_string(&raw).map_err(|error| {
-                config_error(format!(
-                    "invalid extension manifest: failed to normalize manifest: {error}"
-                ))
-            })?);
-        }
-        Some(toml::Value::String(_)) | None => {
-            if let Some(cfg) = table.get("runtime_config") {
-                if !cfg.is_table() {
-                    return Err(config_error(
-                        "invalid extension manifest: field `runtime_config` must be a table",
-                    ));
-                }
-                runtime_config = serde_json::to_value(cfg).map_err(|error| {
-                    config_error(format!(
-                        "invalid extension manifest: failed to convert `runtime_config` to JSON: {error}"
-                    ))
-                })?;
-            }
-        }
-        Some(_) => {
-            return Err(config_error(
-                "invalid extension manifest: field `runtime` must be a string or table",
-            ));
-        }
-    }
-    let parse_input = normalized_source.as_deref().unwrap_or(source);
-    let manifest = parse_manifest_toml(parse_input)?;
-    if let Some(runtime) = manifest.runtime.as_deref() {
-        validate_runtime_identifier(&manifest.name, runtime)?;
-    }
-    Ok(ParsedManifest {
-        manifest,
-        runtime_config,
-        has_explicit_entry,
-    })
-}
-
-fn validate_runtime_identifier(package: &str, runtime: &str) -> PackageResult<()> {
-    if runtime.is_empty()
-        || !runtime
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-    {
-        return Err(config_error(format!(
-            "package `{package}` uses invalid runtime identifier `{runtime}`"
-        )));
-    }
-    Ok(())
+/// Parses a package manifest using the pure ABI manifest parser.
+pub(crate) fn parse_package_manifest(source: &str) -> PackageResult<AbiManifest> {
+    Ok(parse_abi_manifest_toml(source)?)
 }
 
 pub(crate) fn validate_package(
@@ -221,52 +117,51 @@ pub(crate) fn validate_package(
     }
     walk_package(root, root)?;
     let source = read_regular_file_to_string(&manifest_path, "read manifest.toml")?;
-    let parsed = parse_package_manifest(&source)?;
-    let manifest = parsed.manifest;
-    manifest.check_api_version(EXTENSION_API_VERSION)?;
+    let manifest = parse_package_manifest(&source)?;
+    manifest.check_api_version(ABI_API_VERSION)?;
     manifest.check_host_compatibility(HOST_VERSION)?;
-    let is_non_lua_runtime = manifest
-        .runtime
+    let entry_path = manifest
+        .entry
         .as_deref()
-        .is_some_and(|runtime| runtime != LEGACY_SCRIPT_RUNTIME);
-    let requires_entry = !is_non_lua_runtime || parsed.has_explicit_entry;
-    let entry_path = root.join(&manifest.entry);
-    if requires_entry {
-        require_regular_file(
-            root,
-            &entry_path,
-            "entry file",
-            &manifest.name,
-            &manifest.entry,
-        )?;
+        .map(|entry| (entry, root.join(entry)));
+    if let Some((entry, ref path)) = entry_path {
+        require_regular_file(root, path, "entry file", &manifest.name, entry)?;
     }
     if let Some(validator) = validator {
         validator.validate(&manifest, root)?;
     }
     if let Some(expected) = &manifest.sha256 {
-        if !requires_entry {
+        let Some((entry, ref path)) = entry_path else {
             return Err(config_error(format!(
                 "package `{}` declares sha256 without an explicit entry file",
                 manifest.name
             )));
-        }
+        };
         let expected = expected.to_ascii_lowercase();
-        let actual = sha256_file_hex(&entry_path)?;
+        let actual = sha256_file_hex(path)?;
         if actual != expected {
             return Err(config_error(format!(
-                "package `{}` entry `{}` sha256 mismatch: manifest declares {expected}, computed {actual}",
-                manifest.name, manifest.entry
+                "package `{}` entry `{entry}` sha256 mismatch: manifest declares {expected}, computed {actual}",
+                manifest.name
             )));
         }
     }
     validate_config_schema_file(root, &manifest)?;
     validate_declared_resources(root, &manifest)?;
-    let grant = CapabilityGrant::from_manifest(&manifest, host)?;
+    let grant = CapabilityGrant::from_abi_manifest(&manifest, host)?;
     Ok(ValidatedPackage { manifest, grant })
 }
 
-fn validate_config_schema_file(root: &Path, manifest: &ExtensionManifest) -> PackageResult<()> {
-    let Some(relative) = &manifest.config_schema else {
+fn validate_config_schema_file(root: &Path, manifest: &AbiManifest) -> PackageResult<()> {
+    if let Some(inline) = &manifest.config_schema {
+        validate_config_schema(inline).map_err(|error| {
+            config_error(format!(
+                "package `{}` inline config schema is invalid: {}",
+                manifest.name, error.message
+            ))
+        })?;
+    }
+    let Some(relative) = &manifest.config_schema_path else {
         return Ok(());
     };
     let path = root.join(relative);
@@ -287,7 +182,7 @@ fn validate_config_schema_file(root: &Path, manifest: &ExtensionManifest) -> Pac
     })
 }
 
-fn validate_declared_resources(root: &Path, manifest: &ExtensionManifest) -> PackageResult<()> {
+fn validate_declared_resources(root: &Path, manifest: &AbiManifest) -> PackageResult<()> {
     for relative in &manifest.skills {
         let path = root.join(relative);
         let meta = symlink_metadata_checked(root, &path, "skill", &manifest.name, relative)?;

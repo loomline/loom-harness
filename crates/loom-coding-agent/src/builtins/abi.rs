@@ -120,6 +120,7 @@ impl NativeExtension for CodingBuiltinExtension {
             depends_on: Vec::new(),
             config_schema: None,
             sha256: None,
+            ..AbiManifest::default()
         }
     }
 

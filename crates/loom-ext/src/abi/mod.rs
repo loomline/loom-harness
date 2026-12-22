@@ -5,6 +5,7 @@
 //! host orchestrators:
 //!
 //! - [`origin`]: Validated extension identifiers and explicit origin variants.
+//! - [`capability`]: Capability tokens, host capability sets, and grants.
 //! - [`manifest`]: Language-agnostic TOML manifest parsing and validation.
 //! - [`scope`]: Execution scopes and fail-closed per-scope capability policies.
 //! - [`service`]: Structured host-service dispatch and standard service traits.
@@ -16,6 +17,7 @@
 //! layout/session/resource crates, or legacy `loom-ext` runtime modules.
 
 pub mod adapter;
+pub mod capability;
 pub mod contribution;
 pub mod manifest;
 pub mod origin;
@@ -30,13 +32,24 @@ pub use adapter::{
     AdapterGeneration, AdapterPreview, BusEnvelope, ExtensionLoadError, ExtensionLoadSpec,
     LifecycleEvent, RuntimeAdapter, SessionStartReason,
 };
+pub use capability::{
+    CACHE_READ, CACHE_WRITE, COMMAND_REGISTER, CapabilityGrant, CapabilitySet, EVENT_PUBLISH,
+    EVENT_SUBSCRIBE, HOOK_REGISTER, HostCapabilities, MIDDLEWARE_REGISTER, MODEL_CALL,
+    PROVIDER_REGISTER, RESOURCE_REGISTER, SESSION_CONTROL, SESSION_READ, SESSION_WRITE,
+    SKILL_REGISTER, STANDARD_CAPABILITIES, STATE_WRITE, SUBAGENT_REGISTER, TEMPLATE_REGISTER,
+    TOOL_EXECUTE, TOOL_REGISTER, TURN_REQUEST, UI_REQUEST, UI_RESOURCE,
+};
 pub use contribution::{
     AbiCommand, CommandContext, CommandOutcome, CommandOutputMode, ExtensionContribution,
     ExtensionContributionSet, NamedMiddleware, ProviderContribution, ResourceContribution,
     ResourceKind, RichCommandSpec, RpcMethodContribution, ToolContribution,
     validate_tool_read_only_consistency,
 };
-pub use manifest::{ABI_API_VERSION, AbiManifest, DependencySpec, parse_abi_manifest_toml};
+pub use manifest::{
+    ABI_API_VERSION, AbiManifest, ApiVersionRange, DependencySpec, HOST_VERSION, HostCompatibility,
+    PackageMetadata, parse_abi_manifest_toml, topological_abi_extension_order, validate_config,
+    validate_config_schema,
+};
 pub use origin::{ExtensionId, ExtensionOrigin};
 pub use policy::{
     BuiltinDisableSet, BuiltinKind, BuiltinPolicy, BuiltinPolicyEntry, parse_builtin_selector,

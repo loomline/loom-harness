@@ -267,5 +267,5 @@ fn bundled_goal_materializes_and_passes_inspect_package() {
 
     assert_eq!(inspection.name, "loom-goal");
     assert_eq!(inspection.version, "0.1.0");
-    assert_eq!(inspection.entry, "main.lua");
+    assert_eq!(inspection.entry.as_deref(), Some("main.lua"));
 }

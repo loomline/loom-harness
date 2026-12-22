@@ -10,8 +10,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use loom_core::LoomError;
-use loom_ext::abi::{AbiManifest, DependencySpec, ExtensionLoadSpec, ExtensionOrigin};
-use loom_ext::{EXTENSION_API_VERSION, ExtensionManifest};
+use loom_ext::abi::{AbiManifest, ExtensionLoadSpec, ExtensionOrigin};
 use loom_ext_host::ExtensionSource;
 use serde_json::{Map, Value};
 
@@ -19,7 +18,7 @@ use crate::error::{PackageError, PackageResult, config_error};
 use crate::link::verify_and_intersect_capabilities;
 use crate::lockfile::{LockedPackage, Lockfile};
 use crate::manager::PackageManager;
-use crate::package::{parse_package_manifest, read_regular_file_to_string, validate_package};
+use crate::package::{read_regular_file_to_string, validate_package};
 use crate::scope::PackageScope;
 
 /// Diagnostic recorded when an individual lockfile entry fails verification
@@ -37,7 +36,7 @@ pub struct DiscoveredPackage {
     pub scope: PackageScope,
     pub entry: LockedPackage,
     pub root_dir: PathBuf,
-    pub manifest: ExtensionManifest,
+    pub manifest: AbiManifest,
     pub spec: ExtensionLoadSpec,
     pub skills: Vec<PathBuf>,
     pub prompts: Vec<PathBuf>,
@@ -226,15 +225,20 @@ impl PackageExtensionSource {
             entry.capabilities.iter().cloned().collect()
         };
 
-        let raw_manifest =
-            read_regular_file_to_string(&root_dir.join("manifest.toml"), "read manifest.toml")?;
-        let parsed = parse_package_manifest(&raw_manifest)?;
-        let abi_manifest = to_abi_manifest(
-            &validated.manifest,
-            parsed.runtime_config,
-            parsed.has_explicit_entry,
-            &root_dir,
-        )?;
+        let mut abi_manifest = validated.manifest.clone();
+        if abi_manifest.config_schema.is_none()
+            && let Some(relative) = &abi_manifest.config_schema_path
+        {
+            let text = read_regular_file_to_string(&root_dir.join(relative), "read config schema")?;
+            let value: Value = serde_json::from_str(&text).map_err(|error| {
+                config_error(format!(
+                    "package `{}` config schema `{relative}` is not valid JSON: {error}",
+                    abi_manifest.name
+                ))
+            })?;
+            abi_manifest.config_schema = Some(value);
+        }
+        abi_manifest.validate().map_err(PackageError::from)?;
         let ext_config = self
             .config_provider
             .as_ref()
@@ -269,62 +273,6 @@ impl PackageExtensionSource {
             subagents,
         })
     }
-}
-
-fn to_abi_manifest(
-    manifest: &ExtensionManifest,
-    runtime_config: Value,
-    has_explicit_entry: bool,
-    root_dir: &Path,
-) -> PackageResult<AbiManifest> {
-    let api_version = manifest
-        .api_version
-        .as_deref()
-        .and_then(|value| value.parse::<u32>().ok())
-        .unwrap_or(EXTENSION_API_VERSION);
-    let is_non_lua_runtime = manifest
-        .runtime
-        .as_deref()
-        .is_some_and(|runtime| runtime != "lua");
-    let entry = if is_non_lua_runtime && !has_explicit_entry {
-        None
-    } else {
-        Some(manifest.entry.clone())
-    };
-    let config_schema = match &manifest.config_schema {
-        Some(relative) => {
-            let text = read_regular_file_to_string(&root_dir.join(relative), "read config schema")?;
-            let value: Value = serde_json::from_str(&text).map_err(|error| {
-                config_error(format!(
-                    "package `{}` config schema `{relative}` is not valid JSON: {error}",
-                    manifest.name
-                ))
-            })?;
-            Some(value)
-        }
-        None => None,
-    };
-    let abi = AbiManifest {
-        id: manifest.name.clone(),
-        name: manifest.name.clone(),
-        version: manifest.version.clone(),
-        api_version,
-        runtime: manifest.runtime.clone(),
-        runtime_config,
-        entry,
-        description: manifest.description.clone(),
-        requires: manifest.requires.clone(),
-        optional_requires: Vec::new(),
-        depends_on: manifest
-            .depends_on
-            .iter()
-            .map(|dep| DependencySpec::new(dep.clone()))
-            .collect(),
-        config_schema,
-        sha256: manifest.sha256.clone(),
-    };
-    abi.validate().map_err(PackageError::from)?;
-    Ok(abi)
 }
 
 #[async_trait]
