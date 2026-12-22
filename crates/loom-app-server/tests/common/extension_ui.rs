@@ -84,7 +84,15 @@ pub async fn maybe_run_command(
     hooks: &SharedHooks,
 ) -> Option<Result<String, LoomError>> {
     let command = hooks.extension_ui.commands.lock().unwrap().pop_front()?;
-    let broker = broker.expect("extension UI broker installed");
+    let Some(broker) = broker else {
+        return Some(Err(LoomError::new(
+            ErrorKind::InvalidRequest,
+            "extension UI broker is not installed",
+        )
+        .with_details(serde_json::json!({
+            "reason": loom_app_server::REASON_EXTENSION_UI_UNSUPPORTED,
+        }))));
+    };
     Some(run_command(broker, session_id, command, hooks).await)
 }
 

@@ -46,6 +46,7 @@ impl BusState {
 /// Runtime-owned [`BusSink`] used by extension hosts for inter-extension
 /// messaging.
 pub struct ExtensionBusSink {
+    handle: Option<tokio::runtime::Handle>,
     tx: Mutex<Option<mpsc::UnboundedSender<PublishItem>>>,
     state: Arc<BusState>,
 }
@@ -56,8 +57,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl ExtensionBusSink {
     /// Creates an idle bus sink without spawning any thread or async task.
+    ///
+    /// Captures the enclosing Tokio runtime handle (when present) so lazy
+    /// worker spawns triggered from ephemeral `block_on` bridges (such as
+    /// synchronous Lua callbacks) run on the long-lived host runtime rather
+    /// than dying when the ephemeral runtime drops.
     pub fn new() -> Self {
         Self {
+            handle: tokio::runtime::Handle::try_current().ok(),
             tx: Mutex::new(None),
             state: Arc::new(BusState {
                 host: Mutex::new(None),
@@ -98,7 +105,7 @@ impl ExtensionBusSink {
         }
         let (tx, rx) = mpsc::unbounded_channel();
         let state = self.state.clone();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        if let Some(handle) = self.handle.as_ref() {
             handle.spawn(run_worker(rx, state));
         } else {
             let _ = std::thread::Builder::new()
