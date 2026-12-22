@@ -36,6 +36,22 @@ impl Skill {
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or(&self.path)
     }
+
+    /// Expand this skill for model or user invocation, including its directory
+    /// and path-resolution guidance plus optional verbatim arguments.
+    pub fn expand(&self, args: &str) -> String {
+        let mut expanded = format!(
+            "Skill directory: {}\n{}\n\n{}",
+            self.directory().display(),
+            SKILL_PATH_GUIDANCE,
+            self.body
+        );
+        if !args.trim().is_empty() {
+            expanded.push_str("\n\nArguments:\n");
+            expanded.push_str(args);
+        }
+        expanded
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

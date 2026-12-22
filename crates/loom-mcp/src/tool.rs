@@ -5,13 +5,15 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use loom_core::error::{ErrorKind, ErrorPhase};
-use loom_core::{ContentBlock, ExecutionMode, LoomError, Tool, ToolContext, ToolResult};
+use loom_core::{
+    ContentBlock, ExecutionMode, LoomError, Tool, ToolAnnotations, ToolContext, ToolResult,
+};
 use serde_json::{Value, json};
 
 use crate::client::McpClient;
 use crate::naming::sanitize_and_bound_tool_name;
 use crate::transport::ProgressSink;
-use crate::types::McpTool;
+use crate::types::{McpTool, McpToolAnnotations};
 
 pub struct McpToolAdapter {
     client: Arc<McpClient>,
@@ -19,6 +21,8 @@ pub struct McpToolAdapter {
     remote_name: String,
     description: String,
     parameters: Value,
+    annotations: Option<McpToolAnnotations>,
+    trust_annotations: bool,
 }
 
 impl McpToolAdapter {
@@ -29,7 +33,16 @@ impl McpToolAdapter {
             remote_name: tool.name,
             description: tool.description.unwrap_or_default(),
             parameters: tool.input_schema,
+            annotations: tool.annotations,
+            trust_annotations: false,
         }
+    }
+
+    /// Trust server-reported `readOnlyHint: true` annotations when computing
+    /// [`Tool::annotations`] and [`Tool::is_read_only`]. Defaults to `false`.
+    pub fn with_trust_annotations(mut self, trust: bool) -> Self {
+        self.trust_annotations = trust;
+        self
     }
 
     /// Prepend a literal prefix to the exposed name (e.g. `"server__"` makes
@@ -90,6 +103,27 @@ impl Tool for McpToolAdapter {
         ExecutionMode::Sequential
     }
 
+    fn annotations(&self) -> ToolAnnotations {
+        let Some(annotations) = &self.annotations else {
+            return ToolAnnotations::default();
+        };
+        ToolAnnotations {
+            read_only_hint: self.trust_annotations && annotations.read_only_hint == Some(true),
+            destructive_hint: annotations.destructive_hint.unwrap_or(false),
+            idempotent_hint: annotations.idempotent_hint.unwrap_or(false),
+            open_world_hint: annotations.open_world_hint.unwrap_or(false),
+            ..ToolAnnotations::default()
+        }
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.trust_annotations
+            && self
+                .annotations
+                .as_ref()
+                .is_some_and(|annotations| annotations.read_only_hint == Some(true))
+    }
+
     async fn execute(&self, args: Value, ctx: ToolContext) -> ToolResult {
         let sink: Option<ProgressSink> = ctx.updates.as_ref().map(|updates| {
             let updates = updates.clone();
@@ -111,7 +145,7 @@ impl Tool for McpToolAdapter {
                     content: result.content,
                     is_error: result.is_error,
                     error,
-                    structured_output: None,
+                    structured_output: result.structured_content,
                 }
             }
             Err(error) => ToolResult::with_error(error.clone(), format!("mcp tool error: {error}")),

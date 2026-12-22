@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use loom_app_server::translate::Translator;
 use loom_core::{AgentEndReason, AgentEvent, CancellationToken, ContentBlock, LoomError, Role};
 use loom_protocol::SessionEventParams;
+use loom_protocol::results::CommandOutputAction;
 use uuid::Uuid;
 
 use crate::session::CodingSession;
@@ -73,7 +74,7 @@ fn write_error(error: impl std::fmt::Display) -> LoomError {
     )
 }
 
-fn parse_slash_command(prompt: &str) -> Option<(&str, &str)> {
+pub(crate) fn parse_slash_command(prompt: &str) -> Option<(&str, &str)> {
     let trimmed = prompt.trim();
     let without_slash = trimmed.strip_prefix('/')?;
     let (name, args) = match without_slash.split_once(char::is_whitespace) {
@@ -83,12 +84,23 @@ fn parse_slash_command(prompt: &str) -> Option<(&str, &str)> {
     Some((name, args))
 }
 
+pub(crate) fn is_submit_to_model_command(session: &CodingSession, name: &str) -> bool {
+    session
+        .command_infos()
+        .into_iter()
+        .find(|command| command.name == name)
+        .is_some_and(|command| command.output_action == CommandOutputAction::SubmitToModel)
+}
+
 /// Run one headless turn and write its result to `out`.
 ///
-/// A prompt beginning with `/` runs the session command path instead of a
-/// model turn: extension commands, prompt templates, and skills print their
-/// output and exit without a model request. In text mode output is written
-/// raw (plus a trailing newline); in json mode one line
+/// A prompt beginning with `/` runs the session command path first:
+/// `Display` commands (such as `/ext list`, `/mcp`, and display extension
+/// commands) print their output and exit without a model request.
+/// `SubmitToModel` commands (skills, prompt templates, `/init`, and
+/// `SubmitToModel` extension commands) expand and then run a model turn.
+/// In text mode display command output is written raw (plus a trailing
+/// newline); in json mode one line
 /// `{"type":"command_result","name":"...","output":"..."}` is emitted.
 ///
 /// Otherwise in text mode only the final assistant text (plus a newline) is
@@ -103,35 +115,43 @@ pub async fn run_headless(
     out: &mut impl Write,
 ) -> Result<HeadlessOutcome, LoomError> {
     let session_id = session.session_id().to_string();
-    if let Some((name, args)) = parse_slash_command(prompt) {
+    let turn_prompt = if let Some((name, args)) = parse_slash_command(prompt) {
+        session.reload_extensions();
+        let submit_to_model = is_submit_to_model_command(session, name);
         let output = session.run_command(name, args).await?;
-        match format {
-            OutputFormat::Text => {
-                out.write_all(output.as_bytes()).map_err(write_error)?;
-                if !output.ends_with('\n') {
-                    out.write_all(b"\n").map_err(write_error)?;
+        if submit_to_model {
+            output
+        } else {
+            match format {
+                OutputFormat::Text => {
+                    out.write_all(output.as_bytes()).map_err(write_error)?;
+                    if !output.ends_with('\n') {
+                        out.write_all(b"\n").map_err(write_error)?;
+                    }
+                    out.flush().map_err(write_error)?;
                 }
-                out.flush().map_err(write_error)?;
+                OutputFormat::Json => {
+                    let line = serde_json::json!({
+                        "type": "command_result",
+                        "name": name,
+                        "output": output,
+                    })
+                    .to_string();
+                    out.write_all(line.as_bytes())
+                        .and_then(|()| out.write_all(b"\n"))
+                        .and_then(|()| out.flush())
+                        .map_err(write_error)?;
+                }
             }
-            OutputFormat::Json => {
-                let line = serde_json::json!({
-                    "type": "command_result",
-                    "name": name,
-                    "output": output,
-                })
-                .to_string();
-                out.write_all(line.as_bytes())
-                    .and_then(|()| out.write_all(b"\n"))
-                    .and_then(|()| out.flush())
-                    .map_err(write_error)?;
-            }
+            return Ok(HeadlessOutcome {
+                end_reason: AgentEndReason::Completed,
+                final_text: output,
+                session_id,
+            });
         }
-        return Ok(HeadlessOutcome {
-            end_reason: AgentEndReason::Completed,
-            final_text: output,
-            session_id,
-        });
-    }
+    } else {
+        prompt.to_string()
+    };
     let index = Arc::new(AtomicUsize::new(0));
     let turn_id = Uuid::new_v4().simple().to_string();
     let mut translator = Translator::new(turn_id, index);
@@ -188,7 +208,7 @@ pub async fn run_headless(
                 }
             }
         };
-        session.run_turn(prompt, cancel, &mut on_event).await
+        session.run_turn(turn_prompt, cancel, &mut on_event).await
     };
     let end_reason = result?;
     if let Some(error) = write_failure {

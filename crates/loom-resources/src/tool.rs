@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use loom_core::{Tool, ToolAnnotations, ToolContext, ToolResult, parse_tool_args};
 
-use crate::resources::{ResourceSet, SKILL_PATH_GUIDANCE};
+use crate::resources::ResourceSet;
 
 #[derive(Debug, Clone)]
 pub struct SkillTool {
@@ -79,12 +79,7 @@ impl Tool for SkillTool {
             Err(err) => return err,
         };
         match self.set.skill(&args.name) {
-            Some(skill) => ToolResult::text(format!(
-                "Skill directory: {}\n{}\n\n{}",
-                skill.directory().display(),
-                SKILL_PATH_GUIDANCE,
-                skill.body
-            )),
+            Some(skill) => ToolResult::text(skill.expand("")),
             None => ToolResult::error(format!("unknown skill: {}", args.name)),
         }
     }

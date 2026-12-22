@@ -395,11 +395,11 @@ pub(crate) fn host_command_infos(
             description: command.description,
             kind: CommandKind::Extension,
             source: None,
-            argument_hint: None,
-            output_action: CommandOutputAction::Display,
+            argument_hint: command.argument_hint,
+            output_action: command.output_action,
             action: None,
-            hidden: false,
-            overrides_local: false,
+            hidden: command.hidden,
+            overrides_local: command.overrides_local,
         };
         if let Some(slot) = commands
             .iter_mut()

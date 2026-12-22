@@ -88,8 +88,8 @@ pub struct Config {
     pub permissions: PermissionsSettings,
     #[serde(default)]
     pub packages: PackagesSettings,
-    /// Disabled built-in resources, selectors such as `tool:bash`; both config
-    /// layers contribute restrictions and validation rejects unknown names.
+    /// Disabled built-in resources, selectors such as `tool:bash`; user rules
+    /// always apply, and project rules apply only when the project is trusted.
     #[serde(default)]
     pub builtins: BuiltinsSettings,
     #[serde(default)]
@@ -173,8 +173,9 @@ impl ResourcesSettings {
 }
 
 /// `[builtins]`: built-in resources disabled by selector (`<kind>:<name>`).
-/// Disabled ids from user and project layers accumulate so a project config
-/// cannot re-enable a built-in the user disabled.
+/// Disabled ids from user config always apply; project entries accumulate only
+/// when the project is trusted so a project config cannot re-enable a built-in
+/// the user disabled or alter an untrusted session.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BuiltinsSettings {
     #[serde(default)]
@@ -296,7 +297,11 @@ impl Config {
             // Package registry choice is user-controlled; project config must
             // not redirect package installs to a different source.
             packages: self.packages.clone(),
-            builtins: self.builtins.merged_with(&overlay.builtins),
+            builtins: if merge_provider_network {
+                self.builtins.merged_with(&overlay.builtins)
+            } else {
+                self.builtins.clone()
+            },
             retry: merged.retry,
             tools: merged.tools,
             media: merged.media,

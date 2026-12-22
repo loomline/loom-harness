@@ -183,6 +183,11 @@ impl McpClient {
         self.transport.close().await;
     }
 
+    /// True once the underlying transport has permanently closed.
+    pub fn is_closed(&self) -> bool {
+        self.transport.is_closed()
+    }
+
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
         self.transport.set_request_timeout(timeout);

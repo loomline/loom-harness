@@ -838,3 +838,94 @@ async fn repl_executes_turn_and_renders_text() {
     let output = out.contents();
     assert!(output.contains("hi there"), "{output}");
 }
+
+#[cfg(feature = "scripting")]
+#[tokio::test]
+async fn repl_preserves_extension_submit_to_model_and_expands_skills() {
+    let dir = tempfile::tempdir().unwrap();
+    let ext_dir = dir.path().join(".loom").join("extensions");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("cmds.lua"),
+        r#"
+loom.register_command{
+  name = "submit-cmd",
+  description = "Submit command",
+  argument_hint = "<arg>",
+  hidden = true,
+  overrides_local = true,
+  output_mode = "submit_to_model",
+  execute = function(args, ctx) return "submit: " .. args end,
+}
+loom.register_command{
+  name = "display-cmd",
+  description = "Display command",
+  execute = function(args, ctx) return "display: " .. args end,
+}
+"#,
+    )
+    .unwrap();
+    let skill_dir = dir.path().join(".loom").join("skills").join("review");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: review\ndescription: Review\n---\nCheck carefully.\n",
+    )
+    .unwrap();
+
+    let mut config = Config {
+        model: Some("test-model".to_string()),
+        provider: Some("openai".to_string()),
+        trust_project: true,
+        ..Config::default()
+    };
+    config.models.insert(
+        "test-model".to_string(),
+        loom_coding_agent::config::ModelOverride {
+            provider: Some("openai".to_string()),
+            ..Default::default()
+        },
+    );
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
+    let mut session = CodingSession::new_with_provider(dir.path(), config, provider).unwrap();
+
+    let submit_info = session
+        .command_infos()
+        .into_iter()
+        .find(|cmd| cmd.name == "submit-cmd")
+        .expect("submit-cmd registered");
+    assert_eq!(
+        submit_info.output_action,
+        loom_protocol::results::CommandOutputAction::SubmitToModel
+    );
+    assert_eq!(submit_info.argument_hint.as_deref(), Some("<arg>"));
+    assert!(submit_info.hidden);
+    assert!(submit_info.overrides_local);
+
+    assert_eq!(
+        handle_command(&mut session, "/submit-cmd hi")
+            .await
+            .unwrap(),
+        CommandAction::Input("submit: hi".to_string())
+    );
+    assert_eq!(
+        handle_command(&mut session, "/display-cmd hi")
+            .await
+            .unwrap(),
+        CommandAction::Output("display: hi".to_string())
+    );
+    match handle_command(&mut session, "/review src/main.rs")
+        .await
+        .unwrap()
+    {
+        CommandAction::Input(expanded) => {
+            assert!(
+                expanded.contains(&skill_dir.display().to_string()),
+                "{expanded}"
+            );
+            assert!(expanded.contains("Check carefully."), "{expanded}");
+            assert!(expanded.contains("src/main.rs"), "{expanded}");
+        }
+        other => panic!("expected CommandAction::Input, got {other:?}"),
+    }
+}

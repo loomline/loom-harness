@@ -130,6 +130,12 @@ pub trait Transport: Send + Sync {
     /// sessions). Transports without resources to release ignore this.
     async fn close(&self) {}
 
+    /// True once the underlying transport has permanently closed (for example a
+    /// stdio child exited or closed stdout).
+    fn is_closed(&self) -> bool {
+        false
+    }
+
     /// Take the stream of server-initiated JSON-RPC notifications when the
     /// transport can deliver them; returns `None` (or `None` again once taken)
     /// otherwise.

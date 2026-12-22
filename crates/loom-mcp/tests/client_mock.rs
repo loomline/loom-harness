@@ -224,6 +224,7 @@ async fn call_tool_maps_content_blocks() {
             serde_json::to_string_pretty(&json!({"answer": 42})).unwrap()
         )]
     );
+    assert_eq!(structured.structured_content, Some(json!({"answer": 42})));
 
     let structured = client
         .call_tool("structured-empty-content", json!({}))
@@ -235,12 +236,14 @@ async fn call_tool_maps_content_blocks() {
             serde_json::to_string_pretty(&json!([1, 2])).unwrap()
         )]
     );
+    assert_eq!(structured.structured_content, Some(json!([1, 2])));
 
     let structured_null = client
         .call_tool("structured-null", json!({}))
         .await
         .unwrap();
     assert!(structured_null.content.is_empty());
+    assert_eq!(structured_null.structured_content, None);
 
     let structured_with_content = client
         .call_tool("structured-with-content", json!({}))
@@ -249,6 +252,10 @@ async fn call_tool_maps_content_blocks() {
     assert_eq!(
         structured_with_content.content,
         vec![ContentBlock::text("text wins")]
+    );
+    assert_eq!(
+        structured_with_content.structured_content,
+        Some(json!({"ignored": true}))
     );
 
     let err = client.call_tool("bad", json!({})).await.unwrap_err();

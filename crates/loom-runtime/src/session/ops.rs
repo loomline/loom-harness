@@ -328,7 +328,7 @@ impl RuntimeSession {
             return Ok(self.handle_mcp_command(args).await?.output);
         }
         if let Some(skill) = self.resources.skill(name) {
-            return Ok(skill.body.clone());
+            return Ok(skill.expand(args));
         }
         if let Some(template) = self.resources.template(name) {
             return Ok(template.render_args(args));

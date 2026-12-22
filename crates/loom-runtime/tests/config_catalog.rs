@@ -136,14 +136,8 @@ fn config_layers_keep_security_boundaries_untrusted() {
     assert!(merged.models.is_empty());
     assert!(merged.extensions.is_empty());
     assert_eq!(merged.extension_runtime.max_pending_inputs, None);
-    assert_eq!(
-        merged.disabled_tools,
-        vec!["a".to_string(), "b".to_string()]
-    );
-    assert_eq!(
-        merged.disabled_middlewares,
-        vec!["m".to_string(), "m2".to_string()]
-    );
+    assert_eq!(merged.disabled_tools, vec!["a".to_string()]);
+    assert_eq!(merged.disabled_middlewares, vec!["m".to_string()]);
     assert_eq!(merged.retry.max_retries, Some(2));
     assert_eq!(merged.tools.default_timeout_ms, Some(1_000));
     assert_eq!(
@@ -326,6 +320,38 @@ fn config_serde_roundtrips_generic_fields() {
             .unwrap()
             .get("extensions")
             .is_none()
+    );
+}
+
+#[test]
+fn untrusted_project_cannot_disable_tools_or_middlewares() {
+    let user = RuntimeConfig {
+        trust_project: false,
+        disabled_tools: vec!["user-tool".to_string()],
+        disabled_middlewares: vec!["user-mw".to_string()],
+        ..RuntimeConfig::default()
+    };
+    let project = RuntimeConfig {
+        disabled_tools: vec!["project-tool".to_string()],
+        disabled_middlewares: vec!["project-mw".to_string()],
+        ..RuntimeConfig::default()
+    };
+    let merged = user.merged_with(&project);
+    assert_eq!(merged.disabled_tools, vec!["user-tool".to_string()]);
+    assert_eq!(merged.disabled_middlewares, vec!["user-mw".to_string()]);
+
+    let trusted_user = RuntimeConfig {
+        trust_project: true,
+        ..user
+    };
+    let merged_trusted = trusted_user.merged_with(&project);
+    assert_eq!(
+        merged_trusted.disabled_tools,
+        vec!["user-tool".to_string(), "project-tool".to_string()]
+    );
+    assert_eq!(
+        merged_trusted.disabled_middlewares,
+        vec!["user-mw".to_string(), "project-mw".to_string()]
     );
 }
 

@@ -683,13 +683,25 @@ mod tests {
     }
 
     #[test]
-    fn config_merge_keeps_disabled_builtins_from_both_layers() {
-        let base: Config = toml::from_str("[builtins]\ndisabled = [\"tool:bash\"]\n").unwrap();
+    fn config_merge_keeps_disabled_builtins_only_when_project_is_trusted() {
+        let trusted_base: Config =
+            toml::from_str("trust_project = true\n[builtins]\ndisabled = [\"tool:bash\"]\n")
+                .unwrap();
         let overlay: Config = toml::from_str("[builtins]\ndisabled = [\"tool:grep\"]\n").unwrap();
-        let merged = base.merged_with(&overlay);
+        let merged = trusted_base.merged_with(&overlay);
         let disabled = merged.disabled_builtins();
         assert!(disabled.is_tool("bash"));
         assert!(disabled.is_tool("grep"));
+        validate_builtin_policy(&merged).unwrap();
+
+        let untrusted_base: Config =
+            toml::from_str("[builtins]\ndisabled = [\"tool:bash\"]\n").unwrap();
+        let invalid_overlay: Config =
+            toml::from_str("[builtins]\ndisabled = [\"tool:grep\", \"ui:theme\"]\n").unwrap();
+        let merged = untrusted_base.merged_with(&invalid_overlay);
+        let disabled = merged.disabled_builtins();
+        assert!(disabled.is_tool("bash"));
+        assert!(!disabled.is_tool("grep"));
         validate_builtin_policy(&merged).unwrap();
     }
 }

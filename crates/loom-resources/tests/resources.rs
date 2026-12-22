@@ -667,3 +667,27 @@ fn custom_state_dir_name_is_used_for_project_resources() {
     assert!(set.template("project-prompt").is_some());
     assert!(set.theme("project").is_some());
 }
+
+#[test]
+fn skill_expand_includes_directory_guidance_and_verbatim_args() {
+    let skill = Skill {
+        name: "review".to_string(),
+        description: "Review".to_string(),
+        body: "Check scripts/lint.sh.".to_string(),
+        source: ResourceSource::User,
+        path: PathBuf::from("/tmp/skills/review/SKILL.md"),
+    };
+    let no_args = skill.expand("   ");
+    assert!(no_args.starts_with("Skill directory: /tmp/skills/review\n"));
+    assert!(no_args.contains("Resolve relative paths"));
+    assert!(no_args.ends_with("\n\nCheck scripts/lint.sh."));
+    assert!(!no_args.contains("Arguments:"));
+
+    let with_args = skill.expand("  src/main.rs  --strict ");
+    assert!(with_args.contains("Skill directory: /tmp/skills/review\n"));
+    assert!(with_args.contains("Check scripts/lint.sh."));
+    assert!(
+        with_args.ends_with("\n\nArguments:\n  src/main.rs  --strict "),
+        "{with_args:?}"
+    );
+}

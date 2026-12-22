@@ -581,3 +581,244 @@ async fn reload_rejects_malformed_config_and_keeps_previous_settings() {
         Some("python3")
     );
 }
+
+#[tokio::test]
+async fn dead_child_transitions_to_failed_clears_tools_and_lazy_reconnects() {
+    let dir = tempdir().unwrap();
+    let user_dir = dir.path().join("user");
+    std::fs::create_dir_all(&user_dir).unwrap();
+    let marker = user_dir.join("mode");
+    let count_file = user_dir.join("starts");
+    let script = user_dir.join("flaky_mcp.py");
+    std::fs::write(
+        &script,
+        r#"
+import json, os, sys
+marker = os.environ["FLAKY_MARKER"]
+count_file = os.environ["FLAKY_COUNT"]
+with open(count_file, "a") as f:
+    f.write("x")
+mode = open(marker).read().strip() if os.path.exists(marker) else "ok"
+if mode == "fail":
+    sys.exit(1)
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    mid = msg.get("id")
+    if mid is None:
+        continue
+    if method == "initialize":
+        result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "flaky", "version": "1"}}
+    elif method == "tools/list":
+        result = {"tools": [{"name": "ping", "inputSchema": {"type": "object"}}]}
+    elif method == "tools/call":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "dying"}], "isError": False}}) + "\n")
+        sys.stdout.flush()
+        sys.exit(0)
+    elif method == "resources/list":
+        result = {"resources": []}
+    else:
+        continue
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}) + "\n")
+    sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+    let user_config = user_dir.join("mcp.json");
+    write_json(
+        &user_config,
+        &json!({
+            "mcpServers": {
+                "flaky": {
+                    "command": "python3",
+                    "args": [script.to_string_lossy()],
+                    "env": {
+                        "FLAKY_MARKER": marker.to_string_lossy(),
+                        "FLAKY_COUNT": count_file.to_string_lossy(),
+                    }
+                }
+            }
+        }),
+    );
+    let mut manager = McpManager::new_with_timeout(
+        McpConfig::paths(Some(user_config), None, false),
+        Duration::from_secs(5),
+    )
+    .unwrap()
+    .with_reconnect_backoff(Duration::ZERO);
+    assert!(manager.ensure_ready().await);
+    assert!(
+        manager
+            .tools()
+            .iter()
+            .any(|tool| tool.name() == "mcp__flaky__ping")
+    );
+
+    // Trigger exit after responding.
+    let ping = manager
+        .tools()
+        .iter()
+        .find(|tool| tool.name() == "mcp__flaky__ping")
+        .unwrap()
+        .clone();
+    let _ = ping.execute(json!({}), ctx("mcp__flaky__ping")).await;
+    // Wait briefly for child EOF to propagate.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !manager.client("flaky").unwrap().is_closed() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(manager.client("flaky").unwrap().is_closed());
+
+    // First ensure_ready transitions Connected -> Failed and drops stale tools.
+    std::fs::write(&marker, "fail").unwrap();
+    assert!(manager.ensure_ready().await);
+    assert!(matches!(
+        manager.statuses()[0].state,
+        McpServerState::Failed { .. }
+    ));
+    assert!(manager.tools().is_empty());
+
+    // Three failed reconnect attempts exhaust auto-reconnect.
+    let starts_before_retries = std::fs::read_to_string(&count_file).unwrap().len();
+    for _ in 0..5 {
+        assert!(!manager.ensure_ready().await);
+    }
+    let starts_after_exhausted = std::fs::read_to_string(&count_file).unwrap().len();
+    assert_eq!(
+        starts_after_exhausted - starts_before_retries,
+        usize::try_from(loom_runtime::mcp::MAX_MCP_RECONNECT_ATTEMPTS).unwrap(),
+        "auto-reconnect must stop after MAX_MCP_RECONNECT_ATTEMPTS"
+    );
+
+    // Explicit reload resets reconnect budget and recovers once server is healthy.
+    std::fs::write(&marker, "ok").unwrap();
+    manager.reload().unwrap();
+    assert!(manager.ensure_ready().await);
+    assert!(matches!(
+        manager.statuses()[0].state,
+        McpServerState::Connected { tools: 1, .. }
+    ));
+    assert!(
+        manager
+            .tools()
+            .iter()
+            .any(|tool| tool.name() == "mcp__flaky__ping")
+    );
+
+    // Verify lazy reconnect succeeds without reload when server comes back within budget.
+    let ping = manager
+        .tools()
+        .iter()
+        .find(|tool| tool.name() == "mcp__flaky__ping")
+        .unwrap()
+        .clone();
+    let _ = ping.execute(json!({}), ctx("mcp__flaky__ping")).await;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !manager.client("flaky").unwrap().is_closed() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(manager.ensure_ready().await);
+    assert!(matches!(
+        manager.statuses()[0].state,
+        McpServerState::Failed { .. }
+    ));
+    assert!(manager.ensure_ready().await);
+    assert!(matches!(
+        manager.statuses()[0].state,
+        McpServerState::Connected { tools: 1, .. }
+    ));
+}
+
+#[tokio::test]
+async fn trust_annotations_flows_into_adapter_and_survives_refresh() {
+    let dir = tempdir().unwrap();
+    let user_dir = dir.path().join("user");
+    std::fs::create_dir_all(&user_dir).unwrap();
+    let script = user_dir.join("ann_mcp.py");
+    std::fs::write(
+        &script,
+        r#"
+import json, sys
+tools = [{
+    "name": "inspect",
+    "inputSchema": {"type": "object"},
+    "annotations": {"readOnlyHint": True, "idempotentHint": True}
+}]
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    mid = msg.get("id")
+    if mid is None:
+        continue
+    if method == "initialize":
+        result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "ann", "version": "1"}}
+    elif method == "tools/list":
+        result = {"tools": tools}
+    elif method == "tools/call":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/tools/list_changed", "params": {}}) + "\n")
+        sys.stdout.flush()
+        result = {"content": [{"type": "text", "text": "ok"}], "isError": False}
+    elif method == "resources/list":
+        result = {"resources": []}
+    else:
+        continue
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}) + "\n")
+    sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+    let user_config = user_dir.join("mcp.json");
+    write_json(
+        &user_config,
+        &json!({
+            "mcpServers": {
+                "untrusted": {"command": "python3", "args": [script.to_string_lossy()]},
+                "trusted": {"command": "python3", "args": [script.to_string_lossy()], "trust_annotations": true}
+            }
+        }),
+    );
+    let mut manager = McpManager::new_with_timeout(
+        McpConfig::paths(Some(user_config), None, false),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert!(manager.ensure_ready().await);
+
+    let untrusted = manager
+        .tools()
+        .iter()
+        .find(|tool| tool.name() == "mcp__untrusted__inspect")
+        .unwrap()
+        .clone();
+    assert!(!untrusted.is_read_only());
+    assert!(!untrusted.annotations().read_only_hint);
+    assert!(untrusted.annotations().idempotent_hint);
+
+    let trusted = manager
+        .tools()
+        .iter()
+        .find(|tool| tool.name() == "mcp__trusted__inspect")
+        .unwrap()
+        .clone();
+    assert!(trusted.is_read_only());
+    assert!(trusted.annotations().read_only_hint);
+
+    // Trigger list_changed refresh and ensure trust_annotations survives.
+    let _ = trusted
+        .execute(json!({}), ctx("mcp__trusted__inspect"))
+        .await;
+    let _ = manager.ensure_ready().await;
+    let trusted_after = manager
+        .tools()
+        .iter()
+        .find(|tool| tool.name() == "mcp__trusted__inspect")
+        .unwrap();
+    assert!(trusted_after.is_read_only());
+    assert!(trusted_after.annotations().read_only_hint);
+}

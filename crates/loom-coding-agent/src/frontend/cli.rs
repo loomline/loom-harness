@@ -233,50 +233,15 @@ async fn run_print(workspace: PathBuf, parsed: CliArgs, prompt: String) -> i32 {
     if let Some(mode) = &parsed.permission_mode {
         config.permission_mode = Some(mode.clone());
     }
-    let command_only = prompt.trim_start().starts_with('/');
+    let slash_command = headless::parse_slash_command(&prompt);
     let catalog = config::build_catalog(&config);
-    let session = if command_only {
-        // Slash commands never call the model; resolve a placeholder model
-        // without consulting model/provider environment overrides and use a
-        // provider that errors on any attempted model call.
-        if let Some(model) = &parsed.model {
-            config.model = Some(model.clone());
-        }
-        let resolved = match config::resolve_model_with_env(&config, &catalog, &|key| match key {
-            "LOOM_MODEL" | "LOOM_PROVIDER" | "LOOM_BASE_URL" => None,
-            _ => std::env::var(key).ok(),
-        }) {
-            Ok(resolved) => resolved,
-            Err(_) => match config::resolve_model_with_env(&Config::default(), &catalog, &|_| None)
-            {
-                Ok(resolved) => resolved,
-                Err(error) => return fail(error),
-            },
-        };
-        let provider: Arc<dyn ModelProvider> = Arc::new(CommandOnlyProvider);
-        match parsed.session.as_deref() {
-            Some(id) => CodingSession::resume_with_provider_and_resolved(
-                &workspace,
-                config,
-                id,
-                resolved,
-                provider,
-                parsed.model.is_none(),
-            ),
-            None => CodingSession::new_with_provider_and_resolved(
-                &workspace, config, resolved, provider,
-            ),
-        }
-    } else {
-        let resolved = match crate::session::resolve_requested_model_with_env(
+    let build_real_session = |mut config: Config| -> Result<CodingSession, LoomError> {
+        let resolved = crate::session::resolve_requested_model_with_env(
             &mut config,
             &catalog,
             parsed.model.as_deref(),
             &|key| std::env::var(key).ok(),
-        ) {
-            Ok(resolved) => resolved,
-            Err(error) => return fail(error),
-        };
+        )?;
         match parsed.session.as_deref() {
             Some(id) if parsed.model.is_some() => {
                 CodingSession::resume_with_config_and_resolved_explicit_model(
@@ -288,6 +253,62 @@ async fn run_print(workspace: PathBuf, parsed: CliArgs, prompt: String) -> i32 {
             }
             None => CodingSession::new_with_config_and_resolved(&workspace, config, resolved),
         }
+    };
+    let session = if let Some((name, _)) = slash_command {
+        // Probe with a credential-free provider first so Display and unknown
+        // slash commands stay offline and ignore invalid model/provider env
+        // overrides. If the command submits to the model (skills, templates,
+        // /init, or SubmitToModel extension commands), discard the probe and
+        // initialize the real provider.
+        let probe_config = config.clone();
+        let resolved =
+            match config::resolve_model_with_env(&probe_config, &catalog, &|key| match key {
+                "LOOM_MODEL" | "LOOM_PROVIDER" | "LOOM_BASE_URL" => None,
+                _ => std::env::var(key).ok(),
+            }) {
+                Ok(resolved) => resolved,
+                Err(_) => {
+                    match config::resolve_model_with_env(&Config::default(), &catalog, &|_| None) {
+                        Ok(resolved) => resolved,
+                        Err(error) => return fail(error),
+                    }
+                }
+            };
+        let provider: Arc<dyn ModelProvider> = Arc::new(CommandOnlyProvider);
+        let probe = match parsed.session.as_deref() {
+            Some(id) => CodingSession::resume_with_provider_and_resolved(
+                &workspace,
+                probe_config,
+                id,
+                resolved,
+                provider,
+                // Preserve the resumed session's model during probing so
+                // `--model` never swaps the probe onto a placeholder model.
+                true,
+            ),
+            None => CodingSession::new_with_provider_and_resolved(
+                &workspace,
+                probe_config,
+                resolved,
+                provider,
+            ),
+        };
+        match probe {
+            Ok(probe_session) => {
+                if headless::is_submit_to_model_command(&probe_session, name) {
+                    if parsed.session.is_none() {
+                        let _ = probe_session.store().delete(probe_session.session_id());
+                    }
+                    drop(probe_session);
+                    build_real_session(config)
+                } else {
+                    Ok(probe_session)
+                }
+            }
+            Err(error) => Err(error),
+        }
+    } else {
+        build_real_session(config)
     };
     let mut session = match session {
         Ok(session) => session,

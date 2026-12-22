@@ -444,3 +444,60 @@ filters = ["!skills/user-keep"]
     assert!(resources.skill("user-keep").is_some());
     assert!(resources.skill("user-hidden").is_none());
 }
+
+#[tokio::test]
+async fn untrusted_project_builtins_are_ignored_while_trusted_apply() {
+    let (_dir, workspace, config_dir) = workspace_and_config_dir();
+    write_skill(&config_dir, "user-keep", "user-keep", "User", "USER");
+
+    let dir = tempdir().unwrap();
+    let user_config = dir.path().join("user.toml");
+    let project_config = workspace.join(".loom").join("config.toml");
+    write_file(&user_config, "trust_project = false\n");
+    write_file(
+        &project_config,
+        r##"
+[builtins]
+disabled = ["skill:user-keep", "tool:bash", "ui:theme"]
+"##,
+    );
+    let untrusted = Config::load_paths(Some(&project_config), Some(&user_config)).unwrap();
+    assert!(untrusted.builtins.disabled.is_empty());
+    let session = session_with(
+        &workspace,
+        Config {
+            trust_project: false,
+            model: Some("claude-sonnet-4-5".to_string()),
+            provider: Some("anthropic".to_string()),
+            builtins: untrusted.builtins,
+            ..Config::default()
+        },
+        &config_dir,
+    );
+    assert!(session.resources().skill("user-keep").is_some());
+    assert!(session.tools().iter().any(|tool| tool.name() == "bash"));
+
+    let trusted_user = dir.path().join("trusted-user.toml");
+    write_file(&trusted_user, "trust_project = true\n");
+    write_file(
+        &project_config,
+        r##"
+[builtins]
+disabled = ["skill:user-keep", "tool:bash"]
+"##,
+    );
+    let trusted = Config::load_paths(Some(&project_config), Some(&trusted_user)).unwrap();
+    let session = session_with(
+        &workspace,
+        Config {
+            trust_project: true,
+            model: Some("claude-sonnet-4-5".to_string()),
+            provider: Some("anthropic".to_string()),
+            builtins: trusted.builtins,
+            ..Config::default()
+        },
+        &config_dir,
+    );
+    assert!(session.resources().skill("user-keep").is_none());
+    assert!(!session.tools().iter().any(|tool| tool.name() == "bash"));
+}

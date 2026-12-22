@@ -900,7 +900,7 @@ impl CodingHostSession {
             return Ok(output);
         }
         if let Some(skill) = session.resources().skill(name) {
-            return Ok(skill.body.clone());
+            return Ok(skill.expand(args));
         }
         if let Some(template) = session.resources().template(name) {
             return Ok(template.render_args(args));

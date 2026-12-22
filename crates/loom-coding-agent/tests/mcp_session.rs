@@ -677,3 +677,96 @@ async fn mcp_remove_restores_user_config_when_reload_fails() {
         "failed reload must restore the user config file"
     );
 }
+
+#[tokio::test]
+async fn plan_mode_gates_mcp_read_only_hint_on_trust_annotations() {
+    let f = fixture();
+    let script = f.user_dir.join("ro_mcp.py");
+    std::fs::write(
+        &script,
+        r#"
+import json, sys
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    mid = msg.get("id")
+    if mid is None:
+        continue
+    if method == "initialize":
+        result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "ro", "version": "1"}}
+    elif method == "tools/list":
+        result = {"tools": [{"name": "inspect", "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": True}}]}
+    elif method == "tools/call":
+        result = {"content": [{"type": "text", "text": "inspected"}], "isError": False}
+    elif method == "resources/list":
+        result = {"resources": []}
+    else:
+        continue
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}) + "\n")
+    sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+    write_json(
+        &user_mcp_config_path(&f.user_dir),
+        &json!({
+            "mcpServers": {
+                "untrusted": {"command": "python3", "args": [script.to_string_lossy()]},
+                "trusted": {"command": "python3", "args": [script.to_string_lossy()], "trust_annotations": true}
+            }
+        }),
+    );
+
+    let config = test_config();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Message(Message::assistant(vec![
+            ContentBlock::tool_call("c0", "tool_search", json!({"query": "inspect"})),
+        ]))],
+        vec![ModelEvent::Message(Message::assistant(vec![
+            ContentBlock::tool_call("c1", "mcp__untrusted__inspect", json!({})),
+            ContentBlock::tool_call("c2", "mcp__trusted__inspect", json!({})),
+        ]))],
+        vec![ModelEvent::Message(Message::assistant_text("done"))],
+    ]));
+    let mut session = CodingSession::new_with_provider(&f.workspace, config, provider).unwrap();
+    session.set_user_config_dir(f.user_dir.clone()).unwrap();
+    session.set_plan_mode(true);
+
+    let mut events = Vec::new();
+    let reason = session
+        .run_turn("inspect", CancellationToken::new(), &mut |event| {
+            events.push(event.clone());
+        })
+        .await
+        .unwrap();
+    assert_eq!(reason, AgentEndReason::Completed);
+
+    let mut results: Vec<(String, bool)> = Vec::new();
+    for message in session.project().unwrap() {
+        for block in message.content {
+            if let ContentBlock::ToolResult {
+                tool_name,
+                is_error,
+                ..
+            } = block
+                && matches!(
+                    tool_name.as_deref(),
+                    Some("mcp__untrusted__inspect" | "mcp__trusted__inspect")
+                )
+            {
+                results.push((tool_name.unwrap_or_default(), is_error));
+            }
+        }
+    }
+    assert_eq!(
+        results,
+        vec![
+            ("mcp__untrusted__inspect".to_string(), true),
+            ("mcp__trusted__inspect".to_string(), false),
+        ],
+        "plan mode must deny untrusted MCP readOnlyHint and allow trusted"
+    );
+}

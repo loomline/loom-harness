@@ -446,7 +446,7 @@ fn write_workspace_resource(ws: &std::path::Path, relative: &str, content: &str)
 }
 
 #[tokio::test]
-async fn slash_command_runs_template_and_skill_without_model_request() {
+async fn slash_command_submits_template_and_skill_to_model_with_context_and_args() {
     let (_dir, ws) = workspace();
     write_workspace_resource(
         &ws,
@@ -458,29 +458,77 @@ async fn slash_command_runs_template_and_skill_without_model_request() {
         "skills/guide/SKILL.md",
         "---\nname: guide\ndescription: Guide\n---\nGuide body.\n",
     );
-    let (mut session, provider) = session_with(&ws, trusted_config(), vec![]);
+    let (mut session, provider) = session_with(
+        &ws,
+        trusted_config(),
+        vec![assistant_text("reviewed"), assistant_text("guided")],
+    );
 
     let mut out = Vec::new();
     let outcome = run_headless(&mut session, "/review src", OutputFormat::Text, &mut out)
         .await
         .unwrap();
     assert_eq!(outcome.end_reason, AgentEndReason::Completed);
-    assert_eq!(outcome.final_text, "Review src now.");
-    assert_eq!(String::from_utf8(out).unwrap(), "Review src now.\n");
+    assert_eq!(outcome.final_text, "reviewed");
+    assert_eq!(String::from_utf8(out).unwrap(), "reviewed\n");
 
     let mut out = Vec::new();
-    let outcome = run_headless(&mut session, "/guide", OutputFormat::Json, &mut out)
-        .await
-        .unwrap();
+    let outcome = run_headless(
+        &mut session,
+        "/guide src/main.rs",
+        OutputFormat::Json,
+        &mut out,
+    )
+    .await
+    .unwrap();
     assert_eq!(outcome.end_reason, AgentEndReason::Completed);
-    assert_eq!(outcome.final_text, "Guide body.");
+    assert_eq!(outcome.final_text, "guided");
     let text = String::from_utf8(out).unwrap();
-    assert_eq!(text.lines().count(), 1, "{text}");
-    let value: Value = serde_json::from_str(text.trim_end()).unwrap();
+    let events: Vec<SessionEventParams> = text
+        .lines()
+        .map(|line| serde_json::from_str::<SessionEventParams>(line).unwrap())
+        .collect();
+    assert_eq!(events[0].event, SessionEvent::AgentStart);
     assert_eq!(
-        value,
-        json!({"type": "command_result", "name": "guide", "output": "Guide body."})
+        events.last().unwrap().event,
+        SessionEvent::AgentEnd {
+            reason: AgentEndReason::Completed
+        }
     );
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    let first_user = requests[0]
+        .messages
+        .iter()
+        .find(|m| m.role == Role::User)
+        .unwrap();
+    assert_eq!(
+        first_user.content,
+        vec![ContentBlock::text("Review src now.")]
+    );
+    let last_user = requests[1]
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::User)
+        .unwrap();
+    let skill_prompt = last_user
+        .content
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let expected_dir = ws.join(".loom").join("skills").join("guide");
+    assert!(
+        skill_prompt.contains(&expected_dir.display().to_string()),
+        "{skill_prompt}"
+    );
+    assert!(skill_prompt.contains("Guide body."), "{skill_prompt}");
+    assert!(skill_prompt.contains("src/main.rs"), "{skill_prompt}");
 
     let mut out = Vec::new();
     let error = run_headless(&mut session, "/missing", OutputFormat::Text, &mut out)
@@ -492,9 +540,10 @@ async fn slash_command_runs_template_and_skill_without_model_request() {
         "{error}"
     );
     assert!(out.is_empty());
-    assert!(
-        provider.requests().is_empty(),
-        "slash commands must never reach the model"
+    assert_eq!(
+        provider.requests().len(),
+        2,
+        "unknown slash command must never reach the model"
     );
 }
 
@@ -547,10 +596,20 @@ async fn slash_command_routes_ext_and_empty_names_without_model_request() {
     );
 }
 
+#[cfg(feature = "scripting")]
 #[tokio::test]
-async fn slash_command_text_mode_prints_newline_for_empty_output() {
+async fn slash_command_text_mode_prints_newline_for_empty_display_output() {
     let (_dir, ws) = workspace();
-    write_workspace_resource(&ws, "prompts/empty.md", "---\ndescription: Empty\n---\n");
+    write_workspace_resource(
+        &ws,
+        "extensions/empty.lua",
+        r#"
+loom.register_command{
+  name = "empty",
+  execute = function(args, ctx) return "" end,
+}
+"#,
+    );
     let (mut session, provider) = session_with(&ws, trusted_config(), vec![]);
     let mut out = Vec::new();
     let outcome = run_headless(&mut session, "/empty", OutputFormat::Text, &mut out)
@@ -564,7 +623,7 @@ async fn slash_command_text_mode_prints_newline_for_empty_output() {
 
 #[cfg(feature = "scripting")]
 #[tokio::test]
-async fn slash_command_runs_lua_extension_command_without_model_request() {
+async fn slash_command_runs_lua_extension_command_respecting_output_mode() {
     let (_dir, ws) = workspace();
     write_workspace_resource(
         &ws,
@@ -574,9 +633,15 @@ loom.register_command{
   name = "hello",
   execute = function(args, ctx) return "hi " .. args end,
 }
+loom.register_command{
+  name = "ask",
+  output_mode = "submit_to_model",
+  execute = function(args, ctx) return "prompt: " .. args end,
+}
 "#,
     );
-    let (mut session, provider) = session_with(&ws, trusted_config(), vec![]);
+    let (mut session, provider) =
+        session_with(&ws, trusted_config(), vec![assistant_text("answered")]);
 
     let mut out = Vec::new();
     let outcome = run_headless(&mut session, "/hello ada", OutputFormat::Text, &mut out)
@@ -596,4 +661,20 @@ loom.register_command{
         json!({"type": "command_result", "name": "hello", "output": "hi bob"})
     );
     assert!(provider.requests().is_empty());
+
+    let mut out = Vec::new();
+    let outcome = run_headless(&mut session, "/ask world", OutputFormat::Text, &mut out)
+        .await
+        .unwrap();
+    assert_eq!(outcome.end_reason, AgentEndReason::Completed);
+    assert_eq!(outcome.final_text, "answered");
+    assert_eq!(String::from_utf8(out).unwrap(), "answered\n");
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1);
+    let user = requests[0]
+        .messages
+        .iter()
+        .find(|m| m.role == Role::User)
+        .unwrap();
+    assert_eq!(user.content, vec![ContentBlock::text("prompt: world")]);
 }

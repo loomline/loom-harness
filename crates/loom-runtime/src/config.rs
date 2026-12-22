@@ -442,11 +442,16 @@ impl RuntimeConfig {
             max_turns: overlay.max_turns.or(self.max_turns),
             permission_mode: self.permission_mode.clone(),
             permissions: self.permissions.clone(),
-            disabled_tools: merge_names(&self.disabled_tools, &overlay.disabled_tools),
-            disabled_middlewares: merge_names(
-                &self.disabled_middlewares,
-                &overlay.disabled_middlewares,
-            ),
+            disabled_tools: if merge_project {
+                merge_names(&self.disabled_tools, &overlay.disabled_tools)
+            } else {
+                self.disabled_tools.clone()
+            },
+            disabled_middlewares: if merge_project {
+                merge_names(&self.disabled_middlewares, &overlay.disabled_middlewares)
+            } else {
+                self.disabled_middlewares.clone()
+            },
             retry: self.retry.merged_with(&overlay.retry),
             tools: self.tools.merged_with(&overlay.tools),
             media: self.media.merged_with(&overlay.media),

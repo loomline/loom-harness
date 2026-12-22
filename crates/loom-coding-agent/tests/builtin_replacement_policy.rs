@@ -248,7 +248,10 @@ fn config_load_paths_validates_and_unions_disabled_builtins() {
     let dir = tempdir().unwrap();
     let user_path = dir.path().join("user.toml");
     let project_path = dir.path().join("project.toml");
-    write_file(&user_path, "[builtins]\ndisabled = [\"tool:bash\"]\n");
+    write_file(
+        &user_path,
+        "trust_project = true\n[builtins]\ndisabled = [\"tool:bash\"]\n",
+    );
     write_file(
         &project_path,
         "[builtins]\ndisabled = [\"tool:grep\", \"tool:bash\"]\n",
@@ -280,6 +283,18 @@ fn config_load_paths_validates_and_unions_disabled_builtins() {
             "{invalid}: {message}"
         );
     }
+
+    // Untrusted project [builtins] entries (even invalid selectors) are ignored.
+    write_file(&user_path, "[builtins]\ndisabled = [\"tool:bash\"]\n");
+    write_file(
+        &project_path,
+        "[builtins]\ndisabled = [\"tool:grep\", \"ui:theme\"]\n",
+    );
+    let untrusted = Config::load_paths(Some(&project_path), Some(&user_path)).unwrap();
+    let disabled = untrusted.disabled_builtins();
+    assert!(disabled.is_tool("bash"));
+    assert!(!disabled.is_tool("grep"));
+    assert_eq!(disabled.selectors().count(), 1);
 }
 
 #[test]

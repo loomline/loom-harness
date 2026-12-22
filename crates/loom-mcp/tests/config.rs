@@ -292,6 +292,7 @@ fn validation_helpers_accept_constructors_and_reject_bad_entries() {
         url: None,
         headers: BTreeMap::new(),
         disabled: false,
+        trust_annotations: false,
     };
     validate_server_config(&path, "ok", &config).unwrap();
     validate_server_config(&path, "also-ok", &McpServerConfig::url("https://x.invalid")).unwrap();
@@ -315,4 +316,28 @@ fn validation_helpers_accept_constructors_and_reject_bad_entries() {
     let error = validate_server_names(&settings).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Config);
     assert!(error.message.contains("collide"));
+}
+
+#[test]
+fn server_names_with_double_underscore_are_rejected() {
+    for bad in ["a__b", "a--b", "a..b"] {
+        let settings = loom_mcp::McpSettings {
+            servers: BTreeMap::from([(
+                bad.to_string(),
+                McpServerConfig::command("one", Vec::<String>::new()),
+            )]),
+        };
+        let error = validate_server_names(&settings).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Config, "{bad}: {error}");
+        assert!(error.message.contains("__"), "{bad}: {error}");
+    }
+}
+
+#[test]
+fn trust_annotations_defaults_false_and_parses_true() {
+    let default: McpServerConfig = serde_json::from_value(json!({"command": "cmd"})).unwrap();
+    assert!(!default.trust_annotations);
+    let trusted: McpServerConfig =
+        serde_json::from_value(json!({"command": "cmd", "trust_annotations": true})).unwrap();
+    assert!(trusted.trust_annotations);
 }

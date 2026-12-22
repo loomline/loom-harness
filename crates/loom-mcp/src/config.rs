@@ -35,6 +35,11 @@ pub struct McpServerConfig {
     pub headers: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub disabled: bool,
+    /// Whether this server's `readOnlyHint: true` tool annotations may be
+    /// trusted for policy decisions such as plan mode and default approval.
+    /// Defaults to `false` so servers cannot self-authorize read-only access.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub trust_annotations: bool,
 }
 
 impl McpServerConfig {
@@ -111,10 +116,17 @@ fn validate_server_url(path: &Path, name: &str, url: &str) -> Result<(), LoomErr
     )))
 }
 
-/// Validate that sanitized server namespaces do not collide.
+/// Validate that sanitized server names do not contain the namespace separator
+/// `__` and that sanitized server namespaces do not collide.
 pub fn validate_server_names(settings: &McpSettings) -> Result<(), LoomError> {
     let mut seen: BTreeMap<String, &str> = BTreeMap::new();
     for name in settings.servers.keys() {
+        let sanitized = crate::sanitize_tool_name(name);
+        if sanitized.contains("__") {
+            return Err(config_error(format!(
+                "MCP server name `{name}` contains `__` after sanitization (`{sanitized}`), which is reserved as the tool namespace separator"
+            )));
+        }
         let namespace = crate::mcp_namespace(name);
         if let Some(existing) = seen.insert(namespace.clone(), name.as_str())
             && existing != name.as_str()

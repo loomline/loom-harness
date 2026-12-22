@@ -891,3 +891,38 @@ for raw in sys.stdin:
     drop(client);
     drop(dir);
 }
+
+#[tokio::test]
+async fn child_exit_closes_notification_stream_and_marks_transport_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("exit_after_init.py");
+    std::fs::write(
+        &script,
+        r#"
+import json, sys
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("method") == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": "2025-06-18", "serverInfo": {"name": "ephemeral", "version": "1"}}}), flush=True)
+    elif msg.get("method") == "notifications/initialized":
+        sys.exit(0)
+"#,
+    )
+    .unwrap();
+    let client = McpClient::connect_stdio(StdioConfig::new(
+        "python3",
+        vec![script.to_string_lossy().into_owned()],
+    ))
+    .await
+    .unwrap();
+    let mut notifications = client.take_notifications().expect("notification stream");
+    let next = tokio::time::timeout(Duration::from_secs(2), notifications.recv())
+        .await
+        .expect("notification stream must close promptly when child exits");
+    assert!(next.is_none(), "expected EOF, got {next:?}");
+    assert!(client.is_closed());
+    drop(client);
+}

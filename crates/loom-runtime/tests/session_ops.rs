@@ -261,3 +261,32 @@ async fn explicit_compaction_handler_is_used_by_middleware_configuration() {
     assert_eq!(reason, AgentEndReason::Completed);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn run_command_expands_skill_with_directory_and_args() {
+    let env = TestEnv::new();
+    let skill_dir = env.config_dir.join("skills").join("review");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: review\ndescription: Review\n---\nCheck scripts/check.sh.\n",
+    )
+    .unwrap();
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
+    let mut session = env.start(
+        bypass_config("gpt-4o-mini"),
+        "gpt-4o-mini",
+        Some(provider),
+        RuntimeHooks::new(),
+    );
+    let expanded = session.run_command("review", "src/main.rs").await.unwrap();
+    assert!(
+        expanded.contains(&format!("Skill directory: {}", skill_dir.display())),
+        "{expanded}"
+    );
+    assert!(expanded.contains("Check scripts/check.sh."), "{expanded}");
+    assert!(
+        expanded.ends_with("\n\nArguments:\nsrc/main.rs"),
+        "{expanded}"
+    );
+}

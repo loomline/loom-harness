@@ -228,9 +228,21 @@ pub async fn handle_command(
         "ext" => CommandAction::Output(session.run_command("ext", arg).await?),
         other => {
             if let Some(output) = session.run_extension_command(other, arg).await? {
-                CommandAction::Output(output)
+                let submit_to_model = session
+                    .command_infos()
+                    .into_iter()
+                    .find(|command| command.name == other)
+                    .is_some_and(|command| {
+                        command.output_action
+                            == loom_protocol::results::CommandOutputAction::SubmitToModel
+                    });
+                if submit_to_model {
+                    CommandAction::Input(output)
+                } else {
+                    CommandAction::Output(output)
+                }
             } else if let Some(skill) = session.resources().skill(other) {
-                CommandAction::Input(skill.body.clone())
+                CommandAction::Input(skill.expand(arg))
             } else if let Some(template) = session.resources().template(other) {
                 CommandAction::Input(template.render_args(arg))
             } else {

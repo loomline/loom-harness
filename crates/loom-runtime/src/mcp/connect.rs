@@ -174,6 +174,7 @@ pub(super) struct ServerSetup {
 pub(super) async fn discover_server(
     name: &str,
     client: &Arc<McpClient>,
+    trust_annotations: bool,
 ) -> Result<DiscoveredServer, LoomError> {
     let discovered = client.list_tools().await?;
     let tool_count = discovered.len();
@@ -198,10 +199,11 @@ pub(super) async fn discover_server(
         });
         taken.insert(exposed.clone());
         member_names.push(exposed.clone());
-        tools.push(
-            Arc::new(McpToolAdapter::new(client.clone(), tool).with_exposed_name(exposed))
-                as Arc<dyn Tool>,
-        );
+        tools.push(Arc::new(
+            McpToolAdapter::new(client.clone(), tool)
+                .with_exposed_name(exposed)
+                .with_trust_annotations(trust_annotations),
+        ) as Arc<dyn Tool>);
     }
     // A server without resource support rejects `resources/list`; that is not a
     // connection failure and simply omits the resource tool.
@@ -245,7 +247,7 @@ async fn connect_server_inner(
     oauth_store: Option<Arc<dyn OAuthTokenStore>>,
 ) -> Result<ServerSetup, LoomError> {
     let client = Arc::new(connect_client(name, config, oauth_store).await?);
-    let discovered = discover_server(name, &client).await?;
+    let discovered = discover_server(name, &client, config.trust_annotations).await?;
     Ok(ServerSetup { client, discovered })
 }
 

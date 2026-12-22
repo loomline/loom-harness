@@ -288,7 +288,6 @@ struct StdioInner {
     reader: StdMutex<Option<JoinHandle<()>>>,
     exited: watch::Receiver<bool>,
     close_started: AtomicBool,
-    _notifications: UnboundedSender<ServerNotification>,
     notification_rx: StdMutex<Option<UnboundedReceiver<ServerNotification>>>,
     #[cfg(not(unix))]
     kill_tx: UnboundedSender<ChildSignal>,
@@ -413,12 +412,13 @@ impl StdioTransport {
         let (exited_tx, exited_rx) = watch::channel(false);
         tokio::spawn(wait_for_child(child, pid, kill_rx, exited_tx));
         let reader_state = state.clone();
-        let reader_notifications = notifications.clone();
         let reader_stdin = stdin.clone();
+        // `read_stdout` owns the sole notification sender so EOF or read error
+        // closes `notification_rx` immediately.
         let reader = tokio::spawn(read_stdout(
             stdout,
             reader_state,
-            reader_notifications,
+            notifications,
             reader_stdin,
         ));
         #[cfg(unix)]
@@ -431,7 +431,6 @@ impl StdioTransport {
                 reader: StdMutex::new(Some(reader)),
                 exited: exited_rx,
                 close_started: AtomicBool::new(false),
-                _notifications: notifications,
                 notification_rx: StdMutex::new(Some(notification_rx)),
                 #[cfg(not(unix))]
                 kill_tx,
@@ -556,6 +555,12 @@ impl Transport for StdioTransport {
 
     async fn close(&self) {
         self.inner.close().await;
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed_error().is_some()
+            || self.inner.close_started.load(Ordering::SeqCst)
+            || *self.inner.exited.borrow()
     }
 
     fn take_notifications(&self) -> Option<UnboundedReceiver<ServerNotification>> {

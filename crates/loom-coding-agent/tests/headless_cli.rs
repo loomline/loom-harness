@@ -291,7 +291,7 @@ impl CliEnv {
 }
 
 #[test]
-fn binary_headless_slash_commands_run_without_provider_credentials() {
+fn binary_headless_display_commands_run_offline_and_submit_commands_require_provider() {
     let env = CliEnv::new();
     env.write_resource(
         "prompts/review.md",
@@ -302,21 +302,24 @@ fn binary_headless_slash_commands_run_without_provider_credentials() {
         "---\nname: guide\ndescription: Guide\n---\nGuide body.\n",
     );
 
-    let text = env.run(&[
+    let ext = env.run(&[
         "-p",
-        "/review src",
+        "/ext list --project",
         "--workspace",
         env.workspace.to_str().unwrap(),
     ]);
     assert!(
-        text.status.success(),
+        ext.status.success(),
         "stdout={}\nstderr={}",
-        String::from_utf8_lossy(&text.stdout),
-        String::from_utf8_lossy(&text.stderr)
+        String::from_utf8_lossy(&ext.stdout),
+        String::from_utf8_lossy(&ext.stderr)
     );
-    assert_eq!(String::from_utf8(text.stdout).unwrap(), "Review src now.\n");
+    assert_eq!(
+        String::from_utf8(ext.stdout).unwrap(),
+        "no packages installed\n"
+    );
 
-    let json = env.run(&["--print", "/guide", "--output-format", "json"]);
+    let json = env.run(&["--print", "/ext list --project", "--output-format", "json"]);
     assert!(
         json.status.success(),
         "stdout={}\nstderr={}",
@@ -330,10 +333,24 @@ fn binary_headless_slash_commands_run_without_provider_credentials() {
         value,
         serde_json::json!({
             "type": "command_result",
-            "name": "guide",
-            "output": "Guide body."
+            "name": "ext",
+            "output": "no packages installed"
         })
     );
+
+    // SubmitToModel commands (templates and skills) must initialize the real
+    // provider rather than returning raw expanded text without credentials.
+    for prompt in ["/review src", "/guide"] {
+        let output = env.run(&["-p", prompt]);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{prompt}: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stdout.is_empty(), "{prompt}");
+    }
 
     let unknown = env.run(&["-p", "/missing"]);
     assert_eq!(unknown.status.code(), Some(1));
@@ -381,14 +398,14 @@ loom.register_command{
 }
 
 #[test]
-fn binary_headless_slash_commands_ignore_invalid_model_env_and_flag() {
+fn binary_headless_display_commands_ignore_invalid_model_env_and_flag() {
     let env = CliEnv::new();
     env.write_resource(
         "prompts/review.md",
         "---\ndescription: Review\n---\nReview $1 now.\n",
     );
     let output = Command::new(env!("CARGO_BIN_EXE_loom"))
-        .args(["-p", "/review src"])
+        .args(["-p", "/ext list --project"])
         .current_dir(&env.workspace)
         .env("HOME", &env.home)
         .env("LOOM_CONFIG_DIR", &env.config_dir)
@@ -406,14 +423,86 @@ fn binary_headless_slash_commands_ignore_invalid_model_env_and_flag() {
     );
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
-        "Review src now.\n"
+        "no packages installed\n"
     );
 
-    let output = env.run(&["-p", "/review src", "--model", "no-such-model"]);
+    let output = env.run(&["-p", "/ext list --project", "--model", "no-such-model"]);
     assert!(
         output.status.success(),
         "stdout={}\nstderr={}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+
+    // SubmitToModel template must validate the requested model instead of
+    // running offline with CommandOnlyProvider.
+    let output = env.run(&["-p", "/review src", "--model", "no-such-model"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn binary_headless_probe_preserves_resumed_session_model_entries() {
+    use loom_session::{EntryKind, FileSessionStore, SessionStore};
+
+    let env = CliEnv::new();
+    env.write_resource(
+        "prompts/review.md",
+        "---\ndescription: Review\n---\nReview $1 now.\n",
+    );
+    let sessions_dir = env.workspace.join(".loom").join("sessions");
+    let store = FileSessionStore::new(&sessions_dir);
+    let created = store.create().unwrap();
+    let session_id = created.id.clone();
+    store
+        .append(
+            &session_id,
+            EntryKind::ModelChange {
+                model: "claude-opus-4-6".to_string(),
+                provider: Some("anthropic".to_string()),
+            },
+        )
+        .unwrap();
+
+    let model_changes = || -> Vec<(String, Option<String>)> {
+        store
+            .load(&session_id)
+            .unwrap()
+            .entries
+            .into_iter()
+            .filter_map(|entry| match entry.kind {
+                EntryKind::ModelChange { model, provider } => Some((model, provider)),
+                _ => None,
+            })
+            .collect()
+    };
+    let expected = vec![("claude-opus-4-6".to_string(), Some("anthropic".to_string()))];
+
+    let display = env.run(&[
+        "-p",
+        "/ext list --project",
+        "--session",
+        &session_id,
+        "--model",
+        "no-such-model",
+    ]);
+    assert!(
+        display.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&display.stdout),
+        String::from_utf8_lossy(&display.stderr)
+    );
+    assert_eq!(model_changes(), expected);
+
+    let submit = env.run(&[
+        "-p",
+        "/review src",
+        "--session",
+        &session_id,
+        "--model",
+        "no-such-model",
+    ]);
+    assert_eq!(submit.status.code(), Some(1));
+    assert!(submit.stdout.is_empty());
+    assert_eq!(model_changes(), expected);
 }

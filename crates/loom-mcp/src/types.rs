@@ -18,6 +18,20 @@ fn protocol_error(message: impl Into<String>) -> LoomError {
     LoomError::new(ErrorKind::Internal, message).with_phase(ErrorPhase::Protocol)
 }
 
+/// Advisory tool annotations reported by an MCP server in `tools/list`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolAnnotations {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only_hint: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destructive_hint: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotent_hint: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_world_hint: Option<bool>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct McpTool {
     pub name: String,
@@ -27,6 +41,8 @@ pub struct McpTool {
     /// object schema is the tolerant default.
     #[serde(default = "default_input_schema", rename = "inputSchema")]
     pub input_schema: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<McpToolAnnotations>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -73,6 +89,8 @@ pub struct McpCallResult {
     pub content: Vec<ContentBlock>,
     #[serde(default)]
     pub is_error: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_content: Option<Value>,
 }
 
 /// Map an MCP `tools/call` result onto loom content blocks.
@@ -111,15 +129,22 @@ pub(crate) fn parse_call_result(result: Value) -> Result<McpCallResult, LoomErro
         }
     };
 
+    let structured_content = obj
+        .get("structuredContent")
+        .filter(|value| !value.is_null())
+        .cloned();
+
     if content.is_empty()
-        && let Some(structured) = obj
-            .get("structuredContent")
-            .filter(|value| !value.is_null())
+        && let Some(structured) = &structured_content
     {
         content.push(ContentBlock::text(pretty(structured)));
     }
 
-    Ok(McpCallResult { content, is_error })
+    Ok(McpCallResult {
+        content,
+        is_error,
+        structured_content,
+    })
 }
 
 fn media_block(kind: MediaKind, item: &Value, label: &str) -> Result<ContentBlock, LoomError> {

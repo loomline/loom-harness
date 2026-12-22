@@ -29,7 +29,9 @@ pub use config::{
     load_mcp_file, remove_user_server, set_user_server_disabled, validate_server_config,
     validate_server_names,
 };
-pub use manager::{MCP_CONNECT_TIMEOUT, McpManager};
+pub use manager::{
+    DEFAULT_MCP_RECONNECT_BACKOFF, MAX_MCP_RECONNECT_ATTEMPTS, MCP_CONNECT_TIMEOUT, McpManager,
+};
 
 /// Description advertised by hosts that expose the built-in `/mcp` command.
 pub const MCP_COMMAND_DESCRIPTION: &str =

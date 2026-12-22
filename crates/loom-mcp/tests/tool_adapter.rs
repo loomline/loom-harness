@@ -13,7 +13,8 @@ use loom_core::{
     ToolUpdateSender,
 };
 use loom_mcp::{
-    McpClient, McpTool, McpToolAdapter, ProgressSink, Transport, adapt_tools, select_tools,
+    McpClient, McpTool, McpToolAdapter, McpToolAnnotations, ProgressSink, Transport, adapt_tools,
+    select_tools,
 };
 use loom_testing::ScriptedProvider;
 use serde_json::{Value, json};
@@ -23,6 +24,7 @@ fn tool(name: &str, description: Option<&str>, schema: Value) -> McpTool {
         name: name.to_string(),
         description: description.map(str::to_string),
         input_schema: schema,
+        annotations: None,
     }
 }
 
@@ -376,4 +378,76 @@ fn mcp_tool_names_are_sanitized_bounded_and_collision_free() {
     assert!(colliding.len() <= 64, "{colliding}");
     let plain = loom_mcp::create_mcp_tool_name("fake", "a_b", |_| false);
     assert_eq!(plain, "mcp__fake__a_b");
+}
+
+#[tokio::test]
+async fn annotations_respect_trust_annotations_flag() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let client = mock_client(calls).await;
+    let annotated = McpTool {
+        name: "search".to_string(),
+        description: Some("Search".to_string()),
+        input_schema: json!({}),
+        annotations: Some(McpToolAnnotations {
+            read_only_hint: Some(true),
+            destructive_hint: Some(false),
+            idempotent_hint: Some(true),
+            open_world_hint: Some(true),
+        }),
+    };
+
+    let untrusted = McpToolAdapter::new(client.clone(), annotated.clone());
+    assert!(!untrusted.is_read_only());
+    let ann = untrusted.annotations();
+    assert!(!ann.read_only_hint);
+    assert!(!ann.destructive_hint);
+    assert!(ann.idempotent_hint);
+    assert!(ann.open_world_hint);
+
+    let trusted = McpToolAdapter::new(client, annotated).with_trust_annotations(true);
+    assert!(trusted.is_read_only());
+    let ann = trusted.annotations();
+    assert!(ann.read_only_hint);
+    assert!(!ann.destructive_hint);
+    assert!(ann.idempotent_hint);
+    assert!(ann.open_world_hint);
+}
+
+#[tokio::test]
+async fn execute_forwards_structured_content_alongside_text_and_fallback() {
+    let transport = Arc::new(MockTransport::new(|method, params| match method {
+        "initialize" => Ok(initialize_result("mock", "0.1.0")),
+        "tools/call" => match params["name"].as_str() {
+            Some("both") => Ok(json!({
+                "content": [{"type": "text", "text": "summary"}],
+                "structuredContent": {"count": 3},
+                "isError": false
+            })),
+            Some("only-structured") => Ok(json!({
+                "content": [],
+                "structuredContent": {"ok": true},
+                "isError": false
+            })),
+            other => panic!("unexpected tool {other:?}"),
+        },
+        other => panic!("unexpected method {other}"),
+    }));
+    let client = Arc::new(McpClient::from_transport(transport).await.unwrap());
+
+    let both = McpToolAdapter::new(client.clone(), tool("both", None, json!({})))
+        .execute(json!({}), ctx())
+        .await;
+    assert_eq!(both.content, vec![ContentBlock::text("summary")]);
+    assert_eq!(both.structured_output, Some(json!({"count": 3})));
+
+    let fallback = McpToolAdapter::new(client, tool("only-structured", None, json!({})))
+        .execute(json!({}), ctx())
+        .await;
+    assert_eq!(
+        fallback.content,
+        vec![ContentBlock::text(
+            serde_json::to_string_pretty(&json!({"ok": true})).unwrap()
+        )]
+    );
+    assert_eq!(fallback.structured_output, Some(json!({"ok": true})));
 }

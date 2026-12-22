@@ -36,4 +36,7 @@ pub use oauth_store::{JsonFileOAuthTokenStore, MemoryOAuthTokenStore};
 pub use stdio::{StdioConfig, StdioTransport};
 pub use tool::{McpToolAdapter, adapt_tools, select_tools};
 pub use transport::{DEFAULT_REQUEST_TIMEOUT_MS, ProgressSink, ServerNotification, Transport};
-pub use types::{McpCallResult, McpResource, McpServerInfo, McpTool, parse_resource_read_result};
+pub use types::{
+    McpCallResult, McpResource, McpServerInfo, McpTool, McpToolAnnotations,
+    parse_resource_read_result,
+};
