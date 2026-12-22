@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 
 use futures::future::Either;
 use futures::{FutureExt, StreamExt};
@@ -24,7 +24,7 @@ use crate::tool_batch::{ToolBatchEvent, ToolCallSpec, run_tool_batch};
 use crate::tool_exec::{
     PreflightOutcome, ToolExec, ToolOutcome, execute_tool_call, preflight_tool_call,
 };
-use crate::toolkit::Toolkit;
+use crate::toolkit::{Toolkit, TurnToolkitGuard};
 
 /// Configuration for an [`Agent`]. `Debug` is omitted because policies and
 /// brokers are trait objects.
@@ -48,6 +48,7 @@ pub struct Agent {
     provider: Arc<dyn ModelProvider>,
     tools: Vec<Arc<dyn Tool>>,
     toolkit: Option<Toolkit>,
+    active_turn_toolkit: Arc<RwLock<Option<Toolkit>>>,
     hooks: HookRegistry,
     middlewares: MiddlewareRegistry,
     config: AgentConfig,
@@ -144,6 +145,7 @@ impl AgentBuilder {
             provider: self.provider,
             tools: self.tools,
             toolkit: self.toolkit,
+            active_turn_toolkit: Arc::new(RwLock::new(None)),
             hooks: self.hooks,
             middlewares: self.middlewares,
             config: AgentConfig {
@@ -188,6 +190,7 @@ impl Agent {
             provider,
             tools,
             toolkit: None,
+            active_turn_toolkit: Arc::new(RwLock::new(None)),
             hooks,
             middlewares: MiddlewareRegistry::new(),
             config,
@@ -205,6 +208,7 @@ impl Agent {
         let mut derived = self.clone();
         derived.config.params = params;
         derived.in_flight = Arc::new(AtomicBool::new(false));
+        derived.active_turn_toolkit = Arc::new(RwLock::new(None));
         derived
     }
 
@@ -213,6 +217,7 @@ impl Agent {
     pub fn with_additional_tool(&self, tool: Arc<dyn Tool>) -> Agent {
         let mut derived = self.clone();
         derived.in_flight = Arc::new(AtomicBool::new(false));
+        derived.active_turn_toolkit = Arc::new(RwLock::new(None));
         match &mut derived.toolkit {
             Some(toolkit) => derived.toolkit = Some(toolkit.with_tool(tool)),
             None => derived.tools.push(tool),
@@ -226,6 +231,7 @@ impl Agent {
     pub fn with_replaced_tool(&self, tool: Arc<dyn Tool>) -> Agent {
         let mut derived = self.clone();
         derived.in_flight = Arc::new(AtomicBool::new(false));
+        derived.active_turn_toolkit = Arc::new(RwLock::new(None));
         match &mut derived.toolkit {
             Some(toolkit) => derived.toolkit = Some(toolkit.with_replaced_tool(tool)),
             None => {
@@ -275,9 +281,14 @@ impl Agent {
         depth: usize,
         cancel: CancellationToken,
     ) -> Result<ToolResult, LoomError> {
-        let (tools, origins) = match &self.toolkit {
+        let active_toolkit = self
+            .active_turn_toolkit
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let (tools, origins) = match active_toolkit.as_ref().or(self.toolkit.as_ref()) {
             Some(toolkit) => {
-                let pairs = toolkit.all_tools_with_origins();
+                let pairs = toolkit.nested_tools_with_origins();
                 let mut tools = Vec::with_capacity(pairs.len());
                 let mut origins = HashMap::with_capacity(pairs.len());
                 for (tool, origin) in pairs {
@@ -353,6 +364,7 @@ impl Agent {
                 provider,
                 tools,
                 toolkit,
+                active_turn_toolkit,
                 hooks,
                 middlewares,
                 config,
@@ -491,6 +503,10 @@ impl Agent {
                     }
                     None => None,
                 };
+                let _turn_toolkit_guard = TurnToolkitGuard::install(
+                    Arc::clone(&active_turn_toolkit),
+                    turn_toolkit.clone(),
+                );
                 let tool_definitions = match &turn_toolkit {
                     Some(toolkit) => {
                         match guard_sync(ErrorPhase::Tool, "tool definitions", || {

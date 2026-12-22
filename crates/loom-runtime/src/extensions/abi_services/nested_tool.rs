@@ -14,7 +14,9 @@ use serde_json::{Value, json};
 /// [`Agent`] registered for `call.scope.session_id`.
 ///
 /// Fails closed if no agent is registered for the calling session so subagent
-/// scopes can never leak into the root agent.
+/// scopes can never leak into the root agent. Depth is always derived
+/// authoritatively from the tracker's active call state; caller-supplied JSON
+/// `depth` fields are ignored.
 pub struct RuntimeNestedToolService {
     agents: RwLock<HashMap<String, Agent>>,
     tracker: Mutex<NestedToolTracker>,
@@ -46,6 +48,23 @@ impl RuntimeNestedToolService {
             .remove(session_id)
     }
 
+    /// Register an active host-trusted call id and its nesting depth (for
+    /// example when starting a top-level or externally tracked tool call).
+    pub fn register_active_call(&self, call_id: impl Into<String>, depth: usize) {
+        self.tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .register_active_call(call_id, depth);
+    }
+
+    /// Unregister an active call id once it completes or aborts.
+    pub fn unregister_active_call(&self, call_id: &str) {
+        self.tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unregister_active_call(call_id);
+    }
+
     pub fn nested_tool_records(&self) -> Vec<NestedToolCallRecord> {
         self.tracker
             .lock()
@@ -57,6 +76,37 @@ impl RuntimeNestedToolService {
 impl Default for RuntimeNestedToolService {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+struct TrackedCallGuard<'a> {
+    tracker: &'a Mutex<NestedToolTracker>,
+    call_id: String,
+    armed: bool,
+}
+
+impl<'a> TrackedCallGuard<'a> {
+    fn new(tracker: &'a Mutex<NestedToolTracker>, call_id: String) -> Self {
+        Self {
+            tracker,
+            call_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TrackedCallGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cancel(&self.call_id);
+        }
     }
 }
 
@@ -99,12 +149,6 @@ impl ServiceHandler for RuntimeNestedToolService {
                     .and_then(|o| o.get("parent_call_id"))
                     .or_else(|| call.params.get("parent_call_id"))
                     .and_then(Value::as_str);
-                let depth = options
-                    .and_then(|o| o.get("depth"))
-                    .or_else(|| call.params.get("depth"))
-                    .and_then(Value::as_u64)
-                    .map(|d| d as usize)
-                    .unwrap_or(0);
 
                 let agent = self
                     .agents
@@ -116,31 +160,32 @@ impl ServiceHandler for RuntimeNestedToolService {
                         service: format!("nested_tool:{}", call.scope.session_id),
                     })?;
 
-                let max_depth = self
-                    .tracker
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .limits()
-                    .max_depth;
-                if depth >= max_depth {
-                    return Err(ServiceError::InvalidParams(format!(
-                        "nested tool depth limit {max_depth} exceeded at depth {depth}"
-                    )));
-                }
-
                 let origin = agent.tool_origin(tool_name);
-                let tracked = self
-                    .tracker
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .begin(
-                        parent_call_id,
-                        depth,
-                        tool_name.to_string(),
-                        arguments.clone(),
-                        origin,
-                    )
-                    .map_err(map_loom_error)?;
+                let tracked = {
+                    let tracker = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+                    let max_depth = tracker.limits().max_depth;
+                    let parent_depth = parent_call_id
+                        .and_then(|id| tracker.active_depth(id))
+                        .unwrap_or(0);
+                    let next_depth = parent_depth.checked_add(1).ok_or_else(|| {
+                        ServiceError::InvalidParams("nested tool depth overflow".to_string())
+                    })?;
+                    if next_depth >= max_depth {
+                        return Err(ServiceError::InvalidParams(format!(
+                            "nested tool depth limit {max_depth} exceeded at depth {next_depth}"
+                        )));
+                    }
+                    tracker
+                        .begin_for_parent(
+                            parent_call_id,
+                            0,
+                            tool_name.to_string(),
+                            arguments.clone(),
+                            origin,
+                        )
+                        .map_err(map_loom_error)?
+                };
+                let mut guard = TrackedCallGuard::new(&self.tracker, tracked.call_id.clone());
 
                 let child_cancel = call.cancel.child_token();
                 let outcome = agent
@@ -148,10 +193,11 @@ impl ServiceHandler for RuntimeNestedToolService {
                         tool_name,
                         arguments,
                         Some(tracked.call_id.clone()),
-                        depth,
+                        tracked.depth,
                         child_cancel,
                     )
                     .await;
+                guard.disarm();
                 match outcome {
                     Ok(result) => {
                         self.tracker

@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -274,6 +274,29 @@ impl Toolkit {
     pub fn all_tools_with_origins(&self) -> Vec<(Arc<dyn Tool>, ToolOrigin)> {
         self.entries
             .iter()
+            .map(|entry| (entry.tool.clone(), entry.origin.clone()))
+            .collect()
+    }
+
+    /// Tools eligible for nested invocation (`execute_nested_tool`).
+    ///
+    /// When a loadout overlay is active, non-`Hidden` tools must be inside
+    /// `ceiling` and absent from `denied`; `Hidden` tools stay eligible unless
+    /// explicitly listed in `denied`.
+    pub fn nested_tools_with_origins(&self) -> Vec<(Arc<dyn Tool>, ToolOrigin)> {
+        let overlay = self.overlay.as_deref();
+        self.entries
+            .iter()
+            .filter(|entry| {
+                let Some(overlay) = overlay else {
+                    return true;
+                };
+                let name = entry.tool.name();
+                if overlay.denied.contains(name) {
+                    return false;
+                }
+                entry.tool.exposure() == ToolExposure::Hidden || overlay.ceiling.contains(name)
+            })
             .map(|entry| (entry.tool.clone(), entry.origin.clone()))
             .collect()
     }
@@ -567,5 +590,23 @@ impl Toolkit {
             matched_namespaces,
             matched_tools,
         }
+    }
+}
+
+/// Clears the active per-turn toolkit slot when a turn exits or drops.
+pub(crate) struct TurnToolkitGuard {
+    slot: Arc<RwLock<Option<Toolkit>>>,
+}
+
+impl TurnToolkitGuard {
+    pub(crate) fn install(slot: Arc<RwLock<Option<Toolkit>>>, toolkit: Option<Toolkit>) -> Self {
+        *slot.write().unwrap_or_else(|e| e.into_inner()) = toolkit;
+        Self { slot }
+    }
+}
+
+impl Drop for TurnToolkitGuard {
+    fn drop(&mut self) {
+        *self.slot.write().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }

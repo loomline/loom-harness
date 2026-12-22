@@ -559,6 +559,9 @@ fn handle_tool_call(shared: Arc<V2Shared>, tool_mode: &str, id: Value, params: V
                 "params": args.get("params").cloned().unwrap_or(Value::Null),
                 "call_id": call_id,
             });
+            if let Some(spoof_call_id) = args.get("spoof_call_id") {
+                req["call_id"] = spoof_call_id.clone();
+            }
             if let Some(ext) = args.get("spoof_extension_id") {
                 req["extension_id"] = ext.clone();
             }

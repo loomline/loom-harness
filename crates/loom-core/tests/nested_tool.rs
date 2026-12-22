@@ -263,3 +263,61 @@ fn cancellation_helper_reports_cancelled_and_records_round_trip_serde() {
     assert_eq!(preview_status, NestedToolStatus::Failed);
     let _ = ContentBlock::text("unused");
 }
+
+#[test]
+fn active_depth_survives_record_eviction_and_prevents_depth_reset() {
+    let tracker = NestedToolTracker::with_limits(NestedToolLimits {
+        max_depth: 4,
+        max_records: 2,
+        max_preview_chars: 32,
+    });
+    tracker.register_active_call("root-call", 0);
+    assert_eq!(tracker.active_depth("root-call"), Some(0));
+
+    let c1 = tracker
+        .begin_for_parent(Some("root-call"), 0, "t1", json!({}), None)
+        .unwrap();
+    assert_eq!(c1.depth, 1);
+    let c2 = tracker
+        .begin_for_parent(Some(&c1.call_id), 0, "t2", json!({}), None)
+        .unwrap();
+    assert_eq!(c2.depth, 2);
+    let c3 = tracker
+        .begin_for_parent(Some(&c2.call_id), 0, "t3", json!({}), None)
+        .unwrap();
+    assert_eq!(c3.depth, 3);
+
+    // Evict c1/c2/c3 from the bounded history ring.
+    let _filler_a = tracker.begin(None, 1, "fa", json!({}), None).unwrap();
+    let _filler_b = tracker.begin(None, 1, "fb", json!({}), None).unwrap();
+    assert!(tracker.record(&c3.call_id).is_none());
+
+    // Even after history eviction, c3's active depth is still enforced.
+    assert_eq!(tracker.active_depth(&c3.call_id), Some(3));
+    let err = tracker
+        .begin_for_parent(Some(&c3.call_id), 0, "t4", json!({}), None)
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::InvalidRequest);
+    assert!(err.message.contains("nested tool depth"));
+
+    // begin_request cannot lower depth below the active parent depth.
+    let spoof_err = tracker
+        .begin_request(NestedToolRequest {
+            name: "t4".into(),
+            arguments: json!({}),
+            parent_call_id: Some(c3.call_id.clone()),
+            parent_depth: 0,
+            max_depth: None,
+            origin: None,
+        })
+        .unwrap_err();
+    assert_eq!(spoof_err.kind, ErrorKind::InvalidRequest);
+
+    // Finishing clears active depth even when the history record was evicted.
+    tracker.finish(&c3.call_id, &ToolResult::text("done"));
+    assert_eq!(tracker.active_depth(&c3.call_id), None);
+    tracker.cancel(&c2.call_id);
+    assert_eq!(tracker.active_depth(&c2.call_id), None);
+    tracker.unregister_active_call("root-call");
+    assert_eq!(tracker.active_depth("root-call"), None);
+}

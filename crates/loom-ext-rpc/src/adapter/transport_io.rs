@@ -121,3 +121,33 @@ pub(crate) fn configure_tokio_process_group(command: &mut Command) {
 
 #[cfg(not(unix))]
 pub(crate) fn configure_tokio_process_group(_command: &mut Command) {}
+
+/// Strips caller-supplied `depth` and `parent_call_id` fields from
+/// `nested_tool.execute` parameters and stamps the host-verified parent call
+/// id when one is active.
+pub(crate) fn sanitize_nested_tool_params(
+    params: &mut serde_json::Value,
+    active_call_id: Option<&str>,
+) {
+    let Some(map) = params.as_object_mut() else {
+        return;
+    };
+    map.remove("depth");
+    map.remove("parent_call_id");
+    let opts = map
+        .entry("options".to_string())
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    if !opts.is_object() {
+        *opts = serde_json::Value::Object(serde_json::Map::new());
+    }
+    if let Some(opts_map) = opts.as_object_mut() {
+        opts_map.remove("depth");
+        opts_map.remove("parent_call_id");
+        if let Some(parent_id) = active_call_id {
+            opts_map.insert(
+                "parent_call_id".to_string(),
+                serde_json::Value::String(parent_id.to_string()),
+            );
+        }
+    }
+}

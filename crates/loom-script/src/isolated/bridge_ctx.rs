@@ -42,13 +42,28 @@ fn attach_core_ctx(
             move |lua, (service, method, params): (Value, Value, Option<Value>)| {
                 let service = required_string_val("ctx.invoke", "service", service)?;
                 let method = required_string_val("ctx.invoke", "method", method)?;
-                let params_json = match params {
+                let mut params_json = match params {
                     None | Some(Value::Nil) => json!({}),
                     Some(other) => {
                         lua_to_json(other).map_err(|e| reg_err(format!("ctx.invoke: {e}")))?
                     }
                 };
-                let out = invoke_router(&st, "ctx.invoke", &service, &method, params_json, None)?;
+                let out = if service == SERVICE_NESTED_TOOL
+                    && matches!(method.as_str(), "execute" | "execute_tool")
+                {
+                    let active = st.borrow().active_call("ctx.invoke")?;
+                    sanitize_nested_tool_params(&mut params_json, active.call_id.as_deref());
+                    invoke_router_with_deadline(
+                        &st,
+                        "ctx.invoke",
+                        &service,
+                        &method,
+                        params_json,
+                        true,
+                    )?
+                } else {
+                    invoke_router(&st, "ctx.invoke", &service, &method, params_json, None)?
+                };
                 json_to_lua(lua, &out)
             },
         )?,
@@ -109,33 +124,25 @@ fn attach_core_ctx(
                         value => value,
                     },
                 };
-        let active = st.borrow().active_call("ctx.execute_tool")?;
-        let call_id = active.call_id.clone();
-        let next_depth = active.nested_depth.saturating_add(1);
-        let opts = match options {
-            None | Some(Value::Nil) => json!({}),
-            Some(other) => {
-                lua_to_json(other).map_err(|e| reg_err(format!("ctx.execute_tool: {e}")))?
-            }
-        };
-        let mut opts_map = match opts {
-            JsonValue::Object(map) => map,
-            _ => serde_json::Map::new(),
-        };
-        if let Some(parent_id) = call_id {
-            opts_map
-                .entry("parent_call_id".to_string())
-                .or_insert_with(|| JsonValue::String(parent_id));
-        }
-        opts_map
-            .entry("depth".to_string())
-            .or_insert_with(|| json!(next_depth));
+                let active = st.borrow().active_call("ctx.execute_tool")?;
+                let opts = match options {
+                    None | Some(Value::Nil) => json!({}),
+                    Some(other) => {
+                        lua_to_json(other).map_err(|e| reg_err(format!("ctx.execute_tool: {e}")))?
+                    }
+                };
+                let mut payload = json!({
+                    "name": tool_name,
+                    "arguments": arguments,
+                    "options": opts,
+                });
+                sanitize_nested_tool_params(&mut payload, active.call_id.as_deref());
                 let out = invoke_router_with_deadline(
                     &st,
                     "ctx.execute_tool",
                     SERVICE_NESTED_TOOL,
                     "execute",
-                    json!({ "name": tool_name, "arguments": arguments, "options": JsonValue::Object(opts_map) }),
+                    payload,
                     true,
                 )?;
                 if let Ok(result) = serde_json::from_value::<loom_core::ToolResult>(out.clone()) {
@@ -779,6 +786,30 @@ fn attach_jobs_ctx(
         })?,
     )?;
     Ok(())
+}
+
+fn sanitize_nested_tool_params(params: &mut JsonValue, active_call_id: Option<&str>) {
+    let Some(map) = params.as_object_mut() else {
+        return;
+    };
+    map.remove("depth");
+    map.remove("parent_call_id");
+    let opts = map
+        .entry("options".to_string())
+        .or_insert_with(|| JsonValue::Object(serde_json::Map::new()));
+    if !opts.is_object() {
+        *opts = JsonValue::Object(serde_json::Map::new());
+    }
+    if let Some(opts_map) = opts.as_object_mut() {
+        opts_map.remove("depth");
+        opts_map.remove("parent_call_id");
+        if let Some(parent_id) = active_call_id {
+            opts_map.insert(
+                "parent_call_id".to_string(),
+                JsonValue::String(parent_id.to_string()),
+            );
+        }
+    }
 }
 
 fn required_string_val(what: &str, name: &str, value: Value) -> LuaResult<String> {

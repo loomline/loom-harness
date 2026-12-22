@@ -314,3 +314,223 @@ fn nested_execution_after_hook_block_replaces_result() {
         Some(ErrorKind::Permission)
     );
 }
+
+struct DisableLoadoutHook {
+    disabled: &'static str,
+}
+
+#[async_trait]
+impl Hook for DisableLoadoutHook {
+    async fn tool_loadout(
+        &self,
+        loadout: &mut loom_core::ToolLoadout,
+    ) -> Result<(), loom_core::LoomError> {
+        loadout.disable(self.disabled);
+        Ok(())
+    }
+}
+
+struct NestedCallerTool {
+    agent_slot: Arc<Mutex<Option<Agent>>>,
+    target: &'static str,
+}
+
+#[async_trait]
+impl Tool for NestedCallerTool {
+    fn name(&self) -> &str {
+        "caller"
+    }
+
+    fn description(&self) -> &str {
+        "calls another tool nested during a live turn"
+    }
+
+    fn parameters(&self) -> Value {
+        json!({ "type": "object" })
+    }
+
+    async fn execute(&self, _args: Value, ctx: ToolContext) -> ToolResult {
+        let agent = self.agent_slot.lock().unwrap().clone().expect("agent set");
+        match agent
+            .execute_nested_tool(
+                self.target,
+                json!({"value": 1}),
+                Some("live-nested".into()),
+                ctx.nested_depth + 1,
+                ctx.cancel,
+            )
+            .await
+        {
+            Ok(result) => result,
+            Err(err) => ToolResult::error(err.message),
+        }
+    }
+}
+
+#[test]
+fn nested_execution_enforces_loadout_ceiling_denied_and_hidden_rules() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let direct_allowed: Arc<dyn Tool> = Arc::new(ProbeTool {
+        name: "allowed",
+        exposure: ToolExposure::Direct,
+        calls: calls.clone(),
+    });
+    let direct_blocked: Arc<dyn Tool> = Arc::new(ProbeTool {
+        name: "blocked",
+        exposure: ToolExposure::Direct,
+        calls: calls.clone(),
+    });
+    let hidden_allowed: Arc<dyn Tool> = Arc::new(ProbeTool {
+        name: "hidden_ok",
+        exposure: ToolExposure::Hidden,
+        calls: calls.clone(),
+    });
+    let hidden_denied: Arc<dyn Tool> = Arc::new(ProbeTool {
+        name: "hidden_no",
+        exposure: ToolExposure::Hidden,
+        calls: calls.clone(),
+    });
+    let base = Toolkit::new(
+        vec![
+            direct_allowed,
+            direct_blocked,
+            hidden_allowed,
+            hidden_denied,
+        ],
+        Vec::new(),
+    );
+    let mut loadout = base.loadout();
+    loadout.allow_only(["allowed"]);
+    loadout.disable("hidden_no");
+    let overlaid = base.apply_loadout(loadout);
+
+    let agent = Agent::builder(Arc::new(ScriptedProvider::new(Vec::new())), "model")
+        .toolkit(overlaid)
+        .build();
+
+    let ok = block_on(agent.execute_nested_tool(
+        "allowed",
+        json!({"value": 1}),
+        None,
+        1,
+        CancellationToken::new(),
+    ))
+    .unwrap();
+    assert!(!ok.is_error, "{ok:?}");
+
+    let hidden_ok = block_on(agent.execute_nested_tool(
+        "hidden_ok",
+        json!({"value": 2}),
+        None,
+        1,
+        CancellationToken::new(),
+    ))
+    .unwrap();
+    assert!(!hidden_ok.is_error, "{hidden_ok:?}");
+
+    let out_of_ceiling = block_on(agent.execute_nested_tool(
+        "blocked",
+        json!({"value": 3}),
+        None,
+        1,
+        CancellationToken::new(),
+    ))
+    .unwrap();
+    assert!(out_of_ceiling.is_error);
+    assert_eq!(
+        out_of_ceiling.error.as_ref().map(|e| e.kind),
+        Some(ErrorKind::InvalidRequest)
+    );
+
+    let denied_hidden = block_on(agent.execute_nested_tool(
+        "hidden_no",
+        json!({"value": 4}),
+        None,
+        1,
+        CancellationToken::new(),
+    ))
+    .unwrap();
+    assert!(denied_hidden.is_error);
+    assert_eq!(
+        denied_hidden.error.as_ref().map(|e| e.kind),
+        Some(ErrorKind::InvalidRequest)
+    );
+}
+
+#[test]
+fn nested_execution_sees_active_turn_loadout_during_live_turn() {
+    use futures::StreamExt;
+    use loom_core::{AgentEvent, ContentBlock, Message, ModelEvent, StopReason};
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let agent_slot = Arc::new(Mutex::new(None));
+    let caller: Arc<dyn Tool> = Arc::new(NestedCallerTool {
+        agent_slot: agent_slot.clone(),
+        target: "forbidden",
+    });
+    let forbidden: Arc<dyn Tool> = Arc::new(ProbeTool {
+        name: "forbidden",
+        exposure: ToolExposure::Direct,
+        calls: calls.clone(),
+    });
+    let toolkit = Toolkit::new(vec![caller, forbidden], Vec::new());
+
+    let mut call_msg = Message::assistant(vec![ContentBlock::ToolCall {
+        id: "call-1".into(),
+        name: "caller".into(),
+        arguments: json!({}),
+        arguments_error: None,
+    }]);
+    call_msg.stop_reason = Some(StopReason::ToolUse);
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Message(call_msg)],
+        vec![ModelEvent::Message(Message::assistant_text("done"))],
+    ]));
+
+    let mut hooks = HookRegistry::new();
+    hooks.add(Arc::new(DisableLoadoutHook {
+        disabled: "forbidden",
+    }));
+
+    let agent = Agent::builder(provider, "model")
+        .toolkit(toolkit)
+        .hooks(hooks)
+        .build();
+    *agent_slot.lock().unwrap() = Some(agent.clone());
+
+    let events: Vec<AgentEvent> = block_on(async {
+        let (handle, _steer) = agent
+            .start(Vec::new(), "go", CancellationToken::new())
+            .unwrap();
+        handle.collect().await
+    });
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "forbidden tool must not run"
+    );
+    let saw_unknown = events.iter().any(|ev| match ev {
+        AgentEvent::ToolExecutionEnd { result, .. } => {
+            result.is_error
+                && result
+                    .error
+                    .as_ref()
+                    .is_some_and(|e| e.kind == ErrorKind::InvalidRequest)
+        }
+        _ => false,
+    });
+    assert!(
+        saw_unknown,
+        "expected unknown/denied nested tool error: {events:?}"
+    );
+
+    // After the turn ends, the active turn toolkit guard must be cleared.
+    let after = block_on(agent.execute_nested_tool(
+        "forbidden",
+        json!({"value": 9}),
+        None,
+        1,
+        CancellationToken::new(),
+    ))
+    .unwrap();
+    assert!(!after.is_error, "{after:?}");
+}

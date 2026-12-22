@@ -75,7 +75,7 @@ fn spawn_reader<R: AsyncRead + Unpin + Send + 'static>(
     mut reader: R,
     kind: u8,
     tx: mpsc::UnboundedSender<(u8, Vec<u8>)>,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut buf = vec![0u8; 8192];
         loop {
@@ -88,7 +88,44 @@ fn spawn_reader<R: AsyncRead + Unpin + Send + 'static>(
                 }
             }
         }
-    });
+    })
+}
+
+/// Ensures stdout/stderr reader tasks are aborted on exit or future drop, and
+/// kills the entire process group if dropped before the direct shell exits.
+struct ProcessGroupGuard {
+    pid: Option<u32>,
+    armed: bool,
+    readers: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl ProcessGroupGuard {
+    fn new(pid: Option<u32>, readers: Vec<tokio::task::JoinHandle<()>>) -> Self {
+        Self {
+            pid,
+            armed: true,
+            readers,
+        }
+    }
+
+    fn disarm_kill(&mut self) {
+        self.armed = false;
+    }
+
+    fn abort_readers(&mut self) {
+        for handle in self.readers.drain(..) {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.abort_readers();
+        if self.armed {
+            kill_process_group(self.pid);
+        }
+    }
 }
 
 /// Incremental UTF-8 decoder for streamed tool output: bytes are decoded as
@@ -485,13 +522,15 @@ impl Tool for BashTool {
         let pid = child.id();
 
         let (tx, mut rx) = mpsc::unbounded_channel::<(u8, Vec<u8>)>();
+        let mut readers = Vec::with_capacity(2);
         if let Some(stdout) = child.stdout.take() {
-            spawn_reader(stdout, 0, tx.clone());
+            readers.push(spawn_reader(stdout, 0, tx.clone()));
         }
         if let Some(stderr) = child.stderr.take() {
-            spawn_reader(stderr, 1, tx.clone());
+            readers.push(spawn_reader(stderr, 1, tx.clone()));
         }
         drop(tx);
+        let mut guard = ProcessGroupGuard::new(pid, readers);
 
         let mut ticker = tokio::time::interval(COALESCE_WINDOW);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -531,6 +570,9 @@ impl Tool for BashTool {
                     }
                 },
                 status = child.wait(), if exit.is_none() => {
+                    if status.is_ok() {
+                        guard.disarm_kill();
+                    }
                     exit = Some(status);
                     if readers_open {
                         idle_deadline = Some(tokio::time::Instant::now() + EXIT_IDLE_GRACE);
@@ -540,7 +582,10 @@ impl Tool for BashTool {
                     while let Ok((kind, bytes)) = rx.try_recv() {
                         collector.push(kind, &bytes);
                     }
-                    kill_process_group(pid);
+                    // Normal shell exit already disarmed process-group kill:
+                    // abort readers and return promptly while leaving
+                    // intentionally backgrounded descendants alive.
+                    guard.abort_readers();
                     readers_open = false;
                     idle_deadline = None;
                     collector.finish();
@@ -559,12 +604,14 @@ impl Tool for BashTool {
 
         if let Some(reason) = abort {
             terminate_child(&mut child, pid).await;
+            guard.disarm_kill();
             let drain = async {
                 while let Some((kind, bytes)) = rx.recv().await {
                     collector.push(kind, &bytes);
                 }
             };
             let _ = tokio::time::timeout(ABORT_DRAIN_GRACE, drain).await;
+            guard.abort_readers();
             collector.finish();
             let partial = collector.render();
             let header = match reason {
@@ -581,6 +628,7 @@ impl Tool for BashTool {
             };
         }
 
+        guard.abort_readers();
         collector.finish();
         let status = match exit {
             Some(Ok(status)) => status,

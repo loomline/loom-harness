@@ -760,3 +760,177 @@ async fn preview_collects_declarations_and_cleans_up_child_process() {
     }
     assert!(!process_alive(pid), "preview child process should not leak");
 }
+
+#[tokio::test]
+async fn rpc_nested_tool_service_invoke_strips_depth_and_overwrites_parent_call_id() {
+    let scope = AbiExecutionScope::root("sess-rpc-nested");
+    let adapter = RpcRuntimeAdapter::new().with_default_scope(scope);
+    let spec = v2_spec("v2-nested-spoof", STANDARD_CAPS, &[]);
+    let router = Arc::new(RecordingRouter::new(false));
+    let generation = adapter
+        .load_generation(1, &[spec], &caps(STANDARD_CAPS), router.clone())
+        .await
+        .unwrap();
+    let call_service = generation
+        .contributions()
+        .tools()
+        .find(|t| t.tool.name() == "call_service")
+        .unwrap()
+        .tool
+        .clone();
+
+    let _ = call_service
+        .execute(
+            json!({
+                "service": "nested_tool",
+                "method": "execute",
+                "params": {
+                    "name": "inner",
+                    "arguments": {},
+                    "depth": 0,
+                    "parent_call_id": "spoof-top",
+                    "options": {
+                        "depth": 0,
+                        "parent_call_id": "spoof-opt"
+                    }
+                }
+            }),
+            ToolContext {
+                call_id: "host-call-42".to_string(),
+                tool_name: "call_service".to_string(),
+                cancel: CancellationToken::new(),
+                updates: None,
+                nested_depth: 2,
+            },
+        )
+        .await;
+
+    let calls = router.take_calls();
+    assert_eq!(calls.len(), 1);
+    let params = &calls[0].5;
+    assert!(
+        params.get("depth").is_none(),
+        "leaked top-level depth: {params}"
+    );
+    assert!(
+        params.get("parent_call_id").is_none(),
+        "leaked top-level parent_call_id: {params}"
+    );
+    assert!(
+        params["options"].get("depth").is_none(),
+        "leaked options.depth: {params}"
+    );
+    assert_eq!(
+        params["options"]["parent_call_id"],
+        json!("host-call-42"),
+        "expected host-verified parent_call_id, got: {params}"
+    );
+
+    generation.shutdown(Duration::from_secs(1)).await.unwrap();
+}
+
+struct ReentrantNestedRouter {
+    tool: std::sync::OnceLock<std::sync::Arc<dyn loom_core::Tool>>,
+    seen_parent_ids: Mutex<Vec<Value>>,
+}
+
+#[async_trait]
+impl HostServiceRouter for ReentrantNestedRouter {
+    async fn invoke(&self, call: ServiceCall) -> Result<Value, ServiceError> {
+        if call.service == "nested_tool" && call.method == "execute" {
+            let parent_id = call.params["options"]["parent_call_id"].clone();
+            self.seen_parent_ids.lock().unwrap().push(parent_id.clone());
+            let step = call.params["name"].as_str().unwrap_or("");
+            if step == "step1" {
+                let tool = self.tool.get().expect("tool installed").clone();
+                // Simulate nested call `"call_1:nested-1"` at depth 1 while
+                // ancestor `"call_1"` (depth 0) is still active and waiting.
+                let inner = tool
+                    .execute(
+                        json!({
+                            "service": "nested_tool",
+                            "method": "execute",
+                            "spoof_call_id": "call_1",
+                            "params": {
+                                "name": "step2",
+                                "arguments": {},
+                                "depth": 0,
+                                "options": { "depth": 0, "parent_call_id": "call_1" }
+                            }
+                        }),
+                        ToolContext {
+                            call_id: "call_1:nested-1".to_string(),
+                            tool_name: "call_service".to_string(),
+                            cancel: CancellationToken::new(),
+                            updates: None,
+                            nested_depth: 1,
+                        },
+                    )
+                    .await;
+                return Ok(json!({ "inner_error": inner.is_error }));
+            }
+            return Ok(json!({ "ok": true }));
+        }
+        Err(ServiceError::ServiceUnavailable {
+            service: call.service,
+        })
+    }
+
+    fn supports_service(&self, service: &str) -> bool {
+        service == "nested_tool"
+    }
+
+    fn service_names(&self) -> Vec<String> {
+        vec!["nested_tool".to_string()]
+    }
+}
+
+#[tokio::test]
+async fn rpc_nested_tool_rejects_ancestor_call_id_spoofing() {
+    let scope = AbiExecutionScope::root("sess-rpc-ancestor");
+    let adapter = RpcRuntimeAdapter::new().with_default_scope(scope);
+    let spec = v2_spec("v2-nested-ancestor", STANDARD_CAPS, &[]);
+    let router = Arc::new(ReentrantNestedRouter {
+        tool: std::sync::OnceLock::new(),
+        seen_parent_ids: Mutex::new(Vec::new()),
+    });
+    let generation = adapter
+        .load_generation(1, &[spec], &caps(STANDARD_CAPS), router.clone())
+        .await
+        .unwrap();
+    let call_service = generation
+        .contributions()
+        .tools()
+        .find(|t| t.tool.name() == "call_service")
+        .unwrap()
+        .tool
+        .clone();
+    assert!(router.tool.set(call_service.clone()).is_ok());
+
+    let res = call_service
+        .execute(
+            json!({
+                "service": "nested_tool",
+                "method": "execute",
+                "params": { "name": "step1", "arguments": {} }
+            }),
+            ToolContext {
+                call_id: "call_1".to_string(),
+                tool_name: "call_service".to_string(),
+                cancel: CancellationToken::new(),
+                updates: None,
+                nested_depth: 0,
+            },
+        )
+        .await;
+    assert!(!res.is_error, "{:?}", res.error);
+
+    let seen = router.seen_parent_ids.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec![json!("call_1"), json!("call_1:nested-1")],
+        "ancestor call_id spoofing must resolve to deepest active descendant"
+    );
+
+    generation.shutdown(Duration::from_secs(1)).await.unwrap();
+}

@@ -414,7 +414,10 @@ async fn codemode_example_runs_composite_host_tool_steps() {
         nested_calls[0].params["options"]["parent_call_id"],
         "call-1"
     );
-    assert_eq!(nested_calls[0].params["options"]["depth"], 1);
+    assert!(
+        nested_calls[0].params["options"].get("depth").is_none(),
+        "adapter must not pass spoofable depth in JSON"
+    );
 
     let result = tool
         .execute(

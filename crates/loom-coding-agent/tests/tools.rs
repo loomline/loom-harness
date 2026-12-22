@@ -943,3 +943,127 @@ async fn glob_bounds_total_output_bytes() {
         &text[text.len().saturating_sub(200)..]
     );
 }
+
+#[tokio::test]
+async fn read_bounded_streaming_handles_large_remaining_budget_and_cancel() {
+    let dir = tempdir().unwrap();
+    let large_path = dir.path().join("huge_many.txt");
+    // > 1 MiB of lines so the remaining-line scan stops at the budget and
+    // omits the exact count while still emitting a continuation hint.
+    let line = format!("{}\n", "x".repeat(200));
+    let mut data = String::with_capacity(7000 * line.len());
+    for _ in 0..7000 {
+        data.push_str(&line);
+    }
+    fs::write(&large_path, data).unwrap();
+
+    let tool = ReadTool::new(dir.path());
+    let result = tool
+        .execute(
+            json!({"path": "huge_many.txt", "offset": 1, "limit": 2}),
+            ctx("read"),
+        )
+        .await;
+    assert!(!result.is_error, "{result:?}");
+    let text = text_of(&result);
+    assert!(
+        text.ends_with("... (more lines; continue with offset=3)"),
+        "expected bounded remaining notice, got tail: {}",
+        &text[text.len().saturating_sub(120)..]
+    );
+
+    let cancel_ctx = ctx("read");
+    cancel_ctx.cancel.cancel();
+    let cancelled = tool
+        .execute(json!({"path": "huge_many.txt"}), cancel_ctx)
+        .await;
+    assert!(cancelled.is_error);
+    assert_eq!(
+        cancelled.error.as_ref().map(|e| e.kind),
+        Some(loom_core::ErrorKind::Cancelled)
+    );
+}
+
+#[tokio::test]
+async fn grep_and_glob_respect_gitignore_and_cancellation() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join(".gitignore"), "ignored.txt\nignored_dir/\n").unwrap();
+    fs::write(dir.path().join("kept.txt"), "needle\n").unwrap();
+    fs::write(dir.path().join("ignored.txt"), "needle\n").unwrap();
+    fs::create_dir_all(dir.path().join("ignored_dir")).unwrap();
+    fs::write(dir.path().join("ignored_dir/secret.txt"), "needle\n").unwrap();
+
+    let grep = GrepTool::new(dir.path());
+    let grep_res = grep
+        .execute(json!({"pattern": "needle"}), ctx("grep"))
+        .await;
+    assert!(!grep_res.is_error, "{grep_res:?}");
+    assert_eq!(text_of(&grep_res), "kept.txt:1: needle");
+
+    let glob = GlobTool::new(dir.path());
+    let glob_res = glob
+        .execute(json!({"pattern": "**/*.txt"}), ctx("glob"))
+        .await;
+    assert!(!glob_res.is_error, "{glob_res:?}");
+    assert_eq!(text_of(&glob_res), "kept.txt");
+
+    let cancel_grep = ctx("grep");
+    cancel_grep.cancel.cancel();
+    let grep_cancelled = grep
+        .execute(json!({"pattern": "needle"}), cancel_grep)
+        .await;
+    assert!(grep_cancelled.is_error);
+    assert_eq!(
+        grep_cancelled.error.as_ref().map(|e| e.kind),
+        Some(loom_core::ErrorKind::Cancelled)
+    );
+
+    let cancel_glob = ctx("glob");
+    cancel_glob.cancel.cancel();
+    let glob_cancelled = glob.execute(json!({"pattern": "*.txt"}), cancel_glob).await;
+    assert!(glob_cancelled.is_error);
+    assert_eq!(
+        glob_cancelled.error.as_ref().map(|e| e.kind),
+        Some(loom_core::ErrorKind::Cancelled)
+    );
+}
+
+#[tokio::test]
+async fn grep_skips_oversized_files() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("small.txt"), "needle\n").unwrap();
+    let huge = vec![b'a'; 5 * 1024 * 1024];
+    fs::write(dir.path().join("huge.txt"), huge).unwrap();
+    let grep = GrepTool::new(dir.path());
+    let res = grep
+        .execute(json!({"pattern": "needle"}), ctx("grep"))
+        .await;
+    assert!(!res.is_error, "{res:?}");
+    assert_eq!(text_of(&res), "small.txt:1: needle");
+}
+
+#[tokio::test]
+async fn glob_respects_path_separators_and_double_star() {
+    let dir = tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("sub/deep")).unwrap();
+    fs::write(dir.path().join("root.rs"), "").unwrap();
+    fs::write(dir.path().join("sub/nested.rs"), "").unwrap();
+    fs::write(dir.path().join("sub/deep/leaf.rs"), "").unwrap();
+    let glob = GlobTool::new(dir.path());
+
+    let top = glob.execute(json!({"pattern": "*.rs"}), ctx("glob")).await;
+    assert!(!top.is_error, "{top:?}");
+    assert_eq!(text_of(&top), "root.rs");
+
+    let sub = glob
+        .execute(json!({"pattern": "sub/*.rs"}), ctx("glob"))
+        .await;
+    assert!(!sub.is_error, "{sub:?}");
+    assert_eq!(text_of(&sub), "sub/nested.rs");
+
+    let all = glob
+        .execute(json!({"pattern": "**/*.rs"}), ctx("glob"))
+        .await;
+    assert!(!all.is_error, "{all:?}");
+    assert_eq!(text_of(&all), "root.rs\nsub/deep/leaf.rs\nsub/nested.rs");
+}

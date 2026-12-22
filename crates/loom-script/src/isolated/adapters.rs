@@ -117,7 +117,6 @@ impl Tool for IsolatedTool {
                 args,
                 ctx.call_id,
                 ctx.tool_name,
-                ctx.nested_depth,
                 self.resolve_scope(),
                 ctx.cancel,
                 ctx.updates,

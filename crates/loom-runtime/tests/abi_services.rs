@@ -740,6 +740,71 @@ async fn nested_tool_routes_strictly_by_session_id() {
 }
 
 #[tokio::test]
+async fn nested_tool_ignores_spoofed_json_depth_and_uses_active_parent_depth() {
+    let store: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::new());
+    let root = store.create().unwrap();
+
+    let adapter = Arc::new(StaticRustAdapter::new());
+    let (ext, _events, _notify) = RecordingExtension::new(EXT_ID, all_caps());
+    adapter.register(ext.clone());
+
+    let controller = RuntimeExtensionController::builder(Arc::clone(&store))
+        .with_adapter(adapter)
+        .build();
+    let generation = load_extension(&controller, ext, &root.id).await;
+
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
+    let root_agent = Agent::builder(provider, "m")
+        .tool(Arc::new(NamedEchoTool {
+            name: "echo",
+            tag: "root",
+        }))
+        .build();
+    controller.nested_tool.register_agent(&root.id, root_agent);
+    let root_scope = AbiExecutionScope::root(&root.id);
+
+    // Simulate a parent tool already at depth 3 (limit is 4).
+    controller.nested_tool.register_active_call("parent-3", 3);
+    let err = call_service(
+        &controller,
+        generation,
+        root_scope.clone(),
+        SERVICE_NESTED_TOOL,
+        "execute",
+        json!({
+            "name": "echo",
+            "arguments": { "msg": "spoof" },
+            "depth": 0,
+            "options": { "parent_call_id": "parent-3", "depth": 0 }
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, ServiceError::InvalidParams(ref msg) if msg.contains("nested tool depth limit 4 exceeded at depth 4")),
+        "unexpected error: {err:?}"
+    );
+
+    // Once unregistered, a fresh call proceeds at depth 1 (even if caller tries to pass depth=99).
+    controller.nested_tool.unregister_active_call("parent-3");
+    let ok = call_service(
+        &controller,
+        generation,
+        root_scope,
+        SERVICE_NESTED_TOOL,
+        "execute",
+        json!({
+            "name": "echo",
+            "arguments": { "msg": "ok" },
+            "options": { "parent_call_id": "parent-3", "depth": 99 }
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(ok.to_string().contains("root:ok"));
+}
+
+#[tokio::test]
 async fn session_control_queues_requests_and_aborts_active_turn() {
     let store: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::new());
     let root = store.create().unwrap();

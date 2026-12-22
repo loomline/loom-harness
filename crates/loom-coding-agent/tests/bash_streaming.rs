@@ -322,3 +322,102 @@ async fn bash_reports_signal_exit_as_128_plus_signal() {
     let text = text_of(&result);
     assert!(text.contains("(exit code 143)"), "got: {text}");
 }
+
+#[cfg(unix)]
+fn wait_for_pid_file(path: &std::path::Path) -> i32 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if let Ok(content) = std::fs::read_to_string(path)
+            && let Ok(pid) = content.trim().parse::<i32>()
+        {
+            return pid;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("timed out waiting for pid file {}", path.display());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[cfg(unix)]
+fn pid_alive(pid: i32) -> bool {
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_dropping_execute_future_kills_grandchild_process_group() {
+    let dir = tempdir().unwrap();
+    let pid_file = dir.path().join("grandchild.pid");
+    let tool = BashTool::new(dir.path());
+    let (ctx, _updates) = streaming_ctx();
+    let fut = tool.execute(
+        json!({"command": "sh -c 'sleep 30 & echo $! > grandchild.pid; wait'"}),
+        ctx,
+    );
+    let mut fut = Box::pin(fut);
+    // Poll once to spawn the shell and start readers, then wait for grandchild.
+    tokio::select! {
+        _ = &mut fut => panic!("sleep command exited unexpectedly"),
+        _ = async {
+            while !pid_file.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        } => {}
+    }
+    let grandchild_pid = wait_for_pid_file(&pid_file);
+    assert!(pid_alive(grandchild_pid), "grandchild should be running");
+
+    // Simulate an executor timeout / RunHandle drop abandoning the future.
+    drop(fut);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if !pid_alive(grandchild_pid) {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            unsafe {
+                libc::kill(grandchild_pid, libc::SIGKILL);
+            }
+            panic!("grandchild process {grandchild_pid} survived future drop");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_normal_exit_preserves_background_descendant_in_same_pgid() {
+    let dir = tempdir().unwrap();
+    let pid_file = dir.path().join("bg.pid");
+    let tool = BashTool::new(dir.path());
+    let (ctx, _updates) = streaming_ctx();
+    let started = std::time::Instant::now();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tool.execute(
+            json!({"command": "sleep 30 & echo $! > bg.pid; echo done"}),
+            ctx,
+        ),
+    )
+    .await
+    .expect("bash must return promptly when background descendant keeps pipes open");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "background descendant must not block normal return"
+    );
+    assert!(!result.is_error, "{result:?}");
+    assert_eq!(text_of(&result), "done");
+
+    let bg_pid = wait_for_pid_file(&pid_file);
+    let survived = pid_alive(bg_pid);
+    // Always clean up the test background process before asserting.
+    unsafe {
+        libc::kill(bg_pid, libc::SIGKILL);
+    }
+    assert!(
+        survived,
+        "normal shell exit must not kill intentionally backgrounded descendant {bg_pid}"
+    );
+}

@@ -166,7 +166,9 @@ impl Tool for RpcAbiTool {
             .bound_scope
             .clone()
             .unwrap_or_else(|| self.transport.current_scope());
-        let _scope_guard = self.transport.enter_call_scope(&call_id, &scope);
+        let _scope_guard = self
+            .transport
+            .enter_tool_call_scope(&call_id, &scope, ctx.nested_depth);
         let progress_guard = ctx.updates.as_ref().map(|sender| {
             self.transport
                 .register_progress(call_id.clone(), sender.clone())

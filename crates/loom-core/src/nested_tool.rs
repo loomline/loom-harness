@@ -6,7 +6,7 @@
 //! `Send + Sync`, and I/O-free; hosts and tool adapters own execution and
 //! cancellation.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -103,9 +103,14 @@ pub struct NestedToolCallRecord {
 }
 
 /// Bounded, thread-safe tracker for nested tool calls.
+///
+/// Active in-flight calls are tracked in `active_depths` separately from the
+/// bounded history ring so `max_records` eviction can never let a deep call
+/// reset its depth to zero.
 pub struct NestedToolTracker {
     limits: NestedToolLimits,
     records: Mutex<VecDeque<NestedToolCallRecord>>,
+    active_depths: Mutex<HashMap<String, usize>>,
 }
 
 impl NestedToolTracker {
@@ -117,11 +122,38 @@ impl NestedToolTracker {
         Self {
             limits,
             records: Mutex::new(VecDeque::new()),
+            active_depths: Mutex::new(HashMap::new()),
         }
     }
 
     pub fn limits(&self) -> NestedToolLimits {
         self.limits
+    }
+
+    /// Returns the authoritative nesting depth for an in-flight call id.
+    pub fn active_depth(&self, call_id: &str) -> Option<usize> {
+        self.active_depths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(call_id)
+            .copied()
+    }
+
+    /// Register an active call id with its authoritative depth (for example
+    /// top-level tool calls at depth 0).
+    pub fn register_active_call(&self, call_id: impl Into<String>, depth: usize) {
+        self.active_depths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(call_id.into(), depth);
+    }
+
+    /// Remove an active call id from `active_depths`.
+    pub fn unregister_active_call(&self, call_id: &str) {
+        self.active_depths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(call_id);
     }
 
     /// Validate a depth against the tracker's limit. Depth is zero-based and
@@ -166,6 +198,10 @@ impl NestedToolTracker {
             structured_output: None,
         };
         {
+            let mut active = self.active_depths.lock().unwrap_or_else(|e| e.into_inner());
+            active.insert(call_id.clone(), depth);
+        }
+        {
             let mut records = self.records.lock().unwrap_or_else(|e| e.into_inner());
             records.push_back(record);
             while records.len() > self.limits.max_records {
@@ -181,10 +217,38 @@ impl NestedToolTracker {
         })
     }
 
+    /// Resolve the child depth authoritatively from `parent_call_id` (using
+    /// `active_depths`, never trusting caller JSON depth) and begin the call.
+    pub fn begin_for_parent(
+        &self,
+        parent_call_id: Option<&str>,
+        fallback_parent_depth: usize,
+        tool_name: impl Into<String>,
+        arguments: serde_json::Value,
+        origin: Option<ToolOrigin>,
+    ) -> Result<NestedToolCall, LoomError> {
+        let parent_depth = match parent_call_id {
+            Some(parent) => self.active_depth(parent).unwrap_or(fallback_parent_depth),
+            None => fallback_parent_depth,
+        };
+        let depth = parent_depth.checked_add(1).ok_or_else(|| {
+            LoomError::new(ErrorKind::InvalidRequest, "nested tool depth overflow")
+        })?;
+        self.begin(parent_call_id, depth, tool_name, arguments, origin)
+    }
+
     /// Begin a nested call from a host request, incrementing parent depth and
-    /// narrowing (never widening) the tracker depth limit.
+    /// narrowing (never widening) the tracker depth limit. When
+    /// `parent_call_id` is active in the tracker, the active depth is a floor
+    /// so callers can never lower depth.
     pub fn begin_request(&self, request: NestedToolRequest) -> Result<NestedToolCall, LoomError> {
-        let depth = request.parent_depth.checked_add(1).ok_or_else(|| {
+        let authoritative_parent_depth = request
+            .parent_call_id
+            .as_deref()
+            .and_then(|parent| self.active_depth(parent))
+            .map(|active| active.max(request.parent_depth))
+            .unwrap_or(request.parent_depth);
+        let depth = authoritative_parent_depth.checked_add(1).ok_or_else(|| {
             LoomError::new(ErrorKind::InvalidRequest, "nested tool depth overflow")
         })?;
         let max_depth = request
@@ -204,6 +268,7 @@ impl NestedToolTracker {
     /// Mark a started call finished from its tool result. Returns false when
     /// the call id is unknown (for example evicted from the bounded history).
     pub fn finish(&self, call_id: &str, result: &ToolResult) -> bool {
+        self.unregister_active_call(call_id);
         let mut records = self.records.lock().unwrap_or_else(|e| e.into_inner());
         let Some(record) = records.iter_mut().find(|record| record.call_id == call_id) else {
             return false;
@@ -223,6 +288,7 @@ impl NestedToolTracker {
 
     /// Mark a recorded call cancelled. Returns false when unknown.
     pub fn cancel(&self, call_id: &str) -> bool {
+        self.unregister_active_call(call_id);
         let mut records = self.records.lock().unwrap_or_else(|e| e.into_inner());
         let Some(record) = records.iter_mut().find(|record| record.call_id == call_id) else {
             return false;

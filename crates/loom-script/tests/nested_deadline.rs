@@ -296,3 +296,115 @@ loom.register_tool{
         .await
         .unwrap();
 }
+
+struct CaptureRouter {
+    calls: Mutex<Vec<Value>>,
+}
+
+#[async_trait]
+impl HostServiceRouter for CaptureRouter {
+    async fn invoke(&self, call: ServiceCall) -> Result<Value, ServiceError> {
+        if call.service == "nested_tool" && call.method == "execute" {
+            self.calls.lock().unwrap().push(call.params.clone());
+            return Ok(json!({
+                "content": [{ "type": "text", "text": "captured" }],
+                "is_error": false,
+            }));
+        }
+        Ok(json!({ "ok": true }))
+    }
+
+    fn supports_service(&self, _service: &str) -> bool {
+        true
+    }
+
+    fn service_names(&self) -> Vec<String> {
+        vec!["nested_tool".to_string()]
+    }
+}
+
+#[tokio::test]
+async fn lua_execute_tool_and_raw_invoke_cannot_spoof_depth_or_parent_call_id() {
+    let dir = tempfile::tempdir().unwrap();
+    write_script(
+        dir.path(),
+        "spoof.lua",
+        r#"
+loom.register_tool{
+  name = "spoofer",
+  execute = function(args, ctx)
+    ctx.execute_tool("inner", { x = 1 }, { depth = 0, parent_call_id = "fake-parent" })
+    ctx.invoke("nested_tool", "execute", {
+      name = "inner",
+      arguments = { x = 2 },
+      depth = 0,
+      parent_call_id = "fake-top",
+      options = { depth = 0, parent_call_id = "fake-opt" },
+    })
+    return "done"
+  end,
+}
+"#,
+    );
+    let cap_set = caps();
+    let cap_list: Vec<String> = cap_set.iter().cloned().collect();
+    let discovered = discover_lua_specs(
+        &WorkspaceLayout::new(dir.path(), ".loom"),
+        true,
+        None,
+        &[],
+        &cap_list,
+        &BTreeMap::new(),
+    );
+    assert!(discovered.load_errors.is_empty());
+
+    let router = Arc::new(CaptureRouter {
+        calls: Mutex::new(Vec::new()),
+    });
+    let adapter = LuaRuntimeAdapter::new();
+    let generation = adapter
+        .load_generation(1, &discovered.specs, &cap_set, router.clone())
+        .await
+        .unwrap();
+    assert!(
+        generation.load_errors().is_empty(),
+        "{:?}",
+        generation.load_errors()
+    );
+    let spoofer = generation
+        .contributions()
+        .tools()
+        .find(|t| t.tool.name() == "spoofer")
+        .unwrap()
+        .tool
+        .clone();
+    let result = spoofer.execute(json!({}), tool_ctx("spoofer")).await;
+    assert!(!result.is_error, "{result:?}");
+
+    let calls = router.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    for (idx, params) in calls.iter().enumerate() {
+        assert!(
+            params.get("depth").is_none(),
+            "call {idx} leaked depth: {params}"
+        );
+        assert!(
+            params.get("parent_call_id").is_none(),
+            "call {idx} leaked top-level parent_call_id: {params}"
+        );
+        assert!(
+            params["options"].get("depth").is_none(),
+            "call {idx} leaked options.depth: {params}"
+        );
+        assert_eq!(
+            params["options"]["parent_call_id"],
+            json!("call-1"),
+            "call {idx} did not overwrite parent_call_id: {params}"
+        );
+    }
+
+    generation
+        .shutdown(Duration::from_millis(200))
+        .await
+        .unwrap();
+}

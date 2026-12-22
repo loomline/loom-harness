@@ -23,7 +23,7 @@ use tokio::task::JoinHandle;
 use crate::adapter::config::{RpcLaunchSpec, RpcLimitsConfig};
 use crate::adapter::protocol::{ServiceInvokeParams, service_error_to_rpc};
 use crate::adapter::transport_io::{
-    configure_tokio_process_group, read_bounded_json_line, stderr_loop,
+    configure_tokio_process_group, read_bounded_json_line, sanitize_nested_tool_params, stderr_loop,
 };
 use crate::codec::LfCodec;
 use crate::process::RpcExit;
@@ -78,6 +78,7 @@ struct ScopeState {
     default_scope: AbiExecutionScope,
     active_scope: Option<AbiExecutionScope>,
     call_scopes: HashMap<String, AbiExecutionScope>,
+    tool_call_depths: HashMap<String, usize>,
 }
 
 struct ConnState {
@@ -122,6 +123,7 @@ impl Drop for ScopeGuard {
     fn drop(&mut self) {
         let mut scopes = self.inner.lock_scopes();
         scopes.call_scopes.remove(&self.call_id);
+        scopes.tool_call_depths.remove(&self.call_id);
     }
 }
 
@@ -267,6 +269,7 @@ impl RpcAsyncTransport {
                 default_scope,
                 active_scope: None,
                 call_scopes: HashMap::new(),
+                tool_call_depths: HashMap::new(),
             }),
             next_id: AtomicU64::new(1),
             frame_tx: Mutex::new(Some(frame_tx)),
@@ -344,6 +347,26 @@ impl RpcAsyncTransport {
         scopes
             .call_scopes
             .insert(call_id.to_string(), scope.clone());
+        ScopeGuard {
+            inner: Arc::clone(&self.inner),
+            call_id: call_id.to_string(),
+        }
+    }
+
+    pub(crate) fn enter_tool_call_scope(
+        &self,
+        call_id: &str,
+        scope: &AbiExecutionScope,
+        nested_depth: usize,
+    ) -> ScopeGuard {
+        let mut scopes = self.inner.lock_scopes();
+        scopes.active_scope = Some(scope.clone());
+        scopes
+            .call_scopes
+            .insert(call_id.to_string(), scope.clone());
+        scopes
+            .tool_call_depths
+            .insert(call_id.to_string(), nested_depth);
         ScopeGuard {
             inner: Arc::clone(&self.inner),
             call_id: call_id.to_string(),
@@ -474,6 +497,26 @@ impl TransportInner {
             .active_scope
             .clone()
             .unwrap_or_else(|| scopes.default_scope.clone())
+    }
+
+    fn resolve_nested_tool_caller(&self, call_id: Option<&str>) -> Option<String> {
+        let scopes = self.lock_scopes();
+        if let Some(id) = call_id
+            && scopes.tool_call_depths.contains_key(id)
+        {
+            let prefix = format!("{id}:");
+            return scopes
+                .tool_call_depths
+                .iter()
+                .filter(|(k, _)| *k == id || k.starts_with(&prefix))
+                .max_by_key(|(_, depth)| *depth)
+                .map(|(k, _)| k.clone());
+        }
+        scopes
+            .tool_call_depths
+            .iter()
+            .max_by_key(|(_, depth)| *depth)
+            .map(|(id, _)| id.clone())
     }
 
     async fn send_value(&self, value: &Value) -> Result<(), LoomError> {
@@ -786,6 +829,13 @@ impl TransportInner {
             );
         }
         let scope = self.resolve_service_scope(parsed.call_id.as_deref());
+        let mut service_params = parsed.params;
+        if parsed.service == loom_ext::abi::SERVICE_NESTED_TOOL
+            && matches!(parsed.method.as_str(), "execute" | "execute_tool")
+        {
+            let parent_call_id = self.resolve_nested_tool_caller(parsed.call_id.as_deref());
+            sanitize_nested_tool_params(&mut service_params, parent_call_id.as_deref());
+        }
         let call = ServiceCall {
             extension_id: self.extension_id.clone(),
             generation: self.generation,
@@ -793,7 +843,7 @@ impl TransportInner {
             cancel: CancellationToken::new(),
             service: parsed.service,
             method: parsed.method,
-            params: parsed.params,
+            params: service_params,
         };
         self.router
             .invoke(call)

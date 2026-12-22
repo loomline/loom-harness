@@ -216,11 +216,11 @@ impl ToolLoadout {
     }
 
     /// Deny a tool for this loadout and drop any explicit activation.
+    ///
+    /// Recording a `Hidden` tool in `denied` keeps it blocked from nested
+    /// invocation as well; `Hidden` tools remain un-activatable for the model.
     pub fn disable(&mut self, name: &str) -> bool {
-        let Some(descriptor) = self.descriptor(name) else {
-            return false;
-        };
-        if descriptor.exposure == ToolExposure::Hidden {
+        if self.descriptor(name).is_none() {
             return false;
         }
         self.enabled.remove(name);

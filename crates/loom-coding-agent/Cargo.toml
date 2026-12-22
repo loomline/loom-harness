@@ -47,6 +47,7 @@ toml = "0.8"
 regex = "1"
 ring = "0.17"
 glob = "0.3"
+ignore = "0.4"
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]

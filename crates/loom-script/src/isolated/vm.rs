@@ -42,7 +42,6 @@ pub(crate) struct ActiveVmCall {
     pub(crate) updates: Option<ToolUpdateSender>,
     pub(crate) deadline: Option<Instant>,
     pub(crate) call_id: Option<String>,
-    pub(crate) nested_depth: usize,
 }
 
 enum VmCommand {
@@ -67,7 +66,6 @@ enum VmCommand {
         args: JsonValue,
         call_id: String,
         tool_name: String,
-        nested_depth: usize,
         scope: AbiExecutionScope,
         cancel: CancellationToken,
         cancel_flag: Arc<AtomicBool>,
@@ -361,7 +359,6 @@ impl IsolatedVm {
         args: JsonValue,
         call_id: String,
         tool_name: String,
-        nested_depth: usize,
         scope: AbiExecutionScope,
         cancel: CancellationToken,
         updates: Option<ToolUpdateSender>,
@@ -377,7 +374,6 @@ impl IsolatedVm {
             args,
             call_id,
             tool_name,
-            nested_depth,
             scope,
             cancel: cancel.clone(),
             cancel_flag: Arc::clone(&cancel_flag),
@@ -546,7 +542,6 @@ fn dispatch_vm_command(
                 cancel_flag,
                 None,
                 None,
-                0,
                 |lua, state| {
                     let event_val = json_to_lua(lua, &payload)
                         .map_err(|e| format!("failed to convert callback payload: {e}"))?;
@@ -562,7 +557,6 @@ fn dispatch_vm_command(
             args,
             call_id,
             tool_name,
-            nested_depth,
             scope,
             cancel,
             cancel_flag,
@@ -581,7 +575,6 @@ fn dispatch_vm_command(
                 cancel_flag,
                 updates,
                 Some(call_id.clone()),
-                nested_depth,
                 |lua, state| {
                     let args_val = json_to_lua(lua, &args)
                         .map_err(|e| format!("failed to convert tool arguments: {e}"))?;
@@ -612,7 +605,6 @@ fn dispatch_vm_command(
                 cancel_flag,
                 None,
                 None,
-                0,
                 |lua, state| {
                     let args_val =
                         Value::String(lua.create_string(&args).map_err(|e| e.to_string())?);
@@ -874,7 +866,6 @@ fn execute_script_on_vm(
             updates: None,
             deadline: Some(at),
             call_id: None,
-            nested_depth: 0,
         });
     }
     *active_cancel.borrow_mut() = Some(cancel_flag);
@@ -913,7 +904,6 @@ fn invoke_on_vm<F>(
     cancel_flag: Arc<AtomicBool>,
     updates: Option<ToolUpdateSender>,
     call_id: Option<String>,
-    nested_depth: usize,
     build_args: F,
 ) -> Result<LuaReply, String>
 where
@@ -929,7 +919,6 @@ where
         updates,
         deadline: Some(at),
         call_id,
-        nested_depth,
     });
     let result = (|| {
         let callbacks: mlua::Table = lua
