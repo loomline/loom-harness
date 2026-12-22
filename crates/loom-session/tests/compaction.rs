@@ -762,17 +762,27 @@ fn keep_turns_preserves_trailing_unanswered_user_turn_without_consuming_budget()
         ]
     );
 
-    // keep_turns=2 with 2 completed turns + trailing unanswered u3 has nothing
-    // eligible to summarize.
+    // keep_turns=2 with 2 completed turns + trailing unanswered u3:
+    // non-forced planning keeps both completed turns verbatim, while forced
+    // compaction (overflow recovery / manual `/compact`) falls back to
+    // summarizing the oldest completed turn so the session can recover.
     let keep_two = CompactionConfig {
         keep_turns: 2,
         ..config.clone()
     };
     assert!(plan_compaction(&session, &keep_two).unwrap().is_none());
-    assert!(
-        plan_compaction_forced(&session, &keep_two)
-            .unwrap()
-            .is_none()
+    let forced = plan_compaction_forced(&session, &keep_two)
+        .unwrap()
+        .expect("forced compaction falls back to compacting oldest turn on overflow");
+    assert_eq!(forced.replaces_up_to, "a1");
+    assert_eq!(forced.first_kept_entry_id.as_deref(), Some("u2"));
+    assert_eq!(
+        forced.kept_messages,
+        vec![
+            Message::user("u2"),
+            Message::assistant_text("a2"),
+            Message::user("u3"),
+        ]
     );
 
     // keep_turns=0 summarizes both completed turns and keeps trailing u3.

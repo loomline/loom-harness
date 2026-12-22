@@ -368,6 +368,7 @@ fn split_at_plan(
     session: &Session,
     config: &CompactionConfig,
     use_token_budget: bool,
+    allow_pending_turn_fallback: bool,
     split_at: impl FnOnce(&[(Option<EntryId>, Message)], &[Vec<usize>], usize) -> usize,
 ) -> Result<Option<CompactionPlan>, LoomError> {
     let path = session.current_path()?;
@@ -393,10 +394,19 @@ fn split_at_plan(
     }
     let turns = build_turns(&effective);
     let completed = completed_turn_count(&effective, &turns);
-    if completed <= config.keep_turns {
+    // Prefer preserving `keep_turns` completed turns plus the trailing
+    // unanswered user prompt. When forced (overflow recovery or explicit
+    // `/compact`) and `completed <= keep_turns`, fall back to `turns.len()` so
+    // an overflowing prompt after `keep_turns` large turns can still compact
+    // the oldest completed turn(s) instead of returning `None`.
+    let effective_turns = if completed > config.keep_turns {
+        completed
+    } else if allow_pending_turn_fallback && turns.len() > config.keep_turns {
+        turns.len()
+    } else {
         return Ok(None);
-    }
-    let split_at = split_at(&effective, &turns, completed);
+    };
+    let split_at = split_at(&effective, &turns, effective_turns);
     build_plan(&effective, &path, &turns, split_at)
 }
 
@@ -409,8 +419,8 @@ fn plan_compaction_with(
     if !force && !needs_compaction(&projected, config) {
         return Ok(None);
     }
-    split_at_plan(session, config, true, |_, _, completed| {
-        completed - config.keep_turns
+    split_at_plan(session, config, true, force, |_, _, effective_turns| {
+        effective_turns - config.keep_turns
     })
 }
 
@@ -423,26 +433,32 @@ pub fn plan_partial_compaction(
     config: &CompactionConfig,
     target_tokens: usize,
 ) -> Result<Option<CompactionPlan>, LoomError> {
-    split_at_plan(session, config, false, |effective, turns, completed| {
-        let max_summable = completed - config.keep_turns;
-        let turn_tokens: Vec<usize> = turns
-            .iter()
-            .map(|turn| {
-                turn.iter()
-                    .map(|&idx| estimate_message_tokens(&effective[idx].1))
-                    .sum()
-            })
-            .collect();
-        for candidate in 1..=max_summable {
-            let remaining: usize = turn_tokens[candidate..].iter().sum();
-            if remaining <= target_tokens {
-                return candidate;
+    split_at_plan(
+        session,
+        config,
+        false,
+        false,
+        |effective, turns, completed| {
+            let max_summable = completed - config.keep_turns;
+            let turn_tokens: Vec<usize> = turns
+                .iter()
+                .map(|turn| {
+                    turn.iter()
+                        .map(|&idx| estimate_message_tokens(&effective[idx].1))
+                        .sum()
+                })
+                .collect();
+            for candidate in 1..=max_summable {
+                let remaining: usize = turn_tokens[candidate..].iter().sum();
+                if remaining <= target_tokens {
+                    return candidate;
+                }
             }
-        }
-        // Keeping only `keep_turns` is still over target: summarize every turn
-        // older than `keep_turns`.
-        max_summable
-    })
+            // Keeping only `keep_turns` is still over target: summarize every turn
+            // older than `keep_turns`.
+            max_summable
+        },
+    )
 }
 
 /// Race a fallible future against cancellation, polling cancellation first so

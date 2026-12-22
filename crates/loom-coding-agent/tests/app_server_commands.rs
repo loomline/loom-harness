@@ -330,10 +330,20 @@ async fn command_methods_match_repl_resolution_over_app_server() {
     let skill_result = client
         .call(
             "command/run",
-            json!({"session_id": session_id, "name": "review", "arguments": ""}),
+            json!({"session_id": session_id, "name": "review", "arguments": "src/lib.rs"}),
         )
         .await;
-    assert_eq!(skill_result["output"], "Inspect the diff carefully.");
+    let skill_output = skill_result["output"].as_str().expect("skill output");
+    assert!(skill_output.contains("Skill directory:"), "{skill_output}");
+    assert!(
+        skill_output.contains(".loom/skills/review"),
+        "{skill_output}"
+    );
+    assert!(
+        skill_output.contains("Inspect the diff carefully."),
+        "{skill_output}"
+    );
+    assert!(skill_output.contains("src/lib.rs"), "{skill_output}");
 
     let template_result = client
         .call(

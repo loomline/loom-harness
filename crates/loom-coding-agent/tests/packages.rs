@@ -216,9 +216,12 @@ async fn installed_package_loads_extension_and_bundled_resources() {
         "{by_name:?}"
     );
 
-    assert_eq!(
-        session.run_command("pkg-guide", "").await.unwrap(),
-        "Use the package guide."
+    let guide_output = session.run_command("pkg-guide", "").await.unwrap();
+    assert!(guide_output.contains("Skill directory:"), "{guide_output}");
+    assert!(guide_output.contains("skills/guide"), "{guide_output}");
+    assert!(
+        guide_output.contains("Use the package guide."),
+        "{guide_output}"
     );
     assert_eq!(
         session.run_command("review", "src").await.unwrap(),
