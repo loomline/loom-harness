@@ -406,7 +406,14 @@ impl ExtensionUiShared {
 
     async fn show(&self, request: ExtensionUiRequest) -> Result<ExtensionUiHandle, LoomError> {
         validate_ui_document(&request.document)?;
-        if !self.capabilities().supports_interactive_modal() {
+        let capabilities = self.capabilities();
+        if !capabilities.is_enabled() {
+            return Err(invalid_request(
+                REASON_EXTENSION_UI_UNSUPPORTED,
+                "client does not support extension UI",
+            ));
+        }
+        if !capabilities.supports_interactive_modal() {
             return Err(invalid_request(
                 REASON_EXTENSION_UI_UNSUPPORTED,
                 "client does not support interactive extension UI",

@@ -501,6 +501,11 @@ impl RuntimeSession {
         };
         runtime.set_configs(self.config.extension_configs());
         runtime.set_plan_mode(self.is_plan_mode());
+        runtime.set_usage_observer(self.hook_config.summarizer_budget.clone().map(|budget| {
+            Arc::new(move |usage: &loom_core::Usage| {
+                budget.record_usage(usage);
+            }) as loom_ext::extension_session::UsageObserver
+        }));
         runtime.set_model_context(Some(loom_ext::extension_session::ModelRuntimeContext {
             provider: self.provider.clone(),
             model: self.resolved.model.clone(),
@@ -551,9 +556,6 @@ impl RuntimeSession {
         reason: Option<AgentEndReason>,
         error: Option<LoomError>,
     ) -> Result<usize, LoomError> {
-        if !self.is_session_idle() {
-            return Ok(0);
-        }
         let Some(runtime) = self.active_extension_runtime().cloned() else {
             return Ok(0);
         };

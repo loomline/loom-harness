@@ -185,33 +185,43 @@ fn optional_annotation_flag(table: &Table, key: &str, context: &str) -> LuaResul
 pub(crate) fn parse_annotations_with_read_only(
     spec: &Table,
     context: &str,
-    read_only: bool,
-) -> LuaResult<ToolAnnotations> {
+    explicit_read_only: Option<bool>,
+) -> LuaResult<(bool, ToolAnnotations)> {
     match field(spec, "annotations") {
-        Value::Nil => Ok(ToolAnnotations {
-            read_only_hint: read_only,
-            ..ToolAnnotations::default()
-        }),
+        Value::Nil => {
+            let effective = explicit_read_only.unwrap_or(false);
+            Ok((
+                effective,
+                ToolAnnotations {
+                    read_only_hint: effective,
+                    ..ToolAnnotations::default()
+                },
+            ))
+        }
         Value::Table(table) => {
             let explicit_hint = optional_annotation_flag(&table, "read_only_hint", context)?;
-            let read_only_hint = match explicit_hint {
-                None => read_only,
-                Some(hint) if hint == read_only => hint,
-                Some(hint) => {
+            let effective = match (explicit_read_only, explicit_hint) {
+                (Some(ro), Some(hint)) if ro != hint => {
                     return Err(reg_err(format!(
-                        "{context}: `read_only` ({read_only}) conflicts with `annotations.read_only_hint` ({hint})"
+                        "{context}: `read_only` ({ro}) conflicts with `annotations.read_only_hint` ({hint})"
                     )));
                 }
+                (Some(ro), _) => ro,
+                (None, Some(hint)) => hint,
+                (None, None) => false,
             };
-            Ok(ToolAnnotations {
-                read_only_hint,
-                destructive_hint: annotation_flag(&table, "destructive_hint", context)?,
-                idempotent_hint: annotation_flag(&table, "idempotent_hint", context)?,
-                open_world_hint: annotation_flag(&table, "open_world_hint", context)?,
-                file_edit_hint: annotation_flag(&table, "file_edit_hint", context)?,
-                shell_command_arg: annotation_shell_command_arg(&table, context)?,
-                path_arg: annotation_path_arg(&table, context)?,
-            })
+            Ok((
+                effective,
+                ToolAnnotations {
+                    read_only_hint: effective,
+                    destructive_hint: annotation_flag(&table, "destructive_hint", context)?,
+                    idempotent_hint: annotation_flag(&table, "idempotent_hint", context)?,
+                    open_world_hint: annotation_flag(&table, "open_world_hint", context)?,
+                    file_edit_hint: annotation_flag(&table, "file_edit_hint", context)?,
+                    shell_command_arg: annotation_shell_command_arg(&table, context)?,
+                    path_arg: annotation_path_arg(&table, context)?,
+                },
+            ))
         }
         other => Err(reg_err(format!(
             "{context}: `annotations` must be a table, got {}",

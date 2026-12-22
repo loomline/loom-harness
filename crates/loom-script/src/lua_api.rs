@@ -320,9 +320,9 @@ pub(crate) fn setup_lua(lua: &Lua, state: &Rc<RefCell<SetupState>>) -> LuaResult
             }
             Some(millis) => Some(Duration::from_millis(millis)),
         };
-        let read_only = match field(&spec, "read_only") {
-            Value::Nil => false,
-            Value::Boolean(value) => value,
+        let explicit_read_only = match field(&spec, "read_only") {
+            Value::Nil => None,
+            Value::Boolean(value) => Some(value),
             other => {
                 return Err(reg_err(format!(
                     "{context}: `read_only` must be a boolean, got {}",
@@ -351,7 +351,8 @@ pub(crate) fn setup_lua(lua: &Lua, state: &Rc<RefCell<SetupState>>) -> LuaResult
         let exposure = parse_exposure(&spec, &context)?;
         let namespace = parse_namespace(&spec, &context)?;
         let default_active = parse_default_active(&spec, &context, exposure)?;
-        let annotations = parse_annotations_with_read_only(&spec, &context, read_only)?;
+        let (read_only, annotations) =
+            parse_annotations_with_read_only(&spec, &context, explicit_read_only)?;
         let execute = required_function(&spec, "execute", &context)?;
         let callback_key = next_key(&state_ref, "tool", &name);
         store_callback(lua, &callback_key, execute)?;

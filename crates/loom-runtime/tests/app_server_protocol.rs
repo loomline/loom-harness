@@ -554,9 +554,10 @@ async fn factory_default_backend_reports_accurate_session_info() {
     assert_eq!(info.model.as_deref(), Some("embed-model"));
     assert_eq!(info.permission_mode.as_deref(), Some("default"));
     assert_eq!(info.thinking_level.as_deref(), Some("low"));
-    let plan = info.plan.expect("plan state");
-    assert!(!plan.active);
-    assert_eq!(plan.contents, None);
+    assert!(
+        info.plan.is_none(),
+        "default runtime hooks without a plan state must not leak plan info"
+    );
     assert!(backend.approval_recorder().is_some());
     backend.set_thinking_level("high").await.unwrap();
     assert_eq!(

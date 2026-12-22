@@ -389,7 +389,16 @@ fn install_tool_registration(
                 }
                 Some(ms) => Some(Duration::from_millis(ms)),
             };
-            let read_only = optional_bool(&spec, "read_only", &context)?;
+            let explicit_read_only = match field(&spec, "read_only") {
+                Value::Nil => None,
+                Value::Boolean(value) => Some(value),
+                other => {
+                    return Err(reg_err(format!(
+                        "{context}: `read_only` must be a boolean, got {}",
+                        other.type_name()
+                    )));
+                }
+            };
             let scope = match field(&spec, "scope") {
                 Value::Nil => ToolScope::All,
                 Value::String(s) => match s.to_string_lossy().as_str() {
@@ -411,7 +420,8 @@ fn install_tool_registration(
             let exposure = parse_exposure(&spec, &context)?;
             let namespace = parse_namespace(&spec, &context)?;
             let default_active = parse_default_active(&spec, &context, exposure)?;
-            let annotations = parse_annotations_with_read_only(&spec, &context, read_only)?;
+            let (read_only, annotations) =
+                parse_annotations_with_read_only(&spec, &context, explicit_read_only)?;
             let execute = required_function(&spec, "execute", &context)?;
             let callback_key = st.borrow_mut().next_key("tool", &name);
             store_callback(lua, &callback_key, execute)?;
