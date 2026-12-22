@@ -251,12 +251,6 @@ SOURCE_ALLOWLIST: tuple[AllowlistEntry, ...] = (
         substring="builtin:",
         reason="legacy loom-ext builtin: origin prefix check slated for removal in Phase 1",
     ),
-    AllowlistEntry(
-        path="crates/loom-runtime/src/session/build.rs",
-        rule="plan-mode",
-        substring="plan_mode",
-        reason="legacy loom-runtime plan_mode host metadata slated for removal in Phase 4/5",
-    ),
 )
 
 

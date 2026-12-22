@@ -1,0 +1,279 @@
+//! ABI host services and [`RuntimeExtensionController`] backed by `loom-ext-host`.
+
+pub mod admission;
+pub mod jobs;
+pub mod nested_tool;
+pub mod session_control;
+pub mod session_log;
+#[cfg(feature = "app-server")]
+pub mod ui_bridge;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use loom_core::NestedToolLimits;
+use loom_ext::abi::{
+    HostCapabilities, InputAdmissionPredicate, RuntimeAdapter, ServiceHandler, UiBrokerBackend,
+};
+use loom_ext_host::{
+    CompositeExtensionHost, DefaultInputAdmissionService, ExtensionRuntimeSettings, FsCacheService,
+    LazyBusService, MemoryCacheService, ReloadPolicy, ScopedJobService, ScopedUiService,
+};
+use loom_session::SessionStore;
+
+pub use admission::RuntimeInputAdmitter;
+pub use jobs::{
+    JOB_RECORD_KIND, ModelRuntimeContext, RuntimeJobExecutor, UsageObserver,
+    build_model_complete_sink, recover_abandoned_jobs,
+};
+pub use nested_tool::RuntimeNestedToolService;
+pub use session_control::{
+    QueuedControlRequest, RuntimeSessionControlService, scope_turn_callback,
+};
+pub use session_log::RuntimeSessionLogService;
+#[cfg(feature = "app-server")]
+pub use ui_bridge::RuntimeUiBrokerBridge;
+
+/// Returns standard host capabilities plus the operation tokens required by the
+/// standard `loom-ext-host` services (`jobs:*`, `turn:read`, `ui:descriptor`).
+pub fn default_host_capabilities() -> HostCapabilities {
+    HostCapabilities::standard()
+        .with_capability("jobs:submit")
+        .with_capability("jobs:cancel")
+        .with_capability("jobs:read")
+        .with_capability("turn:read")
+        .with_capability("ui:descriptor")
+}
+
+/// High-level controller bundling a [`CompositeExtensionHost`] and all wired
+/// ABI host services for one runtime host.
+pub struct RuntimeExtensionController {
+    pub host: Arc<CompositeExtensionHost>,
+    pub admission: Arc<DefaultInputAdmissionService>,
+    pub admitter: Arc<RuntimeInputAdmitter>,
+    pub jobs: Arc<ScopedJobService>,
+    pub job_executor: Arc<RuntimeJobExecutor>,
+    pub ui: Arc<ScopedUiService>,
+    pub session_log: Arc<RuntimeSessionLogService>,
+    pub session_control: Arc<RuntimeSessionControlService>,
+    pub nested_tool: Arc<RuntimeNestedToolService>,
+    pub bus: Arc<LazyBusService>,
+    pub cache: Arc<dyn ServiceHandler>,
+}
+
+impl RuntimeExtensionController {
+    pub fn builder(store: Arc<dyn SessionStore>) -> RuntimeExtensionControllerBuilder {
+        RuntimeExtensionControllerBuilder::new(store)
+    }
+
+    pub fn host(&self) -> Arc<CompositeExtensionHost> {
+        Arc::clone(&self.host)
+    }
+
+    /// Cancels active jobs and clears per-session admission, control, state,
+    /// and UI state for `session_id`.
+    pub async fn clear_session(&self, session_id: &str) {
+        self.jobs.cancel_session(session_id).await;
+        self.admitter.clear_session(session_id);
+        self.session_control.clear_active_cancel(session_id);
+        self.session_control
+            .clear_control_requests_for_session(session_id);
+        self.session_log.clear_state_updates_for_session(session_id);
+        self.ui.clear_session(session_id);
+    }
+}
+
+/// Builder for [`RuntimeExtensionController`].
+pub struct RuntimeExtensionControllerBuilder {
+    store: Arc<dyn SessionStore>,
+    adapters: Vec<Arc<dyn RuntimeAdapter>>,
+    default_runtime: Option<String>,
+    capabilities: HostCapabilities,
+    settings: ExtensionRuntimeSettings,
+    reload_policy: Option<Arc<dyn ReloadPolicy>>,
+    predicates: Vec<Arc<dyn InputAdmissionPredicate>>,
+    custom_services: Vec<Arc<dyn ServiceHandler>>,
+    cache_root: Option<PathBuf>,
+    job_log_namespace: Option<String>,
+    ui_broker: Option<Arc<dyn UiBrokerBackend>>,
+    model_context: Option<ModelRuntimeContext>,
+    usage_observer: Option<UsageObserver>,
+    nested_tool_limits: NestedToolLimits,
+}
+
+impl RuntimeExtensionControllerBuilder {
+    pub fn new(store: Arc<dyn SessionStore>) -> Self {
+        Self {
+            store,
+            adapters: Vec::new(),
+            default_runtime: None,
+            capabilities: default_host_capabilities(),
+            settings: ExtensionRuntimeSettings::default(),
+            reload_policy: None,
+            predicates: Vec::new(),
+            custom_services: Vec::new(),
+            cache_root: None,
+            job_log_namespace: None,
+            ui_broker: None,
+            model_context: None,
+            usage_observer: None,
+            nested_tool_limits: NestedToolLimits::default(),
+        }
+    }
+
+    pub fn with_adapter(mut self, adapter: Arc<dyn RuntimeAdapter>) -> Self {
+        self.adapters.push(adapter);
+        self
+    }
+
+    pub fn with_default_runtime(mut self, runtime_kind: impl Into<String>) -> Self {
+        self.default_runtime = Some(runtime_kind.into());
+        self
+    }
+
+    pub fn with_capabilities(mut self, capabilities: HostCapabilities) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
+
+    pub fn with_capability(mut self, capability: impl AsRef<str>) -> Self {
+        self.capabilities = self.capabilities.with_capability(capability);
+        self
+    }
+
+    pub fn with_settings(mut self, settings: ExtensionRuntimeSettings) -> Self {
+        self.settings = settings;
+        self
+    }
+
+    pub fn with_reload_policy(mut self, policy: Arc<dyn ReloadPolicy>) -> Self {
+        self.reload_policy = Some(policy);
+        self
+    }
+
+    pub fn with_admission_predicate(mut self, predicate: Arc<dyn InputAdmissionPredicate>) -> Self {
+        self.predicates.push(predicate);
+        self
+    }
+
+    pub fn with_service(mut self, handler: Arc<dyn ServiceHandler>) -> Self {
+        self.custom_services.push(handler);
+        self
+    }
+
+    /// Uses [`FsCacheService`] rooted at `root` when `Some`, or
+    /// [`MemoryCacheService`] for workspace-less hosts when `None`.
+    pub fn with_cache_root(mut self, root: Option<PathBuf>) -> Self {
+        self.cache_root = root;
+        self
+    }
+
+    pub fn with_job_log_namespace(mut self, namespace: impl Into<String>) -> Self {
+        self.job_log_namespace = Some(namespace.into());
+        self
+    }
+
+    pub fn with_ui_broker(mut self, broker: Arc<dyn UiBrokerBackend>) -> Self {
+        self.ui_broker = Some(broker);
+        self
+    }
+
+    pub fn with_model_context(mut self, context: Option<ModelRuntimeContext>) -> Self {
+        self.model_context = context;
+        self
+    }
+
+    pub fn with_usage_observer(mut self, observer: Option<UsageObserver>) -> Self {
+        self.usage_observer = observer;
+        self
+    }
+
+    pub fn with_nested_tool_limits(mut self, limits: NestedToolLimits) -> Self {
+        self.nested_tool_limits = limits;
+        self
+    }
+
+    pub fn build(self) -> RuntimeExtensionController {
+        let admission = Arc::new(DefaultInputAdmissionService::new());
+        for predicate in self.predicates {
+            admission.add_predicate(predicate);
+        }
+        let admitter = Arc::new(RuntimeInputAdmitter::new(
+            Arc::clone(&self.store),
+            self.settings.clone(),
+            Arc::clone(&admission),
+        ));
+        admission.set_admitter(Arc::clone(&admitter) as Arc<dyn loom_ext_host::InputAdmitter>);
+
+        let mut jobs = ScopedJobService::new();
+        if let Some(namespace) = self.job_log_namespace {
+            jobs = jobs.with_log_namespace(namespace);
+        }
+        let jobs = Arc::new(jobs);
+        let job_executor = Arc::new(RuntimeJobExecutor::new(
+            Arc::clone(&self.store),
+            self.settings.clone(),
+        ));
+        job_executor.set_model_context(self.model_context);
+        job_executor.set_usage_observer(self.usage_observer);
+        jobs.set_executor(Arc::clone(&job_executor) as Arc<dyn loom_ext_host::JobExecutor>);
+
+        let ui = Arc::new(ScopedUiService::new());
+        if let Some(broker) = self.ui_broker {
+            ui.set_broker(broker);
+        }
+
+        let session_log = Arc::new(RuntimeSessionLogService::new(Arc::clone(&self.store)));
+        let session_control = Arc::new(RuntimeSessionControlService::new(Arc::clone(&admission)));
+        let nested_tool = Arc::new(RuntimeNestedToolService::with_limits(
+            self.nested_tool_limits,
+        ));
+        let bus = Arc::new(LazyBusService::new());
+        let cache: Arc<dyn ServiceHandler> = match self.cache_root {
+            Some(root) => Arc::new(FsCacheService::new(root)),
+            None => Arc::new(MemoryCacheService::new()),
+        };
+
+        let mut host_builder = CompositeExtensionHost::builder()
+            .with_capabilities(self.capabilities.tokens().iter().map(str::to_string))
+            .with_lazy_bus(Arc::clone(&bus))
+            .with_jobs(Arc::clone(&jobs))
+            .with_ui(Arc::clone(&ui))
+            .with_admission(Arc::clone(&admission))
+            .with_service(Arc::clone(&session_log) as Arc<dyn ServiceHandler>)
+            .with_service(Arc::clone(&session_control) as Arc<dyn ServiceHandler>)
+            .with_service(Arc::clone(&nested_tool) as Arc<dyn ServiceHandler>)
+            .with_service(Arc::clone(&cache));
+
+        if let Some(default_runtime) = self.default_runtime {
+            host_builder = host_builder.with_default_runtime(default_runtime);
+        }
+        if let Some(policy) = self.reload_policy {
+            host_builder = host_builder.with_reload_policy(policy);
+        }
+        for adapter in self.adapters {
+            host_builder = host_builder.with_adapter(adapter);
+        }
+        for service in self.custom_services {
+            host_builder = host_builder.with_service(service);
+        }
+
+        let host = Arc::new(host_builder.build());
+        admitter.set_host(Arc::downgrade(&host));
+        jobs.set_completion_sink(build_model_complete_sink(Arc::downgrade(&host)));
+
+        RuntimeExtensionController {
+            host,
+            admission,
+            admitter,
+            jobs,
+            job_executor,
+            ui,
+            session_log,
+            session_control,
+            nested_tool,
+            bus,
+            cache,
+        }
+    }
+}

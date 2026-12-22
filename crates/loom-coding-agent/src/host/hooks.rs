@@ -360,7 +360,16 @@ pub(crate) fn build_runtime_hooks(
     }));
     hooks.permission_broker = permission_broker;
     hooks.default_permission_mode = Some(PermissionMode::BYPASS.to_string());
-    hooks.plan_state = Some(Arc::new(CodingPlanState::new(plan)));
+    hooks.plan_state = Some(Arc::new(CodingPlanState::new(plan.clone())));
+    let scope_plan = plan;
+    hooks = hooks.with_scope_metadata_provider(move || {
+        let mut metadata = std::collections::BTreeMap::new();
+        metadata.insert(
+            "plan_mode".to_string(),
+            serde_json::json!(scope_plan.is_active()),
+        );
+        metadata
+    });
     hooks.command_handlers = coding_command_handlers(state, &disabled);
     hooks.env_keys = Some(EnvKeys::new("LOOM_MODEL", "LOOM_PROVIDER", "LOOM_BASE_URL"));
     hooks.background_input_hook = Some(Arc::new(CodingBackgroundInputHook {

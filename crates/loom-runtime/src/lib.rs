@@ -54,6 +54,8 @@ pub use context_files::{
 };
 #[cfg(feature = "app-server")]
 pub use extension_ui::{ExtensionUiSlot, SessionExtensionUiBroker, extension_ui_slot};
+#[cfg(all(feature = "extensions", feature = "app-server"))]
+pub use extensions::RuntimeUiBrokerBridge;
 pub use extensions::{
     ExtensionBusSink, ExtensionCacheSink, ResourceMergeOptions, ResourcePolicyFn,
     SessionExtensions, merge_resource_sets, merge_resources, merge_resources_blocking,
@@ -62,6 +64,14 @@ pub use extensions::{
 pub use extensions::{
     InstalledPackage, PackageDiagnostic, PackageLayer, PackageLayerOptions, build_package_manager,
     discover_installed_packages, discover_package_layer, package_manager_config,
+};
+#[cfg(feature = "extensions")]
+pub use extensions::{
+    JOB_RECORD_KIND, ModelRuntimeContext, QueuedControlRequest, RuntimeExtensionController,
+    RuntimeExtensionControllerBuilder, RuntimeInputAdmitter, RuntimeJobExecutor,
+    RuntimeNestedToolService, RuntimeSessionControlService, RuntimeSessionLogService,
+    UsageObserver, abi_services, build_model_complete_sink, default_host_capabilities,
+    recover_abandoned_jobs, scope_turn_callback,
 };
 #[cfg(feature = "packages")]
 pub use loom_packages::PackageValidator;
@@ -89,8 +99,8 @@ pub use services::{
 pub use session::{
     CommandHandler, CommandHandlerFn, ContextUsage, HostExtensionProvider,
     HostUiDescriptorsProvider, PromptAssembler, PromptContext, RuntimeCompactionHandler,
-    RuntimeHooks, RuntimeSession, SessionExtensionProvider, SessionHooks, SessionPlanState,
-    SessionStatus, SimplePlanState, SteerHandle, latest_relevant_usage,
+    RuntimeHooks, RuntimeSession, ScopeMetadataProvider, SessionExtensionProvider, SessionHooks,
+    SessionPlanState, SessionStatus, SimplePlanState, SteerHandle, latest_relevant_usage,
 };
 pub use summarizer::{ProviderSummarizer, render_transcript};
 pub use tools::{AllowAllToolPolicy, ToolOverlay, ToolOverlayPolicy, overlay_tools};

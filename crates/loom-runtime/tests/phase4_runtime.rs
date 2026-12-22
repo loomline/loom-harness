@@ -191,7 +191,9 @@ fn plan_state_none_omits_plan_capability_scope_key_and_session_info() {
         "SessionInfo.plan must be None when plan_state is None"
     );
 
-    // Sanity check: configuring plan_state restores all three.
+    // Sanity check: configuring plan_state restores mode:plan and SessionInfo.plan,
+    // while scope.host stays free of app-specific keys unless the host supplies a
+    // ScopeMetadataProvider.
     let factory2 = Arc::new(RecordingFactory::new(snapshot_with_extension(
         "fake-ext",
         1,
@@ -203,14 +205,25 @@ fn plan_state_none_omits_plan_capability_scope_key_and_session_info() {
         resolved,
         Some(empty_provider()),
         env.options().with_extension_host_factory(factory2.clone()),
-        RuntimeHooks::new().with_plan_state(SimplePlanState::shared()),
+        RuntimeHooks::new()
+            .with_plan_state(SimplePlanState::shared())
+            .with_scope_metadata_provider(|| {
+                let mut metadata = BTreeMap::new();
+                metadata.insert("custom_flag".to_string(), json!(true));
+                metadata
+            }),
     )
     .unwrap();
     assert!(
-        session_with_plan
+        !session_with_plan
             .main_scope()
             .host
-            .contains_key("plan_mode")
+            .contains_key("plan_mode"),
+        "loom-runtime must not hardcode plan_mode into scope.host"
+    );
+    assert_eq!(
+        session_with_plan.main_scope().host.get("custom_flag"),
+        Some(&json!(true))
     );
     assert!(
         factory2.captured()[0]

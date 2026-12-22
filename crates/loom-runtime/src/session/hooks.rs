@@ -65,6 +65,10 @@ pub type BaseToolsProvider = Arc<dyn Fn(&ToolBuildContext<'_>) -> Vec<Arc<dyn To
 /// by an extension provider.
 pub type ProviderPolicy = Arc<dyn Fn(&ResolvedModel) -> Result<(), LoomError> + Send + Sync>;
 
+/// Host callback supplying extra metadata entries merged into
+/// [`ExecutionScope::host`].
+pub type ScopeMetadataProvider = Arc<dyn Fn() -> BTreeMap<String, serde_json::Value> + Send + Sync>;
+
 /// Host callback supplying extra UI descriptors merged with extension-owned UI
 /// descriptors for `ui_descriptor_state`.
 pub type HostUiDescriptorsProvider = Arc<
@@ -196,6 +200,9 @@ pub struct RuntimeHooks {
     /// `PermissionMode::BUILTIN_MODES`.
     pub custom_permission_modes: Vec<String>,
     pub plan_state: Option<Arc<dyn PlanState>>,
+    /// Optional callback supplying host-owned metadata merged into
+    /// [`ExecutionScope::host`].
+    pub scope_metadata_provider: Option<ScopeMetadataProvider>,
     /// Optional callback contributing host-owned UI descriptors without
     /// wrapping the app-server backend.
     pub host_ui_descriptors: Option<HostUiDescriptorsProvider>,
@@ -261,6 +268,7 @@ impl Default for RuntimeHooks {
             default_permission_mode: Some(PermissionMode::DEFAULT.to_string()),
             custom_permission_modes: Vec::new(),
             plan_state: None,
+            scope_metadata_provider: None,
             host_ui_descriptors: None,
             extension_provider: None,
             extension_host: None,
@@ -389,6 +397,15 @@ impl RuntimeHooks {
 
     pub fn with_plan_state(mut self, plan_state: Arc<dyn PlanState>) -> Self {
         self.plan_state = Some(plan_state);
+        self
+    }
+
+    /// Supply host-owned metadata merged into [`ExecutionScope::host`].
+    pub fn with_scope_metadata_provider<F>(mut self, provider: F) -> Self
+    where
+        F: Fn() -> BTreeMap<String, serde_json::Value> + Send + Sync + 'static,
+    {
+        self.scope_metadata_provider = Some(Arc::new(provider));
         self
     }
 

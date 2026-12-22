@@ -56,7 +56,7 @@ use hooks::PlanState;
 pub use hooks::{
     BaseToolsProvider, CommandHandler, CommandHandlerFn, HostUiDescriptorsProvider,
     PlanState as SessionPlanState, PromptAssembler, PromptContext, ProviderPolicy, RuntimeHooks,
-    RuntimeHooks as SessionHooks, SimplePlanState, ToolBuildContext,
+    RuntimeHooks as SessionHooks, ScopeMetadataProvider, SimplePlanState, ToolBuildContext,
 };
 pub use seams::{
     BackgroundInputHook, ExtensionLoadPolicy, ModelConfigValidator, RebuildHook, RebuildView,
@@ -257,12 +257,12 @@ impl RuntimeSession {
         });
         let custom_permission_modes = collect_custom_permission_modes(&services, &hooks);
         let initial_scope = {
-            let mut scope = session_scope(
-                &session_id,
-                &resolved,
-                &permission_mode,
-                hooks.plan_state.as_ref().map(|plan| plan.is_active()),
-            );
+            let metadata = hooks
+                .scope_metadata_provider
+                .as_ref()
+                .map(|provider| provider())
+                .unwrap_or_default();
+            let mut scope = session_scope(&session_id, &resolved, &permission_mode, metadata);
             scope.trigger = Some(initial_trigger.to_string());
             scope
         };
@@ -319,12 +319,12 @@ impl RuntimeSession {
             &env,
         )?;
         let selected_scope = {
-            let mut scope = session_scope(
-                &session_id,
-                &resolved,
-                &permission_mode,
-                hooks.plan_state.as_ref().map(|plan| plan.is_active()),
-            );
+            let metadata = hooks
+                .scope_metadata_provider
+                .as_ref()
+                .map(|provider| provider())
+                .unwrap_or_default();
+            let mut scope = session_scope(&session_id, &resolved, &permission_mode, metadata);
             scope.trigger = Some(initial_trigger.to_string());
             scope
         };

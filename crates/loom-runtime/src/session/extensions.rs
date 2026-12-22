@@ -374,11 +374,17 @@ impl RuntimeSession {
     }
 
     pub fn main_scope(&self) -> ExecutionScope {
+        let metadata = self
+            .hook_config
+            .scope_metadata_provider
+            .as_ref()
+            .map(|provider| provider())
+            .unwrap_or_default();
         let mut scope = session_scope(
             &self.session_id,
             &self.resolved,
             &self.permission_mode,
-            self.plan_state.as_ref().map(|plan| plan.is_active()),
+            metadata,
         );
         scope.trigger = Some(self.last_trigger());
         scope.background_work = self.background_work_summary();

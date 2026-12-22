@@ -235,10 +235,21 @@ async fn extension_provider_supplies_tools_provider_hooks_commands_and_reload() 
         model,
     });
     let plan = SimplePlanState::shared();
+    let scope_plan = plan.clone();
     let hooks = RuntimeHooks::new()
         .with_extension_provider(extension_provider)
         .with_command_handler("host-cmd", Arc::new(HostCommand))
-        .with_plan_state(plan.clone());
+        .with_plan_state(plan.clone())
+        .with_scope_metadata_provider(move || {
+            let mut metadata = std::collections::BTreeMap::new();
+            metadata.insert(
+                "plan_mode".to_string(),
+                json!(loom_runtime::SessionPlanState::is_active(
+                    scope_plan.as_ref()
+                )),
+            );
+            metadata
+        });
 
     let mut config = custom_provider_config("custom", "anthropic", &["model-a", "model-b"]);
     config.model = Some("model-a".into());

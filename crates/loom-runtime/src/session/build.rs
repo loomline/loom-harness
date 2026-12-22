@@ -199,7 +199,7 @@ pub(crate) fn session_scope(
     session_id: &str,
     resolved: &ResolvedModel,
     permission_mode: &loom_core::PermissionMode,
-    plan_active: Option<bool>,
+    metadata: BTreeMap<String, serde_json::Value>,
 ) -> ExecutionScope {
     let mut scope = ExecutionScope {
         session_id: session_id.to_string(),
@@ -213,8 +213,8 @@ pub(crate) fn session_scope(
     };
     scope.insert_host("provider", resolved.provider.clone());
     scope.insert_host("permission_mode", permission_mode.as_str().to_string());
-    if let Some(active) = plan_active {
-        scope.insert_host("plan_mode", active);
+    for (key, value) in metadata {
+        scope.insert_host(key, value);
     }
     scope
 }
