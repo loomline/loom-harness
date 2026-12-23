@@ -8,6 +8,7 @@ use futures::FutureExt;
 use loom_core::cancellation::CancellationToken;
 use loom_core::error::{ErrorKind, LoomError};
 
+use crate::budget::bound_child_notification;
 use crate::contracts::{
     ChildNotification, ChildNotificationKind, ChildNotificationSink, ChildState, SubAgentEvent,
 };
@@ -299,40 +300,19 @@ impl BackgroundRun {
         if let Some(guard) = &self.job_guard {
             let _ = guard.cancel_child_jobs_sync();
         }
-        let failure_diff = finalizer_diff.clone();
-        let result = match result {
+        let return_budget = inner.return_budget();
+        let definition = {
+            let name = self.setup.spec.definition.name.trim();
+            (!name.is_empty()).then(|| self.setup.spec.definition.name.clone())
+        };
+        let events = self.setup.events.clone();
+        let sink = self.setup.sink.clone();
+        match result {
             Ok(mut run_result) => {
                 if run_result.diff_summary.is_none() {
                     run_result.diff_summary = finalizer_diff;
                 }
-                Ok(run_result)
-            }
-            Err(error) => Err(error),
-        };
-        let events = self.setup.events.clone();
-        let sink = self.setup.sink.clone();
-        match &result {
-            Ok(run_result) => emit_background(
-                &events,
-                SubAgentEvent::completed(
-                    child_session_id.clone(),
-                    Some(run_result.final_text.clone()),
-                ),
-            ),
-            Err(error) => emit_background(
-                &events,
-                SubAgentEvent::failed(child_session_id.clone(), error.to_string()),
-            ),
-        }
-        drop(self.permit.take());
-        if !stopped {
-            let definition = {
-                let name = self.setup.spec.definition.name.trim();
-                (!name.is_empty()).then(|| self.setup.spec.definition.name.clone())
-            };
-            match result {
-                Ok(run_result) => notify_guarded(
-                    &sink,
+                let notification = bound_child_notification(
                     ChildNotification {
                         child_session_id: child_session_id.clone(),
                         kind: ChildNotificationKind::Completed,
@@ -340,17 +320,39 @@ impl BackgroundRun {
                         definition,
                         diff_summary: run_result.diff_summary,
                     },
-                ),
-                Err(error) => notify_guarded(
-                    &sink,
+                    &return_budget,
+                );
+                emit_background(
+                    &events,
+                    SubAgentEvent::completed(
+                        child_session_id.clone(),
+                        Some(notification.text.clone()),
+                    ),
+                );
+                drop(self.permit.take());
+                if !stopped {
+                    notify_guarded(&sink, notification);
+                }
+            }
+            Err(error) => {
+                let notification = bound_child_notification(
                     ChildNotification {
                         child_session_id: child_session_id.clone(),
                         kind: ChildNotificationKind::Failed,
                         text: error.to_string(),
                         definition,
-                        diff_summary: failure_diff,
+                        diff_summary: finalizer_diff,
                     },
-                ),
+                    &return_budget,
+                );
+                emit_background(
+                    &events,
+                    SubAgentEvent::failed(child_session_id.clone(), notification.text.clone()),
+                );
+                drop(self.permit.take());
+                if !stopped {
+                    notify_guarded(&sink, notification);
+                }
             }
         }
     }

@@ -1,6 +1,6 @@
 use loom_core::{ContentBlock, Message, Role};
 
-use crate::session::is_synthetic_summary_message;
+use crate::session::{is_subagent_notification_message, is_synthetic_summary_message};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MicroCompactionConfig {
@@ -101,7 +101,10 @@ pub fn microcompact_messages(messages: &[Message], config: &MicroCompactionConfi
         .iter()
         .enumerate()
         .filter_map(|(idx, message)| {
-            (message.role == Role::User && !is_synthetic_summary_message(message)).then_some(idx)
+            (message.role == Role::User
+                && !is_synthetic_summary_message(message)
+                && !is_subagent_notification_message(message))
+            .then_some(idx)
         })
         .collect();
 

@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use loom_artifacts::BlobStore;
 use loom_core::{
     ErrorKind, ExecutionMode, HookRegistry, LoomError, Middleware, PermissionDecision,
     PermissionMode, PermissionPolicy, PermissionRequest, Tool, ToolContext, ToolExposure,
@@ -20,6 +21,7 @@ use loom_policy::{
     NarrowedPolicy, PermissionRule, PolicyEngine, PolicySnapshot, intersect_decisions,
 };
 
+use crate::budget::{ReturnBudget, bound_subagent_payload};
 use crate::definition::SubagentDefinition;
 use crate::tools::{
     DELEGATE_TOOL_NAME, apply_tool_filter_with_delegation_names, ensure_toolset_non_empty,
@@ -47,6 +49,7 @@ struct RespondArgs {
 pub struct RespondToCoordinatorTool {
     child_session_id: String,
     handler: CoordinatorHandler,
+    return_budget: ReturnBudget,
 }
 
 impl RespondToCoordinatorTool {
@@ -54,7 +57,23 @@ impl RespondToCoordinatorTool {
         Self {
             child_session_id: child_session_id.into(),
             handler,
+            return_budget: ReturnBudget::default(),
         }
+    }
+
+    pub fn with_return_budget(mut self, budget: ReturnBudget) -> Self {
+        self.return_budget = budget;
+        self
+    }
+
+    pub fn with_return_budget_chars(mut self, max_chars: usize) -> Self {
+        self.return_budget.max_chars = max_chars;
+        self
+    }
+
+    pub fn with_blob_store(mut self, store: Arc<dyn BlobStore>) -> Self {
+        self.return_budget.blob_store = Some(store);
+        self
     }
 
     pub fn child_session_id(&self) -> &str {
@@ -111,7 +130,16 @@ impl Tool for RespondToCoordinatorTool {
         } else {
             format!("{}\n{}", args.summary, args.message)
         };
-        match (self.handler)(text) {
+        let bounded = bound_subagent_payload(
+            &text,
+            &self.child_session_id,
+            RESPOND_TO_COORDINATOR_TOOL_NAME,
+            false,
+            self.return_budget.max_chars,
+            self.return_budget.blob_store.as_deref(),
+        )
+        .await;
+        match (self.handler)(bounded.text) {
             Ok(()) => ToolResult::text("reported to parent"),
             Err(error) => ToolResult::with_error(error.clone(), error.to_string()),
         }

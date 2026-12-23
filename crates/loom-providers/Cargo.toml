@@ -14,5 +14,6 @@ serde_json = "1"
 tracing = "0.1"
 
 [dev-dependencies]
+loom-testing = { path = "../loom-testing" }
 tokio = { version = "1", features = ["macros", "rt"] }
 wiremock = "0.6"

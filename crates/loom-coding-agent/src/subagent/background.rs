@@ -110,6 +110,10 @@ impl SubagentHost {
             })
         };
         let notifications = notifications_for_context(&context);
+        let blob_store = workspace_blob_store(&context);
+        if self.inner.runtime.return_budget().blob_store.is_none() {
+            self.inner.runtime.set_blob_store(Some(blob_store));
+        }
         let sink = notification_sink(notifications, parent_session_id);
         let launcher = self.background_launcher(worktree);
         let runner = self.background_runner(worktree);
@@ -266,6 +270,9 @@ impl SubagentHost {
         let notifications = notifications_for_context(context);
         let sink = notification_sink(notifications, caller_session_id.to_string());
         let runtime = self.runtime();
+        if runtime.return_budget().blob_store.is_none() {
+            runtime.set_blob_store(Some(workspace_blob_store(context)));
+        }
         match runtime.register_resumable_child(
             child_session_id,
             spec,
@@ -325,13 +332,37 @@ impl SubagentHost {
             .and_then(|meta| meta.definition_spec.as_ref())
             .map(|definition| definition.name.clone());
         let notifications = notifications_for_context(&context);
+        let budget = self
+            .inner
+            .runtime
+            .return_budget()
+            .with_blob_store(workspace_blob_store(&context));
+        let notification = loom_subagent::bound_child_notification(
+            loom_subagent::ChildNotification {
+                child_session_id: child_session_id.to_string(),
+                kind: loom_subagent::ChildNotificationKind::Message,
+                text: text.to_string(),
+                definition: definition.clone(),
+                diff_summary: None,
+            },
+            &budget,
+        );
         notifications.deliver(
             &parent_session_id,
             SubagentNotificationKind::Message,
             child_session_id,
-            definition.as_deref(),
-            text,
+            notification.definition.as_deref(),
+            &notification.text,
         )
+    }
+}
+
+fn workspace_blob_store(context: &SubagentContext) -> Arc<dyn loom_artifacts::BlobStore> {
+    match &context.services {
+        Some(services) => services.blob_store_for_workspace(&context.workspace),
+        None => Arc::new(crate::artifacts::FileBlobStore::for_layout(
+            &crate::config::workspace_layout(&context.workspace),
+        )),
     }
 }
 

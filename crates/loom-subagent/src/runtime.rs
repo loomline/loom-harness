@@ -8,10 +8,11 @@ use futures::FutureExt;
 use loom_ext_host::ScopedJobService;
 use serde::{Deserialize, Serialize};
 
+use loom_artifacts::BlobStore;
 use loom_core::cancellation::CancellationToken;
 use loom_core::error::{ErrorKind, LoomError};
 
-use crate::budget::RolloutBudget;
+use crate::budget::{ReturnBudget, RolloutBudget, bound_failure_with_diff, bound_subagent_payload};
 use crate::contracts::{
     ChildNotificationSink, ChildSessionLauncher, ChildSessionSpec, ChildState, ChildStatus,
     SubAgentEvent, TaskSpawner,
@@ -104,6 +105,7 @@ struct RuntimeInner {
     spawner: Option<Arc<dyn TaskSpawner>>,
     budget: Option<Arc<RolloutBudget>>,
     extension_jobs: OnceLock<Arc<ScopedJobService>>,
+    return_budget: Mutex<ReturnBudget>,
     children: Mutex<HashMap<String, BackgroundChild>>,
     max_background_children: AtomicUsize,
     shutdown: AtomicBool,
@@ -184,6 +186,7 @@ impl SubagentRuntime {
                 spawner,
                 budget,
                 extension_jobs: OnceLock::new(),
+                return_budget: Mutex::new(ReturnBudget::default()),
                 children: Mutex::new(HashMap::new()),
                 max_background_children: AtomicUsize::new(DEFAULT_MAX_BACKGROUND_CHILDREN),
                 shutdown: AtomicBool::new(false),
@@ -236,6 +239,47 @@ impl SubagentRuntime {
 
     pub fn extension_jobs(&self) -> Option<Arc<ScopedJobService>> {
         self.inner.extension_jobs()
+    }
+
+    /// Configure the unified return/notification character cap and optional
+    /// blob store for spilling oversized subagent payloads.
+    pub fn with_return_budget(self, budget: ReturnBudget) -> Self {
+        self.set_return_budget(budget);
+        self
+    }
+
+    pub fn with_return_budget_chars(self, max_chars: usize) -> Self {
+        self.inner
+            .return_budget
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .max_chars = max_chars;
+        self
+    }
+
+    pub fn with_blob_store(self, store: Arc<dyn BlobStore>) -> Self {
+        self.set_blob_store(Some(store));
+        self
+    }
+
+    pub fn set_return_budget(&self, budget: ReturnBudget) {
+        *self
+            .inner
+            .return_budget
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = budget;
+    }
+
+    pub fn set_blob_store(&self, store: Option<Arc<dyn BlobStore>>) {
+        self.inner
+            .return_budget
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .blob_store = store;
+    }
+
+    pub fn return_budget(&self) -> ReturnBudget {
+        self.inner.return_budget()
     }
 
     /// Run one single-level delegation end to end with the default definition
@@ -402,10 +446,37 @@ impl SubagentRuntime {
         if let Some(guard) = &job_guard {
             let _ = guard.cancel_child_jobs().await;
         }
+        let return_budget = self.return_budget();
         let outcome = match result {
             Ok(mut result) => {
                 if result.diff_summary.is_none() {
                     result.diff_summary = finalizer_diff;
+                }
+                if return_budget.max_chars > 0 {
+                    let diff = result.diff_summary.as_deref().filter(|d| !d.is_empty());
+                    let combined_chars = result.final_text.chars().count()
+                        + diff.map_or(0, |d| {
+                            "\n\n--- subagent diff ---\n".len() + d.chars().count()
+                        });
+                    if combined_chars > return_budget.max_chars {
+                        let combined = match diff {
+                            Some(diff) => {
+                                format!("{}\n\n--- subagent diff ---\n{diff}", result.final_text)
+                            }
+                            None => result.final_text.clone(),
+                        };
+                        let bounded = bound_subagent_payload(
+                            &combined,
+                            &child_session_id,
+                            "delegate",
+                            false,
+                            return_budget.max_chars,
+                            return_budget.blob_store.as_deref(),
+                        )
+                        .await;
+                        result.final_text = bounded.text;
+                        result.diff_summary = None;
+                    }
                 }
                 emit_foreground(
                     events,
@@ -419,11 +490,25 @@ impl SubagentRuntime {
                     result,
                 })
             }
-            Err(error) => {
-                emit_foreground(
-                    events,
-                    SubAgentEvent::failed(child_session_id, error.to_string()),
-                );
+            Err(mut error) => {
+                let bounded = bound_failure_with_diff(
+                    &error.to_string(),
+                    finalizer_diff.as_deref(),
+                    &child_session_id,
+                    "delegate",
+                    return_budget.max_chars,
+                    return_budget.blob_store.as_deref(),
+                )
+                .await;
+                let event_error = if bounded.truncated {
+                    bounded.text.clone()
+                } else {
+                    error.to_string()
+                };
+                emit_foreground(events, SubAgentEvent::failed(child_session_id, event_error));
+                if bounded.truncated {
+                    error.message = bounded.text;
+                }
                 Err(error)
             }
         };
@@ -907,6 +992,13 @@ impl Drop for SubagentRuntime {
 impl RuntimeInner {
     fn extension_jobs(&self) -> Option<Arc<ScopedJobService>> {
         self.extension_jobs.get().cloned()
+    }
+
+    pub(super) fn return_budget(&self) -> ReturnBudget {
+        self.return_budget
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn lock_children(&self) -> std::sync::MutexGuard<'_, HashMap<String, BackgroundChild>> {

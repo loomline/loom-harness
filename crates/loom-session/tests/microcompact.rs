@@ -231,3 +231,77 @@ fn branch_summary_does_not_protect_or_break_recent_turns() {
         "two real user turns must both be protected despite the branch summary"
     );
 }
+
+#[test]
+fn subagent_notification_burst_does_not_evict_real_user_turns() {
+    use loom_session::{SubagentNotificationKind, subagent_notification_message};
+
+    let large_turn1 = "a".repeat(300);
+    let large_turn2 = "b".repeat(300);
+    let messages = vec![
+        Message::user("real turn 1"),
+        Message::assistant_text("calling tool 1"),
+        tool_message(tool_result("call-1", &large_turn1)),
+        Message::user("real turn 2"),
+        Message::assistant_text("calling tool 2"),
+        tool_message(tool_result("call-2", &large_turn2)),
+        Message::user(subagent_notification_message(
+            SubagentNotificationKind::Completed,
+            "child-1",
+            Some("worker"),
+            "subagent 1 finished",
+        )),
+        Message::user(subagent_notification_message(
+            SubagentNotificationKind::Completed,
+            "child-2",
+            Some("worker"),
+            "subagent 2 finished",
+        )),
+        Message::user(subagent_notification_message(
+            SubagentNotificationKind::Failed,
+            "child-3",
+            None,
+            "subagent 3 failed",
+        )),
+        Message::user(subagent_notification_message(
+            SubagentNotificationKind::Message,
+            "child-4",
+            None,
+            "progress update",
+        )),
+    ];
+    let config = MicroCompactionConfig {
+        keep_turns: 2,
+        max_tool_result_chars: 100,
+    };
+    let out = microcompact_messages(&messages, &config);
+    assert_eq!(
+        out, messages,
+        "a burst of subagent notifications must not evict real user turns from the protection window"
+    );
+
+    // Adding a third real user turn only evicts turn 1, keeping turns 2 and 3 intact
+    // regardless of the intervening notification burst.
+    let mut with_turn3 = messages;
+    with_turn3.push(Message::user("real turn 3"));
+    with_turn3.push(Message::assistant_text("done"));
+    let out3 = microcompact_messages(&with_turn3, &config);
+    assert_eq!(
+        out3[2],
+        tool_message(ContentBlock::tool_result(
+            "call-1",
+            Some("bash".to_string()),
+            vec![ContentBlock::text(format!(
+                "{}\n[truncated]",
+                "a".repeat(100)
+            ))],
+            false,
+        )),
+        "turn 1 is evicted once a third real user turn arrives"
+    );
+    assert_eq!(
+        &out3[3..],
+        &with_turn3[3..],
+        "turn 2 and turn 3 remain fully protected despite subagent notifications"
+    );
+}

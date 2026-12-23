@@ -13,7 +13,11 @@ mod semaphore;
 mod settings;
 mod tools;
 
-pub use budget::{RolloutBudget, RolloutBudgetConfig};
+pub use budget::{
+    BoundedSubagentPayload, DEFAULT_SUBAGENT_RETURN_BUDGET_CHARS, ReturnBudget, RolloutBudget,
+    RolloutBudgetConfig, bound_child_notification, bound_failure_with_diff, bound_subagent_payload,
+    bound_subagent_payload_sync,
+};
 pub use contracts::{
     ChildNotification, ChildNotificationKind, ChildNotificationSink, ChildSessionHandle,
     ChildSessionLauncher, ChildSessionMode, ChildSessionSpec, ChildState, ChildStatus,

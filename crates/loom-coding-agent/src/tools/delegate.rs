@@ -276,6 +276,16 @@ impl Tool for DelegateTool {
             return ToolResult::text(parts.join("\n"));
         }
         let runtime = self.host.runtime();
+        if runtime.return_budget().blob_store.is_none() {
+            let blob_store: std::sync::Arc<dyn loom_artifacts::BlobStore> = match &context.services
+            {
+                Some(services) => services.blob_store_for_workspace(&context.workspace),
+                None => std::sync::Arc::new(crate::artifacts::FileBlobStore::for_layout(
+                    &crate::config::workspace_layout(&context.workspace),
+                )),
+            };
+            runtime.set_blob_store(Some(blob_store));
+        }
         let launcher = DelegateLauncher {
             host: self.host.clone(),
             worktree: args.worktree,

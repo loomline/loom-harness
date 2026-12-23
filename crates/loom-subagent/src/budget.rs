@@ -4,9 +4,500 @@
 //! spawns. Usage is accumulated monotonically for the lifetime of the session;
 //! compaction never resets or refunds it.
 
+use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use loom_core::{ErrorKind, LoomError, Usage};
+use loom_artifacts::{Artifact, BlobStore};
+use loom_core::{ArtifactRef, ContentBlock, ErrorKind, LoomError, Usage};
+use loom_session::{SubagentNotificationKind, subagent_notification_message};
+
+use crate::contracts::{ChildNotification, ChildNotificationKind};
+
+/// Unified default character cap for subagent outputs and notifications
+/// injected into parent context across foreground returns, background
+/// notifications, mid-run coordinator reports, and failure notices.
+pub const DEFAULT_SUBAGENT_RETURN_BUDGET_CHARS: usize = 6_000;
+
+const MIDDLE_OMITTED_MARKER: &str = "\n... [middle omitted] ...\n";
+const EARLIER_OMITTED_MARKER: &str = "... [earlier output omitted]\n";
+const DIFF_SEPARATOR: &str = "\n\n--- subagent diff ---\n";
+
+/// Host-configurable return/notification character cap and optional blob store
+/// for spilling oversized subagent payloads.
+///
+/// Setting `max_chars` to `0` disables bounding so hosts can replace or disable
+/// payload capping without patching harness crates.
+#[derive(Clone)]
+pub struct ReturnBudget {
+    pub max_chars: usize,
+    pub blob_store: Option<Arc<dyn BlobStore>>,
+}
+
+impl Default for ReturnBudget {
+    fn default() -> Self {
+        Self {
+            max_chars: DEFAULT_SUBAGENT_RETURN_BUDGET_CHARS,
+            blob_store: None,
+        }
+    }
+}
+
+impl fmt::Debug for ReturnBudget {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ReturnBudget")
+            .field("max_chars", &self.max_chars)
+            .field("has_blob_store", &self.blob_store.is_some())
+            .finish()
+    }
+}
+
+impl ReturnBudget {
+    pub fn new(max_chars: usize) -> Self {
+        Self {
+            max_chars,
+            blob_store: None,
+        }
+    }
+
+    pub fn unlimited() -> Self {
+        Self {
+            max_chars: 0,
+            blob_store: None,
+        }
+    }
+
+    pub fn with_max_chars(mut self, max_chars: usize) -> Self {
+        self.max_chars = max_chars;
+        self
+    }
+
+    pub fn with_blob_store(mut self, store: Arc<dyn BlobStore>) -> Self {
+        self.blob_store = Some(store);
+        self
+    }
+
+    pub fn with_optional_blob_store(mut self, store: Option<Arc<dyn BlobStore>>) -> Self {
+        self.blob_store = store;
+        self
+    }
+}
+
+/// Result of bounding a subagent payload against a character budget.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundedSubagentPayload {
+    pub text: String,
+    pub truncated: bool,
+    pub original_chars: usize,
+    pub artifact: Option<ArtifactRef>,
+}
+
+fn take_head_chars(text: &str, max_chars: usize) -> &str {
+    if max_chars == 0 {
+        return "";
+    }
+    match text.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => &text[..byte_idx],
+        None => text,
+    }
+}
+
+fn take_tail_chars(text: &str, max_chars: usize) -> &str {
+    if max_chars == 0 {
+        return "";
+    }
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text;
+    }
+    let skip = total - max_chars;
+    match text.char_indices().nth(skip) {
+        Some((byte_idx, _)) => &text[byte_idx..],
+        None => "",
+    }
+}
+
+/// Prefer starting on a clean line boundary when keeping trailing error context,
+/// as long as snapping forward retains at least 75% of the tail window.
+fn take_tail_lines(text: &str, max_chars: usize) -> &str {
+    let tail = take_tail_chars(text, max_chars);
+    if tail.len() == text.len() {
+        return tail;
+    }
+    if let Some(newline) = tail.find('\n')
+        && newline < tail.len() / 4
+    {
+        return &tail[newline + 1..];
+    }
+    tail
+}
+
+async fn spill_payload(
+    payload: &str,
+    child_session_id: &str,
+    source: &str,
+    original_chars: usize,
+    blob_store: Option<&dyn BlobStore>,
+) -> (Option<ArtifactRef>, String) {
+    match blob_store {
+        Some(store) => {
+            let artifact = Artifact {
+                tool_call_id: child_session_id.to_string(),
+                tool_name: source.to_string(),
+                content: vec![ContentBlock::text(payload)],
+            };
+            match serde_json::to_vec(&artifact) {
+                Ok(bytes) => match store.put(bytes).await {
+                    Ok(stored) => {
+                        let receipt = format!(
+                            "\n[subagent output truncated: original {original_chars} chars; full output stored as blob:{} ({} bytes)]",
+                            stored.id, stored.bytes
+                        );
+                        (Some(stored), receipt)
+                    }
+                    Err(err) => (
+                        None,
+                        format!(
+                            "\n[subagent output truncated: original {original_chars} chars; artifact store error: {err}]"
+                        ),
+                    ),
+                },
+                Err(err) => (
+                    None,
+                    format!(
+                        "\n[subagent output truncated: original {original_chars} chars; artifact store error: {err}]"
+                    ),
+                ),
+            }
+        }
+        None => (
+            None,
+            format!("\n[subagent output truncated: original {original_chars} chars]"),
+        ),
+    }
+}
+
+fn compact_fallback(
+    budget_chars: usize,
+    child_session_id: &str,
+    is_error: bool,
+    artifact: Option<&ArtifactRef>,
+    receipt: &str,
+) -> String {
+    if let Some(stored) = artifact {
+        let handle = format!("blob:{}", stored.id);
+        let compact = if is_error && !child_session_id.trim().is_empty() {
+            format!("child={} {}", child_session_id.trim(), handle)
+        } else {
+            handle.clone()
+        };
+        if compact.chars().count() <= budget_chars {
+            return compact;
+        }
+        if handle.chars().count() <= budget_chars {
+            return handle;
+        }
+    }
+    take_head_chars(receipt.trim_start_matches('\n'), budget_chars).to_string()
+}
+
+fn format_head_tail_preview(payload: &str, preview_budget: usize) -> String {
+    if preview_budget == 0 {
+        return String::new();
+    }
+    let sep_chars = MIDDLE_OMITTED_MARKER.chars().count();
+    if preview_budget <= sep_chars + 16 {
+        return take_head_chars(payload, preview_budget).to_string();
+    }
+    let content_budget = preview_budget - sep_chars;
+    let head_budget = (content_budget * 3) / 5;
+    let tail_budget = content_budget - head_budget;
+    let head = take_head_chars(payload, head_budget);
+    let tail = take_tail_chars(payload, tail_budget);
+    format!("{head}{MIDDLE_OMITTED_MARKER}{tail}")
+}
+
+fn format_error_tail_preview(error_text: &str, preview_budget: usize) -> String {
+    if preview_budget == 0 {
+        return String::new();
+    }
+    let marker_chars = EARLIER_OMITTED_MARKER.chars().count();
+    if error_text.chars().count() <= preview_budget {
+        return error_text.to_string();
+    }
+    if preview_budget <= marker_chars + 16 {
+        return take_tail_chars(error_text, preview_budget).to_string();
+    }
+    let tail_budget = preview_budget - marker_chars;
+    let tail = take_tail_lines(error_text, tail_budget);
+    format!("{EARLIER_OMITTED_MARKER}{tail}")
+}
+
+/// Bound a subagent output or notification payload to `budget_chars` characters,
+/// spilling the full original payload to `blob_store` when provided.
+///
+/// - Payloads at or below `budget_chars` (or when `budget_chars == 0`) are
+///   returned unchanged.
+/// - Normal outputs (`is_error == false`) keep a head + tail preview plus the
+///   full artifact handle receipt (`blob:<sha256>`).
+/// - Failure payloads (`is_error == true`) prioritize trailing root-cause lines
+///   plus `child_session_id` and the full artifact handle receipt.
+pub async fn bound_subagent_payload(
+    payload: &str,
+    child_session_id: &str,
+    source: &str,
+    is_error: bool,
+    budget_chars: usize,
+    blob_store: Option<&dyn BlobStore>,
+) -> BoundedSubagentPayload {
+    let original_chars = payload.chars().count();
+    if budget_chars == 0 || original_chars <= budget_chars {
+        return BoundedSubagentPayload {
+            text: payload.to_string(),
+            truncated: false,
+            original_chars,
+            artifact: None,
+        };
+    }
+
+    let (artifact, receipt) = spill_payload(
+        payload,
+        child_session_id,
+        source,
+        original_chars,
+        blob_store,
+    )
+    .await;
+    let receipt_chars = receipt.chars().count();
+
+    let text = if is_error {
+        let header = if child_session_id.trim().is_empty() {
+            String::new()
+        } else {
+            format!("[subagent failed: child={}]\n", child_session_id.trim())
+        };
+        let overhead = header.chars().count() + receipt_chars;
+        if budget_chars <= overhead {
+            compact_fallback(
+                budget_chars,
+                child_session_id,
+                true,
+                artifact.as_ref(),
+                &receipt,
+            )
+        } else {
+            let preview_budget = budget_chars - overhead;
+            let preview = format_error_tail_preview(payload, preview_budget);
+            format!("{header}{preview}{receipt}")
+        }
+    } else if budget_chars <= receipt_chars {
+        compact_fallback(
+            budget_chars,
+            child_session_id,
+            false,
+            artifact.as_ref(),
+            &receipt,
+        )
+    } else {
+        let preview_budget = budget_chars - receipt_chars;
+        let preview = format_head_tail_preview(payload, preview_budget);
+        format!("{preview}{receipt}")
+    };
+
+    BoundedSubagentPayload {
+        text,
+        truncated: true,
+        original_chars,
+        artifact,
+    }
+}
+
+/// Synchronous wrapper around [`bound_subagent_payload`] for sync notification
+/// and event-sink entry points.
+pub fn bound_subagent_payload_sync(
+    payload: &str,
+    child_session_id: &str,
+    source: &str,
+    is_error: bool,
+    budget_chars: usize,
+    blob_store: Option<&dyn BlobStore>,
+) -> BoundedSubagentPayload {
+    futures::executor::block_on(bound_subagent_payload(
+        payload,
+        child_session_id,
+        source,
+        is_error,
+        budget_chars,
+        blob_store,
+    ))
+}
+
+/// Bound a failure payload paired with an optional `diff_summary`, spilling the
+/// full combined text to `blob_store` while guaranteeing that trailing root
+/// cause lines of `error_text` (not the trailing diff) are prioritized alongside
+/// `child_session_id` and the artifact receipt.
+pub async fn bound_failure_with_diff(
+    error_text: &str,
+    diff_summary: Option<&str>,
+    child_session_id: &str,
+    source: &str,
+    budget_chars: usize,
+    blob_store: Option<&dyn BlobStore>,
+) -> BoundedSubagentPayload {
+    let diff = diff_summary.filter(|diff| !diff.is_empty());
+    let Some(diff) = diff else {
+        return bound_subagent_payload(
+            error_text,
+            child_session_id,
+            source,
+            true,
+            budget_chars,
+            blob_store,
+        )
+        .await;
+    };
+
+    let full_payload = format!("{error_text}{DIFF_SEPARATOR}{diff}");
+    let original_chars = full_payload.chars().count();
+    if budget_chars == 0 || original_chars <= budget_chars {
+        return BoundedSubagentPayload {
+            text: full_payload,
+            truncated: false,
+            original_chars,
+            artifact: None,
+        };
+    }
+
+    let (artifact, receipt) = spill_payload(
+        &full_payload,
+        child_session_id,
+        source,
+        original_chars,
+        blob_store,
+    )
+    .await;
+    let header = if child_session_id.trim().is_empty() {
+        String::new()
+    } else {
+        format!("[subagent failed: child={}]\n", child_session_id.trim())
+    };
+    let overhead = header.chars().count() + receipt.chars().count();
+    let text = if budget_chars <= overhead {
+        compact_fallback(
+            budget_chars,
+            child_session_id,
+            true,
+            artifact.as_ref(),
+            &receipt,
+        )
+    } else {
+        let available = budget_chars - overhead;
+        let error_chars = error_text.chars().count();
+        let diff_sep_chars = DIFF_SEPARATOR.chars().count();
+        if error_chars + diff_sep_chars + 64 <= available {
+            // Error text fits intact; use remaining space for a bounded diff preview.
+            let diff_budget = available - error_chars - diff_sep_chars;
+            let diff_preview = format_head_tail_preview(diff, diff_budget);
+            format!("{header}{error_text}{DIFF_SEPARATOR}{diff_preview}{receipt}")
+        } else {
+            // Large error text: dedicate the preview to trailing root-cause lines
+            // so a 200K diff never crowds out the error cause.
+            let preview = format_error_tail_preview(error_text, available);
+            format!("{header}{preview}{receipt}")
+        }
+    };
+
+    BoundedSubagentPayload {
+        text,
+        truncated: true,
+        original_chars,
+        artifact,
+    }
+}
+
+pub(crate) fn notification_frame_overhead(
+    kind: SubagentNotificationKind,
+    child_session_id: &str,
+    definition: Option<&str>,
+) -> usize {
+    subagent_notification_message(kind, child_session_id, definition, "")
+        .chars()
+        .count()
+}
+
+pub(crate) fn session_notification_kind(kind: ChildNotificationKind) -> SubagentNotificationKind {
+    match kind {
+        ChildNotificationKind::Completed => SubagentNotificationKind::Completed,
+        ChildNotificationKind::Failed => SubagentNotificationKind::Failed,
+        ChildNotificationKind::Stopped => SubagentNotificationKind::Stopped,
+        ChildNotificationKind::Message => SubagentNotificationKind::Message,
+    }
+}
+
+/// Bound a [`ChildNotification`] (combining `diff_summary` when over budget) so
+/// its framed parent notification fits within `budget.max_chars` and any
+/// oversized original payload is spilled to `budget.blob_store`.
+pub fn bound_child_notification(
+    mut notification: ChildNotification,
+    budget: &ReturnBudget,
+) -> ChildNotification {
+    if budget.max_chars == 0 {
+        return notification;
+    }
+    let session_kind = session_notification_kind(notification.kind);
+    let overhead = notification_frame_overhead(
+        session_kind,
+        &notification.child_session_id,
+        notification.definition.as_deref(),
+    );
+    let body_budget = if budget.max_chars > overhead {
+        budget.max_chars - overhead
+    } else {
+        budget.max_chars
+    };
+    let include_diff = matches!(
+        notification.kind,
+        ChildNotificationKind::Completed | ChildNotificationKind::Failed
+    );
+    let diff = include_diff
+        .then_some(notification.diff_summary.as_deref())
+        .flatten()
+        .filter(|d| !d.is_empty());
+    let combined_chars = notification.text.chars().count()
+        + diff.map_or(0, |d| DIFF_SEPARATOR.chars().count() + d.chars().count());
+    if combined_chars <= body_budget {
+        return notification;
+    }
+
+    let bounded = if notification.kind == ChildNotificationKind::Failed {
+        futures::executor::block_on(bound_failure_with_diff(
+            &notification.text,
+            diff,
+            &notification.child_session_id,
+            "subagent_notification",
+            body_budget,
+            budget.blob_store.as_deref(),
+        ))
+    } else {
+        let combined = match diff {
+            Some(diff) => format!("{}{DIFF_SEPARATOR}{diff}", notification.text),
+            None => notification.text.clone(),
+        };
+        bound_subagent_payload_sync(
+            &combined,
+            &notification.child_session_id,
+            "subagent_notification",
+            false,
+            body_budget,
+            budget.blob_store.as_deref(),
+        )
+    };
+    notification.text = bounded.text;
+    if include_diff {
+        notification.diff_summary = None;
+    }
+    notification
+}
 
 /// Default reminder thresholds never fire; pass explicit thresholds to enable
 /// `<rollout_budget>` reminders.

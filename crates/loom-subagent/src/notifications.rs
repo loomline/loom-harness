@@ -10,11 +10,16 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use serde_json::json;
 
+use loom_artifacts::BlobStore;
 use loom_core::{AgentEvent, AgentInput, LoomError, Message};
 use loom_session::{
     EntryKind, SessionStore, SubagentNotificationKind, subagent_notification_message,
 };
 
+use crate::budget::{
+    DEFAULT_SUBAGENT_RETURN_BUDGET_CHARS, ReturnBudget, bound_child_notification,
+    bound_subagent_payload_sync, notification_frame_overhead, session_notification_kind,
+};
 use crate::contracts::{
     ChildNotification, ChildNotificationKind, ChildNotificationSink, SubAgentEvent,
 };
@@ -201,6 +206,7 @@ pub struct SubagentNotifications {
     consecutive_wake_turns: Arc<AtomicU32>,
     dispatcher: Arc<StdMutex<Option<ParentNotificationDispatcher>>>,
     events: ChildEventForwarder,
+    return_budget: Arc<StdMutex<ReturnBudget>>,
 }
 
 impl SubagentNotifications {
@@ -214,7 +220,51 @@ impl SubagentNotifications {
             consecutive_wake_turns: Arc::new(AtomicU32::new(0)),
             dispatcher: Arc::new(StdMutex::new(None)),
             events: ChildEventForwarder::new(),
+            return_budget: Arc::new(StdMutex::new(ReturnBudget::default())),
         }
+    }
+
+    pub fn with_return_budget(self, budget: ReturnBudget) -> Self {
+        self.set_return_budget(budget);
+        self
+    }
+
+    pub fn with_return_budget_chars(self, max_chars: usize) -> Self {
+        self.set_return_budget_chars(max_chars);
+        self
+    }
+
+    pub fn with_blob_store(self, store: Arc<dyn BlobStore>) -> Self {
+        self.set_blob_store(Some(store));
+        self
+    }
+
+    pub fn set_return_budget(&self, budget: ReturnBudget) {
+        *self
+            .return_budget
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = budget;
+    }
+
+    pub fn set_return_budget_chars(&self, max_chars: usize) {
+        self.return_budget
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .max_chars = max_chars;
+    }
+
+    pub fn set_blob_store(&self, store: Option<Arc<dyn BlobStore>>) {
+        self.return_budget
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .blob_store = store;
+    }
+
+    pub fn return_budget(&self) -> ReturnBudget {
+        self.return_budget
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     /// Install the sink that receives every AgentEvent emitted by a child run,
@@ -354,14 +404,44 @@ impl SubagentNotifications {
         let definition = definition
             .filter(|name| !name.is_empty())
             .map(str::to_string);
-        let framed =
-            subagent_notification_message(kind, child_session_id, definition.as_deref(), text);
+        let budget = self.return_budget();
+        let bounded_text = if budget.max_chars > 0 {
+            let overhead =
+                notification_frame_overhead(kind, child_session_id, definition.as_deref());
+            let body_budget = if budget.max_chars > overhead {
+                budget.max_chars - overhead
+            } else {
+                budget.max_chars
+            };
+            if text.chars().count() > body_budget {
+                let is_error = matches!(kind, SubagentNotificationKind::Failed);
+                bound_subagent_payload_sync(
+                    text,
+                    child_session_id,
+                    "subagent_notification",
+                    is_error,
+                    body_budget,
+                    budget.blob_store.as_deref(),
+                )
+                .text
+            } else {
+                text.to_string()
+            }
+        } else {
+            text.to_string()
+        };
+        let framed = subagent_notification_message(
+            kind,
+            child_session_id,
+            definition.as_deref(),
+            &bounded_text,
+        );
         self.store.append(
             parent_session_id,
             EntryKind::SubagentNotification {
                 child_session_id: child_session_id.to_string(),
                 kind,
-                text: text.to_string(),
+                text: bounded_text,
                 definition,
                 tool_use_id: None,
                 usage: None,
@@ -480,12 +560,22 @@ pub fn status_event_sink(
             SubAgentEvent::Failed {
                 child_session_id,
                 error,
-            } => json!({
-                "record": "status",
-                "child_session_id": child_session_id,
-                "status": "failed",
-                "error": error,
-            }),
+            } => {
+                let bounded = bound_subagent_payload_sync(
+                    &error,
+                    &child_session_id,
+                    "subagent_failed",
+                    true,
+                    DEFAULT_SUBAGENT_RETURN_BUDGET_CHARS,
+                    None,
+                );
+                json!({
+                    "record": "status",
+                    "child_session_id": child_session_id,
+                    "status": "failed",
+                    "error": bounded.text,
+                })
+            }
             SubAgentEvent::Message { .. } => return,
         };
         let _ = store.append(
@@ -505,12 +595,9 @@ pub fn notification_sink(
     parent_session_id: String,
 ) -> ChildNotificationSink {
     Arc::new(move |notification: ChildNotification| {
-        let kind = match notification.kind {
-            ChildNotificationKind::Completed => SubagentNotificationKind::Completed,
-            ChildNotificationKind::Failed => SubagentNotificationKind::Failed,
-            ChildNotificationKind::Stopped => SubagentNotificationKind::Stopped,
-            ChildNotificationKind::Message => SubagentNotificationKind::Message,
-        };
+        let budget = notifications.return_budget();
+        let notification = bound_child_notification(notification, &budget);
+        let kind = session_notification_kind(notification.kind);
         let text = match (notification.kind, notification.diff_summary.as_deref()) {
             (ChildNotificationKind::Completed | ChildNotificationKind::Failed, Some(diff)) => {
                 format!("{}\n\n--- subagent diff ---\n{diff}", notification.text)

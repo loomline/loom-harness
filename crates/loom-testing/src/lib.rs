@@ -8,6 +8,7 @@
 //! - [`MockUiBroker`] implements `loom_ext::abi::UiBrokerBackend` with recorded
 //!   calls, deterministic request ids, and scripted responses or errors.
 
+pub mod cache_sim;
 mod memory_blob;
 mod memory_session;
 mod mock_ui;
@@ -19,6 +20,9 @@ use loom_core::error::LoomError;
 use loom_core::event::ModelEvent;
 use loom_core::provider::{ModelProvider, ModelRequest, ModelStream};
 
+pub use cache_sim::{
+    CacheSimulationReport, TurnCacheStats, WireProviderFormat, simulate_wire_cache,
+};
 pub use memory_blob::MemoryBlobStore;
 pub use memory_session::MemorySessionStore;
 pub use mock_ui::{MockUiBroker, MockUiCall};
