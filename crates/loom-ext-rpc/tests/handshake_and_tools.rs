@@ -277,7 +277,7 @@ async fn child_crash_fails_pending_and_subsequent_calls_and_reaps_process() {
     let pid_path = dir.path().join("crash.pid");
     let pid_arg = pid_path.to_string_lossy().into_owned();
     let (_adapter, generation) = load("fixture-crash", &["--pid-file", &pid_arg]).await;
-    let pid = read_pid(&pid_path).expect("child pid recorded");
+    let pid = read_pid(&pid_path).await.expect("child pid recorded");
 
     let crash = find_tool(generation.as_ref(), "crash");
     let result = crash.execute(json!({}), tool_context("crash-1")).await;
@@ -306,7 +306,7 @@ async fn child_crash_fails_pending_and_subsequent_calls_and_reaps_process() {
         "unexpected error: {:?}",
         after.error
     );
-    assert!(wait_until(Duration::from_secs(2), || !process_alive(pid)));
+    assert!(wait_until(Duration::from_secs(2), || !process_alive(pid)).await);
 
     generation.shutdown(Duration::from_secs(1)).await.unwrap();
 }
@@ -321,7 +321,7 @@ async fn malformed_tool_response_fails_closed_and_reaps() {
         &["--tool-mode", "malformed", "--pid-file", &pid_arg],
     )
     .await;
-    let pid = read_pid(&pid_path).expect("child pid recorded");
+    let pid = read_pid(&pid_path).await.expect("child pid recorded");
 
     let echo = find_tool(generation.as_ref(), "echo");
     let first = echo
@@ -351,7 +351,7 @@ async fn malformed_tool_response_fails_closed_and_reaps() {
     );
 
     generation.shutdown(Duration::from_secs(1)).await.unwrap();
-    assert!(wait_until(Duration::from_secs(2), || !process_alive(pid)));
+    assert!(wait_until(Duration::from_secs(2), || !process_alive(pid)).await);
 }
 
 #[tokio::test]

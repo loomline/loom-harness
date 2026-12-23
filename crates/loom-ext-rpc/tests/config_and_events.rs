@@ -299,9 +299,11 @@ async fn missing_capability_for_advertised_contributions_fails_closed_and_reaps(
             "case {label}: {}",
             generation.load_errors()[0].message
         );
-        let pid = read_pid(&pid_path).expect("child spawned before handshake validation");
+        let pid = read_pid(&pid_path)
+            .await
+            .expect("child spawned before handshake validation");
         assert!(
-            wait_until(Duration::from_secs(2), || !process_alive(pid)),
+            wait_until(Duration::from_secs(2), || !process_alive(pid)).await,
             "case {label}: child not reaped"
         );
         assert!(generation.contributions().is_empty());

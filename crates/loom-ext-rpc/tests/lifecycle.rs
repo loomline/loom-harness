@@ -111,11 +111,11 @@ async fn explicit_shutdown_exits_and_is_idempotent() {
     let pid_path = dir.path().join("shutdown.pid");
     let pid_arg = pid_path.to_string_lossy().into_owned();
     let (_adapter, generation) = load("fixture-shutdown", &["--pid-file", &pid_arg]).await;
-    let pid = read_pid(&pid_path).expect("child pid recorded");
+    let pid = read_pid(&pid_path).await.expect("child pid recorded");
     assert!(process_alive(pid));
 
     generation.shutdown(DEFAULT_SHUTDOWN_GRACE).await.unwrap();
-    assert!(wait_until(Duration::from_secs(2), || !process_alive(pid)));
+    assert!(wait_until(Duration::from_secs(2), || !process_alive(pid)).await);
     // Second shutdown is a safe no-op.
     generation.shutdown(DEFAULT_SHUTDOWN_GRACE).await.unwrap();
 }
@@ -130,7 +130,7 @@ async fn shutdown_kills_child_that_ignores_shutdown_after_grace_and_reaps() {
         &["--ignore-shutdown", "--pid-file", &pid_arg],
     )
     .await;
-    let pid = read_pid(&pid_path).expect("child pid recorded");
+    let pid = read_pid(&pid_path).await.expect("child pid recorded");
     assert!(process_alive(pid));
 
     let grace = Duration::from_millis(300);
@@ -145,7 +145,7 @@ async fn shutdown_kills_child_that_ignores_shutdown_after_grace_and_reaps() {
         elapsed < Duration::from_secs(3),
         "shutdown took too long: {elapsed:?}"
     );
-    assert!(wait_until(Duration::from_secs(2), || !process_alive(pid)));
+    assert!(wait_until(Duration::from_secs(2), || !process_alive(pid)).await);
 }
 
 #[tokio::test]
@@ -154,7 +154,7 @@ async fn drop_without_shutdown_leaves_no_child_behind() {
     let pid_path = dir.path().join("drop.pid");
     let pid_arg = pid_path.to_string_lossy().into_owned();
     let (_adapter, generation) = load("fixture-drop", &["--pid-file", &pid_arg]).await;
-    let pid = read_pid(&pid_path).expect("child pid recorded");
+    let pid = read_pid(&pid_path).await.expect("child pid recorded");
     assert!(process_alive(pid));
 
     drop(generation);
@@ -178,7 +178,7 @@ async fn shutdown_grace_waits_for_slow_child_exit() {
         &["--shutdown-delay-ms", "400", "--pid-file", &pid_arg],
     )
     .await;
-    let pid = read_pid(&pid_path).expect("child pid recorded");
+    let pid = read_pid(&pid_path).await.expect("child pid recorded");
 
     let started = Instant::now();
     generation.shutdown(DEFAULT_SHUTDOWN_GRACE).await.unwrap();
@@ -187,7 +187,7 @@ async fn shutdown_grace_waits_for_slow_child_exit() {
         elapsed >= Duration::from_millis(350),
         "child exit delay was not honored: {elapsed:?}"
     );
-    assert!(wait_until(Duration::from_secs(2), || !process_alive(pid)));
+    assert!(wait_until(Duration::from_secs(2), || !process_alive(pid)).await);
 }
 
 #[tokio::test]
@@ -209,8 +209,8 @@ async fn startup_error_response_fails_closed_and_reaps_child() {
     let msg = &generation.load_errors()[0].message;
     assert!(msg.contains("initialize"), "{msg}");
     assert!(msg.contains("init failed"), "{msg}");
-    let pid = read_pid(&pid_path).expect("child pid recorded");
-    assert!(wait_until(Duration::from_secs(2), || !process_alive(pid)));
+    let pid = read_pid(&pid_path).await.expect("child pid recorded");
+    assert!(wait_until(Duration::from_secs(2), || !process_alive(pid)).await);
     assert!(generation.contributions().is_empty());
 }
 
@@ -232,8 +232,8 @@ async fn startup_exit_fails_closed_and_reaps_child() {
     assert_eq!(generation.load_errors().len(), 1);
     let msg = &generation.load_errors()[0].message;
     assert!(msg.contains("extension process exited"), "{msg}");
-    let pid = read_pid(&pid_path).expect("child pid recorded");
-    assert!(wait_until(Duration::from_secs(2), || !process_alive(pid)));
+    let pid = read_pid(&pid_path).await.expect("child pid recorded");
+    assert!(wait_until(Duration::from_secs(2), || !process_alive(pid)).await);
     assert!(generation.contributions().is_empty());
 }
 
@@ -267,8 +267,8 @@ async fn startup_timeout_fails_closed_and_reaps_child() {
     assert!(msg.contains("initialize"), "{msg}");
     assert!(msg.contains("timed out"), "{msg}");
     assert!(elapsed < Duration::from_secs(1), "timeout took {elapsed:?}");
-    let pid = read_pid(&pid_path).expect("child pid recorded");
-    assert!(wait_until(Duration::from_secs(2), || !process_alive(pid)));
+    let pid = read_pid(&pid_path).await.expect("child pid recorded");
+    assert!(wait_until(Duration::from_secs(2), || !process_alive(pid)).await);
     assert!(generation.contributions().is_empty());
 }
 
@@ -303,9 +303,9 @@ async fn startup_malformed_and_invalid_results_fail_closed_and_reap() {
             "mode {mode}: {}",
             generation.load_errors()[0].message
         );
-        let pid = read_pid(&pid_path).expect("child pid recorded");
+        let pid = read_pid(&pid_path).await.expect("child pid recorded");
         assert!(
-            wait_until(Duration::from_secs(2), || !process_alive(pid)),
+            wait_until(Duration::from_secs(2), || !process_alive(pid)).await,
             "mode {mode}: child not reaped"
         );
         assert!(generation.contributions().is_empty());

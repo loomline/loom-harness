@@ -4,7 +4,6 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -179,7 +178,7 @@ pub fn text_content(result: &ToolResult) -> String {
         .collect()
 }
 
-pub fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) -> bool {
+pub async fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
         if predicate() {
@@ -188,12 +187,14 @@ pub fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) -> boo
         if Instant::now() >= deadline {
             return false;
         }
-        thread::sleep(Duration::from_millis(10));
+        // Yield to the tokio runtime so single-threaded tests do not starve
+        // background supervisor tasks that reap exited child processes.
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
-pub fn read_pid(path: &Path) -> Option<u32> {
-    wait_until(Duration::from_secs(2), || path.exists());
+pub async fn read_pid(path: &Path) -> Option<u32> {
+    wait_until(Duration::from_secs(2), || path.exists()).await;
     std::fs::read_to_string(path)
         .ok()
         .and_then(|text| text.trim().parse().ok())
