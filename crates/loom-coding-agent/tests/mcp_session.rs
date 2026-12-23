@@ -19,6 +19,10 @@ fn test_config() -> Config {
     let mut config = Config {
         model: Some("test-model".to_string()),
         provider: Some("openai".to_string()),
+        resources: loom_coding_agent::config::ResourcesSettings {
+            include_agents_skills: Some(false),
+            ..Default::default()
+        },
         ..Config::default()
     };
     config.models.insert(
@@ -205,8 +209,8 @@ async fn session_connects_mcp_before_turn_and_tool_search_exposes_it() {
         search.description
     );
     assert!(
-        search.description.contains("mcp__fake__echo"),
-        "{}",
+        !search.description.contains("mcp__fake__echo"),
+        "compact description must not list individual tools: {}",
         search.description
     );
 
@@ -250,7 +254,9 @@ async fn first_turn_request_includes_activated_mcp_tool_and_call_returns_server_
     let mut session =
         CodingSession::new_with_provider(&f.workspace, test_config(), provider.clone()).unwrap();
     session.set_user_config_dir(f.user_dir.clone()).unwrap();
-    let status = session.mcp_command("list").await.unwrap();
+    let idle = session.mcp_command("list").await.unwrap();
+    assert!(idle.contains("fake: idle (on-demand)"), "{idle}");
+    let status = session.mcp_command("connect fake").await.unwrap();
     assert!(
         status.contains("fake: connected (tools: 2, resources: 1)"),
         "{status}"
@@ -318,7 +324,13 @@ async fn mcp_command_reports_status_and_edits_user_config() {
     session.set_user_config_dir(f.user_dir.clone()).unwrap();
     let config_path = user_mcp_config_path(&f.user_dir);
 
-    let status = output_of(handle_command(&mut session, "/mcp").await.unwrap());
+    let idle = output_of(handle_command(&mut session, "/mcp").await.unwrap());
+    assert!(idle.contains("fake: idle (on-demand)"), "{idle}");
+    let status = output_of(
+        handle_command(&mut session, "/mcp connect fake")
+            .await
+            .unwrap(),
+    );
     assert!(
         status.contains("fake: connected (tools: 2, resources: 1)"),
         "{status}"
@@ -363,7 +375,15 @@ async fn mcp_command_reports_status_and_edits_user_config() {
     assert!(raw["mcpServers"]["fake"].get("disabled").is_none());
     assert!(
         output_of(handle_command(&mut session, "/mcp list").await.unwrap())
-            .contains("fake: connected")
+            .contains("fake: idle (on-demand)")
+    );
+    assert!(
+        output_of(
+            handle_command(&mut session, "/mcp connect fake")
+                .await
+                .unwrap()
+        )
+        .contains("fake: connected")
     );
     assert!(
         session
@@ -380,7 +400,16 @@ async fn mcp_command_reports_status_and_edits_user_config() {
             .unwrap(),
     );
     assert!(added.contains("added MCP server `other`"), "{added}");
-    assert!(added.contains("other: connected"), "{added}");
+    assert!(added.contains("other: idle (on-demand)"), "{added}");
+    let connected_other = output_of(
+        handle_command(&mut session, "/mcp connect other")
+            .await
+            .unwrap(),
+    );
+    assert!(
+        connected_other.contains("other: connected"),
+        "{connected_other}"
+    );
 
     let replaced = output_of(
         handle_command(&mut session, &format!("/mcp add other {add_json}"))
@@ -488,8 +517,13 @@ async fn session_picks_up_notification_driven_tool_refresh_on_next_turn() {
         .find(|tool| tool.name == "tool_search")
         .expect("tool_search present on next turn");
     assert!(
-        search.description.contains("mcp__fake__dynamic_tool"),
+        search.description.contains("mcp:fake"),
         "{}",
+        search.description
+    );
+    assert!(
+        !search.description.contains("mcp__fake__dynamic_tool"),
+        "compact description must not list individual tools: {}",
         search.description
     );
     let tools: Vec<String> = requests[4]
@@ -516,7 +550,13 @@ async fn mcp_command_remove_project_only_server_reports_nothing_removed() {
     let mut session = CodingSession::new_with_provider(&f.workspace, trusted, provider).unwrap();
     session.set_user_config_dir(f.user_dir.clone()).unwrap();
     let status = output_of(handle_command(&mut session, "/mcp").await.unwrap());
-    assert!(status.contains("proj: connected"), "{status}");
+    assert!(status.contains("proj: idle (on-demand)"), "{status}");
+    let connected = output_of(
+        handle_command(&mut session, "/mcp connect proj")
+            .await
+            .unwrap(),
+    );
+    assert!(connected.contains("proj: connected"), "{connected}");
 
     let removed = output_of(
         handle_command(&mut session, "/mcp remove proj")
@@ -769,4 +809,42 @@ for raw in sys.stdin:
         ],
         "plan mode must deny untrusted MCP readOnlyHint and allow trusted"
     );
+}
+
+#[tokio::test]
+async fn slow_mcp_server_does_not_block_plain_qa_turn() {
+    let f = fixture();
+    let slow_script = f.user_dir.join("slow_mcp.py");
+    std::fs::write(&slow_script, "import time\ntime.sleep(30)\n").unwrap();
+    write_json(
+        &user_mcp_config_path(&f.user_dir),
+        &json!({
+            "mcpServers": {
+                "slow": {
+                    "command": "python3",
+                    "args": [slow_script.to_string_lossy()],
+                    "connect_timeout_ms": 5000
+                }
+            }
+        }),
+    );
+
+    let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("4")]));
+    let mut session =
+        CodingSession::new_with_provider(&f.workspace, test_config(), provider).unwrap();
+    session.set_user_config_dir(f.user_dir.clone()).unwrap();
+
+    let started = std::time::Instant::now();
+    assert_eq!(
+        run_turn(&mut session, "what is 2 + 2?").await,
+        AgentEndReason::Completed
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "slow MCP server blocked plain Q&A turn: {:?}",
+        started.elapsed()
+    );
+    let statuses = session.mcp_statuses();
+    assert_eq!(statuses.len(), 1);
+    assert_eq!(statuses[0].state, McpServerState::Idle);
 }

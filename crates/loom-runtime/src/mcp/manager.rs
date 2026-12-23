@@ -1,27 +1,27 @@
-//! MCP connection lifecycle, background list-change listeners, and readiness.
+//! MCP connection lifecycle, config diff reconnect, background list-change
+//! listeners, and on-demand lazy loading coordination.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
-use loom_core::error::{ErrorKind, ErrorPhase};
-use loom_core::{
-    CancellationToken, ExecutionMode, LoomError, Tool, ToolAnnotations, ToolContext, ToolExposure,
-    ToolGroup, ToolOrigin, ToolResult, ToolScope,
-};
-use loom_mcp::{
-    MAX_TOOL_NAME_LENGTH, McpClient, OAuthTokenStore, ServerNotification, create_mcp_tool_name,
-};
-use serde_json::Value;
+use loom_core::error::ErrorKind;
+use loom_core::{CancellationToken, LoomError, Tool, ToolGroup, ToolOrigin};
+use loom_mcp::{McpClient, OAuthTokenStore};
+use loom_providers::ApiKeyStore;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use super::config::{McpConfig, McpServerConfig, McpSettings, config_error};
-use super::connect::{DiscoveredServer, ServerSetup, discover_server, guarded_connect};
-use super::{McpServerState, McpServerStatus, format_statuses_with_hint};
+use super::connect::{RawDiscovered, ServerSetup, build_discovered, guarded_connect};
+use super::diff::{DiffAction, ResolvedServerEntry, classify_existing, resolve_server_entry};
+use super::expose::{build_exposed_tools, tool_signature};
+use super::lazy::{LazyServerSpec, McpLazyLoader, McpLazyState};
+use super::listener::{
+    ListenerHandle, RefreshEvent, RefreshOutcome, spawn_listener, sync_all_listeners,
+};
+use super::{McpConnectPolicy, McpServerState, McpServerStatus, format_statuses_with_hint};
 
 /// Upper bound for connecting one MCP server and listing its tools/resources.
 pub const MCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -30,101 +30,15 @@ pub const MAX_MCP_RECONNECT_ATTEMPTS: u32 = 3;
 /// Default base exponential backoff delay before automatic reconnect attempts.
 pub const DEFAULT_MCP_RECONNECT_BACKOFF: Duration = Duration::from_millis(500);
 
-const TOOLS_LIST_CHANGED: &str = "notifications/tools/list_changed";
-const RESOURCES_LIST_CHANGED: &str = "notifications/resources/list_changed";
-
-enum RefreshEvent {
-    Refreshed(Result<DiscoveredServer, LoomError>),
-    Disconnected(String),
-}
-
-type RefreshOutcome = (String, RefreshEvent);
-
-struct DisambiguatedTool {
-    inner: Arc<dyn Tool>,
-    exposed_name: String,
-}
-
-#[async_trait]
-impl Tool for DisambiguatedTool {
-    fn name(&self) -> &str {
-        &self.exposed_name
-    }
-
-    fn description(&self) -> &str {
-        self.inner.description()
-    }
-
-    fn parameters(&self) -> Value {
-        self.inner.parameters()
-    }
-
-    fn timeout(&self) -> Option<Duration> {
-        self.inner.timeout()
-    }
-
-    fn execution_mode(&self) -> ExecutionMode {
-        self.inner.execution_mode()
-    }
-
-    fn scope(&self) -> ToolScope {
-        self.inner.scope()
-    }
-
-    fn exposure(&self) -> ToolExposure {
-        self.inner.exposure()
-    }
-
-    fn namespace(&self) -> Option<&str> {
-        self.inner.namespace()
-    }
-
-    fn default_active(&self) -> bool {
-        self.inner.default_active()
-    }
-
-    fn annotations(&self) -> ToolAnnotations {
-        self.inner.annotations()
-    }
-
-    fn is_read_only(&self) -> bool {
-        self.inner.is_read_only()
-    }
-
-    fn is_concurrency_safe(&self) -> bool {
-        self.inner.is_concurrency_safe()
-    }
-
-    async fn execute(&self, args: Value, ctx: ToolContext) -> ToolResult {
-        self.inner.execute(args, ctx).await
-    }
-}
-
-fn disambiguate_tool_name(server: &str, original: &str, taken: &HashSet<String>) -> String {
-    let candidate = create_mcp_tool_name(server, original, |name| taken.contains(name));
-    if !taken.contains(&candidate) {
-        return candidate;
-    }
-    for index in 2u64.. {
-        let suffix = format!("_{index}");
-        let keep = MAX_TOOL_NAME_LENGTH.saturating_sub(suffix.len());
-        let prefix: String = candidate.chars().take(keep).collect();
-        let indexed = format!("{prefix}{suffix}");
-        if !taken.contains(&indexed) {
-            return indexed;
-        }
-    }
-    unreachable!("unbounded counter always finds a free tool name")
-}
-
-enum ListenerCommand {
-    /// Run any pending refresh and acknowledge once its result is queued.
-    Sync(oneshot::Sender<()>),
-}
-
-struct ListenerHandle {
-    commands: UnboundedSender<ListenerCommand>,
-    handle: JoinHandle<()>,
+/// Options configuring a [`McpManager`] constructed via [`McpManager::new_with_options`].
+#[derive(Clone, Default)]
+pub struct McpManagerOptions {
+    pub connect_timeout: Option<Duration>,
+    pub reconnect_base_backoff: Option<Duration>,
+    pub oauth_store: Option<Arc<dyn OAuthTokenStore>>,
+    pub workspace_root: Option<PathBuf>,
+    pub api_key_store: Option<Arc<dyn ApiKeyStore>>,
+    pub connect_policy: McpConnectPolicy,
 }
 
 /// Owns MCP settings and per-server connections for one host-supplied config.
@@ -134,7 +48,12 @@ pub struct McpManager {
     max_reconnect_attempts: u32,
     reconnect_base_backoff: Duration,
     oauth_store: Option<Arc<dyn OAuthTokenStore>>,
+    workspace_root: Option<PathBuf>,
+    api_key_store: Option<Arc<dyn ApiKeyStore>>,
+    connect_policy: McpConnectPolicy,
     settings: McpSettings,
+    resolved_entries: BTreeMap<String, ResolvedServerEntry>,
+    raw_discovered: BTreeMap<String, RawDiscovered>,
     state: BTreeMap<String, McpServerState>,
     pending: BTreeMap<String, JoinHandle<Result<ServerSetup, LoomError>>>,
     clients: BTreeMap<String, Arc<McpClient>>,
@@ -149,141 +68,18 @@ pub struct McpManager {
     next_reconnect_at: BTreeMap<String, Instant>,
     tools: Vec<Arc<dyn Tool>>,
     groups: Vec<ToolGroup>,
-}
-
-fn is_list_changed(method: &str) -> bool {
-    matches!(method, TOOLS_LIST_CHANGED | RESOURCES_LIST_CHANGED)
+    lazy_state: Arc<McpLazyState>,
 }
 
 /// Best-effort transport shutdown for clients leaving the manager. Each close
 /// runs detached so replacing settings or dropping the manager never blocks on
 /// network or process shutdown.
-fn close_clients_detached(clients: impl IntoIterator<Item = Arc<McpClient>>) {
+pub(super) fn close_clients_detached(clients: impl IntoIterator<Item = Arc<McpClient>>) {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
     };
     for client in clients {
         handle.spawn(async move { client.close().await });
-    }
-}
-
-fn tool_signature(tools: &[Arc<dyn Tool>]) -> Vec<(String, String, String)> {
-    tools
-        .iter()
-        .map(|tool| {
-            (
-                tool.name().to_string(),
-                tool.description().to_string(),
-                tool.parameters().to_string(),
-            )
-        })
-        .collect()
-}
-
-async fn refresh_discovery(
-    name: &str,
-    client: &Arc<McpClient>,
-    timeout: Duration,
-    trust_annotations: bool,
-) -> Result<DiscoveredServer, LoomError> {
-    match tokio::time::timeout(timeout, discover_server(name, client, trust_annotations)).await {
-        Ok(result) => result,
-        Err(_) => Err(LoomError::new(
-            ErrorKind::Timeout,
-            format!(
-                "MCP server `{name}` refresh timed out after {}ms",
-                timeout.as_millis()
-            ),
-        )
-        .with_phase(ErrorPhase::Transport)),
-    }
-}
-
-/// Watch one server's notification stream and refresh its tools/resources on
-/// list-change notifications. Refreshes run sequentially inside this task, so
-/// bursts of notifications collapse into bounded work; `Sync` waits for any
-/// pending notification to be refreshed before acknowledging. When the
-/// notification stream closes (EOF or transport error), a `Disconnected` event
-/// is queued before exiting.
-async fn listen_for_refreshes(
-    name: String,
-    client: Arc<McpClient>,
-    mut notifications: UnboundedReceiver<ServerNotification>,
-    mut commands: UnboundedReceiver<ListenerCommand>,
-    results: UnboundedSender<RefreshOutcome>,
-    timeout: Duration,
-    trust_annotations: bool,
-) {
-    let mut dirty = false;
-    loop {
-        tokio::select! {
-            biased;
-            notification = notifications.recv() => {
-                let Some(notification) = notification else {
-                    let _ = results.send((
-                        name,
-                        RefreshEvent::Disconnected("MCP server disconnected".to_string()),
-                    ));
-                    break;
-                };
-                if is_list_changed(&notification.method) {
-                    dirty = true;
-                }
-                if dirty {
-                    dirty = false;
-                    let result =
-                        refresh_discovery(&name, &client, timeout, trust_annotations).await;
-                    if results
-                        .send((name.clone(), RefreshEvent::Refreshed(result)))
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            }
-            command = commands.recv() => {
-                let Some(ListenerCommand::Sync(ack)) = command else {
-                    break;
-                };
-                // A notification forwarded before `Sync` was sent may still sit
-                // in the channel; drain it so the barrier covers it.
-                let mut disconnected = false;
-                loop {
-                    match notifications.try_recv() {
-                        Ok(notification) => {
-                            if is_list_changed(&notification.method) {
-                                dirty = true;
-                            }
-                        }
-                        Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
-                        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                            disconnected = true;
-                            break;
-                        }
-                    }
-                }
-                if disconnected {
-                    let _ = results.send((
-                        name,
-                        RefreshEvent::Disconnected("MCP server disconnected".to_string()),
-                    ));
-                    let _ = ack.send(());
-                    break;
-                }
-                if dirty {
-                    dirty = false;
-                    let result =
-                        refresh_discovery(&name, &client, timeout, trust_annotations).await;
-                    if results
-                        .send((name.clone(), RefreshEvent::Refreshed(result)))
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                let _ = ack.send(());
-            }
-        }
     }
 }
 
@@ -300,8 +96,7 @@ impl McpManager {
     }
 
     /// Builder for hosts that inject an OAuth token store (for example a
-    /// memory-backed store in embedded sessions). The runtime never derives a
-    /// token file path from layout defaults; hosts supply a store explicitly.
+    /// memory-backed store in embedded sessions).
     pub fn new_with_oauth_store(
         config: McpConfig,
         oauth_store: Option<Arc<dyn OAuthTokenStore>>,
@@ -309,20 +104,47 @@ impl McpManager {
         Self::new_with_timeout_and_oauth(config, MCP_CONNECT_TIMEOUT, oauth_store)
     }
 
+    /// Legacy constructor preserving eager background connection behavior for
+    /// direct `McpManager` callers. Prefer [`Self::new_with_options`] for
+    /// `McpConnectPolicy::OnDemand`, `workspace_root`, and `ApiKeyStore` plumbing.
     pub fn new_with_timeout_and_oauth(
         config: McpConfig,
         connect_timeout: Duration,
         oauth_store: Option<Arc<dyn OAuthTokenStore>>,
     ) -> Result<Self, LoomError> {
+        Self::new_with_options(
+            config,
+            McpManagerOptions {
+                connect_timeout: Some(connect_timeout),
+                oauth_store,
+                connect_policy: McpConnectPolicy::Eager,
+                ..McpManagerOptions::default()
+            },
+        )
+    }
+
+    /// Construct a manager with explicit host seams (workspace root for
+    /// relative `cwd`, `ApiKeyStore` for `${VAR}` references, connect policy).
+    pub fn new_with_options(
+        config: McpConfig,
+        options: McpManagerOptions,
+    ) -> Result<Self, LoomError> {
         let settings = config.load()?;
         let (refresh_tx, refresh_rx) = unbounded_channel();
         let mut manager = Self {
             config,
-            connect_timeout,
+            connect_timeout: options.connect_timeout.unwrap_or(MCP_CONNECT_TIMEOUT),
             max_reconnect_attempts: MAX_MCP_RECONNECT_ATTEMPTS,
-            reconnect_base_backoff: DEFAULT_MCP_RECONNECT_BACKOFF,
-            oauth_store,
+            reconnect_base_backoff: options
+                .reconnect_base_backoff
+                .unwrap_or(DEFAULT_MCP_RECONNECT_BACKOFF),
+            oauth_store: options.oauth_store,
+            workspace_root: options.workspace_root,
+            api_key_store: options.api_key_store,
+            connect_policy: options.connect_policy,
             settings: McpSettings::default(),
+            resolved_entries: BTreeMap::new(),
+            raw_discovered: BTreeMap::new(),
             state: BTreeMap::new(),
             pending: BTreeMap::new(),
             clients: BTreeMap::new(),
@@ -337,8 +159,9 @@ impl McpManager {
             next_reconnect_at: BTreeMap::new(),
             tools: Vec::new(),
             groups: Vec::new(),
+            lazy_state: Arc::new(McpLazyState::new()),
         };
-        manager.replace_settings(settings);
+        let _ = manager.replace_settings(settings);
         Ok(manager)
     }
 
@@ -349,11 +172,87 @@ impl McpManager {
         self
     }
 
+    /// Configure the workspace root used to resolve relative `cwd` entries and
+    /// re-apply diffed settings.
+    pub fn with_workspace_root(mut self, root: Option<PathBuf>) -> Self {
+        self.workspace_root = root;
+        let settings = self.settings.clone();
+        let _ = self.replace_settings(settings);
+        self
+    }
+
+    /// Configure the [`ApiKeyStore`] used to resolve `${VAR}` references and
+    /// re-apply diffed settings.
+    pub fn with_api_key_store(mut self, store: Option<Arc<dyn ApiKeyStore>>) -> Self {
+        self.api_key_store = store;
+        let settings = self.settings.clone();
+        let _ = self.replace_settings(settings);
+        self
+    }
+
+    pub fn connect_policy(&self) -> McpConnectPolicy {
+        self.connect_policy
+    }
+
+    /// Return a non-blocking [`McpLazyLoader`] exposing currently `Idle`
+    /// `mcp:<server>` groups for `ToolSearchTool`.
+    pub fn lazy_loader(&self) -> McpLazyLoader {
+        McpLazyLoader::new(Arc::clone(&self.lazy_state))
+    }
+
+    /// Return the default idle state for the configured [`McpConnectPolicy`].
+    fn initial_state(&self) -> McpServerState {
+        match self.connect_policy {
+            McpConnectPolicy::OnDemand => McpServerState::Idle,
+            McpConnectPolicy::Background | McpConnectPolicy::Eager => McpServerState::Pending,
+        }
+    }
+
     fn backoff_for_attempt(&self, attempt: u32) -> Duration {
         let multiplier = 1u32.checked_shl(attempt.min(30)).unwrap_or(u32::MAX);
         self.reconnect_base_backoff
             .checked_mul(multiplier)
             .unwrap_or(Duration::from_secs(60))
+    }
+
+    fn resolve_entry(&self, raw: &McpServerConfig) -> Result<ResolvedServerEntry, String> {
+        let lookup = |name: &str| {
+            self.api_key_store
+                .as_ref()
+                .and_then(|store| store.get(name))
+        };
+        resolve_server_entry(
+            raw,
+            self.connect_timeout,
+            self.workspace_root.as_deref(),
+            &lookup,
+        )
+    }
+
+    fn sync_lazy_state(&self) {
+        let mut specs = BTreeMap::new();
+        for (name, config) in &self.settings.servers {
+            if config.disabled {
+                continue;
+            }
+            if !matches!(self.state.get(name), Some(McpServerState::Idle)) {
+                continue;
+            }
+            let Some(entry) = self.resolved_entries.get(name).cloned() else {
+                continue;
+            };
+            specs.insert(
+                name.clone(),
+                LazyServerSpec {
+                    name: name.clone(),
+                    group_name: format!("mcp:{name}"),
+                    description: format!("Tools and resources from MCP server {name}"),
+                    entry,
+                    oauth_store: self.oauth_store.clone(),
+                },
+            );
+        }
+        self.lazy_state.sync_idle(specs);
     }
 
     fn abort_pending(&mut self) {
@@ -372,20 +271,44 @@ impl McpManager {
         while self.refresh_rx.try_recv().is_ok() {}
     }
 
-    fn reset_states_to_pending(&mut self) {
+    fn reset_states_to_initial(&mut self) {
+        let initial = self.initial_state();
         self.state.clear();
         for name in self.settings.servers.keys() {
-            self.state.insert(name.clone(), McpServerState::Pending);
+            self.state.insert(name.clone(), initial.clone());
         }
     }
 
+    fn teardown_single_server(&mut self, name: &str) {
+        if let Some(handle) = self.pending.remove(name) {
+            handle.abort();
+        }
+        if let Some(listener) = self.listeners.remove(name) {
+            listener.handle.abort();
+        }
+        if let Some(client) = self.clients.remove(name) {
+            close_clients_detached(std::iter::once(client));
+        }
+        self.raw_discovered.remove(name);
+        self.resolved_entries.remove(name);
+        self.server_tools.remove(name);
+        self.server_groups.remove(name);
+        self.last_errors.remove(name);
+        self.reconnect_attempts.remove(name);
+        self.next_reconnect_at.remove(name);
+    }
+
     /// Tear down all in-flight and established MCP connections, clear
-    /// discovered tools/groups, and reset configured servers to `Pending`.
+    /// discovered tools/groups, and reset configured servers to initial state.
+    /// Keeps `resolved_entries` so a subsequent `ensure_ready()` or
+    /// `connect_servers()` after `cancel()`/`shutdown()` can reconnect.
     fn teardown_connections(&mut self) {
+        self.lazy_state.bump_generation();
         self.abort_pending();
         self.abort_listeners();
         self.drain_refresh_channel();
         close_clients_detached(std::mem::take(&mut self.clients).into_values());
+        self.raw_discovered.clear();
         self.server_tools.clear();
         self.resolved_server_tools.clear();
         self.server_groups.clear();
@@ -394,29 +317,135 @@ impl McpManager {
         self.next_reconnect_at.clear();
         self.tools.clear();
         self.groups.clear();
-        self.reset_states_to_pending();
+        self.reset_states_to_initial();
+        self.sync_lazy_state();
     }
 
     /// Cancel MCP connection work and close connected clients. Configured
-    /// servers return to `Pending`; a later [`Self::ensure_ready`] reconnects.
+    /// servers return to `Idle` (or `Pending` for background/eager).
     pub fn cancel(&mut self) {
         self.teardown_connections();
     }
 
-    /// Shut down MCP connections and background tasks. Idempotent; called when
-    /// a session is dropped or explicitly shut down.
+    /// Shut down MCP connections and background tasks. Idempotent.
     pub fn shutdown(&mut self) {
         self.teardown_connections();
     }
 
-    fn replace_settings(&mut self, settings: McpSettings) {
-        self.teardown_connections();
-        self.settings = settings;
-        self.reset_states_to_pending();
-        self.start_background();
+    /// Diff `new_settings` against current resolved entries:
+    /// - Removed/disabled servers are torn down.
+    /// - Unchanged servers keep their live transport and state untouched.
+    /// - Wrapper-only changes (`trust_annotations`, `tool_filter`) re-wrap
+    ///   cached raw tools without reconnecting.
+    /// - Added or transport-changed servers are torn down (if previously
+    ///   present) and initialized per `connect_policy`.
+    ///
+    /// Returns the names of previously-connected servers whose transport
+    /// changed (so `/mcp reload` in `OnDemand` mode can reconnect them while
+    /// leaving newly-added servers `Idle`).
+    fn replace_settings(&mut self, new_settings: McpSettings) -> Vec<String> {
+        let _ = self.drain_lazy_outcomes();
+        self.lazy_state.bump_generation();
+
+        let previous_names: Vec<String> = self.settings.servers.keys().cloned().collect();
+        let mut previously_connected_changed = Vec::new();
+        for name in previous_names {
+            let removed_or_disabled = match new_settings.servers.get(&name) {
+                None => true,
+                Some(cfg) => cfg.disabled,
+            };
+            if removed_or_disabled {
+                self.teardown_single_server(&name);
+                self.state.remove(&name);
+            }
+        }
+
+        let initial = self.initial_state();
+        for (name, raw_cfg) in &new_settings.servers {
+            if raw_cfg.disabled {
+                self.state.insert(name.clone(), initial.clone());
+                continue;
+            }
+            let was_connected =
+                matches!(self.state.get(name), Some(McpServerState::Connected { .. }));
+            match self.resolve_entry(raw_cfg) {
+                Ok(entry) => {
+                    let action = classify_existing(
+                        self.resolved_entries.get(name),
+                        &entry,
+                        was_connected,
+                        self.raw_discovered.contains_key(name),
+                    );
+                    match action {
+                        DiffAction::Keep => {
+                            let is_failed =
+                                matches!(self.state.get(name), Some(McpServerState::Failed { .. }));
+                            if is_failed {
+                                // Explicit reload/re-apply resets retry budget
+                                // for failed servers while keeping healthy
+                                // connected servers untouched.
+                                self.reconnect_attempts.remove(name);
+                                self.next_reconnect_at.remove(name);
+                                self.last_errors.remove(name);
+                                self.state.insert(name.clone(), initial.clone());
+                            } else {
+                                self.state
+                                    .entry(name.clone())
+                                    .or_insert_with(|| initial.clone());
+                            }
+                            self.resolved_entries.insert(name.clone(), entry);
+                        }
+                        DiffAction::RewrapOnly => {
+                            if let (Some(client), Some(raw)) = (
+                                self.clients.get(name).cloned(),
+                                self.raw_discovered.get(name),
+                            ) {
+                                let discovered =
+                                    build_discovered(name, &client, raw, &entry.wrapper);
+                                self.state.insert(
+                                    name.clone(),
+                                    McpServerState::Connected {
+                                        tools: discovered.tool_count,
+                                        resources: discovered.resource_count,
+                                    },
+                                );
+                                self.server_tools.insert(name.clone(), discovered.tools);
+                                self.server_groups.insert(name.clone(), discovered.group);
+                            }
+                            self.resolved_entries.insert(name.clone(), entry);
+                        }
+                        DiffAction::Reconnect => {
+                            if was_connected {
+                                previously_connected_changed.push(name.clone());
+                            }
+                            self.teardown_single_server(name);
+                            self.resolved_entries.insert(name.clone(), entry);
+                            self.state.insert(name.clone(), initial.clone());
+                        }
+                    }
+                }
+                Err(error) => {
+                    self.teardown_single_server(name);
+                    // Do not spin automatic retries on a missing `${VAR}` until
+                    // config changes or the user explicitly runs `/mcp connect`.
+                    self.reconnect_attempts
+                        .insert(name.clone(), self.max_reconnect_attempts);
+                    self.state
+                        .insert(name.clone(), McpServerState::Failed { error });
+                }
+            }
+        }
+
+        self.settings = new_settings;
+        self.rebuild_exposed_tools();
+        self.sync_lazy_state();
+        if self.connect_policy != McpConnectPolicy::OnDemand {
+            self.start_background();
+        }
+        previously_connected_changed
     }
 
-    /// Replace the user config file path and reload settings from disk.
+    /// Replace the user config file path and diff-reload settings from disk.
     pub fn set_user_config_path(&mut self, path: Option<PathBuf>) -> Result<(), LoomError> {
         if !matches!(self.config, McpConfig::Paths { .. }) {
             return Err(config_error(
@@ -426,7 +455,7 @@ impl McpManager {
         let next_config = self.config.with_user_config_path(path);
         let settings = next_config.load()?;
         self.config = next_config;
-        self.replace_settings(settings);
+        let _ = self.replace_settings(settings);
         Ok(())
     }
 
@@ -442,7 +471,6 @@ impl McpManager {
         self.config.project_config_path()
     }
 
-    /// User MCP config file path when the host supplied one.
     pub fn user_config_path(&self) -> Option<&Path> {
         self.config.user_config_path()
     }
@@ -481,6 +509,7 @@ impl McpManager {
     }
 
     pub fn statuses(&self) -> Vec<McpServerStatus> {
+        let initial = self.initial_state();
         self.settings
             .servers
             .iter()
@@ -491,66 +520,304 @@ impl McpManager {
                     .state
                     .get(name)
                     .cloned()
-                    .unwrap_or(McpServerState::Pending),
+                    .unwrap_or_else(|| initial.clone()),
                 last_error: self.last_errors.get(name).cloned(),
             })
             .collect()
     }
 
-    /// Render server statuses as lines. An empty configuration points at the
-    /// host-supplied config path when one is configured.
     pub fn status_text(&self) -> String {
         format_statuses_with_hint(&self.statuses(), self.config.hint_path())
     }
 
-    /// Spawn concurrent connection tasks when a Tokio runtime is already
-    /// running; otherwise connections run lazily inside [`Self::ensure_ready`].
+    /// Return whether `name` is currently configured and waiting in `Idle` or
+    /// `Pending` state (used to preserve persisted MCP activations across
+    /// rebuilds before on-demand connection completes).
+    pub(crate) fn is_server_unconnected(&self, name: &str) -> bool {
+        self.settings.servers.get(name).is_some_and(|c| !c.disabled)
+            && matches!(
+                self.state.get(name),
+                Some(McpServerState::Idle | McpServerState::Pending)
+            )
+    }
+
+    /// Return whether a persisted group (`mcp:<server>`) or tool
+    /// (`mcp__<sanitized>__*`) references an unconnected enabled server.
+    pub(crate) fn matches_unconnected_activation(&self, name: &str) -> bool {
+        if let Some(server) = name.strip_prefix("mcp:") {
+            return self.is_server_unconnected(server);
+        }
+        self.settings.servers.keys().any(|server| {
+            self.is_server_unconnected(server) && name.starts_with(&loom_mcp::mcp_namespace(server))
+        })
+    }
+
+    /// Spawn concurrent connection tasks for `Pending` servers when a Tokio
+    /// runtime is running. No-op for `Idle` servers.
     pub fn start_background(&mut self) {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let entries: Vec<(String, McpServerConfig)> = self
+        let entries: Vec<(String, ResolvedServerEntry)> = self
             .settings
             .servers
             .iter()
             .filter(|(name, config)| {
                 !config.disabled
                     && !self.pending.contains_key(*name)
-                    && matches!(self.state.get(*name), Some(McpServerState::Pending) | None)
+                    && matches!(self.state.get(*name), Some(McpServerState::Pending))
             })
-            .map(|(name, config)| (name.clone(), config.clone()))
+            .filter_map(|(name, _)| {
+                self.resolved_entries
+                    .get(name)
+                    .cloned()
+                    .map(|entry| (name.clone(), entry))
+            })
             .collect();
-        for (name, config) in entries {
+        for (name, entry) in entries {
             let task_name = name.clone();
             let oauth_store = self.oauth_store.clone();
-            let timeout = self.connect_timeout;
             let join = handle.spawn(async move {
-                guarded_connect(task_name, config, timeout, oauth_store).await
+                guarded_connect(
+                    task_name,
+                    entry.effective_config,
+                    entry.connect_timeout,
+                    oauth_store,
+                    entry.wrapper,
+                )
+                .await
             });
             self.pending.insert(name, join);
         }
     }
 
+    pub fn pending_group_names(&self) -> Vec<String> {
+        self.lazy_state
+            .pending_groups()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect()
+    }
+
+    /// Commit any connections finished mid-turn by [`McpLazyLoader`].
+    pub fn drain_lazy_outcomes(&mut self) -> bool {
+        let completed = self.lazy_state.drain_completed();
+        let current_gen = self.lazy_state.current_generation();
+        let mut changed = false;
+        for item in completed {
+            if item.generation != current_gen || !self.settings.servers.contains_key(&item.name) {
+                if let Ok(setup) = item.result {
+                    close_clients_detached(std::iter::once(setup.client));
+                }
+                continue;
+            }
+            changed |= self.apply_outcome(item.name, item.result);
+        }
+        changed
+    }
+
+    /// Non-blocking poll: commit completed lazy connects, harvest finished
+    /// background connects, drain list-change refresh events, and detect closed
+    /// clients without waiting on any pending or idle server.
+    pub fn poll_ready_nonblocking(&mut self) -> bool {
+        let mut changed = self.drain_lazy_outcomes();
+        let finished_names: Vec<String> = self
+            .pending
+            .iter()
+            .filter(|(_, handle)| handle.is_finished())
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in finished_names {
+            if let Some(handle) = self.pending.remove(&name) {
+                let result = match futures::FutureExt::now_or_never(handle) {
+                    Some(Ok(result)) => result,
+                    Some(Err(error)) => Err(LoomError::new(
+                        ErrorKind::Internal,
+                        format!("MCP server `{name}` connection task failed: {error}"),
+                    )),
+                    None => continue,
+                };
+                changed |= self.apply_outcome(name, result);
+            }
+        }
+        changed |= self.drain_refresh_outcomes();
+        let closed_servers: Vec<String> = self
+            .clients
+            .iter()
+            .filter(|(_, client)| client.is_closed())
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in closed_servers {
+            changed |= self.mark_disconnected(&name, "MCP server disconnected".to_string());
+        }
+        changed
+    }
+
+    /// Prepare for a turn under [`McpConnectPolicy::OnDemand`]: drain updates
+    /// from already-connected servers without blocking, and connect only
+    /// `Idle` servers explicitly requested by `config_active_groups`,
+    /// `active_groups`, or `active_tools`.
+    pub async fn prepare_turn_on_demand(
+        &mut self,
+        active_groups: &[String],
+        active_tools: &[String],
+        config_active_groups: Option<&[String]>,
+        cancel: &CancellationToken,
+    ) -> bool {
+        let mut changed = self.poll_ready_nonblocking();
+        if !self.listeners.is_empty() && !cancel.is_cancelled() {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {}
+                _ = self.sync_listeners() => {}
+            }
+            changed |= self.drain_refresh_outcomes();
+        }
+        let mut requested: Vec<String> = Vec::new();
+        let mut add_if_idle = |server: &str| {
+            if self
+                .settings
+                .servers
+                .get(server)
+                .is_some_and(|c| !c.disabled)
+                && matches!(self.state.get(server), Some(McpServerState::Idle))
+                && !requested.iter().any(|existing| existing == server)
+            {
+                requested.push(server.to_string());
+            }
+        };
+        if let Some(groups) = config_active_groups {
+            for group in groups {
+                if let Some(server) = group.strip_prefix("mcp:") {
+                    add_if_idle(server);
+                }
+            }
+        }
+        for group in active_groups {
+            if let Some(server) = group.strip_prefix("mcp:") {
+                add_if_idle(server);
+            }
+        }
+        for tool in active_tools {
+            let matching: Vec<String> = self
+                .settings
+                .servers
+                .keys()
+                .filter(|server| tool.starts_with(&loom_mcp::mcp_namespace(server)))
+                .cloned()
+                .collect();
+            for server in matching {
+                add_if_idle(&server);
+            }
+        }
+        if !requested.is_empty() {
+            changed |= self.connect_servers(&requested, cancel).await;
+        }
+        changed
+    }
+
+    /// Explicitly connect the named enabled servers (even if `Idle` or
+    /// previously `Failed`), resetting their backoff counters and re-resolving
+    /// credentials first.
+    pub async fn connect_servers(&mut self, names: &[String], cancel: &CancellationToken) -> bool {
+        if cancel.is_cancelled() || names.is_empty() {
+            return false;
+        }
+        let mut changed = self.drain_lazy_outcomes();
+        let mut to_connect = Vec::new();
+        for name in names {
+            let Some(raw) = self.settings.servers.get(name).cloned() else {
+                continue;
+            };
+            if raw.disabled
+                || matches!(self.state.get(name), Some(McpServerState::Connected { .. }))
+            {
+                continue;
+            }
+            if self.pending.contains_key(name) {
+                continue;
+            }
+            match self.resolve_entry(&raw) {
+                Ok(entry) => {
+                    self.reconnect_attempts.remove(name);
+                    self.next_reconnect_at.remove(name);
+                    self.resolved_entries.insert(name.clone(), entry.clone());
+                    to_connect.push((name.clone(), entry));
+                }
+                Err(error) => {
+                    self.reconnect_attempts
+                        .insert(name.clone(), self.max_reconnect_attempts);
+                    self.state
+                        .insert(name.clone(), McpServerState::Failed { error });
+                }
+            }
+        }
+        if to_connect.is_empty() {
+            self.sync_lazy_state();
+            return changed;
+        }
+        let oauth_store = self.oauth_store.clone();
+        let futures: Vec<_> = to_connect
+            .into_iter()
+            .map(|(name, entry)| {
+                let oauth_store = oauth_store.clone();
+                let task_name = name.clone();
+                async move {
+                    let result = guarded_connect(
+                        task_name,
+                        entry.effective_config,
+                        entry.connect_timeout,
+                        oauth_store,
+                        entry.wrapper,
+                    )
+                    .await;
+                    (name, result)
+                }
+            })
+            .collect();
+        let results = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return changed,
+            results = futures::future::join_all(futures) => results,
+        };
+        for (name, result) in results {
+            changed |= self.apply_outcome(name, result);
+        }
+        changed
+    }
+
+    /// Explicitly connect all enabled servers that are not currently connected.
+    pub async fn connect_all(&mut self, cancel: &CancellationToken) -> bool {
+        let names: Vec<String> = self
+            .settings
+            .servers
+            .iter()
+            .filter(|(name, config)| {
+                !config.disabled
+                    && !matches!(
+                        self.state.get(*name),
+                        Some(McpServerState::Connected { .. })
+                    )
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        self.connect_servers(&names, cancel).await
+    }
+
     /// Await in-flight connections (or run them now), then wait for pending
-    /// notification-driven refreshes and incorporate their results. Returns
-    /// true when new tools, resources, or groups became available.
+    /// notification-driven refreshes and incorporate their results.
     pub async fn ensure_ready(&mut self) -> bool {
         self.ensure_ready_with_cancel(&CancellationToken::new())
             .await
     }
 
-    /// Cancellable variant of [`Self::ensure_ready`]. When `cancel` fires, the
-    /// wait stops promptly, in-flight connection tasks are aborted, and
-    /// unfinished servers stay `Pending` for a later attempt. Closed clients
-    /// transition to `Failed` and drop their stale tools before bounded lazy
-    /// reconnect attempts run on subsequent calls. Cancellation is bounded by
-    /// the per-server connect timeout otherwise.
+    /// Cancellable variant of [`Self::ensure_ready`].
     pub async fn ensure_ready_with_cancel(&mut self, cancel: &CancellationToken) -> bool {
-        let mut changed = false;
+        let mut changed = self.drain_lazy_outcomes();
         let mut disconnected_this_pass = HashSet::new();
         if cancel.is_cancelled() {
             self.abort_pending();
-            return false;
+            return changed;
         }
         let pending = std::mem::take(&mut self.pending);
         let mut pending = pending.into_iter();
@@ -588,7 +855,7 @@ impl McpManager {
             disconnected_this_pass.insert(name);
         }
         let now = Instant::now();
-        let remaining: Vec<(String, McpServerConfig)> = self
+        let remaining: Vec<(String, ResolvedServerEntry)> = self
             .settings
             .servers
             .iter()
@@ -600,6 +867,7 @@ impl McpManager {
                     return false;
                 }
                 match self.state.get(*name) {
+                    Some(McpServerState::Idle) => false,
                     Some(McpServerState::Pending) | None => true,
                     Some(McpServerState::Failed { .. }) => {
                         let attempts = self.reconnect_attempts.get(*name).copied().unwrap_or(0);
@@ -612,20 +880,33 @@ impl McpManager {
                     Some(McpServerState::Connected { .. }) => false,
                 }
             })
-            .map(|(name, config)| (name.clone(), config.clone()))
+            .filter_map(|(name, _)| {
+                self.resolved_entries
+                    .get(name)
+                    .cloned()
+                    .map(|entry| (name.clone(), entry))
+            })
             .collect();
         if !remaining.is_empty() {
             let oauth_store = self.oauth_store.clone();
-            let timeout = self.connect_timeout;
-            let futures = remaining.into_iter().map(|(name, config)| {
-                let oauth_store = oauth_store.clone();
-                let task_name = name.clone();
-                async move {
-                    let result = guarded_connect(task_name, config, timeout, oauth_store).await;
-                    (name, result)
-                }
-            });
-            let futures: Vec<_> = futures.collect();
+            let futures: Vec<_> = remaining
+                .into_iter()
+                .map(|(name, entry)| {
+                    let oauth_store = oauth_store.clone();
+                    let task_name = name.clone();
+                    async move {
+                        let result = guarded_connect(
+                            task_name,
+                            entry.effective_config,
+                            entry.connect_timeout,
+                            oauth_store,
+                            entry.wrapper,
+                        )
+                        .await;
+                        (name, result)
+                    }
+                })
+                .collect();
             let results = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return changed,
@@ -657,23 +938,7 @@ impl McpManager {
     }
 
     async fn sync_listeners(&mut self) {
-        let names: Vec<String> = self.listeners.keys().cloned().collect();
-        let mut acks = Vec::new();
-        for name in names {
-            let Some(listener) = self.listeners.get(&name) else {
-                continue;
-            };
-            let (tx, rx) = oneshot::channel();
-            if listener.commands.send(ListenerCommand::Sync(tx)).is_ok() {
-                acks.push(rx);
-            } else if let Some(listener) = self.listeners.remove(&name) {
-                listener.handle.abort();
-            }
-        }
-        if acks.is_empty() {
-            return;
-        }
-        let _ = tokio::time::timeout(self.connect_timeout, futures::future::join_all(acks)).await;
+        sync_all_listeners(&mut self.listeners, self.connect_timeout).await;
     }
 
     fn drain_refresh_outcomes(&mut self) -> bool {
@@ -702,6 +967,7 @@ impl McpManager {
         if let Some(listener) = self.listeners.remove(name) {
             listener.handle.abort();
         }
+        self.raw_discovered.remove(name);
         let removed_tools = self.server_tools.remove(name).is_some();
         let removed_group = self.server_groups.remove(name).is_some();
         let tools_changed = self.rebuild_exposed_tools();
@@ -717,21 +983,22 @@ impl McpManager {
         } else {
             self.next_reconnect_at.remove(name);
         }
+        self.sync_lazy_state();
         was_connected || removed_tools || removed_group || tools_changed
     }
 
     fn apply_outcome(&mut self, name: String, result: Result<ServerSetup, LoomError>) -> bool {
         match result {
             Ok(setup) => {
-                let ServerSetup { client, discovered } = setup;
-                let trust_annotations = self
-                    .settings
-                    .servers
-                    .get(&name)
-                    .is_some_and(|config| config.trust_annotations);
+                let ServerSetup {
+                    client,
+                    raw,
+                    discovered,
+                } = setup;
                 self.last_errors.remove(&name);
                 self.reconnect_attempts.remove(&name);
                 self.next_reconnect_at.remove(&name);
+                self.raw_discovered.insert(name.clone(), raw);
                 self.state.insert(
                     name.clone(),
                     McpServerState::Connected {
@@ -743,7 +1010,8 @@ impl McpManager {
                     close_clients_detached(std::iter::once(previous));
                 }
                 let _ = self.set_server_contents(&name, discovered);
-                self.start_listener(&name, client, trust_annotations);
+                self.start_listener(&name, client);
+                self.sync_lazy_state();
                 true
             }
             Err(error) => {
@@ -764,6 +1032,7 @@ impl McpManager {
                         error: error.message,
                     },
                 );
+                self.sync_lazy_state();
                 false
             }
         }
@@ -772,10 +1041,20 @@ impl McpManager {
     fn apply_refresh_outcome(
         &mut self,
         name: String,
-        result: Result<DiscoveredServer, LoomError>,
+        result: Result<RawDiscovered, LoomError>,
     ) -> bool {
         match result {
-            Ok(discovered) => {
+            Ok(raw) => {
+                let Some(client) = self.clients.get(&name).cloned() else {
+                    return false;
+                };
+                let wrapper = self
+                    .resolved_entries
+                    .get(&name)
+                    .map(|entry| entry.wrapper.clone())
+                    .unwrap_or_default();
+                let discovered = build_discovered(&name, &client, &raw, &wrapper);
+                self.raw_discovered.insert(name.clone(), raw);
                 self.last_errors.remove(&name);
                 self.state.insert(
                     name.clone(),
@@ -787,8 +1066,6 @@ impl McpManager {
                 self.set_server_contents(&name, discovered)
             }
             Err(error) => {
-                // Keep the previously discovered tools usable; record the
-                // refresh error so `/mcp` surfaces it.
                 self.last_errors.insert(name, error.message);
                 false
             }
@@ -797,51 +1074,19 @@ impl McpManager {
 
     fn rebuild_exposed_tools(&mut self) -> bool {
         let old_signature = tool_signature(&self.tools);
-        let mut taken: HashSet<String> = HashSet::new();
-        let mut resolved_server_tools: BTreeMap<String, Vec<Arc<dyn Tool>>> = BTreeMap::new();
-        let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
-        let mut groups: Vec<ToolGroup> = Vec::new();
-
-        // `server_tools` is a `BTreeMap`, so servers are processed in
-        // deterministic sorted order and cross-server collisions are
-        // disambiguated consistently.
-        for (server, server_tools) in &self.server_tools {
-            let mut resolved_for_server = Vec::with_capacity(server_tools.len());
-            let mut member_names = Vec::with_capacity(server_tools.len());
-            for tool in server_tools {
-                let original = tool.name();
-                let exposed: Arc<dyn Tool> = if taken.insert(original.to_string()) {
-                    Arc::clone(tool)
-                } else {
-                    let unique = disambiguate_tool_name(server, original, &taken);
-                    taken.insert(unique.clone());
-                    Arc::new(DisambiguatedTool {
-                        inner: Arc::clone(tool),
-                        exposed_name: unique,
-                    })
-                };
-                member_names.push(exposed.name().to_string());
-                tools.push(Arc::clone(&exposed));
-                resolved_for_server.push(exposed);
-            }
-            resolved_server_tools.insert(server.clone(), resolved_for_server);
-            if let Some(group) = self.server_groups.get(server) {
-                groups.push(ToolGroup::new(
-                    group.name.clone(),
-                    group.description.clone(),
-                    member_names,
-                    group.default_active,
-                ));
-            }
-        }
-
-        self.resolved_server_tools = resolved_server_tools;
-        self.tools = tools;
-        self.groups = groups;
+        let exposed = build_exposed_tools(&self.server_tools, &self.server_groups);
+        self.resolved_server_tools = exposed.by_server;
+        self.tools = exposed.tools;
+        self.groups = exposed.groups;
         old_signature != tool_signature(&self.tools)
     }
 
-    fn set_server_contents(&mut self, name: &str, discovered: DiscoveredServer) -> bool {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn set_server_contents(
+        &mut self,
+        name: &str,
+        discovered: super::connect::DiscoveredServer,
+    ) -> bool {
         let old_signature = self
             .server_tools
             .get(name)
@@ -857,139 +1102,38 @@ impl McpManager {
         global_changed || old_signature != new_signature
     }
 
-    fn start_listener(&mut self, name: &str, client: Arc<McpClient>, trust_annotations: bool) {
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let Some(notifications) = client.take_notifications() else {
-            return;
-        };
-        let (commands_tx, commands_rx) = unbounded_channel();
-        let results = self.refresh_tx.clone();
-        let task_name = name.to_string();
-        let timeout = self.connect_timeout;
-        let join = handle.spawn(async move {
-            listen_for_refreshes(
-                task_name,
-                client,
-                notifications,
-                commands_rx,
-                results,
-                timeout,
-                trust_annotations,
-            )
-            .await;
-        });
-        if let Some(previous) = self.listeners.insert(
-            name.to_string(),
-            ListenerHandle {
-                commands: commands_tx,
-                handle: join,
-            },
-        ) {
-            previous.handle.abort();
-        }
+    fn start_listener(&mut self, name: &str, client: Arc<McpClient>) {
+        spawn_listener(
+            &mut self.listeners,
+            &self.refresh_tx,
+            name,
+            client,
+            self.connect_timeout,
+        );
     }
 
-    /// Reload settings from the host-supplied config paths, replacing
-    /// connections and tools with freshly loaded servers.
+    /// Reload settings from the host-supplied config paths using diff-based
+    /// reconnection: unchanged connected servers stay alive and wrapper-only
+    /// changes re-wrap cached tools without reconnecting.
     pub fn reload(&mut self) -> Result<(), LoomError> {
+        self.reload_diff().map(|_| ())
+    }
+
+    /// Diff-reload returning previously-connected servers whose transport
+    /// changed so `/mcp reload` can reconnect them in `OnDemand` mode.
+    pub(super) fn reload_diff(&mut self) -> Result<Vec<String>, LoomError> {
         if !matches!(self.config, McpConfig::Paths { .. }) {
             return Err(config_error(
                 "MCP settings are injected; config files cannot be reloaded",
             ));
         }
         let settings = self.config.load()?;
-        self.replace_settings(settings);
-        Ok(())
+        Ok(self.replace_settings(settings))
     }
 }
 
 impl Drop for McpManager {
     fn drop(&mut self) {
         self.teardown_connections();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    struct StaticTool {
-        name: String,
-    }
-
-    #[async_trait]
-    impl Tool for StaticTool {
-        fn name(&self) -> &str {
-            &self.name
-        }
-
-        fn description(&self) -> &str {
-            "static"
-        }
-
-        fn parameters(&self) -> Value {
-            json!({})
-        }
-
-        async fn execute(&self, _args: Value, _ctx: ToolContext) -> ToolResult {
-            ToolResult::text("ok")
-        }
-    }
-
-    #[test]
-    fn rebuild_exposed_tools_disambiguates_cross_server_collisions() {
-        let mut manager = McpManager::new(McpConfig::settings(McpSettings::default())).unwrap();
-        let colliding = "mcp__shared__collide";
-        let alpha_tool: Arc<dyn Tool> = Arc::new(StaticTool {
-            name: colliding.to_string(),
-        });
-        let beta_tool: Arc<dyn Tool> = Arc::new(StaticTool {
-            name: colliding.to_string(),
-        });
-        manager.set_server_contents(
-            "beta",
-            DiscoveredServer {
-                tools: vec![beta_tool],
-                tool_count: 1,
-                resource_count: 0,
-                group: ToolGroup::new("mcp:beta", "beta", vec![colliding.to_string()], false),
-            },
-        );
-        let changed = manager.set_server_contents(
-            "alpha",
-            DiscoveredServer {
-                tools: vec![alpha_tool],
-                tool_count: 1,
-                resource_count: 0,
-                group: ToolGroup::new("mcp:alpha", "alpha", vec![colliding.to_string()], false),
-            },
-        );
-        assert!(changed);
-        let names: Vec<&str> = manager.tools().iter().map(|tool| tool.name()).collect();
-        assert_eq!(names.len(), 2);
-        assert_eq!(names[0], colliding, "sorted server alpha owns plain name");
-        assert_ne!(names[1], colliding, "beta collision must be disambiguated");
-        assert!(names[1].len() <= MAX_TOOL_NAME_LENGTH);
-        let beta_group = manager
-            .groups()
-            .iter()
-            .find(|group| group.name == "mcp:beta")
-            .unwrap();
-        assert_eq!(beta_group.tools, vec![names[1].to_string()]);
-        let origins: Vec<(String, ToolOrigin)> = manager
-            .tools_with_origins()
-            .into_iter()
-            .map(|(tool, origin)| (tool.name().to_string(), origin))
-            .collect();
-        assert_eq!(
-            origins,
-            vec![
-                (colliding.to_string(), ToolOrigin::mcp("alpha")),
-                (names[1].to_string(), ToolOrigin::mcp("beta")),
-            ]
-        );
     }
 }

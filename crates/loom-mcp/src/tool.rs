@@ -11,6 +11,7 @@ use loom_core::{
 use serde_json::{Value, json};
 
 use crate::client::McpClient;
+use crate::config::McpToolFilter;
 use crate::naming::sanitize_and_bound_tool_name;
 use crate::transport::ProgressSink;
 use crate::types::{McpTool, McpToolAnnotations};
@@ -167,6 +168,18 @@ pub fn select_tools(tools: Vec<McpTool>, allow: Option<&[String]>) -> Vec<McpToo
         Some(allow) => tools
             .into_iter()
             .filter(|tool| allow.iter().any(|name| name == &tool.name))
+            .collect(),
+        None => tools,
+    }
+}
+
+/// Filter discovered tools using a glob-based [`McpToolFilter`], preserving
+/// the server's ordering.
+pub fn filter_tools(tools: Vec<McpTool>, filter: Option<&McpToolFilter>) -> Vec<McpTool> {
+    match filter {
+        Some(filter) => tools
+            .into_iter()
+            .filter(|tool| filter.allows(&tool.name))
             .collect(),
         None => tools,
     }

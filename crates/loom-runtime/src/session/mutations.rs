@@ -148,10 +148,12 @@ impl RuntimeSession {
             let previous_path = manager.user_config_path().map(PathBuf::from);
             let previous_tools = session_mcp_tool_signature(&self.tools, &self.tool_origins);
             let previous_groups = session_mcp_group_signature(&self.toolkit);
+            let previous_pending = manager.pending_group_names();
             manager.set_user_config_path(path)?;
             let next_config = manager.config().clone();
             let changed = previous_tools != mcp_tool_signature(manager)
-                || previous_groups != mcp_group_signature(manager);
+                || previous_groups != mcp_group_signature(manager)
+                || previous_pending != manager.pending_group_names();
             self.services.set_mcp_config(Some(next_config));
             if changed && let Err(error) = self.rebuild_agent() {
                 self.services.set_mcp_config(previous_services_config);
@@ -182,11 +184,17 @@ impl RuntimeSession {
             Some(config) => config.with_user_config_path(path),
         };
         if path_is_some && next_config.has_sources() {
-            let mut manager = McpManager::new_with_oauth_store(
+            let manager = McpManager::new_with_options(
                 next_config.clone(),
-                self.services.mcp_oauth_store(),
+                crate::mcp::McpManagerOptions {
+                    oauth_store: self.services.mcp_oauth_store(),
+                    workspace_root: (!self.workspace.as_os_str().is_empty())
+                        .then(|| self.workspace.clone()),
+                    api_key_store: Some(self.services.api_key_store()),
+                    connect_policy: self.services.mcp_connect_policy(),
+                    ..crate::mcp::McpManagerOptions::default()
+                },
             )?;
-            manager.start_background();
             self.mcp = Some(manager);
         }
         self.services.set_mcp_config(Some(next_config));

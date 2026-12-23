@@ -78,7 +78,7 @@ impl McpManager {
         Ok(())
     }
 
-    /// Handle `/mcp [list|add|remove|disable|enable|reload]`.
+    /// Handle `/mcp [list|connect|add|remove|disable|enable|reload]`.
     pub async fn handle_command(&mut self, arg: &str) -> Result<McpCommandOutcome, LoomError> {
         let arg = arg.trim();
         let (sub, rest) = match arg.split_once(char::is_whitespace) {
@@ -87,15 +87,35 @@ impl McpManager {
         };
         match sub {
             "" | "list" => {
-                let changed = self.ensure_ready().await;
+                // In Eager mode preserve connecting on list; in OnDemand and
+                // Background modes never force-connect idle servers.
+                let changed = if self.connect_policy() == super::McpConnectPolicy::Eager {
+                    self.ensure_ready().await
+                } else {
+                    self.poll_ready_nonblocking()
+                };
                 Ok(McpCommandOutcome {
                     output: self.status_text(),
                     changed,
                 })
             }
+            "connect" => self.command_connect(rest).await,
             "reload" => {
-                self.reload()?;
-                let _ = self.ensure_ready().await;
+                let reconnect_names = self.reload_diff()?;
+                match self.connect_policy() {
+                    super::McpConnectPolicy::Eager => {
+                        let _ = self.ensure_ready().await;
+                    }
+                    super::McpConnectPolicy::Background => {
+                        let _ = self.poll_ready_nonblocking();
+                    }
+                    super::McpConnectPolicy::OnDemand => {
+                        if !reconnect_names.is_empty() {
+                            let cancel = loom_core::CancellationToken::new();
+                            let _ = self.connect_servers(&reconnect_names, &cancel).await;
+                        }
+                    }
+                }
                 let hint = self
                     .config_hint_path()
                     .map(|path| path.display().to_string())
@@ -110,9 +130,26 @@ impl McpManager {
             "disable" => self.command_set_disabled(rest, true).await,
             "enable" => self.command_set_disabled(rest, false).await,
             other => Err(config_error(format!(
-                "unknown /mcp subcommand: {other}; usage: /mcp [list|add <name> <json>|remove <name>|disable <name>|enable <name>|reload]"
+                "unknown /mcp subcommand: {other}; usage: /mcp [list|connect [name]|add <name> <json>|remove <name>|disable <name>|enable <name>|reload]"
             ))),
         }
+    }
+
+    async fn command_connect(&mut self, rest: &str) -> Result<McpCommandOutcome, LoomError> {
+        let name = rest.trim();
+        let cancel = loom_core::CancellationToken::new();
+        let changed = if name.is_empty() {
+            self.connect_all(&cancel).await
+        } else {
+            if !self.settings().servers.contains_key(name) {
+                return Err(config_error(format!("unknown MCP server: {name}")));
+            }
+            self.connect_servers(&[name.to_string()], &cancel).await
+        };
+        Ok(McpCommandOutcome {
+            output: self.status_text(),
+            changed,
+        })
     }
 
     async fn command_add(&mut self, rest: &str) -> Result<McpCommandOutcome, LoomError> {

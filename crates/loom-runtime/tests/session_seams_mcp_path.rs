@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use loom_core::{CancellationToken, Message, ModelEvent};
-use loom_runtime::mcp::{McpConfig, McpServerConfig, McpSettings};
+use loom_runtime::mcp::{McpConfig, McpConnectPolicy, McpServerConfig, McpSettings};
 use loom_runtime::{RuntimeHooks, RuntimeSession};
 use loom_testing::ScriptedProvider;
 use serde_json::{Value, json};
@@ -70,7 +70,8 @@ async fn set_mcp_user_config_path_creates_manager_loads_tools_and_clears_config(
         config,
         resolved,
         Some(provider),
-        env.options(),
+        env.options()
+            .with_mcp_connect_policy(McpConnectPolicy::Eager),
         RuntimeHooks::new(),
     )
     .unwrap();
@@ -119,7 +120,8 @@ async fn set_mcp_user_config_path_with_existing_manager_rebuilds_and_rolls_back(
     let resolved = env.resolved(&config, "gpt-4o-mini");
     let options = env
         .options()
-        .with_mcp_config_paths(Some(user_path.clone()), None, false);
+        .with_mcp_config_paths(Some(user_path.clone()), None, false)
+        .with_mcp_connect_policy(McpConnectPolicy::Eager);
     let mut session = RuntimeSession::new(
         env.paths(),
         config,

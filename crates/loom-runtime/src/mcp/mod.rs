@@ -20,6 +20,10 @@
 mod commands;
 mod config;
 mod connect;
+mod diff;
+mod expose;
+mod lazy;
+mod listener;
 mod manager;
 
 use std::path::Path;
@@ -29,17 +33,39 @@ pub use config::{
     load_mcp_file, remove_user_server, set_user_server_disabled, validate_server_config,
     validate_server_names,
 };
+pub use lazy::McpLazyLoader;
+pub use loom_mcp::{
+    McpToolFilter, ResolvedServerCredentials, resolve_env_refs, resolve_server_credentials,
+};
 pub use manager::{
     DEFAULT_MCP_RECONNECT_BACKOFF, MAX_MCP_RECONNECT_ATTEMPTS, MCP_CONNECT_TIMEOUT, McpManager,
+    McpManagerOptions,
 };
 
 /// Description advertised by hosts that expose the built-in `/mcp` command.
 pub const MCP_COMMAND_DESCRIPTION: &str =
-    "Inspect and manage MCP servers: list, add, remove, disable, enable, reload";
+    "Inspect and manage MCP servers: list, connect, add, remove, disable, enable, reload";
+
+/// Policy controlling when configured MCP servers connect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum McpConnectPolicy {
+    /// Servers stay `Idle` until requested by `tool_search`, an explicit
+    /// active group / restored activation, or `/mcp connect`. Normal turns
+    /// never block on unrequested servers.
+    #[default]
+    OnDemand,
+    /// Servers start connecting in the background at session creation; turns
+    /// harvest already-completed results without blocking.
+    Background,
+    /// Turns wait for configured servers to finish connecting before the
+    /// model call (legacy blocking behavior).
+    Eager,
+}
 
 /// Connection state for one configured server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum McpServerState {
+    Idle,
     Pending,
     Connected { tools: usize, resources: usize },
     Failed { error: String },
@@ -92,6 +118,7 @@ pub(crate) fn format_statuses_with_hint(
                 return format!("{}: disabled", status.name);
             }
             match &status.state {
+                McpServerState::Idle => format!("{}: idle (on-demand)", status.name),
                 McpServerState::Pending => format!("{}: connecting", status.name),
                 McpServerState::Connected { tools, resources } => {
                     let base = format!(

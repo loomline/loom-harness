@@ -142,6 +142,39 @@ pub trait Transport: Send + Sync {
     fn take_notifications(&self) -> Option<UnboundedReceiver<ServerNotification>> {
         None
     }
+
+    /// Optional recent diagnostic excerpt (such as bounded subprocess stderr)
+    /// useful for surfacing startup or crash context.
+    fn recent_diagnostics(&self) -> Option<String> {
+        None
+    }
+}
+
+/// True when `value` is a server-initiated JSON-RPC request carrying both a
+/// string `method` and a non-null `id`.
+pub fn is_server_request(value: &Value) -> bool {
+    value.get("method").and_then(Value::as_str).is_some()
+        && value.get("id").is_some_and(|id| !id.is_null())
+}
+
+/// Build the JSON-RPC response for a server-initiated request. Returns `None`
+/// when `value` is not a server-initiated request.
+pub fn handle_server_request(value: &Value) -> Option<Value> {
+    if !is_server_request(value) {
+        return None;
+    }
+    let id = value.get("id")?.clone();
+    let method = value.get("method").and_then(Value::as_str).unwrap_or("");
+    let response = match method {
+        "ping" => json!({"jsonrpc": "2.0", "id": id, "result": {}}),
+        "roots/list" => json!({"jsonrpc": "2.0", "id": id, "result": {"roots": []}}),
+        _ => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": -32601, "message": "Method not found"},
+        }),
+    };
+    Some(response)
 }
 
 /// Recognize a server-initiated notification: no `id`, string `method`.

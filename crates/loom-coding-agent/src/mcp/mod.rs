@@ -118,8 +118,17 @@ impl McpManager {
                     as Arc<dyn OAuthTokenStore>,
             )
         });
-        let inner =
-            RuntimeMcpManager::new_with_timeout_and_oauth(config, connect_timeout, oauth_store)?;
+        let inner = RuntimeMcpManager::new_with_options(
+            config,
+            loom_runtime::McpManagerOptions {
+                connect_timeout: Some(connect_timeout),
+                oauth_store,
+                workspace_root: Some(workspace),
+                api_key_store: Some(Arc::new(loom_providers::EnvApiKeyStore::new())),
+                connect_policy: loom_runtime::McpConnectPolicy::Eager,
+                ..loom_runtime::McpManagerOptions::default()
+            },
+        )?;
         Ok(Self { inner })
     }
 

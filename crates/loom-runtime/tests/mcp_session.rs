@@ -9,7 +9,7 @@ use loom_core::{
     AgentEndReason, AgentEvent, CancellationToken, ContentBlock, ErrorKind, Message, ModelEvent,
     Role, StopReason, ToolOrigin,
 };
-use loom_runtime::mcp::{McpServerConfig, McpServerState, McpSettings};
+use loom_runtime::mcp::{McpConnectPolicy, McpServerConfig, McpServerState, McpSettings};
 use loom_runtime::{RuntimeHooks, RuntimeSession, SessionOptions};
 use loom_testing::ScriptedProvider;
 use serde_json::{Value, json};
@@ -133,7 +133,8 @@ async fn session_with_injected_mcp_server_connects_and_rebuilds_on_tool_list_cha
     ]));
     let options = env
         .options()
-        .with_mcp_settings(fake_settings(&script, true));
+        .with_mcp_settings(fake_settings(&script, true))
+        .with_mcp_connect_policy(McpConnectPolicy::Eager);
     let mut session = start_session(&env, provider.clone(), options);
 
     let manager = session
@@ -395,7 +396,10 @@ async fn turn_cancellation_aborts_pending_mcp_connect_promptly() {
         )]),
     };
     let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("never")]));
-    let options = env.options().with_mcp_settings(settings);
+    let options = env
+        .options()
+        .with_mcp_settings(settings)
+        .with_mcp_connect_policy(McpConnectPolicy::Eager);
     let mut session = start_session(&env, provider.clone(), options);
     assert_eq!(session.mcp_statuses()[0].state, McpServerState::Pending);
 
@@ -429,7 +433,8 @@ async fn shutdown_cancels_mcp_connections_and_clears_tools() {
     ]));
     let options = env
         .options()
-        .with_mcp_settings(fake_settings(&script, false));
+        .with_mcp_settings(fake_settings(&script, false))
+        .with_mcp_connect_policy(McpConnectPolicy::Eager);
     let mut session = start_session(&env, provider, options);
     assert_eq!(
         run_turn(&mut session, "connect").await,

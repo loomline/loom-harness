@@ -188,6 +188,11 @@ impl McpClient {
         self.transport.is_closed()
     }
 
+    /// Optional recent diagnostic excerpt from the underlying transport.
+    pub fn recent_diagnostics(&self) -> Option<String> {
+        self.transport.recent_diagnostics()
+    }
+
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
         self.transport.set_request_timeout(timeout);

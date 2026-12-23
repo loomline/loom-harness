@@ -337,9 +337,11 @@ impl Tool for ToolSearchTool {
             .toolkit
             .search_and_activate_with_limit(&args.query, limit);
 
-        // Tier 2: if nothing matched, lazily load remaining unloaded groups
-        // and re-run the search so generic capability queries still succeed.
-        if outcome.matched_tools.is_empty()
+        // Tier 2: if no inactive/deferred tool was newly activated (either 0
+        // matches or only already-active built-ins matched a common verb like
+        // "inspect"/"search"), lazily load remaining unloaded groups and
+        // re-run the search so generic capability queries still discover MCP tools.
+        if outcome.newly_active_tools.is_empty()
             && !ctx.cancel.is_cancelled()
             && let Some(loader) = &self.lazy_loader
         {

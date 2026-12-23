@@ -13,10 +13,11 @@ use reqwest::{Client, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::http_sse::{SseReplyContext, read_sse_response};
 use crate::transport::{
-    DEFAULT_REQUEST_TIMEOUT_MS, PROTOCOL_VERSION, ProgressSink, Transport, dispatch_progress,
-    initialize_params, parse_response, progress_token, response_matches, rpc_notification,
-    rpc_request, truncate, validate_initialize_protocol_version,
+    DEFAULT_REQUEST_TIMEOUT_MS, PROTOCOL_VERSION, ProgressSink, Transport, initialize_params,
+    parse_response, progress_token, rpc_notification, rpc_request, truncate,
+    validate_initialize_protocol_version,
 };
 
 const SESSION_HEADER: &str = "mcp-session-id";
@@ -202,7 +203,7 @@ fn config_error(message: impl Into<String>) -> LoomError {
     LoomError::new(ErrorKind::Config, message).with_phase(ErrorPhase::Setup)
 }
 
-fn transport_error(context: &str, error: &reqwest::Error) -> LoomError {
+pub(crate) fn transport_error(context: &str, error: &reqwest::Error) -> LoomError {
     let kind = if error.is_timeout() {
         ErrorKind::Timeout
     } else {
@@ -215,7 +216,7 @@ fn malformed_json(message: impl Into<String>) -> LoomError {
     LoomError::new(ErrorKind::Internal, message).with_phase(ErrorPhase::Transport)
 }
 
-fn request_timeout_error(message: &str) -> LoomError {
+pub(crate) fn request_timeout_error(message: &str) -> LoomError {
     LoomError::new(ErrorKind::Timeout, message).with_phase(ErrorPhase::Transport)
 }
 
@@ -595,7 +596,21 @@ impl HttpTransport {
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.to_ascii_lowercase().contains("text/event-stream"));
         if is_sse {
-            read_sse_response(response, id, token, sink, self.request_timeout()).await
+            let reply_headers = self.build_headers().ok();
+            let reply = reply_headers.map(|headers| SseReplyContext {
+                client: &self.client,
+                endpoint: &self.endpoint,
+                headers,
+            });
+            read_sse_response(
+                response,
+                id,
+                token,
+                sink,
+                self.request_timeout(),
+                reply.as_ref(),
+            )
+            .await
         } else {
             let body = tokio::time::timeout(self.request_timeout(), response.text())
                 .await
@@ -783,141 +798,6 @@ impl Transport for HttpTransport {
             .request_timeout
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = timeout;
-    }
-}
-
-enum SseStep {
-    Continue,
-    Progress,
-    Response(Value),
-}
-
-/// Read a minimal SSE stream incrementally so progress notifications are
-/// forwarded as chunks arrive and the matching response returns without
-/// waiting for the server to close the stream. `data:` lines are accumulated
-/// until a blank line, then parsed as one JSON message; empty or non-JSON
-/// keepalive frames, other notifications, and comments are skipped. Matching
-/// progress resets the idle read deadline.
-async fn read_sse_response(
-    mut response: Response,
-    id: u64,
-    token: Option<&Value>,
-    sink: Option<&ProgressSink>,
-    timeout: Duration,
-) -> Result<Value, LoomError> {
-    let mut data_lines: Vec<String> = Vec::new();
-    let mut pending: Vec<u8> = Vec::new();
-    let mut deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        let chunk = match tokio::time::timeout_at(deadline, response.chunk()).await {
-            Ok(result) => result.map_err(|e| transport_error("mcp http stream read failed", &e))?,
-            Err(_) => {
-                return Err(request_timeout_error(
-                    "mcp http stream read failed: request timed out",
-                ));
-            }
-        };
-        let Some(chunk) = chunk else {
-            break;
-        };
-        pending.extend_from_slice(&chunk);
-        while let Some(pos) = pending
-            .iter()
-            .position(|byte| *byte == b'\n' || *byte == b'\r')
-        {
-            let terminator = pending[pos];
-            let next = if terminator == b'\r' {
-                if pos + 1 >= pending.len() {
-                    // Wait for the next chunk to distinguish CR from CRLF.
-                    break;
-                }
-                if pending[pos + 1] == b'\n' {
-                    pos + 2
-                } else {
-                    pos + 1
-                }
-            } else {
-                pos + 1
-            };
-            let line = sse_line_text(&pending[..pos]);
-            pending.drain(..next);
-            match feed_sse_line(&line, &mut data_lines, id, token, sink)? {
-                SseStep::Continue => {}
-                SseStep::Progress => deadline = tokio::time::Instant::now() + timeout,
-                SseStep::Response(result) => return Ok(result),
-            }
-        }
-    }
-    if !pending.is_empty() {
-        let remaining = pending.strip_suffix(b"\r").unwrap_or(&pending);
-        if !remaining.is_empty() {
-            let line = sse_line_text(remaining);
-            match feed_sse_line(&line, &mut data_lines, id, token, sink)? {
-                SseStep::Continue | SseStep::Progress => {}
-                SseStep::Response(result) => return Ok(result),
-            }
-        }
-    }
-    if let SseStep::Response(result) = dispatch_sse_event(&mut data_lines, id, token, sink)? {
-        return Ok(result);
-    }
-    Err(LoomError::new(
-        ErrorKind::Internal,
-        "mcp http stream ended without response",
-    )
-    .with_phase(ErrorPhase::Protocol))
-}
-
-fn sse_line_text(line: &[u8]) -> String {
-    let line = line.strip_suffix(b"\r").unwrap_or(line);
-    String::from_utf8_lossy(line).into_owned()
-}
-
-fn feed_sse_line(
-    line: &str,
-    data_lines: &mut Vec<String>,
-    id: u64,
-    token: Option<&Value>,
-    sink: Option<&ProgressSink>,
-) -> Result<SseStep, LoomError> {
-    if line.is_empty() {
-        return dispatch_sse_event(data_lines, id, token, sink);
-    }
-    if line.starts_with(':') {
-        return Ok(SseStep::Continue);
-    }
-    if let Some(rest) = line.strip_prefix("data:") {
-        let rest = rest.strip_prefix(' ').unwrap_or(rest);
-        data_lines.push(rest.to_string());
-    }
-    // `event:`, `id:` and `retry:` fields do not affect the payload.
-    Ok(SseStep::Continue)
-}
-
-fn dispatch_sse_event(
-    data_lines: &mut Vec<String>,
-    id: u64,
-    token: Option<&Value>,
-    sink: Option<&ProgressSink>,
-) -> Result<SseStep, LoomError> {
-    if data_lines.is_empty() {
-        return Ok(SseStep::Continue);
-    }
-    let payload = data_lines.join("\n");
-    data_lines.clear();
-    if payload.trim().is_empty() {
-        return Ok(SseStep::Continue);
-    }
-    let Ok(value) = serde_json::from_str::<Value>(&payload) else {
-        // Non-JSON keepalive frames are ignored so the stream stays open.
-        return Ok(SseStep::Continue);
-    };
-    if response_matches(&value, id) {
-        parse_response(id, value).map(SseStep::Response)
-    } else if dispatch_progress(&value, token, sink) {
-        Ok(SseStep::Progress)
-    } else {
-        Ok(SseStep::Continue)
     }
 }
 

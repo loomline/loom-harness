@@ -355,9 +355,15 @@ impl RuntimeSession {
         };
         #[cfg(feature = "mcp")]
         let mcp = match services.mcp_config().filter(|config| config.has_sources()) {
-            Some(config) => Some(McpManager::new_with_oauth_store(
+            Some(config) => Some(McpManager::new_with_options(
                 config.clone(),
-                services.mcp_oauth_store(),
+                crate::mcp::McpManagerOptions {
+                    oauth_store: services.mcp_oauth_store(),
+                    workspace_root: (!workspace.as_os_str().is_empty()).then(|| workspace.clone()),
+                    api_key_store: Some(services.api_key_store()),
+                    connect_policy: services.mcp_connect_policy(),
+                    ..crate::mcp::McpManagerOptions::default()
+                },
             )?),
             None => None,
         };

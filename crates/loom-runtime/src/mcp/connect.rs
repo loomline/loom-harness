@@ -12,13 +12,14 @@ use loom_core::{
     parse_tool_args,
 };
 use loom_mcp::{
-    HttpConfig, McpClient, McpResource, McpToolAdapter, OAuthTokenStore, StdioConfig,
-    create_mcp_tool_name,
+    HttpConfig, McpClient, McpResource, McpTool, McpToolAdapter, OAuthTokenStore, StdioConfig,
+    create_mcp_tool_name, filter_tools,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::config::{McpServerConfig, config_error};
+use super::diff::WrapperConfig;
 use super::truncate_chars;
 
 const RESOURCE_PREVIEW_RESOURCES: usize = 20;
@@ -134,6 +135,9 @@ pub(super) async fn connect_client(
         for (key, value) in &config.headers {
             http = http.with_header(key, value);
         }
+        if let Some(ms) = config.request_timeout_ms {
+            http = http.with_request_timeout(Duration::from_millis(ms));
+        }
         if let Some(store) = oauth_store {
             http = http.with_oauth(store, name);
         }
@@ -145,6 +149,15 @@ pub(super) async fn connect_client(
         .filter(|command| !command.is_empty())
     {
         let mut stdio = StdioConfig::new(command, config.args.clone());
+        if let Some(cwd) = &config.cwd {
+            stdio = stdio.with_cwd(cwd);
+        }
+        if !config.env_allowlist.is_empty() {
+            stdio = stdio.with_env_allowlist(config.env_allowlist.clone());
+        }
+        if let Some(ms) = config.request_timeout_ms {
+            stdio = stdio.with_request_timeout(Duration::from_millis(ms));
+        }
         for (key, value) in &config.env {
             stdio = stdio.env(key, value);
         }
@@ -154,6 +167,14 @@ pub(super) async fn connect_client(
             "MCP server `{name}` has neither `command` nor `url`"
         )))
     }
+}
+
+/// Raw server discovery output cached so wrapper-only config changes
+/// (`trust_annotations`, `tool_filter`) can re-wrap without reconnecting.
+#[derive(Clone)]
+pub(super) struct RawDiscovered {
+    pub(super) tools: Vec<McpTool>,
+    pub(super) resources: Option<Vec<McpResource>>,
 }
 
 /// Tools, resource tool, and group discovered from one connected server.
@@ -166,28 +187,40 @@ pub(super) struct DiscoveredServer {
 
 pub(super) struct ServerSetup {
     pub(super) client: Arc<McpClient>,
+    pub(super) raw: RawDiscovered,
     pub(super) discovered: DiscoveredServer,
 }
 
-/// List tools and resources over an already-initialized client and build the
-/// exposed tool wrappers plus the deferred tool group.
-pub(super) async fn discover_server(
+/// Fetch raw `tools/list` and optional `resources/list` from an initialized
+/// client.
+pub(super) async fn discover_raw(client: &Arc<McpClient>) -> Result<RawDiscovered, LoomError> {
+    let tools = client.list_tools().await?;
+    // A server without resource support rejects `resources/list`; that is not a
+    // connection failure and simply omits the resource tool.
+    let resources = client.list_resources().await.ok();
+    Ok(RawDiscovered { tools, resources })
+}
+
+/// Apply `wrapper` (`tool_filter` and `trust_annotations`) to cached raw
+/// discovery output and build exposed tool wrappers plus the deferred group.
+pub(super) fn build_discovered(
     name: &str,
     client: &Arc<McpClient>,
-    trust_annotations: bool,
-) -> Result<DiscoveredServer, LoomError> {
-    let discovered = client.list_tools().await?;
-    let tool_count = discovered.len();
+    raw: &RawDiscovered,
+    wrapper: &WrapperConfig,
+) -> DiscoveredServer {
+    let filtered = filter_tools(raw.tools.clone(), wrapper.tool_filter.as_ref());
+    let tool_count = filtered.len();
     // All tools whose sanitized names collide receive the hash suffix, so the
     // plain name does not depend on discovery order.
-    let plain_names: Vec<String> = discovered
+    let plain_names: Vec<String> = filtered
         .iter()
         .map(|tool| create_mcp_tool_name(name, &tool.name, |_| false))
         .collect();
     let mut taken: HashSet<String> = HashSet::new();
-    let mut tools: Vec<Arc<dyn Tool>> = Vec::with_capacity(discovered.len() + 1);
-    let mut member_names: Vec<String> = Vec::with_capacity(discovered.len() + 1);
-    for (index, tool) in discovered.into_iter().enumerate() {
+    let mut tools: Vec<Arc<dyn Tool>> = Vec::with_capacity(filtered.len() + 1);
+    let mut member_names: Vec<String> = Vec::with_capacity(filtered.len() + 1);
+    for (index, tool) in filtered.into_iter().enumerate() {
         let plain = &plain_names[index];
         let duplicated = plain_names
             .iter()
@@ -202,28 +235,24 @@ pub(super) async fn discover_server(
         tools.push(Arc::new(
             McpToolAdapter::new(client.clone(), tool)
                 .with_exposed_name(exposed)
-                .with_trust_annotations(trust_annotations),
+                .with_trust_annotations(wrapper.trust_annotations),
         ) as Arc<dyn Tool>);
     }
-    // A server without resource support rejects `resources/list`; that is not a
-    // connection failure and simply omits the resource tool.
-    let (resource_count, resource_tool) = match client.list_resources().await {
-        Ok(resources) => {
-            let count = resources.len();
-            let description = resource_tool_description(name, &resources);
-            let exposed =
-                create_mcp_tool_name(name, "read_resource", |candidate| taken.contains(candidate));
-            taken.insert(exposed.clone());
-            let tool: Arc<dyn Tool> = Arc::new(McpResourceTool {
-                client: client.clone(),
-                name: exposed,
-                description,
-            });
-            (count, Some(tool))
-        }
-        Err(_) => (0, None),
-    };
-    if let Some(tool) = resource_tool {
+    let resource_count = raw.resources.as_ref().map_or(0, Vec::len);
+    let allow_read_resource = wrapper
+        .tool_filter
+        .as_ref()
+        .is_none_or(|filter| filter.allows("read_resource"));
+    if allow_read_resource && let Some(resources) = &raw.resources {
+        let description = resource_tool_description(name, resources);
+        let exposed =
+            create_mcp_tool_name(name, "read_resource", |candidate| taken.contains(candidate));
+        taken.insert(exposed.clone());
+        let tool: Arc<dyn Tool> = Arc::new(McpResourceTool {
+            client: client.clone(),
+            name: exposed,
+            description,
+        });
         member_names.push(tool.name().to_string());
         tools.push(tool);
     }
@@ -233,22 +262,28 @@ pub(super) async fn discover_server(
         member_names,
         false,
     );
-    Ok(DiscoveredServer {
+    DiscoveredServer {
         tools,
         tool_count,
         resource_count,
         group,
-    })
+    }
 }
 
 async fn connect_server_inner(
     name: &str,
     config: &McpServerConfig,
     oauth_store: Option<Arc<dyn OAuthTokenStore>>,
+    wrapper: &WrapperConfig,
 ) -> Result<ServerSetup, LoomError> {
     let client = Arc::new(connect_client(name, config, oauth_store).await?);
-    let discovered = discover_server(name, &client, config.trust_annotations).await?;
-    Ok(ServerSetup { client, discovered })
+    let raw = discover_raw(&client).await?;
+    let discovered = build_discovered(name, &client, &raw, wrapper);
+    Ok(ServerSetup {
+        client,
+        raw,
+        discovered,
+    })
 }
 
 pub(super) async fn connect_server(
@@ -256,8 +291,14 @@ pub(super) async fn connect_server(
     config: &McpServerConfig,
     timeout: Duration,
     oauth_store: Option<Arc<dyn OAuthTokenStore>>,
+    wrapper: &WrapperConfig,
 ) -> Result<ServerSetup, LoomError> {
-    match tokio::time::timeout(timeout, connect_server_inner(name, config, oauth_store)).await {
+    match tokio::time::timeout(
+        timeout,
+        connect_server_inner(name, config, oauth_store, wrapper),
+    )
+    .await
+    {
         Ok(result) => result,
         Err(_) => Err(LoomError::new(
             ErrorKind::Timeout,
@@ -275,8 +316,15 @@ pub(super) async fn guarded_connect(
     config: McpServerConfig,
     timeout: Duration,
     oauth_store: Option<Arc<dyn OAuthTokenStore>>,
+    wrapper: WrapperConfig,
 ) -> Result<ServerSetup, LoomError> {
-    let guard = std::panic::AssertUnwindSafe(connect_server(&name, &config, timeout, oauth_store));
+    let guard = std::panic::AssertUnwindSafe(connect_server(
+        &name,
+        &config,
+        timeout,
+        oauth_store,
+        &wrapper,
+    ));
     match guard.catch_unwind().await {
         Ok(result) => result,
         Err(_) => Err(LoomError::new(

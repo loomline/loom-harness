@@ -35,6 +35,7 @@ fn command_config(command: &str) -> McpServerConfig {
         headers: BTreeMap::new(),
         disabled: false,
         trust_annotations: false,
+        ..McpServerConfig::default()
     }
 }
 

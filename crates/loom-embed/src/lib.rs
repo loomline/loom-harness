@@ -72,7 +72,7 @@ pub use loom_runtime::{
 #[cfg(feature = "extensions")]
 pub use loom_runtime::{ExtensionHostSpec, RuntimeExtensionController};
 #[cfg(feature = "mcp")]
-pub use loom_runtime::{McpConfig, McpSettings};
+pub use loom_runtime::{McpConfig, McpConnectPolicy, McpSettings};
 #[cfg(feature = "app-server")]
 pub use loom_runtime::{RuntimeSessionBackend, app_server_factory, model_list_summaries};
 pub use loom_session::{SessionStore, Summarizer};

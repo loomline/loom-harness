@@ -281,8 +281,27 @@ impl RuntimeSession {
         self.refresh_extension_scope();
         #[cfg(feature = "mcp")]
         {
+            let policy = self.services.mcp_connect_policy();
+            let active_groups = self.activated_groups.clone();
+            let active_tools = self.activated_tools.clone();
+            let config_active_groups = self.config.tools.active_groups.clone();
             let mcp_changed = match &mut self.mcp {
-                Some(manager) => manager.ensure_ready_with_cancel(&cancel).await,
+                Some(manager) => match policy {
+                    crate::mcp::McpConnectPolicy::OnDemand => {
+                        manager
+                            .prepare_turn_on_demand(
+                                &active_groups,
+                                &active_tools,
+                                config_active_groups.as_deref(),
+                                &cancel,
+                            )
+                            .await
+                    }
+                    crate::mcp::McpConnectPolicy::Background => manager.poll_ready_nonblocking(),
+                    crate::mcp::McpConnectPolicy::Eager => {
+                        manager.ensure_ready_with_cancel(&cancel).await
+                    }
+                },
                 None => false,
             };
             if mcp_changed {
@@ -505,9 +524,29 @@ impl RuntimeSession {
             // Best-effort persistence so activations completed before a
             // failure are not lost without masking the original turn error.
             let _ = self.sync_toolkit_activation();
+            #[cfg(feature = "mcp")]
+            if self
+                .mcp
+                .as_mut()
+                .is_some_and(crate::mcp::McpManager::drain_lazy_outcomes)
+            {
+                let _ = self.rebuild_agent();
+            }
         }
         loop_result?;
+        // Persist activations BEFORE `rebuild_agent()` updates
+        // `self.activated_groups`/`self.activated_tools` from the toolkit.
         self.sync_toolkit_activation()?;
+        #[cfg(feature = "mcp")]
+        {
+            let lazy_changed = self
+                .mcp
+                .as_mut()
+                .is_some_and(crate::mcp::McpManager::drain_lazy_outcomes);
+            if lazy_changed {
+                let _ = self.rebuild_agent();
+            }
+        }
 
         if !turn_tool_results.is_empty() {
             let blocks = std::mem::take(&mut turn_tool_results);

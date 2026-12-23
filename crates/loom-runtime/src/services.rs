@@ -29,7 +29,7 @@ use loom_subagent::RolloutBudget;
 use crate::catalog::{ResolvedModel, build_catalog_with_base};
 use crate::config::RuntimeConfig;
 #[cfg(feature = "mcp")]
-use crate::mcp::{McpConfig, McpSettings};
+use crate::mcp::{McpConfig, McpConnectPolicy, McpSettings};
 use crate::paths::SessionPaths;
 use crate::provider::RequestHeaderBridge;
 use crate::summarizer::ProviderSummarizer;
@@ -91,6 +91,11 @@ pub struct SessionOptions {
     /// manager is created and no server connections or background tasks start.
     #[cfg(feature = "mcp")]
     pub mcp_config: Option<McpConfig>,
+    /// Policy controlling when configured MCP servers connect. Defaults to
+    /// [`McpConnectPolicy::OnDemand`] so normal turns never block on unrequested
+    /// servers.
+    #[cfg(feature = "mcp")]
+    pub mcp_connect_policy: McpConnectPolicy,
     /// Explicit user config directory; overrides `SessionPaths::config_dir`.
     pub config_dir: Option<PathBuf>,
     pub clock: Option<Arc<dyn Clock>>,
@@ -181,6 +186,13 @@ impl SessionOptions {
     #[cfg(feature = "mcp")]
     pub fn with_mcp_config(mut self, config: McpConfig) -> Self {
         self.mcp_config = Some(config);
+        self
+    }
+
+    /// Set the MCP server connection policy (`OnDemand`, `Background`, or `Eager`).
+    #[cfg(feature = "mcp")]
+    pub fn with_mcp_connect_policy(mut self, policy: McpConnectPolicy) -> Self {
+        self.mcp_connect_policy = policy;
         self
     }
 
@@ -320,6 +332,8 @@ pub struct SessionServices {
     mcp_oauth_store: Option<Arc<dyn OAuthTokenStore>>,
     #[cfg(feature = "mcp")]
     mcp_config: Option<McpConfig>,
+    #[cfg(feature = "mcp")]
+    mcp_connect_policy: McpConnectPolicy,
     clock: Arc<dyn Clock>,
     header_hooks: Arc<Mutex<HookRegistry>>,
     base_catalog: ModelCatalog,
@@ -375,6 +389,8 @@ impl SessionServices {
             mcp_oauth_store: options.mcp_oauth_store,
             #[cfg(feature = "mcp")]
             mcp_config: options.mcp_config,
+            #[cfg(feature = "mcp")]
+            mcp_connect_policy: options.mcp_connect_policy,
             clock: options
                 .clock
                 .unwrap_or_else(|| Arc::new(SystemClock::new())),
@@ -494,6 +510,12 @@ impl SessionServices {
     #[cfg(feature = "mcp")]
     pub fn mcp_config(&self) -> Option<&McpConfig> {
         self.mcp_config.as_ref()
+    }
+
+    /// Configured MCP connection policy (`OnDemand` by default).
+    #[cfg(feature = "mcp")]
+    pub fn mcp_connect_policy(&self) -> McpConnectPolicy {
+        self.mcp_connect_policy
     }
 
     /// Replace the resolved MCP configuration after a runtime session updates

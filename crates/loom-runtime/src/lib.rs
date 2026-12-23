@@ -80,9 +80,11 @@ pub use loom_packages::PackageValidator;
 #[cfg(feature = "mcp")]
 pub use mcp::{
     FileOAuthTokenStore, MCP_COMMAND_DESCRIPTION, MCP_CONNECT_TIMEOUT, McpCommandOutcome,
-    McpConfig, McpManager, McpServerConfig, McpServerState, McpServerStatus, McpSettings,
+    McpConfig, McpConnectPolicy, McpLazyLoader, McpManager, McpManagerOptions, McpServerConfig,
+    McpServerState, McpServerStatus, McpSettings, McpToolFilter, ResolvedServerCredentials,
     add_user_server, format_statuses, load_mcp_config, load_mcp_file, remove_user_server,
-    set_user_server_disabled, validate_server_config, validate_server_names,
+    resolve_env_refs, resolve_server_credentials, set_user_server_disabled, validate_server_config,
+    validate_server_names,
 };
 pub use middleware::{MiddlewareLayer, MiddlewareSlot, MiddlewareStack, order_middlewares};
 pub use paths::SessionPaths;

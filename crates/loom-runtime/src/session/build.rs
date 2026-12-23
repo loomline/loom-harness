@@ -462,10 +462,23 @@ impl RuntimeSession {
                 (Arc::clone(tool), origin)
             })
             .collect();
-        let toolkit = crate::tools::toolkit_with_tool_search_with_origins_policy(
+        #[cfg(feature = "mcp")]
+        let lazy_loader: Option<Arc<dyn crate::tools::LazyGroupLoader>> =
+            self.mcp.as_ref().map(|mcp| {
+                let disabled: std::collections::HashSet<String> =
+                    self.config.disabled_tools.iter().cloned().collect();
+                Arc::new(
+                    mcp.lazy_loader()
+                        .with_tool_policy(disabled, Arc::clone(&self.hook_config.tool_policy)),
+                ) as Arc<dyn crate::tools::LazyGroupLoader>
+            });
+        #[cfg(not(feature = "mcp"))]
+        let lazy_loader: Option<Arc<dyn crate::tools::LazyGroupLoader>> = None;
+        let toolkit = crate::tools::toolkit_with_tool_search_and_loader(
             tools_with_origins.clone(),
             groups,
             !self.config.is_tool_disabled("tool_search"),
+            lazy_loader,
         );
         toolkit.restore_activation(&active_groups, &active_tools);
         let definitions = toolkit.active_definitions();
@@ -569,8 +582,34 @@ impl RuntimeSession {
         }
 
         self.services.set_header_hooks(&merged_hooks);
-        self.activated_groups = super::activation::normalize_names(toolkit.active_groups());
-        self.activated_tools = super::activation::normalize_names(toolkit.extra_active_tools());
+        let mut next_activated_groups = super::activation::normalize_names(toolkit.active_groups());
+        let mut next_activated_tools =
+            super::activation::normalize_names(toolkit.extra_active_tools());
+        // Preserve persisted MCP activations referencing servers that are
+        // currently Idle/Pending so `prepare_turn_on_demand` connects them on
+        // the next turn instead of dropping them on initial resume rebuild.
+        #[cfg(feature = "mcp")]
+        if let Some(mcp) = &self.mcp {
+            for group in &active_groups {
+                if mcp.matches_unconnected_activation(group)
+                    && !next_activated_groups.contains(group)
+                {
+                    next_activated_groups.push(group.clone());
+                }
+            }
+            for tool in &active_tools {
+                if mcp.matches_unconnected_activation(tool) && !next_activated_tools.contains(tool)
+                {
+                    next_activated_tools.push(tool.clone());
+                }
+            }
+            next_activated_groups.sort();
+            next_activated_groups.dedup();
+            next_activated_tools.sort();
+            next_activated_tools.dedup();
+        }
+        self.activated_groups = next_activated_groups;
+        self.activated_tools = next_activated_tools;
         self.tools = tools;
         self.tool_origins = tool_origins;
         self.toolkit = toolkit;

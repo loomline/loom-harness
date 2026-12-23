@@ -27,7 +27,7 @@ use loom_runtime::catalog::{EnvKeys, resolve_model};
 #[cfg(feature = "app-server")]
 use loom_runtime::services::DEFAULT_SESSIONS_SUBDIR;
 #[cfg(feature = "mcp")]
-use loom_runtime::{McpConfig, McpSettings};
+use loom_runtime::{McpConfig, McpConnectPolicy, McpSettings};
 use loom_runtime::{
     ResolvedModel, RuntimeConfig, RuntimeHooks, RuntimeSession, SessionEventSink, SessionOptions,
     SessionPaths, SessionServices, options_api_key_store, try_build_catalog_with_base,
@@ -165,6 +165,8 @@ pub struct EmbeddingBuilder {
     mcp_oauth_store: Option<Arc<dyn OAuthTokenStore>>,
     #[cfg(feature = "mcp")]
     mcp_config: Option<McpConfig>,
+    #[cfg(feature = "mcp")]
+    mcp_connect_policy: McpConnectPolicy,
     clock: Option<Arc<dyn loom_runtime::Clock>>,
     event_sink: Option<Arc<dyn SessionEventSink>>,
     extension_host: Option<ExtensionHostOption>,
@@ -213,6 +215,8 @@ impl EmbeddingBuilder {
             mcp_oauth_store: None,
             #[cfg(feature = "mcp")]
             mcp_config: None,
+            #[cfg(feature = "mcp")]
+            mcp_connect_policy: McpConnectPolicy::default(),
             clock: None,
             event_sink: None,
             extension_host: None,
@@ -357,6 +361,12 @@ impl EmbeddingBuilder {
             project_config_path,
             project_trusted,
         ));
+        self
+    }
+
+    #[cfg(feature = "mcp")]
+    pub fn with_mcp_connect_policy(mut self, policy: McpConnectPolicy) -> Self {
+        self.mcp_connect_policy = policy;
         self
     }
 
@@ -620,6 +630,10 @@ impl EmbeddingBuilder {
         #[cfg(feature = "mcp")]
         if let Some(config) = &self.mcp_config {
             options = options.with_mcp_config(config.clone());
+        }
+        #[cfg(feature = "mcp")]
+        {
+            options = options.with_mcp_connect_policy(self.mcp_connect_policy);
         }
         if let Some(dir) = &self.config_dir {
             options = options.with_config_dir(dir.clone());

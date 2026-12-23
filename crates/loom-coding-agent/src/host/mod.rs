@@ -552,6 +552,7 @@ fn prepare_coding_host(
                 mcp_paths.project.clone(),
                 config.trust_project,
             )),
+            mcp_connect_policy: loom_runtime::McpConnectPolicy::OnDemand,
             config_dir: None,
             clock: options.session.clock.clone(),
             model_catalog: options.session.model_catalog.clone(),

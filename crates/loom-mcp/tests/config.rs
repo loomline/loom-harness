@@ -3,7 +3,8 @@ use std::path::Path;
 
 use loom_core::ErrorKind;
 use loom_mcp::{
-    McpServerConfig, load_mcp_config, load_mcp_file, validate_server_config, validate_server_names,
+    McpServerConfig, McpTool, McpToolFilter, filter_tools, load_mcp_config, load_mcp_file,
+    resolve_env_refs, resolve_server_credentials, validate_server_config, validate_server_names,
 };
 use serde_json::{Value, json};
 use tempfile::tempdir;
@@ -293,6 +294,7 @@ fn validation_helpers_accept_constructors_and_reject_bad_entries() {
         headers: BTreeMap::new(),
         disabled: false,
         trust_annotations: false,
+        ..McpServerConfig::default()
     };
     validate_server_config(&path, "ok", &config).unwrap();
     validate_server_config(&path, "also-ok", &McpServerConfig::url("https://x.invalid")).unwrap();
@@ -340,4 +342,121 @@ fn trust_annotations_defaults_false_and_parses_true() {
     let trusted: McpServerConfig =
         serde_json::from_value(json!({"command": "cmd", "trust_annotations": true})).unwrap();
     assert!(trusted.trust_annotations);
+}
+
+#[test]
+fn validates_cwd_on_http_and_zero_timeouts() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("mcp.json");
+
+    let mut http_with_cwd = McpServerConfig::url("https://example.invalid/mcp");
+    http_with_cwd.cwd = Some(dir.path().to_path_buf());
+    let err = validate_server_config(&path, "http_cwd", &http_with_cwd).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Config);
+    assert!(err.message.contains("cwd"), "{err}");
+
+    let mut stdio_with_cwd = McpServerConfig::command("python3", ["s.py"]);
+    stdio_with_cwd.cwd = Some(dir.path().to_path_buf());
+    validate_server_config(&path, "stdio_cwd", &stdio_with_cwd).unwrap();
+
+    let mut zero_connect = McpServerConfig::command("python3", ["s.py"]);
+    zero_connect.connect_timeout_ms = Some(0);
+    let err = validate_server_config(&path, "zc", &zero_connect).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Config);
+    assert!(err.message.contains("connect_timeout_ms"), "{err}");
+
+    let mut zero_request = McpServerConfig::command("python3", ["s.py"]);
+    zero_request.request_timeout_ms = Some(0);
+    let err = validate_server_config(&path, "zr", &zero_request).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Config);
+    assert!(err.message.contains("request_timeout_ms"), "{err}");
+}
+
+#[test]
+fn tool_filter_supports_globs_and_deny_precedence() {
+    let filter = McpToolFilter {
+        allow: vec!["read_*".into(), "get_?".into(), "dangerous".into()],
+        deny: vec!["read_secret*".into(), "dangerous".into()],
+    };
+    assert!(filter.allows("read_file"));
+    assert!(filter.allows("get_a"));
+    assert!(!filter.allows("get_ab"));
+    assert!(!filter.allows("read_secret_key"));
+    assert!(!filter.allows("dangerous"));
+    assert!(!filter.allows("write_file"));
+
+    let deny_only = McpToolFilter {
+        allow: vec![],
+        deny: vec!["read_resource".into(), "drop_*".into()],
+    };
+    assert!(deny_only.allows("echo"));
+    assert!(!deny_only.allows("read_resource"));
+    assert!(!deny_only.allows("drop_table"));
+
+    let tools = vec![
+        McpTool {
+            name: "read_file".into(),
+            description: None,
+            input_schema: json!({"type": "object"}),
+            annotations: None,
+        },
+        McpTool {
+            name: "read_secret_key".into(),
+            description: None,
+            input_schema: json!({"type": "object"}),
+            annotations: None,
+        },
+        McpTool {
+            name: "write_file".into(),
+            description: None,
+            input_schema: json!({"type": "object"}),
+            annotations: None,
+        },
+    ];
+    let kept: Vec<String> = filter_tools(tools, Some(&filter))
+        .into_iter()
+        .map(|tool| tool.name)
+        .collect();
+    assert_eq!(kept, vec!["read_file"]);
+}
+
+#[test]
+fn resolve_env_refs_expands_braced_only_and_never_leaks_secrets() {
+    let lookup = |name: &str| match name {
+        "TOKEN" => Some("super-secret-value".to_string()),
+        "PREFIX" => Some("Bearer".to_string()),
+        _ => None,
+    };
+    assert_eq!(
+        resolve_env_refs("${PREFIX} ${TOKEN}", &lookup).unwrap(),
+        "Bearer super-secret-value"
+    );
+    // Bare $VAR, empty ${}, invalid name, and unclosed ${ remain literal.
+    assert_eq!(
+        resolve_env_refs("$TOKEN ${} ${1BAD} ${TOKEN", &lookup).unwrap(),
+        "$TOKEN ${} ${1BAD} ${TOKEN"
+    );
+    // Missing variable fails closed without leaking resolved secrets.
+    let err = resolve_env_refs("${TOKEN}-${MISSING_VAR}", &lookup).unwrap_err();
+    assert!(err.contains("MISSING_VAR"), "{err}");
+    assert!(!err.contains("super-secret-value"), "{err}");
+
+    let mut cfg = McpServerConfig::url("https://example.invalid/mcp");
+    cfg.headers
+        .insert("Authorization".into(), "Bearer ${TOKEN}".into());
+    cfg.env.insert("API_KEY".into(), "${TOKEN}".into());
+    let resolved = resolve_server_credentials(&cfg, &lookup).unwrap();
+    assert_eq!(
+        resolved.headers.get("Authorization").map(String::as_str),
+        Some("Bearer super-secret-value")
+    );
+    assert_eq!(
+        resolved.env.get("API_KEY").map(String::as_str),
+        Some("super-secret-value")
+    );
+    // Raw config stays unmutated.
+    assert_eq!(
+        cfg.headers.get("Authorization").map(String::as_str),
+        Some("Bearer ${TOKEN}")
+    );
 }

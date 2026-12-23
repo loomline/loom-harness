@@ -1776,6 +1776,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
  "wiremock",
 ]
 
@@ -1882,6 +1883,7 @@ dependencies = [
  "loom-subagent",
  "loom-testing",
  "loom-ui-contract",
+ "ring",
  "serde",
  "serde_json",
  "tempfile",

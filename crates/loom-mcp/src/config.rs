@@ -6,7 +6,7 @@
 //! definitions fail closed with a config error.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use loom_core::LoomError;
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,65 @@ use serde_json::Value;
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+/// Glob-based allow/deny filter matched against remote MCP tool names.
+///
+/// Patterns support `*` (matches zero or more characters) and `?` (matches
+/// exactly one character). `deny` always takes precedence over `allow`. When
+/// `allow` is empty, every non-denied tool name is permitted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpToolFilter {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny: Vec<String>,
+}
+
+impl McpToolFilter {
+    pub fn allows(&self, remote_name: &str) -> bool {
+        if self
+            .deny
+            .iter()
+            .any(|pattern| glob_match(pattern, remote_name))
+        {
+            return false;
+        }
+        if self.allow.is_empty() {
+            return true;
+        }
+        self.allow
+            .iter()
+            .any(|pattern| glob_match(pattern, remote_name))
+    }
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx: usize = 0;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(star) = star_idx {
+            pi = star + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 pub(crate) fn config_error(message: impl Into<String>) -> LoomError {
@@ -40,6 +99,21 @@ pub struct McpServerConfig {
     /// Defaults to `false` so servers cannot self-authorize read-only access.
     #[serde(default, skip_serializing_if = "is_false")]
     pub trust_annotations: bool,
+    /// Optional working directory for stdio servers (rejected on HTTP URL servers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
+    /// Optional per-server connection timeout override in milliseconds (must be > 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_timeout_ms: Option<u64>,
+    /// Optional per-server request idle timeout override in milliseconds (must be > 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_timeout_ms: Option<u64>,
+    /// Optional allow/deny glob filter applied to remote tool names (including `read_resource`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_filter: Option<McpToolFilter>,
+    /// Extra parent environment variable names forwarded to stdio subprocesses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_allowlist: Vec<String>,
 }
 
 impl McpServerConfig {
@@ -140,12 +214,25 @@ pub fn validate_server_names(settings: &McpSettings) -> Result<(), LoomError> {
 }
 
 /// Validate one server entry: exactly one of `command` or `url` must be set,
-/// and `url` entries must use HTTPS or loopback HTTP.
+/// `url` entries must use HTTPS or loopback HTTP and cannot set `cwd`, and
+/// explicit timeout overrides must be greater than zero.
 pub fn validate_server_config(
     path: &Path,
     name: &str,
     config: &McpServerConfig,
 ) -> Result<(), LoomError> {
+    if config.connect_timeout_ms == Some(0) {
+        return Err(config_error(format!(
+            "MCP server `{name}` in `{}` has invalid `connect_timeout_ms`: must be greater than 0",
+            path.display()
+        )));
+    }
+    if config.request_timeout_ms == Some(0) {
+        return Err(config_error(format!(
+            "MCP server `{name}` in `{}` has invalid `request_timeout_ms`: must be greater than 0",
+            path.display()
+        )));
+    }
     match (has_non_empty(&config.command), has_non_empty(&config.url)) {
         (false, false) => Err(config_error(format!(
             "MCP server `{name}` in `{}` must define either `command` or `url`",
@@ -156,7 +243,15 @@ pub fn validate_server_config(
             path.display()
         ))),
         (true, false) => Ok(()),
-        (false, true) => validate_server_url(path, name, config.url.as_deref().unwrap_or_default()),
+        (false, true) => {
+            if config.cwd.is_some() {
+                return Err(config_error(format!(
+                    "MCP server `{name}` in `{}` cannot set `cwd` on an HTTP `url` server",
+                    path.display()
+                )));
+            }
+            validate_server_url(path, name, config.url.as_deref().unwrap_or_default())
+        }
     }
 }
 

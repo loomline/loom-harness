@@ -253,6 +253,7 @@ impl SessionServices {
             custom_permission_modes: Vec::new(),
             package_validator: crate::packages::package_validator(),
             mcp_config: None,
+            mcp_connect_policy: loom_runtime::McpConnectPolicy::default(),
             user_input_slot: None,
         };
         let inner = RuntimeSessionServices::new(paths, runtime_options);
