@@ -99,7 +99,10 @@ pub use mcp::{
     resolve_env_refs, resolve_server_credentials, set_user_server_disabled, validate_server_config,
     validate_server_names,
 };
-pub use middleware::{MiddlewareLayer, MiddlewareSlot, MiddlewareStack, order_middlewares};
+pub use middleware::{
+    MiddlewareLayer, MiddlewareSlot, MiddlewareStack, order_middlewares,
+    order_middlewares_for_point,
+};
 pub use paths::SessionPaths;
 pub use permission::{
     OverlayPermissionPolicy, PermissionOverlay, PermissionOverlayFn, PermissionPolicySnapshot,

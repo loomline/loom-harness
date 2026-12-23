@@ -96,6 +96,7 @@ pub struct MiddlewareRegistry {
     middlewares: Vec<RegisteredMiddleware>,
     default_max_next_calls: Option<u32>,
     model_rewrite_validator: Option<ModelCallRewriteValidator>,
+    last_report: Arc<Mutex<Option<Arc<Mutex<MiddlewareReport>>>>>,
 }
 
 impl MiddlewareRegistry {
@@ -191,6 +192,35 @@ impl MiddlewareRegistry {
         self.middlewares
             .iter()
             .any(|entry| entry.registration.stream_mode == StreamMode::RequiresCompleteResponse)
+    }
+
+    pub(crate) fn set_last_report(&self, report: Arc<Mutex<MiddlewareReport>>) {
+        *self.last_report.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
+    }
+
+    /// Snapshot of the most recent `model_call` [`MiddlewareReport`] recorded
+    /// by this registry, if any.
+    pub fn last_report(&self) -> Option<MiddlewareReport> {
+        let handle = self
+            .last_report
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        let snapshot = handle.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        Some(snapshot)
+    }
+
+    /// Returns a weak-backed reader for the latest [`MiddlewareReport`] that
+    /// avoids retaining this registry or any registered middleware instances.
+    pub fn weak_last_report_reader(
+        &self,
+    ) -> impl Fn() -> Option<MiddlewareReport> + Send + Sync + 'static {
+        let weak = Arc::downgrade(&self.last_report);
+        move || {
+            weak.upgrade()
+                .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                .map(|report| report.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        }
     }
 
     pub fn run_model_call(

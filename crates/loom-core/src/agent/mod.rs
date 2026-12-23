@@ -284,6 +284,12 @@ impl Agent {
         derived
     }
 
+    /// Snapshot of the most recent `model_call` [`MiddlewareReport`] recorded
+    /// by this agent's middleware registry, if any.
+    pub fn last_middleware_report(&self) -> Option<crate::middleware::MiddlewareReport> {
+        self.middlewares.last_report()
+    }
+
     /// Clone this agent wired to a per-invocation [`InvocationContext`] and
     /// optional write-ahead operation / effect commit ports.
     pub fn with_execution_context(

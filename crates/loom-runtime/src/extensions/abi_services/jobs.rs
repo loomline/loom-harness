@@ -103,28 +103,10 @@ impl RuntimeJobExecutor {
         status: &str,
         result: Option<&Value>,
         error: Option<&Value>,
-    ) {
+    ) -> Result<(), ServiceError> {
         let key = (record.session_id.clone(), record.job_id.clone());
         let is_started = status == "started";
         let is_terminal = matches!(status, "completed" | "failed" | "cancelled");
-        if is_started
-            && !self
-                .started_written
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key.clone())
-        {
-            return;
-        }
-        if is_terminal
-            && !self
-                .terminal_written
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key)
-        {
-            return;
-        }
         let purpose = record
             .request
             .get("purpose")
@@ -142,6 +124,9 @@ impl RuntimeJobExecutor {
         if let Some(branch) = record.branch.as_deref() {
             data["branch"] = Value::String(branch.to_string());
         }
+        if let Some(branch_id) = record.branch_id.as_deref() {
+            data["branch_id"] = Value::String(branch_id.to_string());
+        }
         if let Some(idem_key) = record.idempotency_key.as_deref() {
             data["idempotency_key"] = Value::String(idem_key.to_string());
         }
@@ -151,20 +136,49 @@ impl RuntimeJobExecutor {
         if let Some(error) = error {
             data["error"] = error.clone();
         }
-        if let Err(err) = self.store.append(
-            &record.session_id,
-            EntryKind::Custom {
-                namespace: Some(record.namespace.clone()),
-                data,
-            },
-        ) {
-            tracing::warn!(
-                job_id = %record.job_id,
-                namespace = %record.namespace,
-                error = %err,
-                "failed to append durable extension job record"
-            );
+        let append = || {
+            self.store
+                .append(
+                    &record.session_id,
+                    EntryKind::Custom {
+                        namespace: Some(record.namespace.clone()),
+                        data,
+                    },
+                )
+                .map_err(|err| {
+                    tracing::warn!(
+                        job_id = %record.job_id,
+                        namespace = %record.namespace,
+                        error = %err,
+                        "failed to append durable extension job record"
+                    );
+                    ServiceError::Internal(format!(
+                        "failed to append durable extension job record `{}`: {err}",
+                        record.job_id
+                    ))
+                })
+        };
+        // Hold the written-set lock across check + durable append + insert so
+        // concurrent `on_started`/`on_cancelled` and task-body paths neither
+        // emit duplicate records nor poison retries on append failure.
+        let written_set = if is_started {
+            Some(&self.started_written)
+        } else if is_terminal {
+            Some(&self.terminal_written)
+        } else {
+            None
+        };
+        if let Some(set) = written_set {
+            let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.contains(&key) {
+                return Ok(());
+            }
+            append()?;
+            guard.insert(key);
+        } else {
+            append()?;
         }
+        Ok(())
     }
 
     fn load_branch_jobs(
@@ -223,6 +237,10 @@ fn active_branch_head(
         .map(|entry| entry.id.clone())
 }
 
+fn active_branch_id(store: &dyn SessionStore, session_id: &str) -> Option<String> {
+    store.load(session_id).ok().map(|s| s.branch_id)
+}
+
 fn branch_contains_entry(store: &dyn SessionStore, session_id: &str, entry_id: &str) -> bool {
     let Ok(session) = store.load(session_id) else {
         return false;
@@ -238,6 +256,7 @@ impl JobExecutor for RuntimeJobExecutor {
     fn prepare(&self, record: &mut JobRecord) {
         record.branch =
             active_branch_head(self.store.as_ref(), &record.session_id, &record.namespace);
+        record.branch_id = active_branch_id(self.store.as_ref(), &record.session_id);
     }
 
     fn validate(&self, record: &JobRecord) -> Result<(), ServiceError> {
@@ -251,12 +270,12 @@ impl JobExecutor for RuntimeJobExecutor {
             .map_err(ServiceError::InvalidParams)
     }
 
-    fn on_started(&self, record: &JobRecord) {
-        self.append_job_entry(record, "started", None, None);
+    fn on_started(&self, record: &JobRecord) -> Result<(), ServiceError> {
+        self.append_job_entry(record, "started", None, None)
     }
 
-    fn on_cancelled(&self, record: &JobRecord) {
-        self.append_job_entry(record, "cancelled", None, None);
+    fn on_cancelled(&self, record: &JobRecord) -> Result<(), ServiceError> {
+        self.append_job_entry(record, "cancelled", None, None)
     }
 
     fn find_idempotent(
@@ -266,11 +285,20 @@ impl JobExecutor for RuntimeJobExecutor {
         branch: Option<&str>,
         idempotency_key: &str,
     ) -> Option<String> {
+        let current_branch_id = active_branch_id(self.store.as_ref(), &scope.session_id);
         self.load_branch_jobs(&scope.session_id, Some(extension_id))
             .into_values()
             .find(|job| {
-                job.get("idempotency_key").and_then(Value::as_str) == Some(idempotency_key)
-                    && job.get("branch").and_then(Value::as_str) == branch
+                if job.get("idempotency_key").and_then(Value::as_str) != Some(idempotency_key) {
+                    return false;
+                }
+                match (
+                    job.get("branch_id").and_then(Value::as_str),
+                    current_branch_id.as_deref(),
+                ) {
+                    (Some(recorded), Some(active)) => recorded == active,
+                    _ => job.get("branch").and_then(Value::as_str) == branch,
+                }
             })
             .and_then(|job| {
                 job.get("job_id")
@@ -325,6 +353,9 @@ impl JobExecutor for RuntimeJobExecutor {
         if let Some(branch) = record.branch.as_deref() {
             view["branch"] = Value::String(branch.to_string());
         }
+        if let Some(branch_id) = record.branch_id.as_deref() {
+            view["branch_id"] = Value::String(branch_id.to_string());
+        }
         if let Some(idem_key) = record.idempotency_key.as_deref() {
             view["idempotency_key"] = Value::String(idem_key.to_string());
         }
@@ -347,7 +378,8 @@ impl JobExecutor for RuntimeJobExecutor {
             .model_context()
             .ok_or_else(|| "no model context configured for extension model jobs".to_string())?;
         let parsed = parse_model_job_request(&record.request, context.max_output_tokens)?;
-        self.append_job_entry(&record, "started", None, None);
+        self.append_job_entry(&record, "started", None, None)
+            .map_err(|err| err.to_string())?;
 
         let mut params = context.params.clone();
         if let Some(max_tokens) = parsed.max_tokens {
@@ -390,17 +422,25 @@ impl JobExecutor for RuntimeJobExecutor {
                 }
                 let value = serde_json::to_value(&message)
                     .map_err(|err| format!("failed to serialize job message: {err}"))?;
-                self.append_job_entry(&record, "completed", Some(&value), None);
+                self.append_job_entry(&record, "completed", Some(&value), None)
+                    .map_err(|err| err.to_string())?;
                 Ok(value)
             }
             JobOutcome::Failed(error) => {
                 let err_json = serde_json::to_value(LoomError::new(ErrorKind::Upstream, &error))
                     .unwrap_or_else(|_| Value::String(error.clone()));
-                self.append_job_entry(&record, "failed", None, Some(&err_json));
+                if let Err(write_err) =
+                    self.append_job_entry(&record, "failed", None, Some(&err_json))
+                {
+                    return Err(format!(
+                        "{error} (failed to persist job record: {write_err})"
+                    ));
+                }
                 Err(error)
             }
             JobOutcome::Cancelled => {
-                self.append_job_entry(&record, "cancelled", None, None);
+                self.append_job_entry(&record, "cancelled", None, None)
+                    .map_err(|err| err.to_string())?;
                 Err("model job cancelled".to_string())
             }
         }
@@ -514,6 +554,7 @@ pub fn recover_abandoned_jobs(
             if let Some(branch) = branch_head.as_deref() {
                 data["branch"] = Value::String(branch.to_string());
             }
+            data["branch_id"] = Value::String(session.branch_id.clone());
             if let Some(obj) = data.as_object_mut() {
                 obj.remove("result");
                 obj.remove("error");

@@ -9,7 +9,7 @@ use super::epoch::EpochSwitchReason;
 
 /// Structured summary emitted for every model request projected by
 /// [`super::RuntimeRequestProjector`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContextReport {
     pub context_epoch: u64,
     pub epoch_switch_reason: Option<EpochSwitchReason>,
@@ -29,6 +29,10 @@ pub struct ContextReport {
     pub tool_activation_extended: bool,
     pub microcompacted_count: usize,
     pub omitted_media_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_summary: Option<loom_core::HookDispatchSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub middleware_report: Option<loom_core::MiddlewareReport>,
 }
 
 /// Optional host observer notified after every request projection.

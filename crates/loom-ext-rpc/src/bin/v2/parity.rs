@@ -136,7 +136,11 @@ pub(super) fn handle_parity_hook(shared: &Arc<V2Shared>, id: Value, params: Valu
                 return true;
             }
             let result = match tool {
+                "typed_allow" => json!({ "action": "allow" }),
                 "abort_me" => json!({ "action": "abort_run", "reason": "fatal policy abort" }),
+                "conformance_rewrite" => {
+                    json!({ "action": "rewrite", "arguments": { "rewritten": true, "tool": "conformance_rewrite" } })
+                }
                 "typed_rewrite" => {
                     json!({ "action": "rewrite", "arguments": { "rewritten": true, "has_spec": payload.get("spec").is_some(), "has_origin": payload.get("origin").is_some(), "has_namespace": payload.get("namespace").is_some(), "has_exposure": payload.get("exposure").is_some(), "has_annotations": payload.get("annotations").is_some(), "saw_lease": params.get("call_lease").is_some() } })
                 }
@@ -153,6 +157,7 @@ pub(super) fn handle_parity_hook(shared: &Arc<V2Shared>, id: Value, params: Valu
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let result = match tool {
+                "continue_result" => json!({ "action": "continue" }),
                 "block_result" => json!({ "action": "block", "reason": "secret leaked" }),
                 "replace_result" => json!({
                     "action": "replace",

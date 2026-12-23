@@ -106,6 +106,7 @@ impl IsolatedHook {
         payload: JsonValue,
         cancel: CancellationToken,
     ) -> Result<LuaReply, LoomError> {
+        let is_cancelled = cancel.clone();
         self.vm
             .invoke_with_lease(
                 entry.callback_key.clone(),
@@ -115,7 +116,13 @@ impl IsolatedHook {
                 cancel,
             )
             .await
-            .map_err(|msg| self.fail(entry, msg))
+            .map_err(|msg| {
+                if is_cancelled.is_cancelled() || msg == "extension callback cancelled" {
+                    LoomError::cancel().with_phase(ErrorPhase::Hook)
+                } else {
+                    self.fail(entry, msg)
+                }
+            })
     }
 
     async fn run_model_selection(
@@ -379,17 +386,25 @@ impl Hook for IsolatedHook {
         call: &ToolCallPayload,
         result: &mut ToolResult,
     ) -> Result<ToolResultAction, LoomError> {
+        let mut replaced = false;
         for entry in self.hooks_for(IsolatedHookKind::AfterToolCall) {
             let result_json = self.serialize(entry, "result", &*result)?;
             let payload = typed_tool_event(entry, call, Some(result_json));
             let reply = self.call(entry, payload, call.cancel.clone()).await?;
             match parse_after_tool_reply(self, entry, result, reply)? {
                 AfterToolOutcome::Continue => {}
-                AfterToolOutcome::Replace(replacement) => *result = replacement,
+                AfterToolOutcome::Replace(replacement) => {
+                    *result = replacement;
+                    replaced = true;
+                }
                 AfterToolOutcome::Block(reason) => return Ok(ToolResultAction::Block { reason }),
             }
         }
-        Ok(ToolResultAction::Continue)
+        if replaced {
+            Ok(ToolResultAction::Replace(result.clone()))
+        } else {
+            Ok(ToolResultAction::Continue)
+        }
     }
 
     async fn on_system_prompt(&self, sections: &mut Vec<PromptSection>) -> Result<(), LoomError> {

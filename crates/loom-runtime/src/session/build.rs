@@ -575,6 +575,20 @@ impl RuntimeSession {
             Arc::clone(&self.session_id_shared),
             crate::provider::effective_prompt_cache(&self.config, &self.resolved),
         )));
+        let mut mw_registry = loom_core::MiddlewareRegistry::new();
+        mw_registry.add(Arc::new(SystemPromptCaptureMiddleware::new(
+            self.prompt_capture.clone(),
+        )));
+        for middleware in &middlewares {
+            mw_registry.add(Arc::clone(middleware));
+        }
+        mw_registry.add(Arc::new(ModelRequestCaptureMiddleware::new(
+            self.prompt_capture.clone(),
+        )));
+        let mw_report_reader = Arc::new(mw_registry.weak_last_report_reader());
+        self.request_projector.set_hook_registry(Some(&agent_hooks));
+        self.request_projector
+            .set_middleware_report_reader(Some(mw_report_reader));
         let mut builder = Agent::builder(Arc::clone(&self.provider), self.resolved.model.clone())
             .toolkit(toolkit.clone())
             .hooks(agent_hooks)
@@ -583,18 +597,10 @@ impl RuntimeSession {
             .projector(projector)
             .permission_mode(self.permission_mode.clone())
             .permission_policy(Arc::new(policy))
-            .middleware(Arc::new(SystemPromptCaptureMiddleware::new(
-                self.prompt_capture.clone(),
-            )));
-        for middleware in &middlewares {
-            builder = builder.middleware(Arc::clone(middleware));
-        }
+            .middlewares(mw_registry);
         if let Some(broker) = &self.permission_broker {
             builder = builder.permission_broker(Arc::clone(broker));
         }
-        builder = builder.middleware(Arc::new(ModelRequestCaptureMiddleware::new(
-            self.prompt_capture.clone(),
-        )));
         if let Some(max_turns) = self.config.max_turns {
             builder = builder.max_turns(max_turns);
         }

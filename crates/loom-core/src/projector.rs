@@ -237,7 +237,7 @@ pub(crate) async fn start_model_stream(
 ) -> StartStreamOutcome {
     let provider_for_call = Arc::clone(provider);
     let hooks_for_call = hooks.clone();
-    let call_fut = middlewares.run_model_call(request, move |mut req| {
+    let (call_fut, report) = middlewares.run_model_call_with_report(request, move |mut req| {
         let provider = Arc::clone(&provider_for_call);
         let hooks = hooks_for_call.clone();
         Box::pin(async move {
@@ -346,6 +346,7 @@ pub(crate) async fn start_model_stream(
             stream
         })
     });
+    middlewares.set_last_report(report);
     let guarded_call = guarded(ErrorPhase::Middleware, "middleware", call_fut);
     let mut guarded_call = Box::pin(guarded_call);
     let cancel_fut = cancel.cancelled();

@@ -537,6 +537,18 @@ impl HookRegistry {
         self.inner.lock_audit().summary.clone()
     }
 
+    /// Returns a weak-backed reader for [`HookDispatchSummary`] that avoids
+    /// creating reference cycles with hooks holding back-references to observers.
+    pub fn weak_summary_reader(
+        &self,
+    ) -> impl Fn() -> Option<HookDispatchSummary> + Send + Sync + 'static {
+        let weak = Arc::downgrade(&self.inner);
+        move || {
+            weak.upgrade()
+                .map(|inner| inner.lock_audit().summary.clone())
+        }
+    }
+
     pub fn audit_records(&self) -> Vec<HookAuditRecord> {
         self.inner.lock_audit().records()
     }

@@ -47,6 +47,9 @@ pub struct JobRecord {
     pub namespace: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// Stable logical branch identifier from the session store (`session.branch_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
     pub request: Value,
@@ -73,11 +76,21 @@ pub trait JobExecutor: Send + Sync {
 
     /// Optional hook invoked synchronously immediately after a new job is
     /// accepted into memory and before its background task starts.
-    fn on_started(&self, _record: &JobRecord) {}
+    ///
+    /// Returning an error fails submission and removes the unstarted entry so
+    /// durable write failures are never silently swallowed.
+    fn on_started(&self, _record: &JobRecord) -> Result<(), ServiceError> {
+        Ok(())
+    }
 
     /// Optional hook invoked synchronously when an active job transitions to
     /// `Cancelled` via `cancel_job`, `cancel_session`, or `cancel_generation`.
-    fn on_cancelled(&self, _record: &JobRecord) {}
+    ///
+    /// Returning an error surfaces the durable write failure to callers of
+    /// `cancel_job`.
+    fn on_cancelled(&self, _record: &JobRecord) -> Result<(), ServiceError> {
+        Ok(())
+    }
 
     /// Optional idempotency lookup returning an existing `job_id` from durable
     /// history for `(scope.session_id, extension_id, branch, idempotency_key)`.
@@ -253,7 +266,14 @@ impl ScopedJobService {
                 .clone()
             {
                 for record in &cancelled {
-                    executor.on_cancelled(record);
+                    if let Err(err) = executor.on_cancelled(record) {
+                        tracing::warn!(
+                            job_id = %record.job_id,
+                            session_id = %record.session_id,
+                            error = %err,
+                            "failed to persist cancelled job record"
+                        );
+                    }
                 }
             }
             self.notify_idle();
@@ -305,7 +325,14 @@ impl ScopedJobService {
                 .clone()
             {
                 for record in &cancelled {
-                    executor.on_cancelled(record);
+                    if let Err(err) = executor.on_cancelled(record) {
+                        tracing::warn!(
+                            job_id = %record.job_id,
+                            session_id = %record.session_id,
+                            error = %err,
+                            "failed to persist cancelled job record"
+                        );
+                    }
                 }
             }
             self.notify_idle();
@@ -476,6 +503,7 @@ impl JobService for ScopedJobService {
             generation,
             namespace: self.log_namespace.clone(),
             branch: None,
+            branch_id: None,
             idempotency_key: idempotency_key.clone(),
             request,
             status: JobStatus::Pending,
@@ -494,10 +522,18 @@ impl JobService for ScopedJobService {
                 .expect("job entries lock poisoned")
                 .values()
                 .find(|entry| {
+                    let branch_matches = match (&entry.record.branch_id, &probe_record.branch_id) {
+                        (Some(existing), Some(wanted)) => existing == wanted,
+                        _ => entry.record.branch == probe_record.branch,
+                    };
+                    let visible = executor
+                        .as_ref()
+                        .is_none_or(|exec| exec.is_visible_on_active_branch(scope, &entry.record));
                     entry.record.session_id == scope.session_id
                         && entry.record.extension_id == extension_id
                         && entry.record.idempotency_key.as_deref() == Some(idem_key)
-                        && entry.record.branch == probe_record.branch
+                        && branch_matches
+                        && visible
                 })
                 .map(|entry| entry.record.job_id.clone());
             if let Some(existing_id) = in_memory_match {
@@ -540,7 +576,14 @@ impl JobService for ScopedJobService {
         }
 
         if let Some(executor) = executor {
-            executor.on_started(&record);
+            if let Err(err) = executor.on_started(&record) {
+                self.entries
+                    .write()
+                    .expect("job entries lock poisoned")
+                    .remove(&key);
+                self.notify_idle();
+                return Err(err);
+            }
             {
                 let mut entries = self.entries.write().expect("job entries lock poisoned");
                 if let Some(entry) = entries.get_mut(&key)
@@ -634,7 +677,7 @@ impl ScopedJobService {
         job_id: &str,
     ) -> Result<bool, ServiceError> {
         let key = (scope.session_id.clone(), job_id.to_string());
-        let mut transitioned_record = None;
+        let mut transitioned: Option<(JobStatus, JobRecord)> = None;
         {
             let mut entries = self.entries.write().expect("job entries lock poisoned");
             let Some(entry) = entries.get_mut(&key) else {
@@ -651,18 +694,24 @@ impl ScopedJobService {
             }
             entry.cancel.cancel();
             if entry.record.status.is_active() {
+                let prev = entry.record.status;
                 entry.record.status = JobStatus::Cancelled;
-                transitioned_record = Some(entry.record.clone());
+                transitioned = Some((prev, entry.record.clone()));
             }
         }
-        if let Some(record) = transitioned_record {
+        if let Some((prev_status, record)) = transitioned {
             if let Some(executor) = self
                 .executor
                 .read()
                 .expect("job executor lock poisoned")
                 .clone()
+                && let Err(err) = executor.on_cancelled(&record)
             {
-                executor.on_cancelled(&record);
+                let mut entries = self.entries.write().expect("job entries lock poisoned");
+                if let Some(entry) = entries.get_mut(&key) {
+                    entry.record.status = prev_status;
+                }
+                return Err(err);
             }
             self.notify_idle();
             Ok(true)

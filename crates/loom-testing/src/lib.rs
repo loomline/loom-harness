@@ -11,6 +11,7 @@
 //!   [`run_file_session_store_crash_conformance`] verify canonical store invariants.
 
 pub mod cache_sim;
+pub mod extension_conformance;
 mod memory_blob;
 mod memory_session;
 mod mock_ui;
@@ -25,6 +26,10 @@ use loom_core::provider::{ModelProvider, ModelRequest, ModelStream};
 
 pub use cache_sim::{
     CacheSimulationReport, TurnCacheStats, WireProviderFormat, simulate_wire_cache,
+};
+pub use extension_conformance::{
+    ExtensionConformanceReport, assert_conformance_byte_identical,
+    run_hook_and_middleware_conformance,
 };
 pub use memory_blob::MemoryBlobStore;
 pub use memory_session::MemorySessionStore;

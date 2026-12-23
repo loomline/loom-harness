@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use loom_compaction::{CHARS_PER_TOKEN_ESTIMATE, media_token_estimate};
 use loom_core::{
-    ContentBlock, LoomError, Message, ProjectionInput, RequestProjector, Role, SystemPrompt,
-    ToolDefinition, Toolkit,
+    ContentBlock, HookDispatchSummary, HookRegistry, LoomError, Message, MiddlewareReport,
+    ProjectionInput, RequestProjector, Role, SystemPrompt, ToolDefinition, Toolkit,
 };
 use loom_session::{
     EntryId, EntryKind, MicroCompactionConfig, SessionStore, limit_context_media,
@@ -46,6 +46,12 @@ struct SessionAnchors {
     call_entry_ids: HashMap<String, EntryId>,
 }
 
+/// Reader callback supplying aggregate [`HookDispatchSummary`] counters.
+pub type HookSummaryReader = Arc<dyn Fn() -> Option<HookDispatchSummary> + Send + Sync>;
+
+/// Reader callback supplying the latest metadata-only [`MiddlewareReport`].
+pub type MiddlewareReportReader = Arc<dyn Fn() -> Option<MiddlewareReport> + Send + Sync>;
+
 /// Session-aware [`RequestProjector`] installed on `RuntimeSession`'s `Agent`
 /// unless overridden or disabled by the host.
 pub struct RuntimeRequestProjector {
@@ -63,6 +69,9 @@ pub struct RuntimeRequestProjector {
     last_report: Arc<Mutex<Option<ContextReport>>>,
     defer_observer_notify: AtomicBool,
     pending_observer_report: Arc<Mutex<Option<ContextReport>>>,
+    hook_summary_reader: Arc<Mutex<Option<HookSummaryReader>>>,
+    middleware_report_reader: Arc<Mutex<Option<MiddlewareReportReader>>>,
+    last_middleware_report: Arc<Mutex<Option<MiddlewareReport>>>,
 }
 
 impl RuntimeRequestProjector {
@@ -87,6 +96,9 @@ impl RuntimeRequestProjector {
             last_report: Arc::new(Mutex::new(None)),
             defer_observer_notify: AtomicBool::new(false),
             pending_observer_report: Arc::new(Mutex::new(None)),
+            hook_summary_reader: Arc::new(Mutex::new(None)),
+            middleware_report_reader: Arc::new(Mutex::new(None)),
+            last_middleware_report: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -108,6 +120,9 @@ impl RuntimeRequestProjector {
             last_report: Arc::new(Mutex::new(None)),
             defer_observer_notify: AtomicBool::new(false),
             pending_observer_report: Arc::new(Mutex::new(None)),
+            hook_summary_reader: Arc::new(Mutex::new(None)),
+            middleware_report_reader: Arc::new(Mutex::new(None)),
+            last_middleware_report: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -189,6 +204,64 @@ impl RuntimeRequestProjector {
         self.max_context_images.store(max_images, Ordering::SeqCst);
     }
 
+    /// Bind a [`HookRegistry`] whose aggregate [`HookDispatchSummary`] is
+    /// embedded in emitted [`ContextReport`] values via a weak reader so no
+    /// reference cycle can form with hooks holding this projector.
+    pub fn set_hook_registry(&self, hooks: Option<&HookRegistry>) {
+        let reader = hooks.map(|reg| Arc::new(reg.weak_summary_reader()) as HookSummaryReader);
+        self.set_hook_summary_reader(reader);
+    }
+
+    /// Bind a reader callback supplying aggregate [`HookDispatchSummary`] counters.
+    pub fn set_hook_summary_reader(&self, reader: Option<HookSummaryReader>) {
+        *self
+            .hook_summary_reader
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = reader;
+    }
+
+    /// Bind a reader callback supplying the latest [`MiddlewareReport`].
+    pub fn set_middleware_report_reader(&self, reader: Option<MiddlewareReportReader>) {
+        *self
+            .middleware_report_reader
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = reader;
+    }
+
+    /// Explicitly record a [`MiddlewareReport`] onto this projector.
+    pub fn record_middleware_report(&self, report: MiddlewareReport) {
+        *self
+            .last_middleware_report
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(report);
+    }
+
+    fn current_hook_summary(&self) -> Option<HookDispatchSummary> {
+        let reader = self
+            .hook_summary_reader
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        reader.and_then(|read| read())
+    }
+
+    fn current_middleware_report(&self) -> Option<MiddlewareReport> {
+        let reader = self
+            .middleware_report_reader
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(reader) = reader
+            && let Some(report) = reader()
+        {
+            return Some(report);
+        }
+        self.last_middleware_report
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// When enabled, `project()` stashes the report until
     /// [`Self::record_s3_stats`] finalizes S3 token/trim/drop metrics so
     /// observers receive a single complete [`ContextReport`] per request.
@@ -199,12 +272,16 @@ impl RuntimeRequestProjector {
     /// Record S3 budget-gate statistics onto the current request's
     /// [`ContextReport`] and flush any deferred observer notification.
     pub fn record_s3_stats(&self, stats: S3GateStats) {
+        let hook_summary = self.current_hook_summary();
+        let middleware_report = self.current_middleware_report();
         {
             let mut last = self.last_report.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(report) = last.as_mut() {
                 report.s3_estimated_tokens = stats.estimated_tokens;
                 report.s3_trimmed_count = stats.trimmed_count;
                 report.s3_dropped_count = stats.dropped_count;
+                report.hook_summary = hook_summary.clone();
+                report.middleware_report = middleware_report.clone();
             }
         }
         let pending = self
@@ -216,6 +293,8 @@ impl RuntimeRequestProjector {
             report.s3_estimated_tokens = stats.estimated_tokens;
             report.s3_trimmed_count = stats.trimmed_count;
             report.s3_dropped_count = stats.dropped_count;
+            report.hook_summary = hook_summary;
+            report.middleware_report = middleware_report;
             let observers = self
                 .observers
                 .lock()
@@ -518,6 +597,8 @@ impl RequestProjector for RuntimeRequestProjector {
                 tool_activation_extended,
                 microcompacted_count,
                 omitted_media_count,
+                hook_summary: self.current_hook_summary(),
+                middleware_report: self.current_middleware_report(),
             };
             (projected, report)
         };

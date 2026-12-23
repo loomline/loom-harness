@@ -197,6 +197,7 @@ impl IsolatedMiddleware {
         let Some(key) = self.key(point) else {
             return Ok(LuaReply::Nil);
         };
+        let is_cancelled = cancel.clone();
         self.vm
             .invoke_with_lease(
                 key.to_string(),
@@ -206,7 +207,13 @@ impl IsolatedMiddleware {
                 cancel,
             )
             .await
-            .map_err(|msg| self.fail(point, msg))
+            .map_err(|msg| {
+                if is_cancelled.is_cancelled() || msg == "extension callback cancelled" {
+                    LoomError::cancel().with_phase(ErrorPhase::Middleware)
+                } else {
+                    self.fail(point, msg)
+                }
+            })
     }
 }
 
@@ -326,6 +333,22 @@ impl Middleware for IsolatedMiddleware {
         match reply {
             LuaReply::Nil | LuaReply::Bool(false) => next(call).await,
             LuaReply::Table(JsonValue::Object(map)) => {
+                // Per contract: wire `tool_call` middleware cannot rewrite
+                // approved tool arguments or tool names (use `tool.before`).
+                // Check before deserializing `ToolCallDecision` so extra keys
+                // on `action = "proceed"` fail closed instead of being ignored.
+                if map.contains_key("arguments") || map.contains_key("tool_name") {
+                    let error = self
+                        .fail(
+                            point,
+                            "tool_call middleware cannot rewrite approved tool arguments; use tool.before hook",
+                        );
+                    return ToolResult::with_error(
+                        LoomError::new(ErrorKind::InvalidRequest, error.message.clone())
+                            .with_phase(ErrorPhase::Middleware),
+                        error.message,
+                    );
+                }
                 if map.contains_key("action") {
                     let decision: ToolCallDecision =
                         match serde_json::from_value(JsonValue::Object(map)) {
@@ -343,20 +366,6 @@ impl Middleware for IsolatedMiddleware {
                             ToolResult::with_error(loom_err.clone(), loom_err.message)
                         }
                     };
-                }
-                // Per contract: wire `tool_call` middleware cannot rewrite
-                // approved tool arguments or tool names (use `tool.before`).
-                if map.contains_key("arguments") || map.contains_key("tool_name") {
-                    let error = self
-                        .fail(
-                            point,
-                            "tool_call middleware cannot rewrite approved tool arguments; use tool.before hook",
-                        );
-                    return ToolResult::with_error(
-                        LoomError::new(ErrorKind::InvalidRequest, error.message.clone())
-                            .with_phase(ErrorPhase::Middleware),
-                        error.message,
-                    );
                 }
                 if !map.is_empty() {
                     let error = self.fail(
