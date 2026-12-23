@@ -8,18 +8,18 @@ name = "loom-acp"
 path = "src/bin/loom_acp.rs"
 
 [dependencies]
-async-trait = "0.1"
+async-trait.workspace = true
 loom-app-client = { path = "../loom-app-client" }
 loom-core = { path = "../loom-core" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { version = "1", features = ["io-std", "io-util", "macros", "process", "rt", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "process", "rt", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
-futures = "0.3"
+futures.workspace = true
 loom-app-server = { path = "../loom-app-server" }
 loom-session = { path = "../loom-session" }
 loom-testing = { path = "../loom-testing" }
-tempfile = "3"
-tokio = { version = "1", features = ["io-std", "io-util", "macros", "process", "rt", "rt-multi-thread", "sync", "time"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "process", "rt", "rt-multi-thread", "sync", "time"] }

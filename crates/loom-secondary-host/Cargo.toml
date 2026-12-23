@@ -12,11 +12,11 @@ loom-ext-host = { path = "../loom-ext-host" }
 loom-layout = { path = "../loom-layout" }
 loom-runtime = { path = "../loom-runtime" }
 loom-testing = { path = "../loom-testing" }
-serde_json = "1"
+serde_json.workspace = true
 
 [dev-dependencies]
-async-trait = "0.1"
-futures = "0.3"
+async-trait.workspace = true
+futures.workspace = true
 loom-app-server = { path = "../loom-app-server" }
 loom-compaction = { path = "../loom-compaction" }
 loom-ext-rpc = { path = "../loom-ext-rpc" }
@@ -27,5 +27,5 @@ loom-resources = { path = "../loom-resources" }
 loom-session = { path = "../loom-session" }
 loom-subagent = { path = "../loom-subagent" }
 loom-tools = { path = "../loom-tools" }
-tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }

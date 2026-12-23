@@ -4,14 +4,14 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-async-trait = "0.1"
+async-trait.workspace = true
 loom-core = { path = "../loom-core" }
 loom-layout = { path = "../loom-layout" }
-ring = "0.17"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-uuid = { version = "1", features = ["v4"] }
+ring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
-futures = "0.3"
+futures.workspace = true
 loom-testing = { path = "../loom-testing" }

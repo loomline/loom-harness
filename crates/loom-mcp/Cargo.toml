@@ -4,24 +4,24 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-async-trait = "0.1"
-base64 = "0.22"
+async-trait.workspace = true
+base64.workspace = true
 loom-core = { path = "../loom-core" }
 loom-providers = { path = "../loom-providers" }
-ring = "0.17"
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-thiserror = "2"
-tokio = { version = "1", features = ["process", "io-util", "sync", "time", "rt"] }
-tracing = "0.1"
+ring.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["process", "io-util", "sync", "time", "rt"] }
+tracing.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc.workspace = true
 
 [dev-dependencies]
-futures = "0.3"
+futures.workspace = true
 loom-testing = { path = "../loom-testing" }
-tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "process", "io-util", "sync"] }
-wiremock = "0.6"
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "process", "io-util", "sync"] }
+wiremock.workspace = true

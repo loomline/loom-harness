@@ -4,8 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-async-trait = "0.1"
-futures = "0.3"
+async-trait.workspace = true
+futures.workspace = true
 futures-timer.workspace = true
 loom-artifacts = { path = "../loom-artifacts" }
 loom-core = { path = "../loom-core" }
@@ -13,10 +13,10 @@ loom-ext = { path = "../loom-ext" }
 loom-ext-host = { path = "../loom-ext-host" }
 loom-policy = { path = "../loom-policy" }
 loom-session = { path = "../loom-session" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 loom-testing = { path = "../loom-testing" }
-tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }

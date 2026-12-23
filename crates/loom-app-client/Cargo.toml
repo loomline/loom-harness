@@ -6,18 +6,18 @@ edition.workspace = true
 [dependencies]
 loom-core = { path = "../loom-core" }
 loom-protocol = { path = "../loom-protocol", features = ["io"] }
-base64 = "0.22"
-ring = "0.17"
+base64.workspace = true
+ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { version = "1", features = ["io-util", "rt", "sync", "time", "macros"] }
-uuid = { version = "1", features = ["v4"] }
+tokio = { workspace = true, features = ["io-util", "rt", "sync", "time", "macros"] }
+uuid.workspace = true
 
 [dev-dependencies]
-async-trait = "0.1"
+async-trait.workspace = true
 loom-app-server = { path = "../loom-app-server" }
 loom-artifacts = { path = "../loom-artifacts" }
 loom-session = { path = "../loom-session" }
-tempfile = "3"
-tokio = { version = "1", features = ["io-util", "rt-multi-thread", "sync", "time", "macros"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "rt-multi-thread", "sync", "time", "macros"] }

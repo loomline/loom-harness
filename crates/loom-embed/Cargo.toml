@@ -28,11 +28,11 @@ loom-script = { path = "../loom-script", optional = true }
 loom-session = { path = "../loom-session" }
 loom-tools = { path = "../loom-tools", optional = true }
 loom-ui-contract = { path = "../loom-ui-contract" }
-async-trait = "0.1"
-futures = "0.3"
-serde_json = "1"
-tokio = { version = "1", features = ["io-util", "rt", "sync", "time"] }
-tracing = "0.1"
+async-trait.workspace = true
+futures.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-util", "rt", "sync", "time"] }
+tracing.workspace = true
 
 [dev-dependencies]
 loom-ext-rpc = { path = "../loom-ext-rpc" }
@@ -41,8 +41,8 @@ loom-packages = { path = "../loom-packages" }
 loom-subagent = { path = "../loom-subagent" }
 loom-testing = { path = "../loom-testing" }
 loom-app-client = { path = "../loom-app-client" }
-tempfile = "3"
-tokio = { version = "1", features = ["io-util", "rt-multi-thread", "macros", "sync", "time"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "rt-multi-thread", "macros", "sync", "time"] }
 
 [[test]]
 name = "app_server"
@@ -57,7 +57,7 @@ required-features = ["app-server", "mcp"]
 [[test]]
 name = "extension_host"
 path = "tests/extension_host.rs"
-required-features = ["packages"]
+required-features = ["extensions", "packages"]
 
 [[test]]
 name = "extension_ui"

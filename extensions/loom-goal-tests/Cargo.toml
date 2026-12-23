@@ -13,10 +13,10 @@ loom-packages = { path = "../../crates/loom-packages" }
 loom-protocol = { path = "../../crates/loom-protocol", features = ["io"] }
 loom-script = { path = "../../crates/loom-script" }
 loom-session = { path = "../../crates/loom-session" }
-async-trait = "0.1"
-base64 = "0.22"
-futures = "0.3"
-ring = "0.17"
-serde_json = "1"
-tempfile = "3"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "signal", "process", "sync", "time"] }
+async-trait.workspace = true
+base64.workspace = true
+futures.workspace = true
+ring.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-std", "io-util", "signal", "process", "sync", "time"] }

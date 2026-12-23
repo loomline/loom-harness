@@ -13,7 +13,7 @@ loom-ui-contract = { path = "../loom-ui-contract" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { version = "1", features = ["io-util"], optional = true }
+tokio = { workspace = true, features = ["io-util"], optional = true }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt", "io-util"] }
+tokio = { workspace = true, features = ["macros", "rt", "io-util"] }

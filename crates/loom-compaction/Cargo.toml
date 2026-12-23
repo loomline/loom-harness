@@ -4,11 +4,11 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-async-stream = "0.3"
-async-trait = "0.1"
-futures = "0.3"
+async-stream.workspace = true
+async-trait.workspace = true
+futures.workspace = true
 loom-core = { path = "../loom-core" }
 
 [dev-dependencies]
 loom-testing = { path = "../loom-testing" }
-serde_json = "1"
+serde_json.workspace = true
