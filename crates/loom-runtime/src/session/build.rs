@@ -526,11 +526,19 @@ impl RuntimeSession {
             self.hook_config.permission_overlay.clone(),
             self.plan_state.clone(),
         );
+        let projector: Arc<dyn loom_core::RequestProjector> = self
+            .hook_config
+            .request_projector
+            .clone()
+            .unwrap_or_else(|| {
+                Arc::clone(&self.request_projector) as Arc<dyn loom_core::RequestProjector>
+            });
         let mut builder = Agent::builder(Arc::clone(&self.provider), self.resolved.model.clone())
             .toolkit(toolkit.clone())
             .hooks(merged_hooks.clone())
             .params(self.resolved.params.clone())
             .system_prompt(system_prompt.clone())
+            .projector(projector)
             .permission_mode(self.permission_mode.clone())
             .permission_policy(Arc::new(policy))
             .middleware(Arc::new(SystemPromptCaptureMiddleware::new(
@@ -582,6 +590,8 @@ impl RuntimeSession {
         }
 
         self.services.set_header_hooks(&merged_hooks);
+        self.request_projector
+            .set_max_context_images(self.config.media.resolved_max_context_images());
         let mut next_activated_groups = super::activation::normalize_names(toolkit.active_groups());
         let mut next_activated_tools =
             super::activation::normalize_names(toolkit.extra_active_tools());

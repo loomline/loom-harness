@@ -36,13 +36,11 @@ async fn pre_cancelled_turn_returns_cancelled_without_calling_provider() {
             reason: AgentEndReason::Cancelled
         }
     )));
+    // Because user input is persisted only after `transform_input` and turn 1
+    // echoes `MessageEnd`, a pre-cancelled turn that ends before turn 1 starts
+    // leaves the session log untouched.
     let projected = session.project().unwrap();
-    assert_eq!(projected.len(), 1);
-    assert_eq!(projected[0].role, Role::User);
-    assert_eq!(
-        projected[0].content,
-        vec![ContentBlock::text("cancelled prompt")]
-    );
+    assert!(projected.is_empty());
 }
 
 #[tokio::test]

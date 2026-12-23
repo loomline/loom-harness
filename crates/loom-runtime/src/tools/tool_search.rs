@@ -74,21 +74,16 @@ fn available_group_names(
     toolkit: &Toolkit,
     lazy_loader: Option<&Arc<dyn LazyGroupLoader>>,
 ) -> Vec<String> {
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut names: Vec<String> = Vec::new();
+    let mut names: BTreeSet<String> = BTreeSet::new();
     for group in toolkit.groups() {
-        if seen.insert(group.name.clone()) {
-            names.push(group.name);
-        }
+        names.insert(group.name);
     }
     if let Some(loader) = lazy_loader {
         for (name, _) in loader.pending_groups() {
-            if seen.insert(name.clone()) {
-                names.push(name);
-            }
+            names.insert(name);
         }
     }
-    names
+    names.into_iter().collect()
 }
 
 fn truncate_utf8(text: &str, max_bytes: usize) -> String {

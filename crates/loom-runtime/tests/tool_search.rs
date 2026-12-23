@@ -122,7 +122,7 @@ fn toolkit_with_tool_search_injects_description_and_parameters() {
         .find(|tool| tool.name() == "tool_search")
         .unwrap();
     let description = search.description();
-    assert!(description.contains("Available groups: web, empty."));
+    assert!(description.contains("Available groups: empty, web."));
     assert!(description.contains("BM25 ranked"));
     assert!(!description.contains("fetch a url"));
     assert_eq!(
@@ -417,4 +417,86 @@ fn injection_policy_switch_keeps_groups_without_search_tool() {
     let toolkit = toolkit_with_tool_search_with_origins_policy(tools, groups, false);
     assert_eq!(names(&toolkit.all_tools()), vec!["fetch"]);
     assert_eq!(toolkit.groups().len(), 1);
+}
+
+struct StubLazyLoader {
+    pending: Vec<(String, String)>,
+}
+
+#[async_trait]
+impl loom_runtime::LazyGroupLoader for StubLazyLoader {
+    fn pending_groups(&self) -> Vec<(String, String)> {
+        self.pending.clone()
+    }
+
+    async fn load_groups(
+        &self,
+        _group_names: &[String],
+        _toolkit: &Toolkit,
+        _cancel: CancellationToken,
+    ) -> loom_runtime::LazyGroupLoadOutcome {
+        loom_runtime::LazyGroupLoadOutcome::default()
+    }
+}
+
+#[test]
+fn tool_search_description_is_deterministic_across_group_insertion_orders() {
+    let groups_a = vec![
+        ToolGroup::new("zeta", "z", Vec::<String>::new(), false),
+        ToolGroup::new("alpha", "a", Vec::<String>::new(), false),
+        ToolGroup::new("middle", "m", Vec::<String>::new(), false),
+    ];
+    let groups_b = vec![
+        ToolGroup::new("middle", "m", Vec::<String>::new(), false),
+        ToolGroup::new("zeta", "z", Vec::<String>::new(), false),
+        ToolGroup::new("alpha", "a", Vec::<String>::new(), false),
+    ];
+    let loader_a = Arc::new(StubLazyLoader {
+        pending: vec![
+            ("mcp:z".to_string(), "z".to_string()),
+            ("mcp:a".to_string(), "a".to_string()),
+            ("alpha".to_string(), "dup".to_string()),
+        ],
+    });
+    let loader_b = Arc::new(StubLazyLoader {
+        pending: vec![
+            ("mcp:a".to_string(), "a".to_string()),
+            ("alpha".to_string(), "dup".to_string()),
+            ("mcp:z".to_string(), "z".to_string()),
+        ],
+    });
+
+    let tk_a = loom_runtime::tools::toolkit_with_tool_search_and_loader(
+        Vec::new(),
+        groups_a,
+        true,
+        Some(loader_a),
+    );
+    let tk_b = loom_runtime::tools::toolkit_with_tool_search_and_loader(
+        Vec::new(),
+        groups_b,
+        true,
+        Some(loader_b),
+    );
+
+    let desc_a = tk_a
+        .all_tools()
+        .into_iter()
+        .find(|t| t.name() == "tool_search")
+        .unwrap()
+        .description()
+        .to_string();
+    let desc_b = tk_b
+        .all_tools()
+        .into_iter()
+        .find(|t| t.name() == "tool_search")
+        .unwrap()
+        .description()
+        .to_string();
+
+    assert_eq!(desc_a, desc_b);
+    assert!(
+        desc_a.contains("Available groups: alpha, mcp:a, mcp:z, middle, zeta."),
+        "{desc_a}"
+    );
 }

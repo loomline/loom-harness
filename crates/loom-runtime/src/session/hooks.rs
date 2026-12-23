@@ -13,13 +13,15 @@ use futures::future::BoxFuture;
 use loom_compaction::CompactionHandler;
 use loom_core::{
     ErrorKind, Hook, HookRegistry, LoomError, Middleware, PermissionBroker, PermissionDecision,
-    PermissionMode, PermissionRequest, PromptSection, Tool, ToolDefinition, ToolGroup,
+    PermissionMode, PermissionRequest, PromptSection, RequestProjector, Tool, ToolDefinition,
+    ToolGroup,
 };
 use loom_resources::{ResourceFilterSet, ResourceSet};
 use loom_subagent::RolloutBudget;
 
 use crate::catalog::{EnvKeys, ResolvedModel};
 use crate::config::RuntimeConfig;
+use crate::context::ContextReportObserver;
 use crate::context_files::ContextFilePolicy;
 use crate::extensions::ResourcePolicyFn;
 #[cfg(feature = "extensions")]
@@ -249,6 +251,13 @@ pub struct RuntimeHooks {
     pub summarizer_budget: Option<Arc<RolloutBudget>>,
     /// Host callbacks when the runtime switches or resets the session log id.
     pub session_switch_hook: Option<Arc<dyn SessionSwitchHook>>,
+    /// Custom [`RequestProjector`] overriding the default runtime projector.
+    /// Supply `Arc::new(loom_core::IdentityRequestProjector)` to disable
+    /// runtime microcompaction, media capping, and epoch tracking.
+    pub request_projector: Option<Arc<dyn RequestProjector>>,
+    /// Optional observer notified with a [`crate::ContextReport`] on every
+    /// model request projected by the default runtime projector.
+    pub context_report_observer: Option<Arc<dyn ContextReportObserver>>,
 }
 
 impl Default for RuntimeHooks {
@@ -289,6 +298,8 @@ impl Default for RuntimeHooks {
             skills_metadata_max_bytes: None,
             summarizer_budget: None,
             session_switch_hook: None,
+            request_projector: None,
+            context_report_observer: None,
         }
     }
 }
@@ -547,6 +558,24 @@ impl RuntimeHooks {
 
     pub fn with_session_switch_hook(mut self, hook: Arc<dyn SessionSwitchHook>) -> Self {
         self.session_switch_hook = Some(hook);
+        self
+    }
+
+    /// Replace the default [`crate::RuntimeRequestProjector`] with a custom
+    /// [`RequestProjector`] (or [`loom_core::IdentityRequestProjector`] to
+    /// disable runtime projection).
+    pub fn with_request_projector(mut self, projector: Arc<dyn RequestProjector>) -> Self {
+        self.request_projector = Some(projector);
+        self
+    }
+
+    /// Register an observer for [`crate::ContextReport`] emissions from the
+    /// default runtime projector.
+    pub fn with_context_report_observer(
+        mut self,
+        observer: Arc<dyn ContextReportObserver>,
+    ) -> Self {
+        self.context_report_observer = Some(observer);
         self
     }
 }

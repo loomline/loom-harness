@@ -17,6 +17,7 @@ use loom_core::{ErrorKind, LoomError, Toolkit};
 use loom_ext::abi::{LifecycleEvent, SessionMutation, SessionStartReason};
 use loom_policy::PermissionRule;
 
+use crate::context::EpochSwitchReason;
 #[cfg(feature = "mcp")]
 use crate::mcp::{McpConfig, McpManager};
 
@@ -260,6 +261,7 @@ impl RuntimeSession {
             return Err(error);
         }
         self.steer_router.reset();
+        self.reset_context_epoch(EpochSwitchReason::ExplicitReset);
         self.set_last_trigger("user");
         #[cfg(feature = "extensions")]
         {

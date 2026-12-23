@@ -20,6 +20,14 @@ pub enum SteerOrigin {
     Extension,
 }
 
+/// Delivered steering entry matched against [`SteerRouter`]'s in-flight queue,
+/// carrying both its origin and the original pre-transform raw input.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeliveredSteer {
+    pub origin: SteerOrigin,
+    pub input: AgentInput,
+}
+
 #[derive(Clone, Debug)]
 struct PendingSteerEntry {
     input: AgentInput,
@@ -243,9 +251,11 @@ impl SteerRouter {
     }
 
     /// Match a delivered echoed user message against tracked in-flight steers
-    /// and return its origin. Checks the front first for FIFO O(1) matching,
-    /// then scans to prevent head-of-line poisoning.
-    pub fn consume_delivered(&self, message: &Message) -> Option<SteerOrigin> {
+    /// and return its origin and original raw input. Checks the front first for
+    /// exact FIFO O(1) matching, then scans for an exact match, and finally
+    /// falls back to popping the front FIFO entry so steers mutated by
+    /// `Hook::transform_input` still resolve in delivery order.
+    pub fn consume_delivered_entry(&self, message: &Message) -> Option<DeliveredSteer> {
         let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         let pos = if state
             .in_flight
@@ -258,12 +268,23 @@ impl SteerRouter {
                 .in_flight
                 .iter()
                 .position(|entry| entry.input.to_user_message() == *message)
+                .or_else(|| (!state.in_flight.is_empty()).then_some(0))
         };
-        let origin = pos
+        let delivered = pos
             .and_then(|index| state.in_flight.remove(index))
-            .map(|entry| entry.origin);
+            .map(|entry| DeliveredSteer {
+                origin: entry.origin,
+                input: entry.input,
+            });
         state.sync_pending_flag();
-        origin
+        delivered
+    }
+
+    /// Match a delivered echoed user message against tracked in-flight steers
+    /// and return its origin.
+    pub fn consume_delivered(&self, message: &Message) -> Option<SteerOrigin> {
+        self.consume_delivered_entry(message)
+            .map(|entry| entry.origin)
     }
 
     /// Close steering acceptance and stash any undelivered `User` steers until

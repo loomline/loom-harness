@@ -28,6 +28,7 @@ use loom_subagent::RolloutBudget;
 
 use crate::catalog::{ResolvedModel, build_catalog_with_base};
 use crate::config::RuntimeConfig;
+use crate::context::ContextReportObserver;
 #[cfg(feature = "mcp")]
 use crate::mcp::{McpConfig, McpConnectPolicy, McpSettings};
 use crate::paths::SessionPaths;
@@ -108,6 +109,9 @@ pub struct SessionOptions {
     pub resource_loader: Option<Arc<dyn ResourceLoader>>,
     /// Event observer invoked for every AgentEvent emitted by turns.
     pub event_sink: Option<Arc<dyn SessionEventSink>>,
+    /// Optional observer notified with a [`crate::ContextReport`] on every
+    /// projected model request.
+    pub context_report_observer: Option<Arc<dyn ContextReportObserver>>,
     /// Injected extension host specification.
     #[cfg(feature = "extensions")]
     pub extension_host: Option<ExtensionHostSpec>,
@@ -218,6 +222,14 @@ impl SessionOptions {
 
     pub fn with_event_sink(mut self, sink: Arc<dyn SessionEventSink>) -> Self {
         self.event_sink = Some(sink);
+        self
+    }
+
+    pub fn with_context_report_observer(
+        mut self,
+        observer: Arc<dyn ContextReportObserver>,
+    ) -> Self {
+        self.context_report_observer = Some(observer);
         self
     }
 
@@ -339,6 +351,7 @@ pub struct SessionServices {
     base_catalog: ModelCatalog,
     resource_loader: Arc<dyn ResourceLoader>,
     event_sink: Option<Arc<dyn SessionEventSink>>,
+    context_report_observer: Option<Arc<dyn ContextReportObserver>>,
     #[cfg(feature = "extensions")]
     extension_host: Option<ExtensionHostSpec>,
     extensions_disabled: bool,
@@ -400,6 +413,7 @@ impl SessionServices {
                 .resource_loader
                 .unwrap_or_else(|| Arc::new(DefaultResourceLoader::new())),
             event_sink: options.event_sink,
+            context_report_observer: options.context_report_observer,
             #[cfg(feature = "extensions")]
             extension_host,
             extensions_disabled,
@@ -551,6 +565,10 @@ impl SessionServices {
 
     pub fn event_sink(&self) -> Option<Arc<dyn SessionEventSink>> {
         self.event_sink.clone()
+    }
+
+    pub fn context_report_observer(&self) -> Option<Arc<dyn ContextReportObserver>> {
+        self.context_report_observer.clone()
     }
 
     /// Shared hook registry observed by request-header bridges attached to

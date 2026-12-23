@@ -247,6 +247,7 @@ impl SessionServices {
             model_catalog,
             resource_loader,
             event_sink,
+            context_report_observer: None,
             extension_host: extension_host_spec,
             extensions_disabled: false,
             extension_features,

@@ -41,6 +41,9 @@ use loom_session::{
 
 use crate::catalog::{ResolvedModel, resolved_thinking, try_build_catalog_with_base};
 use crate::config::RuntimeConfig;
+use crate::context::{
+    ContextReport, ContextReportObserver, EpochSwitchReason, RuntimeRequestProjector,
+};
 #[cfg(feature = "app-server")]
 use crate::extension_ui::ExtensionUiSlot;
 #[cfg(feature = "extensions")]
@@ -64,7 +67,7 @@ pub use seams::{
     BackgroundInputHook, ExtensionLoadPolicy, ModelConfigValidator, RebuildHook, RebuildView,
     SessionSwitchHook, ShutdownHook, ShutdownHookFn,
 };
-pub use steer::{SteerHandle, SteerOrigin, SteerRouter};
+pub use steer::{DeliveredSteer, SteerHandle, SteerOrigin, SteerRouter};
 
 /// Point-in-time context usage for the active session path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +132,7 @@ pub struct RuntimeSession {
     pub(crate) package_subagents: Vec<loom_subagent::SubagentDefinition>,
     pub(crate) custom_permission_modes: Vec<String>,
     pub(crate) hook_config: RuntimeHooks,
+    pub(crate) request_projector: Arc<RuntimeRequestProjector>,
     pub(crate) prompt_capture: PromptCapture,
     pub(crate) steer_router: SteerRouter,
     pub(crate) active_cancel: Arc<Mutex<Option<CancellationToken>>>,
@@ -368,6 +372,17 @@ impl RuntimeSession {
             None => None,
         };
         let agent = Agent::builder(Arc::clone(&provider), resolved.model.clone()).build();
+        let request_projector = Arc::new(RuntimeRequestProjector::new(
+            Arc::clone(&store),
+            Arc::clone(&session_id_shared),
+            config.media.resolved_max_context_images(),
+        ));
+        if let Some(observer) = services.context_report_observer() {
+            request_projector.add_observer(observer);
+        }
+        if let Some(observer) = &hooks.context_report_observer {
+            request_projector.add_observer(Arc::clone(observer));
+        }
         let permission_broker = hooks.permission_broker.clone();
         let plan_state = hooks.plan_state.clone();
         let hook_config = hooks;
@@ -417,6 +432,7 @@ impl RuntimeSession {
             package_subagents,
             custom_permission_modes,
             hook_config,
+            request_projector,
             prompt_capture: PromptCapture::new(),
             steer_router,
             active_cancel: Arc::new(Mutex::new(None)),
@@ -657,6 +673,29 @@ impl RuntimeSession {
     pub fn latest_prompt_snapshot(&self) -> Result<Option<PromptSnapshotRecord>, LoomError> {
         let session = self.load_session()?;
         latest_prompt_snapshot(&session)
+    }
+
+    /// Most recent [`ContextReport`] emitted by the runtime request projector,
+    /// or `None` if no request has been projected yet (or a custom projector
+    /// replaced the runtime projector).
+    pub fn last_context_report(&self) -> Option<ContextReport> {
+        self.request_projector.last_report()
+    }
+
+    /// Current context epoch tracked by the runtime request projector.
+    pub fn context_epoch(&self) -> u64 {
+        self.request_projector.context_epoch()
+    }
+
+    /// Explicitly start a new context epoch on the runtime request projector.
+    pub fn reset_context_epoch(&self, reason: EpochSwitchReason) {
+        self.request_projector.reset_epoch(reason);
+    }
+
+    /// Replace the [`ContextReportObserver`] attached to the runtime request
+    /// projector.
+    pub fn set_context_report_observer(&self, observer: Option<Arc<dyn ContextReportObserver>>) {
+        self.request_projector.set_observer(observer);
     }
 
     pub fn context_usage(&self) -> Result<Option<ContextUsage>, LoomError> {

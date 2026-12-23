@@ -22,6 +22,7 @@ use serde_json::Value;
 use crate::catalog::{
     EnvKeys, resolve_explicit_model, resolved_thinking, try_build_catalog_with_base,
 };
+use crate::context::EpochSwitchReason;
 
 use super::RuntimeSession;
 use super::build::{compaction_middleware_resolver, select_provider};
@@ -523,6 +524,7 @@ impl RuntimeSession {
         }
         if !summarize {
             let outcome = switch_leaf(self.store.as_ref(), &self.session_id, entry_id)?;
+            self.reset_context_epoch(EpochSwitchReason::BranchSwitch);
             self.restore_activation_from_store_and_rebuild()?;
             #[cfg(feature = "extensions")]
             if let Some(controller) = &self.extension_controller {
@@ -562,6 +564,7 @@ impl RuntimeSession {
             summarizer.as_ref(),
         )
         .await?;
+        self.reset_context_epoch(EpochSwitchReason::BranchSwitch);
         self.restore_activation_from_store_and_rebuild()?;
         #[cfg(feature = "extensions")]
         if let Some(controller) = &self.extension_controller {
@@ -630,6 +633,7 @@ impl RuntimeSession {
             summarizer.as_ref(),
         )
         .await?;
+        self.reset_context_epoch(EpochSwitchReason::BranchSwitch);
         self.restore_activation_from_store_and_rebuild()?;
         #[cfg(feature = "extensions")]
         if let Some(controller) = &self.extension_controller {

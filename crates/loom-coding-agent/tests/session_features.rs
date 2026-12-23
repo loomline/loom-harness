@@ -213,7 +213,26 @@ async fn microcompaction_truncates_old_tool_results_in_request_only() {
     assert_eq!(run(&mut session, "first").await, AgentEndReason::Completed);
     assert_eq!(run(&mut session, "second").await, AgentEndReason::Completed);
     assert_eq!(run(&mut session, "third").await, AgentEndReason::Completed);
-    assert_eq!(run(&mut session, "fourth").await, AgentEndReason::Completed);
+
+    // Within a single epoch, previously sent tool results stay verbatim so the
+    // request prefix never mutates mid-epoch.
+    let intra_epoch_results = tool_result_texts(&provider.requests()[3].messages);
+    assert_eq!(intra_epoch_results.len(), 1);
+    assert!(!intra_epoch_results[0].1.contains("[truncated]"));
+
+    // Starting a new epoch (for example resuming the session) computes and
+    // freezes request-only microcompaction for older tool results while keeping
+    // the canonical session store intact.
+    let session_id = session.session_id().to_string();
+    drop(session);
+    let mut resumed = CodingSession::resume_with_provider(
+        &workspace,
+        test_config(),
+        &session_id,
+        provider.clone(),
+    )
+    .unwrap();
+    assert_eq!(run(&mut resumed, "fourth").await, AgentEndReason::Completed);
 
     let requests = provider.requests();
     assert_eq!(requests.len(), 5);
@@ -221,10 +240,10 @@ async fn microcompaction_truncates_old_tool_results_in_request_only() {
     assert_eq!(request_results.len(), 1);
     assert!(
         request_results[0].1.contains("[truncated]"),
-        "older tool result must be microcompacted in the request"
+        "older tool result must be microcompacted in the request on a new epoch"
     );
 
-    let stored_results = tool_result_texts(&session.project().unwrap());
+    let stored_results = tool_result_texts(&resumed.project().unwrap());
     assert_eq!(stored_results.len(), 1);
     assert!(
         !stored_results[0].1.contains("[truncated]"),

@@ -13,6 +13,7 @@
 pub mod app_server;
 pub mod catalog;
 pub mod config;
+pub mod context;
 pub mod context_files;
 #[cfg(feature = "app-server")]
 pub mod extension_ui;
@@ -47,6 +48,11 @@ pub use config::{
     FALLBACK_MAX_OUTPUT_TOKENS, MediaSettings, ModelOverride, PermissionRuleConfig,
     PermissionsSettings, ProviderModelConfig, ProviderSettings, RetrySettings, RuntimeConfig,
     ToolsSettings, load_config_file, load_config_layers, load_layered_toml, merge_params,
+};
+pub use context::{
+    CompactedView, ContextReport, ContextReportObserver, EpochSwitchReason, ProjectionLedger,
+    RuntimeRequestProjector, S0Evaluation, sha256_hex, system_prompt_digest,
+    tool_definition_digest, tool_schema_digest,
 };
 pub use context_files::{
     ContextFileEntry, ContextFilePolicy, ContextFileStrategy, DEFAULT_CONTEXT_MAX_BYTES,

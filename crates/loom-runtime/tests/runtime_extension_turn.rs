@@ -489,3 +489,116 @@ async fn run_wake_turn_without_extension_match_uses_background_trigger() {
     let roles: Vec<Role> = projected.iter().map(|message| message.role).collect();
     assert_eq!(roles, vec![Role::Assistant]);
 }
+
+struct ExtPrefixTransformHook;
+
+#[async_trait::async_trait]
+impl loom_core::Hook for ExtPrefixTransformHook {
+    async fn transform_input(&self, input: &mut AgentInput) -> Result<(), loom_core::LoomError> {
+        for block in &mut input.content {
+            if let ContentBlock::Text { text } = block {
+                *text = format!("[ext-xform] {text}");
+            }
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transform_input_mutating_extension_steer_keeps_extension_origin_without_duplicate_entry() {
+    let env = TestEnv::new();
+    let provider = scripted_provider(vec![
+        Message::assistant_text("first"),
+        Message::assistant_text("second"),
+    ]);
+    let config = bypass_config("gpt-4o-mini");
+    let resolved = env.resolved(&config, "gpt-4o-mini");
+    let mut session = RuntimeSession::new(
+        env.paths(),
+        config,
+        resolved,
+        Some(provider.clone()),
+        optioned_with_ext(&env),
+        RuntimeHooks::new().with_hook(Arc::new(ExtPrefixTransformHook)),
+    )
+    .unwrap();
+    let controller = session
+        .extension_controller()
+        .expect("extension controller")
+        .clone();
+    let scope = session.main_scope();
+    let mut steered = false;
+    let reason = session
+        .run_turn("start", CancellationToken::new(), &mut |event| {
+            if !steered
+                && let AgentEvent::MessageEnd { message } = event
+                && message.role == Role::Assistant
+            {
+                steered = true;
+                let controller = controller.clone();
+                let scope = scope.clone();
+                let outcome = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async move {
+                        let req = request(
+                            "user-steer",
+                            InputDelivery::Steer,
+                            "steer-xform",
+                            "raw extension steer",
+                        );
+                        let value = invoke_service(
+                            &controller.host,
+                            "fake-ext",
+                            1,
+                            scope,
+                            SERVICE_INPUT_ADMISSION,
+                            "request_input",
+                            serde_json::to_value(&req).unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                        serde_json::from_value::<InputOutcome>(value).unwrap()
+                    })
+                });
+                assert_eq!(
+                    outcome,
+                    InputOutcome::Admitted {
+                        delivery: InputDelivery::Steer
+                    }
+                );
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(reason, AgentEndReason::Completed);
+    assert!(steered);
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    let last = requests[1].messages.last().unwrap();
+    assert_eq!(last.role, Role::User);
+    assert_eq!(
+        last.content,
+        vec![ContentBlock::text("[ext-xform] raw extension steer")]
+    );
+
+    let entries = session.load_session().unwrap().entries;
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| matches!(entry.kind, EntryKind::ExtensionInput { .. }))
+            .count(),
+        1
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|entry| is_plain_user_message(entry, "[ext-xform] raw extension steer")),
+        "transformed extension steer must not be misattributed as a plain user message"
+    );
+    assert!(
+        !controller
+            .admitter
+            .consume_steered_message(session.session_id(), &Message::user("raw extension steer")),
+        "admitter steered queue must already have been consumed via raw fallback"
+    );
+}

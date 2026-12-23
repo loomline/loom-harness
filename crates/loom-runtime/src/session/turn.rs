@@ -10,9 +10,7 @@ use loom_core::{
 };
 #[cfg(feature = "extensions")]
 use loom_ext::abi::LifecycleEvent;
-use loom_session::{
-    EntryKind, limit_context_media, microcompact_messages, record_prompt_snapshot, record_usage,
-};
+use loom_session::{EntryKind, record_prompt_snapshot, record_usage};
 
 use super::RuntimeSession;
 use super::build::{select_provider, tool_names_from_definitions};
@@ -308,26 +306,20 @@ impl RuntimeSession {
                 self.rebuild_agent()?;
             }
         }
-        let mut context = self.project()?;
-        context = microcompact_messages(&context, &loom_session::MicroCompactionConfig::default());
-        limit_context_media(
-            &mut context,
-            self.config.media.resolved_max_context_images(),
-        );
+        // Pass canonical projected messages to `Agent`; `RuntimeRequestProjector`
+        // applies epoch-consistent microcompaction and `limit_context_media`
+        // uniformly on every attempt (including post-compaction re-projections).
+        let context = self.project()?;
 
         let store = Arc::clone(&self.store);
         let session_id = self.session_id.clone();
-        let (agent_input, mut expect_initial_echo) = match mode {
-            TurnMode::Prompt => {
-                store.append(
-                    &session_id,
-                    EntryKind::Message {
-                        message: input.to_user_message(),
-                    },
-                )?;
-                let non_empty = !input.is_empty();
-                (input, non_empty)
-            }
+        // Do not persist raw `TurnMode::Prompt` input before `agent.start()`:
+        // wait for turn 1's echoed `MessageEnd` after `Hook::transform_input`
+        // succeeds (and before `start_model_stream` / compaction). Clear the
+        // flag on the first assistant `MessageStart` or `TurnEnd` so an empty
+        // or emptied initial prompt can never swallow a later steered message.
+        let (agent_input, mut turn1_initial_pending) = match mode {
+            TurnMode::Prompt => (input, true),
             TurnMode::Wake => (AgentInput::default(), false),
         };
 
@@ -410,22 +402,40 @@ impl RuntimeSession {
                             ));
                         }
                     }
+                    AgentEvent::MessageStart { message } if message.role == Role::Assistant => {
+                        turn1_initial_pending = false;
+                    }
                     AgentEvent::MessageEnd { message } => {
                         if message.role == Role::User {
-                            // The core agent echoes the initial input and only
-                            // actually delivered steered inputs as user messages.
-                            if expect_initial_echo {
-                                expect_initial_echo = false;
-                            } else if let Some(origin) = steer_router.consume_delivered(message) {
+                            // The core agent echoes the post-`transform_input`
+                            // initial prompt on turn 1 and only actually
+                            // delivered steered inputs on later turns.
+                            if turn1_initial_pending {
+                                turn1_initial_pending = false;
+                                store.append(
+                                    &session_id,
+                                    EntryKind::Message {
+                                        message: message.clone(),
+                                    },
+                                )?;
+                            } else if let Some(delivered) =
+                                steer_router.consume_delivered_entry(message)
+                            {
                                 #[cfg(feature = "extensions")]
-                                if origin == SteerOrigin::Extension
+                                if delivered.origin == SteerOrigin::Extension
                                     && let Some(controller) = &controller_for_events
                                 {
-                                    controller
+                                    let raw_message = delivered.input.to_user_message();
+                                    if !controller
                                         .admitter
-                                        .consume_steered_message(&session_id, message);
+                                        .consume_steered_message(&session_id, message)
+                                    {
+                                        controller
+                                            .admitter
+                                            .consume_steered_message(&session_id, &raw_message);
+                                    }
                                 }
-                                if origin == SteerOrigin::User {
+                                if delivered.origin == SteerOrigin::User {
                                     if let Some(hook) = &self.hook_config.background_input_hook {
                                         hook.on_steered(message);
                                     }
@@ -481,6 +491,7 @@ impl RuntimeSession {
                         }
                     }
                     AgentEvent::TurnEnd { .. } => {
+                        turn1_initial_pending = false;
                         if !turn_tool_results.is_empty() {
                             let blocks = std::mem::take(&mut turn_tool_results);
                             store.append(
@@ -601,6 +612,7 @@ impl RuntimeSession {
             }
         };
         record_prompt_snapshot(store.as_ref(), &session_id, &prompt, &sections, &tools)?;
+        self.request_projector.sync_session_leaf();
         #[cfg(feature = "extensions")]
         if let Some(composite) = &self.composite_host {
             let _ = composite

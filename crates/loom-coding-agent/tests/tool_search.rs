@@ -121,7 +121,7 @@ fn toolkit_with_tool_search_injects_description_and_parameters() {
         .find(|tool| tool.name() == "tool_search")
         .unwrap();
     let description = search.description();
-    assert!(description.contains("Available groups: web, empty."));
+    assert!(description.contains("Available groups: empty, web."));
     assert!(description.contains("BM25 ranked"));
     assert!(!description.contains("fetch a url"));
     assert_eq!(
