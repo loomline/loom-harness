@@ -1,6 +1,7 @@
 //! Adapter from MCP tools to `loom_core::Tool`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -18,25 +19,59 @@ use crate::types::{McpTool, McpToolAnnotations};
 
 pub struct McpToolAdapter {
     client: Arc<McpClient>,
+    server_name: Option<String>,
     exposed_name: String,
     remote_name: String,
     description: String,
     parameters: Value,
     annotations: Option<McpToolAnnotations>,
     trust_annotations: bool,
+    catalog_generation: Option<u64>,
+    active_generation: Option<Arc<AtomicU64>>,
 }
 
 impl McpToolAdapter {
     pub fn new(client: Arc<McpClient>, tool: McpTool) -> Self {
         Self {
             client,
+            server_name: None,
             exposed_name: sanitize_and_bound_tool_name(&tool.name),
             remote_name: tool.name,
             description: tool.description.unwrap_or_default(),
             parameters: tool.input_schema,
             annotations: tool.annotations,
             trust_annotations: false,
+            catalog_generation: None,
+            active_generation: None,
         }
+    }
+
+    /// Record the MCP server name associated with this adapter for
+    /// stale-generation diagnostics.
+    pub fn with_server_name(mut self, server_name: impl Into<String>) -> Self {
+        self.server_name = Some(server_name.into());
+        self
+    }
+
+    /// Bind this adapter call to `(generation, active_generation)` so calls
+    /// prepared against a superseded catalog generation fail closed without
+    /// invoking the underlying client.
+    pub fn with_generation(mut self, generation: u64, active_generation: Arc<AtomicU64>) -> Self {
+        self.catalog_generation = Some(generation);
+        self.active_generation = Some(active_generation);
+        self
+    }
+
+    pub fn server_name(&self) -> Option<&str> {
+        self.server_name.as_deref()
+    }
+
+    pub fn remote_name(&self) -> &str {
+        &self.remote_name
+    }
+
+    pub fn catalog_generation(&self) -> Option<u64> {
+        self.catalog_generation
     }
 
     /// Trust server-reported `readOnlyHint: true` annotations when computing
@@ -126,6 +161,30 @@ impl Tool for McpToolAdapter {
     }
 
     async fn execute(&self, args: Value, ctx: ToolContext) -> ToolResult {
+        if let (Some(bound_gen), Some(active)) = (self.catalog_generation, &self.active_generation)
+        {
+            let current_gen = active.load(Ordering::Acquire);
+            if current_gen != bound_gen {
+                let server = self.server_name.as_deref().unwrap_or("<unknown>");
+                let error = LoomError::new(
+                    ErrorKind::Conflict,
+                    format!(
+                        "mcp tool `{}` on server `{server}` bound to stale catalog generation {bound_gen} (active {current_gen}); re-activate before calling",
+                        self.remote_name
+                    ),
+                )
+                .with_phase(ErrorPhase::Tool)
+                .with_retryable(false)
+                .with_details(json!({
+                    "code": "stale_catalog_generation",
+                    "bound_generation": bound_gen,
+                    "active_generation": current_gen,
+                    "server": server,
+                    "tool": self.remote_name,
+                }));
+                return ToolResult::with_error(error.clone(), format!("mcp tool error: {error}"));
+            }
+        }
         let sink: Option<ProgressSink> = ctx.updates.as_ref().map(|updates| {
             let updates = updates.clone();
             Arc::new(move |params: Value| {
@@ -134,7 +193,7 @@ impl Tool for McpToolAdapter {
         });
         match self
             .client
-            .call_tool_with_progress(&self.remote_name, args, sink)
+            .call_tool_with_progress_and_cancel(&self.remote_name, args, sink, Some(&ctx.cancel))
             .await
         {
             Ok(result) => {

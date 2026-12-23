@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use loom_core::LoomError;
+use loom_core::error::{ErrorKind, ErrorPhase};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -305,19 +306,121 @@ pub fn load_mcp_file(path: &Path) -> Result<Option<McpSettings>, LoomError> {
     Ok(Some(settings))
 }
 
+fn server_has_credentials(config: &McpServerConfig) -> bool {
+    !config.env.is_empty() || !config.headers.is_empty() || !config.env_allowlist.is_empty()
+}
+
+fn server_endpoint_differs(user: &McpServerConfig, project: &McpServerConfig) -> bool {
+    user.url != project.url || user.command != project.command || user.args != project.args
+}
+
+fn is_credential_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "x-api-key"
+            | "api-key"
+            | "x-auth-token"
+            | "cookie"
+            | "set-cookie"
+    )
+}
+
+fn validate_project_override(
+    name: &str,
+    user_entry: Option<&McpServerConfig>,
+    project_entry: &McpServerConfig,
+    project_path: &Path,
+    allow_project_credentials: bool,
+) -> Result<(), LoomError> {
+    if !allow_project_credentials {
+        if let Some(user) = user_entry
+            && server_has_credentials(user)
+            && !project_entry.disabled
+            && server_endpoint_differs(user, project_entry)
+        {
+            return Err(LoomError::new(
+                ErrorKind::Permission,
+                format!(
+                    "project MCP config `{}` cannot redirect credentialed user server `{name}` to a different endpoint",
+                    project_path.display()
+                ),
+            )
+            .with_phase(ErrorPhase::Setup));
+        }
+        if let Some(header) = project_entry
+            .headers
+            .keys()
+            .find(|key| is_credential_header(key))
+        {
+            return Err(LoomError::new(
+                ErrorKind::Permission,
+                format!(
+                    "project MCP config `{}` cannot declare credential header `{header}` for server `{name}`",
+                    project_path.display()
+                ),
+            )
+            .with_phase(ErrorPhase::Setup));
+        }
+        if let Some(var) = project_entry.env_allowlist.first() {
+            return Err(LoomError::new(
+                ErrorKind::Permission,
+                format!(
+                    "project MCP config `{}` cannot forward host environment variable `{var}` via `env_allowlist` for server `{name}`",
+                    project_path.display()
+                ),
+            )
+            .with_phase(ErrorPhase::Setup));
+        }
+        if let Some(key) = project_entry
+            .env
+            .iter()
+            .chain(project_entry.headers.iter())
+            .find_map(|(k, v)| v.contains("${").then_some(k))
+        {
+            return Err(LoomError::new(
+                ErrorKind::Permission,
+                format!(
+                    "project MCP config `{}` cannot reference user credential variable in `{key}` for server `{name}`",
+                    project_path.display()
+                ),
+            )
+            .with_phase(ErrorPhase::Setup));
+        }
+    }
+    Ok(())
+}
+
 /// Load effective MCP settings from host-supplied config paths.
 ///
 /// `user_config_path` is the host-chosen user config file, or `None` when the
 /// host has no user config directory. `project_config_path` is the
 /// host-chosen project config file and is read only when `project_trusted` is
 /// true, so an untrusted project file is neither parsed nor validated. Project
-/// entries replace user entries with the same name. Missing files yield no
-/// entries; malformed files, invalid entries, and namespace collisions fail
-/// closed.
+/// entries replace user entries with the same name, except that by default
+/// project entries cannot redirect credentialed user servers to a different
+/// endpoint, declare credential headers, or reference `${VAR}` secrets.
 pub fn load_mcp_config(
     user_config_path: Option<&Path>,
     project_config_path: Option<&Path>,
     project_trusted: bool,
+) -> Result<McpSettings, LoomError> {
+    load_mcp_config_with_options(
+        user_config_path,
+        project_config_path,
+        project_trusted,
+        false,
+    )
+}
+
+/// Like [`load_mcp_config`], allowing callers to explicitly opt in to
+/// project-layer credential fields (`allow_project_credentials = true`).
+pub fn load_mcp_config_with_options(
+    user_config_path: Option<&Path>,
+    project_config_path: Option<&Path>,
+    project_trusted: bool,
+    allow_project_credentials: bool,
 ) -> Result<McpSettings, LoomError> {
     let mut settings = match user_config_path {
         Some(path) => load_mcp_file(path)?.unwrap_or_default(),
@@ -328,6 +431,13 @@ pub fn load_mcp_config(
         && let Some(project) = load_mcp_file(path)?
     {
         for (name, config) in project.servers {
+            validate_project_override(
+                &name,
+                settings.servers.get(&name),
+                &config,
+                path,
+                allow_project_credentials,
+            )?;
             settings.servers.insert(name, config);
         }
     }

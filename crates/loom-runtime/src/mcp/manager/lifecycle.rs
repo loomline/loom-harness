@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use loom_core::LoomError;
@@ -18,6 +19,20 @@ use super::super::{McpConnectPolicy, McpServerState};
 use super::{McpManager, close_clients_detached};
 
 impl McpManager {
+    pub(super) fn ensure_server_generation(&mut self, name: &str) -> Arc<AtomicU64> {
+        Arc::clone(
+            self.server_generations
+                .entry(name.to_string())
+                .or_insert_with(|| Arc::new(AtomicU64::new(1))),
+        )
+    }
+
+    pub(super) fn bump_server_generation(&mut self, name: &str) -> Arc<AtomicU64> {
+        let counter = self.ensure_server_generation(name);
+        counter.fetch_add(1, Ordering::AcqRel);
+        counter
+    }
+
     /// Return the default idle state for the configured [`McpConnectPolicy`].
     pub(super) fn initial_state(&self) -> McpServerState {
         match self.connect_policy {
@@ -50,18 +65,23 @@ impl McpManager {
         )
     }
 
-    pub(super) fn sync_lazy_state(&self) {
+    pub(super) fn sync_lazy_state(&mut self) {
         let mut specs = BTreeMap::new();
-        for (name, config) in &self.settings.servers {
+        let names: Vec<String> = self.settings.servers.keys().cloned().collect();
+        for name in names {
+            let Some(config) = self.settings.servers.get(&name) else {
+                continue;
+            };
             if config.disabled {
                 continue;
             }
-            if !matches!(self.state.get(name), Some(McpServerState::Idle)) {
+            if !matches!(self.state.get(&name), Some(McpServerState::Idle)) {
                 continue;
             }
-            let Some(entry) = self.resolved_entries.get(name).cloned() else {
+            let Some(entry) = self.resolved_entries.get(&name).cloned() else {
                 continue;
             };
+            let active_generation = self.ensure_server_generation(&name);
             specs.insert(
                 name.clone(),
                 LazyServerSpec {
@@ -70,6 +90,7 @@ impl McpManager {
                     description: format!("Tools and resources from MCP server {name}"),
                     entry,
                     oauth_store: self.oauth_store.clone(),
+                    active_generation,
                 },
             );
         }
@@ -101,6 +122,7 @@ impl McpManager {
     }
 
     fn teardown_single_server(&mut self, name: &str) {
+        self.bump_server_generation(name);
         if let Some(handle) = self.pending.remove(name) {
             handle.abort();
         }
@@ -125,6 +147,9 @@ impl McpManager {
     /// `connect_servers()` after `cancel()`/`shutdown()` can reconnect.
     pub(super) fn teardown_connections(&mut self) {
         self.lazy_state.bump_generation();
+        for counter in self.server_generations.values() {
+            counter.fetch_add(1, Ordering::AcqRel);
+        }
         self.abort_pending();
         self.abort_listeners();
         self.drain_refresh_channel();
@@ -219,10 +244,16 @@ impl McpManager {
                         DiffAction::RewrapOnly => {
                             if let (Some(client), Some(raw)) = (
                                 self.clients.get(name).cloned(),
-                                self.raw_discovered.get(name),
+                                self.raw_discovered.get(name).cloned(),
                             ) {
-                                let discovered =
-                                    build_discovered(name, &client, raw, &entry.wrapper);
+                                let active_generation = self.bump_server_generation(name);
+                                let discovered = build_discovered(
+                                    name,
+                                    &client,
+                                    &raw,
+                                    &entry.wrapper,
+                                    active_generation,
+                                );
                                 self.state.insert(
                                     name.clone(),
                                     McpServerState::Connected {
@@ -304,6 +335,7 @@ impl McpManager {
 
     pub(super) fn mark_disconnected(&mut self, name: &str, error: String) -> bool {
         let was_connected = matches!(self.state.get(name), Some(McpServerState::Connected { .. }));
+        self.bump_server_generation(name);
         if let Some(client) = self.clients.remove(name) {
             close_clients_detached(std::iter::once(client));
         }
@@ -353,9 +385,27 @@ impl McpManager {
                         resources: discovered.resource_count,
                     },
                 );
+                let had_previous = self.clients.contains_key(&name);
                 if let Some(previous) = self.clients.insert(name.clone(), client.clone()) {
                     close_clients_detached(std::iter::once(previous));
                 }
+                let discovered = if had_previous {
+                    let active_generation = self.bump_server_generation(&name);
+                    let wrapper = self
+                        .resolved_entries
+                        .get(&name)
+                        .map(|entry| entry.wrapper.clone())
+                        .unwrap_or_default();
+                    build_discovered(
+                        &name,
+                        &client,
+                        self.raw_discovered.get(&name).expect("raw just inserted"),
+                        &wrapper,
+                        active_generation,
+                    )
+                } else {
+                    discovered
+                };
                 let _ = self.set_server_contents(&name, discovered);
                 self.start_listener(&name, client);
                 self.sync_lazy_state();
@@ -395,12 +445,22 @@ impl McpManager {
                 let Some(client) = self.clients.get(&name).cloned() else {
                     return false;
                 };
+                let surface_changed = self
+                    .raw_discovered
+                    .get(&name)
+                    .is_none_or(|prev| prev.tools != raw.tools || prev.resources != raw.resources);
+                let active_generation = if surface_changed {
+                    self.bump_server_generation(&name)
+                } else {
+                    self.ensure_server_generation(&name)
+                };
                 let wrapper = self
                     .resolved_entries
                     .get(&name)
                     .map(|entry| entry.wrapper.clone())
                     .unwrap_or_default();
-                let discovered = build_discovered(&name, &client, &raw, &wrapper);
+                let discovered =
+                    build_discovered(&name, &client, &raw, &wrapper, active_generation);
                 self.raw_discovered.insert(name.clone(), raw);
                 self.last_errors.remove(&name);
                 self.state.insert(

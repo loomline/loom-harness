@@ -6,9 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use loom_core::ContentBlock;
-use loom_core::LoomError;
 use loom_core::error::{ErrorKind, ErrorPhase};
+use loom_core::{CancellationToken, ContentBlock, LoomError};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -61,13 +60,21 @@ struct ResourcesListResult {
     next_cursor: Option<String>,
 }
 
-async fn request_with_timeout(
+async fn request_with_timeout_and_cancel(
     transport: &dyn Transport,
     method: &str,
     params: Value,
     sink: Option<ProgressSink>,
     timeout: Duration,
+    cancel: Option<&CancellationToken>,
 ) -> Result<Value, LoomError> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(LoomError::new(
+            ErrorKind::Cancelled,
+            format!("mcp request `{method}` cancelled"),
+        )
+        .with_phase(ErrorPhase::Transport));
+    }
     let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     let wrapped_sink = sink.map(|sink| {
         let progress_tx = progress_tx.clone();
@@ -82,6 +89,21 @@ async fn request_with_timeout(
     tokio::pin!(sleep);
     loop {
         tokio::select! {
+            biased;
+            _ = async {
+                match cancel {
+                    Some(token) => token.cancelled().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                // Dropping `future` cancels only this request in the transport
+                // and triggers `notifications/cancelled` for its request id.
+                return Err(LoomError::new(
+                    ErrorKind::Cancelled,
+                    format!("mcp request `{method}` cancelled"),
+                )
+                .with_phase(ErrorPhase::Transport));
+            }
             result = &mut future => return result,
             _ = progress_rx.recv() => {
                 // Progress means the server is still working: give the request
@@ -103,6 +125,16 @@ async fn request_with_timeout(
             }
         }
     }
+}
+
+async fn request_with_timeout(
+    transport: &dyn Transport,
+    method: &str,
+    params: Value,
+    sink: Option<ProgressSink>,
+    timeout: Duration,
+) -> Result<Value, LoomError> {
+    request_with_timeout_and_cancel(transport, method, params, sink, timeout, None).await
 }
 
 impl McpClient {
@@ -221,12 +253,23 @@ impl McpClient {
         params: Value,
         sink: Option<ProgressSink>,
     ) -> Result<Value, LoomError> {
-        request_with_timeout(
+        self.request_with_cancel(method, params, sink, None).await
+    }
+
+    async fn request_with_cancel(
+        &self,
+        method: &str,
+        params: Value,
+        sink: Option<ProgressSink>,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Value, LoomError> {
+        request_with_timeout_and_cancel(
             self.transport.as_ref(),
             method,
             params,
             sink,
             self.request_timeout,
+            cancel,
         )
         .await
     }
@@ -305,6 +348,17 @@ impl McpClient {
         parse_resource_read_result(result)
     }
 
+    pub async fn read_resource_with_cancel(
+        &self,
+        uri: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<ContentBlock>, LoomError> {
+        let result = self
+            .request_with_cancel("resources/read", json!({ "uri": uri }), None, Some(cancel))
+            .await?;
+        parse_resource_read_result(result)
+    }
+
     pub async fn call_tool(
         &self,
         name: &str,
@@ -322,6 +376,19 @@ impl McpClient {
         arguments: Value,
         sink: Option<ProgressSink>,
     ) -> Result<McpCallResult, LoomError> {
+        self.call_tool_with_progress_and_cancel(name, arguments, sink, None)
+            .await
+    }
+
+    /// Call a tool with optional progress forwarding and cooperative
+    /// cancellation (`notifications/cancelled` is sent when `cancel` fires).
+    pub async fn call_tool_with_progress_and_cancel(
+        &self,
+        name: &str,
+        arguments: Value,
+        sink: Option<ProgressSink>,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<McpCallResult, LoomError> {
         let mut params = json!({
             "name": name,
             "arguments": arguments,
@@ -330,7 +397,9 @@ impl McpClient {
             let token = self.next_progress_token.fetch_add(1, Ordering::SeqCst);
             params["_meta"] = json!({ "progressToken": format!("loom-progress-{token}") });
         }
-        let result = self.request("tools/call", params, sink).await?;
+        let result = self
+            .request_with_cancel("tools/call", params, sink, cancel)
+            .await?;
         parse_call_result(result)
     }
 }

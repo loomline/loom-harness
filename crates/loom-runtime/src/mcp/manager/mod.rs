@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use loom_core::{LoomError, Tool, ToolGroup, ToolOrigin};
@@ -56,6 +57,7 @@ pub struct McpManager {
     state: BTreeMap<String, McpServerState>,
     pending: BTreeMap<String, JoinHandle<Result<ServerSetup, LoomError>>>,
     clients: BTreeMap<String, Arc<McpClient>>,
+    server_generations: BTreeMap<String, Arc<AtomicU64>>,
     server_tools: BTreeMap<String, Vec<Arc<dyn Tool>>>,
     resolved_server_tools: BTreeMap<String, Vec<Arc<dyn Tool>>>,
     server_groups: BTreeMap<String, ToolGroup>,
@@ -147,6 +149,7 @@ impl McpManager {
             state: BTreeMap::new(),
             pending: BTreeMap::new(),
             clients: BTreeMap::new(),
+            server_generations: BTreeMap::new(),
             server_tools: BTreeMap::new(),
             resolved_server_tools: BTreeMap::new(),
             server_groups: BTreeMap::new(),
@@ -246,6 +249,11 @@ impl McpManager {
 
     pub fn client(&self, server: &str) -> Option<Arc<McpClient>> {
         self.clients.get(server).cloned()
+    }
+
+    /// Shared monotonic generation counter bound into adapters for `server`.
+    pub fn server_generation(&self, server: &str) -> Option<Arc<AtomicU64>> {
+        self.server_generations.get(server).cloned()
     }
 
     pub fn statuses(&self) -> Vec<McpServerStatus> {

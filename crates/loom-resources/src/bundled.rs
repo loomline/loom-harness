@@ -10,7 +10,8 @@ use crate::filter::ResourceKind;
 use crate::frontmatter::parse_markdown;
 use crate::resources::{
     PromptTemplate, ResourceError, ResourceSet, ResourceSource, Skill, Theme,
-    is_ignored_skill_subdir, parse_theme_content, required_field, validate_skill_name,
+    is_ignored_skill_subdir, parse_allowed_tools, parse_theme_content, required_field,
+    validate_skill_description, validate_skill_name,
 };
 
 /// Loads a package's manifest-declared skills and prompt templates relative to
@@ -314,7 +315,9 @@ fn load_bundled_skill_file(
         ));
         return false;
     }
-    let description = match required_field(&fields, "description") {
+    let description = match required_field(&fields, "description")
+        .and_then(|value| validate_skill_description(&value).map(|()| value))
+    {
         Ok(value) => value,
         Err(message) => {
             errors.push(ResourceError::new(&skill_path, message.clone()));
@@ -340,6 +343,19 @@ fn load_bundled_skill_file(
             return false;
         }
     };
+    let allowed_tools = match parse_allowed_tools(&fields) {
+        Ok(value) => value,
+        Err(message) => {
+            errors.push(ResourceError::new(&skill_path, message.clone()));
+            diagnostics.push(ResourceDiagnostic::parse_error(
+                ResourceKind::Skill,
+                Some(name),
+                &skill_path,
+                message,
+            ));
+            return false;
+        }
+    };
     let winner_path = skill_path.clone();
     if let Some(previous) = skills.insert(
         name.clone(),
@@ -350,6 +366,7 @@ fn load_bundled_skill_file(
             source,
             path: skill_path,
             disable_model_invocation,
+            allowed_tools,
         },
     ) {
         diagnostics.push(ResourceDiagnostic::collision(

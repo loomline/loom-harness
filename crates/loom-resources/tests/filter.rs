@@ -19,6 +19,7 @@ fn skill(name: &str, source: ResourceSource) -> Skill {
         source,
         path: PathBuf::from(format!("/virtual/{name}/SKILL.md")),
         disable_model_invocation: false,
+        allowed_tools: None,
     }
 }
 

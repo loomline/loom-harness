@@ -35,6 +35,7 @@ impl McpManager {
         for (name, entry) in entries {
             let task_name = name.clone();
             let oauth_store = self.oauth_store.clone();
+            let active_generation = self.ensure_server_generation(&name);
             let join = handle.spawn(async move {
                 guarded_connect(
                     task_name,
@@ -42,6 +43,7 @@ impl McpManager {
                     entry.connect_timeout,
                     oauth_store,
                     entry.wrapper,
+                    active_generation,
                 )
                 .await
             });
@@ -220,6 +222,7 @@ impl McpManager {
             .map(|(name, entry)| {
                 let oauth_store = oauth_store.clone();
                 let task_name = name.clone();
+                let active_generation = self.ensure_server_generation(&name);
                 async move {
                     let result = guarded_connect(
                         task_name,
@@ -227,6 +230,7 @@ impl McpManager {
                         entry.connect_timeout,
                         oauth_store,
                         entry.wrapper,
+                        active_generation,
                     )
                     .await;
                     (name, result)
@@ -352,6 +356,7 @@ impl McpManager {
                 .map(|(name, entry)| {
                     let oauth_store = oauth_store.clone();
                     let task_name = name.clone();
+                    let active_generation = self.ensure_server_generation(&name);
                     async move {
                         let result = guarded_connect(
                             task_name,
@@ -359,6 +364,7 @@ impl McpManager {
                             entry.connect_timeout,
                             oauth_store,
                             entry.wrapper,
+                            active_generation,
                         )
                         .await;
                         (name, result)

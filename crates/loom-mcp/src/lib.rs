@@ -24,8 +24,8 @@ pub mod types;
 
 pub use client::McpClient;
 pub use config::{
-    McpServerConfig, McpSettings, McpToolFilter, load_mcp_config, load_mcp_file,
-    validate_server_config, validate_server_names,
+    McpServerConfig, McpSettings, McpToolFilter, load_mcp_config, load_mcp_config_with_options,
+    load_mcp_file, validate_server_config, validate_server_names,
 };
 pub use env_ref::{ResolvedServerCredentials, resolve_env_refs, resolve_server_credentials};
 pub use http::{

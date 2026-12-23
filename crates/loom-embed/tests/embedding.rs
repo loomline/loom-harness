@@ -141,6 +141,7 @@ impl ResourceLoader for StaticLoader {
                 source: ResourceSource::User,
                 path: config_dir.join("skills/injected-skill/SKILL.md"),
                 disable_model_invocation: false,
+                allowed_tools: None,
             }],
             templates: vec![PromptTemplate {
                 name: "injected-prompt".to_string(),

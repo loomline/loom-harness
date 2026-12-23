@@ -21,6 +21,7 @@ pub(crate) struct LazyServerSpec {
     pub(crate) description: String,
     pub(crate) entry: ResolvedServerEntry,
     pub(crate) oauth_store: Option<Arc<dyn OAuthTokenStore>>,
+    pub(crate) active_generation: Arc<AtomicU64>,
 }
 
 pub(super) struct LazyConnectResult {
@@ -236,8 +237,17 @@ impl LazyGroupLoader for McpLazyLoader {
             let timeout: Duration = spec.entry.connect_timeout;
             let oauth = spec.oauth_store;
             let wrapper: WrapperConfig = spec.entry.wrapper;
+            let active_generation = spec.active_generation;
             async move {
-                let result = guarded_connect(name.clone(), config, timeout, oauth, wrapper).await;
+                let result = guarded_connect(
+                    name.clone(),
+                    config,
+                    timeout,
+                    oauth,
+                    wrapper,
+                    active_generation,
+                )
+                .await;
                 (name, group_name, result)
             }
         });

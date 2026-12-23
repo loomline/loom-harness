@@ -65,6 +65,7 @@ fn skill(name: &str, body: &str, source: ResourceSource) -> Skill {
         source,
         path: PathBuf::from(format!("/virtual/{name}/SKILL.md")),
         disable_model_invocation: false,
+        allowed_tools: None,
     }
 }
 
@@ -76,6 +77,7 @@ fn skills(names: &[&str]) -> Vec<SkillContribution> {
             description: format!("{name} desc"),
             body: format!("{name} body"),
             disable_model_invocation: false,
+            allowed_tools: None,
         })
         .collect()
 }
@@ -111,12 +113,14 @@ fn hooks_run_in_order_and_later_contributions_override() {
                 description: "h1".to_string(),
                 body: "one".to_string(),
                 disable_model_invocation: false,
+                allowed_tools: None,
             },
             SkillContribution {
                 name: "hook-one".to_string(),
                 description: "one".to_string(),
                 body: "one".to_string(),
                 disable_model_invocation: false,
+                allowed_tools: None,
             },
         ],
         templates: vec![PromptContribution {
@@ -137,12 +141,14 @@ fn hooks_run_in_order_and_later_contributions_override() {
                 description: "h2".to_string(),
                 body: "two".to_string(),
                 disable_model_invocation: false,
+                allowed_tools: None,
             },
             SkillContribution {
                 name: "hook-two".to_string(),
                 description: "two".to_string(),
                 body: "two".to_string(),
                 disable_model_invocation: false,
+                allowed_tools: None,
             },
         ],
         templates: vec![PromptContribution {
@@ -215,18 +221,21 @@ fn hook_errors_and_invalid_contributions_fail_closed_and_continue() {
                 description: "ok".to_string(),
                 body: "ok".to_string(),
                 disable_model_invocation: false,
+                allowed_tools: None,
             },
             SkillContribution {
                 name: "bad skill".to_string(),
                 description: "ok".to_string(),
                 body: "ok".to_string(),
                 disable_model_invocation: false,
+                allowed_tools: None,
             },
             SkillContribution {
                 name: "empty-desc".to_string(),
                 description: "   ".to_string(),
                 body: "ok".to_string(),
                 disable_model_invocation: false,
+                allowed_tools: None,
             },
         ],
         templates: vec![

@@ -34,6 +34,37 @@ impl ParsedFrontmatter {
             Some(_) => Err(format!("frontmatter field `{key}` must be a boolean")),
         }
     }
+
+    /// Return a list of non-empty strings from either a YAML sequence of
+    /// strings or a whitespace-delimited string. Absent or YAML `null` returns
+    /// `Ok(None)`.
+    pub(crate) fn get_string_list(&self, key: &str) -> Result<Option<Vec<String>>, String> {
+        match self.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(value)) => {
+                let items: Vec<String> = value.split_whitespace().map(str::to_string).collect();
+                Ok(if items.is_empty() { None } else { Some(items) })
+            }
+            Some(Value::Sequence(values)) => {
+                let mut items = Vec::with_capacity(values.len());
+                for item in values {
+                    let Value::String(text) = item else {
+                        return Err(format!(
+                            "frontmatter field `{key}` must be a string or list of strings"
+                        ));
+                    };
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        items.push(trimmed.to_string());
+                    }
+                }
+                Ok(if items.is_empty() { None } else { Some(items) })
+            }
+            Some(_) => Err(format!(
+                "frontmatter field `{key}` must be a string or list of strings"
+            )),
+        }
+    }
 }
 
 /// Result of parsing a resource markdown file.

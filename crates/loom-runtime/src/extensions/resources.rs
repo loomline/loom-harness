@@ -253,6 +253,7 @@ fn apply_resource_contribution(merged: &mut ResourceSet, resource: ResourceContr
                 source,
                 path,
                 disable_model_invocation,
+                allowed_tools: None,
             };
             if let Some(previous) =
                 replace_or_push(&mut merged.skills, entry, |skill| skill.name.as_str())

@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
@@ -104,7 +105,6 @@ struct ToolEntry {
 /// Dynamically registered tools and groups shared across derived views
 /// (`with_tool`, `apply_loadout`, `Clone`) so lazy loaders can register groups
 /// mid-turn and have them visible immediately on the next model turn.
-#[derive(Default)]
 struct DynamicCatalog {
     entries: Vec<ToolEntry>,
     /// Maps dynamic tool name to the group that originally registered it, so
@@ -112,6 +112,86 @@ struct DynamicCatalog {
     /// clobbering tools registered by another dynamic group.
     entry_groups: HashMap<String, String>,
     groups: Vec<ToolGroup>,
+    /// Monotonic generation bumped only when an active tool is removed,
+    /// replaced with a changed schema/description/origin, or reordered (C9).
+    catalog_generation: AtomicU64,
+}
+
+impl Default for DynamicCatalog {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            entry_groups: HashMap::new(),
+            groups: Vec::new(),
+            catalog_generation: AtomicU64::new(1),
+        }
+    }
+}
+
+type ActiveToolFingerprint = (String, String, serde_json::Value, ToolOrigin);
+
+fn active_group_fingerprints(
+    entries: &[ToolEntry],
+    groups: &[ToolGroup],
+    entry_groups: &HashMap<String, String>,
+    group_name: &str,
+    shared: &SharedActivation,
+    overlay: Option<&LoadoutOverlay>,
+) -> Vec<ActiveToolFingerprint> {
+    let mut by_name: HashMap<&str, &ToolEntry> = HashMap::new();
+    for entry in entries {
+        if entry_groups
+            .get(entry.tool.name())
+            .is_some_and(|owner| owner == group_name)
+            && Toolkit::entry_active(groups, entry, shared, overlay)
+        {
+            by_name.insert(entry.tool.name(), entry);
+        }
+    }
+    let mut result = Vec::with_capacity(by_name.len());
+    let mut seen: HashSet<&str> = HashSet::with_capacity(by_name.len());
+    for name in &shared.activation_order {
+        if let Some(entry) = by_name.get(name.as_str()) {
+            seen.insert(entry.tool.name());
+            result.push((
+                entry.tool.name().to_string(),
+                entry.tool.description().to_string(),
+                entry.tool.parameters(),
+                entry.origin.clone(),
+            ));
+        }
+    }
+    for entry in entries {
+        let name = entry.tool.name();
+        if by_name.contains_key(name) && seen.insert(name) {
+            result.push((
+                name.to_string(),
+                entry.tool.description().to_string(),
+                entry.tool.parameters(),
+                entry.origin.clone(),
+            ));
+        }
+    }
+    result
+}
+
+fn active_group_member_order(
+    groups: &[ToolGroup],
+    group_name: &str,
+    active_names: &HashSet<&str>,
+) -> Vec<String> {
+    groups
+        .iter()
+        .find(|group| group.name == group_name)
+        .map(|group| {
+            group
+                .tools
+                .iter()
+                .filter(|name| active_names.contains(name.as_str()))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Tool registry with exposure tiers, groups, namespaces, dynamic group
@@ -129,6 +209,10 @@ pub struct Toolkit {
     dynamic: Arc<RwLock<DynamicCatalog>>,
     shared: Arc<Mutex<SharedActivation>>,
     overlay: Option<Arc<LoadoutOverlay>>,
+    /// View-local generation bump count for pure derivations such as
+    /// `with_replaced_tool` that replace an active tool without mutating
+    /// sibling views.
+    local_generation_bumps: u64,
 }
 
 impl Toolkit {
@@ -171,7 +255,34 @@ impl Toolkit {
             dynamic: Arc::new(RwLock::new(DynamicCatalog::default())),
             shared: Arc::new(Mutex::new(shared)),
             overlay: None,
+            local_generation_bumps: 0,
         }
+    }
+
+    /// Monotonic catalog generation for this toolkit view.
+    ///
+    /// First-time sticky tail-append activations of deferred tools or
+    /// brand-new dynamic groups and background refreshes of inactive groups do
+    /// not bump this counter. Removing, replacing with a changed spec or
+    /// origin, or reordering an active tool does bump it.
+    pub fn catalog_generation(&self) -> u64 {
+        let dynamic = self.dynamic.read().unwrap_or_else(|e| e.into_inner());
+        dynamic
+            .catalog_generation
+            .load(Ordering::Acquire)
+            .saturating_add(self.local_generation_bumps)
+    }
+
+    /// Explicitly advance the shared catalog generation (for example on
+    /// security revocation or host-initiated catalog reset).
+    pub fn bump_catalog_generation(&mut self) -> u64 {
+        self.bump_generation_internal()
+            .saturating_add(self.local_generation_bumps)
+    }
+
+    fn bump_generation_internal(&self) -> u64 {
+        let dynamic = self.dynamic.read().unwrap_or_else(|e| e.into_inner());
+        dynamic.catalog_generation.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     /// Derive a toolkit with new base entries while sharing dynamic catalog,
@@ -183,6 +294,7 @@ impl Toolkit {
             dynamic: self.dynamic.clone(),
             shared: self.shared.clone(),
             overlay: self.overlay.clone(),
+            local_generation_bumps: self.local_generation_bumps,
         }
     }
 
@@ -243,6 +355,31 @@ impl Toolkit {
         let activate_default = group.default_active;
         let mut registered = Vec::new();
         let stale_names: Vec<String>;
+        let (old_entries, old_groups, old_entry_groups) = {
+            let (entries, groups) = self.snapshot_catalog();
+            let entry_groups = self
+                .dynamic
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry_groups
+                .clone();
+            (entries, groups, entry_groups)
+        };
+        let (old_active, old_order) = {
+            let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let active = active_group_fingerprints(
+                &old_entries,
+                &old_groups,
+                &old_entry_groups,
+                &group_name,
+                &shared,
+                self.overlay.as_deref(),
+            );
+            let active_names: HashSet<&str> =
+                active.iter().map(|(name, _, _, _)| name.as_str()).collect();
+            let order = active_group_member_order(&old_groups, &group_name, &active_names);
+            (active, order)
+        };
         {
             let mut dynamic = self.dynamic.write().unwrap_or_else(|e| e.into_inner());
             let incoming_names: HashSet<String> = tools
@@ -297,21 +434,54 @@ impl Toolkit {
             }
         }
         let (entries, groups) = self.snapshot_catalog();
+        let new_entry_groups = self
+            .dynamic
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry_groups
+            .clone();
         let present_names: HashSet<&str> = entries.iter().map(|e| e.tool.name()).collect();
-        let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        if !stale_names.is_empty() {
-            let stale_set: HashSet<&str> = stale_names.iter().map(String::as_str).collect();
-            shared.activation_order.retain(|name| {
-                !stale_set.contains(name.as_str()) || present_names.contains(name.as_str())
-            });
-        }
-        if activate_default {
-            shared.active_groups.insert(group_name);
-        }
-        for entry in &entries {
-            if Self::entry_active(&groups, entry, &shared, self.overlay.as_deref()) {
-                shared.record_activated(entry.tool.name());
+        let active_mutated = {
+            let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if !stale_names.is_empty() {
+                let stale_set: HashSet<&str> = stale_names.iter().map(String::as_str).collect();
+                shared.activation_order.retain(|name| {
+                    !stale_set.contains(name.as_str()) || present_names.contains(name.as_str())
+                });
             }
+            if activate_default {
+                shared.active_groups.insert(group_name.clone());
+            }
+            for entry in &entries {
+                if Self::entry_active(&groups, entry, &shared, self.overlay.as_deref()) {
+                    shared.record_activated(entry.tool.name());
+                }
+            }
+            if old_active.is_empty() {
+                false
+            } else {
+                let new_active = active_group_fingerprints(
+                    &entries,
+                    &groups,
+                    &new_entry_groups,
+                    &group_name,
+                    &shared,
+                    self.overlay.as_deref(),
+                );
+                let old_len = old_active.len();
+                let prefix_changed =
+                    new_active.len() < old_len || new_active[..old_len] != old_active[..];
+                let old_names: HashSet<&str> = old_active
+                    .iter()
+                    .map(|(name, _, _, _)| name.as_str())
+                    .collect();
+                let new_order = active_group_member_order(&groups, &group_name, &old_names);
+                let reordered = new_order != old_order;
+                prefix_changed || reordered
+            }
+        };
+        if active_mutated {
+            self.bump_generation_internal();
         }
         registered
     }
@@ -349,27 +519,41 @@ impl Toolkit {
         let name = tool.name().to_string();
         let replacement = ToolEntry { tool, origin };
         let mut entries = Vec::with_capacity(self.entries.len() + 1);
-        let mut replaced = false;
+        let mut replaced_entry: Option<&ToolEntry> = None;
         for existing in &self.entries {
             if existing.tool.name() == name {
-                if !replaced {
+                if replaced_entry.is_none() {
+                    replaced_entry = Some(existing);
                     entries.push(replacement.clone());
-                    replaced = true;
                 }
             } else {
                 entries.push(existing.clone());
             }
         }
-        if !replaced {
+        if replaced_entry.is_none() {
             entries.push(replacement.clone());
         }
-        let derived = self.derived(entries);
+        let mut derived = self.derived(entries);
         let (_, groups) = derived.snapshot_catalog();
-        let mut shared = derived.shared.lock().unwrap_or_else(|e| e.into_inner());
-        if Self::entry_active(&groups, &replacement, &shared, derived.overlay.as_deref()) {
-            shared.record_activated(replacement.tool.name());
+        let active_changed = {
+            let mut shared = derived.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let was_active = replaced_entry.is_some_and(|prev| {
+                Self::entry_active(&groups, prev, &shared, derived.overlay.as_deref())
+            });
+            let changed = was_active
+                && replaced_entry.is_some_and(|prev| {
+                    prev.origin != replacement.origin
+                        || prev.tool.description() != replacement.tool.description()
+                        || prev.tool.parameters() != replacement.tool.parameters()
+                });
+            if Self::entry_active(&groups, &replacement, &shared, derived.overlay.as_deref()) {
+                shared.record_activated(replacement.tool.name());
+            }
+            changed
+        };
+        if active_changed {
+            derived.local_generation_bumps = derived.local_generation_bumps.saturating_add(1);
         }
-        drop(shared);
         derived
     }
 
@@ -639,17 +823,26 @@ impl Toolkit {
         if !groups.iter().any(|group| group.name == name) {
             return Err(LoomError::config(format!("unknown tool group: {name}")));
         }
-        let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        let removed = shared.active_groups.remove(name);
-        if removed {
-            let inactive: HashSet<&str> = entries
-                .iter()
-                .filter(|entry| !Self::entry_active(&groups, entry, &shared, None))
-                .map(|entry| entry.tool.name())
-                .collect();
-            shared
-                .activation_order
-                .retain(|tool_name| !inactive.contains(tool_name.as_str()));
+        let (removed, removed_active) = {
+            let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let removed = shared.active_groups.remove(name);
+            let mut removed_active = false;
+            if removed {
+                let inactive: HashSet<&str> = entries
+                    .iter()
+                    .filter(|entry| !Self::entry_active(&groups, entry, &shared, None))
+                    .map(|entry| entry.tool.name())
+                    .collect();
+                let before = shared.activation_order.len();
+                shared
+                    .activation_order
+                    .retain(|tool_name| !inactive.contains(tool_name.as_str()));
+                removed_active = shared.activation_order.len() < before;
+            }
+            (removed, removed_active)
+        };
+        if removed_active {
+            self.bump_generation_internal();
         }
         Ok(removed)
     }
@@ -745,6 +938,7 @@ impl Toolkit {
                 denied,
                 enabled,
             })),
+            local_generation_bumps: self.local_generation_bumps,
         }
     }
 

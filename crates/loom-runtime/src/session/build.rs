@@ -651,6 +651,11 @@ impl RuntimeSession {
         self.request_projector
             .set_max_context_images(self.config.media.resolved_max_context_images());
         self.request_projector.sync_toolkit_compactability(&toolkit);
+        let gen_toolkit = toolkit.clone();
+        self.request_projector
+            .set_catalog_generation_reader(Some(Arc::new(move || {
+                gen_toolkit.catalog_generation()
+            })));
         let compaction_cfg = self.config.compaction_config(&self.resolved.info);
         let soft_limit = loom_compaction::ContextBudget::new(compaction_cfg.context_window)
             .with_reserve_ratio(compaction_cfg.reserve_ratio)

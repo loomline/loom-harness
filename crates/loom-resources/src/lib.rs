@@ -6,6 +6,7 @@ mod frontmatter;
 mod options;
 mod resources;
 mod tool;
+mod validate;
 
 pub use bundled::{load_package_resources, load_package_resources_with_themes};
 pub use diagnostics::{
@@ -24,4 +25,5 @@ pub use resources::{
     ResourceLoadOptions, ResourceLoader, ResourceSet, ResourceSource, Skill, SkillDirSpec,
     SkillsMetadataRender, Theme, load_resources, load_resources_with_options,
 };
-pub use tool::SkillTool;
+pub use tool::{DEFAULT_SKILL_BODY_MAX_BYTES, SkillTool};
+pub use validate::{MAX_SKILL_DESCRIPTION_LEN, MAX_SKILL_NAME_LEN};

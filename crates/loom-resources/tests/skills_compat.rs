@@ -227,6 +227,7 @@ fn metadata_budget_truncates_on_whole_entry_boundaries_and_handles_utf8() {
             source: ResourceSource::User,
             path: PathBuf::from(format!("/skills/skill-{i}/SKILL.md")),
             disable_model_invocation: i == 0,
+            allowed_tools: None,
         });
     }
     let full = set.render_skills_metadata(None);
@@ -317,6 +318,7 @@ impl ResourceDiscoveryHook for OverrideHook {
                 description: self.0.clone(),
                 body: self.0.clone(),
                 disable_model_invocation: true,
+                allowed_tools: None,
             }],
             ..DiscoveredResources::default()
         })

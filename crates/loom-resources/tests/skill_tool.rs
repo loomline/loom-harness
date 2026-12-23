@@ -19,6 +19,7 @@ fn sample_set() -> Arc<ResourceSet> {
                 source: ResourceSource::User,
                 path: PathBuf::from("/nonexistent/alpha/SKILL.md"),
                 disable_model_invocation: false,
+                allowed_tools: None,
             },
             Skill {
                 name: "beta".to_string(),
@@ -27,6 +28,7 @@ fn sample_set() -> Arc<ResourceSet> {
                 source: ResourceSource::Project,
                 path: PathBuf::from("/nonexistent/beta/SKILL.md"),
                 disable_model_invocation: false,
+                allowed_tools: None,
             },
         ],
         templates: Vec::new(),
@@ -186,6 +188,7 @@ fn execute_rejects_disable_model_invocation_skill() {
             source: ResourceSource::User,
             path: PathBuf::from("/nonexistent/manual/SKILL.md"),
             disable_model_invocation: true,
+            allowed_tools: None,
         }],
         ..ResourceSet::default()
     });

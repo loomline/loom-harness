@@ -30,8 +30,8 @@ use std::path::Path;
 
 pub use config::{
     FileOAuthTokenStore, McpConfig, McpServerConfig, McpSettings, add_user_server, load_mcp_config,
-    load_mcp_file, remove_user_server, set_user_server_disabled, validate_server_config,
-    validate_server_names,
+    load_mcp_config_with_options, load_mcp_file, remove_user_server, set_user_server_disabled,
+    validate_server_config, validate_server_names,
 };
 pub use lazy::McpLazyLoader;
 pub use loom_mcp::{

@@ -8,9 +8,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::diagnostics::{ResourceDiagnostic, sort_diagnostics};
 use crate::filter::ResourceKind;
-use crate::frontmatter::{ParsedFrontmatter, parse_markdown};
+use crate::frontmatter::parse_markdown;
 pub use crate::options::{
     DEFAULT_SKILLS_METADATA_MAX_BYTES, ResourceLoadOptions, SkillDirSpec, SkillsMetadataRender,
+};
+pub(crate) use crate::validate::{
+    parse_allowed_tools, parse_theme_content, required_field, validate_resource_token_name,
+    validate_skill_description, validate_skill_name, validate_theme_name,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +33,9 @@ pub struct Skill {
     pub source: ResourceSource,
     pub path: PathBuf,
     pub disable_model_invocation: bool,
+    /// Optional `allowed-tools` frontmatter parsed strictly as metadata;
+    /// never grants permissions or widens tool authorization.
+    pub allowed_tools: Option<Vec<String>>,
 }
 
 pub(crate) const SKILL_PATH_GUIDANCE: &str = "Resolve relative paths in a skill against that skill's directory (the parent of SKILL.md); use absolute paths in tool calls.";
@@ -726,7 +733,9 @@ fn load_skills(
             ));
             continue;
         }
-        let description = match required_field(&fields, "description") {
+        let description = match required_field(&fields, "description")
+            .and_then(|value| validate_skill_description(&value).map(|()| value))
+        {
             Ok(value) => value,
             Err(message) => {
                 errors.push(ResourceError::new(&path, message.clone()));
@@ -752,6 +761,19 @@ fn load_skills(
                 continue;
             }
         };
+        let allowed_tools = match parse_allowed_tools(&fields) {
+            Ok(value) => value,
+            Err(message) => {
+                errors.push(ResourceError::new(&path, message.clone()));
+                diagnostics.push(ResourceDiagnostic::parse_error(
+                    ResourceKind::Skill,
+                    Some(name),
+                    &path,
+                    message,
+                ));
+                continue;
+            }
+        };
         let winner_path = path.clone();
         if let Some(previous) = skills.insert(
             name.clone(),
@@ -762,6 +784,7 @@ fn load_skills(
                 source,
                 path,
                 disable_model_invocation,
+                allowed_tools,
             },
         ) {
             diagnostics.push(ResourceDiagnostic::collision(
@@ -772,39 +795,6 @@ fn load_skills(
             ));
         }
     }
-}
-
-pub(crate) fn required_field(fields: &ParsedFrontmatter, key: &str) -> Result<String, String> {
-    match fields.get_str(key)? {
-        Some(value) if !value.trim().is_empty() => Ok(value),
-        Some(_) => Err(format!("frontmatter field `{key}` must not be empty")),
-        None => Err(format!("missing required frontmatter field `{key}`")),
-    }
-}
-
-pub(crate) fn validate_resource_token_name(kind: &str, name: &str) -> Result<(), String> {
-    if name.is_empty() {
-        return Err(format!("{kind} name must not be empty"));
-    }
-    if name
-        .chars()
-        .any(|c| c.is_whitespace() || c == '/' || c == '\\')
-    {
-        return Err(format!(
-            "invalid {kind} name `{name}`: must be a single token without whitespace, `/`, or `\\`"
-        ));
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_skill_name(name: &str) -> Result<(), String> {
-    validate_resource_token_name("skill", name)?;
-    if name.contains(':') {
-        return Err(format!(
-            "invalid skill name `{name}`: must not contain `:` (reserved for `skill:` prefix)"
-        ));
-    }
-    Ok(())
 }
 
 fn load_templates(
@@ -979,64 +969,4 @@ fn load_themes(
             }
         }
     }
-}
-
-pub(crate) fn validate_theme_name(name: &str) -> Result<(), String> {
-    if name.is_empty() {
-        return Err("theme name must not be empty".to_string());
-    }
-    if !name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-    {
-        return Err(format!(
-            "invalid theme name `{name}`: allowed characters are ASCII letters, digits, `-`, and `_`"
-        ));
-    }
-    Ok(())
-}
-
-pub(crate) fn parse_theme_content(
-    path: &Path,
-    source: ResourceSource,
-    content: &str,
-    is_toml: bool,
-) -> Result<Theme, String> {
-    let value = if is_toml {
-        let parsed: toml::Value =
-            toml::from_str(content).map_err(|err| format!("failed to parse theme TOML: {err}"))?;
-        serde_json::to_value(parsed)
-            .map_err(|err| format!("failed to convert theme TOML: {err}"))?
-    } else {
-        serde_json::from_str::<serde_json::Value>(content)
-            .map_err(|err| format!("failed to parse theme JSON: {err}"))?
-    };
-    let serde_json::Value::Object(map) = &value else {
-        return Err("theme must be a JSON/TOML object".to_string());
-    };
-    if map.is_empty() {
-        return Err("theme object must not be empty".to_string());
-    }
-    let name = match map.get("name") {
-        Some(serde_json::Value::String(name)) => name.clone(),
-        Some(_) => return Err("theme `name` must be a string".to_string()),
-        None => path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .map(str::to_string)
-            .ok_or_else(|| "theme file name is not valid UTF-8".to_string())?,
-    };
-    validate_theme_name(&name)?;
-    let description = match map.get("description") {
-        Some(serde_json::Value::String(description)) => Some(description.clone()),
-        Some(_) => return Err("theme `description` must be a string".to_string()),
-        None => None,
-    };
-    Ok(Theme {
-        name,
-        description,
-        data: value,
-        source,
-        path: path.to_path_buf(),
-    })
 }

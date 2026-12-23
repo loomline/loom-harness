@@ -20,12 +20,27 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Default single-load cap for expanded skill bodies returned by [`SkillTool`].
+pub const DEFAULT_SKILL_BODY_MAX_BYTES: usize = 8 * 1024;
+
+fn truncate_utf8_at_byte_cap(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 #[derive(Debug, Clone)]
 pub struct SkillTool {
     set: Arc<ResourceSet>,
     description: String,
     parameters: Value,
     deduplicate: bool,
+    max_body_bytes: usize,
     loaded_digests: Arc<Mutex<HashSet<(String, String)>>>,
 }
 
@@ -59,6 +74,7 @@ impl SkillTool {
             description,
             parameters,
             deduplicate: true,
+            max_body_bytes: DEFAULT_SKILL_BODY_MAX_BYTES,
             loaded_digests: Arc::new(Mutex::new(HashSet::new())),
         }
     }
@@ -67,6 +83,13 @@ impl SkillTool {
     /// default).
     pub fn with_deduplication(mut self, enabled: bool) -> Self {
         self.deduplicate = enabled;
+        self
+    }
+
+    /// Override the single-load body cap (defaults to
+    /// [`DEFAULT_SKILL_BODY_MAX_BYTES`]).
+    pub fn with_max_body_bytes(mut self, max_body_bytes: usize) -> Self {
+        self.max_body_bytes = max_body_bytes;
         self
     }
 
@@ -139,7 +162,18 @@ impl Tool for SkillTool {
                         ));
                     }
                 }
-                ToolResult::text(expanded)
+                if expanded.len() > self.max_body_bytes {
+                    let total_bytes = expanded.len();
+                    let head = truncate_utf8_at_byte_cap(&expanded, self.max_body_bytes);
+                    let notice = format!(
+                        "\n\n[truncated: skill body exceeded {} bytes (total {total_bytes} bytes); read full files under `{}` with paged tools]",
+                        self.max_body_bytes,
+                        skill.directory().display()
+                    );
+                    ToolResult::text(format!("{head}{notice}"))
+                } else {
+                    ToolResult::text(expanded)
+                }
             }
             None => ToolResult::error(format!("unknown skill: {}", args.name)),
         }

@@ -35,6 +35,8 @@ pub struct ProjectionLedger {
     pub exposed_tool_defs: Vec<(String, String)>,
     pub s1_compaction_entry_id: Option<EntryId>,
     pub last_leaf_id: Option<EntryId>,
+    /// Last observed monotonic `Toolkit::catalog_generation()` (C9).
+    pub catalog_generation: Option<u64>,
     pub frozen_overrides: HashMap<String, CompactedView>,
     pub last_stable_prefix_bytes: Vec<u8>,
     pub last_request_at: Option<Instant>,
@@ -59,6 +61,7 @@ impl ProjectionLedger {
             exposed_tool_defs: Vec::new(),
             s1_compaction_entry_id: None,
             last_leaf_id: None,
+            catalog_generation: None,
             frozen_overrides: HashMap::new(),
             last_stable_prefix_bytes: Vec::new(),
             last_request_at: None,
@@ -77,6 +80,7 @@ impl ProjectionLedger {
         self.frozen_overrides.clear();
         self.last_leaf_id = None;
         self.s1_compaction_entry_id = None;
+        self.catalog_generation = None;
         self.last_omitted_media_count = 0;
         self.last_request_at = None;
         self.initialized = false;
@@ -116,6 +120,31 @@ impl ProjectionLedger {
             return true;
         }
         false
+    }
+
+    /// Check whether `Toolkit::catalog_generation()` advanced since the last
+    /// projection (C9). Returns `true` when the ledger opened a new
+    /// `ToolSchemaChanged` epoch.
+    pub fn evaluate_catalog_generation(&mut self, current: Option<u64>) -> bool {
+        let Some(next) = current else {
+            return false;
+        };
+        if !self.initialized {
+            self.catalog_generation = Some(next);
+            return false;
+        }
+        match self.catalog_generation {
+            Some(prev) if next != prev => {
+                self.bump_epoch(EpochSwitchReason::ToolSchemaChanged);
+                self.catalog_generation = Some(next);
+                true
+            }
+            None => {
+                self.catalog_generation = Some(next);
+                false
+            }
+            Some(_) => false,
+        }
     }
 
     /// Compare incoming `S0` digests and exposed tool definitions against the

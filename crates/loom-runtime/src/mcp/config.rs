@@ -154,6 +154,22 @@ pub fn load_mcp_config(
     loom_mcp::load_mcp_config(user_config_path, project_config_path, project_trusted)
 }
 
+/// Like [`load_mcp_config`], letting callers explicitly opt in to
+/// project-layer credential fields (`allow_project_credentials = true`).
+pub fn load_mcp_config_with_options(
+    user_config_path: Option<&Path>,
+    project_config_path: Option<&Path>,
+    project_trusted: bool,
+    allow_project_credentials: bool,
+) -> Result<McpSettings, LoomError> {
+    loom_mcp::load_mcp_config_with_options(
+        user_config_path,
+        project_config_path,
+        project_trusted,
+        allow_project_credentials,
+    )
+}
+
 fn load_document(path: &Path) -> Result<Map<String, Value>, LoomError> {
     let contents = match std::fs::read_to_string(path) {
         Ok(contents) => contents,

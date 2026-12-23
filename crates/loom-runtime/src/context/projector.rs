@@ -52,6 +52,9 @@ pub type HookSummaryReader = Arc<dyn Fn() -> Option<HookDispatchSummary> + Send 
 /// Reader callback supplying the latest metadata-only [`MiddlewareReport`].
 pub type MiddlewareReportReader = Arc<dyn Fn() -> Option<MiddlewareReport> + Send + Sync>;
 
+/// Reader callback supplying the active [`Toolkit::catalog_generation`].
+pub type CatalogGenerationReader = Arc<dyn Fn() -> u64 + Send + Sync>;
+
 /// Session-aware [`RequestProjector`] installed on `RuntimeSession`'s `Agent`
 /// unless overridden or disabled by the host.
 pub struct RuntimeRequestProjector {
@@ -72,6 +75,7 @@ pub struct RuntimeRequestProjector {
     hook_summary_reader: Arc<Mutex<Option<HookSummaryReader>>>,
     middleware_report_reader: Arc<Mutex<Option<MiddlewareReportReader>>>,
     last_middleware_report: Arc<Mutex<Option<MiddlewareReport>>>,
+    catalog_generation_reader: Arc<Mutex<Option<CatalogGenerationReader>>>,
 }
 
 impl RuntimeRequestProjector {
@@ -99,6 +103,7 @@ impl RuntimeRequestProjector {
             hook_summary_reader: Arc::new(Mutex::new(None)),
             middleware_report_reader: Arc::new(Mutex::new(None)),
             last_middleware_report: Arc::new(Mutex::new(None)),
+            catalog_generation_reader: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -123,6 +128,7 @@ impl RuntimeRequestProjector {
             hook_summary_reader: Arc::new(Mutex::new(None)),
             middleware_report_reader: Arc::new(Mutex::new(None)),
             last_middleware_report: Arc::new(Mutex::new(None)),
+            catalog_generation_reader: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -226,6 +232,31 @@ impl RuntimeRequestProjector {
             .middleware_report_reader
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = reader;
+    }
+
+    /// Bind a reader callback supplying [`Toolkit::catalog_generation`] (C9).
+    pub fn set_catalog_generation_reader(&self, reader: Option<CatalogGenerationReader>) {
+        *self
+            .catalog_generation_reader
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = reader;
+    }
+
+    /// Attach a [`Toolkit`] whose monotonic `catalog_generation()` drives C9
+    /// epoch transitions when active tools change or are revoked.
+    pub fn with_toolkit_generation(self, toolkit: &Toolkit) -> Self {
+        let toolkit = toolkit.clone();
+        self.set_catalog_generation_reader(Some(Arc::new(move || toolkit.catalog_generation())));
+        self
+    }
+
+    fn current_catalog_generation(&self) -> Option<u64> {
+        let reader = self
+            .catalog_generation_reader
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        reader.map(|read| read())
     }
 
     /// Explicitly record a [`MiddlewareReport`] onto this projector.
@@ -414,6 +445,7 @@ impl RequestProjector for RuntimeRequestProjector {
             }
             compactability_map.get(tool_name).copied().unwrap_or(false)
         };
+        let current_catalog_gen = self.current_catalog_generation();
         let entry_id_for_call = |tool_call_id: &str| -> Option<String> {
             anchors.call_entry_ids.get(tool_call_id).cloned()
         };
@@ -440,6 +472,7 @@ impl RequestProjector for RuntimeRequestProjector {
                 ledger.exposed_tool_defs = tool_defs;
                 ledger.s1_compaction_entry_id = anchors.latest_compaction_id;
                 ledger.last_leaf_id = anchors.leaf_id;
+                ledger.catalog_generation = current_catalog_gen;
                 ledger.frozen_overrides.clear();
                 ledger.last_omitted_media_count = 0;
                 ledger.initialized = true;
@@ -460,6 +493,12 @@ impl RequestProjector for RuntimeRequestProjector {
                     epoch_switch_reason = Some(EpochSwitchReason::DurableCompaction);
                 }
 
+                if epoch_switch_reason.is_none()
+                    && ledger.evaluate_catalog_generation(current_catalog_gen)
+                {
+                    epoch_switch_reason = Some(EpochSwitchReason::ToolSchemaChanged);
+                }
+
                 if epoch_switch_reason.is_some() {
                     // Already starting a new epoch: refresh all S0/S1/leaf
                     // baselines without double-bumping epoch_id.
@@ -468,6 +507,7 @@ impl RequestProjector for RuntimeRequestProjector {
                     ledger.exposed_tool_defs = tool_defs;
                     ledger.s1_compaction_entry_id = anchors.latest_compaction_id;
                     ledger.last_leaf_id = anchors.leaf_id;
+                    ledger.catalog_generation = current_catalog_gen;
                 } else {
                     let s0 =
                         ledger.evaluate_s0(sys_digest.clone(), tools_digest.clone(), tool_defs);
@@ -477,6 +517,7 @@ impl RequestProjector for RuntimeRequestProjector {
                     tool_activation_extended = s0.tool_activation_extended;
                     ledger.s1_compaction_entry_id = anchors.latest_compaction_id;
                     ledger.last_leaf_id = anchors.leaf_id;
+                    ledger.catalog_generation = current_catalog_gen;
                 }
             }
 

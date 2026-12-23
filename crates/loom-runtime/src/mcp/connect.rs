@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -32,8 +33,11 @@ struct ReadResourceArgs {
 
 struct McpResourceTool {
     client: Arc<McpClient>,
+    server_name: String,
     name: String,
     description: String,
+    catalog_generation: u64,
+    active_generation: Arc<AtomicU64>,
 }
 
 #[async_trait]
@@ -75,12 +79,36 @@ impl Tool for McpResourceTool {
         true
     }
 
-    async fn execute(&self, args: Value, _ctx: ToolContext) -> ToolResult {
+    async fn execute(&self, args: Value, ctx: ToolContext) -> ToolResult {
+        let current_gen = self.active_generation.load(Ordering::Acquire);
+        if current_gen != self.catalog_generation {
+            let error = LoomError::new(
+                ErrorKind::Conflict,
+                format!(
+                    "mcp resource tool `read_resource` on server `{}` bound to stale catalog generation {} (active {current_gen}); re-activate before calling",
+                    self.server_name, self.catalog_generation
+                ),
+            )
+            .with_phase(ErrorPhase::Tool)
+            .with_retryable(false)
+            .with_details(json!({
+                "code": "stale_catalog_generation",
+                "bound_generation": self.catalog_generation,
+                "active_generation": current_gen,
+                "server": self.server_name,
+                "tool": "read_resource",
+            }));
+            return ToolResult::with_error(error.clone(), format!("mcp tool error: {error}"));
+        }
         let args: ReadResourceArgs = match parse_tool_args(args) {
             Ok(args) => args,
             Err(error) => return error,
         };
-        match self.client.read_resource(&args.uri).await {
+        match self
+            .client
+            .read_resource_with_cancel(&args.uri, &ctx.cancel)
+            .await
+        {
             Ok(content) => ToolResult {
                 content,
                 is_error: false,
@@ -208,7 +236,9 @@ pub(super) fn build_discovered(
     client: &Arc<McpClient>,
     raw: &RawDiscovered,
     wrapper: &WrapperConfig,
+    active_generation: Arc<AtomicU64>,
 ) -> DiscoveredServer {
+    let bound_generation = active_generation.load(Ordering::Acquire);
     let filtered = filter_tools(raw.tools.clone(), wrapper.tool_filter.as_ref());
     let tool_count = filtered.len();
     // All tools whose sanitized names collide receive the hash suffix, so the
@@ -234,8 +264,10 @@ pub(super) fn build_discovered(
         member_names.push(exposed.clone());
         tools.push(Arc::new(
             McpToolAdapter::new(client.clone(), tool)
+                .with_server_name(name)
                 .with_exposed_name(exposed)
-                .with_trust_annotations(wrapper.trust_annotations),
+                .with_trust_annotations(wrapper.trust_annotations)
+                .with_generation(bound_generation, Arc::clone(&active_generation)),
         ) as Arc<dyn Tool>);
     }
     let resource_count = raw.resources.as_ref().map_or(0, Vec::len);
@@ -250,8 +282,11 @@ pub(super) fn build_discovered(
         taken.insert(exposed.clone());
         let tool: Arc<dyn Tool> = Arc::new(McpResourceTool {
             client: client.clone(),
+            server_name: name.to_string(),
             name: exposed,
             description,
+            catalog_generation: bound_generation,
+            active_generation: Arc::clone(&active_generation),
         });
         member_names.push(tool.name().to_string());
         tools.push(tool);
@@ -275,10 +310,11 @@ async fn connect_server_inner(
     config: &McpServerConfig,
     oauth_store: Option<Arc<dyn OAuthTokenStore>>,
     wrapper: &WrapperConfig,
+    active_generation: Arc<AtomicU64>,
 ) -> Result<ServerSetup, LoomError> {
     let client = Arc::new(connect_client(name, config, oauth_store).await?);
     let raw = discover_raw(&client).await?;
-    let discovered = build_discovered(name, &client, &raw, wrapper);
+    let discovered = build_discovered(name, &client, &raw, wrapper, active_generation);
     Ok(ServerSetup {
         client,
         raw,
@@ -292,10 +328,11 @@ pub(super) async fn connect_server(
     timeout: Duration,
     oauth_store: Option<Arc<dyn OAuthTokenStore>>,
     wrapper: &WrapperConfig,
+    active_generation: Arc<AtomicU64>,
 ) -> Result<ServerSetup, LoomError> {
     match tokio::time::timeout(
         timeout,
-        connect_server_inner(name, config, oauth_store, wrapper),
+        connect_server_inner(name, config, oauth_store, wrapper, active_generation),
     )
     .await
     {
@@ -317,6 +354,7 @@ pub(super) async fn guarded_connect(
     timeout: Duration,
     oauth_store: Option<Arc<dyn OAuthTokenStore>>,
     wrapper: WrapperConfig,
+    active_generation: Arc<AtomicU64>,
 ) -> Result<ServerSetup, LoomError> {
     let guard = std::panic::AssertUnwindSafe(connect_server(
         &name,
@@ -324,6 +362,7 @@ pub(super) async fn guarded_connect(
         timeout,
         oauth_store,
         &wrapper,
+        active_generation,
     ));
     match guard.catch_unwind().await {
         Ok(result) => result,

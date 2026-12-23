@@ -17,7 +17,8 @@ use crate::diagnostics::{ResourceDiagnostic, sort_diagnostics};
 use crate::filter::{ResourceFilterSet, ResourceKind, ResourceScope};
 use crate::resources::{
     PromptTemplate, ResourceError, ResourceSet, ResourceSource, Skill, Theme,
-    validate_resource_token_name, validate_skill_name, validate_theme_name,
+    validate_resource_token_name, validate_skill_description, validate_skill_name,
+    validate_theme_name,
 };
 
 /// Virtual path assigned to resources contributed by discovery hooks.
@@ -37,6 +38,8 @@ pub struct SkillContribution {
     pub body: String,
     #[serde(default)]
     pub disable_model_invocation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_tools: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,12 +167,8 @@ fn merge_skills(
             errors.push(contribution_error("skill", &contribution.name, message));
             continue;
         }
-        if contribution.description.trim().is_empty() {
-            errors.push(contribution_error(
-                "skill",
-                &contribution.name,
-                "description must not be empty",
-            ));
+        if let Err(message) = validate_skill_description(&contribution.description) {
+            errors.push(contribution_error("skill", &contribution.name, message));
             continue;
         }
         let name = contribution.name;
@@ -183,6 +182,7 @@ fn merge_skills(
                 source: ResourceSource::Extension,
                 path: path.clone(),
                 disable_model_invocation: contribution.disable_model_invocation,
+                allowed_tools: contribution.allowed_tools,
             },
         ) {
             diagnostics.push(ResourceDiagnostic::collision(
