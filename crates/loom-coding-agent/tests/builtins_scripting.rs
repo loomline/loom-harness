@@ -262,7 +262,7 @@ loom.on("on_system_prompt", function(ev)
     if section.id == "plan" then has_plan = true end
   end
   local body = "missing"
-  if has_context and has_plan then body = "saw context and plan" end
+  if has_context and not has_plan then body = "saw context without s0 plan" end
   ev.sections[#ev.sections + 1] = {
     id = "lua_builtins_seen",
     title = "Lua",
@@ -277,8 +277,8 @@ end)
         CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
 
     // Files appear after session construction so static prompt assembly lacks
-    // them; only the built-in request-time hooks can provide the sections that
-    // the Lua hook observes.
+    // them; ContextPromptHook runs in on_system_prompt before Lua hooks while
+    // PlanPromptHook injects plan context into request_context (S3) rather than S0.
     std::fs::write(workspace.join("AGENTS.md"), "Fresh workspace context.").unwrap();
     session.set_plan_mode(true);
     let plan_path = session.plan_path().to_path_buf();
@@ -293,8 +293,19 @@ end)
     assert_eq!(requests.len(), 1);
     let system = requests[0].system.as_deref().unwrap_or_default();
     assert!(system.contains("Fresh workspace context."), "{system}");
-    assert!(system.contains("# Fresh plan"), "{system}");
-    assert!(system.contains("saw context and plan"), "{system}");
+    assert!(!system.contains("# Fresh plan"), "{system}");
+    assert!(system.contains("saw context without s0 plan"), "{system}");
+    assert!(
+        requests[0].messages.iter().any(|message| {
+            message.provenance.as_ref().is_some_and(|prov| {
+                prov.source == "coding_agent:plan" && prov.kind == "plan_context"
+            }) && message.content.iter().any(|block| {
+                matches!(block, ContentBlock::Text { text } if text.contains("# Fresh plan"))
+            })
+        }),
+        "{:?}",
+        requests[0].messages
+    );
 }
 
 #[tokio::test]

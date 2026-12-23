@@ -75,6 +75,25 @@ impl CodingSession {
         self.host.session().nested_tool_records()
     }
 
+    /// Most recent per-request context projection report, if any model request
+    /// has been projected in this session.
+    pub fn last_context_report(&self) -> Option<loom_runtime::ContextReport> {
+        self.host.session().last_context_report()
+    }
+
+    /// Current context projection epoch id (`0` before the first request).
+    pub fn context_epoch(&self) -> u64 {
+        self.host.session().context_epoch()
+    }
+
+    /// Install or clear an observer notified after every request projection.
+    pub fn set_context_report_observer(
+        &self,
+        observer: Option<Arc<dyn loom_runtime::ContextReportObserver>>,
+    ) {
+        self.host.session().set_context_report_observer(observer);
+    }
+
     /// Dispatch `agent_settled` handlers for the current generation and admit
     /// continuation requests through the normal admission gate. Returns how
     /// many wake inputs were queued.

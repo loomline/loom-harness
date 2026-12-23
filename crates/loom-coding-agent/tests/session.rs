@@ -149,11 +149,9 @@ async fn new_with_provider_creates_session_with_prompt_snapshot_and_model_change
             tools_changed,
         } => {
             assert!(prompt.contains(&canonical(&workspace).display().to_string()));
-            for tool in ["read", "write", "edit", "bash", "glob", "grep"] {
-                assert!(prompt.contains(&format!("- {tool}: ")), "missing {tool}");
-            }
+            assert!(!prompt.contains("# Tools"));
             let ids: Vec<&str> = sections.iter().map(|s| s.id.as_str()).collect();
-            assert_eq!(ids, vec!["role", "workspace", "tools", "guidelines"]);
+            assert_eq!(ids, vec!["role", "workspace", "guidelines"]);
             assert_eq!(sections[0].title, "Role");
             assert_eq!(
                 sections[0].body,
@@ -163,8 +161,7 @@ async fn new_with_provider_creates_session_with_prompt_snapshot_and_model_change
                 sections[1].body,
                 canonical(&workspace).display().to_string()
             );
-            assert!(sections[2].body.contains("- read: "));
-            assert!(sections[3].body.contains("- Report what changed."));
+            assert!(sections[2].body.contains("- Report what changed."));
             let expected_prompt = loom_core::SystemPrompt {
                 sections: sections.clone(),
             }
@@ -271,7 +268,7 @@ async fn run_turn_tool_call_flow_persists_and_projects() {
         .as_deref()
         .expect("request.system carries the rendered prompt");
     assert!(system.contains(&canonical(&workspace).display().to_string()));
-    assert!(system.contains("- write: "));
+    assert!(!system.contains("# Tools"));
     assert!(
         requests[0]
             .messages
@@ -868,7 +865,7 @@ async fn resume_missing_session_returns_session_error() {
 }
 
 #[test]
-fn system_prompt_is_deterministic_and_lists_tools() {
+fn system_prompt_is_deterministic_without_duplicate_tools_section() {
     let definitions = vec![ToolDefinition {
         name: "read".to_string(),
         description: "Read a file".to_string(),
@@ -882,8 +879,8 @@ fn system_prompt_is_deterministic_and_lists_tools() {
     assert!(a.contains("loom"));
     assert!(a.contains("# Workspace"));
     assert!(a.contains("/tmp/ws"));
-    assert!(a.contains("# Tools"));
-    assert!(a.contains("- read: Read a file"));
+    assert!(!a.contains("# Tools"));
+    assert!(!a.contains("- read: Read a file"));
     assert!(a.contains("# Guidelines"));
 }
 

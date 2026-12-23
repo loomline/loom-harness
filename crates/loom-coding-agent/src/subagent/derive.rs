@@ -441,7 +441,6 @@ pub(crate) fn child_runtime_middlewares(context: &SubagentContext) -> Vec<Arc<dy
                 context.session_id.clone(),
                 config::compaction_config_for_model_info(&model_info, &context.config),
                 summarizer,
-                blob_store.clone(),
             )
             .with_middlewares(child_compaction_middlewares),
         );

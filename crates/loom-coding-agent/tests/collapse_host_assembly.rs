@@ -87,15 +87,19 @@ async fn assembled_session_runs_coding_turn_with_builtin_tools_and_prompt_snapsh
         .iter()
         .map(|section| section.id.clone())
         .collect();
-    for expected in ["role", "workspace", "tools", "guidelines"] {
+    for expected in ["role", "workspace", "guidelines"] {
         assert!(
             prompt_ids.iter().any(|id| id == expected),
             "missing prompt section `{expected}` in {prompt_ids:?}"
         );
     }
+    assert!(
+        !prompt_ids.iter().any(|id| id == "tools"),
+        "S0 must not duplicate tools section: {prompt_ids:?}"
+    );
     let rendered = host.session().system_prompt().render();
     assert!(rendered.contains("You are loom, a coding agent"));
-    assert!(rendered.contains("Read a file and return its contents"));
+    assert!(!rendered.contains("Read a file and return its contents"));
 
     let mut events = Vec::new();
     let reason = host
@@ -146,12 +150,13 @@ async fn assembled_session_runs_coding_turn_with_builtin_tools_and_prompt_snapsh
         .iter()
         .map(|section| section.id.clone())
         .collect();
-    for expected in ["role", "workspace", "tools", "guidelines"] {
+    for expected in ["role", "workspace", "guidelines"] {
         assert!(
             snapshot_ids.iter().any(|id| id == expected),
             "snapshot missing section `{expected}` in {snapshot_ids:?}"
         );
     }
+    assert!(!snapshot_ids.iter().any(|id| id == "tools"));
     assert!(snapshot.tools.iter().any(|name| name == "read"));
     let session = host.session().load_session().unwrap();
     let snapshot_entries = session

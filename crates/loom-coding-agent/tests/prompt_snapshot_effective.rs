@@ -50,13 +50,65 @@ fn assistant_text(text: &str) -> Vec<ModelEvent> {
 }
 
 #[tokio::test]
-async fn prompt_snapshot_records_effective_request_prompt_after_mid_run_plan_change() {
+async fn prompt_snapshot_records_effective_request_prompt_after_mid_run_context_change() {
     let dir = tempdir().unwrap();
     let workspace = dir.path().join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
 
-    // Writing this session's plan file during the first tool turn makes the
-    // PlanPromptHook add a plan section for the second model call of the run.
+    // Writing AGENTS.md during the first tool turn makes ContextPromptHook add
+    // a context section for the second model call of the run.
+    let command = "printf 'Mid-run workspace rule\\n' > AGENTS.md";
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_tool_call("call_ctx", "bash", json!({ "command": command })),
+        assistant_text("done"),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+
+    let cancel = CancellationToken::new();
+    let reason = session
+        .run_turn("create context", cancel, &mut |_: &AgentEvent| {})
+        .await
+        .unwrap();
+    assert_eq!(reason, AgentEndReason::Completed);
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    let first_system = requests[0].system.as_deref().unwrap();
+    assert!(!first_system.contains("# Context\n"), "{first_system}");
+    let second_system = requests[1].system.as_deref().unwrap();
+    assert!(second_system.contains("# Context\n"), "{second_system}");
+    assert!(
+        second_system.contains("Mid-run workspace rule"),
+        "{second_system}"
+    );
+
+    let loaded = session.load_session().unwrap();
+    let snapshot = latest_prompt_snapshot(&loaded).unwrap().unwrap();
+    assert_eq!(
+        snapshot.prompt, second_system,
+        "snapshot must record the effective request-time prompt"
+    );
+    assert_eq!(
+        snapshot
+            .sections
+            .iter()
+            .map(|section| section.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["role", "workspace", "context", "guidelines"]
+    );
+    assert!(snapshot.prompt.contains("Mid-run workspace rule"));
+}
+
+#[tokio::test]
+async fn mid_run_plan_file_creation_keeps_s0_unchanged_and_delivers_plan_in_request_context() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    // Writing this session's plan file during the first tool turn must NOT
+    // mutate S0 or append a new PromptSnapshot; PlanPromptHook delivers it in
+    // S3 (`request_context`) on the second model call.
     let command = "id=$(basename \"$(ls .loom/sessions/*.jsonl | head -n 1)\" .jsonl) \
                    && mkdir -p .loom/plans \
                    && printf '# Mid-run plan\\nstep' > \".loom/plans/$id.md\"";
@@ -76,28 +128,40 @@ async fn prompt_snapshot_records_effective_request_prompt_after_mid_run_plan_cha
 
     let requests = provider.requests();
     assert_eq!(requests.len(), 2);
-    let first_system = requests[0].system.as_deref().unwrap();
-    assert!(!first_system.contains("# Plan\n"), "{first_system}");
-    let second_system = requests[1].system.as_deref().unwrap();
-    assert!(
-        second_system.contains("# Plan\nCurrent plan"),
-        "{second_system}"
+    assert_eq!(
+        requests[0].system, requests[1].system,
+        "plan file creation must not mutate S0"
     );
-    assert!(second_system.contains("# Mid-run plan"), "{second_system}");
+    let second_system = requests[1].system.as_deref().unwrap();
+    assert!(!second_system.contains("# Plan\n"), "{second_system}");
+    assert!(!second_system.contains("# Mid-run plan"), "{second_system}");
+
+    let trailing = requests[1].messages.last().unwrap();
+    assert_eq!(trailing.role, Role::User);
+    assert_eq!(
+        trailing.provenance.as_ref().map(|p| p.source.as_str()),
+        Some("coding_agent:plan")
+    );
+    let trailing_text = trailing
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(trailing_text.contains("# Mid-run plan"), "{trailing_text}");
 
     let loaded = session.load_session().unwrap();
     let snapshot = latest_prompt_snapshot(&loaded).unwrap().unwrap();
-    assert_eq!(
-        snapshot.prompt, second_system,
-        "snapshot must record the effective request-time prompt"
-    );
+    assert_eq!(snapshot.prompt, second_system);
     assert_eq!(
         snapshot
             .sections
             .iter()
             .map(|section| section.id.as_str())
             .collect::<Vec<_>>(),
-        vec!["role", "workspace", "plan", "tools", "guidelines"]
+        vec!["role", "workspace", "guidelines"]
     );
-    assert!(snapshot.prompt.contains("# Mid-run plan"));
 }

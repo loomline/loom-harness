@@ -304,9 +304,9 @@ async fn system_md_and_append_are_reflected_in_prompt_sections_and_snapshot() {
         true,
     );
     let ids: Vec<&str> = prompt.sections.iter().map(|s| s.id.as_str()).collect();
-    assert_eq!(ids, vec!["system", "workspace", "tools", "system_append"]);
+    assert_eq!(ids, vec!["system", "workspace", "system_append"]);
     assert_eq!(prompt.sections[0].body, "custom system prompt");
-    assert_eq!(prompt.sections[3].body, "appended rules");
+    assert_eq!(prompt.sections[2].body, "appended rules");
     assert!(!prompt.render().contains("You are loom"));
     assert!(prompt.render().contains("# System\ncustom system prompt"));
     assert!(prompt.render().contains("# System Append\nappended rules"));
@@ -323,10 +323,7 @@ async fn system_md_and_append_are_reflected_in_prompt_sections_and_snapshot() {
         .iter()
         .map(|section| section.id.as_str())
         .collect();
-    assert_eq!(
-        snapshot_ids,
-        vec!["system", "workspace", "tools", "system_append"]
-    );
+    assert_eq!(snapshot_ids, vec!["system", "workspace", "system_append"]);
     assert!(snapshot.prompt.contains("custom system prompt"));
     assert!(snapshot.prompt.contains("appended rules"));
 
@@ -355,10 +352,7 @@ async fn untrusted_workspace_system_and_append_files_are_ignored_by_prompt_and_s
         false,
     );
     let ids: Vec<&str> = prompt.sections.iter().map(|s| s.id.as_str()).collect();
-    assert_eq!(
-        ids,
-        vec!["role", "workspace", "context", "tools", "guidelines"]
-    );
+    assert_eq!(ids, vec!["role", "workspace", "context", "guidelines"]);
     assert!(!prompt.render().contains("untrusted system"));
     assert!(!prompt.render().contains("untrusted append"));
     assert!(prompt.render().contains("agents rules"));
@@ -543,7 +537,7 @@ async fn deleting_system_md_restores_default_role_and_guidelines_sections() {
             .iter()
             .map(|section| section.id.as_str())
             .collect::<Vec<_>>(),
-        vec!["role", "workspace", "tools", "guidelines"]
+        vec!["role", "workspace", "guidelines"]
     );
     assert_eq!(snapshot.prompt, second);
 }

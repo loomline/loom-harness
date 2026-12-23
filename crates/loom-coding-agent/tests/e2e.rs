@@ -109,7 +109,8 @@ async fn end_to_end_mock_agent_task_resume_and_reload() {
         .as_deref()
         .expect("request carries rendered system prompt");
     assert!(system.contains("# Role"));
-    assert!(system.contains("- write: "));
+    assert!(!system.contains("# Tools"));
+    assert!(requests[0].tools.iter().any(|tool| tool.name == "write"));
     assert!(
         requests[0]
             .messages

@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use loom_artifacts::BlobStore;
 use loom_compaction::CompactionHandler;
 use loom_core::{CancellationToken, CompactionTrigger, LoomError, Message, MiddlewareRegistry};
 use loom_runtime::session::compaction::has_unattempted_compaction;
@@ -11,20 +10,18 @@ use loom_session::{
     needs_compaction_with_usage,
 };
 
-use crate::media::resolve_messages;
-
 pub use loom_runtime::{ProviderSummarizer, latest_relevant_usage, render_transcript};
 
 /// Session-backed compaction handler for the core compaction middleware.
-/// Compacted transcripts are projected from the session log, where media
-/// blocks still carry `Artifact` sources; the handler materializes them via
-/// the blob store so a compacted request is directly provider-ready.
+/// Returns canonical `session.project()?` messages with `MediaSource::Artifact`
+/// intact so `Agent`'s post-compaction re-projection runs
+/// `RuntimeRequestProjector` (`limit_context_media`, preserving artifact
+/// `ref_id`s) and `MediaMiddleware` (`resolve_messages` + capability checks).
 pub struct CodingCompactionHandler {
     store: Arc<dyn SessionStore>,
     session_id: String,
     config: CompactionConfig,
     summarizer: Arc<dyn Summarizer>,
-    blob_store: Arc<dyn BlobStore>,
     middlewares: Option<MiddlewareRegistry>,
 }
 
@@ -34,14 +31,12 @@ impl CodingCompactionHandler {
         session_id: String,
         config: CompactionConfig,
         summarizer: Arc<dyn Summarizer>,
-        blob_store: Arc<dyn BlobStore>,
     ) -> Self {
         Self {
             store,
             session_id,
             config,
             summarizer,
-            blob_store,
             middlewares: None,
         }
     }
@@ -89,9 +84,7 @@ impl CodingCompactionHandler {
             return Err(LoomError::cancel());
         }
         let session = self.store.load(&self.session_id)?;
-        let mut messages = session.project()?;
-        resolve_messages(&mut messages, self.blob_store.as_ref()).await?;
-        Ok(Some(messages))
+        Ok(Some(session.project()?))
     }
 }
 

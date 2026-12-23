@@ -390,12 +390,21 @@ loom.register_tool{
 
     let requests = provider.requests();
     assert_eq!(requests.len(), 2);
-    let first_system = requests[0].system.as_deref().unwrap();
-    assert!(first_system.contains("- ext_echo: "));
-    assert!(!first_system.contains("- ext_extra: "));
+    let first_tools: Vec<&str> = requests[0]
+        .tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect();
+    assert!(first_tools.contains(&"ext_echo"), "{first_tools:?}");
+    assert!(!first_tools.contains(&"ext_extra"), "{first_tools:?}");
+    let second_tools: Vec<&str> = requests[1]
+        .tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect();
+    assert!(second_tools.contains(&"ext_echo"), "{second_tools:?}");
+    assert!(second_tools.contains(&"ext_extra"), "{second_tools:?}");
     let second_system = requests[1].system.as_deref().unwrap();
-    assert!(second_system.contains("- ext_echo: "));
-    assert!(second_system.contains("- ext_extra: "));
 
     let loaded = session.load_session().unwrap();
     let snapshots: Vec<_> = loaded
@@ -413,10 +422,7 @@ loom.register_tool{
         .collect();
     assert_eq!(snapshots.len(), 2);
     let (changed_sections, tools_changed, tools) = &snapshots[1];
-    assert_eq!(
-        changed_sections.as_deref(),
-        Some(&["tools".to_string()][..])
-    );
+    assert_eq!(changed_sections.as_deref(), Some(&[][..]));
     assert!(*tools_changed);
     assert!(tools.iter().any(|tool| tool == "ext_extra"));
     let latest = latest_prompt_snapshot(&loaded).unwrap().unwrap();

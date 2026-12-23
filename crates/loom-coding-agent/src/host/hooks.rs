@@ -101,7 +101,6 @@ impl CompactionHandler for DynamicCompactionHandler {
         let config = self.state.config();
         let resolved = self.state.resolved();
         let provider = self.state.provider_or_deferred();
-        let blob_store = self.state.services().blob_store();
         let compaction_config = crate::config::compaction_config(&resolved, &config);
         let summarizer =
             self.state
@@ -112,7 +111,6 @@ impl CompactionHandler for DynamicCompactionHandler {
             self.state.session_id(),
             compaction_config,
             summarizer,
-            blob_store,
         )
         .with_middlewares(self.state.middleware_registry());
         handler
@@ -291,7 +289,6 @@ pub(crate) fn build_runtime_hooks(
     let user_input_slot = state.user_input_slot();
     let groups = coding_tool_groups(config);
 
-    let prompt_plan = plan.clone();
     let prompt_config_dir = state.config_dir().to_path_buf();
     let trust_project = config.trust_project;
     let workspace = state.workspace().to_path_buf();
@@ -329,7 +326,6 @@ pub(crate) fn build_runtime_hooks(
             context.workspace,
             context.tools,
             context.resources,
-            &prompt_plan,
             trust_project,
             &assembler_config_dir,
             skills_metadata_max_bytes,

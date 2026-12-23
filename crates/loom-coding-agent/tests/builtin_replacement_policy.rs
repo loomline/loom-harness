@@ -552,10 +552,21 @@ async fn disabled_context_and_plan_hooks_skip_prompt_sections() {
     let plan_path = session.plan_path().to_path_buf();
     write_file(&plan_path, "# PLAN_MARKER\n- step");
     run_turn(&mut session, "hello").await;
-    let system = provider.requests()[0].system.clone().unwrap_or_default();
+    let req = &provider.requests()[0];
+    let system = req.system.clone().unwrap_or_default();
     assert!(system.contains("BEFORE_MARKER"), "{system}");
     assert!(!system.contains("AFTER_MARKER"), "{system}");
     assert!(!system.contains("PLAN_MARKER"), "{system}");
+    assert!(
+        !req.messages.iter().any(|message| {
+            message.provenance.as_ref().is_some_and(|p| p.source == "coding_agent:plan")
+                || message.content.iter().any(|block| {
+                    matches!(block, ContentBlock::Text { text } if text.contains("PLAN_MARKER"))
+                })
+        }),
+        "disabled plan hook must not inject plan request_context: {:?}",
+        req.messages
+    );
 
     let (_dir, ws) = workspace();
     write_file(&ws.join("AGENTS.md"), "BEFORE_MARKER");
@@ -569,10 +580,25 @@ async fn disabled_context_and_plan_hooks_skip_prompt_sections() {
     let plan_path = session.plan_path().to_path_buf();
     write_file(&plan_path, "# CONTROL_PLAN_MARKER\n- step");
     run_turn(&mut session, "hello").await;
-    let system = provider.requests()[0].system.clone().unwrap_or_default();
+    let req = &provider.requests()[0];
+    let system = req.system.clone().unwrap_or_default();
     assert!(system.contains("AFTER_MARKER"), "{system}");
     assert!(!system.contains("BEFORE_MARKER"), "{system}");
-    assert!(system.contains("CONTROL_PLAN_MARKER"), "{system}");
+    assert!(
+        !system.contains("CONTROL_PLAN_MARKER"),
+        "plan contents must live in request_context, not S0: {system}"
+    );
+    assert!(
+        req.messages.iter().any(|message| {
+            message.provenance.as_ref().is_some_and(|p| {
+                p.source == "coding_agent:plan" && p.kind == "plan_context"
+            }) && message.content.iter().any(|block| {
+                matches!(block, ContentBlock::Text { text } if text.contains("CONTROL_PLAN_MARKER"))
+            })
+        }),
+        "enabled plan hook must inject plan request_context: {:?}",
+        req.messages
+    );
 }
 
 #[cfg(feature = "scripting")]

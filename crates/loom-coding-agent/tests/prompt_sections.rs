@@ -82,9 +82,9 @@ fn system_prompt_sections_render_v1_equivalent_text() {
     let resources = loom_resources::ResourceSet::default();
     let sections = build_system_prompt_sections(workspace, &definitions, &resources);
     let ids: Vec<&str> = sections.sections.iter().map(|s| s.id.as_str()).collect();
-    assert_eq!(ids, vec!["role", "workspace", "tools", "guidelines"]);
+    assert_eq!(ids, vec!["role", "workspace", "guidelines"]);
     let titles: Vec<&str> = sections.sections.iter().map(|s| s.title.as_str()).collect();
-    assert_eq!(titles, vec!["Role", "Workspace", "Tools", "Guidelines"]);
+    assert_eq!(titles, vec!["Role", "Workspace", "Guidelines"]);
     assert_eq!(
         sections.sections[0].body,
         "You are loom, a coding agent working in the user's workspace."
@@ -96,10 +96,6 @@ fn system_prompt_sections_render_v1_equivalent_text() {
     );
     assert_eq!(
         sections.sections[2].body,
-        "- read: Read a file\n- write: Write a file"
-    );
-    assert_eq!(
-        sections.sections[3].body,
         "- Use tools to inspect and modify files in the workspace.\n\
          - Prefer read and edit over bash for file edits.\n\
          - Paths are resolved relative to the workspace.\n\
@@ -115,7 +111,8 @@ fn system_prompt_sections_render_v1_equivalent_text() {
     );
     assert!(rendered.starts_with("# Role\n"));
     assert!(rendered.contains("\n\n# Workspace\n"));
-    assert!(rendered.contains("\n\n# Tools\n- read: Read a file\n- write: Write a file"));
+    assert!(!rendered.contains("# Tools"));
+    assert!(!rendered.contains("- read: Read a file"));
     assert!(rendered.contains("\n\n# Guidelines\n- Use tools"));
 }
 
@@ -164,7 +161,7 @@ async fn new_session_records_prompt_snapshot_and_v2_entries() {
             .iter()
             .map(|s| s.id.as_str())
             .collect::<Vec<_>>(),
-        vec!["role", "workspace", "tools", "guidelines"]
+        vec!["role", "workspace", "guidelines"]
     );
     assert_eq!(snapshot.tools, expected_tool_names());
     let expected =

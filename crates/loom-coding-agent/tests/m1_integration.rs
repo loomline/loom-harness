@@ -343,7 +343,7 @@ async fn toolkit_exposes_builtin_groups_and_tool_search() {
         .collect();
     assert_eq!(request_names, expected_tool_names());
     assert!(
-        requests[0]
+        !requests[0]
             .system
             .as_deref()
             .unwrap()
@@ -479,13 +479,11 @@ async fn compaction_handler_records_first_kept_and_propagates_summarizer_error()
         "test-model",
         ModelParams::default(),
     ));
-    let blob_store: Arc<dyn BlobStore> = Arc::new(FileBlobStore::for_dir(dir.path().join("blobs")));
     let failing_handler = CodingCompactionHandler::new(
         store.clone(),
         id.clone(),
         config.clone(),
         failing_summarizer,
-        blob_store.clone(),
     );
     let error = failing_handler
         .compact(CompactionTrigger::Overflow { attempt: 1 })
@@ -507,8 +505,7 @@ async fn compaction_handler_records_first_kept_and_propagates_summarizer_error()
         "test-model",
         ModelParams::default(),
     ));
-    let handler =
-        CodingCompactionHandler::new(store.clone(), id.clone(), config, summarizer, blob_store);
+    let handler = CodingCompactionHandler::new(store.clone(), id.clone(), config, summarizer);
     assert_eq!(handler.config().keep_turns, 1);
     let replacement = handler
         .compact(CompactionTrigger::Overflow { attempt: 1 })

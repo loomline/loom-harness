@@ -158,25 +158,21 @@ async fn six_builtin_tools_end_to_end() {
     expected_tools.extend(["get_goal", "create_goal", "update_goal"]);
     assert_eq!(tool_names, expected_tools);
 
-    // The system prompt lists all builtin tools in the same order (plus the
-    // toolkit's tool_search meta tool).
+    // Tool schemas travel in `request.tools` rather than duplicating full
+    // descriptions inside S0 (`# Tools` is omitted).
     let prompt = loom_coding_agent::session::build_system_prompt(
         &workspace,
         &session.active_tool_definitions(),
         session.resources(),
     );
     assert_eq!(session.project().unwrap().len(), 0);
-    let mut last_index = 0;
+    assert!(!prompt.contains("# Tools"), "{prompt}");
     for tool in &tool_names {
         let needle = format!("- {tool}: ");
-        let position = prompt
-            .find(&needle)
-            .unwrap_or_else(|| panic!("system prompt missing `{needle}`:\n{prompt}"));
         assert!(
-            position >= last_index,
-            "tool `{tool}` out of order in system prompt:\n{prompt}"
+            !prompt.contains(&needle),
+            "system prompt must not duplicate tool description `{needle}`:\n{prompt}"
         );
-        last_index = position;
     }
 
     let cancel = CancellationToken::new();

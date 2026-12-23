@@ -128,6 +128,15 @@ async fn plan_prompt_ignores_symlinked_plan_file() {
     let system = requests[0].system.as_deref().unwrap();
     assert!(!system.contains("TOP SECRET"), "{system}");
     assert!(!system.contains("# Plan\n"), "{system}");
+    assert!(
+        !requests[0].messages.iter().any(|message| {
+            message.content.iter().any(
+                |block| matches!(block, ContentBlock::Text { text } if text.contains("TOP SECRET")),
+            )
+        }),
+        "{:?}",
+        requests[0].messages
+    );
 }
 
 #[tokio::test]

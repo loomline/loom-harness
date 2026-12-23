@@ -153,28 +153,47 @@ fn install_broker(session: &mut CodingSession, broker: &Arc<RecordingBroker>) {
     session.set_permission_broker(Some(dynamic));
 }
 
-fn assert_plan_section(system: &str, contents: &str) {
-    let workspace = system
-        .find("# Workspace\n")
-        .unwrap_or_else(|| panic!("missing workspace section:\n{system}"));
-    let plan = system
-        .find("# Plan\n")
-        .unwrap_or_else(|| panic!("missing plan section:\n{system}"));
-    let tools = system
-        .find("# Tools\n")
-        .unwrap_or_else(|| panic!("missing tools section:\n{system}"));
+fn assert_plan_context(request: &loom_core::ModelRequest, contents: &str) {
+    let system = request.system.as_deref().unwrap_or_default();
     assert!(
-        workspace < plan && plan < tools,
-        "plan section must sit between workspace and tools:\n{system}"
+        !system.contains("# Plan\n"),
+        "mutable plan must stay out of S0:\n{system}"
     );
     assert!(
-        system[plan..].starts_with("# Plan\nCurrent plan ("),
-        "unexpected plan section:\n{system}"
+        !system.contains(contents),
+        "plan contents must stay out of S0:\n{system}"
     );
+    let plan_messages: Vec<&Message> = request
+        .messages
+        .iter()
+        .filter(|message| {
+            message.provenance.as_ref().is_some_and(|prov| {
+                prov.source == "coding_agent:plan"
+                    && prov.trust == loom_core::ContextTrust::Trusted
+                    && prov.kind == "plan_context"
+            })
+        })
+        .collect();
+    assert_eq!(
+        plan_messages.len(),
+        1,
+        "expected one plan request_context item:\n{:?}",
+        request.messages
+    );
+    let text = plan_messages[0]
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(
-        system.contains(contents),
-        "missing plan contents:\n{system}"
+        text.contains("Current plan ("),
+        "unexpected plan context:\n{text}"
     );
+    assert!(text.contains(contents), "missing plan contents:\n{text}");
 }
 
 #[derive(Clone)]
@@ -624,8 +643,8 @@ async fn enter_plan_mode_restricts_tools_and_adds_plan_prompt() {
     );
     assert!(!results[3].1, "{}", results[3].2);
 
-    // Writing the plan file makes it visible in the next request's system
-    // prompt, positioned right after the workspace section.
+    // Writing the plan file makes it visible in the next request's S3
+    // `request_context` without mutating S0 or appending a new prompt snapshot.
     let plan_path = session.plan_path().to_path_buf();
     std::fs::create_dir_all(plan_path.parent().unwrap()).unwrap();
     std::fs::write(&plan_path, "# Planned\n- step one").unwrap();
@@ -640,18 +659,28 @@ async fn enter_plan_mode_restricts_tools_and_adds_plan_prompt() {
     );
     let requests = provider.requests();
     assert_eq!(requests.len(), 6);
-    let system = requests[5].system.as_deref().unwrap();
-    assert_plan_section(system, "# Planned\n- step one");
-    assert!(system.contains(&plan_path.display().to_string()));
+    assert_plan_context(&requests[5], "# Planned\n- step one");
+    let plan_msg = requests[5].messages.last().unwrap();
+    let plan_text = plan_msg
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(plan_text.contains(&plan_path.display().to_string()));
+    assert!(
+        plan_text.contains("Plan mode is active"),
+        "active plan mode constraint must be present: {plan_text}"
+    );
 
     let loaded = session.load_session().unwrap();
     let snapshot = latest_prompt_snapshot(&loaded).unwrap().unwrap();
     let ids: Vec<&str> = snapshot.sections.iter().map(|s| s.id.as_str()).collect();
-    assert_eq!(
-        ids,
-        vec!["role", "workspace", "plan", "tools", "guidelines"]
-    );
-    assert!(snapshot.prompt.contains("# Planned\n- step one"));
+    assert_eq!(ids, vec!["role", "workspace", "guidelines"]);
+    assert!(!snapshot.prompt.contains("# Planned\n- step one"));
 }
 
 #[tokio::test]
@@ -705,11 +734,10 @@ async fn exit_plan_mode_asks_broker_and_writes_plan() {
     );
     let modeled = provider.requests();
     assert_eq!(modeled.len(), 4);
-    let system = modeled[3].system.as_deref().unwrap();
-    assert_plan_section(system, plan_text);
+    assert_plan_context(&modeled[3], plan_text);
     let loaded = session.load_session().unwrap();
     let snapshot = latest_prompt_snapshot(&loaded).unwrap().unwrap();
-    assert!(snapshot.prompt.contains(plan_text));
+    assert!(!snapshot.prompt.contains(plan_text));
 }
 
 #[tokio::test]
@@ -761,13 +789,12 @@ async fn plan_persists_across_compaction_and_resume() {
     );
     let requests = provider.requests();
     assert_eq!(requests.len(), 7);
-    let after_compact = requests[6].system.as_deref().unwrap();
-    assert_plan_section(after_compact, plan_text);
+    assert_plan_context(&requests[6], plan_text);
     let loaded = session.load_session().unwrap();
     let snapshot = latest_prompt_snapshot(&loaded).unwrap().unwrap();
     assert!(
-        snapshot.sections.iter().any(|section| section.id == "plan"),
-        "snapshot after compaction should carry the plan section"
+        !snapshot.sections.iter().any(|section| section.id == "plan"),
+        "plan must stay out of S0 snapshot after compaction"
     );
 
     let session_id = session.session_id().to_string();
@@ -788,12 +815,11 @@ async fn plan_persists_across_compaction_and_resume() {
     );
     let resumed_requests = resumed_provider.requests();
     assert_eq!(resumed_requests.len(), 1);
-    let resumed_system = resumed_requests[0].system.as_deref().unwrap();
-    assert_plan_section(resumed_system, plan_text);
+    assert_plan_context(&resumed_requests[0], plan_text);
     let resumed_loaded = resumed.load_session().unwrap();
     let resumed_snapshot = latest_prompt_snapshot(&resumed_loaded).unwrap().unwrap();
     assert!(
-        resumed_snapshot
+        !resumed_snapshot
             .sections
             .iter()
             .any(|section| section.id == "plan")
