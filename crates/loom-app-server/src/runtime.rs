@@ -9,7 +9,8 @@ use loom_core::{
 };
 use loom_protocol::methods;
 use loom_protocol::results::{
-    CommandInfo, ExtensionInfo, ModelSummary, SNAPSHOT_MESSAGE_LIMIT, SnapshotMessage,
+    CommandInfo, ExtensionInfo, ModelSummary, ResourceDiagnosticInfo, SNAPSHOT_MESSAGE_LIMIT,
+    SnapshotMessage,
 };
 use loom_protocol::ui_descriptors::{
     ClientUiCapabilities, UiDescriptor, UiRenderDescriptor, UiResourceDeclaration,
@@ -297,6 +298,7 @@ pub struct RuntimeState {
     pub input_waiters: HashMap<String, oneshot::Sender<InteractionResolution>>,
     pub compacting: bool,
     pub commands: Option<Result<Vec<CommandInfo>, LoomError>>,
+    pub resource_diagnostics: Option<Vec<ResourceDiagnosticInfo>>,
     pub extensions: Option<Result<(u64, Vec<ExtensionInfo>), LoomError>>,
     pub models: Option<Vec<ModelSummary>>,
     pub info: SessionInfo,
@@ -508,6 +510,7 @@ impl RuntimeShared {
                 input_waiters: HashMap::new(),
                 compacting: false,
                 commands: None,
+                resource_diagnostics: None,
                 extensions: None,
                 models: None,
                 info: SessionInfo::default(),

@@ -52,6 +52,7 @@ pub fn build_system_prompt_sections_with_trust(
         None,
         trust_project,
         &crate::session::config_dir(workspace),
+        Some(loom_resources::DEFAULT_SKILLS_METADATA_MAX_BYTES),
     )
 }
 
@@ -62,6 +63,7 @@ fn build_system_prompt_sections_inner(
     plan: Option<&PlanModeState>,
     trust_project: bool,
     config_dir: &Path,
+    skills_metadata_max_bytes: Option<usize>,
 ) -> SystemPrompt {
     let workspace_path = std::fs::canonicalize(workspace)
         .or_else(|_| std::path::absolute(workspace))
@@ -81,7 +83,7 @@ fn build_system_prompt_sections_inner(
             workspace_path.display().to_string(),
         ))
         .with_instruction(PromptSection::new("tools", "Tools", tool_lines));
-    if let Some(skills) = resources.skills_metadata_body() {
+    if let Some(skills) = resources.skills_metadata_body_with_budget(skills_metadata_max_bytes) {
         parts = parts.with_instruction(PromptSection::new("skills", "Skills", skills));
     }
     parts = parts.with_guidelines(default_guidelines_section());
@@ -161,13 +163,14 @@ pub fn build_system_prompt(
     build_system_prompt_sections(workspace, tools, resources).render()
 }
 
-pub(crate) fn system_prompt_for_with_trust_and_config_dir(
+pub(crate) fn system_prompt_for_with_trust_and_config_dir_and_budget(
     workspace: &Path,
     definitions: &[ToolDefinition],
     resources: &ResourceSet,
     plan: &PlanModeState,
     trust_project: bool,
     config_dir: &Path,
+    skills_metadata_max_bytes: Option<usize>,
 ) -> SystemPrompt {
     build_system_prompt_sections_inner(
         workspace,
@@ -176,5 +179,6 @@ pub(crate) fn system_prompt_for_with_trust_and_config_dir(
         Some(plan),
         trust_project,
         config_dir,
+        skills_metadata_max_bytes,
     )
 }

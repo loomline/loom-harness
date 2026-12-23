@@ -17,14 +17,15 @@ pub struct SkillTool {
 
 impl SkillTool {
     pub fn new(set: Arc<ResourceSet>) -> Self {
-        let mut description = String::from("Load the full body of an available skill by name.");
-        match set.skills_metadata_body() {
-            Some(metadata) => {
-                description.push_str("\n\nAvailable skills:\n");
-                description.push_str(&metadata);
-            }
-            None => description.push_str("\n\nNo skills are available."),
-        }
+        let description = if set.has_model_invocable_skills() {
+            String::from(
+                "Load the full body of an available skill by name. Refer to the Skills section in the system prompt for available skills and directories.",
+            )
+        } else {
+            String::from(
+                "Load the full body of an available skill by name. No model-invocable skills are available.",
+            )
+        };
         let parameters = json!({
             "type": "object",
             "properties": {
@@ -79,6 +80,10 @@ impl Tool for SkillTool {
             Err(err) => return err,
         };
         match self.set.skill(&args.name) {
+            Some(skill) if skill.disable_model_invocation => ToolResult::error(format!(
+                "skill `{}` has disable-model-invocation set and cannot be invoked by the model; use /skill:{}",
+                skill.name, skill.name
+            )),
             Some(skill) => ToolResult::text(skill.expand("")),
             None => ToolResult::error(format!("unknown skill: {}", args.name)),
         }

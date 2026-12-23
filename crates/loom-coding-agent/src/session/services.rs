@@ -195,6 +195,7 @@ pub struct SessionServices {
     config_dir: PathBuf,
     explicit_config_dir: bool,
     explicit_blob_store: bool,
+    explicit_resource_loader: bool,
     bundled_goal: bool,
 }
 
@@ -217,6 +218,7 @@ impl SessionServices {
         let explicit_config_dir = config_dir.is_some();
         let config_dir = config_dir.unwrap_or_else(|| crate::session_build::config_dir(&workspace));
         let explicit_blob_store = blob_store.is_some();
+        let explicit_resource_loader = resource_loader.is_some();
         let (extension_host_spec, bundled_goal) = match extension_host {
             ExtensionHostOption::Default => {
                 let spec = crate::extension_host::default_extension_host_spec();
@@ -259,6 +261,7 @@ impl SessionServices {
             config_dir,
             explicit_config_dir,
             explicit_blob_store,
+            explicit_resource_loader,
             bundled_goal,
         }
     }
@@ -349,8 +352,28 @@ impl SessionServices {
         self.inner.resource_loader()
     }
 
+    pub fn resource_loader_for_config(&self, config: &Config) -> Arc<dyn ResourceLoader> {
+        if self.explicit_resource_loader {
+            return self.inner.resource_loader();
+        }
+        let env_config_dir_override = std::env::var("LOOM_CONFIG_DIR")
+            .ok()
+            .is_some_and(|value| !value.trim().is_empty());
+        let options = config.resource_load_options(
+            self.workspace(),
+            self.config_dir(),
+            !self.explicit_config_dir && !env_config_dir_override,
+        );
+        Arc::new(loom_resources::DefaultResourceLoader::with_options(options))
+    }
+
     pub fn load_base_resources(&self, project_trusted: bool) -> ResourceSet {
         self.inner.load_base_resources(project_trusted)
+    }
+
+    pub fn load_base_resources_for_config(&self, config: &Config) -> ResourceSet {
+        self.resource_loader_for_config(config)
+            .load(self.layout(), config.trust_project)
     }
 
     pub fn event_sink(&self) -> Option<Arc<dyn SessionEventSink>> {

@@ -31,7 +31,7 @@ impl CodingExtensionLoadPolicy {
         let config = self.state.config();
         self.state
             .services()
-            .load_base_resources(config.trust_project)
+            .load_base_resources_for_config(&config)
     }
 
     fn package_layer(&self, base: &ResourceSet) -> packages::PackageLayer {

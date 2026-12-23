@@ -24,6 +24,10 @@ fn test_config() -> Config {
         model: Some("test-model".to_string()),
         provider: Some("anthropic".to_string()),
         trust_project: true,
+        resources: loom_coding_agent::config::ResourcesSettings {
+            include_agents_skills: Some(false),
+            ..Default::default()
+        },
         ..Config::default()
     }
 }
@@ -715,7 +719,7 @@ async fn extension_resources_commands_and_metadata_flow_to_protocol() {
         .map(|command| (command.name.as_str(), command.kind))
         .collect();
     assert!(kinds.contains(&("hello", loom_protocol::results::CommandKind::Extension)));
-    assert!(kinds.contains(&("review", loom_protocol::results::CommandKind::Skill)));
+    assert!(kinds.contains(&("skill:review", loom_protocol::results::CommandKind::Skill)));
     assert!(kinds.contains(&("summarize", loom_protocol::results::CommandKind::Template)));
 
     let session_id = backend.session_id();

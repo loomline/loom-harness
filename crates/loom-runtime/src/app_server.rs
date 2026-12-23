@@ -13,7 +13,7 @@ use loom_core::{
     PermissionRequest, UserInputBroker,
 };
 use loom_policy::PermissionRule;
-use loom_protocol::results::{CommandInfo, ExtensionInfo, ModelSummary};
+use loom_protocol::results::{CommandInfo, ExtensionInfo, ModelSummary, ResourceDiagnosticInfo};
 use loom_protocol::{
     ContextUsage, ExtensionStateSnapshot, SessionInfo, SessionPlanState, SessionUsageSummary,
 };
@@ -309,6 +309,13 @@ impl SessionBackend for RuntimeSessionBackend {
             active: self.session.is_plan_mode(),
             contents: self.session.plan_contents(),
         });
+        let diagnostics = self.session.protocol_resource_diagnostics();
+        if !diagnostics.is_empty()
+            && let Ok(value) = serde_json::to_value(diagnostics)
+        {
+            info.metadata
+                .insert("resource_diagnostics".to_string(), value);
+        }
         info
     }
 
@@ -356,6 +363,10 @@ impl SessionBackend for RuntimeSessionBackend {
 
     fn reload_extensions(&mut self) -> bool {
         self.session.reload_extensions()
+    }
+
+    fn resource_diagnostics(&self) -> Vec<ResourceDiagnosticInfo> {
+        self.session.protocol_resource_diagnostics()
     }
 
     async fn compact(&mut self) -> Result<bool, LoomError> {

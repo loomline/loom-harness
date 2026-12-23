@@ -108,6 +108,7 @@ fn command_and_extension_results_roundtrip_with_wire_names() {
     ];
     let list = CommandListResult {
         commands: commands.clone(),
+        diagnostics: Vec::new(),
     };
     let value = serde_json::to_value(&list).unwrap();
     let kinds: Vec<&str> = value["commands"]
@@ -182,7 +183,10 @@ fn command_and_extension_results_roundtrip_with_wire_names() {
     let decoded: ExtensionListResult = serde_json::from_value(value).unwrap();
     assert_eq!(decoded, listing);
 
-    let reload = ExtensionReloadResult { reloaded: true };
+    let reload = ExtensionReloadResult {
+        reloaded: true,
+        diagnostics: Vec::new(),
+    };
     let value = serde_json::to_value(&reload).unwrap();
     assert_eq!(value, json!({"reloaded": true}));
     assert_eq!(

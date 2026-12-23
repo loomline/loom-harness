@@ -683,12 +683,14 @@ fn extensions_reloaded_emits_refresh_commands_and_updates_commands() {
     let mut state = new_state();
     let effects = state.apply_rpc(RpcOutcome::ExtensionsReloaded(Ok(ExtensionReloadResult {
         reloaded: false,
+        diagnostics: Vec::new(),
     })));
     assert!(effects.is_empty());
     assert!(render(&mut state).contains("extensions unchanged"));
 
     let effects = state.apply_rpc(RpcOutcome::ExtensionsReloaded(Ok(ExtensionReloadResult {
         reloaded: true,
+        diagnostics: Vec::new(),
     })));
     assert_eq!(effects, vec![Effect::RefreshCommands]);
     assert!(render(&mut state).contains("extensions reloaded"));
@@ -698,6 +700,7 @@ fn extensions_reloaded_emits_refresh_commands_and_updates_commands() {
         session_id: "other-session".to_string(),
         result: Ok(CommandListResult {
             commands: vec![command("stale", "Stale command", CommandKind::Extension)],
+            diagnostics: Vec::new(),
         }),
     });
     assert!(effects.is_empty());
@@ -708,6 +711,7 @@ fn extensions_reloaded_emits_refresh_commands_and_updates_commands() {
         session_id: state.session_id.clone(),
         result: Ok(CommandListResult {
             commands: vec![command("fresh", "Fresh command", CommandKind::Extension)],
+            diagnostics: Vec::new(),
         }),
     });
     assert!(effects.is_empty());
@@ -727,6 +731,7 @@ fn extensions_reloaded_emits_refresh_commands_and_updates_commands() {
     let effects =
         no_cmd_list.apply_rpc(RpcOutcome::ExtensionsReloaded(Ok(ExtensionReloadResult {
             reloaded: true,
+            diagnostics: Vec::new(),
         })));
     assert!(effects.is_empty());
 }
@@ -760,6 +765,7 @@ fn extensions_outcomes_open_info_or_notice() {
     let mut state = new_state();
     state.apply_rpc(RpcOutcome::ExtensionsReloaded(Ok(ExtensionReloadResult {
         reloaded: true,
+        diagnostics: Vec::new(),
     })));
     assert!(render(&mut state).contains("extensions reloaded"));
 

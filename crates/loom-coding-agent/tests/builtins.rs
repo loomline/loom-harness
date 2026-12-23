@@ -15,6 +15,10 @@ fn test_config() -> Config {
     Config {
         model: Some("test-model".to_string()),
         provider: Some("anthropic".to_string()),
+        resources: loom_coding_agent::config::ResourcesSettings {
+            include_agents_skills: Some(false),
+            ..Default::default()
+        },
         ..Config::default()
     }
 }
@@ -234,9 +238,9 @@ async fn reload_rebuilds_builtin_skill_tool_from_refreshed_resources() {
 
     let commands = session.command_infos();
     assert!(
-        commands
-            .iter()
-            .any(|command| { command.name == "review" && command.kind == CommandKind::Skill })
+        commands.iter().any(|command| {
+            command.name == "skill:review" && command.kind == CommandKind::Skill
+        })
     );
     let (_, infos) = session.extension_infos();
     assert!(infos.iter().any(|info| info.name == "builtin:skill"));

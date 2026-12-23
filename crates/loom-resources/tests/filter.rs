@@ -18,6 +18,7 @@ fn skill(name: &str, source: ResourceSource) -> Skill {
         body: format!("{name} body"),
         source,
         path: PathBuf::from(format!("/virtual/{name}/SKILL.md")),
+        disable_model_invocation: false,
     }
 }
 
@@ -241,6 +242,7 @@ fn scope_mapping_and_apply_filter_all_resource_kinds() {
             theme("ext-drop-dark", ResourceSource::Extension),
         ],
         errors: vec![ResourceError::new("/tmp/x", "boom")],
+        diagnostics: Vec::new(),
     };
 
     filter.apply(&mut set, ResourceScope::All);
@@ -269,6 +271,7 @@ fn scope_mapping_and_apply_filter_all_resource_kinds() {
         templates: vec![template("pkg-template", ResourceSource::User)],
         themes: vec![theme("pkg-theme", ResourceSource::Extension)],
         errors: Vec::new(),
+        diagnostics: Vec::new(),
     };
     package_filter.apply(&mut package_set, ResourceScope::Package);
     assert_eq!(

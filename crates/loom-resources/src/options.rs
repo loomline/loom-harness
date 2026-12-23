@@ -1,0 +1,90 @@
+//! Composable resource loading options and metadata rendering types.
+
+use std::path::PathBuf;
+
+use crate::resources::ResourceSource;
+
+/// Default byte cap for rendered skill metadata injected into system prompts.
+pub const DEFAULT_SKILLS_METADATA_MAX_BYTES: usize = 16 * 1024;
+
+/// Additional skill directory root supplied by a host or configuration layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillDirSpec {
+    pub path: PathBuf,
+    pub source: ResourceSource,
+    pub requires_trust: bool,
+}
+
+impl SkillDirSpec {
+    pub fn new(path: impl Into<PathBuf>, source: ResourceSource, requires_trust: bool) -> Self {
+        Self {
+            path: path.into(),
+            source,
+            requires_trust,
+        }
+    }
+}
+
+/// Composable discovery options for
+/// [`crate::DefaultResourceLoader`] and [`crate::load_resources_with_options`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceLoadOptions {
+    pub extra_skill_dirs: Vec<SkillDirSpec>,
+    pub include_agents_skills: bool,
+    pub user_agents_skills_dir: Option<PathBuf>,
+    pub metadata_budget_bytes: Option<usize>,
+}
+
+impl Default for ResourceLoadOptions {
+    fn default() -> Self {
+        Self {
+            extra_skill_dirs: Vec::new(),
+            include_agents_skills: false,
+            user_agents_skills_dir: None,
+            metadata_budget_bytes: Some(DEFAULT_SKILLS_METADATA_MAX_BYTES),
+        }
+    }
+}
+
+impl ResourceLoadOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_agents_skills(mut self, include: bool) -> Self {
+        self.include_agents_skills = include;
+        self
+    }
+
+    pub fn with_user_agents_skills_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.user_agents_skills_dir = Some(dir.into());
+        self
+    }
+
+    pub fn with_extra_skill_dirs<I>(mut self, dirs: I) -> Self
+    where
+        I: IntoIterator<Item = SkillDirSpec>,
+    {
+        self.extra_skill_dirs = dirs.into_iter().collect();
+        self
+    }
+
+    pub fn with_extra_skill_dir(mut self, dir: SkillDirSpec) -> Self {
+        self.extra_skill_dirs.push(dir);
+        self
+    }
+
+    pub fn with_metadata_budget_bytes(mut self, max_bytes: Option<usize>) -> Self {
+        self.metadata_budget_bytes = max_bytes;
+        self
+    }
+}
+
+/// Rendered skill metadata block plus truncation accounting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillsMetadataRender {
+    pub body: Option<String>,
+    pub included_count: usize,
+    pub omitted_count: usize,
+    pub total_bytes: usize,
+}

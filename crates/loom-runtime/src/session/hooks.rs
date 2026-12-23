@@ -238,8 +238,12 @@ pub struct RuntimeHooks {
     pub package_dirs: Vec<PathBuf>,
     /// Resource filters applied to the merged session resources.
     pub resource_filters: ResourceFilterSet,
-    /// Optional resource policy run last during session resource merging.
+    /// Resource policy run last during session resource merging.
     pub resource_policy: Option<ResourcePolicyFn>,
+    /// Optional byte cap for rendered skill metadata in system prompts and
+    /// truncation diagnostics. `None` uses the default cap; `Some(None)`
+    /// disables truncation; `Some(Some(n))` caps metadata to `n` bytes.
+    pub skills_metadata_max_bytes: Option<Option<usize>>,
     /// Host rollout budget charged by compaction and branch-summary
     /// summarizer calls.
     pub summarizer_budget: Option<Arc<RolloutBudget>>,
@@ -282,6 +286,7 @@ impl Default for RuntimeHooks {
             package_dirs: Vec::new(),
             resource_filters: ResourceFilterSet::default(),
             resource_policy: None,
+            skills_metadata_max_bytes: None,
             summarizer_budget: None,
             session_switch_hook: None,
         }
@@ -524,6 +529,13 @@ impl RuntimeHooks {
 
     pub fn with_resource_policy(mut self, policy: ResourcePolicyFn) -> Self {
         self.resource_policy = Some(policy);
+        self
+    }
+
+    /// Override the byte cap used for skill metadata truncation diagnostics.
+    /// `None` disables truncation; `Some(n)` caps rendered metadata at `n` bytes.
+    pub fn with_skills_metadata_max_bytes(mut self, max_bytes: Option<usize>) -> Self {
+        self.skills_metadata_max_bytes = Some(max_bytes);
         self
     }
 

@@ -366,7 +366,7 @@ fn prepare_coding_host(
     crate::config::validate_subagent_config(&config, &catalog, &resolved.provider)?;
     let extension_host_spec = services.extension_host_spec_for(&config);
     let bundled_goal = services.use_bundled_goal_for(&config);
-    let base_resources = services.load_base_resources(config.trust_project);
+    let base_resources = services.load_base_resources_for_config(&config);
     let (permission_rules, user_config_path, default_input_slot) =
         crate::session_build::resolve_session_settings(&config, &workspace, &services)?;
     let user_input_slot = options
@@ -555,7 +555,11 @@ fn prepare_coding_host(
             config_dir: None,
             clock: options.session.clock.clone(),
             model_catalog: options.session.model_catalog.clone(),
-            resource_loader: options.session.resource_loader.clone(),
+            resource_loader: options
+                .session
+                .resource_loader
+                .clone()
+                .or_else(|| Some(services.resource_loader_for_config(&config))),
             event_sink: options.session.event_sink.clone(),
             extension_host,
             extensions_disabled,
@@ -888,6 +892,15 @@ impl CodingHostSession {
     pub async fn run_command(&mut self, name: &str, args: &str) -> Result<String, LoomError> {
         let session = self.backend.session_mut();
         session.reload_extensions();
+        if let Some(skill_name) = name.strip_prefix("skill:") {
+            return match session.resources().skill(skill_name) {
+                Some(skill) => Ok(skill.expand(args)),
+                None => Err(LoomError::new(
+                    loom_core::ErrorKind::NotFound,
+                    format!("unknown skill: {skill_name}"),
+                )),
+            };
+        }
         if let Some(output) =
             commands::run_extension_only_command(session, &self.state, name, args).await?
         {

@@ -79,7 +79,7 @@ pub(crate) fn capability_tool_names(resources: &ResourceSet) -> Vec<String> {
     .into_iter()
     .map(String::from)
     .collect::<Vec<_>>();
-    if !resources.skills.is_empty() {
+    if !resources.skills.is_empty() && resources.has_model_invocable_skills() {
         tools.push("skill".to_string());
     }
     tools

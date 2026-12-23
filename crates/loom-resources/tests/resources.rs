@@ -454,6 +454,7 @@ fn skills_metadata_body_is_deterministic() {
                 body: "beta".to_string(),
                 source: ResourceSource::Project,
                 path: PathBuf::from("beta/SKILL.md"),
+                disable_model_invocation: false,
             },
             Skill {
                 name: "alpha".to_string(),
@@ -461,11 +462,13 @@ fn skills_metadata_body_is_deterministic() {
                 body: "alpha".to_string(),
                 source: ResourceSource::User,
                 path: PathBuf::from("alpha/SKILL.md"),
+                disable_model_invocation: false,
             },
         ],
         templates: Vec::new(),
         themes: Vec::new(),
         errors: Vec::new(),
+        diagnostics: Vec::new(),
     };
     assert_eq!(
         set.skills_metadata_body(),
@@ -676,6 +679,7 @@ fn skill_expand_includes_directory_guidance_and_verbatim_args() {
         body: "Check scripts/lint.sh.".to_string(),
         source: ResourceSource::User,
         path: PathBuf::from("/tmp/skills/review/SKILL.md"),
+        disable_model_invocation: false,
     };
     let no_args = skill.expand("   ");
     assert!(no_args.starts_with("Skill directory: /tmp/skills/review\n"));

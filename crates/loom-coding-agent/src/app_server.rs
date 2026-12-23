@@ -10,7 +10,7 @@ use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, LoomError, ModelProvider,
     PermissionBroker, UserInputBroker,
 };
-use loom_protocol::results::{CommandInfo, ExtensionInfo, ModelSummary};
+use loom_protocol::results::{CommandInfo, ExtensionInfo, ModelSummary, ResourceDiagnosticInfo};
 use loom_protocol::ui_descriptors::{UiDescriptor, UiRenderDescriptor, UiSlot};
 use loom_protocol::{ContextUsage, ExtensionStateSnapshot, SessionInfo, SessionUsageSummary};
 use loom_session::SessionStore;
@@ -301,6 +301,10 @@ impl SessionBackend for CodingSessionBackend {
         let result = self.session.runtime_backend_mut().reload_extensions();
         self.session.sync_config();
         result
+    }
+
+    fn resource_diagnostics(&self) -> Vec<ResourceDiagnosticInfo> {
+        self.session.runtime_backend().resource_diagnostics()
     }
 
     async fn compact(&mut self) -> Result<bool, LoomError> {

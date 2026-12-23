@@ -140,6 +140,7 @@ impl ResourceLoader for StaticLoader {
                 body: "INJECTED BODY".to_string(),
                 source: ResourceSource::User,
                 path: config_dir.join("skills/injected-skill/SKILL.md"),
+                disable_model_invocation: false,
             }],
             templates: vec![PromptTemplate {
                 name: "injected-prompt".to_string(),
@@ -156,6 +157,7 @@ impl ResourceLoader for StaticLoader {
                 path: config_dir.join("themes/injected.json"),
             }],
             errors: Vec::new(),
+            diagnostics: Vec::new(),
         }
     }
 }

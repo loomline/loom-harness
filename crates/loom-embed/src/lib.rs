@@ -56,7 +56,10 @@ pub use loom_providers::{
     ApiKeyStore, EnvApiKeyStore, MemoryApiKeyStore, ModelCapabilities, ModelCatalog, ModelInfo,
 };
 pub use loom_resources::{
-    DefaultResourceLoader, ResourceLoader, ResourceSet, ResourceSource, Skill, Theme,
+    DEFAULT_SKILLS_METADATA_MAX_BYTES, DefaultResourceLoader, ResourceDiagnostic,
+    ResourceDiagnosticCode, ResourceDiagnosticSeverity, ResourceLoadOptions, ResourceLoader,
+    ResourceSet, ResourceSource, Skill, SkillDirSpec, SkillsMetadataRender, Theme,
+    load_resources_with_options,
 };
 #[cfg(feature = "packages")]
 pub use loom_runtime::PackageValidator;

@@ -333,12 +333,11 @@ pub(crate) async fn run_host_builtin_command(
                 let Some(request) = request else {
                     return Ok(Some(ext_commands::repl_usage()));
                 };
-                let base = state
-                    .services()
-                    .load_base_resources(session.config().trust_project);
+                let config = state.config();
+                let base = state.services().load_base_resources_for_config(&config);
                 let manager = crate::packages::build_package_manager_for_workspace_with_base(
                     state.workspace(),
-                    &state.config(),
+                    &config,
                     state.config_dir(),
                     &base,
                 )?;
@@ -413,7 +412,7 @@ pub(crate) fn host_command_infos(
     let resources = session.resources();
     for skill in &resources.skills {
         commands.push(ProtocolCommandInfo {
-            name: skill.name.clone(),
+            name: format!("skill:{}", skill.name),
             description: skill.description.clone(),
             kind: CommandKind::Skill,
             source: Some(format!("skills/{}", skill.name)),

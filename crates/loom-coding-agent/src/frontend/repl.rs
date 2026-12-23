@@ -227,7 +227,13 @@ pub async fn handle_command(
         "mcp" => CommandAction::Output(session.run_command("mcp", arg).await?),
         "ext" => CommandAction::Output(session.run_command("ext", arg).await?),
         other => {
-            if let Some(output) = session.run_extension_command(other, arg).await? {
+            if let Some(skill_name) = other.strip_prefix("skill:") {
+                if let Some(skill) = session.resources().skill(skill_name) {
+                    CommandAction::Input(skill.expand(arg))
+                } else {
+                    CommandAction::Output(format!("unknown skill: {skill_name}"))
+                }
+            } else if let Some(output) = session.run_extension_command(other, arg).await? {
                 let submit_to_model = session
                     .command_infos()
                     .into_iter()

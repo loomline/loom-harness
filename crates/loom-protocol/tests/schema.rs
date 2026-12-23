@@ -570,6 +570,30 @@ fn command_descriptor_output_action_fields_match_schema() {
         "CommandListResult",
         &serde_json::to_value(loom_protocol::CommandListResult {
             commands: vec![command],
+            diagnostics: Vec::new(),
+        })
+        .unwrap(),
+    );
+    let diag = loom_protocol::ResourceDiagnosticInfo {
+        code: "collision".into(),
+        severity: loom_protocol::DiagnosticSeverity::Warning,
+        kind: Some("skill".into()),
+        name: Some("review".into()),
+        path: "/project/.agents/skills/review/SKILL.md".into(),
+        replaced_path: Some("/user/.agents/skills/review/SKILL.md".into()),
+        message: "skill `review` overridden".into(),
+    };
+    validate_definition(
+        &schema,
+        "ResourceDiagnosticInfo",
+        &serde_json::to_value(&diag).unwrap(),
+    );
+    validate_definition(
+        &schema,
+        "ExtensionReloadResult",
+        &serde_json::to_value(loom_protocol::ExtensionReloadResult {
+            reloaded: true,
+            diagnostics: vec![diag],
         })
         .unwrap(),
     );

@@ -85,11 +85,17 @@ pub(crate) fn parse_slash_command(prompt: &str) -> Option<(&str, &str)> {
 }
 
 pub(crate) fn is_submit_to_model_command(session: &CodingSession, name: &str) -> bool {
-    session
-        .command_infos()
-        .into_iter()
-        .find(|command| command.name == name)
-        .is_some_and(|command| command.output_action == CommandOutputAction::SubmitToModel)
+    let commands = session.command_infos();
+    if let Some(command) = commands.iter().find(|command| command.name == name) {
+        return command.output_action == CommandOutputAction::SubmitToModel;
+    }
+    if name.contains(':') {
+        return false;
+    }
+    let prefixed = format!("skill:{name}");
+    commands.iter().any(|command| {
+        command.name == prefixed && command.output_action == CommandOutputAction::SubmitToModel
+    })
 }
 
 /// Run one headless turn and write its result to `out`.

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -6,7 +6,12 @@ use std::path::{Path, PathBuf};
 use loom_layout::WorkspaceLayout;
 use serde::{Deserialize, Serialize};
 
-use crate::frontmatter::parse_markdown;
+use crate::diagnostics::{ResourceDiagnostic, sort_diagnostics};
+use crate::filter::ResourceKind;
+use crate::frontmatter::{ParsedFrontmatter, parse_markdown};
+pub use crate::options::{
+    DEFAULT_SKILLS_METADATA_MAX_BYTES, ResourceLoadOptions, SkillDirSpec, SkillsMetadataRender,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -23,6 +28,7 @@ pub struct Skill {
     pub body: String,
     pub source: ResourceSource,
     pub path: PathBuf,
+    pub disable_model_invocation: bool,
 }
 
 pub(crate) const SKILL_PATH_GUIDANCE: &str = "Resolve relative paths in a skill against that skill's directory (the parent of SKILL.md); use absolute paths in tool calls.";
@@ -201,6 +207,7 @@ pub struct ResourceSet {
     pub templates: Vec<PromptTemplate>,
     pub themes: Vec<Theme>,
     pub errors: Vec<ResourceError>,
+    pub diagnostics: Vec<ResourceDiagnostic>,
 }
 
 impl ResourceSet {
@@ -216,15 +223,20 @@ impl ResourceSet {
         self.themes.iter().find(|theme| theme.name == name)
     }
 
-    /// Deterministic skill metadata lines for prompt injection, including each
-    /// skill directory and guidance for resolving relative paths.
-    pub fn skills_metadata_body(&self) -> Option<String> {
-        if self.skills.is_empty() {
-            return None;
-        }
-        let entries = self
+    /// True when at least one loaded skill allows model invocation.
+    pub fn has_model_invocable_skills(&self) -> bool {
+        self.skills
+            .iter()
+            .any(|skill| !skill.disable_model_invocation)
+    }
+
+    /// Render model-invocable skill metadata entries within an optional byte
+    /// budget, truncating strictly on whole-entry boundaries.
+    pub fn render_skills_metadata(&self, max_bytes: Option<usize>) -> SkillsMetadataRender {
+        let lines: Vec<String> = self
             .skills
             .iter()
+            .filter(|skill| !skill.disable_model_invocation)
             .map(|skill| {
                 format!(
                     "- {}: {} (directory: {})",
@@ -233,13 +245,85 @@ impl ResourceSet {
                     skill.directory().display()
                 )
             })
-            .collect::<Vec<_>>()
-            .join("\n");
-        Some(format!("{SKILL_PATH_GUIDANCE}\n\n{entries}"))
+            .collect();
+        if lines.is_empty() {
+            return SkillsMetadataRender {
+                body: None,
+                included_count: 0,
+                omitted_count: 0,
+                total_bytes: 0,
+            };
+        }
+        let prefix = format!("{SKILL_PATH_GUIDANCE}\n\n");
+        let full_body = format!("{prefix}{}", lines.join("\n"));
+        let Some(budget) = max_bytes else {
+            let total_bytes = full_body.len();
+            return SkillsMetadataRender {
+                body: Some(full_body),
+                included_count: lines.len(),
+                omitted_count: 0,
+                total_bytes,
+            };
+        };
+        if full_body.len() <= budget {
+            let total_bytes = full_body.len();
+            return SkillsMetadataRender {
+                body: Some(full_body),
+                included_count: lines.len(),
+                omitted_count: 0,
+                total_bytes,
+            };
+        }
+        for included in (0..lines.len()).rev() {
+            let omitted = lines.len() - included;
+            let footer = format!(
+                "... (+{omitted} more skill{} omitted due to metadata budget; use /skill:<name> to invoke)",
+                if omitted == 1 { "" } else { "s" }
+            );
+            let candidate = if included == 0 {
+                footer
+            } else {
+                format!("{prefix}{}\n{footer}", lines[..included].join("\n"))
+            };
+            if candidate.len() <= budget {
+                let total_bytes = candidate.len();
+                return SkillsMetadataRender {
+                    body: Some(candidate),
+                    included_count: included,
+                    omitted_count: omitted,
+                    total_bytes,
+                };
+            }
+        }
+        let omitted = lines.len();
+        let footer = format!(
+            "... (+{omitted} more skill{} omitted due to metadata budget; use /skill:<name> to invoke)",
+            if omitted == 1 { "" } else { "s" }
+        );
+        let total_bytes = footer.len();
+        SkillsMetadataRender {
+            body: Some(footer),
+            included_count: 0,
+            omitted_count: omitted,
+            total_bytes,
+        }
     }
 
-    /// True when no skills, templates, or themes loaded; discovery errors do
-    /// not count as resources.
+    /// Deterministic skill metadata lines for prompt injection, including each
+    /// skill directory and guidance for resolving relative paths, capped at
+    /// [`DEFAULT_SKILLS_METADATA_MAX_BYTES`].
+    pub fn skills_metadata_body(&self) -> Option<String> {
+        self.skills_metadata_body_with_budget(Some(DEFAULT_SKILLS_METADATA_MAX_BYTES))
+    }
+
+    /// Like [`Self::skills_metadata_body`], with an explicit byte budget
+    /// (`None` disables truncation).
+    pub fn skills_metadata_body_with_budget(&self, max_bytes: Option<usize>) -> Option<String> {
+        self.render_skills_metadata(max_bytes).body
+    }
+
+    /// True when no skills, templates, or themes loaded; discovery errors and
+    /// diagnostics do not count as resources.
     pub fn is_empty(&self) -> bool {
         self.skills.is_empty() && self.templates.is_empty() && self.themes.is_empty()
     }
@@ -255,19 +339,30 @@ pub trait ResourceLoader: Send + Sync {
     fn load(&self, layout: &WorkspaceLayout, project_trusted: bool) -> ResourceSet;
 }
 
-/// Default loader backed by filesystem discovery in [`load_resources`].
-#[derive(Debug, Clone, Copy, Default)]
-pub struct DefaultResourceLoader;
+/// Default loader backed by filesystem discovery in
+/// [`load_resources_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct DefaultResourceLoader {
+    options: ResourceLoadOptions,
+}
 
 impl DefaultResourceLoader {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    pub fn with_options(options: ResourceLoadOptions) -> Self {
+        Self { options }
+    }
+
+    pub fn options(&self) -> &ResourceLoadOptions {
+        &self.options
     }
 }
 
 impl ResourceLoader for DefaultResourceLoader {
     fn load(&self, layout: &WorkspaceLayout, project_trusted: bool) -> ResourceSet {
-        load_resources(layout, project_trusted)
+        load_resources_with_options(layout, project_trusted, &self.options)
     }
 }
 
@@ -277,46 +372,158 @@ impl ResourceLoader for DefaultResourceLoader {
 /// all lists are emitted sorted by name so callers see deterministic output
 /// regardless of load order.
 pub fn load_resources(layout: &WorkspaceLayout, project_trusted: bool) -> ResourceSet {
+    load_resources_with_options(layout, project_trusted, &ResourceLoadOptions::default())
+}
+
+/// Discover resources with explicit composable options (optional
+/// `.agents/skills` roots, extra skill directories, trust gating, canonical
+/// root deduplication, and deterministic collision/skip diagnostics).
+///
+/// Skill precedence (low to high):
+/// 1. user layout skills
+/// 2. user `.agents/skills` (when enabled and configured)
+/// 3. user extra skill dirs (untrusted-ok)
+/// 4. project layout skills (when trusted)
+/// 5. project `.agents/skills` (when enabled and trusted)
+/// 6. project extra skill dirs (when trusted)
+/// 7. extension-source extra skill dirs
+pub fn load_resources_with_options(
+    layout: &WorkspaceLayout,
+    project_trusted: bool,
+    options: &ResourceLoadOptions,
+) -> ResourceSet {
     let mut skills = BTreeMap::new();
     let mut templates = BTreeMap::new();
     let mut themes = BTreeMap::new();
     let mut errors = Vec::new();
+    let mut diagnostics = Vec::new();
 
+    let mut skill_roots: Vec<SkillDirSpec> = Vec::new();
     if let Some(dir) = layout.user_skills_dir() {
-        load_skills(&dir, ResourceSource::User, &mut skills, &mut errors);
+        skill_roots.push(SkillDirSpec::new(dir, ResourceSource::User, false));
     }
-    if let Some(dir) = layout.user_prompts_dir() {
-        load_templates(&dir, ResourceSource::User, &mut templates, &mut errors);
+    if options.include_agents_skills
+        && let Some(dir) = &options.user_agents_skills_dir
+    {
+        skill_roots.push(SkillDirSpec::new(dir.clone(), ResourceSource::User, false));
     }
-    if let Some(dir) = layout.user_themes_dir() {
-        load_themes(&dir, ResourceSource::User, &mut themes, &mut errors);
+    for spec in &options.extra_skill_dirs {
+        if spec.source == ResourceSource::User && !spec.requires_trust {
+            skill_roots.push(spec.clone());
+        }
     }
-    if project_trusted {
-        load_skills(
-            &layout.skills_dir(),
+    skill_roots.push(SkillDirSpec::new(
+        layout.skills_dir(),
+        ResourceSource::Project,
+        true,
+    ));
+    if options.include_agents_skills {
+        skill_roots.push(SkillDirSpec::new(
+            layout.workspace_root().join(".agents").join("skills"),
             ResourceSource::Project,
+            true,
+        ));
+    }
+    for spec in &options.extra_skill_dirs {
+        if spec.source == ResourceSource::Project
+            || (spec.source == ResourceSource::User && spec.requires_trust)
+        {
+            skill_roots.push(spec.clone());
+        }
+    }
+    for spec in &options.extra_skill_dirs {
+        if spec.source == ResourceSource::Extension {
+            skill_roots.push(spec.clone());
+        }
+    }
+
+    let mut seen_canonical_roots: HashSet<PathBuf> = HashSet::new();
+    for spec in skill_roots {
+        if spec.requires_trust && !project_trusted {
+            if fs::symlink_metadata(&spec.path).is_ok() {
+                diagnostics.push(ResourceDiagnostic::untrusted_skipped(
+                    &spec.path,
+                    format!("skipped untrusted skill directory {}", spec.path.display()),
+                ));
+            }
+            continue;
+        }
+        match fs::symlink_metadata(&spec.path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                // Let `load_skills` record the symlink rejection once per path.
+                let path = spec.path.clone();
+                if seen_canonical_roots.insert(path.clone()) {
+                    load_skills(
+                        &path,
+                        spec.source,
+                        &mut skills,
+                        &mut errors,
+                        &mut diagnostics,
+                    );
+                }
+                continue;
+            }
+            Ok(_) => {
+                if let Ok(canonical) = fs::canonicalize(&spec.path)
+                    && !seen_canonical_roots.insert(canonical)
+                {
+                    continue;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {}
+        }
+        load_skills(
+            &spec.path,
+            spec.source,
             &mut skills,
             &mut errors,
+            &mut diagnostics,
         );
+    }
+
+    if let Some(dir) = layout.user_prompts_dir() {
+        load_templates(
+            &dir,
+            ResourceSource::User,
+            &mut templates,
+            &mut errors,
+            &mut diagnostics,
+        );
+    }
+    if let Some(dir) = layout.user_themes_dir() {
+        load_themes(
+            &dir,
+            ResourceSource::User,
+            &mut themes,
+            &mut errors,
+            &mut diagnostics,
+        );
+    }
+    if project_trusted {
         load_templates(
             &layout.prompts_dir(),
             ResourceSource::Project,
             &mut templates,
             &mut errors,
+            &mut diagnostics,
         );
         load_themes(
             &layout.themes_dir(),
             ResourceSource::Project,
             &mut themes,
             &mut errors,
+            &mut diagnostics,
         );
     }
 
+    sort_diagnostics(&mut diagnostics);
     ResourceSet {
         skills: skills.into_values().collect(),
         templates: templates.into_values().collect(),
         themes: themes.into_values().collect(),
         errors,
+        diagnostics,
     }
 }
 
@@ -369,27 +576,44 @@ fn sorted_entries(
     entries
 }
 
+pub(crate) fn is_ignored_skill_subdir(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|text| text.starts_with('.') || text.starts_with('_'))
+}
+
 fn load_skills(
     dir: &Path,
     source: ResourceSource,
     skills: &mut BTreeMap<String, Skill>,
     errors: &mut Vec<ResourceError>,
+    diagnostics: &mut Vec<ResourceDiagnostic>,
 ) {
-    for (_, entry_path) in sorted_entries(dir, errors) {
+    for (entry_name, entry_path) in sorted_entries(dir, errors) {
+        if is_ignored_skill_subdir(&entry_name) {
+            continue;
+        }
         let metadata = match fs::symlink_metadata(&entry_path) {
             Ok(metadata) => metadata,
             Err(err) => {
-                errors.push(ResourceError::new(
+                let message = format!("failed to read metadata: {err}");
+                errors.push(ResourceError::new(&entry_path, message.clone()));
+                diagnostics.push(ResourceDiagnostic::parse_error(
+                    ResourceKind::Skill,
+                    None,
                     &entry_path,
-                    format!("failed to read metadata: {err}"),
+                    message,
                 ));
                 continue;
             }
         };
         if metadata.file_type().is_symlink() {
-            errors.push(ResourceError::new(
+            let message = "symbolic links are not allowed in resource directories";
+            errors.push(ResourceError::new(&entry_path, message));
+            diagnostics.push(ResourceDiagnostic::parse_error(
+                ResourceKind::Skill,
+                None,
                 &entry_path,
-                "symbolic links are not allowed in resource directories",
+                message,
             ));
             continue;
         }
@@ -401,33 +625,56 @@ fn load_skills(
             Ok(metadata) => metadata,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 errors.push(ResourceError::new(&path, "missing SKILL.md"));
+                diagnostics.push(ResourceDiagnostic::missing_skill_file(
+                    &path,
+                    "missing SKILL.md",
+                ));
                 continue;
             }
             Err(err) => {
-                errors.push(ResourceError::new(
+                let message = format!("failed to read metadata: {err}");
+                errors.push(ResourceError::new(&path, message.clone()));
+                diagnostics.push(ResourceDiagnostic::parse_error(
+                    ResourceKind::Skill,
+                    None,
                     &path,
-                    format!("failed to read metadata: {err}"),
+                    message,
                 ));
                 continue;
             }
         };
         if metadata.file_type().is_symlink() {
-            errors.push(ResourceError::new(
+            let message = "SKILL.md must not be a symbolic link";
+            errors.push(ResourceError::new(&path, message));
+            diagnostics.push(ResourceDiagnostic::parse_error(
+                ResourceKind::Skill,
+                None,
                 &path,
-                "SKILL.md must not be a symbolic link",
+                message,
             ));
             continue;
         }
         if !metadata.is_file() {
-            errors.push(ResourceError::new(&path, "SKILL.md is not a regular file"));
+            let message = "SKILL.md is not a regular file";
+            errors.push(ResourceError::new(&path, message));
+            diagnostics.push(ResourceDiagnostic::parse_error(
+                ResourceKind::Skill,
+                None,
+                &path,
+                message,
+            ));
             continue;
         }
         let content = match fs::read_to_string(&path) {
             Ok(content) => content,
             Err(err) => {
-                errors.push(ResourceError::new(
+                let message = format!("failed to read file: {err}");
+                errors.push(ResourceError::new(&path, message.clone()));
+                diagnostics.push(ResourceDiagnostic::parse_error(
+                    ResourceKind::Skill,
+                    None,
                     &path,
-                    format!("failed to read file: {err}"),
+                    message,
                 ));
                 continue;
             }
@@ -435,51 +682,101 @@ fn load_skills(
         let parsed = match parse_markdown(&content) {
             Ok(parsed) => parsed,
             Err(message) => {
-                errors.push(ResourceError::new(&path, message));
+                errors.push(ResourceError::new(&path, message.clone()));
+                diagnostics.push(ResourceDiagnostic::parse_error(
+                    ResourceKind::Skill,
+                    None,
+                    &path,
+                    message,
+                ));
                 continue;
             }
         };
         let Some(fields) = parsed.frontmatter else {
-            errors.push(ResourceError::new(&path, "missing frontmatter"));
+            let message = "missing frontmatter";
+            errors.push(ResourceError::new(&path, message));
+            diagnostics.push(ResourceDiagnostic::parse_error(
+                ResourceKind::Skill,
+                None,
+                &path,
+                message,
+            ));
             continue;
         };
         let name = match required_field(&fields, "name") {
             Ok(value) => value,
             Err(message) => {
-                errors.push(ResourceError::new(&path, message));
+                errors.push(ResourceError::new(&path, message.clone()));
+                diagnostics.push(ResourceDiagnostic::parse_error(
+                    ResourceKind::Skill,
+                    None,
+                    &path,
+                    message,
+                ));
                 continue;
             }
         };
         if let Err(message) = validate_skill_name(&name) {
-            errors.push(ResourceError::new(&path, message));
+            errors.push(ResourceError::new(&path, message.clone()));
+            diagnostics.push(ResourceDiagnostic::parse_error(
+                ResourceKind::Skill,
+                Some(name),
+                &path,
+                message,
+            ));
             continue;
         }
         let description = match required_field(&fields, "description") {
             Ok(value) => value,
             Err(message) => {
-                errors.push(ResourceError::new(&path, message));
+                errors.push(ResourceError::new(&path, message.clone()));
+                diagnostics.push(ResourceDiagnostic::parse_error(
+                    ResourceKind::Skill,
+                    Some(name),
+                    &path,
+                    message,
+                ));
                 continue;
             }
         };
-        skills.insert(
+        let disable_model_invocation = match fields.get_bool("disable-model-invocation") {
+            Ok(value) => value.unwrap_or(false),
+            Err(message) => {
+                errors.push(ResourceError::new(&path, message.clone()));
+                diagnostics.push(ResourceDiagnostic::parse_error(
+                    ResourceKind::Skill,
+                    Some(name),
+                    &path,
+                    message,
+                ));
+                continue;
+            }
+        };
+        let winner_path = path.clone();
+        if let Some(previous) = skills.insert(
             name.clone(),
             Skill {
-                name,
+                name: name.clone(),
                 description,
                 body: parsed.body,
                 source,
                 path,
+                disable_model_invocation,
             },
-        );
+        ) {
+            diagnostics.push(ResourceDiagnostic::collision(
+                ResourceKind::Skill,
+                name,
+                winner_path,
+                previous.path,
+            ));
+        }
     }
 }
 
-pub(crate) fn required_field(
-    fields: &BTreeMap<String, String>,
-    key: &str,
-) -> Result<String, String> {
-    match fields.get(key) {
-        Some(value) if !value.trim().is_empty() => Ok(value.clone()),
+pub(crate) fn required_field(fields: &ParsedFrontmatter, key: &str) -> Result<String, String> {
+    match fields.get_str(key)? {
+        Some(value) if !value.trim().is_empty() => Ok(value),
         Some(_) => Err(format!("frontmatter field `{key}` must not be empty")),
         None => Err(format!("missing required frontmatter field `{key}`")),
     }
@@ -501,7 +798,13 @@ pub(crate) fn validate_resource_token_name(kind: &str, name: &str) -> Result<(),
 }
 
 pub(crate) fn validate_skill_name(name: &str) -> Result<(), String> {
-    validate_resource_token_name("skill", name)
+    validate_resource_token_name("skill", name)?;
+    if name.contains(':') {
+        return Err(format!(
+            "invalid skill name `{name}`: must not contain `:` (reserved for `skill:` prefix)"
+        ));
+    }
+    Ok(())
 }
 
 fn load_templates(
@@ -509,6 +812,7 @@ fn load_templates(
     source: ResourceSource,
     templates: &mut BTreeMap<String, PromptTemplate>,
     errors: &mut Vec<ResourceError>,
+    diagnostics: &mut Vec<ResourceDiagnostic>,
 ) {
     for (_, path) in sorted_entries(dir, errors) {
         if path.extension().and_then(|ext| ext.to_str()) != Some("md") {
@@ -558,24 +862,52 @@ fn load_templates(
         let parsed = match parse_markdown(&content) {
             Ok(parsed) => parsed,
             Err(message) => {
-                errors.push(ResourceError::new(&path, message));
+                errors.push(ResourceError::new(&path, message.clone()));
+                diagnostics.push(ResourceDiagnostic::parse_error(
+                    ResourceKind::Prompt,
+                    Some(name),
+                    &path,
+                    message,
+                ));
                 continue;
             }
         };
-        let description = parsed
+        let description = match parsed
             .frontmatter
             .as_ref()
-            .and_then(|fields| fields.get("description").cloned());
-        templates.insert(
+            .map(|fields| fields.get_str("description"))
+            .transpose()
+        {
+            Ok(value) => value.flatten(),
+            Err(message) => {
+                errors.push(ResourceError::new(&path, message.clone()));
+                diagnostics.push(ResourceDiagnostic::parse_error(
+                    ResourceKind::Prompt,
+                    Some(name),
+                    &path,
+                    message,
+                ));
+                continue;
+            }
+        };
+        let winner_path = path.clone();
+        if let Some(previous) = templates.insert(
             name.clone(),
             PromptTemplate {
-                name,
+                name: name.clone(),
                 description,
                 body: parsed.body,
                 source,
                 path,
             },
-        );
+        ) {
+            diagnostics.push(ResourceDiagnostic::collision(
+                ResourceKind::Prompt,
+                name,
+                winner_path,
+                previous.path,
+            ));
+        }
     }
 }
 
@@ -584,6 +916,7 @@ fn load_themes(
     source: ResourceSource,
     themes: &mut BTreeMap<String, Theme>,
     errors: &mut Vec<ResourceError>,
+    diagnostics: &mut Vec<ResourceDiagnostic>,
 ) {
     for (_, path) in sorted_entries(dir, errors) {
         let extension = path.extension().and_then(|ext| ext.to_str());
@@ -624,9 +957,26 @@ fn load_themes(
         };
         match parse_theme_content(&path, source, &content, is_toml) {
             Ok(theme) => {
-                themes.insert(theme.name.clone(), theme);
+                let name = theme.name.clone();
+                let winner_path = theme.path.clone();
+                if let Some(previous) = themes.insert(name.clone(), theme) {
+                    diagnostics.push(ResourceDiagnostic::collision(
+                        ResourceKind::Theme,
+                        name,
+                        winner_path,
+                        previous.path,
+                    ));
+                }
             }
-            Err(message) => errors.push(ResourceError::new(&path, message)),
+            Err(message) => {
+                errors.push(ResourceError::new(&path, message.clone()));
+                diagnostics.push(ResourceDiagnostic::parse_error(
+                    ResourceKind::Theme,
+                    None,
+                    &path,
+                    message,
+                ));
+            }
         }
     }
 }

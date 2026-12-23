@@ -56,6 +56,10 @@ fn test_config(trust_project: bool) -> Config {
         model: Some("test-model".to_string()),
         provider: Some("openai".to_string()),
         trust_project,
+        resources: loom_coding_agent::config::ResourcesSettings {
+            include_agents_skills: Some(false),
+            ..Default::default()
+        },
         ..Config::default()
     };
     config.models.insert(
@@ -204,11 +208,11 @@ async fn installed_package_loads_extension_and_bundled_resources() {
         .map(|info| (info.name.as_str(), info.kind))
         .collect();
     assert!(
-        by_name.contains(&("pkg-guide", CommandKind::Skill)),
+        by_name.contains(&("skill:pkg-guide", CommandKind::Skill)),
         "{by_name:?}"
     );
     assert!(
-        by_name.contains(&("pkg-inline", CommandKind::Skill)),
+        by_name.contains(&("skill:pkg-inline", CommandKind::Skill)),
         "{by_name:?}"
     );
     assert!(

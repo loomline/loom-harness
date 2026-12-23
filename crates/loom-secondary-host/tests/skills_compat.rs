@@ -1,0 +1,142 @@
+//! Secondary-host verification for P1.1 skills ecosystem compatibility
+//! without depending on `loom-coding-agent`.
+
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use loom_app_server::SessionBackend;
+use loom_core::LoomError;
+use loom_embed::{
+    DefaultResourceLoader, EmbeddingBuilder, ResourceDiagnosticCode, ResourceLoadOptions,
+    ResourceSource, RuntimeConfig, RuntimeHooks, RuntimeSessionBackend, SkillDirSpec,
+};
+use loom_protocol::results::{CommandKind, CommandOutputAction};
+use loom_runtime::session::CommandHandler;
+use loom_testing::ScriptedProvider;
+use tempfile::tempdir;
+
+fn write_file(path: &Path, content: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, content).unwrap();
+}
+
+struct ShadowCommand;
+
+#[async_trait]
+impl CommandHandler for ShadowCommand {
+    fn description(&self) -> &str {
+        "Shadows bare skill name"
+    }
+
+    async fn handle(&self, _args: &str) -> Result<String, LoomError> {
+        Ok("shadow-output".to_string())
+    }
+}
+
+#[tokio::test]
+async fn secondary_host_configures_agents_skills_diagnostics_and_skill_prefix() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    let config_dir = dir.path().join("config");
+    let user_agents = dir.path().join("home/.agents/skills");
+    let extra_dir = dir.path().join("extra");
+
+    write_file(
+        &user_agents.join("review/SKILL.md"),
+        "---\nname: review\ndescription: User review\n---\nUSER REVIEW BODY\n",
+    );
+    write_file(
+        &workspace.join(".agents/skills/review/SKILL.md"),
+        "---\nname: review\ndescription: Project review\n---\nPROJECT REVIEW BODY\n",
+    );
+    write_file(
+        &extra_dir.join("manual/SKILL.md"),
+        "---\nname: manual\ndescription: Manual only skill\ndisable-model-invocation: true\n---\nMANUAL BODY\n",
+    );
+
+    let loader = Arc::new(DefaultResourceLoader::with_options(
+        ResourceLoadOptions::new()
+            .with_agents_skills(true)
+            .with_user_agents_skills_dir(&user_agents)
+            .with_extra_skill_dir(SkillDirSpec::new(&extra_dir, ResourceSource::User, false)),
+    ));
+
+    let config = RuntimeConfig {
+        model: Some("test-model".to_string()),
+        provider: Some("openai".to_string()),
+        trust_project: true,
+        ..RuntimeConfig::default()
+    };
+    let hooks = RuntimeHooks::new()
+        .with_command_handler("review", Arc::new(ShadowCommand))
+        .with_skills_metadata_max_bytes(Some(10));
+
+    let session = EmbeddingBuilder::new(&workspace)
+        .with_config(config)
+        .with_state_dir_name(".host")
+        .with_config_dir(&config_dir)
+        .with_model_catalog(loom_providers::ModelCatalog::builtin())
+        .with_provider(Arc::new(ScriptedProvider::new(vec![])))
+        .with_resource_loader(loader)
+        .with_hooks(hooks)
+        .without_extensions()
+        .build_session()
+        .unwrap();
+
+    let mut backend = RuntimeSessionBackend::new(session.into_session());
+
+    // command_infos and protocol_command_infos both emit canonical skill:<name>.
+    let cmds = backend.session().command_infos();
+    let review_skill = cmds.iter().find(|c| c.name == "skill:review").unwrap();
+    assert_eq!(review_skill.kind, CommandKind::Skill);
+    assert_eq!(
+        review_skill.output_action,
+        CommandOutputAction::SubmitToModel
+    );
+    assert_eq!(review_skill.source.as_deref(), Some("skills/review"));
+    assert!(cmds.iter().any(|c| c.name == "skill:manual"));
+
+    let proto_cmds = backend.list_commands("s").await.unwrap();
+    assert!(proto_cmds.iter().any(|c| c.name == "skill:review"));
+    assert!(proto_cmds.iter().any(|c| c.name == "skill:manual"));
+
+    // Bare /review runs the shadowing handler; /skill:review bypasses it.
+    assert_eq!(
+        backend.run_command("s", "review", "").await.unwrap(),
+        "shadow-output"
+    );
+    let bypassed = backend.run_command("s", "skill:review", "").await.unwrap();
+    assert!(bypassed.contains("PROJECT REVIEW BODY"), "{bypassed}");
+
+    // disable-model-invocation skill still works via /skill:<name>.
+    let manual = backend.run_command("s", "skill:manual", "").await.unwrap();
+    assert!(manual.contains("MANUAL BODY"), "{manual}");
+
+    // Diagnostics surface collision + metadata truncation in both session_info and resource_diagnostics.
+    let diags = backend.resource_diagnostics();
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == ResourceDiagnosticCode::Collision.as_str()
+                && d.name.as_deref() == Some("review")),
+        "{diags:?}"
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == ResourceDiagnosticCode::MetadataTruncated.as_str()),
+        "{diags:?}"
+    );
+
+    let info = backend.session_info();
+    let meta_diags = info
+        .metadata
+        .get("resource_diagnostics")
+        .and_then(|v| v.as_array())
+        .expect("resource_diagnostics in session_info.metadata");
+    assert_eq!(meta_diags.len(), diags.len());
+}

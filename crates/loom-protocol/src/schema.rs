@@ -955,10 +955,42 @@ fn definitions() -> Value {
         ),
     );
     add(
+        "DiagnosticSeverity",
+        enum_strings(&["error", "warning", "info"]),
+    );
+    add(
+        "ResourceDiagnosticInfo",
+        object(
+            &["code", "severity", "path", "message"],
+            vec![
+                ("code", string()),
+                ("severity", reference("DiagnosticSeverity")),
+                ("kind", string()),
+                ("name", string()),
+                ("path", string()),
+                ("replaced_path", string()),
+                ("message", string()),
+            ],
+        ),
+    );
+    add(
         "CommandListResult",
         object(
             &["commands"],
-            vec![("commands", array(reference("CommandInfo")))],
+            vec![
+                ("commands", array(reference("CommandInfo"))),
+                ("diagnostics", array(reference("ResourceDiagnosticInfo"))),
+            ],
+        ),
+    );
+    add(
+        "ExtensionReloadResult",
+        object(
+            &["reloaded"],
+            vec![
+                ("reloaded", boolean()),
+                ("diagnostics", array(reference("ResourceDiagnosticInfo"))),
+            ],
         ),
     );
 

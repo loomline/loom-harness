@@ -188,13 +188,23 @@ fn validate_declared_resources(root: &Path, manifest: &AbiManifest) -> PackageRe
         let meta = symlink_metadata_checked(root, &path, "skill", &manifest.name, relative)?;
         if meta.is_dir() {
             let skill_file = path.join("SKILL.md");
-            require_regular_file(
-                root,
-                &skill_file,
-                "skill",
-                &manifest.name,
-                &format!("{relative}/SKILL.md"),
-            )?;
+            match fs::symlink_metadata(&skill_file) {
+                Ok(_) => {
+                    require_regular_file(
+                        root,
+                        &skill_file,
+                        "skill",
+                        &manifest.name,
+                        &format!("{relative}/SKILL.md"),
+                    )?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    validate_skill_root(root, &path, &manifest.name, relative)?;
+                }
+                Err(error) => {
+                    return Err(io_error("inspect declared resource", &skill_file, error));
+                }
+            }
         } else if meta.is_file() {
             require_markdown(&path, "skill", &manifest.name, relative)?;
         } else {
@@ -218,6 +228,73 @@ fn validate_declared_resources(root: &Path, manifest: &AbiManifest) -> PackageRe
         let path = root.join(relative);
         require_regular_file(root, &path, "subagent definition", &manifest.name, relative)?;
         validate_subagent_definition(&path, &manifest.name, relative)?;
+    }
+    Ok(())
+}
+
+fn validate_skill_root(
+    root: &Path,
+    dir: &Path,
+    package: &str,
+    relative: &str,
+) -> PackageResult<()> {
+    let canonical_root =
+        fs::canonicalize(root).map_err(|error| io_error("resolve package root", root, error))?;
+    let canonical_dir =
+        fs::canonicalize(dir).map_err(|error| io_error("resolve skill root", dir, error))?;
+    if !canonical_dir.starts_with(&canonical_root) {
+        return Err(invalid_request(format!(
+            "package `{package}` skill root `{relative}` escapes the package directory"
+        )));
+    }
+    let read_dir =
+        fs::read_dir(dir).map_err(|error| io_error("read skill root directory", dir, error))?;
+    let mut entries = Vec::new();
+    for entry in read_dir {
+        let entry =
+            entry.map_err(|error| io_error("read skill root directory entry", dir, error))?;
+        entries.push((entry.file_name(), entry.path()));
+    }
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut valid_skills = 0usize;
+    for (name, entry_path) in entries {
+        if name
+            .to_str()
+            .is_some_and(|text| text.starts_with('.') || text.starts_with('_'))
+        {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&entry_path)
+            .map_err(|error| io_error("inspect skill root entry", &entry_path, error))?;
+        let entry_rel = format!("{relative}/{}", name.to_string_lossy());
+        if meta.file_type().is_symlink() {
+            return Err(invalid_request(format!(
+                "package `{package}` skill `{entry_rel}` must not be a symbolic link"
+            )));
+        }
+        if !meta.is_dir() {
+            continue;
+        }
+        let skill_file = entry_path.join("SKILL.md");
+        match fs::symlink_metadata(&skill_file) {
+            Ok(_) => {
+                require_regular_file(
+                    root,
+                    &skill_file,
+                    "skill",
+                    package,
+                    &format!("{entry_rel}/SKILL.md"),
+                )?;
+                valid_skills += 1;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(io_error("inspect declared resource", &skill_file, error)),
+        }
+    }
+    if valid_skills == 0 {
+        return Err(invalid_request(format!(
+            "package `{package}` skill root `{relative}` contains no valid skills"
+        )));
     }
     Ok(())
 }

@@ -13,7 +13,8 @@ use async_trait::async_trait;
 use loom_core::LoomError;
 use serde::{Deserialize, Serialize};
 
-use crate::filter::{ResourceFilterSet, ResourceScope};
+use crate::diagnostics::{ResourceDiagnostic, sort_diagnostics};
+use crate::filter::{ResourceFilterSet, ResourceKind, ResourceScope};
 use crate::resources::{
     PromptTemplate, ResourceError, ResourceSet, ResourceSource, Skill, Theme,
     validate_resource_token_name, validate_skill_name, validate_theme_name,
@@ -34,6 +35,8 @@ pub struct SkillContribution {
     pub name: String,
     pub description: String,
     pub body: String,
+    #[serde(default)]
+    pub disable_model_invocation: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,13 +99,29 @@ pub async fn apply_discovery_hooks(
         .map(|theme| (theme.name.clone(), theme))
         .collect();
     let mut errors = base.errors;
+    let mut diagnostics = base.diagnostics;
 
     for hook in hooks {
         match hook.discover(context, filter).await {
             Ok(discovered) => {
-                merge_skills(discovered.skills, &mut skills, &mut errors);
-                merge_templates(discovered.templates, &mut templates, &mut errors);
-                merge_themes(discovered.themes, &mut themes, &mut errors);
+                merge_skills(
+                    discovered.skills,
+                    &mut skills,
+                    &mut errors,
+                    &mut diagnostics,
+                );
+                merge_templates(
+                    discovered.templates,
+                    &mut templates,
+                    &mut errors,
+                    &mut diagnostics,
+                );
+                merge_themes(
+                    discovered.themes,
+                    &mut themes,
+                    &mut errors,
+                    &mut diagnostics,
+                );
             }
             Err(err) => errors.push(ResourceError::new(
                 context.workspace.clone(),
@@ -111,11 +130,13 @@ pub async fn apply_discovery_hooks(
         }
     }
 
+    sort_diagnostics(&mut diagnostics);
     let mut result = ResourceSet {
         skills: skills.into_values().collect(),
         templates: templates.into_values().collect(),
         themes: themes.into_values().collect(),
         errors,
+        diagnostics,
     };
     filter.apply(&mut result, ResourceScope::All);
     result
@@ -136,6 +157,7 @@ fn merge_skills(
     contributions: Vec<SkillContribution>,
     skills: &mut BTreeMap<String, Skill>,
     errors: &mut Vec<ResourceError>,
+    diagnostics: &mut Vec<ResourceDiagnostic>,
 ) {
     for contribution in contributions {
         if let Err(message) = validate_skill_name(&contribution.name) {
@@ -151,16 +173,25 @@ fn merge_skills(
             continue;
         }
         let name = contribution.name;
-        skills.insert(
+        let path = extension_path();
+        if let Some(previous) = skills.insert(
             name.clone(),
             Skill {
-                name,
+                name: name.clone(),
                 description: contribution.description,
                 body: contribution.body,
                 source: ResourceSource::Extension,
-                path: extension_path(),
+                path: path.clone(),
+                disable_model_invocation: contribution.disable_model_invocation,
             },
-        );
+        ) {
+            diagnostics.push(ResourceDiagnostic::collision(
+                ResourceKind::Skill,
+                name,
+                path,
+                previous.path,
+            ));
+        }
     }
 }
 
@@ -168,6 +199,7 @@ fn merge_templates(
     contributions: Vec<PromptContribution>,
     templates: &mut BTreeMap<String, PromptTemplate>,
     errors: &mut Vec<ResourceError>,
+    diagnostics: &mut Vec<ResourceDiagnostic>,
 ) {
     for contribution in contributions {
         if let Err(message) = validate_resource_token_name("prompt", &contribution.name) {
@@ -175,16 +207,24 @@ fn merge_templates(
             continue;
         }
         let name = contribution.name;
-        templates.insert(
+        let path = extension_path();
+        if let Some(previous) = templates.insert(
             name.clone(),
             PromptTemplate {
-                name,
+                name: name.clone(),
                 description: contribution.description,
                 body: contribution.body,
                 source: ResourceSource::Extension,
-                path: extension_path(),
+                path: path.clone(),
             },
-        );
+        ) {
+            diagnostics.push(ResourceDiagnostic::collision(
+                ResourceKind::Prompt,
+                name,
+                path,
+                previous.path,
+            ));
+        }
     }
 }
 
@@ -192,6 +232,7 @@ fn merge_themes(
     contributions: Vec<ThemeContribution>,
     themes: &mut BTreeMap<String, Theme>,
     errors: &mut Vec<ResourceError>,
+    diagnostics: &mut Vec<ResourceDiagnostic>,
 ) {
     for contribution in contributions {
         if let Err(message) = validate_theme_name(&contribution.name) {
@@ -218,15 +259,23 @@ fn merge_themes(
             }
         }
         let name = contribution.name;
-        themes.insert(
+        let path = extension_path();
+        if let Some(previous) = themes.insert(
             name.clone(),
             Theme {
-                name,
+                name: name.clone(),
                 description: contribution.description,
                 data: contribution.data,
                 source: ResourceSource::Extension,
-                path: extension_path(),
+                path: path.clone(),
             },
-        );
+        ) {
+            diagnostics.push(ResourceDiagnostic::collision(
+                ResourceKind::Theme,
+                name,
+                path,
+                previous.path,
+            ));
+        }
     }
 }

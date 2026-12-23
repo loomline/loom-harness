@@ -1,16 +1,52 @@
-use std::collections::BTreeMap;
+use serde_yaml_ng::{Mapping, Value};
+
+/// Parsed YAML frontmatter mapping.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct ParsedFrontmatter {
+    fields: Mapping,
+}
+
+impl ParsedFrontmatter {
+    pub(crate) fn from_mapping(fields: Mapping) -> Self {
+        Self { fields }
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<&Value> {
+        self.fields.get(Value::String(key.to_string()))
+    }
+
+    /// Return a string field when present. Absent or YAML `null` returns
+    /// `Ok(None)`; any non-string scalar/collection returns an error.
+    pub(crate) fn get_str(&self, key: &str) -> Result<Option<String>, String> {
+        match self.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(value)) => Ok(Some(value.clone())),
+            Some(_) => Err(format!("frontmatter field `{key}` must be a string")),
+        }
+    }
+
+    /// Return a strict YAML boolean field when present. Non-boolean values
+    /// (such as `"yes"`, `"true"`, integers, or `null`) return an error.
+    pub(crate) fn get_bool(&self, key: &str) -> Result<Option<bool>, String> {
+        match self.get(key) {
+            None => Ok(None),
+            Some(Value::Bool(value)) => Ok(Some(*value)),
+            Some(_) => Err(format!("frontmatter field `{key}` must be a boolean")),
+        }
+    }
+}
 
 /// Result of parsing a resource markdown file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ParsedMarkdown {
     /// `None` when the file does not start with a frontmatter delimiter.
-    pub(crate) frontmatter: Option<BTreeMap<String, String>>,
+    pub(crate) frontmatter: Option<ParsedFrontmatter>,
     pub(crate) body: String,
 }
 
-/// Minimal YAML-like frontmatter parser. Only flat top-level `key: value`
-/// lines are supported: nested mappings, lists, and multiline values are
-/// intentionally out of scope because resource files only need flat metadata.
+/// Parse optional YAML frontmatter delimited by `---` lines followed by a
+/// markdown body. Supports `\r\n` and `\n`, multiline scalars, quoted values,
+/// comments, and unknown extension fields.
 pub(crate) fn parse_markdown(input: &str) -> Result<ParsedMarkdown, String> {
     let mut lines = input.split_inclusive('\n');
     let Some(first) = lines.next() else {
@@ -26,52 +62,39 @@ pub(crate) fn parse_markdown(input: &str) -> Result<ParsedMarkdown, String> {
         });
     }
 
-    let mut frontmatter = BTreeMap::new();
-    let mut consumed = first.len();
+    let frontmatter_start = first.len();
+    let mut consumed = frontmatter_start;
     for line in lines {
         let line_start = consumed;
         consumed += line.len();
         let stripped = strip_line_ending(line);
         if stripped == "---" {
+            let yaml_source = &input[frontmatter_start..line_start];
             let content_end = line_start + stripped.len();
+            let frontmatter = parse_yaml_mapping(yaml_source)?;
             return Ok(ParsedMarkdown {
                 frontmatter: Some(frontmatter),
                 body: normalize_body(&input[content_end..]),
             });
         }
-        parse_field(stripped, &mut frontmatter)?;
     }
     Err("frontmatter is missing a closing `---` delimiter".to_string())
 }
 
-fn parse_field(line: &str, fields: &mut BTreeMap<String, String>) -> Result<(), String> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() || trimmed.starts_with('#') {
-        return Ok(());
+fn parse_yaml_mapping(source: &str) -> Result<ParsedFrontmatter, String> {
+    if source
+        .lines()
+        .all(|line| line.trim().is_empty() || line.trim_start().starts_with('#'))
+    {
+        return Ok(ParsedFrontmatter::default());
     }
-    let Some((key, value)) = trimmed.split_once(':') else {
-        return Err(format!(
-            "malformed frontmatter line (expected `key: value`): {trimmed}"
-        ));
-    };
-    let key = key.trim();
-    if key.is_empty() {
-        return Err(format!("malformed frontmatter line (empty key): {trimmed}"));
+    let value: Value =
+        serde_yaml_ng::from_str(source).map_err(|err| format!("malformed frontmatter: {err}"))?;
+    match value {
+        Value::Null => Ok(ParsedFrontmatter::default()),
+        Value::Mapping(mapping) => Ok(ParsedFrontmatter::from_mapping(mapping)),
+        _ => Err("malformed frontmatter: expected a YAML mapping".to_string()),
     }
-    fields.insert(key.to_string(), unquote(value.trim()).to_string());
-    Ok(())
-}
-
-fn unquote(value: &str) -> &str {
-    if value.len() >= 2 {
-        let bytes = value.as_bytes();
-        let first = bytes[0];
-        let last = bytes[value.len() - 1];
-        if (first == b'"' && last == b'"') || (first == b'\'' && last == b'\'') {
-            return &value[1..value.len() - 1];
-        }
-    }
-    value
 }
 
 fn strip_line_ending(line: &str) -> &str {
@@ -98,17 +121,76 @@ mod tests {
 
     #[test]
     fn parses_quoted_values_comments_blanks_and_trims_body() {
-        let input = "---\nname: \"alpha\"\ndescription: 'Quoted: value'\n# comment\n\nplain: value\n---\nLine one\n\nLine two\n\n";
+        let input = "---\nname: \"alpha\"\ndescription: 'Quoted: value'\n# comment\n\nplain: value # inline comment\n---\nLine one\n\nLine two\n\n";
         let parsed = parse_markdown(input).unwrap();
         let fields = parsed.frontmatter.unwrap();
-        assert_eq!(fields.get("name").map(String::as_str), Some("alpha"));
+        assert_eq!(fields.get_str("name").unwrap().as_deref(), Some("alpha"));
         assert_eq!(
-            fields.get("description").map(String::as_str),
+            fields.get_str("description").unwrap().as_deref(),
             Some("Quoted: value")
         );
-        assert_eq!(fields.get("plain").map(String::as_str), Some("value"));
-        assert_eq!(fields.len(), 3);
+        assert_eq!(fields.get_str("plain").unwrap().as_deref(), Some("value"));
         assert_eq!(parsed.body, "Line one\n\nLine two");
+    }
+
+    #[test]
+    fn parses_multiline_scalars_unknown_fields_and_crlf() {
+        let input = "---\r\nname: multi\r\ndescription: >\r\n  First line\r\n  second line\r\nallowed-tools:\r\n  - read\r\n  - grep\r\nmetadata:\r\n  owner: team\r\ndisable-model-invocation: true\r\n---\r\nBody line\r\n";
+        let parsed = parse_markdown(input).unwrap();
+        let fields = parsed.frontmatter.unwrap();
+        assert_eq!(fields.get_str("name").unwrap().as_deref(), Some("multi"));
+        assert_eq!(
+            fields.get_str("description").unwrap().as_deref(),
+            Some("First line second line\n")
+        );
+        assert_eq!(
+            fields.get_bool("disable-model-invocation").unwrap(),
+            Some(true)
+        );
+        assert_eq!(parsed.body, "Body line");
+    }
+
+    #[test]
+    fn parses_literal_block_and_escapes() {
+        let input = "---\nname: \"esc\\\"name\"\ndescription: |\n  line 1\n  line 2\n---\nbody";
+        let parsed = parse_markdown(input).unwrap();
+        let fields = parsed.frontmatter.unwrap();
+        assert_eq!(
+            fields.get_str("name").unwrap().as_deref(),
+            Some("esc\"name")
+        );
+        assert_eq!(
+            fields.get_str("description").unwrap().as_deref(),
+            Some("line 1\nline 2\n")
+        );
+    }
+
+    #[test]
+    fn empty_frontmatter_produces_empty_mapping() {
+        let parsed = parse_markdown("---\n---\nbody").unwrap();
+        let fields = parsed.frontmatter.unwrap();
+        assert_eq!(fields.get_str("name").unwrap(), None);
+        assert_eq!(parsed.body, "body");
+    }
+
+    #[test]
+    fn non_mapping_root_and_bad_types_are_errors() {
+        let err = parse_markdown("---\n- a\n- b\n---\nbody").unwrap_err();
+        assert!(err.contains("mapping"), "unexpected error: {err}");
+
+        let err = parse_markdown("---\nnot a field\n---\nbody").unwrap_err();
+        assert!(err.contains("malformed"), "unexpected error: {err}");
+
+        let parsed =
+            parse_markdown("---\nname: 42\ndisable-model-invocation: \"yes\"\n---\nbody").unwrap();
+        let fields = parsed.frontmatter.unwrap();
+        assert!(fields.get_str("name").unwrap_err().contains("string"));
+        assert!(
+            fields
+                .get_bool("disable-model-invocation")
+                .unwrap_err()
+                .contains("boolean")
+        );
     }
 
     #[test]
@@ -118,23 +200,9 @@ mod tests {
     }
 
     #[test]
-    fn line_without_colon_is_an_error() {
-        let err = parse_markdown("---\nnot a field\n---\nbody").unwrap_err();
-        assert!(err.contains("malformed"), "unexpected error: {err}");
-    }
-
-    #[test]
     fn without_frontmatter_whole_file_is_body() {
         let parsed = parse_markdown("\nHello {{name}}\n\n").unwrap();
         assert!(parsed.frontmatter.is_none());
         assert_eq!(parsed.body, "Hello {{name}}");
-    }
-
-    #[test]
-    fn mismatched_quotes_are_preserved() {
-        let parsed = parse_markdown("---\nname: \"alpha'\n---\n").unwrap();
-        let fields = parsed.frontmatter.unwrap();
-        assert_eq!(fields.get("name").map(String::as_str), Some("\"alpha'"));
-        assert_eq!(parsed.body, "");
     }
 }

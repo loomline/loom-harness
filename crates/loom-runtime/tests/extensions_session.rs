@@ -25,6 +25,7 @@ fn test_skill(name: &str, body: &str, source: ResourceSource) -> Skill {
         body: body.to_string(),
         source,
         path: PathBuf::from(format!("/tmp/{name}.md")),
+        disable_model_invocation: false,
     }
 }
 
@@ -65,6 +66,7 @@ impl AbiResourceDiscoveryHook for CountingDiscoveryHook {
                 name: "hook-skill".to_string(),
                 description: "from hook".to_string(),
                 body: "hook body".to_string(),
+                disable_model_invocation: false,
             }],
             templates: vec![PromptContribution {
                 name: "hook-tpl".to_string(),

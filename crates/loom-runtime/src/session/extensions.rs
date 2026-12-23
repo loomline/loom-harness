@@ -297,7 +297,7 @@ impl RuntimeSession {
         }
         for skill in &self.resources.skills {
             push(ProtocolCommandInfo {
-                name: skill.name.clone(),
+                name: format!("skill:{}", skill.name),
                 description: skill.description.clone(),
                 kind: CommandKind::Skill,
                 source: Some(format!("skills/{}", skill.name)),
@@ -323,6 +323,79 @@ impl RuntimeSession {
         }
         commands.sort_by(|left, right| left.name.cmp(&right.name));
         commands
+    }
+
+    /// Effective byte budget for skill metadata rendering and truncation
+    /// diagnostics.
+    pub fn skills_metadata_budget(&self) -> Option<usize> {
+        self.hook_config
+            .skills_metadata_max_bytes
+            .unwrap_or(Some(loom_resources::DEFAULT_SKILLS_METADATA_MAX_BYTES))
+    }
+
+    /// Combined, deduplicated, deterministically sorted resource diagnostics
+    /// (discovery diagnostics, unrepresented load errors, and metadata
+    /// truncation warnings).
+    pub fn resource_diagnostics(&self) -> Vec<loom_resources::ResourceDiagnostic> {
+        use loom_resources::{
+            ResourceDiagnostic, ResourceDiagnosticCode, ResourceDiagnosticSeverity,
+            sort_diagnostics,
+        };
+        let mut diagnostics = self.resources.diagnostics.clone();
+        for error in &self.resources.errors {
+            let already_present = diagnostics
+                .iter()
+                .any(|diag| diag.path == error.path && diag.message == error.message);
+            if !already_present {
+                diagnostics.push(ResourceDiagnostic {
+                    code: ResourceDiagnosticCode::Other,
+                    severity: ResourceDiagnosticSeverity::Error,
+                    kind: None,
+                    name: None,
+                    path: error.path.clone(),
+                    replaced_path: None,
+                    message: error.message.clone(),
+                });
+            }
+        }
+        let budget = self.skills_metadata_budget();
+        let render = self.resources.render_skills_metadata(budget);
+        if render.omitted_count > 0
+            && let Some(max_bytes) = budget
+        {
+            diagnostics.push(ResourceDiagnostic::metadata_truncated(
+                render.omitted_count,
+                max_bytes,
+            ));
+        }
+        sort_diagnostics(&mut diagnostics);
+        diagnostics.dedup();
+        diagnostics
+    }
+
+    /// Resource diagnostics shaped for wire protocol responses and
+    /// `SessionInfo.metadata`.
+    pub fn protocol_resource_diagnostics(
+        &self,
+    ) -> Vec<loom_protocol::results::ResourceDiagnosticInfo> {
+        use loom_protocol::results::{DiagnosticSeverity, ResourceDiagnosticInfo};
+        use loom_resources::ResourceDiagnosticSeverity;
+        self.resource_diagnostics()
+            .into_iter()
+            .map(|diag| ResourceDiagnosticInfo {
+                code: diag.code.as_str().to_string(),
+                severity: match diag.severity {
+                    ResourceDiagnosticSeverity::Error => DiagnosticSeverity::Error,
+                    ResourceDiagnosticSeverity::Warning => DiagnosticSeverity::Warning,
+                    ResourceDiagnosticSeverity::Info => DiagnosticSeverity::Info,
+                },
+                kind: diag.kind.map(|kind| kind.as_str().to_string()),
+                name: diag.name,
+                path: diag.path.display().to_string(),
+                replaced_path: diag.replaced_path.map(|path| path.display().to_string()),
+                message: diag.message,
+            })
+            .collect()
     }
 
     pub fn plan_contents(&self) -> Option<String> {

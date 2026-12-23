@@ -16,6 +16,10 @@ fn test_config() -> Config {
         model: Some("test-model".to_string()),
         provider: Some("anthropic".to_string()),
         trust_project: true,
+        resources: loom_coding_agent::config::ResourcesSettings {
+            include_agents_skills: Some(false),
+            ..Default::default()
+        },
         ..Config::default()
     }
 }

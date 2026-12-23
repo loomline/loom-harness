@@ -127,7 +127,7 @@ async fn command_methods_match_repl_resolution_over_app_server() {
             .find(|command| command["name"] == name)
             .unwrap_or_else(|| panic!("missing command {name}: {commands:?}"))
     };
-    let skill = entry("review");
+    let skill = entry("skill:review");
     assert_eq!(skill["kind"], "skill");
     assert_eq!(skill["description"], "Review changes");
     assert_eq!(skill["output_action"], "submit_to_model");
@@ -344,6 +344,19 @@ async fn command_methods_match_repl_resolution_over_app_server() {
         "{skill_output}"
     );
     assert!(skill_output.contains("src/lib.rs"), "{skill_output}");
+
+    let prefixed_skill = client
+        .call(
+            "command/run",
+            json!({"session_id": session_id, "name": "skill:review", "arguments": "src/main.rs"}),
+        )
+        .await;
+    let prefixed_output = prefixed_skill["output"].as_str().expect("skill output");
+    assert!(
+        prefixed_output.contains("Inspect the diff carefully.")
+            && prefixed_output.contains("src/main.rs"),
+        "{prefixed_output}"
+    );
 
     let template_result = client
         .call(

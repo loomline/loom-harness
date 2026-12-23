@@ -155,20 +155,40 @@ pub struct PackagesSettings {
     pub registry: Option<String>,
 }
 
-/// `[resources]`: visibility filters over loaded skills, prompts, and themes.
-/// User filters always apply; project filters apply only when the project is
-/// trusted (enforced by [`Config::merged_with`]).
+/// `[resources]`: visibility filters, extra skill roots, `.agents/skills`
+/// discovery toggle, and prompt metadata budget over loaded skills, prompts,
+/// and themes. User settings always apply; project settings apply only when
+/// the project is trusted (enforced by [`Config::merged_with`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ResourcesSettings {
     #[serde(default)]
     pub filters: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_skill_dirs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_agents_skills: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills_metadata_max_bytes: Option<usize>,
+    #[serde(skip)]
+    pub project_extra_skill_dirs: Vec<String>,
 }
 
 impl ResourcesSettings {
     fn merged_with(&self, overlay: &ResourcesSettings) -> ResourcesSettings {
         let mut filters = self.filters.clone();
         filters.extend(overlay.filters.iter().cloned());
-        ResourcesSettings { filters }
+        let mut project_extra_skill_dirs = self.project_extra_skill_dirs.clone();
+        project_extra_skill_dirs.extend(overlay.extra_skill_dirs.iter().cloned());
+        project_extra_skill_dirs.extend(overlay.project_extra_skill_dirs.iter().cloned());
+        ResourcesSettings {
+            filters,
+            extra_skill_dirs: self.extra_skill_dirs.clone(),
+            include_agents_skills: overlay.include_agents_skills.or(self.include_agents_skills),
+            skills_metadata_max_bytes: overlay
+                .skills_metadata_max_bytes
+                .or(self.skills_metadata_max_bytes),
+            project_extra_skill_dirs,
+        }
     }
 }
 
@@ -336,6 +356,79 @@ impl Config {
 
     pub fn project_config_path(cwd: &Path) -> PathBuf {
         workspace_layout(cwd).state_dir().join("config.toml")
+    }
+
+    /// Whether `.agents/skills` roots are enabled (default `true` for coding-agent).
+    pub fn include_agents_skills(&self) -> bool {
+        self.resources.include_agents_skills.unwrap_or(true)
+    }
+
+    /// Effective byte cap for rendered skill metadata in system prompts.
+    /// `None` in config uses [`loom_resources::DEFAULT_SKILLS_METADATA_MAX_BYTES`];
+    /// `Some(0)` disables truncation.
+    pub fn resolved_skills_metadata_max_bytes(&self) -> Option<usize> {
+        match self.resources.skills_metadata_max_bytes {
+            None => Some(loom_resources::DEFAULT_SKILLS_METADATA_MAX_BYTES),
+            Some(0) => None,
+            Some(limit) => Some(limit),
+        }
+    }
+
+    /// Build [`loom_resources::ResourceLoadOptions`] from `[resources]`.
+    /// When `allow_home_lookup` is true, user `~/.agents/skills` and `~/`
+    /// expansion are resolved from `$HOME`.
+    pub fn resource_load_options(
+        &self,
+        workspace: &Path,
+        config_dir: &Path,
+        allow_home_lookup: bool,
+    ) -> loom_resources::ResourceLoadOptions {
+        let home = if allow_home_lookup {
+            std::env::var_os("HOME")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        } else {
+            None
+        };
+        let include_agents = self.include_agents_skills();
+        let mut options = loom_resources::ResourceLoadOptions::new()
+            .with_agents_skills(include_agents)
+            .with_metadata_budget_bytes(self.resolved_skills_metadata_max_bytes());
+        if include_agents && let Some(home_dir) = &home {
+            options = options.with_user_agents_skills_dir(home_dir.join(".agents").join("skills"));
+        }
+        for raw in &self.resources.extra_skill_dirs {
+            let resolved = resolve_extra_skill_dir(raw, config_dir, home.as_deref());
+            options = options.with_extra_skill_dir(loom_resources::SkillDirSpec::new(
+                resolved,
+                loom_resources::ResourceSource::User,
+                false,
+            ));
+        }
+        for raw in &self.resources.project_extra_skill_dirs {
+            let resolved = resolve_extra_skill_dir(raw, workspace, home.as_deref());
+            options = options.with_extra_skill_dir(loom_resources::SkillDirSpec::new(
+                resolved,
+                loom_resources::ResourceSource::Project,
+                true,
+            ));
+        }
+        options
+    }
+}
+
+fn resolve_extra_skill_dir(raw: &str, base: &Path, home: Option<&Path>) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Some(home_dir) = home
+    {
+        return home_dir.join(rest);
+    }
+    let path = PathBuf::from(trimmed);
+    if path.is_absolute() {
+        path
+    } else {
+        base.join(path)
     }
 }
 

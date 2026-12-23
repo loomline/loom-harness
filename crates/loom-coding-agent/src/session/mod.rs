@@ -126,7 +126,7 @@ impl CodingSession {
     pub(crate) fn package_manager(&self) -> Result<loom_packages::PackageManager, LoomError> {
         let state = self.host.state();
         let config = state.config();
-        let base = state.services().load_base_resources(config.trust_project);
+        let base = state.services().load_base_resources_for_config(&config);
         crate::packages::build_package_manager_for_workspace_with_base(
             self.workspace(),
             &config,

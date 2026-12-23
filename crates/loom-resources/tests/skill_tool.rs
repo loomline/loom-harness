@@ -18,6 +18,7 @@ fn sample_set() -> Arc<ResourceSet> {
                 body: "Alpha body\nline two".to_string(),
                 source: ResourceSource::User,
                 path: PathBuf::from("/nonexistent/alpha/SKILL.md"),
+                disable_model_invocation: false,
             },
             Skill {
                 name: "beta".to_string(),
@@ -25,11 +26,13 @@ fn sample_set() -> Arc<ResourceSet> {
                 body: "Beta body".to_string(),
                 source: ResourceSource::Project,
                 path: PathBuf::from("/nonexistent/beta/SKILL.md"),
+                disable_model_invocation: false,
             },
         ],
         templates: Vec::new(),
         themes: Vec::new(),
         errors: Vec::new(),
+        diagnostics: Vec::new(),
     })
 }
 
@@ -63,10 +66,18 @@ fn skill_tool_exposes_name_description_and_schema() {
         description.contains("full body"),
         "unexpected description: {description}"
     );
-    assert!(description.contains("Resolve relative paths"));
-    assert!(description.contains("- alpha: Alpha does things (directory: /nonexistent/alpha)"));
-    assert!(description.contains("- beta: Beta does things (directory: /nonexistent/beta)"));
-    assert!(description.find("alpha").unwrap() < description.find("beta").unwrap());
+    assert!(
+        description.contains("Skills section"),
+        "description should point to system prompt Skills section: {description}"
+    );
+    assert!(
+        !description.contains("Alpha does things"),
+        "description must not duplicate skill metadata: {description}"
+    );
+    assert!(
+        !description.contains("Beta does things"),
+        "description must not duplicate skill metadata: {description}"
+    );
 
     let expected_schema = json!({
         "type": "object",
@@ -82,7 +93,11 @@ fn skill_tool_exposes_name_description_and_schema() {
     assert_eq!(tool.parameters(), expected_schema);
 
     let empty = SkillTool::new(Arc::new(ResourceSet::default()));
-    assert!(empty.description().contains("No skills are available"));
+    assert!(
+        empty
+            .description()
+            .contains("No model-invocable skills are available")
+    );
 }
 
 #[test]
@@ -125,7 +140,7 @@ fn skill_directory_appears_in_metadata_and_tool_result_with_body() {
     assert!(metadata.contains("Resolve relative paths"), "{metadata}");
 
     let tool = SkillTool::new(set);
-    assert!(tool.description().contains(&expected_dir));
+    assert!(!tool.description().contains(&expected_dir));
     let result = block_on(tool.execute(json!({"name": "review"}), ctx()));
     assert!(!result.is_error);
     let body = text(&result);
@@ -154,4 +169,31 @@ fn execute_invalid_args_is_an_error() {
             text(&result)
         );
     }
+}
+
+#[test]
+fn execute_rejects_disable_model_invocation_skill() {
+    let set = Arc::new(ResourceSet {
+        skills: vec![Skill {
+            name: "manual".to_string(),
+            description: "Manual only".to_string(),
+            body: "Secret body".to_string(),
+            source: ResourceSource::User,
+            path: PathBuf::from("/nonexistent/manual/SKILL.md"),
+            disable_model_invocation: true,
+        }],
+        ..ResourceSet::default()
+    });
+    assert!(!set.has_model_invocable_skills());
+    assert_eq!(set.skills_metadata_body(), None);
+    let tool = SkillTool::new(set);
+    assert!(
+        tool.description()
+            .contains("No model-invocable skills are available")
+    );
+    let result = block_on(tool.execute(json!({"name": "manual"}), ctx()));
+    assert!(result.is_error);
+    let msg = text(&result);
+    assert!(msg.contains("disable-model-invocation"), "{msg}");
+    assert!(msg.contains("/skill:manual"), "{msg}");
 }

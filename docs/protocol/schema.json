@@ -112,6 +112,12 @@
             "$ref": "#/definitions/CommandInfo"
           },
           "type": "array"
+        },
+        "diagnostics": {
+          "items": {
+            "$ref": "#/definitions/ResourceDiagnosticInfo"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -195,6 +201,31 @@
       "required": [
         "prompt_tokens",
         "context_window"
+      ],
+      "type": "object"
+    },
+    "DiagnosticSeverity": {
+      "enum": [
+        "error",
+        "warning",
+        "info"
+      ],
+      "type": "string"
+    },
+    "ExtensionReloadResult": {
+      "properties": {
+        "diagnostics": {
+          "items": {
+            "$ref": "#/definitions/ResourceDiagnosticInfo"
+          },
+          "type": "array"
+        },
+        "reloaded": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "reloaded"
       ],
       "type": "object"
     },
@@ -744,6 +775,38 @@
         "files/search/cancel"
       ],
       "type": "string"
+    },
+    "ResourceDiagnosticInfo": {
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "replaced_path": {
+          "type": "string"
+        },
+        "severity": {
+          "$ref": "#/definitions/DiagnosticSeverity"
+        }
+      },
+      "required": [
+        "code",
+        "severity",
+        "path",
+        "message"
+      ],
+      "type": "object"
     },
     "RetryOutcome": {
       "enum": [

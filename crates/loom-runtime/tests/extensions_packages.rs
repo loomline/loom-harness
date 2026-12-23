@@ -407,6 +407,7 @@ fn package_layer_rejects_invalid_packages_and_satisfies_capability_fixed_point()
         body: "Base body.".to_string(),
         source: ResourceSource::User,
         path: PathBuf::from("/base/SKILL.md"),
+        disable_model_invocation: false,
     });
 
     let layer = discover_package_layer(

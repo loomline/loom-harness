@@ -64,6 +64,7 @@ fn skill(name: &str, body: &str, source: ResourceSource) -> Skill {
         body: body.to_string(),
         source,
         path: PathBuf::from(format!("/virtual/{name}/SKILL.md")),
+        disable_model_invocation: false,
     }
 }
 
@@ -74,6 +75,7 @@ fn skills(names: &[&str]) -> Vec<SkillContribution> {
             name: name.to_string(),
             description: format!("{name} desc"),
             body: format!("{name} body"),
+            disable_model_invocation: false,
         })
         .collect()
 }
@@ -100,6 +102,7 @@ fn hooks_run_in_order_and_later_contributions_override() {
             path: PathBuf::from("/virtual/same.json"),
         }],
         errors: Vec::new(),
+        diagnostics: Vec::new(),
     };
     let hook1 = Arc::new(TestHook::new(Ok(DiscoveredResources {
         skills: vec![
@@ -107,11 +110,13 @@ fn hooks_run_in_order_and_later_contributions_override() {
                 name: "same".to_string(),
                 description: "h1".to_string(),
                 body: "one".to_string(),
+                disable_model_invocation: false,
             },
             SkillContribution {
                 name: "hook-one".to_string(),
                 description: "one".to_string(),
                 body: "one".to_string(),
+                disable_model_invocation: false,
             },
         ],
         templates: vec![PromptContribution {
@@ -131,11 +136,13 @@ fn hooks_run_in_order_and_later_contributions_override() {
                 name: "same".to_string(),
                 description: "h2".to_string(),
                 body: "two".to_string(),
+                disable_model_invocation: false,
             },
             SkillContribution {
                 name: "hook-two".to_string(),
                 description: "two".to_string(),
                 body: "two".to_string(),
+                disable_model_invocation: false,
             },
         ],
         templates: vec![PromptContribution {
@@ -207,16 +214,19 @@ fn hook_errors_and_invalid_contributions_fail_closed_and_continue() {
                 name: "ok-skill".to_string(),
                 description: "ok".to_string(),
                 body: "ok".to_string(),
+                disable_model_invocation: false,
             },
             SkillContribution {
                 name: "bad skill".to_string(),
                 description: "ok".to_string(),
                 body: "ok".to_string(),
+                disable_model_invocation: false,
             },
             SkillContribution {
                 name: "empty-desc".to_string(),
                 description: "   ".to_string(),
                 body: "ok".to_string(),
+                disable_model_invocation: false,
             },
         ],
         templates: vec![
@@ -374,6 +384,7 @@ fn filter_applies_to_base_and_extension_contributions_by_source_scope() {
             path: PathBuf::from("/u/theme.json"),
         }],
         errors: vec![ResourceError::new("/base", "kept")],
+        diagnostics: Vec::new(),
     };
     let hook = Arc::new(TestHook::new(Ok(DiscoveredResources {
         skills: skills(&["ext-keep", "ext-drop"]),

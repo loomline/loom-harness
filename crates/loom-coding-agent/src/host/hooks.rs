@@ -255,7 +255,7 @@ fn base_tools(
     if !disabled.is_tool("stop_subagent") {
         tools.push(Arc::new(StopSubagentTool::new(subagent)));
     }
-    if !disabled.is_tool("skill") && !base_resources.skills.is_empty() {
+    if !disabled.is_tool("skill") && base_resources.has_model_invocable_skills() {
         tools.push(Arc::new(SkillTool::new(Arc::new(base_resources.clone()))));
     }
     if config.tools.default_timeout_ms.is_some() || !config.tools.timeouts.is_empty() {
@@ -322,14 +322,17 @@ pub(crate) fn build_runtime_hooks(
         disabled: disabled.clone(),
     });
     let assembler_config_dir = prompt_config_dir.clone();
+    let skills_metadata_max_bytes = config.resolved_skills_metadata_max_bytes();
+    hooks.skills_metadata_max_bytes = Some(skills_metadata_max_bytes);
     hooks.prompt_assembler = Some(Arc::new(move |context: &PromptContext<'_>| {
-        let prompt = crate::prompt::system_prompt_for_with_trust_and_config_dir(
+        let prompt = crate::prompt::system_prompt_for_with_trust_and_config_dir_and_budget(
             context.workspace,
             context.tools,
             context.resources,
             &prompt_plan,
             trust_project,
             &assembler_config_dir,
+            skills_metadata_max_bytes,
         );
         PromptParts {
             extra: prompt.sections,

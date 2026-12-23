@@ -189,7 +189,8 @@ pub(crate) fn merge_session_resources(inputs: ResourceMergeInputs<'_>) -> Resour
     let layer_empty = package_resources.skills.is_empty()
         && package_resources.templates.is_empty()
         && package_resources.themes.is_empty()
-        && package_resources.errors.is_empty();
+        && package_resources.errors.is_empty()
+        && package_resources.diagnostics.is_empty();
     let has_post_processing = !hooks.resource_filters.is_empty() || hooks.resource_policy.is_some();
     if contributions.is_none() && layer_empty && !has_post_processing {
         return base;

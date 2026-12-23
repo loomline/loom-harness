@@ -26,6 +26,10 @@ fn test_config_with_mode(mode: Option<&str>) -> Config {
         model: Some("test-model".to_string()),
         provider: Some("openai".to_string()),
         permission_mode: mode.map(str::to_string),
+        resources: loom_coding_agent::config::ResourcesSettings {
+            include_agents_skills: Some(false),
+            ..Default::default()
+        },
         ..Config::default()
     };
     config.models.insert(

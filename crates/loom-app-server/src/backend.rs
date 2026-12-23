@@ -9,7 +9,7 @@ use loom_core::{
     PendingInteraction, PermissionBroker, PermissionMode, PermissionRequest, UserInputBroker,
 };
 use loom_protocol::methods;
-use loom_protocol::results::{CommandInfo, ExtensionInfo, ModelSummary};
+use loom_protocol::results::{CommandInfo, ExtensionInfo, ModelSummary, ResourceDiagnosticInfo};
 use loom_protocol::ui_descriptors::{UiDescriptor, UiRenderDescriptor, UiResourceDeclaration};
 use loom_protocol::{ContextUsage, ExtensionStateSnapshot, SessionInfo, SessionUsageSummary};
 use loom_session::SessionStore;
@@ -588,6 +588,12 @@ pub trait SessionBackend: Send {
     /// this before mutating operations such as `command/run`.
     fn reload_extensions(&mut self) -> bool {
         false
+    }
+
+    /// Resource discovery, collision, trust-skip, and metadata truncation
+    /// diagnostics exposed on `command/list` and `extension/reload`.
+    fn resource_diagnostics(&self) -> Vec<ResourceDiagnosticInfo> {
+        Vec::new()
     }
 
     /// Aggregate usage included in session snapshots when available. Called at

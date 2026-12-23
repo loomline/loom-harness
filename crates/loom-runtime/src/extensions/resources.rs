@@ -15,7 +15,8 @@ use loom_resources::{
     DiscoveredResources, PromptTemplate, ResourceDiscoveryHook, ResourceSource, Skill, Theme,
 };
 use loom_resources::{
-    ResourceDiscoveryContext, ResourceFilterSet, ResourceScope, ResourceSet, apply_discovery_hooks,
+    ResourceDiagnostic, ResourceDiscoveryContext, ResourceFilterSet, ResourceKind as ResKind,
+    ResourceScope, ResourceSet, apply_discovery_hooks, sort_diagnostics,
 };
 
 /// Host callback applied to the merged resource set after filtering (for
@@ -70,36 +71,68 @@ impl ResourceMergeOptions {
     }
 }
 
-fn replace_or_push<T>(entries: &mut Vec<T>, entry: T, name: impl Fn(&T) -> &str) {
+fn replace_or_push<T>(entries: &mut Vec<T>, entry: T, name: impl Fn(&T) -> &str) -> Option<T> {
     let key = name(&entry).to_string();
     if let Some(existing) = entries.iter_mut().find(|existing| name(existing) == key) {
-        *existing = entry;
+        Some(std::mem::replace(existing, entry))
     } else {
         entries.push(entry);
+        None
     }
 }
 
 /// Merges skills, prompt templates, and themes from `source` into `target`.
-/// Same-named entries from `source` replace target entries; all lists stay
-/// sorted by name and source errors are appended. Source-level diagnostics are
-/// owned by the caller when a separate diagnostic channel exists.
+/// Same-named entries from `source` replace target entries and emit collision
+/// diagnostics; all lists stay sorted by name and source errors/diagnostics are
+/// merged deterministically.
 pub fn merge_resource_sets(target: &mut ResourceSet, source: &ResourceSet) {
     for skill in &source.skills {
-        replace_or_push(&mut target.skills, skill.clone(), |skill| {
+        let name = skill.name.clone();
+        let winner_path = skill.path.clone();
+        if let Some(previous) = replace_or_push(&mut target.skills, skill.clone(), |skill| {
             skill.name.as_str()
-        });
+        }) {
+            target.diagnostics.push(ResourceDiagnostic::collision(
+                ResKind::Skill,
+                name,
+                winner_path,
+                previous.path,
+            ));
+        }
     }
     for template in &source.templates {
-        replace_or_push(&mut target.templates, template.clone(), |template| {
-            template.name.as_str()
-        });
+        let name = template.name.clone();
+        let winner_path = template.path.clone();
+        if let Some(previous) =
+            replace_or_push(&mut target.templates, template.clone(), |t| t.name.as_str())
+        {
+            target.diagnostics.push(ResourceDiagnostic::collision(
+                ResKind::Prompt,
+                name,
+                winner_path,
+                previous.path,
+            ));
+        }
     }
     for theme in &source.themes {
-        replace_or_push(&mut target.themes, theme.clone(), |theme| {
+        let name = theme.name.clone();
+        let winner_path = theme.path.clone();
+        if let Some(previous) = replace_or_push(&mut target.themes, theme.clone(), |theme| {
             theme.name.as_str()
-        });
+        }) {
+            target.diagnostics.push(ResourceDiagnostic::collision(
+                ResKind::Theme,
+                name,
+                winner_path,
+                previous.path,
+            ));
+        }
     }
     target.errors.extend(source.errors.iter().cloned());
+    target
+        .diagnostics
+        .extend(source.diagnostics.iter().cloned());
+    sort_diagnostics(&mut target.diagnostics);
     target
         .skills
         .sort_by(|left, right| left.name.cmp(&right.name));
@@ -205,16 +238,36 @@ fn apply_resource_contribution(merged: &mut ResourceSet, resource: ResourceContr
         .unwrap_or_else(|| PathBuf::from(format!("extension:{}", resource.name)));
     match resource.kind {
         ResourceKind::Skill => {
+            let disable_model_invocation = resource
+                .metadata
+                .get("disable_model_invocation")
+                .or_else(|| resource.metadata.get("disable-model-invocation"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let name = resource.name.clone();
+            let winner_path = path.clone();
             let entry = Skill {
                 name: resource.name,
                 description: description.unwrap_or_default(),
                 body: resource.content.unwrap_or_default(),
                 source,
                 path,
+                disable_model_invocation,
             };
-            replace_or_push(&mut merged.skills, entry, |skill| skill.name.as_str());
+            if let Some(previous) =
+                replace_or_push(&mut merged.skills, entry, |skill| skill.name.as_str())
+            {
+                merged.diagnostics.push(ResourceDiagnostic::collision(
+                    ResKind::Skill,
+                    name,
+                    winner_path,
+                    previous.path,
+                ));
+            }
         }
         ResourceKind::Prompt => {
+            let name = resource.name.clone();
+            let winner_path = path.clone();
             let entry = PromptTemplate {
                 name: resource.name,
                 description: description.filter(|desc| !desc.is_empty()),
@@ -222,9 +275,16 @@ fn apply_resource_contribution(merged: &mut ResourceSet, resource: ResourceContr
                 source,
                 path,
             };
-            replace_or_push(&mut merged.templates, entry, |template| {
+            if let Some(previous) = replace_or_push(&mut merged.templates, entry, |template| {
                 template.name.as_str()
-            });
+            }) {
+                merged.diagnostics.push(ResourceDiagnostic::collision(
+                    ResKind::Prompt,
+                    name,
+                    winner_path,
+                    previous.path,
+                ));
+            }
         }
         ResourceKind::Theme => {
             let data = if !resource.metadata.is_null() {
@@ -235,6 +295,8 @@ fn apply_resource_contribution(merged: &mut ResourceSet, resource: ResourceContr
                     .and_then(|raw| serde_json::from_str(&raw).ok())
                     .unwrap_or(serde_json::Value::Null)
             };
+            let name = resource.name.clone();
+            let winner_path = path.clone();
             let entry = Theme {
                 name: resource.name,
                 description,
@@ -242,7 +304,16 @@ fn apply_resource_contribution(merged: &mut ResourceSet, resource: ResourceContr
                 source,
                 path,
             };
-            replace_or_push(&mut merged.themes, entry, |theme| theme.name.as_str());
+            if let Some(previous) =
+                replace_or_push(&mut merged.themes, entry, |theme| theme.name.as_str())
+            {
+                merged.diagnostics.push(ResourceDiagnostic::collision(
+                    ResKind::Theme,
+                    name,
+                    winner_path,
+                    previous.path,
+                ));
+            }
         }
         ResourceKind::Custom(_) => {}
     }
@@ -257,6 +328,7 @@ fn merge_contributed_resources(
     for resource in contributions.resources() {
         apply_resource_contribution(merged, resource.clone());
     }
+    sort_diagnostics(&mut merged.diagnostics);
     merged
         .skills
         .sort_by(|left, right| left.name.cmp(&right.name));

@@ -59,6 +59,7 @@ fn test_config(trust_project: bool, filters: Vec<&str>) -> Config {
         trust_project,
         resources: loom_coding_agent::config::ResourcesSettings {
             filters: filters.into_iter().map(str::to_string).collect(),
+            ..Default::default()
         },
         ..Config::default()
     }

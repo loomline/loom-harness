@@ -1,0 +1,180 @@
+//! Structured, deterministic diagnostics emitted during resource discovery,
+//! merging, filtering, and prompt metadata rendering.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::filter::ResourceKind;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceDiagnosticSeverity {
+    Error,
+    Warning,
+    Info,
+}
+
+impl ResourceDiagnosticSeverity {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warning => "warning",
+            Self::Info => "info",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceDiagnosticCode {
+    Collision,
+    ParseError,
+    MissingSkillFile,
+    MetadataTruncated,
+    UntrustedSkipped,
+    Other,
+}
+
+impl ResourceDiagnosticCode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Collision => "collision",
+            Self::ParseError => "parse_error",
+            Self::MissingSkillFile => "missing_skill_file",
+            Self::MetadataTruncated => "metadata_truncated",
+            Self::UntrustedSkipped => "untrusted_skipped",
+            Self::Other => "other",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceDiagnostic {
+    pub code: ResourceDiagnosticCode,
+    pub severity: ResourceDiagnosticSeverity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ResourceKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_path: Option<PathBuf>,
+    pub message: String,
+}
+
+impl ResourceDiagnostic {
+    pub fn collision(
+        kind: ResourceKind,
+        name: impl Into<String>,
+        winner_path: impl Into<PathBuf>,
+        replaced_path: impl Into<PathBuf>,
+    ) -> Self {
+        let name = name.into();
+        let path = winner_path.into();
+        let replaced = replaced_path.into();
+        let message = format!(
+            "{kind} `{name}` at {} overrides {}",
+            path.display(),
+            replaced.display()
+        );
+        Self {
+            code: ResourceDiagnosticCode::Collision,
+            severity: ResourceDiagnosticSeverity::Warning,
+            kind: Some(kind),
+            name: Some(name),
+            path,
+            replaced_path: Some(replaced),
+            message,
+        }
+    }
+
+    pub fn parse_error(
+        kind: ResourceKind,
+        name: Option<String>,
+        path: impl Into<PathBuf>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            code: ResourceDiagnosticCode::ParseError,
+            severity: ResourceDiagnosticSeverity::Error,
+            kind: Some(kind),
+            name,
+            path: path.into(),
+            replaced_path: None,
+            message: message.into(),
+        }
+    }
+
+    pub fn missing_skill_file(path: impl Into<PathBuf>, message: impl Into<String>) -> Self {
+        Self {
+            code: ResourceDiagnosticCode::MissingSkillFile,
+            severity: ResourceDiagnosticSeverity::Warning,
+            kind: Some(ResourceKind::Skill),
+            name: None,
+            path: path.into(),
+            replaced_path: None,
+            message: message.into(),
+        }
+    }
+
+    pub fn metadata_truncated(omitted_count: usize, max_bytes: usize) -> Self {
+        Self {
+            code: ResourceDiagnosticCode::MetadataTruncated,
+            severity: ResourceDiagnosticSeverity::Warning,
+            kind: Some(ResourceKind::Skill),
+            name: None,
+            path: PathBuf::from("<skills-metadata>"),
+            replaced_path: None,
+            message: format!(
+                "{omitted_count} skill metadata entr{} omitted to fit {max_bytes}-byte budget; invoke via /skill:<name>",
+                if omitted_count == 1 { "y" } else { "ies" }
+            ),
+        }
+    }
+
+    pub fn untrusted_skipped(path: impl AsRef<Path>, message: impl Into<String>) -> Self {
+        Self {
+            code: ResourceDiagnosticCode::UntrustedSkipped,
+            severity: ResourceDiagnosticSeverity::Info,
+            kind: Some(ResourceKind::Skill),
+            name: None,
+            path: path.as_ref().to_path_buf(),
+            replaced_path: None,
+            message: message.into(),
+        }
+    }
+}
+
+fn kind_sort_key(kind: Option<ResourceKind>) -> u8 {
+    match kind {
+        None => 0,
+        Some(ResourceKind::Skill) => 1,
+        Some(ResourceKind::Prompt) => 2,
+        Some(ResourceKind::Theme) => 3,
+    }
+}
+
+/// Sort diagnostics deterministically so reload equality checks stay stable.
+pub fn sort_diagnostics(diagnostics: &mut [ResourceDiagnostic]) {
+    diagnostics.sort_by(|left, right| {
+        (
+            left.severity,
+            left.code,
+            kind_sort_key(left.kind),
+            left.name.as_deref(),
+            left.path.as_os_str(),
+            left.replaced_path.as_deref().map(Path::as_os_str),
+            left.message.as_str(),
+        )
+            .cmp(&(
+                right.severity,
+                right.code,
+                kind_sort_key(right.kind),
+                right.name.as_deref(),
+                right.path.as_os_str(),
+                right.replaced_path.as_deref().map(Path::as_os_str),
+                right.message.as_str(),
+            ))
+    });
+}

@@ -32,26 +32,41 @@ pub(super) async fn command_list(
     let params: CommandListParams = parse_params(request)?;
     let runtime = load_or_get(state, &params.session_id).await?;
     let session_id = runtime.shared.session_id.clone();
-    let result = if let Ok(mut backend) = runtime.backend.try_lock() {
+    let (result, diagnostics) = if let Ok(mut backend) = runtime.backend.try_lock() {
         let result = backend.list_commands(&session_id).await;
+        let diagnostics = backend.resource_diagnostics();
         drop(backend);
-        runtime.shared.state.lock().await.commands = Some(result.clone());
-        result
+        let mut runtime_state = runtime.shared.state.lock().await;
+        runtime_state.commands = Some(result.clone());
+        runtime_state.resource_diagnostics = Some(diagnostics.clone());
+        (result, diagnostics)
     } else {
-        let cached = runtime.shared.state.lock().await.commands.clone();
-        match cached {
-            Some(result) => result,
+        let (cached_commands, cached_diagnostics) = {
+            let runtime_state = runtime.shared.state.lock().await;
+            (
+                runtime_state.commands.clone(),
+                runtime_state.resource_diagnostics.clone(),
+            )
+        };
+        match cached_commands {
+            Some(result) => (result, cached_diagnostics.unwrap_or_default()),
             None => {
                 let mut backend = runtime.backend.lock().await;
                 let result = backend.list_commands(&session_id).await;
+                let diagnostics = backend.resource_diagnostics();
                 drop(backend);
-                runtime.shared.state.lock().await.commands = Some(result.clone());
-                result
+                let mut runtime_state = runtime.shared.state.lock().await;
+                runtime_state.commands = Some(result.clone());
+                runtime_state.resource_diagnostics = Some(diagnostics.clone());
+                (result, diagnostics)
             }
         }
     };
     let commands = result.map_err(map_backend_error)?;
-    to_value(CommandListResult { commands })
+    to_value(CommandListResult {
+        commands,
+        diagnostics,
+    })
 }
 
 pub(super) async fn command_run(
@@ -152,9 +167,14 @@ pub(super) async fn extension_reload(
     let mut backend = runtime.backend.lock().await;
     ensure_idle(&runtime, "cannot reload extensions while a turn is running").await?;
     let reloaded = backend.reload_extensions();
+    let diagnostics = backend.resource_diagnostics();
     let commands = backend.list_commands(&session_id).await;
     let extensions = backend.list_extensions(&session_id).await;
     let models = backend.models();
+    let context_usage = backend.context_usage();
+    let context_window = backend.context_window();
+    let mut info = backend.session_info();
+    apply_context_info(&mut info, context_window, context_usage);
     let extension_updates = backend.take_extension_state_updates();
     let ui_updates = backend.take_ui_descriptor_updates();
     let mut new_resources = if state.config.capabilities.extension_ui_enabled() {
@@ -178,8 +198,25 @@ pub(super) async fn extension_reload(
     {
         let mut runtime_state = runtime.shared.state.lock().await;
         runtime_state.commands = Some(commands);
+        runtime_state.resource_diagnostics = Some(diagnostics.clone());
         runtime_state.extensions = Some(extensions);
         runtime_state.models = Some(models);
+        if !runtime.shared.is_deleted() && !runtime.shared.is_deleting() {
+            runtime_state.context_window = context_window;
+            if info.name.is_none() {
+                info.name = runtime_state.info.name.clone();
+            }
+            if info.model.is_none() {
+                info.model = runtime_state.model.clone();
+            }
+            if info.model.is_some() {
+                runtime_state.model = info.model.clone();
+            }
+            runtime
+                .shared
+                .update_info_locked(&mut runtime_state, info)
+                .await;
+        }
         emit_extension_state_updates_locked(&runtime.shared, &mut runtime_state, extension_updates)
             .await;
         emit_ui_descriptor_updates_locked(
@@ -199,5 +236,8 @@ pub(super) async fn extension_reload(
             .await;
         }
     }
-    to_value(ExtensionReloadResult { reloaded })
+    to_value(ExtensionReloadResult {
+        reloaded,
+        diagnostics,
+    })
 }

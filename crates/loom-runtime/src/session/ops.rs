@@ -223,47 +223,72 @@ impl RuntimeSession {
     }
 
     /// Available commands: extension commands, then host command handlers,
-    /// then resource skills and templates. Later duplicates are skipped so the
-    /// first (highest precedence) registration owns the name.
+    /// then resource skills (`skill:<name>`) and templates. Later duplicates
+    /// are skipped so the first (highest precedence) registration owns the name.
     pub fn command_infos(&self) -> Vec<CommandInfo> {
+        use loom_protocol::results::{CommandKind, CommandOutputAction};
         let mut commands = Vec::new();
         let mut seen = HashSet::new();
-        let mut push = |name: String, description: String| {
-            if seen.insert(name.clone()) {
-                commands.push(CommandInfo {
-                    name,
-                    description,
-                    kind: loom_protocol::results::CommandKind::Extension,
-                    source: None,
-                    argument_hint: None,
-                    output_action: loom_protocol::results::CommandOutputAction::Display,
-                    action: None,
-                    hidden: false,
-                    overrides_local: false,
-                });
+        let mut push = |info: CommandInfo| {
+            if seen.insert(info.name.clone()) {
+                commands.push(info);
             }
         };
         for command in self.extension_commands() {
-            push(command.name, command.description);
+            push(command);
         }
         for (name, handler) in &self.hook_config.command_handlers {
-            push(name.clone(), handler.description().to_string());
+            push(CommandInfo {
+                name: name.clone(),
+                description: handler.description().to_string(),
+                kind: CommandKind::Extension,
+                source: None,
+                argument_hint: None,
+                output_action: CommandOutputAction::Display,
+                action: None,
+                hidden: false,
+                overrides_local: false,
+            });
         }
         #[cfg(feature = "mcp")]
         if self.mcp.is_some() {
-            push(
-                "mcp".to_string(),
-                crate::mcp::MCP_COMMAND_DESCRIPTION.to_string(),
-            );
+            push(CommandInfo {
+                name: "mcp".to_string(),
+                description: crate::mcp::MCP_COMMAND_DESCRIPTION.to_string(),
+                kind: CommandKind::Extension,
+                source: None,
+                argument_hint: None,
+                output_action: CommandOutputAction::Display,
+                action: None,
+                hidden: false,
+                overrides_local: false,
+            });
         }
         for skill in &self.resources.skills {
-            push(skill.name.clone(), skill.description.clone());
+            push(CommandInfo {
+                name: format!("skill:{}", skill.name),
+                description: skill.description.clone(),
+                kind: CommandKind::Skill,
+                source: Some(format!("skills/{}", skill.name)),
+                argument_hint: None,
+                output_action: CommandOutputAction::SubmitToModel,
+                action: None,
+                hidden: false,
+                overrides_local: false,
+            });
         }
         for template in &self.resources.templates {
-            push(
-                template.name.clone(),
-                template.description.clone().unwrap_or_default(),
-            );
+            push(CommandInfo {
+                name: template.name.clone(),
+                description: template.description.clone().unwrap_or_default(),
+                kind: CommandKind::Template,
+                source: None,
+                argument_hint: None,
+                output_action: CommandOutputAction::SubmitToModel,
+                action: None,
+                hidden: false,
+                overrides_local: false,
+            });
         }
         commands
     }
@@ -299,6 +324,15 @@ impl RuntimeSession {
     }
 
     async fn run_command_inner(&mut self, name: &str, args: &str) -> Result<String, LoomError> {
+        if let Some(skill_name) = name.strip_prefix("skill:") {
+            return match self.resources.skill(skill_name) {
+                Some(skill) => Ok(skill.expand(args)),
+                None => Err(LoomError::new(
+                    ErrorKind::NotFound,
+                    format!("unknown skill: {skill_name}"),
+                )),
+            };
+        }
         #[cfg(feature = "extensions")]
         if let Some(composite) = self.composite_host.clone() {
             let matching = composite
