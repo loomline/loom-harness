@@ -5,13 +5,17 @@ use futures::StreamExt;
 use loom_core::agent::Agent;
 use loom_core::cancellation::CancellationToken;
 use loom_core::event::{AgentEndReason, AgentEvent};
+use loom_core::hooks::Hook;
 use loom_core::message::{ContentBlock, Role};
+use loom_core::middleware::Middleware;
 use loom_core::permission::{PermissionMode, PermissionPolicy};
+use loom_core::projector::RequestProjector;
 use loom_core::prompt::{PromptSection, SystemPrompt};
 use loom_core::provider::ModelProvider;
 use loom_core::tool::Tool;
 use loom_testing::ScriptedProvider;
 
+use crate::assertions::evaluate_request_assertions;
 use crate::error::EvalError;
 use crate::scenario::Scenario;
 use crate::tools::builtin_tools;
@@ -33,6 +37,9 @@ pub struct ScenarioHost {
     /// System prompt sections prepended before any scenario `system_prompt`.
     pub system_context: Vec<PromptSection>,
     pub provider_setup: Option<ProviderSetup>,
+    pub hooks: Vec<Arc<dyn Hook>>,
+    pub middlewares: Vec<Arc<dyn Middleware>>,
+    pub request_projector: Option<Arc<dyn RequestProjector>>,
 }
 
 impl Default for ScenarioHost {
@@ -44,6 +51,9 @@ impl Default for ScenarioHost {
             permission_policy: None,
             system_context: Vec::new(),
             provider_setup: None,
+            hooks: Vec::new(),
+            middlewares: Vec::new(),
+            request_projector: None,
         }
     }
 }
@@ -83,6 +93,21 @@ impl ScenarioHost {
 
     pub fn with_provider_setup(mut self, setup: ProviderSetup) -> Self {
         self.provider_setup = Some(setup);
+        self
+    }
+
+    pub fn with_hook(mut self, hook: Arc<dyn Hook>) -> Self {
+        self.hooks.push(hook);
+        self
+    }
+
+    pub fn with_middleware(mut self, middleware: Arc<dyn Middleware>) -> Self {
+        self.middlewares.push(middleware);
+        self
+    }
+
+    pub fn with_request_projector(mut self, projector: Arc<dyn RequestProjector>) -> Self {
+        self.request_projector = Some(projector);
         self
     }
 }
@@ -148,6 +173,15 @@ pub async fn run_scenario_with(scenario: &Scenario, host: &ScenarioHost) -> Scen
     if let Some(max_turns) = scenario.max_turns {
         builder = builder.max_turns(max_turns);
     }
+    for hook in &host.hooks {
+        builder = builder.hook(hook.clone());
+    }
+    for middleware in &host.middlewares {
+        builder = builder.middleware(middleware.clone());
+    }
+    if let Some(projector) = &host.request_projector {
+        builder = builder.projector(projector.clone());
+    }
     let agent = builder.build();
 
     let cancel = CancellationToken::new();
@@ -189,7 +223,8 @@ pub async fn run_scenario_with(scenario: &Scenario, host: &ScenarioHost) -> Scen
         }
     }
 
-    let request_count = provider.requests().len();
+    let requests = provider.requests();
+    let request_count = requests.len();
     let mut failures = Vec::new();
     let expect = &scenario.expect;
 
@@ -244,6 +279,7 @@ pub async fn run_scenario_with(scenario: &Scenario, host: &ScenarioHost) -> Scen
             "request_count: expected {expected}, got {request_count}"
         ));
     }
+    failures.extend(evaluate_request_assertions(&requests, expect));
 
     ScenarioResult {
         name: scenario.name.clone(),

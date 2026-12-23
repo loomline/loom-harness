@@ -4,11 +4,16 @@
 //! about the resulting agent run. No network or runtime is required: the agent
 //! loop is driven on `futures::executor::block_on`.
 
+mod assertions;
 mod error;
 mod runner;
 mod scenario;
 mod tools;
 
+pub use assertions::{
+    count_non_epoch_prefix_divergences, evaluate_request_assertions,
+    simulate_requests_warm_hit_ratio,
+};
 pub use error::EvalError;
 pub use runner::{
     ProviderSetup, ScenarioHost, ScenarioResult, collect_toml_files, run_paths, run_paths_with,

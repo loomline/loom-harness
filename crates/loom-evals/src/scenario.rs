@@ -62,6 +62,38 @@ pub struct Expect {
     pub tool_error_count: Option<usize>,
     #[serde(default)]
     pub request_count: Option<usize>,
+    /// Maximum estimated total input tokens allowed on any recorded `ModelRequest`.
+    #[serde(default)]
+    pub max_input_tokens: Option<usize>,
+    /// Maximum estimated tokens allowed in `ModelRequest::ephemeral_tail` (S3)
+    /// on any recorded request.
+    #[serde(default)]
+    pub max_s3_tokens: Option<usize>,
+    /// Maximum allowed unexpected S0-S2 prefix divergences across consecutive
+    /// recorded requests outside compaction re-projection epochs.
+    #[serde(default)]
+    pub max_non_epoch_prefix_divergences: Option<usize>,
+    /// Substrings that must appear in at least one recorded request's S3
+    /// (`ephemeral_tail`) text.
+    #[serde(default)]
+    pub require_s3_contains: Vec<String>,
+    /// Substrings that must appear in at least one recorded non-synthetic error
+    /// tool result (`is_error == true && !synthetic`).
+    #[serde(default)]
+    pub require_error_tail_contains: Vec<String>,
+    /// When `Some(true)`, asserts that wire provenance envelopes
+    /// (`[context-item source=...]` ... `[/context-item]`) appear on S3 items.
+    /// When `Some(false)`, asserts that no S3 item carries the provenance tag.
+    #[serde(default)]
+    pub require_wire_provenance: Option<bool>,
+    /// Substrings forbidden from appearing in any recorded request's S0
+    /// (`system`) prompt.
+    #[serde(default)]
+    pub forbid_s0_contains: Vec<String>,
+    /// Minimum warm prefix cache hit ratio (`0.0..=1.0`) simulated across
+    /// recorded requests via `loom_testing::cache_sim`.
+    #[serde(default)]
+    pub min_warm_cache_hit_ratio: Option<f64>,
 }
 
 /// Load and validate a scenario from a TOML file.
@@ -128,6 +160,13 @@ impl Scenario {
                     ));
                 }
             }
+        }
+        if let Some(ratio) = self.expect.min_warm_cache_hit_ratio
+            && (!ratio.is_finite() || !(0.0..=1.0).contains(&ratio))
+        {
+            return Err(format!(
+                "expect.min_warm_cache_hit_ratio must be finite and within 0.0..=1.0, got {ratio}"
+            ));
         }
         Ok(())
     }

@@ -1679,10 +1679,17 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "futures",
+ "loom-artifacts",
+ "loom-compaction",
  "loom-core",
+ "loom-runtime",
+ "loom-session",
+ "loom-subagent",
  "loom-testing",
  "serde",
  "serde_json",
+ "tempfile",
+ "tokio",
  "toml",
 ]
 
