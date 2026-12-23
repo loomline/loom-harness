@@ -359,6 +359,7 @@ async fn child_media_capabilities_come_from_child_model() {
     let mut config = Config {
         model: Some("parent-vision".to_string()),
         provider: Some("openai".to_string()),
+        permission_mode: Some("bypass".to_string()),
         resources: loom_coding_agent::config::ResourcesSettings {
             include_agents_skills: Some(false),
             ..Default::default()

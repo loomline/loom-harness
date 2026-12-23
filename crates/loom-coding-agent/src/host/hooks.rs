@@ -371,7 +371,8 @@ pub(crate) fn build_runtime_hooks(
         state: state.clone(),
     }));
     hooks.permission_broker = permission_broker;
-    hooks.default_permission_mode = Some(PermissionMode::BYPASS.to_string());
+    hooks.default_permission_mode = Some(PermissionMode::DEFAULT.to_string());
+    hooks.protected_paths = crate::permission::coding_protected_paths(Some(&prompt_config_dir));
     hooks.plan_state = Some(Arc::new(CodingPlanState::new(plan.clone())));
     let scope_plan = plan;
     hooks = hooks.with_scope_metadata_provider(move || {

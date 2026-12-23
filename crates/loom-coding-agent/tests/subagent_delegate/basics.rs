@@ -271,6 +271,7 @@ async fn concurrent_delegations_are_bounded_by_config_limits() {
         r#"
 model = "test-model"
 provider = "openai"
+permission_mode = "bypass"
 
 [subagent]
 max_concurrent = 1

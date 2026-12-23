@@ -285,6 +285,20 @@ pub(crate) fn compaction_middleware_resolver(
 }
 
 impl RuntimeSession {
+    pub(crate) fn current_permission_policy(&self) -> RuntimePermissionPolicy {
+        let mut engine =
+            PolicyEngine::with_rules(self.permission_mode.clone(), self.permission_rules.clone())
+                .with_workspace_root(self.workspace.clone());
+        if !self.hook_config.protected_paths.is_empty() {
+            engine = engine.with_protected_paths(self.hook_config.protected_paths.iter().cloned());
+        }
+        RuntimePermissionPolicy::new(
+            engine,
+            self.hook_config.permission_overlay.clone(),
+            self.plan_state.clone(),
+        )
+    }
+
     pub(crate) fn refresh_extension_scope(&self) {
         #[cfg(feature = "extensions")]
         if let Some(host) = &self.composite_host {
@@ -551,12 +565,7 @@ impl RuntimeSession {
         let system_prompt = build_prompt(&parts);
 
         let middlewares = self.build_middlewares(&extension_middlewares);
-        let policy = RuntimePermissionPolicy::new(
-            PolicyEngine::with_rules(self.permission_mode.clone(), self.permission_rules.clone())
-                .with_workspace_root(self.workspace.clone()),
-            self.hook_config.permission_overlay.clone(),
-            self.plan_state.clone(),
-        );
+        let policy = self.current_permission_policy();
         let projector: Arc<dyn loom_core::RequestProjector> = self
             .hook_config
             .request_projector

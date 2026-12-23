@@ -16,12 +16,14 @@ fn always_allow_rule_binds_workdir_and_annotated_path_arg() {
         "bash",
         &json!({"command": "cargo test", "workdir": "./sub"}),
         &shell,
-    );
+    )
+    .expect("scoped shell rule");
     assert_eq!(
         rule,
         PermissionRule::new("bash", PermissionDecision::allow())
             .with_command("cargo test")
-            .with_workdir("./sub")
+            .with_workdir("sub")
+            .with_source(loom_policy::RuleSource::Grant)
     );
 
     let engine = loom_policy::PolicyEngine::new(PermissionMode::new(PermissionMode::DEFAULT))
@@ -46,10 +48,13 @@ fn always_allow_rule_binds_workdir_and_annotated_path_arg() {
     let edit = ToolAnnotations::default()
         .with_file_edit_hint(true)
         .with_path_arg("target");
-    let edit_rule = always_allow_rule("patch", &json!({"target": "src/main.rs"}), &edit);
+    let edit_rule = always_allow_rule("patch", &json!({"target": "src/main.rs"}), &edit)
+        .expect("scoped edit rule");
     assert_eq!(
         edit_rule,
-        PermissionRule::new("patch", PermissionDecision::allow()).with_path("src/main.rs")
+        PermissionRule::new("patch", PermissionDecision::allow())
+            .with_path("src/main.rs")
+            .with_source(loom_policy::RuleSource::Grant)
     );
 }
 

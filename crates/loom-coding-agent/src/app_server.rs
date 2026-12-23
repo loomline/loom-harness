@@ -574,7 +574,9 @@ mod tests {
         assert!(!matcher.matches(&approval_request("write", json!({"path": "src/b.rs"}))));
         assert!(!matcher.matches(&approval_request("read", json!({"path": "src/a.rs"}))));
 
-        let rule = PermissionRule::new("write", PermissionDecision::allow()).with_path("src/a.rs");
+        let rule = PermissionRule::new("write", PermissionDecision::allow())
+            .with_path("src/a.rs")
+            .with_source(loom_policy::RuleSource::Grant);
         assert_eq!(*pending_rules.lock().unwrap(), vec![rule.clone()]);
         let persisted = Config::load_file(&config_path).unwrap().unwrap();
         assert_eq!(persisted.permissions.rules.len(), 1);
@@ -607,7 +609,8 @@ mod tests {
             "bash",
             json!({"command": "ls"}),
             None,
-        );
+        )
+        .with_tool_annotations(ToolAnnotations::default().with_shell_command_arg("command"));
         let error = recorder
             .remember_tool_approval(&interaction)
             .err()
@@ -653,7 +656,9 @@ mod tests {
         );
         let provider = Arc::new(loom_testing::ScriptedProvider::new(vec![]));
         let session = CodingSession::new_with_provider(&workspace, config, provider).unwrap();
-        let rule = PermissionRule::new("write", PermissionDecision::allow()).with_path("src/a.rs");
+        let rule = PermissionRule::new("write", PermissionDecision::allow())
+            .with_path("src/a.rs")
+            .with_source(loom_policy::RuleSource::Grant);
         session
             .pending_approval_rules()
             .lock()
@@ -733,7 +738,9 @@ mod tests {
             )
             .await
             .unwrap();
-        let rule = PermissionRule::new("write", PermissionDecision::allow()).with_path("src/a.rs");
+        let rule = PermissionRule::new("write", PermissionDecision::allow())
+            .with_path("src/a.rs")
+            .with_source(loom_policy::RuleSource::Grant);
         assert!(
             backend.session().permission_rules().contains(&rule),
             "turn must apply queued approval rules first"
@@ -757,8 +764,9 @@ mod tests {
             )
             .await
             .unwrap();
-        let edit_rule =
-            PermissionRule::new("edit", PermissionDecision::allow()).with_path("src/b.rs");
+        let edit_rule = PermissionRule::new("edit", PermissionDecision::allow())
+            .with_path("src/b.rs")
+            .with_source(loom_policy::RuleSource::Grant);
         assert!(
             backend.session().permission_rules().contains(&edit_rule),
             "wake turn must apply queued approval rules first"

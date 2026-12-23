@@ -348,7 +348,7 @@ async fn repl_mode_and_plan_commands() {
 
     assert_eq!(
         handle_command(&mut session, "/mode").await.unwrap(),
-        CommandAction::Output("permission mode: bypass".to_string())
+        CommandAction::Output("permission mode: default".to_string())
     );
     let invalid_mode = handle_command(&mut session, "/mode bogus")
         .await
@@ -359,7 +359,7 @@ async fn repl_mode_and_plan_commands() {
             .contains("unknown permission mode: bogus"),
         "{invalid_mode}"
     );
-    assert_eq!(session.permission_mode(), &PermissionMode::new("bypass"));
+    assert_eq!(session.permission_mode(), &PermissionMode::new("default"));
     assert_eq!(
         handle_command(&mut session, "/mode accept-edits")
             .await

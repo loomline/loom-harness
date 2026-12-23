@@ -203,6 +203,9 @@ pub struct RuntimeHooks {
     pub extra_middlewares: Vec<Arc<dyn Middleware>>,
     pub permission_overlay: Option<Arc<dyn PermissionOverlay>>,
     pub permission_broker: Option<Arc<dyn PermissionBroker>>,
+    /// Host-supplied protected authority-bearing path glob patterns passed to
+    /// [`loom_policy::PolicyEngine::with_protected_paths`].
+    pub protected_paths: Vec<String>,
     /// Host policy checked before building a config-configured provider.
     pub provider_policy: Option<ProviderPolicy>,
     pub default_permission_mode: Option<String>,
@@ -309,6 +312,7 @@ impl Default for RuntimeHooks {
             extra_middlewares: Vec::new(),
             permission_overlay: None,
             permission_broker: None,
+            protected_paths: Vec::new(),
             provider_policy: None,
             default_permission_mode: Some(PermissionMode::DEFAULT.to_string()),
             custom_permission_modes: Vec::new(),
@@ -429,6 +433,14 @@ impl RuntimeHooks {
 
     pub fn with_permission_broker(mut self, broker: Arc<dyn PermissionBroker>) -> Self {
         self.permission_broker = Some(broker);
+        self
+    }
+
+    pub fn with_protected_paths(
+        mut self,
+        paths: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.protected_paths = paths.into_iter().map(Into::into).collect();
         self
     }
 

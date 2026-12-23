@@ -105,6 +105,7 @@ fn test_config(tools: ToolsSettings) -> Config {
     let mut config = Config {
         model: Some("test-model".to_string()),
         provider: Some("openai".to_string()),
+        permission_mode: Some("bypass".to_string()),
         ..Config::default()
     };
     config.tools = tools;

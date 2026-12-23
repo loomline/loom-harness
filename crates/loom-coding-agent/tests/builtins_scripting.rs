@@ -128,7 +128,8 @@ loom.register_tool{
 "#,
     );
 
-    let config = test_config();
+    let mut config = test_config();
+    config.permission_mode = Some("bypass".to_string());
     let provider = Arc::new(ScriptedProvider::new(vec![
         assistant_tool_call("c1", "enter_plan_mode", json!({})),
         assistant_tool_call("c2", "delegate", json!({"task": "x"})),

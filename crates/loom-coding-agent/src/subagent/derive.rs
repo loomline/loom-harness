@@ -423,7 +423,9 @@ pub(crate) fn derive_child_context_with_scope(
         parent.permission_snapshot.mode().clone(),
         Vec::new(),
         parent.permission_snapshot.is_plan_mode(),
-    );
+    )
+    .with_workspace_root(parent.workspace.clone())
+    .with_protected_paths(parent.permission_snapshot.protected_paths().iter().cloned());
     let parent_context = ParentContext {
         session_id: parent.session_id.clone(),
         permission_snapshot: parent_permission,

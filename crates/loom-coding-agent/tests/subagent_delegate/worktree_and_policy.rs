@@ -316,9 +316,9 @@ async fn delegate_child_keeps_parent_ask_rule_and_fails_closed_without_broker() 
         assistant_text("parent done"),
     ]));
     let mut config = test_config();
-    // Default config resolves to bypass mode; the explicit ask rule must still
-    // stay ask for the child instead of being widened by bypass.
-    assert!(config.permission_mode.is_none());
+    // Under explicit bypass mode, the explicit ask rule must still stay ask
+    // for the child instead of being widened by bypass.
+    config.permission_mode = Some("bypass".to_string());
     config.permissions.rules = vec![PermissionRuleConfig {
         action: "ask".to_string(),
         tool: "bash".to_string(),

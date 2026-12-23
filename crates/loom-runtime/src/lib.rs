@@ -24,6 +24,7 @@ pub mod mcp;
 pub mod middleware;
 pub mod paths;
 pub mod permission;
+pub mod permission_grants;
 pub mod prompt;
 pub mod provider;
 pub mod services;
@@ -106,7 +107,11 @@ pub use middleware::{
 pub use paths::SessionPaths;
 pub use permission::{
     OverlayPermissionPolicy, PermissionOverlay, PermissionOverlayFn, PermissionPolicySnapshot,
-    always_allow_rule,
+    always_allow_rule, scoped_always_allow_rules,
+};
+pub use permission_grants::{
+    ApprovalAuditObserver, FileGrantStore, GrantRecorder, GrantStore, MemoryGrantStore,
+    SessionGrantCache, SessionGrantKey,
 };
 pub use prompt::{PromptParts, build_prompt};
 pub use provider::{

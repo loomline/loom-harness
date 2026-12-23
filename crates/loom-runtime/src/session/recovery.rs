@@ -5,9 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use loom_core::{
-    AgentEndReason, AgentEvent, AgentInput, CancellationToken, CommitSeq, ErrorKind, ExecutionRef,
+    AgentEndReason, AgentEvent, AgentInput, ApprovalAuditEvent, ApprovalReason, CancellationToken,
+    CommitSeq, ContentBlock, DecisionSource, ErrorKind, ExecutionFrame, ExecutionRef,
     ExecutionTrigger, InteractionResolution, InvocationIdentity, LoomError, ModelProvider,
-    OperationOutcomeRecord, OperationOutcomeStatus, SuspensionRequest,
+    OperationKind, OperationOutcomeRecord, OperationOutcomeStatus, PermissionDecision,
+    PermissionPolicy, PermissionRequest, SuspensionRequest, ToolOrigin, canonical_arguments_digest,
 };
 use loom_session::{
     AuditProjection, BranchId, ClientProjection, CommitReceipt, DEFAULT_BRANCH_ID, DurabilityLevel,
@@ -440,6 +442,76 @@ impl RuntimeSession {
         Ok((identity, reason))
     }
 
+    /// Authorize a privileged non-tool action (such as an extension RPC call)
+    /// through the active [`PermissionPolicy`], emitting a metadata-only
+    /// [`ApprovalAuditEvent`] and failing closed on `Deny` or unbrokered `Ask`.
+    pub fn authorize_privileged_action(
+        &self,
+        action_name: &str,
+        params: &serde_json::Value,
+        origin: ToolOrigin,
+        extension_generation: Option<u64>,
+    ) -> Result<(), LoomError> {
+        let operation_id = format!("priv-{}", uuid::Uuid::new_v4().simple());
+        let execution = ExecutionRef::new(
+            self.session_id.clone(),
+            "runtime",
+            format!("priv-inv-{}", uuid::Uuid::new_v4().simple()),
+        )
+        .with_branch(Some(self.branch_id.clone()))
+        .for_operation(operation_id.clone());
+        let mut request = PermissionRequest::new(
+            operation_id,
+            action_name,
+            params.clone(),
+            self.permission_mode.clone(),
+            false,
+        )
+        .with_execution(execution.clone())
+        .with_origin(origin.clone());
+        if let Some(gen_id) = extension_generation {
+            request = request.with_extension_generation(gen_id);
+        }
+        let decision = self.current_permission_policy().evaluate(&request);
+        let (outcome, result) = match &decision {
+            PermissionDecision::Allow => ("allowed", Ok(())),
+            PermissionDecision::Deny { reason } => (
+                "denied",
+                Err(LoomError::new(
+                    ErrorKind::Permission,
+                    format!("privileged action `{action_name}` denied: {reason}"),
+                )
+                .with_retryable(false)),
+            ),
+            PermissionDecision::Ask { reason } => (
+                "ask_unbrokered_denied",
+                Err(LoomError::new(
+                    ErrorKind::Permission,
+                    format!("privileged action `{action_name}` requires approval: {reason}"),
+                )
+                .with_retryable(false)),
+            ),
+        };
+        let audit = ApprovalAuditEvent {
+            execution,
+            frame: ExecutionFrame::Operation {
+                kind: OperationKind::ExtensionCallback,
+                attempt: 0,
+            },
+            tool_name: action_name.to_string(),
+            origin: Some(origin),
+            argument_digest: request.argument_digest,
+            reason: Some(ApprovalReason::HostPolicy),
+            decision,
+            decision_source: DecisionSource::Policy,
+            scope: None,
+            expires_at_ms: None,
+            outcome: Some(outcome.to_string()),
+        };
+        self.services.emit_approval_audit(&audit);
+        result
+    }
+
     /// Validate an unresolved durable `SuspensionRecord`, commit
     /// `EntryKind::SuspensionResolved` with [`DurabilityLevel::PowerLoss`],
     /// and return a [`SuspensionResumePlan`] preserving the same logical
@@ -455,9 +527,17 @@ impl RuntimeSession {
         let mut matched: Option<(ExecutionRef, SuspensionRequest)> = None;
         let mut already_resolved = false;
         let mut max_attempt_by_op: BTreeMap<String, u32> = BTreeMap::new();
+        let mut tool_calls_by_id: BTreeMap<String, serde_json::Value> = BTreeMap::new();
 
         for entry in path {
             match &entry.kind {
+                EntryKind::Message { message } => {
+                    for block in &message.content {
+                        if let ContentBlock::ToolCall { id, arguments, .. } = block {
+                            tool_calls_by_id.insert(id.clone(), arguments.clone());
+                        }
+                    }
+                }
                 EntryKind::SuspensionRecord { execution, request } => {
                     if request.interaction_id() == interaction_id {
                         matched = Some((execution.clone(), request.clone()));
@@ -512,10 +592,139 @@ impl RuntimeSession {
 
         let (tool_name, argument_digest) = match &request {
             SuspensionRequest::ConfirmationRequired {
+                tool_call_id,
                 tool_name,
                 argument_digest,
+                extension_id,
+                extension_generation,
                 ..
-            } => (Some(tool_name.clone()), Some(argument_digest.clone())),
+            } => {
+                // 1. Verify argument digest is non-empty and matches the
+                //    canonical tool call on the branch when present.
+                if argument_digest.trim().is_empty() {
+                    return Err(LoomError::new(
+                        ErrorKind::Conflict,
+                        format!(
+                            "suspension interaction `{interaction_id}` has an empty argument_digest"
+                        ),
+                    )
+                    .with_retryable(false)
+                    .with_details(serde_json::json!({ "code": "argument_digest_mismatch" })));
+                }
+                let call_args = tool_calls_by_id.get(tool_call_id);
+                if let Some(args) = call_args {
+                    let recomputed = canonical_arguments_digest(args);
+                    if &recomputed != argument_digest {
+                        return Err(LoomError::new(
+                            ErrorKind::Conflict,
+                            format!(
+                                "suspension interaction `{interaction_id}` argument digest mismatch"
+                            ),
+                        )
+                        .with_retryable(false)
+                        .with_details(serde_json::json!({
+                            "code": "argument_digest_mismatch",
+                            "expected": argument_digest,
+                            "actual": recomputed,
+                        })));
+                    }
+                }
+
+                // 2. Re-check extension generation against the active host.
+                #[cfg(feature = "extensions")]
+                let active_generation =
+                    self.composite_host.as_ref().map(|h| h.current_generation());
+                #[cfg(not(feature = "extensions"))]
+                let active_generation: Option<u64> = None;
+                if let Some(recorded_gen) = *extension_generation
+                    && active_generation != Some(recorded_gen)
+                {
+                    return Err(LoomError::new(
+                        ErrorKind::Conflict,
+                        format!(
+                            "suspension interaction `{interaction_id}` extension generation {recorded_gen} is stale"
+                        ),
+                    )
+                    .with_retryable(false)
+                    .with_details(serde_json::json!({
+                        "code": "stale_extension_generation",
+                        "recorded_generation": recorded_gen,
+                        "active_generation": active_generation,
+                    })));
+                }
+
+                // 3. Re-evaluate the session's current PermissionPolicy.
+                let origin = extension_id
+                    .as_ref()
+                    .map(|id| ToolOrigin::extension(id.clone()))
+                    .or_else(|| self.tool_origins.get(tool_name).cloned());
+                let annotations = self
+                    .tools
+                    .iter()
+                    .find(|tool| tool.name() == tool_name)
+                    .map(|tool| tool.annotations())
+                    .unwrap_or_default();
+                let mut req = PermissionRequest::new(
+                    tool_call_id.clone(),
+                    tool_name.clone(),
+                    call_args.cloned().unwrap_or_else(|| serde_json::json!({})),
+                    self.permission_mode.clone(),
+                    annotations.read_only_hint,
+                )
+                .with_annotations(annotations)
+                .with_execution(execution.clone());
+                req.argument_digest = argument_digest.clone();
+                if let Some(origin_val) = origin.clone() {
+                    req = req.with_origin(origin_val);
+                }
+                if let Some(gen_id) = *extension_generation {
+                    req = req.with_extension_generation(gen_id);
+                }
+
+                let decision = self.current_permission_policy().evaluate(&req);
+                let is_denied = matches!(decision, PermissionDecision::Deny { .. });
+                let outcome = match &resolution {
+                    InteractionResolution::Approved | InteractionResolution::ApprovedAlways
+                        if is_denied =>
+                    {
+                        "resume_denied_by_policy"
+                    }
+                    InteractionResolution::Approved | InteractionResolution::ApprovedAlways => {
+                        "resume_allowed"
+                    }
+                    InteractionResolution::Denied { .. } => "resume_user_denied",
+                    InteractionResolution::Answered { .. } => "resume_answered",
+                };
+                let audit = ApprovalAuditEvent {
+                    execution: execution.clone(),
+                    frame: ExecutionFrame::Operation {
+                        kind: OperationKind::Tool,
+                        attempt: next_attempt,
+                    },
+                    tool_name: tool_name.clone(),
+                    origin,
+                    argument_digest: argument_digest.clone(),
+                    reason: Some(ApprovalReason::HostPolicy),
+                    decision: decision.clone(),
+                    decision_source: DecisionSource::Policy,
+                    scope: None,
+                    expires_at_ms: None,
+                    outcome: Some(outcome.to_string()),
+                };
+                self.services.emit_approval_audit(&audit);
+
+                if let PermissionDecision::Deny { reason } = decision {
+                    return Err(LoomError::new(
+                        ErrorKind::Permission,
+                        format!(
+                            "suspension resume for `{tool_name}` denied by current policy: {reason}"
+                        ),
+                    )
+                    .with_retryable(false));
+                }
+
+                (Some(tool_name.clone()), Some(argument_digest.clone()))
+            }
             SuspensionRequest::CredentialRequired { .. } | SuspensionRequest::UserInput { .. } => {
                 (None, None)
             }

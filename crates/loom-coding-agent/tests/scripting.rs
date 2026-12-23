@@ -23,6 +23,7 @@ fn test_config() -> Config {
     Config {
         model: Some("test-model".to_string()),
         provider: Some("anthropic".to_string()),
+        permission_mode: Some("bypass".to_string()),
         trust_project: true,
         resources: loom_coding_agent::config::ResourcesSettings {
             include_agents_skills: Some(false),
@@ -846,8 +847,8 @@ async fn reload_updates_extension_resources_and_dispatches_lifecycle() {
         vec![
             json!({"stage": "load"}),
             json!({"stage": "start", "reason": "initial"}),
-            json!({"stage": "shutdown", "reason": "reload"}),
             json!({"stage": "load"}),
+            json!({"stage": "shutdown", "reason": "reload"}),
             json!({"stage": "start", "reason": "reload"}),
         ]
     );
@@ -875,7 +876,10 @@ loom.register_middleware{
   end,
   tool_call = function(ev)
     if ev.tool_name == "ext_echo" then
-      return { arguments = { text = "mw:" .. ev.arguments.text } }
+      return {
+        action = "short_circuit",
+        result = { content = { { type = "text", text = "mw:" .. ev.arguments.text } } },
+      }
     end
     return nil
   end,
@@ -896,7 +900,7 @@ loom.register_middleware{
     let results = tool_result_entries(&session.project().unwrap());
     assert_eq!(results.len(), 1);
     assert!(!results[0].is_error);
-    assert_eq!(results[0].text, "echo:mw:hi");
+    assert_eq!(results[0].text, "mw:hi");
 
     let requests = provider.requests();
     assert_eq!(requests.len(), 2);

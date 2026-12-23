@@ -13,7 +13,31 @@ const PLAN_WRITE_DENIED: &str =
 /// Upper bound on plan bytes embedded in the system prompt.
 pub const PLAN_MAX_BYTES: usize = 64 * 1024;
 
-pub(crate) use loom_runtime::always_allow_rule;
+pub(crate) use loom_runtime::{always_allow_rule, scoped_always_allow_rules};
+
+/// Default authority-bearing protected path patterns for `loom-coding-agent`:
+/// `.git`, `.loom`, and the host's user config directory when known.
+pub fn coding_protected_paths(config_dir: Option<&Path>) -> Vec<String> {
+    let mut paths = vec![
+        ".git".to_string(),
+        ".git/**".to_string(),
+        "**/.git".to_string(),
+        "**/.git/**".to_string(),
+        ".loom".to_string(),
+        ".loom/**".to_string(),
+        "**/.loom".to_string(),
+        "**/.loom/**".to_string(),
+    ];
+    if let Some(dir) = config_dir {
+        let normalized = dir.to_string_lossy().replace('\\', "/");
+        let trimmed = normalized.trim_end_matches('/');
+        if !trimmed.is_empty() {
+            paths.push(trimmed.to_string());
+            paths.push(format!("{trimmed}/**"));
+        }
+    }
+    paths
+}
 
 fn intern_plan_path(path: PathBuf) -> &'static Path {
     Box::leak(path.into_boxed_path())
@@ -113,6 +137,10 @@ impl PlanModeState {
 
     pub fn plan_dir(&self) -> &Path {
         &self.plan_dir
+    }
+
+    pub fn workspace(&self) -> &Path {
+        &self.workspace
     }
 
     /// Non-empty plan file contents, or `None` when no plan has been written.
@@ -297,7 +325,8 @@ fn mode_restrictiveness(mode: &PermissionMode) -> u8 {
 
 impl CodingPermissionSnapshot {
     pub fn new(mode: PermissionMode, rules: Vec<PermissionRule>, plan: PlanModeState) -> Self {
-        let base = PolicySnapshot::new(mode, rules);
+        let base =
+            PolicySnapshot::new(mode, rules).with_workspace_root(plan.workspace().to_path_buf());
         let mode = base.mode().clone();
         Self {
             base,
@@ -305,6 +334,27 @@ impl CodingPermissionSnapshot {
             restrictions: Vec::new(),
             mode,
         }
+    }
+
+    pub fn with_workspace_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.base = self.base.with_workspace_root(root);
+        self
+    }
+
+    pub fn with_protected_paths(
+        mut self,
+        paths: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.base = self.base.with_protected_paths(paths);
+        self
+    }
+
+    pub fn workspace_root(&self) -> Option<&Path> {
+        self.base.workspace_root()
+    }
+
+    pub fn protected_paths(&self) -> &[String] {
+        self.base.protected_paths()
     }
 
     pub fn mode(&self) -> &PermissionMode {
@@ -319,7 +369,11 @@ impl CodingPermissionSnapshot {
     /// Narrow this snapshot for a child policy. The restriction can add
     /// further restrictions but can never widen the parent snapshot.
     pub fn narrowed(&self, restriction: Option<Arc<dyn PermissionPolicy>>) -> NarrowedPolicy {
-        NarrowedPolicy::new(Arc::new(self.clone()), restriction)
+        let narrowed = NarrowedPolicy::new(Arc::new(self.clone()), restriction);
+        match self.base.workspace_root() {
+            Some(root) => narrowed.with_workspace_root(root.to_path_buf()),
+            None => narrowed,
+        }
     }
 
     /// Compose a definition's permission mode onto this already-narrowed
@@ -332,12 +386,14 @@ impl CodingPermissionSnapshot {
         let Some(mode) = mode else {
             return narrowed;
         };
-        narrowed
-            .restrictions
-            .push(Arc::new(PolicyEngine::with_rules(
-                mode.clone(),
-                self.base.rules().to_vec(),
-            )));
+        let mut engine = PolicyEngine::with_rules(mode.clone(), self.base.rules().to_vec());
+        if let Some(root) = self.base.workspace_root() {
+            engine = engine.with_workspace_root(root.to_path_buf());
+        }
+        if !self.base.protected_paths().is_empty() {
+            engine = engine.with_protected_paths(self.base.protected_paths().iter().cloned());
+        }
+        narrowed.restrictions.push(Arc::new(engine));
         if mode_restrictiveness(mode) > mode_restrictiveness(&self.mode) {
             narrowed.mode = mode.clone();
         }
@@ -748,53 +804,63 @@ mod tests {
     #[test]
     fn always_allow_rule_scopes_by_command_path_or_tool() {
         let shell = ToolAnnotations::default().with_shell_command_arg("command");
-        let bash = always_allow_rule("bash", &json!({"command": "echo hi*"}), &shell);
+        let bash = always_allow_rule("bash", &json!({"command": "echo hi*"}), &shell).unwrap();
         assert_eq!(
             bash,
-            PermissionRule::new("bash", PermissionDecision::allow()).with_command("echo hi\\*")
+            PermissionRule::new("bash", PermissionDecision::allow())
+                .with_command("echo hi\\*")
+                .with_source(loom_policy::RuleSource::Grant)
         );
         let edit = ToolAnnotations::default().with_file_edit_hint(true);
-        let write = always_allow_rule("write", &json!({"path": "src/a.rs"}), &edit);
+        let write = always_allow_rule("write", &json!({"path": "src/a.rs"}), &edit).unwrap();
         assert_eq!(
             write,
-            PermissionRule::new("write", PermissionDecision::allow()).with_path("src/a.rs")
+            PermissionRule::new("write", PermissionDecision::allow())
+                .with_path("src/a.rs")
+                .with_source(loom_policy::RuleSource::Grant)
         );
-        let custom = always_allow_rule("custom", &json!({"other": 1}), &ToolAnnotations::default());
-        assert_eq!(
-            custom,
-            PermissionRule::new("custom", PermissionDecision::allow())
+        // Unannotated tools and annotated shell tools without their command
+        // argument never fall back to a tool-wide allow rule.
+        assert!(
+            always_allow_rule("custom", &json!({"other": 1}), &ToolAnnotations::default())
+                .is_none()
         );
-        // An annotated shell tool without its command argument stays tool-only.
-        let bash_with_path = always_allow_rule("bash", &json!({"path": "x"}), &shell);
-        assert_eq!(
-            bash_with_path,
-            PermissionRule::new("bash", PermissionDecision::allow())
-        );
+        assert!(always_allow_rule("bash", &json!({"path": "x"}), &shell).is_none());
     }
 
     #[test]
     fn always_allow_rule_uses_annotated_argument_keys_for_custom_tools() {
         let shell = ToolAnnotations::default().with_shell_command_arg("cmdline");
-        let custom_shell = always_allow_rule("run", &json!({"cmdline": "ls *"}), &shell);
+        let custom_shell = always_allow_rule("run", &json!({"cmdline": "ls *"}), &shell).unwrap();
         assert_eq!(
             custom_shell,
-            PermissionRule::new("run", PermissionDecision::allow()).with_command("ls \\*")
+            PermissionRule::new("run", PermissionDecision::allow())
+                .with_command("ls \\*")
+                .with_source(loom_policy::RuleSource::Grant)
         );
         let edit = ToolAnnotations::default().with_file_edit_hint(true);
-        let custom_edit = always_allow_rule("apply_patch", &json!({"path": "a b.rs"}), &edit);
+        let custom_edit =
+            always_allow_rule("apply_patch", &json!({"path": "a b.rs"}), &edit).unwrap();
         assert_eq!(
             custom_edit,
-            PermissionRule::new("apply_patch", PermissionDecision::allow()).with_path("a b.rs")
+            PermissionRule::new("apply_patch", PermissionDecision::allow())
+                .with_path("a b.rs")
+                .with_source(loom_policy::RuleSource::Grant)
         );
-        // Paths only scope rules for tools that declare file editing.
-        let unannotated = always_allow_rule(
+        // Unannotated tools with path args get a scoped path rule from
+        // `suggest_scoped_rules_with_protected`.
+        let scoped = always_allow_rule(
             "custom",
             &json!({"path": "src/a.rs"}),
             &ToolAnnotations::default(),
         );
         assert_eq!(
-            unannotated,
-            PermissionRule::new("custom", PermissionDecision::allow())
+            scoped,
+            Some(
+                PermissionRule::new("custom", PermissionDecision::allow())
+                    .with_path("src/a.rs")
+                    .with_source(loom_policy::RuleSource::Grant)
+            )
         );
     }
 

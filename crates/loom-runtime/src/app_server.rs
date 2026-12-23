@@ -151,12 +151,19 @@ impl RuntimeApprovalRecorder {
 }
 
 struct PermissionRuleApproval {
-    rule: PermissionRule,
+    rules: Vec<PermissionRule>,
 }
 
 impl RememberedApproval for PermissionRuleApproval {
     fn matches(&self, request: &PermissionRequest) -> bool {
-        self.rule.matches(request)
+        let engine = loom_policy::PolicyEngine::with_rules(
+            PermissionMode::new(PermissionMode::DONT_ASK),
+            self.rules.clone(),
+        );
+        matches!(
+            loom_core::PermissionPolicy::evaluate(&engine, request),
+            loom_core::PermissionDecision::Allow
+        )
     }
 }
 
@@ -177,8 +184,23 @@ impl ApprovalRecorder for RuntimeApprovalRecorder {
                 "only tool approvals can be remembered",
             ));
         };
-        let rule = crate::permission::always_allow_rule(tool_name, arguments, annotations);
-        Ok(Arc::new(PermissionRuleApproval { rule }))
+        let request = PermissionRequest::new(
+            &interaction.id,
+            tool_name,
+            arguments.clone(),
+            PermissionMode::new(PermissionMode::DEFAULT),
+            false,
+        )
+        .with_annotations(annotations.clone());
+        let rules = crate::permission::scoped_always_allow_rules(&request, None, &[]);
+        if rules.is_empty() {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!("no scoped always-allow rule available for tool `{tool_name}`"),
+            )
+            .with_retryable(false));
+        }
+        Ok(Arc::new(PermissionRuleApproval { rules }))
     }
 }
 
@@ -491,9 +513,16 @@ impl SessionBackend for RuntimeSessionBackend {
                 .rpc_methods()
                 .find(|entry| entry.qualified_name() == method)
             {
+                let generation = composite.current_generation();
+                self.session.authorize_privileged_action(
+                    method,
+                    &params,
+                    loom_core::ToolOrigin::extension(rpc.extension_id.clone()),
+                    Some(generation),
+                )?;
                 let call = loom_ext::abi::ServiceCall {
                     extension_id: rpc.extension_id.clone(),
-                    generation: composite.current_generation(),
+                    generation,
                     scope: loom_ext::abi::AbiExecutionScope::root(self.session.session_id()),
                     cancel: loom_core::CancellationToken::new(),
                     service: rpc.handler.service_name().to_string(),

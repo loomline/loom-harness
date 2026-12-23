@@ -207,6 +207,27 @@ impl SubagentPermissionSnapshot {
         }
     }
 
+    pub fn with_workspace_root(mut self, root: impl Into<std::path::PathBuf>) -> Self {
+        self.base = self.base.with_workspace_root(root);
+        self
+    }
+
+    pub fn with_protected_paths(
+        mut self,
+        paths: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.base = self.base.with_protected_paths(paths);
+        self
+    }
+
+    pub fn workspace_root(&self) -> Option<&std::path::Path> {
+        self.base.workspace_root()
+    }
+
+    pub fn protected_paths(&self) -> &[String] {
+        self.base.protected_paths()
+    }
+
     pub fn mode(&self) -> &PermissionMode {
         &self.mode
     }
@@ -223,12 +244,14 @@ impl SubagentPermissionSnapshot {
         let Some(mode) = mode else {
             return narrowed;
         };
-        narrowed
-            .restrictions
-            .push(Arc::new(PolicyEngine::with_rules(
-                mode.clone(),
-                self.base.rules().to_vec(),
-            )));
+        let mut engine = PolicyEngine::with_rules(mode.clone(), self.base.rules().to_vec());
+        if let Some(root) = self.base.workspace_root() {
+            engine = engine.with_workspace_root(root.to_path_buf());
+        }
+        if !self.base.protected_paths().is_empty() {
+            engine = engine.with_protected_paths(self.base.protected_paths().iter().cloned());
+        }
+        narrowed.restrictions.push(Arc::new(engine));
         if mode_restrictiveness(mode) > mode_restrictiveness(&self.mode) {
             narrowed.mode = mode.clone();
         }
@@ -237,7 +260,11 @@ impl SubagentPermissionSnapshot {
 
     /// Derive a child policy intersectable with an extra restriction.
     pub fn narrowed(&self, restriction: Option<Arc<dyn PermissionPolicy>>) -> NarrowedPolicy {
-        NarrowedPolicy::new(Arc::new(self.clone()), restriction)
+        let narrowed = NarrowedPolicy::new(Arc::new(self.clone()), restriction);
+        match self.base.workspace_root() {
+            Some(root) => narrowed.with_workspace_root(root.to_path_buf()),
+            None => narrowed,
+        }
     }
 
     pub fn policy(&self) -> Arc<dyn PermissionPolicy> {

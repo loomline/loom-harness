@@ -219,7 +219,7 @@ async fn inactive_exit_plan_mode_under_bypass_returns_tool_error_without_writing
         assistant_text("done"),
     ]));
     let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider).unwrap();
+        CodingSession::new_with_provider(&workspace, config_with_mode("bypass"), provider).unwrap();
     assert_eq!(session.permission_mode(), &PermissionMode::new("bypass"));
 
     assert_eq!(

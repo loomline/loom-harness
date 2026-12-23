@@ -2,7 +2,8 @@ use std::path::PathBuf;
 
 use async_trait::async_trait;
 use loom_core::{
-    ExecutionMode, Tool, ToolAnnotations, ToolContext, ToolResult, parse_tool_args, schema_for,
+    ErrorKind, ExecutionMode, Tool, ToolAnnotations, ToolContext, ToolResult, parse_tool_args,
+    schema_for,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -10,7 +11,7 @@ use serde::Deserialize;
 use crate::diff::build_edit_diff;
 use crate::edit_match::{MatchedReplacement, match_hunk};
 use crate::file_lock::with_file_mutation_lock;
-use crate::path::{atomic_write_file, display_path, resolve_path};
+use crate::path::{atomic_write_file, display_path, resolve_path, verify_write_target};
 
 const UTF8_BOM: char = '\u{feff}';
 
@@ -202,11 +203,22 @@ fn resolve_hunks(args: &EditArgs) -> Result<Vec<NormalizedHunk>, String> {
 
 pub struct EditTool {
     root: PathBuf,
+    confine_to_workspace: bool,
 }
 
 impl EditTool {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            confine_to_workspace: false,
+        }
+    }
+
+    /// Require every edit target (including explicit absolute paths) to
+    /// resolve within the workspace root.
+    pub fn with_workspace_confinement(mut self, confine: bool) -> Self {
+        self.confine_to_workspace = confine;
+        self
     }
 }
 
@@ -247,9 +259,13 @@ impl Tool for EditTool {
         };
         let full_path = resolve_path(&self.root, &args.path);
         let root = self.root.clone();
+        let confine = self.confine_to_workspace;
         with_file_mutation_lock(&full_path, async {
             let path = &args.path;
             let shown_path = display_path(&root, &full_path);
+            if let Err(err) = verify_write_target(&root, path, &full_path, confine) {
+                return ToolResult::error_kind(ErrorKind::Permission, err);
+            }
             let content = match std::fs::read_to_string(&full_path) {
                 Ok(content) => content,
                 Err(err) => return ToolResult::error(format!("failed to read {path}: {err}")),
@@ -297,6 +313,9 @@ impl Tool for EditTool {
             } else {
                 updated_body
             };
+            if let Err(err) = verify_write_target(&root, path, &full_path, confine) {
+                return ToolResult::error_kind(ErrorKind::Permission, err);
+            }
             if let Err(err) = atomic_write_file(&full_path, updated.as_bytes()) {
                 return ToolResult::error(format!("failed to write {path}: {err}"));
             }
@@ -318,5 +337,55 @@ impl Tool for EditTool {
             result
         })
         .await
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use loom_core::CancellationToken;
+    use serde_json::json;
+    use std::os::unix::fs::symlink;
+
+    #[tokio::test]
+    async fn edit_refuses_direct_symlink_and_symlink_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let secret = outside.join("secret.txt");
+        std::fs::write(&secret, "hello world").unwrap();
+
+        symlink(&secret, ws.join("direct.txt")).unwrap();
+        symlink(&outside, ws.join("escape_dir")).unwrap();
+
+        let tool = EditTool::new(&ws);
+        let ctx = || ToolContext {
+            call_id: "c1".into(),
+            tool_name: "edit".into(),
+            cancel: CancellationToken::new(),
+            ..Default::default()
+        };
+
+        let r1 = tool
+            .execute(
+                json!({"path": "direct.txt", "old_string": "hello", "new_string": "bye"}),
+                ctx(),
+            )
+            .await;
+        assert!(r1.is_error);
+        assert_eq!(r1.error_kind_of(), Some(ErrorKind::Permission));
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "hello world");
+
+        let r2 = tool
+            .execute(
+                json!({"path": "escape_dir/secret.txt", "old_string": "hello", "new_string": "bye"}),
+                ctx(),
+            )
+            .await;
+        assert!(r2.is_error);
+        assert_eq!(r2.error_kind_of(), Some(ErrorKind::Permission));
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "hello world");
     }
 }

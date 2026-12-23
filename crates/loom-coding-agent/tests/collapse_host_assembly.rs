@@ -192,7 +192,7 @@ fn prepared_parts_expose_coding_runtime_configuration_and_mcp_paths() {
     assert_eq!(parts.runtime_config.model.as_deref(), Some("test-model"));
     assert_eq!(
         parts.hooks.default_permission_mode.as_deref(),
-        Some("bypass")
+        Some("default")
     );
     assert!(parts.hooks.prompt_assembler.is_some());
     assert!(parts.hooks.compaction_handler.is_some());
@@ -265,7 +265,7 @@ fn prepared_parts_expose_coding_runtime_configuration_and_mcp_paths() {
     let host = parts.start().unwrap();
     assert!(host.session().services().mcp_config().is_some());
     assert!(host.session().mcp_statuses().is_empty());
-    assert_eq!(host.session().permission_mode().as_str(), "bypass");
+    assert_eq!(host.session().permission_mode().as_str(), "default");
     assert!(!host.session().services().extensions_disabled());
 }
 
@@ -518,7 +518,7 @@ async fn permission_default_bypass_rules_and_approvals_apply_through_runtime() {
         fixture.options(),
     )
     .unwrap();
-    assert_eq!(host.session().permission_mode().as_str(), "bypass");
+    assert_eq!(host.session().permission_mode().as_str(), "default");
 
     let bash_rule = PermissionRule::new("bash", PermissionDecision::deny("no bash"));
     assert!(
@@ -581,8 +581,9 @@ async fn permission_default_bypass_rules_and_approvals_apply_through_runtime() {
     assert_eq!(written.matches("src/a.rs").count(), 1, "{written}");
     assert_eq!(host.apply_pending_approval_rules().unwrap(), 1);
     assert_eq!(host.apply_pending_approval_rules().unwrap(), 0);
-    let expected_rule =
-        PermissionRule::new("write", PermissionDecision::allow()).with_path("src/a.rs");
+    let expected_rule = PermissionRule::new("write", PermissionDecision::allow())
+        .with_path("src/a.rs")
+        .with_source(loom_policy::RuleSource::Grant);
     assert!(host.session().permission_rules().contains(&expected_rule));
     let count = host
         .session()
@@ -851,7 +852,7 @@ async fn host_wrapper_commands_and_pending_approval_application_before_turn() {
     );
     assert_eq!(
         host.run_command("mode", "").await.unwrap(),
-        "permission mode: bypass"
+        "permission mode: default"
     );
     assert_eq!(
         host.run_command("plan", "on").await.unwrap(),
@@ -861,7 +862,7 @@ async fn host_wrapper_commands_and_pending_approval_application_before_turn() {
     assert!(host.state().plan().is_active());
     assert_eq!(
         host.run_command("mode", "").await.unwrap(),
-        "permission mode: bypass (plan mode active)"
+        "permission mode: default (plan mode active)"
     );
     assert_eq!(
         host.run_command("plan", "off").await.unwrap(),

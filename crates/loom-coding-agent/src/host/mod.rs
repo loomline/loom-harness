@@ -490,7 +490,9 @@ fn prepare_coding_host(
                 permission_mode.clone(),
                 permission_rules.clone(),
                 plan.clone(),
-            ),
+            )
+            .with_workspace_root(workspace.clone())
+            .with_protected_paths(crate::permission::coding_protected_paths(Some(&config_dir))),
             resources: Arc::new(base_resources.clone()),
             toolkit: loom_core::Toolkit::new(Vec::new(), Vec::new()),
             hooks: loom_core::HookRegistry::new(),

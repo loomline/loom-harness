@@ -10,7 +10,7 @@ fn config_permission_mode_parse_merge_default_and_invalid() {
     assert!(default.permission_mode.is_none());
     assert_eq!(
         resolved_permission_mode(&default).unwrap(),
-        PermissionMode::new("bypass")
+        PermissionMode::new("default")
     );
 
     let parsed: Config = toml::from_str("permission_mode = \"default\"\n").unwrap();
@@ -212,7 +212,7 @@ async fn bypass_mode_allows_tools_without_broker() {
         assistant_text("done"),
     ]));
     let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider).unwrap();
+        CodingSession::new_with_provider(&workspace, config_with_mode("bypass"), provider).unwrap();
     assert_eq!(session.permission_mode(), &PermissionMode::new("bypass"));
 
     assert_eq!(
@@ -265,6 +265,46 @@ async fn accept_edits_allows_write_without_broker_but_asks_bash() {
         results[1]
             .2
             .contains("tool call denied: approval required: tool `bash` requires approval"),
+        "{}",
+        results[1].2
+    );
+}
+
+#[tokio::test]
+async fn omitted_permission_mode_defaults_to_default_and_allows_workspace_read() {
+    let (_dir, workspace) = make_workspace();
+    std::fs::write(workspace.join("hello.txt"), "hi there").unwrap();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_call("call_read", "read", json!({"path": "hello.txt"})),
+        assistant_call(
+            "call_write",
+            "write",
+            json!({"path": "notes.txt", "content": "nope"}),
+        ),
+        assistant_text("done"),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider).unwrap();
+    assert_eq!(session.permission_mode(), &PermissionMode::new("default"));
+
+    assert_eq!(
+        run_turn(&mut session, "read and write").await,
+        AgentEndReason::Completed
+    );
+
+    assert!(!workspace.join("notes.txt").exists());
+    let results = tool_results(&session);
+    assert_eq!(results.len(), 2);
+    assert!(!results[0].1, "read should be allowed: {}", results[0].2);
+    assert!(results[0].2.contains("hi there"), "{}", results[0].2);
+    assert!(
+        results[1].1,
+        "write should prompt/fail-closed without broker"
+    );
+    assert!(
+        results[1]
+            .2
+            .contains("tool call denied: approval required: tool `write` requires approval"),
         "{}",
         results[1].2
     );

@@ -15,6 +15,7 @@ fn test_config() -> Config {
     let mut config = Config {
         model: Some("test-model".to_string()),
         provider: Some("openai".to_string()),
+        permission_mode: Some("bypass".to_string()),
         ..Config::default()
     };
     config.models.insert(

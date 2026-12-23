@@ -338,8 +338,15 @@ fn answer_approval(
             &approval.request.annotations,
         );
         let _ = approval.respond_to.send(PermissionDecision::allow());
-        writeln_out(out, "(approved)");
-        Some(rule)
+        if rule.is_some() {
+            writeln_out(out, "(approved)");
+        } else {
+            writeln_out(
+                out,
+                "(approved once; no scoped always-allow rule available)",
+            );
+        }
+        rule
     } else {
         let _ = approval
             .respond_to

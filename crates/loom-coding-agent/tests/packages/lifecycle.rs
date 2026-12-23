@@ -342,9 +342,9 @@ async fn package_add_and_remove_run_reload_lifecycle_in_order() {
     assert_eq!(
         lifecycle_stages(&session)[2..],
         [
-            ("ws_shutdown".to_string(), Some("reload".to_string())),
             ("ws_load".to_string(), None),
             ("pkg_load".to_string(), None),
+            ("ws_shutdown".to_string(), Some("reload".to_string())),
             ("ws_start".to_string(), Some("reload".to_string())),
             ("pkg_start".to_string(), Some("reload".to_string())),
         ]
@@ -367,9 +367,9 @@ async fn package_add_and_remove_run_reload_lifecycle_in_order() {
     assert_eq!(
         stages[7..],
         [
+            ("ws_load".to_string(), None),
             ("ws_shutdown".to_string(), Some("reload".to_string())),
             ("pkg_shutdown".to_string(), Some("reload".to_string())),
-            ("ws_load".to_string(), None),
             ("ws_start".to_string(), Some("reload".to_string())),
         ]
     );

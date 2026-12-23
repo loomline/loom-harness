@@ -1,9 +1,133 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Lexically normalize a path without touching the filesystem.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => out.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push("..");
+                }
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+/// Resolve symlinks along `path`, canonicalizing the deepest existing ancestor
+/// and appending any non-existent suffix segments.
+fn resolve_with_symlinks(path: &Path) -> PathBuf {
+    const MAX_HOPS: usize = 40;
+    fn inner(path: &Path, remaining: usize) -> PathBuf {
+        if remaining == 0 {
+            return normalize_lexical(path);
+        }
+        if let Ok(canon) = fs::canonicalize(path) {
+            return canon;
+        }
+        let mut current = path.to_path_buf();
+        let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+        loop {
+            if let Ok(canon) = fs::canonicalize(&current) {
+                let mut resolved = canon;
+                for part in suffix.into_iter().rev() {
+                    resolved.push(part);
+                }
+                return normalize_lexical(&resolved);
+            }
+            if let Ok(meta) = fs::symlink_metadata(&current)
+                && meta.file_type().is_symlink()
+                && let Ok(target) = fs::read_link(&current)
+            {
+                let mut combined = if target.is_absolute() {
+                    target
+                } else if let Some(parent) = current.parent() {
+                    parent.join(target)
+                } else {
+                    target
+                };
+                for part in suffix.into_iter().rev() {
+                    combined.push(part);
+                }
+                return inner(&combined, remaining - 1);
+            }
+            let Some(name) = current.file_name().map(|n| n.to_os_string()) else {
+                break;
+            };
+            let Some(parent) = current.parent() else {
+                break;
+            };
+            if parent == current {
+                break;
+            }
+            suffix.push(name);
+            current = parent.to_path_buf();
+        }
+        normalize_lexical(path)
+    }
+    inner(path, MAX_HOPS)
+}
+
+/// Write-time symlink verification executed immediately before mutating a file:
+///
+/// 1. Refuses any target path that is itself a symlink.
+/// 2. Refuses any target that escapes `root` via a symlinked ancestor when the
+///    lexical path lies within `root` (or unconditionally when
+///    `confine_to_workspace` is true).
+///
+/// Explicit absolute writes whose lexical path is already outside `root` are
+/// permitted when `confine_to_workspace` is false (policy enforces those).
+pub fn verify_write_target(
+    root: &Path,
+    display_path: &str,
+    full_path: &Path,
+    confine_to_workspace: bool,
+) -> Result<(), String> {
+    if fs::symlink_metadata(full_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(format!(
+            "refusing to write to symlink target {display_path}"
+        ));
+    }
+    let abs_root = if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(root))
+            .unwrap_or_else(|_| root.to_path_buf())
+    };
+    let abs_target = if full_path.is_absolute() {
+        full_path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(full_path))
+            .unwrap_or_else(|_| full_path.to_path_buf())
+    };
+    let lexical_root = normalize_lexical(&abs_root);
+    let lexical_target = normalize_lexical(&abs_target);
+    let should_check_containment =
+        confine_to_workspace || lexical_target.starts_with(&lexical_root);
+    if should_check_containment {
+        let canon_root = resolve_with_symlinks(&abs_root);
+        let canon_target = resolve_with_symlinks(&abs_target);
+        if !canon_target.starts_with(&canon_root) {
+            return Err(format!(
+                "refusing to write through symlink escaping workspace root: {display_path}"
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// Resolve a user-supplied path: relative paths join `root`, absolute paths
 /// are used as-is.

@@ -35,7 +35,9 @@ pub use image::{
     DEFAULT_READ_MAX_IMAGE_FILE_BYTES, ImageProcessingConfig, ProcessedImage,
     detect_image_media_type, process_image_bytes,
 };
-pub use path::{atomic_write_file, display_path, resolve_path, truncate_to_bytes};
+pub use path::{
+    atomic_write_file, display_path, resolve_path, truncate_to_bytes, verify_write_target,
+};
 pub use read::ReadTool;
 pub use search::{GlobRequest, GrepRequest, LocalWalkSearchBackend, SearchBackend, glob_to_regex};
 pub use shell::{

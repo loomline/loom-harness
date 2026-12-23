@@ -2,43 +2,52 @@
 //! host overlays on top of a base policy, and immutable snapshots that narrow
 //! without widening.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use loom_core::{
     PermissionDecision, PermissionMode, PermissionPolicy, PermissionRequest, ToolAnnotations,
 };
 use loom_policy::{
-    NarrowedPolicy, PermissionRule, PolicyEngine, PolicySnapshot, escape_glob, intersect_decisions,
+    NarrowedPolicy, PermissionRule, PolicyEngine, PolicySnapshot, intersect_decisions,
+    suggest_scoped_rules_with_protected,
 };
 
-/// Builds the allow rule recorded when a user chooses "always allow" for a
-/// tool approval: tools annotated with a shell command argument are scoped by
-/// that command glob, tools annotated as file edits by the annotated path arg
-/// (falling back to `path`), and tools declaring `workdir_arg` additionally
-/// bind the working directory glob when present.
+/// Derives precise, scoped `Allow` rules for an "always allow" approval choice.
+///
+/// Delegates to [`loom_policy::suggest_scoped_rules_with_protected`] and NEVER
+/// falls back to a tool-wide `Allow` rule.
+pub fn scoped_always_allow_rules(
+    request: &PermissionRequest,
+    workspace_root: Option<&Path>,
+    protected_paths: &[String],
+) -> Vec<PermissionRule> {
+    suggest_scoped_rules_with_protected(request, workspace_root, protected_paths)
+}
+
+/// Builds a single scoped allow rule when a user chooses "always allow" for a
+/// tool approval, returning `None` when no single precise scoped rule can be
+/// derived (unannotated tools, banned launchers, protected paths, symlinks,
+/// or compound commands producing multiple sub-rules).
 pub fn always_allow_rule(
     tool_name: &str,
     arguments: &serde_json::Value,
     annotations: &ToolAnnotations,
-) -> PermissionRule {
-    let mut rule = PermissionRule::new(tool_name.to_string(), PermissionDecision::allow());
-    if let Some(command_key) = annotations.shell_command_arg.as_deref()
-        && let Some(command) = arguments.get(command_key).and_then(|value| value.as_str())
-    {
-        rule = rule.with_command(escape_glob(command));
-    } else if annotations.file_edit_hint {
-        let path_key = annotations.path_arg.as_deref().unwrap_or("path");
-        if let Some(path) = arguments.get(path_key).and_then(|value| value.as_str()) {
-            rule = rule.with_path(escape_glob(path));
-        }
+) -> Option<PermissionRule> {
+    let request = PermissionRequest::new(
+        "",
+        tool_name,
+        arguments.clone(),
+        PermissionMode::new(PermissionMode::DEFAULT),
+        false,
+    )
+    .with_annotations(annotations.clone());
+    let rules = scoped_always_allow_rules(&request, None, &[]);
+    if rules.len() == 1 {
+        rules.into_iter().next()
+    } else {
+        None
     }
-    if let Some(workdir_key) = annotations.workdir_arg.as_deref()
-        && let Some(workdir) = arguments.get(workdir_key).and_then(|value| value.as_str())
-        && !workdir.trim().is_empty()
-    {
-        rule = rule.with_workdir(escape_glob(workdir));
-    }
-    rule
 }
 
 /// Host policy layer evaluated on top of the base policy decision.
@@ -178,6 +187,14 @@ impl PermissionPolicySnapshot {
         self
     }
 
+    pub fn with_protected_paths(
+        mut self,
+        paths: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.base = self.base.with_protected_paths(paths);
+        self
+    }
+
     pub fn mode(&self) -> &PermissionMode {
         &self.mode
     }
@@ -189,7 +206,11 @@ impl PermissionPolicySnapshot {
     /// Narrow this snapshot for a child policy. The restriction can add
     /// further restrictions but can never widen the parent snapshot.
     pub fn narrowed(&self, restriction: Option<Arc<dyn PermissionPolicy>>) -> NarrowedPolicy {
-        NarrowedPolicy::new(Arc::new(self.clone()), restriction)
+        let narrowed = NarrowedPolicy::new(Arc::new(self.clone()), restriction);
+        match self.base.workspace_root() {
+            Some(root) => narrowed.with_workspace_root(root.to_path_buf()),
+            None => narrowed,
+        }
     }
 
     /// Compose a child permission mode onto this snapshot. The mode
@@ -204,6 +225,9 @@ impl PermissionPolicySnapshot {
         let mut engine = PolicyEngine::with_rules(mode.clone(), self.base.rules().to_vec());
         if let Some(root) = self.base.workspace_root() {
             engine = engine.with_workspace_root(root.to_path_buf());
+        }
+        if !self.base.protected_paths().is_empty() {
+            engine = engine.with_protected_paths(self.base.protected_paths().iter().cloned());
         }
         narrowed.restrictions.push(Arc::new(engine));
         if mode_restrictiveness(mode) > mode_restrictiveness(&self.mode) {

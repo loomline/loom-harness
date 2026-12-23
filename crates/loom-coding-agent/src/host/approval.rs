@@ -14,11 +14,18 @@ use loom_policy::PermissionRule;
 
 use crate::config;
 
-struct PermissionRuleMatcher(PermissionRule);
+struct PermissionRuleMatcher(Vec<PermissionRule>);
 
 impl RememberedApproval for PermissionRuleMatcher {
     fn matches(&self, request: &PermissionRequest) -> bool {
-        self.0.matches(request)
+        let engine = loom_policy::PolicyEngine::with_rules(
+            loom_core::PermissionMode::new(loom_core::PermissionMode::DONT_ASK),
+            self.0.clone(),
+        );
+        matches!(
+            loom_core::PermissionPolicy::evaluate(&engine, request),
+            loom_core::PermissionDecision::Allow
+        )
     }
 }
 
@@ -82,18 +89,35 @@ impl ApprovalRecorder for CodingApprovalRecorder {
                 "only tool approvals can be remembered",
             ));
         };
-        let rule = crate::permission::always_allow_rule(tool_name, arguments, annotations);
+        let request = PermissionRequest::new(
+            &interaction.id,
+            tool_name,
+            arguments.clone(),
+            loom_core::PermissionMode::new(loom_core::PermissionMode::DEFAULT),
+            false,
+        )
+        .with_annotations(annotations.clone());
+        let rules = crate::permission::scoped_always_allow_rules(&request, None, &[]);
+        if rules.is_empty() {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!("no scoped always-allow rule available for tool `{tool_name}`"),
+            )
+            .with_retryable(false));
+        }
         let mut pending = self
             .pending_rules
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         // Repeated decisions in one runtime must not append duplicate rules to
         // the user config file.
-        if !pending.contains(&rule) {
-            config::append_permission_rule(&self.user_config_path(), &rule)?;
-            pending.push(rule.clone());
+        for rule in &rules {
+            if !pending.contains(rule) {
+                config::append_permission_rule(&self.user_config_path(), rule)?;
+                pending.push(rule.clone());
+            }
         }
         drop(pending);
-        Ok(Arc::new(PermissionRuleMatcher(rule)))
+        Ok(Arc::new(PermissionRuleMatcher(rules)))
     }
 }

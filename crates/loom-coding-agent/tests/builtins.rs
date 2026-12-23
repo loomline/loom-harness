@@ -165,8 +165,9 @@ async fn new_session_rebuilds_builtin_plan_state() {
         ),
         assistant_text("written"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut cfg = test_config();
+    cfg.permission_mode = Some("bypass".to_string());
+    let mut session = CodingSession::new_with_provider(&workspace, cfg, provider.clone()).unwrap();
 
     session.set_plan_mode(true);
     let old_plan = session.plan_path().to_path_buf();

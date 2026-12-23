@@ -273,7 +273,8 @@ fn always_allow_rule_scopes_shell_file_and_plain_tools() {
         "bash",
         &serde_json::json!({"command": "cargo test*"}),
         &shell,
-    );
+    )
+    .expect("scoped shell rule");
     assert_eq!(rule.tool, "bash");
     assert_eq!(rule.command.as_deref(), Some("cargo test\\*"));
     assert_eq!(rule.path, None);
@@ -299,7 +300,8 @@ fn always_allow_rule_scopes_shell_file_and_plain_tools() {
         "edit",
         &serde_json::json!({"path": "src/lib.rs", "content": "x"}),
         &edit,
-    );
+    )
+    .expect("scoped edit rule");
     assert_eq!(rule.command, None);
     assert_eq!(rule.path.as_deref(), Some("src/lib.rs"));
     let engine = PolicyEngine::with_rules(PermissionMode::new("default"), vec![rule]);
@@ -320,22 +322,17 @@ fn always_allow_rule_scopes_shell_file_and_plain_tools() {
         PermissionDecision::Ask { .. }
     ));
 
-    let rule = always_allow_rule(
-        "custom",
-        &serde_json::json!({"anything": 1}),
-        &ToolAnnotations::default(),
+    // Unannotated tools and non-string command args never fall back to a
+    // tool-wide allow rule.
+    assert!(
+        always_allow_rule(
+            "custom",
+            &serde_json::json!({"anything": 1}),
+            &ToolAnnotations::default(),
+        )
+        .is_none()
     );
-    assert_eq!(rule.command, None);
-    assert_eq!(rule.path, None);
-    assert!(rule.matches(&request(
-        "custom",
-        serde_json::json!({"other": true}),
-        ToolAnnotations::default(),
-    )));
-
-    let fallback = always_allow_rule("bash", &serde_json::json!({"command": 123}), &shell);
-    assert_eq!(fallback.command, None);
-    assert_eq!(fallback.path, None);
+    assert!(always_allow_rule("bash", &serde_json::json!({"command": 123}), &shell).is_none());
 }
 
 #[test]

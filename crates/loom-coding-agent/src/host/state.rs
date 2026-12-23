@@ -568,7 +568,11 @@ impl CodingHostState {
                 session.permission_mode().clone(),
                 session.permission_rules().to_vec(),
                 self.plan(),
-            ),
+            )
+            .with_workspace_root(self.inner.workspace.clone())
+            .with_protected_paths(crate::permission::coding_protected_paths(Some(
+                self.inner.services.config_dir(),
+            ))),
             resources: Arc::new(session.resources().clone()),
             toolkit: session.toolkit().clone(),
             hooks: self.builtin_shared_hooks(),
@@ -632,7 +636,11 @@ impl CodingHostState {
                 view.permission_mode.clone(),
                 view.permission_rules.to_vec(),
                 self.plan(),
-            ),
+            )
+            .with_workspace_root(self.inner.workspace.clone())
+            .with_protected_paths(crate::permission::coding_protected_paths(Some(
+                self.inner.services.config_dir(),
+            ))),
             resources: Arc::new(view.resources.clone()),
             toolkit,
             hooks: self.builtin_shared_hooks(),
@@ -865,10 +873,11 @@ mod tests {
             config: config.clone(),
             session_id: session_id.clone(),
             permission_snapshot: CodingPermissionSnapshot::new(
-                PermissionMode::new("bypass"),
+                PermissionMode::new(PermissionMode::DEFAULT),
                 Vec::new(),
                 plan.clone(),
-            ),
+            )
+            .with_workspace_root(workspace.clone()),
             resources: Arc::new(loom_resources::ResourceSet::default()),
             toolkit: loom_core::Toolkit::new(Vec::new(), Vec::new()),
             hooks: HookRegistry::new(),
@@ -905,7 +914,7 @@ mod tests {
             bundled_goal: false,
             package_subagents: Vec::new(),
             package_diagnostics: Vec::new(),
-            permission_mode: PermissionMode::new("bypass"),
+            permission_mode: PermissionMode::new(PermissionMode::DEFAULT),
             permission_rules: Vec::new(),
             media_capabilities: resolved.info.effective_capabilities().clone(),
         });

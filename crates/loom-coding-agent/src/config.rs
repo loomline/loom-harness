@@ -84,7 +84,7 @@ pub struct Config {
     /// unbounded turns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_turns: Option<usize>,
-    /// Permission mode name; `None` resolves to `bypass` (see
+    /// Permission mode name; `None` resolves to `default` (see
     /// [`resolved_permission_mode`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
@@ -490,14 +490,14 @@ pub fn workspace_layout_with_config_dir(workspace: &Path, config_dir: &Path) -> 
     WorkspaceLayout::new(workspace, DEFAULT_STATE_DIR_NAME).with_config_dir(config_dir)
 }
 
-/// Effective permission mode for a config. An omitted mode stays `bypass` so
-/// existing configs keep their pre-permission behavior until a host or user
-/// opts into prompting explicitly; any configured value must name a builtin
-/// mode so typos fail at startup instead of silently allowing/denying calls.
+/// Effective permission mode for a config. An omitted mode resolves to
+/// `default` so workspace read-only calls allow while mutating tools and shell
+/// commands prompt; any configured value must name a builtin mode so typos fail
+/// at startup instead of silently allowing/denying calls.
 pub fn resolved_permission_mode(config: &Config) -> Result<PermissionMode, LoomError> {
     config
         .runtime_config()
-        .resolved_permission_mode(PermissionMode::BYPASS)
+        .resolved_permission_mode(PermissionMode::DEFAULT)
 }
 
 /// Effective terminal UI theme. Absent stays unset so the frontend picks its

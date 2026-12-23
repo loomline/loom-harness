@@ -916,7 +916,7 @@ fn permission_mode_parse_merge_default_and_invalid() {
     assert!(default.permission_mode.is_none());
     assert_eq!(
         resolved_permission_mode(&default).unwrap(),
-        PermissionMode::new("bypass")
+        PermissionMode::new("default")
     );
 
     let parsed = test_config("permission_mode = \"default\"\n");

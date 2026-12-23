@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::extensions::{ExtensionHostSpec, RuntimeExtensionController};
 use loom_artifacts::file::FileBlobStore;
 use loom_artifacts::{BlobStore, ScopedArtifactFacade};
-use loom_core::{AgentEvent, CancellationToken, HookRegistry, ModelProvider};
+use loom_core::{AgentEvent, ApprovalAuditEvent, CancellationToken, HookRegistry, ModelProvider};
 use loom_layout::WorkspaceLayout;
 #[cfg(feature = "mcp")]
 use loom_mcp::OAuthTokenStore;
@@ -33,6 +33,7 @@ use crate::execution::HostStateBackend;
 #[cfg(feature = "mcp")]
 use crate::mcp::{McpConfig, McpConnectPolicy, McpSettings};
 use crate::paths::SessionPaths;
+use crate::permission_grants::{ApprovalAuditObserver, GrantStore};
 use crate::provider::RequestHeaderBridge;
 use crate::summarizer::ProviderSummarizer;
 
@@ -113,6 +114,10 @@ pub struct SessionOptions {
     /// Optional observer notified with a [`crate::ContextReport`] on every
     /// projected model request.
     pub context_report_observer: Option<Arc<dyn ContextReportObserver>>,
+    /// Optional metadata-only observer notified with [`ApprovalAuditEvent`]s.
+    pub approval_audit_observer: Option<Arc<dyn ApprovalAuditObserver>>,
+    /// Optional persistent monotonic grant store.
+    pub grant_store: Option<Arc<dyn GrantStore>>,
     /// Injected extension host specification.
     #[cfg(feature = "extensions")]
     pub extension_host: Option<ExtensionHostSpec>,
@@ -159,6 +164,8 @@ impl Default for SessionOptions {
             resource_loader: None,
             event_sink: None,
             context_report_observer: None,
+            approval_audit_observer: None,
+            grant_store: None,
             #[cfg(feature = "extensions")]
             extension_host: None,
             extensions_disabled: false,
@@ -273,6 +280,33 @@ impl SessionOptions {
         observer: Arc<dyn ContextReportObserver>,
     ) -> Self {
         self.context_report_observer = Some(observer);
+        self
+    }
+
+    /// Install or replace the metadata-only [`ApprovalAuditObserver`].
+    pub fn with_approval_audit_observer(
+        mut self,
+        observer: Arc<dyn ApprovalAuditObserver>,
+    ) -> Self {
+        self.approval_audit_observer = Some(observer);
+        self
+    }
+
+    /// Disable approval audit observation for this session.
+    pub fn without_approval_audit_observer(mut self) -> Self {
+        self.approval_audit_observer = None;
+        self
+    }
+
+    /// Install or replace the persistent monotonic [`GrantStore`].
+    pub fn with_grant_store(mut self, store: Arc<dyn GrantStore>) -> Self {
+        self.grant_store = Some(store);
+        self
+    }
+
+    /// Disable persistent grant storage for this session.
+    pub fn without_grant_store(mut self) -> Self {
+        self.grant_store = None;
         self
     }
 
@@ -414,6 +448,8 @@ pub struct SessionServices {
     resource_loader: Arc<dyn ResourceLoader>,
     event_sink: Option<Arc<dyn SessionEventSink>>,
     context_report_observer: Option<Arc<dyn ContextReportObserver>>,
+    approval_audit_observer: Option<Arc<dyn ApprovalAuditObserver>>,
+    grant_store: Option<Arc<dyn GrantStore>>,
     #[cfg(feature = "extensions")]
     extension_host: Option<ExtensionHostSpec>,
     extensions_disabled: bool,
@@ -479,6 +515,8 @@ impl SessionServices {
                 .unwrap_or_else(|| Arc::new(DefaultResourceLoader::new())),
             event_sink: options.event_sink,
             context_report_observer: options.context_report_observer,
+            approval_audit_observer: options.approval_audit_observer,
+            grant_store: options.grant_store,
             #[cfg(feature = "extensions")]
             extension_host,
             extensions_disabled,
@@ -652,6 +690,20 @@ impl SessionServices {
 
     pub fn context_report_observer(&self) -> Option<Arc<dyn ContextReportObserver>> {
         self.context_report_observer.clone()
+    }
+
+    pub fn approval_audit_observer(&self) -> Option<Arc<dyn ApprovalAuditObserver>> {
+        self.approval_audit_observer.clone()
+    }
+
+    pub fn emit_approval_audit(&self, event: &ApprovalAuditEvent) {
+        if let Some(observer) = &self.approval_audit_observer {
+            observer.on_approval_audit(event);
+        }
+    }
+
+    pub fn grant_store(&self) -> Option<Arc<dyn GrantStore>> {
+        self.grant_store.clone()
     }
 
     /// Shared hook registry observed by request-header bridges attached to
