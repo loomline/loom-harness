@@ -7,7 +7,7 @@ use loom_artifacts::BlobStore;
 use loom_coding_agent::artifacts::FileBlobStore;
 use loom_coding_agent::config::{CompactionSettings, Config, MediaSettings, ModelOverride};
 use loom_coding_agent::session::{
-    CodingSession, build_system_prompt, build_system_prompt_sections, sessions_dir,
+    CodingSession, build_system_prompt, build_system_prompt_sections,
 };
 use loom_core::{
     AgentEndReason, AgentEvent, CancellationToken, ContentBlock, ContextTrust, MediaKind,
@@ -348,7 +348,7 @@ async fn post_compaction_reprojection_omits_excess_artifact_media_with_ref_id_an
     ]));
     let mut session =
         CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
-    let store = FileSessionStore::new(sessions_dir(&workspace));
+    let store = session.store();
     let id = session.session_id().to_string();
     for message in [
         Message::user("u1"),

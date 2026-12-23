@@ -93,7 +93,7 @@ struct CodingHostInner {
     provider: Mutex<Option<Arc<dyn ModelProvider>>>,
     provider_override: Option<Arc<dyn ModelProvider>>,
     services: SessionServices,
-    store: Arc<dyn SessionStore>,
+    store: Mutex<Arc<dyn SessionStore>>,
     session_id: Mutex<String>,
     plan: PlanModeState,
     plan_previous_active: Mutex<Option<bool>>,
@@ -133,7 +133,7 @@ impl CodingHostState {
                 provider: Mutex::new(init.provider),
                 provider_override: init.provider_override,
                 services: init.services,
-                store: init.store,
+                store: Mutex::new(init.store),
                 session_id: Mutex::new(init.session_id),
                 plan: init.plan,
                 plan_previous_active: Mutex::new(None),
@@ -209,7 +209,13 @@ impl CodingHostState {
     }
 
     pub fn store(&self) -> Arc<dyn SessionStore> {
-        Arc::clone(&self.inner.store)
+        Arc::clone(
+            &self
+                .inner
+                .store
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        )
     }
 
     pub fn session_id(&self) -> String {
@@ -465,6 +471,13 @@ impl CodingHostState {
             .provider
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(session.provider());
+        let store = session.store();
+        *self
+            .inner
+            .store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = store.clone();
+        self.inner.notifications.set_store(store);
         self.sync_mirrors_from_session(session);
         self.inner
             .notifications
@@ -544,7 +557,7 @@ impl CodingHostState {
         let context = SubagentContext {
             workspace: self.inner.workspace.clone(),
             services: Some(self.inner.services.clone()),
-            store: Arc::clone(&self.inner.store),
+            store: session.store(),
             provider: session.provider(),
             provider_name: resolved.provider.clone(),
             model: resolved.model.clone(),
@@ -608,7 +621,7 @@ impl CodingHostState {
         SubagentContext {
             workspace: self.inner.workspace.clone(),
             services: Some(self.inner.services.clone()),
-            store: Arc::clone(&self.inner.store),
+            store: Arc::clone(view.store),
             provider: Arc::clone(view.provider),
             provider_name: view.resolved.provider.clone(),
             model: view.resolved.model.clone(),

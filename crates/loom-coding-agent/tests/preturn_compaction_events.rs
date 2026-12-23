@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
 use loom_coding_agent::config::{CompactionSettings, Config, ModelOverride};
-use loom_coding_agent::session::{CodingSession, sessions_dir};
+use loom_coding_agent::session::CodingSession;
 use loom_core::{
     AgentEvent, CompactionOutcome, CompactionTrigger, ContentBlock, Message, ModelEvent, Role,
 };
-use loom_session::{EntryKind, FileSessionStore, SessionStore};
+use loom_session::EntryKind;
 use loom_testing::ScriptedProvider;
 use tempfile::tempdir;
 
@@ -32,8 +32,8 @@ fn threshold_config() -> Config {
     config
 }
 
-fn seed_two_turns(session: &CodingSession, workspace: &std::path::Path) {
-    let store = FileSessionStore::new(sessions_dir(workspace));
+fn seed_two_turns(session: &CodingSession, _workspace: &std::path::Path) {
+    let store = session.store();
     let id = session.session_id().to_string();
     for message in [
         Message::user("u1"),

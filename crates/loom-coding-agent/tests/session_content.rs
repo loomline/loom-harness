@@ -469,6 +469,7 @@ async fn lua_content_visibility_provenance_reads_projection_and_branch_persisten
     assert!(!path_ids.contains(&user_id), "{path_ids:?}");
     assert!(!path_ids.contains(&both_id), "{path_ids:?}");
     assert!(!path_ids.contains(&custom_id), "{path_ids:?}");
+    drop(session);
 
     let resumed = CodingSession::resume_with_provider_and_options(
         &workspace,

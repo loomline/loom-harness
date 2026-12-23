@@ -183,6 +183,7 @@ async fn close_running_tab_confirmation_escape_keeps_and_confirm_cancels() {
     pty.wait_for_screen_absent("Leave running");
     pty.wait_for_screen("SLOW_TAB_ANSWER");
     pty.wait_for_screen("compaction skipped");
+    pty.wait_for_idle();
 
     // A second running turn: the default choice cancels and closes the tab,
     // which is the only tab so the TUI exits cleanly.

@@ -256,6 +256,7 @@ impl SessionServices {
             mcp_config: None,
             mcp_connect_policy: loom_runtime::McpConnectPolicy::default(),
             user_input_slot: None,
+            ..Default::default()
         };
         let inner = RuntimeSessionServices::new(paths, runtime_options);
         Self {

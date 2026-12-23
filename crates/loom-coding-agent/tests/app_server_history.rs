@@ -3,7 +3,9 @@ mod app_server_support;
 use std::sync::Arc;
 
 use app_server_support::{create_session, spawn_server, test_config, text_prompt, text_response};
+use loom_coding_agent::session::sessions_dir;
 use loom_core::Message;
+use loom_session::{EntryKind, FileSessionStore, SessionStore};
 use loom_testing::ScriptedProvider;
 use serde_json::json;
 use tempfile::tempdir;
@@ -44,10 +46,14 @@ async fn coding_agent_serves_bounded_history_through_app_server_factory() {
         .map(|message| message["entry_id"].as_str().unwrap().to_string())
         .collect();
     assert_eq!(ids.len(), 4);
-    let leaf = loaded["snapshot"]["messages"][3]["entry_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let stored = FileSessionStore::new(sessions_dir(&workspace))
+        .load(&session_id)
+        .unwrap();
+    let leaf = stored.leaf.clone().expect("session leaf");
+    assert!(matches!(
+        stored.get(&leaf).unwrap().kind,
+        EntryKind::InvocationEnded { .. }
+    ));
 
     let page = client
         .call(

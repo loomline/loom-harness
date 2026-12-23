@@ -313,6 +313,40 @@ impl PtyChild {
         );
     }
 
+    /// Wait until the footer shows context usage and remains free of busy
+    /// activity labels across a brief settle window so split PTY reads during
+    /// a spinner redraw cannot masquerade as idle.
+    pub fn wait_for_idle(&mut self) {
+        let deadline = Instant::now() + WAIT_TIMEOUT;
+        let mut idle_since: Option<Instant> = None;
+        while Instant::now() < deadline {
+            let screen = self.screen_text();
+            let footer = screen
+                .lines()
+                .rev()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or("");
+            let idle = footer.contains("ctx ")
+                && !footer.contains("working")
+                && !footer.contains("compacting")
+                && !footer.contains("retrying");
+            if idle {
+                let since = *idle_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= Duration::from_millis(200) {
+                    return;
+                }
+            } else {
+                idle_since = None;
+            }
+            self.drain(Duration::from_millis(50));
+        }
+        panic!(
+            "timed out waiting for idle footer:\n{}\nraw tail:\n{}",
+            self.screen_text(),
+            String::from_utf8_lossy(&self.raw)
+        );
+    }
+
     pub fn wait_until(&mut self, description: &str, mut check: impl FnMut(&str) -> bool) {
         let deadline = Instant::now() + WAIT_TIMEOUT;
         while Instant::now() < deadline {

@@ -270,7 +270,7 @@ async fn background_failure_emits_failed_notification() {
 async fn background_timeout_emits_failed_notification() {
     let (_dir, ws) = workspace();
     let mut config = background_config();
-    config.subagent.timeout_ms = Some(30);
+    config.subagent.timeout_ms = Some(250);
     let provider = Arc::new(RoutingProvider::new());
     provider.push(
         "test-model",

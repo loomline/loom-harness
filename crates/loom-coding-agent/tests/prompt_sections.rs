@@ -192,7 +192,8 @@ async fn new_session_records_prompt_snapshot_and_v2_entries() {
     let mut entry_lines = 0;
     for line in raw.lines() {
         let value: Value = serde_json::from_str(line).unwrap();
-        if value.get("type").and_then(Value::as_str) == Some("leaf") {
+        let line_type = value.get("type").and_then(Value::as_str);
+        if matches!(line_type, Some("leaf" | "commit")) {
             continue;
         }
         assert_eq!(value.get("v").and_then(Value::as_u64), Some(2), "{line}");
@@ -272,11 +273,9 @@ async fn resume_legacy_v1_session_reassembles_prompt_at_request_time() {
         json!({"type": "leaf", "leafId": "legacy-system"}).to_string(),
     ]
     .join("\n");
-    std::fs::write(
-        sessions_root.join(format!("{legacy_id}.jsonl")),
-        format!("{legacy}\n"),
-    )
-    .unwrap();
+    let converted =
+        loom_session::convert_bare_jsonl_to_committed(legacy_id, &format!("{legacy}\n")).unwrap();
+    std::fs::write(sessions_root.join(format!("{legacy_id}.jsonl")), converted).unwrap();
 
     let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("resumed")]));
     let mut resumed =

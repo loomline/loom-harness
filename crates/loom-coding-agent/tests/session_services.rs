@@ -292,6 +292,7 @@ async fn injected_memory_services_and_explicit_config_dir_isolate_environment() 
     assert_eq!(session.services().config_dir(), config_dir.as_path());
     assert_eq!(session.services().clock().now_unix_ms(), 123_456_789);
     assert!(session.services().injected_summarizer().is_some());
+    drop(session);
 
     let resumed_provider = Arc::new(ScriptedProvider::new(vec![assistant_text("second")]));
     let mut resumed = CodingSession::resume_with_provider_and_options(

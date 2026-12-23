@@ -175,6 +175,7 @@ async fn coding_session_metadata_is_branch_aware_and_persists_across_resume_and_
     assert!(session.session_metadata("other").unwrap().is_empty());
 
     let switched_entry = session.set_session_name("Switched").unwrap();
+    drop(session);
 
     let resume_provider = Arc::new(ScriptedProvider::new(vec![assistant_text("fork summary")]));
     let mut resumed = CodingSession::resume_with_provider_and_options(

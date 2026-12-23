@@ -93,6 +93,7 @@ async fn end_to_end_mock_agent_task_resume_and_reload() {
         std::fs::read_to_string(workspace.join("notes.txt")).unwrap(),
         "hello loom"
     );
+    drop(session);
 
     let provider2 = Arc::new(ScriptedProvider::new(vec![assistant_text("final answer")]));
     let mut resumed =

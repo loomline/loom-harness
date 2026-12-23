@@ -5,13 +5,13 @@ use loom_app_server::BackendRequest;
 use loom_coding_agent::app_server::app_server_factory;
 use loom_coding_agent::config::{CompactionSettings, Config};
 use loom_coding_agent::repl::{CommandAction, handle_command};
-use loom_coding_agent::session::{CodingSession, sessions_dir};
+use loom_coding_agent::session::CodingSession;
 use loom_core::{
     AgentEndReason, AgentEvent, CancellationToken, ContentBlock, LoomError, Message, ModelEvent,
     Role,
 };
 use loom_protocol::results::CommandKind;
-use loom_session::{EntryKind, FileSessionStore, SessionStore};
+use loom_session::{EntryKind, SessionStore};
 use loom_testing::ScriptedProvider;
 use serde_json::{Value, json};
 use tempfile::tempdir;
@@ -340,10 +340,10 @@ loom.register_middleware{
     ]));
     let mut session =
         CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
-    let store = FileSessionStore::new(sessions_dir(&workspace));
+    let store = session.store();
     let id = session.session_id().to_string();
     seed(
-        &store,
+        store.as_ref(),
         &id,
         &[
             Message::user("u1"),

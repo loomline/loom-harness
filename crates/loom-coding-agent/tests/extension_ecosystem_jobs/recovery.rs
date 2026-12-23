@@ -168,9 +168,7 @@ async fn fork_cancels_pending_jobs_and_recovers_inherited_started_records() {
     let loaded = session.load_session().unwrap();
     let first_user =
         extension_ecosystem_common::message_entry_ids(&loaded, loom_core::Role::User)[0].clone();
-    let first_assistant =
-        extension_ecosystem_common::message_entry_ids(&loaded, loom_core::Role::Assistant)[0]
-            .clone();
+    let turn_branch_head = loaded.leaf.clone().unwrap();
 
     assert_eq!(
         session
@@ -183,14 +181,14 @@ async fn fork_cancels_pending_jobs_and_recovers_inherited_started_records() {
     let parent_leaf = session.load_session().unwrap().leaf.unwrap();
     let records = durable_job_records_for_id(&session, "job-1");
     assert_eq!(records.len(), 1);
-    assert_eq!(records[0]["branch"], first_assistant);
+    assert_eq!(records[0]["branch"], turn_branch_head);
 
     let summary = session.fork(&first_user).await.unwrap();
     assert_eq!(summary.as_deref(), Some("fork summary"));
     let records = durable_job_records_for_id(&session, "job-1");
     assert_eq!(records.len(), 2, "{records:?}");
     assert_eq!(records[1]["status"], "cancelled");
-    assert_eq!(records[1]["branch"], first_assistant);
+    assert_eq!(records[1]["branch"], turn_branch_head);
     assert_eq!(
         session.run_command("job_status", "job-1").await.unwrap(),
         "nil",
@@ -294,15 +292,13 @@ async fn switch_leaf_recovery_and_cancel_cleanup_write_bound_session() {
     let loaded = session.load_session().unwrap();
     let first_user =
         extension_ecosystem_common::message_entry_ids(&loaded, loom_core::Role::User)[0].clone();
-    let assistant_one =
-        extension_ecosystem_common::message_entry_ids(&loaded, loom_core::Role::Assistant)[0]
-            .clone();
+    let turn_branch_head = loaded.leaf.clone().unwrap();
     let session_id = session.session_id().to_string();
     let store = session.store();
     let inherited = job_info(
         &session_id,
         "job-switch",
-        Some(assistant_one.clone()),
+        Some(turn_branch_head.clone()),
         JobStatus::Pending,
     );
     let started_entry = append_durable_job(store.as_ref(), &session_id, &inherited);
@@ -323,7 +319,7 @@ async fn switch_leaf_recovery_and_cancel_cleanup_write_bound_session() {
     assert_eq!(records.len(), 2, "{records:?}");
     assert_eq!(records[1]["status"], "cancelled");
     // The leaf is a job record; recovery binds to the branch head before it.
-    assert_eq!(records[1]["branch"], assistant_one);
+    assert_eq!(records[1]["branch"], turn_branch_head);
     assert_eq!(records[1]["reason"], "resumed");
     let output = session
         .run_command("job_status", "job-switch")
@@ -331,7 +327,7 @@ async fn switch_leaf_recovery_and_cancel_cleanup_write_bound_session() {
         .unwrap();
     let fields = status_fields(&output);
     assert_eq!(fields[7], "cancelled");
-    assert_eq!(fields[4], assistant_one);
+    assert_eq!(fields[4], turn_branch_head);
 
     assert_eq!(
         session.switch_leaf(&started_entry, false).await.unwrap(),

@@ -508,7 +508,7 @@ fn background_timeout_setup(
     provider.push_text("test-model", "parent done");
     let dropped = provider.pending_forever("child-model");
     let mut config = worker_config(cleanup);
-    config.subagent.timeout_ms = Some(30);
+    config.subagent.timeout_ms = Some(250);
     if let Some(cleanup) = worktree_cleanup {
         let parsed: Config =
             toml::from_str(&format!("[subagent]\nworktree_cleanup = \"{cleanup}\"\n")).unwrap();
@@ -580,7 +580,7 @@ async fn foreground_timeout_finalizer_deletes_failed_child_session() {
     provider.push_text("test-model", "parent done");
     let dropped = provider.pending_forever("child-model");
     let mut config = worker_config("delete_on_failure");
-    config.subagent.timeout_ms = Some(30);
+    config.subagent.timeout_ms = Some(250);
     let parsed: Config = toml::from_str("[subagent]\nworktree_cleanup = \"clean\"\n").unwrap();
     config.subagent.worktree_cleanup = parsed.subagent.worktree_cleanup;
     let mut session = CodingSession::new_with_provider(

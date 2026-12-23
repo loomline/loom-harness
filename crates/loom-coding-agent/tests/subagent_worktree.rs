@@ -466,7 +466,7 @@ fn background_timeout_config(cleanup: WorktreeCleanup) -> Config {
         "child-model",
         subagent_support::worker_definition("child-model"),
     );
-    config.subagent.timeout_ms = Some(30);
+    config.subagent.timeout_ms = Some(250);
     config.subagent.worktree_cleanup = Some(cleanup);
     config
 }

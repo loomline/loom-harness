@@ -209,8 +209,9 @@ async fn resume_sees_full_transcript_and_fork_branches_in_same_file() {
     assert!(has_original_answer, "missing original assistant entry");
     assert!(reloaded.entries.iter().any(|entry| entry.id == old_leaf));
     // Both branch leaves are reachable in the same entry set.
-    // Path lengths include the non-message ModelChange entry.
-    assert_eq!(reloaded.path(&old_leaf).unwrap().len(), 8);
+    // Path lengths include ModelChange, PromptSnapshot, invocation boundaries,
+    // and operation intent/outcome entries.
+    assert_eq!(reloaded.path(&old_leaf).unwrap().len(), 14);
     let branch_leaf = reloaded.leaf.clone().unwrap();
-    assert_eq!(reloaded.path(&branch_leaf).unwrap().len(), 6);
+    assert_eq!(reloaded.path(&branch_leaf).unwrap().len(), 9);
 }

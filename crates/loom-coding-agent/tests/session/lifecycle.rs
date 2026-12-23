@@ -340,8 +340,8 @@ async fn run_turn_auto_compacts_before_model_request() {
     let mut session =
         CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
 
-    // Seed two completed turns directly in the store (beyond the kept turns).
-    let store = FileSessionStore::new(sessions_dir(&workspace));
+    // Seed two completed turns through the session's leased store.
+    let store = session.store();
     let id = session.session_id().to_string();
     for message in [
         Message::user("u1"),

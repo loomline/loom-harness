@@ -303,6 +303,7 @@ async fn plan_persists_across_compaction_and_resume() {
     );
 
     let session_id = session.session_id().to_string();
+    drop(session);
     let resumed_provider = Arc::new(ScriptedProvider::new(vec![assistant_text("resumed")]));
     let mut resumed = CodingSession::resume_with_provider(
         &workspace,

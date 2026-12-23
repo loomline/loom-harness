@@ -7,14 +7,14 @@ use loom_artifacts::BlobStore;
 use loom_coding_agent::artifacts::FileBlobStore;
 use loom_coding_agent::config::{CompactionSettings, Config, MediaSettings};
 use loom_coding_agent::media::MediaMiddleware;
-use loom_coding_agent::session::{CodingSession, sessions_dir};
+use loom_coding_agent::session::CodingSession;
 use loom_core::{
     AgentEndReason, CancellationToken, ContentBlock, ErrorPhase, MediaKind, MediaSource, Message,
     Middleware, ModelEvent, ModelRequest, ModelStream, Role,
 };
 use loom_layout::WorkspaceLayout;
 use loom_providers::{Modality, ModelCapabilities};
-use loom_session::{EntryKind, FileSessionStore, SessionStore};
+use loom_session::{EntryKind, SessionStore};
 use loom_testing::ScriptedProvider;
 use tempfile::tempdir;
 
@@ -220,10 +220,10 @@ async fn run_turn_caps_context_images_without_mutating_session_log() {
     )]]));
     let mut session =
         CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
-    let store = FileSessionStore::new(sessions_dir(&workspace));
+    let store = session.store();
     let id = session.session_id().to_string();
     seed(
-        &store,
+        store.as_ref(),
         &id,
         &[
             image_message("AAAA"),
@@ -318,10 +318,10 @@ async fn overflow_compaction_materializes_artifact_media_in_retried_request() {
     ]));
     let mut session =
         CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
-    let store = FileSessionStore::new(sessions_dir(&workspace));
+    let store = session.store();
     let id = session.session_id().to_string();
     seed(
-        &store,
+        store.as_ref(),
         &id,
         &[
             Message::user("u1"),

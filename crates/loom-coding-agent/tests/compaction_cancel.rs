@@ -2,12 +2,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use loom_coding_agent::config::{CompactionSettings, Config, ModelOverride};
-use loom_coding_agent::session::{CodingSession, ProviderSummarizer, sessions_dir};
+use loom_coding_agent::session::{CodingSession, ProviderSummarizer};
 use loom_core::{
     CancellationToken, ContentBlock, ErrorKind, LoomError, Message, ModelEvent, ModelParams,
     ModelProvider, ModelRequest, ModelStream, Role, ThinkingConfig, ToolChoice,
 };
-use loom_session::{EntryKind, FileSessionStore, SessionStore, Summarizer};
+use loom_session::{EntryKind, Summarizer};
 use loom_testing::ScriptedProvider;
 use serde_json::json;
 use tempfile::tempdir;
@@ -123,8 +123,8 @@ fn threshold_config() -> Config {
 
 /// Seed two completed turns directly in the store and return the first user
 /// entry id.
-fn seed_two_turns(session: &CodingSession, workspace: &std::path::Path) -> String {
-    let store = FileSessionStore::new(sessions_dir(workspace));
+fn seed_two_turns(session: &CodingSession, _workspace: &std::path::Path) -> String {
+    let store = session.store();
     let id = session.session_id().to_string();
     let mut first_user = None;
     for message in [

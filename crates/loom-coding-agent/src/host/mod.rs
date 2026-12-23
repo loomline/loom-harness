@@ -193,6 +193,10 @@ impl SessionStore for PinnedSessionStore {
         self.inner.append_transaction(id, decide)
     }
 
+    fn supports_writer_leases(&self) -> bool {
+        self.inner.supports_writer_leases()
+    }
+
     fn acquire_writer(&self, id: &str) -> Result<loom_session::WriterLease, LoomError> {
         self.inner.acquire_writer(id)
     }
@@ -614,6 +618,7 @@ fn prepare_coding_host(
             custom_permission_modes: Vec::new(),
             package_validator: crate::packages::package_validator(),
             user_input_slot: Some(user_input_slot.clone()),
+            ..Default::default()
         };
         let paths = SessionPaths::new(workspace.clone(), crate::config::DEFAULT_STATE_DIR_NAME)
             .with_config_dir(config_dir.clone());

@@ -99,6 +99,10 @@ impl SubagentNotifications {
         self.inner.set_owner(session_id);
     }
 
+    pub(crate) fn set_store(&self, store: Arc<dyn SessionStore>) {
+        self.inner.set_store(store);
+    }
+
     /// Append a notification entry to `parent_session_id`, queue its framed
     /// user-role form as a wake input, then invoke the installed waker without
     /// holding any lock.

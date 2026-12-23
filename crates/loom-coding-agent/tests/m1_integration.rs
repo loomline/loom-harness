@@ -4,9 +4,7 @@ use loom_artifacts::BlobStore;
 use loom_coding_agent::artifacts::{FileBlobStore, sha256_hex};
 use loom_coding_agent::compaction::{CodingCompactionHandler, latest_relevant_usage};
 use loom_coding_agent::config::{CompactionSettings, Config, ModelOverride};
-use loom_coding_agent::session::{
-    CodingSession, ProviderSummarizer, SESSIONS_SUBDIR, sessions_dir,
-};
+use loom_coding_agent::session::{CodingSession, ProviderSummarizer, SESSIONS_SUBDIR};
 use loom_compaction::CompactionHandler;
 use loom_core::{
     AgentEndReason, AgentEvent, CancellationToken, CompactionTrigger, ContentBlock, LoomError,
@@ -563,10 +561,10 @@ async fn usage_above_threshold_triggers_pre_turn_compaction() {
     ]));
     let mut session =
         CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
-    let store = FileSessionStore::new(sessions_dir(&workspace));
+    let store = session.store();
     let id = session.session_id().to_string();
     seed(
-        &store,
+        store.as_ref(),
         &id,
         &[
             Message::user("u1"),
@@ -623,10 +621,10 @@ async fn stale_usage_before_last_compaction_is_ignored() {
     ]));
     let mut session =
         CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
-    let store = FileSessionStore::new(sessions_dir(&workspace));
+    let store = session.store();
     let id = session.session_id().to_string();
     seed(
-        &store,
+        store.as_ref(),
         &id,
         &[
             Message::user("u1"),
@@ -706,10 +704,10 @@ async fn overflow_error_recovers_by_compacting_and_retrying() {
     ]));
     let mut session =
         CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
-    let store = FileSessionStore::new(sessions_dir(&workspace));
+    let store = session.store();
     let id = session.session_id().to_string();
     seed(
-        &store,
+        store.as_ref(),
         &id,
         &[
             Message::user("u1"),

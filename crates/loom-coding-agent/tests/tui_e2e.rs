@@ -136,6 +136,7 @@ async fn inline_tui_resize_keeps_history_and_redraws_live_region() {
     pty.send(b"resize before\r");
     pty.wait_for_screen("RESIZE_ANSWER_OK");
     pty.wait_for_screen("compaction skipped");
+    pty.wait_for_idle();
 
     pty.resize(18, 64);
     // Escape dismisses the completion palette so Enter submits the command.
@@ -171,6 +172,7 @@ async fn display_command_switches_modes_and_preserves_session() {
     pty.send(b"switch prompt\r");
     pty.wait_for_screen("MODE_SWITCH_ANSWER");
     pty.wait_for_screen("compaction skipped");
+    pty.wait_for_idle();
     let initial_raw = pty.raw_text();
     assert!(
         !initial_raw.contains("\x1b[?1049h") && !initial_raw.contains("\x1b[?1049l"),
@@ -227,6 +229,7 @@ async fn display_switch_is_blocked_during_active_turn() {
 
     pty.wait_for_screen("SLOW_ANSWER");
     pty.wait_for_screen("compaction skipped");
+    pty.wait_for_idle();
     pty.send(b"/display fullscreen\r");
     pty.wait_for_raw("\x1b[?1049h");
 
