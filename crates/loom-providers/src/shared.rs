@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::pin::Pin;
+use std::time::Duration;
 
 use futures::future::Either;
 use futures::{Stream, StreamExt};
@@ -53,9 +54,11 @@ fn status_classification(status: u16) -> (ErrorKind, bool) {
         401 | 403 => (ErrorKind::Auth, false),
         429 => (ErrorKind::RateLimit, true),
         408 => (ErrorKind::Timeout, true),
+        409 => (ErrorKind::Upstream, true),
         404 => (ErrorKind::NotFound, false),
         413 => (ErrorKind::ContextOverflow, false),
         400..=499 => (ErrorKind::InvalidRequest, false),
+        529 => (ErrorKind::Upstream, true),
         500..=599 => (ErrorKind::Upstream, true),
         _ => (ErrorKind::InvalidRequest, false),
     }
@@ -90,10 +93,15 @@ pub(crate) fn is_quota_exhausted(code: Option<&str>, lowered_message: &str) -> b
     let code = code.unwrap_or_default().to_lowercase();
     code.contains("insufficient_quota")
         || code.contains("quota_exceeded")
+        || code.contains("billing_hard_limit")
+        || code.contains("credit_balance_too_low")
         || code.contains("billing")
         || lowered_message.contains("insufficient_quota")
         || lowered_message.contains("exceeded your current quota")
         || lowered_message.contains("quota exceeded")
+        || lowered_message.contains("billing_hard_limit")
+        || lowered_message.contains("credit_balance_too_low")
+        || lowered_message.contains("credit balance is too low")
         || lowered_message.contains("out of budget")
         || lowered_message.contains("billing details")
 }
@@ -265,12 +273,15 @@ pub(crate) enum NextOutcome<T> {
     Item(T),
     Eof,
     Cancelled,
+    TimedOut,
 }
 
-/// Await the next stream item, racing it against cancellation.
-pub(crate) async fn next_stream_or_cancel<S>(
+/// Await the next stream item, racing it against cancellation and an optional
+/// per-chunk idle timeout.
+pub(crate) async fn next_stream_or_cancel_with_timeout<S>(
     mut stream: Pin<&mut S>,
     cancel: &CancellationToken,
+    idle_timeout: Option<Duration>,
 ) -> NextOutcome<S::Item>
 where
     S: Stream + ?Sized,
@@ -282,11 +293,30 @@ where
     futures::pin_mut!(next_fut);
     let cancel_fut = cancel.cancelled();
     futures::pin_mut!(cancel_fut);
-    match futures::future::select(next_fut, cancel_fut).await {
-        Either::Left((Some(item), _)) => NextOutcome::Item(item),
-        Either::Left((None, _)) => NextOutcome::Eof,
-        Either::Right(_) => NextOutcome::Cancelled,
+    let Some(timeout) = idle_timeout else {
+        return match futures::future::select(next_fut, cancel_fut).await {
+            Either::Left((Some(item), _)) => NextOutcome::Item(item),
+            Either::Left((None, _)) => NextOutcome::Eof,
+            Either::Right(_) => NextOutcome::Cancelled,
+        };
+    };
+    let delay = futures_timer::Delay::new(timeout);
+    futures::pin_mut!(delay);
+    let next_or_cancel = futures::future::select(next_fut, cancel_fut);
+    match futures::future::select(next_or_cancel, delay).await {
+        Either::Left((Either::Left((Some(item), _)), _)) => NextOutcome::Item(item),
+        Either::Left((Either::Left((None, _)), _)) => NextOutcome::Eof,
+        Either::Left((Either::Right(_), _)) => NextOutcome::Cancelled,
+        Either::Right(_) => NextOutcome::TimedOut,
     }
+}
+
+/// Canonical error emitted when a provider stream exceeds its configured idle
+/// timeout.
+pub(crate) fn stream_idle_timeout_error() -> LoomError {
+    LoomError::new(ErrorKind::Timeout, "provider stream idle timeout")
+        .with_retryable(true)
+        .with_phase(ErrorPhase::Stream)
 }
 
 /// Await a one-shot future while racing it against cancellation. `Err(())`

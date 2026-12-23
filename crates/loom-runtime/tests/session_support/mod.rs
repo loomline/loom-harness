@@ -95,7 +95,9 @@ pub fn custom_provider_config(provider: &str, kind: &str, models: &[&str]) -> Ru
             base_url: Some("http://localhost:1".to_string()),
             api_key_env: Some("CUSTOM_API_KEY".to_string()),
             prompt_cache: None,
+            api: None,
             request_flavor: None,
+            compat: None,
             models: models
                 .iter()
                 .map(|id| ProviderModelConfig {

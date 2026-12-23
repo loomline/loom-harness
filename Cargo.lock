@@ -1846,6 +1846,8 @@ dependencies = [
  "async-stream",
  "async-trait",
  "futures",
+ "futures-timer",
+ "loom-compaction",
  "loom-core",
  "loom-testing",
  "reqwest",
@@ -1877,6 +1879,7 @@ name = "loom-runtime"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "futures",
  "loom-app-server",
  "loom-artifacts",

@@ -3,7 +3,9 @@ use loom_core::{
     CancellationToken, ContentBlock, Message, ModelEvent, ModelParams, ModelProvider, ModelRequest,
     Role, ThinkingConfig,
 };
-use loom_providers::{OpenAiProvider, OpenAiRequestFlavor, build_openai_request_with_flavor};
+use loom_providers::{
+    MaxTokensField, OpenAiCompat, OpenAiProvider, build_openai_request_with_compat,
+};
 use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -42,51 +44,52 @@ fn request_with_tool_turn() -> ModelRequest {
 }
 
 #[test]
-fn auto_flavor_preserves_base_url_inference_and_explicit_flavor_overrides_it() {
-    let auto = OpenAiRequestFlavor::Auto;
+fn compat_from_base_url_infers_defaults_and_presets_override() {
     assert_eq!(
-        auto.resolve_for_base_url("https://api.openai.com/v1"),
-        OpenAiRequestFlavor::OpenAi
+        OpenAiCompat::from_base_url("https://api.openai.com/v1"),
+        OpenAiCompat::openai_default()
     );
     assert_eq!(
-        auto.resolve_for_base_url("https://api.deepseek.com"),
-        OpenAiRequestFlavor::DeepSeek
+        OpenAiCompat::from_base_url("https://api.deepseek.com"),
+        OpenAiCompat::deepseek_default()
     );
     assert_eq!(
-        auto.resolve_for_base_url("https://gateway.example/v1"),
-        OpenAiRequestFlavor::OpenAiCompatible
+        OpenAiCompat::from_base_url("https://gateway.example/v1"),
+        OpenAiCompat::openai_compatible_default()
     );
 
     assert_eq!(
-        OpenAiRequestFlavor::OpenAi.resolve_for_base_url("https://gateway.example/v1"),
-        OpenAiRequestFlavor::OpenAi
+        OpenAiCompat::from_preset("openai", "https://gateway.example/v1").unwrap(),
+        OpenAiCompat::openai_default()
     );
     assert_eq!(
-        OpenAiRequestFlavor::OpenAiCompatible.resolve_for_base_url("https://api.openai.com/v1"),
-        OpenAiRequestFlavor::OpenAiCompatible
+        OpenAiCompat::from_preset("openai-compatible", "https://api.openai.com/v1").unwrap(),
+        OpenAiCompat::openai_compatible_default()
     );
     assert_eq!(
-        OpenAiRequestFlavor::DeepSeek.resolve_for_base_url("https://api.openai.com/v1"),
-        OpenAiRequestFlavor::DeepSeek
+        OpenAiCompat::from_preset("deepseek", "https://api.openai.com/v1").unwrap(),
+        OpenAiCompat::deepseek_default()
     );
+    assert!(OpenAiCompat::from_preset("bogus", "https://gateway.example/v1").is_err());
 }
 
 #[test]
-fn request_builder_applies_selected_flavor_shape() {
+fn request_builder_applies_selected_compat_shape() {
     let request = request_with_tool_turn();
 
-    let openai = build_openai_request_with_flavor(&request, OpenAiRequestFlavor::OpenAi).unwrap();
+    let openai =
+        build_openai_request_with_compat(&request, &OpenAiCompat::openai_default()).unwrap();
     assert_eq!(openai["max_completion_tokens"], 512);
     assert!(openai.get("max_tokens").is_none());
     assert_eq!(
         openai["messages"][0],
         json!({"role": "developer", "content": "sys"})
     );
-    let openai_assistant = &openai["messages"][2];
-    assert!(openai_assistant.get("reasoning_content").is_none());
+    assert!(openai["messages"][2].get("reasoning_content").is_none());
 
     let compatible =
-        build_openai_request_with_flavor(&request, OpenAiRequestFlavor::OpenAiCompatible).unwrap();
+        build_openai_request_with_compat(&request, &OpenAiCompat::openai_compatible_default())
+            .unwrap();
     assert_eq!(compatible["max_tokens"], 512);
     assert!(compatible.get("max_completion_tokens").is_none());
     assert_eq!(
@@ -96,7 +99,7 @@ fn request_builder_applies_selected_flavor_shape() {
     assert!(compatible["messages"][2].get("reasoning_content").is_none());
 
     let deepseek =
-        build_openai_request_with_flavor(&request, OpenAiRequestFlavor::DeepSeek).unwrap();
+        build_openai_request_with_compat(&request, &OpenAiCompat::deepseek_default()).unwrap();
     assert_eq!(deepseek["max_tokens"], 512);
     assert!(deepseek.get("max_completion_tokens").is_none());
     assert_eq!(
@@ -104,10 +107,23 @@ fn request_builder_applies_selected_flavor_shape() {
         json!({"role": "system", "content": "sys"})
     );
     assert_eq!(deepseek["messages"][2]["reasoning_content"], "");
+
+    // Composable hybrid: max_completion_tokens without developer role.
+    let hybrid = OpenAiCompat {
+        supports_developer_role: false,
+        max_tokens_field: MaxTokensField::MaxCompletionTokens,
+        ..OpenAiCompat::openai_compatible_default()
+    };
+    let built = build_openai_request_with_compat(&request, &hybrid).unwrap();
+    assert_eq!(built["max_completion_tokens"], 512);
+    assert_eq!(
+        built["messages"][0],
+        json!({"role": "system", "content": "sys"})
+    );
 }
 
 #[tokio::test]
-async fn provider_explicit_openai_flavor_overrides_custom_base_url_inference() {
+async fn provider_explicit_openai_compat_overrides_custom_base_url_inference() {
     let server = MockServer::start().await;
     let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
     Mock::given(method("POST"))
@@ -120,7 +136,7 @@ async fn provider_explicit_openai_flavor_overrides_custom_base_url_inference() {
 
     let provider = OpenAiProvider::new("test-key")
         .with_base_url(server.uri())
-        .with_request_flavor(OpenAiRequestFlavor::OpenAi);
+        .with_compat(OpenAiCompat::openai_default());
     let events: Vec<ModelEvent> = provider.stream(request_with_tool_turn()).collect().await;
     assert!(
         events
@@ -141,7 +157,7 @@ async fn provider_explicit_openai_flavor_overrides_custom_base_url_inference() {
 }
 
 #[tokio::test]
-async fn provider_auto_flavor_keeps_compatible_shape_for_custom_base_url() {
+async fn provider_default_compat_keeps_compatible_shape_for_custom_base_url() {
     let server = MockServer::start().await;
     let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
     Mock::given(method("POST"))

@@ -40,7 +40,9 @@ fn custom_provider_config() -> RuntimeConfig {
             base_url: Some("http://localhost:9999".into()),
             api_key_env: Some("CUSTOM_API_KEY".into()),
             prompt_cache: None,
+            api: None,
             request_flavor: None,
+            compat: None,
             models,
         },
     );

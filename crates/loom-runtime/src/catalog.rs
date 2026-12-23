@@ -9,9 +9,12 @@
 use loom_core::{ErrorKind, ErrorPhase, LoomError, ModelParams, ThinkingConfig};
 use loom_providers::{
     Modality, ModelCapabilities, ModelCatalog, ModelCatalogOverlay, ModelInfo,
-    ModelOverride as CatalogModelOverride, VirtualModelDefinition,
+    ModelOverride as CatalogModelOverride, StructuredOutputSupport, VirtualModelDefinition,
 };
 
+pub use crate::catalog_ext::{
+    extension_catalog_models_from_contributions, parse_extension_catalog_model,
+};
 use crate::config::{
     FALLBACK_CONTEXT_WINDOW, FALLBACK_MAX_OUTPUT_TOKENS, ModelOverride, ProviderModelConfig,
     RuntimeConfig,
@@ -64,6 +67,7 @@ fn fallback_capabilities(context_window: usize, max_output_tokens: usize) -> Mod
         tool_call: true,
         reasoning: false,
         prompt_caching: false,
+        structured_output: StructuredOutputSupport::Tool,
         pricing: None,
     }
 }
@@ -89,18 +93,26 @@ pub fn build_catalog(config: &RuntimeConfig) -> ModelCatalog {
 /// on top exactly like [`build_catalog`].
 pub fn build_catalog_with_base(config: &RuntimeConfig, base: ModelCatalog) -> ModelCatalog {
     try_build_catalog_with_base(config, base.clone())
-        .unwrap_or_else(|_| seed_catalog_with_base(config, base))
+        .unwrap_or_else(|_| seed_catalog_with_base(config, base, &[]))
 }
 
-fn seed_catalog_with_base(config: &RuntimeConfig, mut catalog: ModelCatalog) -> ModelCatalog {
+fn seed_catalog_with_base(
+    config: &RuntimeConfig,
+    mut catalog: ModelCatalog,
+    extension_models: &[ModelInfo],
+) -> ModelCatalog {
+    // Precedence: base/builtin < extension catalog_models < config providers < config models/overrides.
+    for model in extension_models {
+        catalog.insert(model.clone());
+    }
     for (provider_name, settings) in &config.providers {
+        let api = settings.effective_api(provider_name);
         for model in &settings.models {
             let capabilities = capabilities_from_provider_model(model);
-            catalog.insert(ModelInfo::new(
-                model.id.clone(),
-                provider_name.clone(),
-                capabilities,
-            ));
+            catalog.insert(
+                ModelInfo::new(model.id.clone(), provider_name.clone(), capabilities)
+                    .with_api(api.clone()),
+            );
         }
     }
     catalog
@@ -121,6 +133,7 @@ fn capabilities_from_provider_model(model: &ProviderModelConfig) -> ModelCapabil
         tool_call: model.supports_tool_call.unwrap_or(true),
         reasoning: model.reasoning.unwrap_or(false),
         prompt_caching: model.prompt_caching.unwrap_or(false),
+        structured_output: StructuredOutputSupport::Tool,
         pricing: model.pricing.clone(),
     }
 }
@@ -136,7 +149,16 @@ pub fn try_build_catalog_with_base(
     config: &RuntimeConfig,
     base: ModelCatalog,
 ) -> Result<ModelCatalog, LoomError> {
-    let mut catalog = seed_catalog_with_base(config, base);
+    try_build_catalog_with_extensions(config, base, &[])
+}
+
+/// Validated catalog build layering `base < extension_models < config`.
+pub fn try_build_catalog_with_extensions(
+    config: &RuntimeConfig,
+    base: ModelCatalog,
+    extension_models: &[ModelInfo],
+) -> Result<ModelCatalog, LoomError> {
+    let mut catalog = seed_catalog_with_base(config, base, extension_models);
     let overlay = catalog_overlay_for_config(config, &catalog)?;
     if !overlay.removals.is_empty()
         || !overlay.virtual_models.is_empty()
@@ -343,9 +365,15 @@ fn existing_override(
 /// and `openai-compatible` providers without a `base_url` fail closed.
 pub fn validate_providers(config: &RuntimeConfig) -> Result<(), LoomError> {
     for (name, settings) in &config.providers {
-        settings.resolve_request_flavor(name)?;
-        match settings.kind.trim() {
-            "anthropic" | "openai" | "openai-responses" => {}
+        settings.resolve_compat(name, settings.base_url.as_deref().unwrap_or(""))?;
+        let api_raw = settings
+            .api
+            .as_deref()
+            .map(str::trim)
+            .filter(|api| !api.is_empty());
+        let target = api_raw.unwrap_or(settings.kind.trim());
+        match target {
+            "anthropic" | "anthropic-messages" | "openai" | "openai-chat" | "openai-responses" => {}
             "openai-compatible" => {
                 if settings
                     .base_url

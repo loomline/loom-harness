@@ -3,7 +3,11 @@
 //! The heuristic keeps deterministic chars/4 text accounting and flat per-kind
 //! media budgets compatible with `loom-compaction`.
 
-use loom_core::{ContentBlock, ErrorKind, ErrorPhase, LoomError, MediaKind, ModelRequest};
+pub use loom_compaction::{
+    AUDIO_TOKEN_ESTIMATE, CHARS_PER_TOKEN_ESTIMATE, FILE_TOKEN_ESTIMATE, IMAGE_TOKEN_ESTIMATE,
+    VIDEO_TOKEN_ESTIMATE, media_token_estimate,
+};
+use loom_core::{ContentBlock, ErrorKind, ErrorPhase, LoomError, ModelRequest};
 use serde::Deserialize;
 
 use crate::anthropic::{ANTHROPIC_VERSION, AnthropicProvider, build_anthropic_request_with_cache};
@@ -11,12 +15,6 @@ use crate::auth::{AuthStyle, apply_headers, request_headers};
 use crate::catalog::ModelInfo;
 use crate::errors::{classify_http_error, classify_stream_read_error, classify_transport_error};
 use crate::shared::race_cancel;
-
-pub const IMAGE_TOKEN_ESTIMATE: usize = 1200;
-pub const AUDIO_TOKEN_ESTIMATE: usize = 2000;
-pub const VIDEO_TOKEN_ESTIMATE: usize = 4000;
-pub const FILE_TOKEN_ESTIMATE: usize = 1000;
-pub const CHARS_PER_TOKEN_ESTIMATE: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TokenEstimate {
@@ -83,7 +81,7 @@ fn estimate_blocks_chars(blocks: &[ContentBlock]) -> usize {
             } => name.chars().count() + arguments.to_string().chars().count(),
             ContentBlock::ToolResult { content, .. } => estimate_blocks_chars(content),
             ContentBlock::Media { kind, .. } => {
-                media_token_estimate(*kind).saturating_mul(CHARS_PER_TOKEN_ESTIMATE)
+                media_token_estimate(kind).saturating_mul(CHARS_PER_TOKEN_ESTIMATE)
             }
             ContentBlock::Hint { hint } => hint.chars().count(),
             ContentBlock::Custom { kind, data } => {
@@ -92,15 +90,6 @@ fn estimate_blocks_chars(blocks: &[ContentBlock]) -> usize {
         };
         acc.saturating_add(block_chars)
     })
-}
-
-fn media_token_estimate(kind: MediaKind) -> usize {
-    match kind {
-        MediaKind::Image => IMAGE_TOKEN_ESTIMATE,
-        MediaKind::Audio => AUDIO_TOKEN_ESTIMATE,
-        MediaKind::Video => VIDEO_TOKEN_ESTIMATE,
-        MediaKind::File => FILE_TOKEN_ESTIMATE,
-    }
 }
 
 #[derive(Deserialize)]

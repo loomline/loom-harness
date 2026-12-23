@@ -126,8 +126,8 @@ async fn http_status_classification() {
 
     let (err, _) =
         anthropic_error_for(409, &[], anthropic_body("conflict_error", "conflict")).await;
-    assert_eq!(err.kind, ErrorKind::InvalidRequest);
-    assert!(!err.retryable);
+    assert_eq!(err.kind, ErrorKind::Upstream);
+    assert!(err.retryable);
 
     let (err, _) =
         anthropic_error_for(400, &[], anthropic_body("invalid_request_error", "bad")).await;

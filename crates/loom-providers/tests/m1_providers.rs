@@ -54,6 +54,7 @@ fn model_info_declared_and_effective_are_separate() {
         tool_call: true,
         reasoning: true,
         prompt_caching: true,
+        structured_output: Default::default(),
         pricing: Some(ModelPricing {
             input_per_million: Some(3.0),
             output_per_million: Some(15.0),
@@ -181,6 +182,7 @@ fn estimate_cost_arithmetic_includes_cache_tokens() {
         tool_call: true,
         reasoning: false,
         prompt_caching: true,
+        structured_output: Default::default(),
         pricing: Some(pricing.clone()),
     };
     let via_caps = capabilities.estimate_cost(&usage).unwrap();
@@ -216,6 +218,7 @@ fn catalog_serde_round_trip() {
         tool_call: true,
         reasoning: false,
         prompt_caching: true,
+        structured_output: Default::default(),
         pricing: Some(ModelPricing {
             input_per_million: Some(2.5),
             output_per_million: Some(10.0),

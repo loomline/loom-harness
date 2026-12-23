@@ -7,6 +7,7 @@ pub mod anthropic;
 mod anthropic_request;
 pub mod auth;
 pub mod catalog;
+pub mod compat;
 pub mod hooks;
 pub mod images;
 pub mod openai;
@@ -26,18 +27,20 @@ mod shared;
 
 pub use anthropic::{
     AnthropicProvider, build_anthropic_request, build_anthropic_request_with_cache,
+    build_anthropic_request_with_capabilities,
 };
 pub use auth::{
-    ApiKeyStore, AuthMode, AuthStyle, ChainedApiKeyStore, CredentialStore, EnvApiKeyStore,
-    MemoryApiKeyStore, MemoryCredentialStore, OAuthConfig, OAuthToken, ProviderAuth,
-    build_api_key_auth, resolve_api_key,
+    ApiKeyStore, AuthMode, AuthProvider, AuthStyle, ChainedApiKeyStore, CredentialStore,
+    EnvApiKeyStore, MemoryApiKeyStore, MemoryCredentialStore, OAuthConfig, OAuthToken,
+    ProviderAuth, RequestParts, build_api_key_auth, resolve_api_key,
 };
 pub use catalog::{
-    CatalogCacheState, CatalogDocument, CatalogMergeStats, CatalogRefreshOutcome, Modality,
-    ModelCapabilities, ModelCatalog, ModelCatalogOverlay, ModelInfo, ModelOverride, ModelPricing,
-    VirtualModelDefinition, media_kind_to_modality, validate_model_capabilities,
-    validate_request_capabilities,
+    CatalogCacheState, CatalogDocument, CatalogKey, CatalogMergeStats, CatalogRefreshOutcome,
+    Modality, ModelCapabilities, ModelCatalog, ModelCatalogOverlay, ModelInfo, ModelOverride,
+    ModelPricing, ProviderId, StructuredOutputSupport, VirtualModelDefinition, WireApi,
+    media_kind_to_modality, validate_model_capabilities, validate_request_capabilities,
 };
+pub use compat::{MaxTokensField, OpenAiCompat};
 pub use errors::{HTTP_STATUS_DETAIL_KEY, attach_http_status, http_status_of};
 pub use hooks::{ProviderRequestContext, RequestHeaderHook, StaticHeaderHook};
 pub use images::{
@@ -45,9 +48,12 @@ pub use images::{
     OPENAI_MEDIA_LIMITS, validate_request_images, validate_request_media,
 };
 pub use openai::{
-    OpenAiProvider, OpenAiRequestFlavor, build_openai_request, build_openai_request_with_flavor,
+    OpenAiProvider, build_openai_request, build_openai_request_with_compat,
+    build_openai_request_with_options,
 };
-pub use openai_responses::{OpenAiResponsesProvider, build_responses_request};
+pub use openai_responses::{
+    OpenAiResponsesProvider, build_responses_request, build_responses_request_with_capabilities,
+};
 pub use retry_after::{parse_http_date, parse_retry_after};
 pub use selection::{
     ModelSelection, ModelSelectionDecision, ModelSelectionHook, ModelSelectionHookChain,
@@ -57,5 +63,5 @@ pub use sse::SseDecoder;
 pub use tokens::{
     AUDIO_TOKEN_ESTIMATE, CHARS_PER_TOKEN_ESTIMATE, FILE_TOKEN_ESTIMATE, HeuristicTokenCounter,
     IMAGE_TOKEN_ESTIMATE, TokenCounter, TokenEstimate, VIDEO_TOKEN_ESTIMATE,
-    estimate_request_tokens,
+    estimate_request_tokens, media_token_estimate,
 };

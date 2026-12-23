@@ -18,6 +18,7 @@ fn capabilities(context_window: usize) -> ModelCapabilities {
         tool_call: true,
         reasoning: false,
         prompt_caching: false,
+        structured_output: Default::default(),
         pricing: None,
     }
 }
@@ -42,12 +43,29 @@ fn builtin_catalog_is_composed_from_provider_owned_defaults() {
         openai.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
         ["gpt-4o", "gpt-4o-mini", "gpt-4.1"]
     );
-    assert_eq!(responses, openai);
+    assert_eq!(
+        responses.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        ["gpt-4o", "gpt-4o-mini", "gpt-4.1"]
+    );
+    assert!(
+        responses
+            .iter()
+            .all(|m| m.api == Some(loom_providers::WireApi::OpenAiResponses))
+    );
+    assert!(
+        openai
+            .iter()
+            .all(|m| m.api == Some(loom_providers::WireApi::OpenAiChat))
+    );
 
     let catalog = ModelCatalog::builtin();
-    assert_eq!(catalog.len(), 6);
-    for model in anthropic.into_iter().chain(openai) {
-        assert_eq!(catalog.get(&model.id), Some(&model));
+    assert_eq!(catalog.len(), 9);
+    for model in anthropic.into_iter().chain(openai).chain(responses) {
+        let key = model.catalog_key();
+        assert_eq!(
+            catalog.get_by_key(&key.api, key.provider.as_deref(), &key.model_id),
+            Some(&model)
+        );
     }
     let sonnet = catalog.get("claude-sonnet-4-5").unwrap();
     assert_eq!(sonnet.declared.context_window, 200_000);
@@ -143,7 +161,7 @@ async fn refresh_from_url_merges_then_uses_conditional_get_and_handles_304() {
             replaced: 1
         })
     );
-    assert_eq!(catalog.len(), 7);
+    assert_eq!(catalog.len(), 10);
     assert_eq!(
         catalog
             .get("claude-sonnet-4-5")
@@ -181,7 +199,7 @@ async fn refresh_from_url_merges_then_uses_conditional_get_and_handles_304() {
         .await
         .unwrap();
     assert_eq!(outcome, CatalogRefreshOutcome::NotModified);
-    assert_eq!(catalog.len(), 7);
+    assert_eq!(catalog.len(), 10);
     assert_eq!(
         catalog
             .get("claude-sonnet-4-5")

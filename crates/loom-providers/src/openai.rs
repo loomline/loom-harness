@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
 
 use loom_core::{
     ContentBlock, ErrorKind, LoomError, Message, ModelEvent, ModelProvider, ModelRequest,
@@ -7,20 +9,22 @@ use loom_core::{
 use serde_json::Value;
 use tracing::Instrument;
 
-use crate::auth::{AuthStyle, ProviderAuth, apply_headers, request_headers};
-use crate::errors::{SendOutcome, classify_stream_read_error, send_once};
+use crate::auth::{AuthProvider, AuthStyle, ProviderAuth, apply_headers, prepare_request_headers};
+use crate::catalog::{ModelCapabilities, ModelCatalog, WireApi, validate_request_capabilities};
+use crate::compat::OpenAiCompat;
+use crate::errors::{SendOutcome, classify_stream_read_error, maybe_refresh_on_401, send_once};
 use crate::hooks::apply_header_hooks;
 use crate::images::{OPENAI_MEDIA_LIMITS, validate_request_media};
 use crate::shared::{
-    NextOutcome, StreamErrorMeta, build_tool_call_block, json_status, next_stream_or_cancel,
-    provider_error_from_message, stream_protocol_error,
+    NextOutcome, StreamErrorMeta, build_tool_call_block, json_status,
+    next_stream_or_cancel_with_timeout, provider_error_from_message, stream_idle_timeout_error,
+    stream_protocol_error,
 };
 use crate::sse::SseDecoder;
 
 pub use crate::openai_request::{
-    OpenAiRequestFlavor, build_openai_request, build_openai_request_with_flavor,
+    build_openai_request, build_openai_request_with_compat, build_openai_request_with_options,
 };
-use crate::openai_request::{OpenAiRequestShape, build_openai_request_with};
 
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 
@@ -28,8 +32,12 @@ const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 pub struct OpenAiProvider {
     client: reqwest::Client,
     auth: ProviderAuth,
+    auth_provider: Option<Arc<dyn AuthProvider>>,
     base_url: String,
-    request_flavor: OpenAiRequestFlavor,
+    compat: Option<OpenAiCompat>,
+    model_capabilities: Option<ModelCapabilities>,
+    catalog: Option<ModelCatalog>,
+    stream_idle_timeout: Option<Duration>,
     pub(crate) header_hooks: Vec<std::sync::Arc<dyn crate::hooks::RequestHeaderHook>>,
 }
 
@@ -42,8 +50,12 @@ impl OpenAiProvider {
         Self {
             client: reqwest::Client::new(),
             auth: ProviderAuth::api_key(api_key),
+            auth_provider: None,
             base_url: DEFAULT_BASE_URL.to_string(),
-            request_flavor: OpenAiRequestFlavor::Auto,
+            compat: None,
+            model_capabilities: None,
+            catalog: None,
+            stream_idle_timeout: None,
             header_hooks: Vec::new(),
         }
     }
@@ -62,6 +74,12 @@ impl OpenAiProvider {
             self.base_url = base_url.to_string();
         }
         self.auth = auth;
+        self
+    }
+
+    /// Plug in a custom request-signing [`AuthProvider`] (SigV4, ADC, HMAC).
+    pub fn with_auth_provider(mut self, provider: Arc<dyn AuthProvider>) -> Self {
+        self.auth_provider = Some(provider);
         self
     }
 
@@ -87,20 +105,56 @@ impl OpenAiProvider {
         self
     }
 
-    /// Select the Chat Completions wire flavor. `Auto` keeps base-url
-    /// inference; explicit flavors let gateways or compatible hosts override
-    /// it.
-    pub fn with_request_flavor(mut self, flavor: OpenAiRequestFlavor) -> Self {
-        self.request_flavor = flavor;
+    /// Override Chat Completions compatibility switches; when unset, defaults
+    /// are inferred from `base_url`.
+    pub fn with_compat(mut self, compat: OpenAiCompat) -> Self {
+        self.compat = Some(compat);
         self
     }
 
-    pub fn request_flavor(&self) -> OpenAiRequestFlavor {
-        self.request_flavor
+    pub fn compat(&self) -> OpenAiCompat {
+        self.compat
+            .clone()
+            .unwrap_or_else(|| OpenAiCompat::from_base_url(&self.base_url))
+    }
+
+    /// Attach effective model capabilities for request-boundary media and
+    /// structured-output gating.
+    pub fn with_model_capabilities(mut self, capabilities: ModelCapabilities) -> Self {
+        self.model_capabilities = Some(capabilities);
+        self
+    }
+
+    /// Attach a catalog used to resolve effective model capabilities at
+    /// request time.
+    pub fn with_catalog(mut self, catalog: ModelCatalog) -> Self {
+        self.catalog = Some(catalog);
+        self
+    }
+
+    /// Configure an idle timeout enforced while awaiting each SSE chunk.
+    pub fn with_stream_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.stream_idle_timeout = Some(timeout);
+        self
+    }
+
+    pub fn stream_idle_timeout(&self) -> Option<Duration> {
+        self.stream_idle_timeout
     }
 
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    fn effective_capabilities(&self, model: &str) -> Option<ModelCapabilities> {
+        self.model_capabilities.clone().or_else(|| {
+            let catalog = self.catalog.as_ref()?;
+            catalog
+                .get_by_key(&WireApi::OpenAiChat, Some("openai"), model)
+                .or_else(|| catalog.get_by_key(&WireApi::OpenAiChat, None, model))
+                .or_else(|| catalog.get(model))
+                .map(|info| info.effective_capabilities().clone())
+        })
     }
 }
 
@@ -112,8 +166,11 @@ impl ModelProvider for OpenAiProvider {
     fn stream(&self, request: ModelRequest) -> ModelStream {
         let client = self.client.clone();
         let auth = self.auth.clone();
+        let auth_provider = self.auth_provider.clone();
         let base_url = self.base_url.clone();
-        let request_flavor = self.request_flavor;
+        let compat = self.compat();
+        let capabilities = self.effective_capabilities(&request.model);
+        let idle_timeout = self.stream_idle_timeout;
         let header_hooks = self.header_hooks.clone();
 
         Box::pin(async_stream::stream! {
@@ -129,9 +186,16 @@ impl ModelProvider for OpenAiProvider {
                 yield ModelEvent::Error(error);
                 return;
             }
-            let body = match build_openai_request_with(
+            if let Some(ref caps) = capabilities
+                && let Err(error) = validate_request_capabilities(&request, caps)
+            {
+                yield ModelEvent::Error(error);
+                return;
+            }
+            let body = match build_openai_request_with_options(
                 &request,
-                OpenAiRequestShape::resolve(request_flavor, &base_url),
+                &compat,
+                capabilities.as_ref(),
             ) {
                 Ok(body) => body,
                 Err(error) => {
@@ -139,12 +203,17 @@ impl ModelProvider for OpenAiProvider {
                     return;
                 }
             };
+            let body_text = serde_json::to_string(&body).unwrap_or_else(|_| "{}".to_string());
+            let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
             let cancel = request.attempt.cancel.clone();
-            let mut headers = match request_headers(
+            let mut headers = match prepare_request_headers(
                 &auth,
+                auth_provider.as_ref(),
                 &client,
                 AuthStyle::Bearer,
                 &[("content-type", "application/json")],
+                &url,
+                body_text.as_bytes(),
                 &cancel,
             )
             .await
@@ -162,8 +231,6 @@ impl ModelProvider for OpenAiProvider {
                 yield ModelEvent::Error(error);
                 return;
             }
-            let body_text = serde_json::to_string(&body).unwrap_or_else(|_| "{}".to_string());
-            let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
 
             // One attempt only: retries are owned by the core RetryMiddleware.
             let outcome = send_once("openai", &cancel, || {
@@ -177,6 +244,18 @@ impl ModelProvider for OpenAiProvider {
                 SendOutcome::Error(error) => {
                     if let Some(status) = crate::errors::http_status_of(&error) {
                         request_span.record("status", status);
+                    }
+                    let error = maybe_refresh_on_401(
+                        error,
+                        request.attempt.attempt,
+                        &auth,
+                        auth_provider.as_ref(),
+                        &client,
+                        &cancel,
+                    )
+                    .await;
+                    if error.kind == ErrorKind::Cancelled {
+                        return;
                     }
                     {
                         let _enter = request_span.enter();
@@ -193,6 +272,8 @@ impl ModelProvider for OpenAiProvider {
 
             let mut state = OpenAiState {
                 model: request.model.clone(),
+                require_finish_reason: compat.require_finish_reason,
+                preferred_reasoning_field: compat.reasoning_field.clone(),
                 ..Default::default()
             };
             let mut decoder = SseDecoder::new();
@@ -202,12 +283,17 @@ impl ModelProvider for OpenAiProvider {
             let mut cancelled = false;
 
             'read: loop {
-                match next_stream_or_cancel(byte_stream.as_mut(), &cancel)
+                match next_stream_or_cancel_with_timeout(byte_stream.as_mut(), &cancel, idle_timeout)
                     .instrument(request_span.clone())
                     .await
                 {
                     NextOutcome::Cancelled => {
                         cancelled = true;
+                        break 'read;
+                    }
+                    NextOutcome::TimedOut => {
+                        yield ModelEvent::Error(stream_idle_timeout_error());
+                        terminated = true;
                         break 'read;
                     }
                     NextOutcome::Eof => {
@@ -307,6 +393,8 @@ struct OpenAiState {
     cache_creation_input_tokens: Option<u64>,
     budget_units: Option<f64>,
     model: String,
+    require_finish_reason: bool,
+    preferred_reasoning_field: Option<String>,
 }
 
 impl OpenAiState {
@@ -457,10 +545,20 @@ impl OpenAiState {
                 }
             }
         }
-        let Some(stop_reason) = self.stop_reason.clone() else {
-            return vec![ModelEvent::Error(stream_protocol_error(
-                "openai stream ended without a finish_reason",
-            ))];
+        let stop_reason = match self.stop_reason.clone() {
+            Some(stop_reason) => stop_reason,
+            None if !self.require_finish_reason => {
+                if self.tool_calls.is_empty() {
+                    StopReason::EndTurn
+                } else {
+                    StopReason::ToolUse
+                }
+            }
+            None => {
+                return vec![ModelEvent::Error(stream_protocol_error(
+                    "openai stream ended without a finish_reason",
+                ))];
+            }
         };
         block_ends.push(ModelEvent::Message(Message {
             role: Role::Assistant,
@@ -564,20 +662,25 @@ fn handle_openai_payload(payload: &str, state: &mut OpenAiState) -> Vec<ModelEve
         for choice in choices {
             if let Some(delta) = choice.get("delta").filter(|delta| delta.is_object()) {
                 // Compatible providers disagree on the reasoning field name;
-                // use the first non-empty one so duplicated fields don't repeat.
-                let reasoning = ["reasoning_content", "reasoning", "reasoning_text"]
+                // prefer any configured `reasoning_field` and otherwise check
+                // the common aliases in order.
+                let reasoning = state
+                    .preferred_reasoning_field
+                    .as_deref()
+                    .filter(|field| !field.trim().is_empty())
                     .into_iter()
+                    .chain(["reasoning_content", "reasoning", "reasoning_text"])
                     .find_map(|field| {
                         delta
                             .get(field)
                             .and_then(Value::as_str)
                             .filter(|value| !value.is_empty())
-                            .map(|value| (field, value))
+                            .map(|value| (field.to_string(), value))
                     });
                 if let Some((field, reasoning)) = reasoning {
                     let index = state.thinking_block();
                     if state.thinking_signature.is_none() {
-                        state.thinking_signature = Some(field.to_string());
+                        state.thinking_signature = Some(field);
                     }
                     state.thinking.push_str(reasoning);
                     events.push(ModelEvent::ThinkingDelta {

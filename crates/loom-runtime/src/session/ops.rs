@@ -19,9 +19,7 @@ use loom_session::{
 };
 use serde_json::Value;
 
-use crate::catalog::{
-    EnvKeys, resolve_explicit_model, resolved_thinking, try_build_catalog_with_base,
-};
+use crate::catalog::{EnvKeys, resolve_explicit_model, resolved_thinking};
 use crate::context::EpochSwitchReason;
 
 use super::RuntimeSession;
@@ -35,8 +33,21 @@ impl RuntimeSession {
     pub fn switch_model(&mut self, model: &str) -> Result<(), LoomError> {
         let mut new_config = self.config.clone();
         new_config.model = Some(model.to_string());
-        let new_catalog =
-            try_build_catalog_with_base(&new_config, self.services.base_model_catalog().clone())?;
+        #[cfg(feature = "extensions")]
+        let ext_models = self
+            .composite_host
+            .as_ref()
+            .map(|host| {
+                crate::catalog::extension_catalog_models_from_contributions(&host.contributions())
+            })
+            .unwrap_or_default();
+        #[cfg(not(feature = "extensions"))]
+        let ext_models: Vec<loom_providers::ModelInfo> = Vec::new();
+        let new_catalog = crate::catalog::try_build_catalog_with_extensions(
+            &new_config,
+            self.services.base_model_catalog().clone(),
+            &ext_models,
+        )?;
         // Catalog-known models carry their own provider; a configured or
         // persisted provider is only a fallback for ids the catalog lacks.
         if new_catalog.get(model).is_some() {

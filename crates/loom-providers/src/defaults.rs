@@ -2,7 +2,9 @@
 //! ships with; `ModelCatalog::builtin()` composes these definitions.
 
 use crate::anthropic::AnthropicProvider;
-use crate::catalog::{ModelInfo, ModelPricing, anthropic_capabilities, openai_capabilities};
+use crate::catalog::{
+    ModelInfo, ModelPricing, WireApi, anthropic_capabilities, openai_capabilities,
+};
 use crate::openai::OpenAiProvider;
 use crate::openai_responses::OpenAiResponsesProvider;
 
@@ -22,7 +24,8 @@ impl AnthropicProvider {
                         cache_write_per_million: Some(3.75),
                     },
                 ),
-            ),
+            )
+            .with_api(WireApi::AnthropicMessages),
             ModelInfo::new(
                 "claude-haiku-4-5",
                 "anthropic",
@@ -36,7 +39,8 @@ impl AnthropicProvider {
                         cache_write_per_million: Some(1.25),
                     },
                 ),
-            ),
+            )
+            .with_api(WireApi::AnthropicMessages),
             ModelInfo::new(
                 "claude-opus-4-1",
                 "anthropic",
@@ -50,16 +54,17 @@ impl AnthropicProvider {
                         cache_write_per_million: Some(18.75),
                     },
                 ),
-            ),
+            )
+            .with_api(WireApi::AnthropicMessages),
         ]
     }
 }
 
-fn openai_default_models() -> Vec<ModelInfo> {
+fn openai_default_models(provider: &str, api: WireApi) -> Vec<ModelInfo> {
     vec![
         ModelInfo::new(
             "gpt-4o",
-            "openai",
+            provider,
             openai_capabilities(
                 128_000,
                 16_384,
@@ -70,10 +75,11 @@ fn openai_default_models() -> Vec<ModelInfo> {
                     cache_write_per_million: None,
                 },
             ),
-        ),
+        )
+        .with_api(api.clone()),
         ModelInfo::new(
             "gpt-4o-mini",
-            "openai",
+            provider,
             openai_capabilities(
                 128_000,
                 16_384,
@@ -84,10 +90,11 @@ fn openai_default_models() -> Vec<ModelInfo> {
                     cache_write_per_million: None,
                 },
             ),
-        ),
+        )
+        .with_api(api.clone()),
         ModelInfo::new(
             "gpt-4.1",
-            "openai",
+            provider,
             openai_capabilities(
                 1_047_576,
                 32_768,
@@ -98,20 +105,21 @@ fn openai_default_models() -> Vec<ModelInfo> {
                     cache_write_per_million: None,
                 },
             ),
-        ),
+        )
+        .with_api(api),
     ]
 }
 
 impl OpenAiProvider {
     pub fn default_models() -> Vec<ModelInfo> {
-        openai_default_models()
+        openai_default_models("openai", WireApi::OpenAiChat)
     }
 }
 
 impl OpenAiResponsesProvider {
-    /// Responses uses the same OpenAI model catalog; `ModelCatalog::builtin`
-    /// composes and deduplicates by id.
+    /// Responses entries register under their own `(openai-responses, ...)`
+    /// composite catalog key so they coexist with OpenAI Chat entries.
     pub fn default_models() -> Vec<ModelInfo> {
-        openai_default_models()
+        openai_default_models("openai-responses", WireApi::OpenAiResponses)
     }
 }

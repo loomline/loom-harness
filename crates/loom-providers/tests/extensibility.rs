@@ -61,6 +61,7 @@ fn caps(context_window: usize, max_output_tokens: usize) -> ModelCapabilities {
         tool_call: true,
         reasoning: false,
         prompt_caching: false,
+        structured_output: Default::default(),
         pricing: Some(ModelPricing {
             input_per_million: Some(1.0),
             output_per_million: Some(2.0),
@@ -102,22 +103,25 @@ fn assert_message(events: &[ModelEvent]) {
 #[test]
 fn catalog_introspection_is_deterministic() {
     let mut catalog = ModelCatalog::builtin();
-    assert_eq!(catalog.models().len(), 6);
+    assert_eq!(catalog.models().len(), 9);
 
     let ids = catalog
         .list()
         .into_iter()
-        .map(|model| model.id)
+        .map(|model| (model.id, model.provider))
         .collect::<Vec<_>>();
     assert_eq!(
         ids,
         [
-            "claude-haiku-4-5",
-            "claude-opus-4-1",
-            "claude-sonnet-4-5",
-            "gpt-4.1",
-            "gpt-4o",
-            "gpt-4o-mini",
+            ("claude-haiku-4-5".into(), "anthropic".into()),
+            ("claude-opus-4-1".into(), "anthropic".into()),
+            ("claude-sonnet-4-5".into(), "anthropic".into()),
+            ("gpt-4.1".into(), "openai".into()),
+            ("gpt-4.1".into(), "openai-responses".into()),
+            ("gpt-4o".into(), "openai".into()),
+            ("gpt-4o".into(), "openai-responses".into()),
+            ("gpt-4o-mini".into(), "openai".into()),
+            ("gpt-4o-mini".into(), "openai-responses".into()),
         ]
     );
 
@@ -131,7 +135,10 @@ fn catalog_introspection_is_deterministic() {
         ["claude-haiku-4-5", "claude-opus-4-1", "claude-sonnet-4-5",]
     );
     assert!(catalog.list_for_provider("missing").is_empty());
-    assert_eq!(catalog.providers(), vec!["anthropic", "openai"]);
+    assert_eq!(
+        catalog.providers(),
+        vec!["anthropic", "openai", "openai-responses"]
+    );
 
     let searched = catalog
         .search("CLAUDE")
@@ -142,8 +149,8 @@ fn catalog_introspection_is_deterministic() {
         searched,
         ["claude-haiku-4-5", "claude-opus-4-1", "claude-sonnet-4-5",]
     );
-    assert_eq!(catalog.search("openai").len(), 3);
-    assert_eq!(catalog.search("").len(), 6);
+    assert_eq!(catalog.search("openai").len(), 6);
+    assert_eq!(catalog.search("").len(), 9);
     assert!(catalog.search("no-such-model").is_empty());
 
     let added = ModelInfo::new("zeta", "custom", caps(4000, 1000));
@@ -153,7 +160,10 @@ fn catalog_introspection_is_deterministic() {
     let previous = catalog.upsert(replacement.clone()).expect("replaced model");
     assert_eq!(previous, added);
     assert_eq!(catalog.get("zeta"), Some(&replacement));
-    assert_eq!(catalog.providers(), vec!["anthropic", "custom", "openai"]);
+    assert_eq!(
+        catalog.providers(),
+        vec!["anthropic", "custom", "openai", "openai-responses"]
+    );
 }
 
 #[test]

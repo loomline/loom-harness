@@ -1,11 +1,10 @@
-//! OpenAI Chat Completions request shape and request body mapping.
-
-use std::fmt;
-use std::str::FromStr;
+//! OpenAI Chat Completions request body mapping driven by [`OpenAiCompat`].
 
 use loom_core::{ContentBlock, LoomError, MediaKind, MediaSource, Message, ModelRequest, Role};
 use serde_json::{Map, Value, json};
 
+use crate::catalog::{ModelCapabilities, StructuredOutputSupport};
+pub use crate::compat::{MaxTokensField, OpenAiCompat};
 use crate::params::{insert_openai_tool_choice, insert_stop_openai, insert_top_p, merge_extra};
 use crate::shared::{
     ensure_json_object, join_text_blocks, join_text_blocks_iter, json_f32, media_kind_label,
@@ -19,150 +18,36 @@ const TOOL_MEDIA_REPLACEMENT: &str = "(see attached image)";
 const TOOL_MEDIA_FOLLOWUP_NOTE: &str = "(images attached in the following user message)";
 const TOOL_MEDIA_CAPTION: &str = "(images attached from the preceding tool results)";
 
-/// Chat Completions request-shape selection. `Auto` keeps the historical
-/// base-url inference; explicit flavors let hosts behind gateways or
-/// compatible backends choose the wire shape.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum OpenAiRequestFlavor {
-    /// Infer from `base_url`: `api.openai.com` selects [`Self::OpenAi`],
-    /// `deepseek.com` selects [`Self::DeepSeek`], other hosts are compatible.
-    #[default]
-    Auto,
-    /// Official OpenAI Chat Completions shape.
-    OpenAi,
-    /// Generic OpenAI-compatible shape (`system` role, `max_tokens`).
-    OpenAiCompatible,
-    /// DeepSeek shape (`system` role, `max_tokens`, `reasoning_content` replay).
-    DeepSeek,
-}
-
-impl OpenAiRequestFlavor {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::OpenAi => "openai",
-            Self::OpenAiCompatible => "openai-compatible",
-            Self::DeepSeek => "deepseek",
-        }
-    }
-
-    /// Resolve `Auto` against `base_url` using the same host substring rules
-    /// as the provider; explicit flavors are returned unchanged.
-    pub fn resolve_for_base_url(self, base_url: &str) -> Self {
-        match self {
-            Self::Auto => {
-                let lower = base_url.to_ascii_lowercase();
-                if lower.contains("deepseek.com") {
-                    Self::DeepSeek
-                } else if lower.contains("api.openai.com") {
-                    Self::OpenAi
-                } else {
-                    Self::OpenAiCompatible
-                }
-            }
-            explicit => explicit,
-        }
-    }
-}
-
-impl fmt::Display for OpenAiRequestFlavor {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-impl FromStr for OpenAiRequestFlavor {
-    type Err = LoomError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let trimmed = value.trim();
-        match trimmed.to_ascii_lowercase().as_str() {
-            "auto" => Ok(Self::Auto),
-            "openai" => Ok(Self::OpenAi),
-            "openai-compatible" => Ok(Self::OpenAiCompatible),
-            "deepseek" => Ok(Self::DeepSeek),
-            _ => Err(LoomError::config(format!(
-                "unknown OpenAI request flavor `{trimmed}` (expected auto, openai, openai-compatible, or deepseek)"
-            ))),
-        }
-    }
-}
-
-/// Wire differences between OpenAI's own Chat Completions API and generic
-/// OpenAI-compatible endpoints.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct OpenAiRequestShape {
-    /// Reasoning models on OpenAI accept the `developer` role for system
-    /// instructions; most compatible hosts only accept `system`.
-    developer_role: bool,
-    /// OpenAI deprecated `max_tokens` and rejects it on reasoning models, while
-    /// some compatible hosts still only accept `max_tokens`.
-    max_completion_tokens: bool,
-    /// DeepSeek rejects assistant tool-call messages without a
-    /// `reasoning_content` field when reasoning is enabled.
-    requires_reasoning_content: bool,
-}
-
-impl OpenAiRequestShape {
-    pub(crate) fn resolve(flavor: OpenAiRequestFlavor, base_url: &str) -> Self {
-        match flavor {
-            OpenAiRequestFlavor::Auto => {
-                let lower = base_url.to_ascii_lowercase();
-                let is_openai = lower.contains("api.openai.com");
-                Self {
-                    developer_role: is_openai,
-                    max_completion_tokens: is_openai,
-                    requires_reasoning_content: lower.contains("deepseek.com"),
-                }
-            }
-            OpenAiRequestFlavor::OpenAi => Self {
-                developer_role: true,
-                max_completion_tokens: true,
-                requires_reasoning_content: false,
-            },
-            OpenAiRequestFlavor::OpenAiCompatible => Self {
-                developer_role: false,
-                max_completion_tokens: false,
-                requires_reasoning_content: false,
-            },
-            OpenAiRequestFlavor::DeepSeek => Self {
-                developer_role: false,
-                max_completion_tokens: false,
-                requires_reasoning_content: true,
-            },
-        }
-    }
-}
-
 pub fn build_openai_request(request: &ModelRequest) -> Result<Value, LoomError> {
-    build_openai_request_with(
-        request,
-        OpenAiRequestShape::resolve(OpenAiRequestFlavor::OpenAi, ""),
-    )
+    build_openai_request_with_compat(request, &OpenAiCompat::openai_default())
 }
 
-/// Build a Chat Completions request with an explicit wire flavor. `Auto`
-/// without a base URL resolves to the generic compatible shape.
-pub fn build_openai_request_with_flavor(
+/// Build a Chat Completions request with explicit [`OpenAiCompat`] switches.
+pub fn build_openai_request_with_compat(
     request: &ModelRequest,
-    flavor: OpenAiRequestFlavor,
+    compat: &OpenAiCompat,
 ) -> Result<Value, LoomError> {
-    build_openai_request_with(request, OpenAiRequestShape::resolve(flavor, ""))
+    build_openai_request_with_options(request, compat, None)
 }
 
-pub(crate) fn build_openai_request_with(
+/// Build a Chat Completions request with explicit [`OpenAiCompat`] switches
+/// and optional effective model capabilities (for capability-driven
+/// `structured_output`).
+pub fn build_openai_request_with_options(
     request: &ModelRequest,
-    flavor: OpenAiRequestShape,
+    compat: &OpenAiCompat,
+    capabilities: Option<&ModelCapabilities>,
 ) -> Result<Value, LoomError> {
     let mut body = Map::new();
     body.insert("model".into(), json!(request.model));
     body.insert("stream".into(), Value::Bool(true));
-    body.insert("stream_options".into(), json!({"include_usage": true}));
+    if compat.usage_in_streaming {
+        body.insert("stream_options".into(), json!({"include_usage": true}));
+    }
     if let Some(max_tokens) = request.params.max_tokens {
-        let field = if flavor.max_completion_tokens {
-            "max_completion_tokens"
-        } else {
-            "max_tokens"
+        let field = match compat.max_tokens_field {
+            MaxTokensField::MaxCompletionTokens => "max_completion_tokens",
+            MaxTokensField::MaxTokens => "max_tokens",
         };
         body.insert(field.into(), json!(max_tokens));
     }
@@ -173,17 +58,37 @@ pub(crate) fn build_openai_request_with(
     insert_stop_openai(&mut body, request.params.stop.as_deref());
     insert_openai_tool_choice(&mut body, request.params.tool_choice.as_ref());
     let thinking_enabled = request.params.thinking.as_ref().is_some_and(|t| t.enabled);
-    if let Some(thinking) = &request.params.thinking
-        && thinking.enabled
-    {
-        // Chat completions expose a single reasoning-effort lever; derive it
-        // from the configured thinking budget.
-        body.insert(
-            "reasoning_effort".into(),
-            json!(reasoning_effort(thinking.budget_tokens)),
-        );
+    if let Some(thinking) = &request.params.thinking {
+        if thinking.enabled && compat.reasoning_effort {
+            // Chat completions expose a single reasoning-effort lever; derive it
+            // from the configured thinking budget.
+            body.insert(
+                "reasoning_effort".into(),
+                json!(reasoning_effort(thinking.budget_tokens)),
+            );
+        }
+        if let Some(format) = compat
+            .thinking_format
+            .as_deref()
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
+        {
+            match format {
+                "thinking" => {
+                    body.insert(
+                        "thinking".into(),
+                        json!({"type": if thinking.enabled { "enabled" } else { "disabled" }}),
+                    );
+                }
+                other => {
+                    body.insert(other.into(), Value::Bool(thinking.enabled));
+                }
+            }
+        }
     }
-    if let Some(schema) = &request.params.response_schema {
+    let emit_native_schema =
+        capabilities.is_none_or(|caps| caps.structured_output == StructuredOutputSupport::Native);
+    if emit_native_schema && let Some(schema) = &request.params.response_schema {
         // Strict mode is left off so schemas with optional fields stay valid.
         body.insert(
             "response_format".into(),
@@ -204,31 +109,43 @@ pub(crate) fn build_openai_request_with(
     if let Some(system) = &request.system
         && !system.is_empty()
     {
-        let role = if thinking_enabled && flavor.developer_role {
+        let role = if thinking_enabled && compat.supports_developer_role {
             "developer"
         } else {
             "system"
         };
-        messages.push(json!({"role": role, "content": system}));
+        let content = if compat.cache_control_format {
+            json!([{
+                "type": "text",
+                "text": system,
+                "cache_control": {"type": "ephemeral"},
+            }])
+        } else {
+            Value::String(system.clone())
+        };
+        messages.push(json!({"role": role, "content": content}));
     }
     append_openai_messages(
         &request.messages,
         &request.model,
-        flavor,
+        compat,
         thinking_enabled,
         &mut messages,
     )?;
+    if compat.cache_control_format {
+        add_last_message_cache_breakpoint(&mut messages);
+    }
     append_openai_messages(
         &request.ephemeral_tail,
         &request.model,
-        flavor,
+        compat,
         thinking_enabled,
         &mut messages,
     )?;
     body.insert("messages".into(), Value::Array(messages));
 
     if !request.tools.is_empty() {
-        let tools: Vec<Value> = request
+        let mut tools: Vec<Value> = request
             .tools
             .iter()
             .map(|tool| {
@@ -242,6 +159,11 @@ pub(crate) fn build_openai_request_with(
                 })
             })
             .collect();
+        if compat.cache_control_format
+            && let Some(last_tool) = tools.last_mut().and_then(Value::as_object_mut)
+        {
+            last_tool.insert("cache_control".into(), json!({"type": "ephemeral"}));
+        }
         body.insert("tools".into(), Value::Array(tools));
     }
 
@@ -258,10 +180,47 @@ pub(crate) fn build_openai_request_with(
     Ok(Value::Object(body))
 }
 
+fn add_last_message_cache_breakpoint(messages: &mut [Value]) {
+    for message in messages.iter_mut().rev() {
+        let Some(object) = message.as_object_mut() else {
+            continue;
+        };
+        let role = object.get("role").and_then(Value::as_str).unwrap_or("");
+        if role != "user" && role != "system" && role != "developer" {
+            continue;
+        }
+        let Some(content) = object.get_mut("content") else {
+            continue;
+        };
+        match content {
+            Value::String(text) if !text.trim().is_empty() => {
+                let text = text.clone();
+                *content = json!([{
+                    "type": "text",
+                    "text": text,
+                    "cache_control": {"type": "ephemeral"},
+                }]);
+                return;
+            }
+            Value::Array(parts) => {
+                for part in parts.iter_mut().rev() {
+                    if let Some(part_obj) = part.as_object_mut()
+                        && !part_obj.contains_key("cache_control")
+                    {
+                        part_obj.insert("cache_control".into(), json!({"type": "ephemeral"}));
+                        return;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn append_openai_messages(
     input: &[Message],
     model: &str,
-    flavor: OpenAiRequestShape,
+    compat: &OpenAiCompat,
     thinking_enabled: bool,
     messages: &mut Vec<Value>,
 ) -> Result<(), LoomError> {
@@ -326,10 +285,19 @@ fn append_openai_messages(
                 if !tool_calls.is_empty() {
                     object.insert("tool_calls".into(), Value::Array(tool_calls));
                 }
-                if let Some((field, reasoning)) = openai_reasoning_replay(&blocks) {
+                let configured_reasoning = compat
+                    .reasoning_field
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|field| !field.is_empty());
+                if let Some((field, reasoning)) =
+                    openai_reasoning_replay(&blocks, configured_reasoning)
+                {
                     object.insert(field, json!(reasoning));
-                } else if flavor.requires_reasoning_content && thinking_enabled {
-                    object.insert("reasoning_content".into(), json!(""));
+                } else if let Some(field) = configured_reasoning
+                    && thinking_enabled
+                {
+                    object.insert(field.to_string(), json!(""));
                 }
                 messages.push(Value::Object(object));
                 index += 1;
@@ -343,16 +311,25 @@ fn append_openai_messages(
                     for block in &input[index].content {
                         if let ContentBlock::ToolResult {
                             tool_call_id,
+                            tool_name,
                             content,
                             ..
                         } = block
                         {
                             let mapped = map_openai_tool_result(content)?;
-                            messages.push(json!({
-                                "role": "tool",
-                                "tool_call_id": tool_call_id,
-                                "content": mapped.text,
-                            }));
+                            let mut tool_msg = Map::new();
+                            tool_msg.insert("role".into(), json!("tool"));
+                            tool_msg.insert("tool_call_id".into(), json!(tool_call_id));
+                            if compat.tool_result_name
+                                && let Some(name) = tool_name
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|name| !name.is_empty())
+                            {
+                                tool_msg.insert("name".into(), json!(name));
+                            }
+                            tool_msg.insert("content".into(), json!(mapped.text));
+                            messages.push(Value::Object(tool_msg));
                             collected_media.extend(mapped.media);
                         }
                     }
@@ -363,6 +340,11 @@ fn append_openai_messages(
                     parts.push(json!({"type": "text", "text": TOOL_MEDIA_CAPTION}));
                     parts.extend(collected_media);
                     messages.push(json!({"role": "user", "content": parts}));
+                } else if compat.assistant_after_tool_result
+                    && index < input.len()
+                    && input[index].role == Role::User
+                {
+                    messages.push(json!({"role": "assistant", "content": ""}));
                 }
             }
         }
@@ -372,9 +354,13 @@ fn append_openai_messages(
 
 /// Thinking blocks captured from a stream record the field the provider used
 /// (`reasoning_content`, `reasoning`, or `reasoning_text`) as their signature;
-/// replay that text in the same field so reasoning-provider tool turns keep
-/// context. Signatures from other providers are ignored.
-fn openai_reasoning_replay(blocks: &[&ContentBlock]) -> Option<(String, String)> {
+/// replay that text in the same field (or the explicitly configured
+/// `reasoning_field`) so reasoning-provider tool turns keep context.
+/// Signatures from other providers are ignored.
+fn openai_reasoning_replay(
+    blocks: &[&ContentBlock],
+    configured_field: Option<&str>,
+) -> Option<(String, String)> {
     let mut field: Option<String> = None;
     let mut texts = Vec::new();
     for block in blocks {
@@ -388,7 +374,11 @@ fn openai_reasoning_replay(blocks: &[&ContentBlock]) -> Option<(String, String)>
             )
             && !thinking.trim().is_empty()
         {
-            field.get_or_insert_with(|| signature.clone());
+            field.get_or_insert_with(|| {
+                configured_field
+                    .map(str::to_string)
+                    .unwrap_or_else(|| signature.clone())
+            });
             texts.push(thinking.as_str());
         }
     }

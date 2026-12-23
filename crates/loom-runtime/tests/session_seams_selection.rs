@@ -86,7 +86,9 @@ fn two_provider_config() -> RuntimeConfig {
             base_url: Some("http://localhost:1".to_string()),
             api_key_env: Some("ALPHA_API_KEY".to_string()),
             prompt_cache: None,
+            api: None,
             request_flavor: None,
+            compat: None,
             models: vec![ProviderModelConfig {
                 id: "model-a".to_string(),
                 context_window: Some(32_000),
@@ -106,7 +108,9 @@ fn two_provider_config() -> RuntimeConfig {
             base_url: Some("http://localhost:2".to_string()),
             api_key_env: Some("BETA_API_KEY".to_string()),
             prompt_cache: None,
+            api: None,
             request_flavor: None,
+            compat: None,
             models: vec![ProviderModelConfig {
                 id: "model-b".to_string(),
                 context_window: Some(32_000),

@@ -1,12 +1,130 @@
+use std::fmt;
+use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use loom_core::{ContentBlock, ErrorKind, ErrorPhase, LoomError, MediaKind, ModelRequest, Usage};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::anthropic::AnthropicProvider;
 pub use crate::catalog_overlay::{ModelCatalogOverlay, ModelOverride, VirtualModelDefinition};
 use crate::openai::OpenAiProvider;
 use crate::openai_responses::OpenAiResponsesProvider;
+
+/// Provider endpoint identifier (configured provider name).
+pub type ProviderId = String;
+
+/// Wire protocol identifier — the adapter key decoupled from vendor names and
+/// model capabilities.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum WireApi {
+    AnthropicMessages,
+    OpenAiChat,
+    OpenAiResponses,
+    Custom(String),
+}
+
+impl WireApi {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::AnthropicMessages => "anthropic-messages",
+            Self::OpenAiChat => "openai-chat",
+            Self::OpenAiResponses => "openai-responses",
+            Self::Custom(name) => name.as_str(),
+        }
+    }
+
+    /// Map a canonical wire API identifier (`anthropic-messages`,
+    /// `openai-chat`, `openai-responses`) or custom string.
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim() {
+            "anthropic-messages" => Self::AnthropicMessages,
+            "openai-chat" => Self::OpenAiChat,
+            "openai-responses" => Self::OpenAiResponses,
+            other => Self::Custom(other.to_string()),
+        }
+    }
+
+    /// Map a provider config `kind` or builtin provider name to its canonical
+    /// wire protocol.
+    pub fn from_provider_kind(kind: &str) -> Self {
+        match kind.trim() {
+            "anthropic" | "anthropic-messages" => Self::AnthropicMessages,
+            "openai" | "openai-compatible" | "openai-chat" => Self::OpenAiChat,
+            "openai-responses" => Self::OpenAiResponses,
+            other => Self::Custom(other.to_string()),
+        }
+    }
+}
+
+impl fmt::Display for WireApi {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl FromStr for WireApi {
+    type Err = LoomError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return Err(LoomError::config("wire api must not be empty"));
+        }
+        Ok(Self::parse(trimmed))
+    }
+}
+
+impl Serialize for WireApi {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for WireApi {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self::parse(&raw))
+    }
+}
+
+/// Composite catalog identity separating wire protocol, provider endpoint, and
+/// model id so protocol variants of the same model id coexist cleanly.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CatalogKey {
+    pub api: WireApi,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderId>,
+    pub model_id: String,
+}
+
+impl CatalogKey {
+    pub fn new(
+        api: WireApi,
+        provider: Option<impl Into<String>>,
+        model_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            api,
+            provider: provider
+                .map(Into::into)
+                .filter(|value| !value.trim().is_empty()),
+            model_id: model_id.into(),
+        }
+    }
+}
+
+/// Structured-output mechanism supported by a model/protocol pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StructuredOutputSupport {
+    /// Emit native schema-constrained output format on the wire.
+    Native,
+    /// Rely on the `final_answer` schema-carrying tool fallback.
+    #[default]
+    Tool,
+    /// No structured output support declared.
+    None,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -125,6 +243,8 @@ pub struct ModelCapabilities {
     pub reasoning: bool,
     #[serde(default)]
     pub prompt_caching: bool,
+    #[serde(default)]
+    pub structured_output: StructuredOutputSupport,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pricing: Option<ModelPricing>,
 }
@@ -145,6 +265,8 @@ impl ModelCapabilities {
 pub struct ModelInfo {
     pub id: String,
     pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<WireApi>,
     pub declared: ModelCapabilities,
     pub effective: ModelCapabilities,
 }
@@ -158,9 +280,33 @@ impl ModelInfo {
         Self {
             id: id.into(),
             provider: provider.into(),
+            api: None,
             declared: capabilities.clone(),
             effective: capabilities,
         }
+    }
+
+    /// Bind this catalog entry to an explicit wire protocol axis.
+    pub fn with_api(mut self, api: WireApi) -> Self {
+        self.api = Some(api);
+        self
+    }
+
+    /// Effective wire protocol: explicit `api` when set, otherwise inferred
+    /// from `provider`.
+    pub fn effective_api(&self) -> WireApi {
+        self.api
+            .clone()
+            .unwrap_or_else(|| WireApi::from_provider_kind(&self.provider))
+    }
+
+    /// Composite catalog key `(api, provider, model_id)`.
+    pub fn catalog_key(&self) -> CatalogKey {
+        CatalogKey::new(
+            self.effective_api(),
+            (!self.provider.trim().is_empty()).then_some(self.provider.as_str()),
+            self.id.as_str(),
+        )
     }
 
     /// Override the runtime capabilities (e.g. after config clamping) while
@@ -228,7 +374,8 @@ pub struct ModelCatalog {
 
 impl ModelCatalog {
     /// Builtin catalog composed from each adapter's owned default models.
-    /// Duplicate ids (OpenAI Chat and Responses share ids) collapse via insert.
+    /// Entries are keyed by `(api, provider, model_id)` so protocol variants
+    /// sharing a model id coexist cleanly.
     pub fn builtin() -> Self {
         let mut catalog = Self::new();
         for info in AnthropicProvider::default_models()
@@ -249,6 +396,32 @@ impl ModelCatalog {
         self.models.iter().find(|model| model.id == id)
     }
 
+    /// Lookup a model matching both provider name and model id.
+    pub fn get_for_provider(&self, provider: &str, id: &str) -> Option<&ModelInfo> {
+        self.models
+            .iter()
+            .find(|model| model.provider == provider && model.id == id)
+    }
+
+    /// Lookup a model by composite key `(api, provider, model_id)`. When
+    /// `provider` is `None`, matches the first entry with the given `api` and
+    /// `model_id`.
+    pub fn get_by_key(
+        &self,
+        api: &WireApi,
+        provider: Option<&str>,
+        id: &str,
+    ) -> Option<&ModelInfo> {
+        self.models.iter().find(|model| {
+            model.id == id
+                && model.effective_api() == *api
+                && match provider {
+                    Some(provider) => model.provider == provider,
+                    None => true,
+                }
+        })
+    }
+
     /// Insert a model, silently skipping entries whose capabilities fail
     /// [`validate_model_capabilities`]. Use [`Self::try_insert`] when the
     /// caller needs the validation error.
@@ -264,23 +437,28 @@ impl ModelCatalog {
         Ok(())
     }
 
-    /// Insert a model, replacing any existing entry with the same id. Returns
-    /// the previous definition when one was replaced. Entries whose
-    /// capabilities are invalid are skipped; use [`Self::try_upsert`] to
-    /// observe the validation error.
+    /// Insert a model, replacing any existing entry with the same composite key
+    /// `(api, provider, model_id)`. Returns the previous definition when one
+    /// was replaced. Entries whose capabilities are invalid are skipped; use
+    /// [`Self::try_upsert`] to observe the validation error.
     pub fn upsert(&mut self, info: ModelInfo) -> Option<ModelInfo> {
         self.try_upsert(info).ok().flatten()
     }
 
     /// Validate and insert a model, replacing any existing entry with the
-    /// same id.
+    /// same composite key `(api, provider, model_id)`.
     pub fn try_upsert(&mut self, info: ModelInfo) -> Result<Option<ModelInfo>, LoomError> {
         validate_model_info(&info)?;
         Ok(self.upsert_unchecked(info))
     }
 
     fn upsert_unchecked(&mut self, info: ModelInfo) -> Option<ModelInfo> {
-        if let Some(existing) = self.models.iter_mut().find(|model| model.id == info.id) {
+        let key = info.catalog_key();
+        if let Some(existing) = self
+            .models
+            .iter_mut()
+            .find(|model| model.catalog_key() == key)
+        {
             Some(std::mem::replace(existing, info))
         } else {
             self.models.push(info);
@@ -288,9 +466,31 @@ impl ModelCatalog {
         }
     }
 
+    pub(crate) fn replace_entry_by_id(&mut self, id: &str, info: ModelInfo) {
+        if let Some(existing) = self.models.iter_mut().find(|model| model.id == id) {
+            *existing = info;
+        } else {
+            self.models.push(info);
+        }
+    }
+
     pub fn remove(&mut self, id: &str) -> bool {
         let before = self.models.len();
         self.models.retain(|model| model.id != id);
+        self.models.len() != before
+    }
+
+    /// Remove an entry matching the composite key `(api, provider, model_id)`.
+    pub fn remove_by_key(&mut self, api: &WireApi, provider: Option<&str>, id: &str) -> bool {
+        let before = self.models.len();
+        self.models.retain(|model| {
+            !(model.id == id
+                && model.effective_api() == *api
+                && match provider {
+                    Some(provider) => model.provider == provider,
+                    None => true,
+                })
+        });
         self.models.len() != before
     }
 
@@ -311,10 +511,22 @@ impl ModelCatalog {
         &self.models
     }
 
-    /// Models sorted by id for deterministic display and discovery.
+    /// Models sorted by `(id, api, provider)` for deterministic display and
+    /// discovery.
     pub fn list(&self) -> Vec<ModelInfo> {
         let mut models = self.models.clone();
-        models.sort_by(|left, right| left.id.cmp(&right.id));
+        models.sort_by(|left, right| {
+            (
+                left.id.as_str(),
+                left.effective_api(),
+                left.provider.as_str(),
+            )
+                .cmp(&(
+                    right.id.as_str(),
+                    right.effective_api(),
+                    right.provider.as_str(),
+                ))
+        });
         models
     }
 
@@ -371,7 +583,8 @@ impl ModelCatalog {
             if validate_model_info(info).is_err() {
                 continue;
             }
-            if self.models.iter().any(|model| model.id == info.id) {
+            let key = info.catalog_key();
+            if self.models.iter().any(|model| model.catalog_key() == key) {
                 stats.replaced += 1;
             } else {
                 stats.added += 1;
@@ -567,6 +780,7 @@ pub(crate) fn anthropic_capabilities(
         tool_call: true,
         reasoning: true,
         prompt_caching: true,
+        structured_output: StructuredOutputSupport::Tool,
         pricing: Some(pricing),
     }
 }
@@ -584,6 +798,7 @@ pub(crate) fn openai_capabilities(
         tool_call: true,
         reasoning: false,
         prompt_caching: true,
+        structured_output: StructuredOutputSupport::Native,
         pricing: Some(pricing),
     }
 }

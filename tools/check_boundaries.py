@@ -291,30 +291,6 @@ SOURCE_ALLOWLIST: tuple[AllowlistEntry, ...] = (
         substring="exit_plan_mode",
         reason="Tracked for Phase 5 C10 removal",
     ),
-    AllowlistEntry(
-        path="crates/loom-providers/src/tokens.rs",
-        rule="duplicate-token-constant",
-        substring="CHARS_PER_TOKEN_ESTIMATE",
-        reason="Tracked for Phase 4A single-source loom-compaction consolidation",
-    ),
-    AllowlistEntry(
-        path="crates/loom-providers/src/tokens.rs",
-        rule="duplicate-token-constant",
-        substring="IMAGE_TOKEN_ESTIMATE",
-        reason="Tracked for Phase 4A single-source loom-compaction consolidation",
-    ),
-    AllowlistEntry(
-        path="crates/loom-providers/src/tokens.rs",
-        rule="duplicate-token-constant",
-        substring="AUDIO_TOKEN_ESTIMATE",
-        reason="Tracked for Phase 4A single-source loom-compaction consolidation",
-    ),
-    AllowlistEntry(
-        path="crates/loom-providers/src/tokens.rs",
-        rule="duplicate-token-constant",
-        substring="FILE_TOKEN_ESTIMATE",
-        reason="Tracked for Phase 4A single-source loom-compaction consolidation",
-    ),
 )
 
 

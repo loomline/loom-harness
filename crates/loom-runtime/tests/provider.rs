@@ -30,7 +30,9 @@ fn provider_config(kind: &str) -> RuntimeConfig {
             base_url: Some("http://provider.example".into()),
             api_key_env: Some("CUSTOM_API_KEY".into()),
             prompt_cache: None,
+            api: None,
             request_flavor: None,
+            compat: None,
             models: Vec::new(),
         },
     );

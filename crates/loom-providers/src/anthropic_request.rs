@@ -4,6 +4,7 @@ use loom_core::{ContentBlock, LoomError, MediaKind, MediaSource, Message, ModelR
 use serde_json::{Map, Value, json};
 
 use crate::anthropic::REDACTED_THINKING_TEXT;
+use crate::catalog::{ModelCapabilities, StructuredOutputSupport};
 use crate::params::{insert_anthropic_tool_choice, insert_stop, insert_top_p, merge_extra};
 use crate::shared::{
     ensure_json_object, json_f32, media_kind_label, outbound_blocks, unsupported_media,
@@ -38,6 +39,19 @@ pub fn build_anthropic_request(request: &ModelRequest) -> Result<Value, LoomErro
 pub fn build_anthropic_request_with_cache(
     request: &ModelRequest,
     prompt_cache: bool,
+) -> Result<Value, LoomError> {
+    build_anthropic_request_with_capabilities(request, prompt_cache, None)
+}
+
+/// Build an Anthropic Messages request with optional prompt caching and
+/// effective model capabilities. Native `output_format` is emitted only when
+/// `capabilities` declares [`StructuredOutputSupport::Native`]; otherwise
+/// structured output relies on `loom_structured`'s `final_answer` tool
+/// fallback.
+pub fn build_anthropic_request_with_capabilities(
+    request: &ModelRequest,
+    prompt_cache: bool,
+    capabilities: Option<&ModelCapabilities>,
 ) -> Result<Value, LoomError> {
     let mut body = Map::new();
     body.insert("model".into(), json!(request.model));
@@ -132,6 +146,18 @@ pub fn build_anthropic_request_with_cache(
             last_tool.insert("cache_control".into(), json!({"type": "ephemeral"}));
         }
         body.insert("tools".into(), Value::Array(tools));
+    }
+
+    if capabilities.is_some_and(|caps| caps.structured_output == StructuredOutputSupport::Native)
+        && let Some(schema) = &request.params.response_schema
+    {
+        body.insert(
+            "output_format".into(),
+            json!({
+                "type": "json_schema",
+                "schema": schema,
+            }),
+        );
     }
 
     merge_extra(&mut body, request.params.extra.as_ref());

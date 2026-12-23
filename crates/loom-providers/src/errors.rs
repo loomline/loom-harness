@@ -153,7 +153,12 @@ fn body_codes_indicate_overflow(body: &str) -> bool {
 
 /// Context-overflow responses arrive as plain HTTP 400s with provider-specific
 /// wording; upgrade them so the compaction middleware can recover.
-fn reclassify_overflow(mut error: LoomError, status: u16, body: &str) -> LoomError {
+fn reclassify_overflow(
+    mut error: LoomError,
+    status: u16,
+    has_retry_after: bool,
+    body: &str,
+) -> LoomError {
     let lowered_message = error.message.to_lowercase();
     let code_overflow = body_codes_indicate_overflow(body)
         || error
@@ -168,9 +173,11 @@ fn reclassify_overflow(mut error: LoomError, status: u16, body: &str) -> LoomErr
         error.kind = ErrorKind::ContextOverflow;
         error.retryable = false;
     }
-    if error.retryable
-        && crate::shared::is_quota_exhausted(error.provider_code.as_deref(), &lowered_message)
-    {
+    // HTTP 429 with billing/quota exhaustion and no Retry-After header is
+    // non-retryable; when a Retry-After hint is present, keep 429 retryable.
+    let quota_non_retryable = !(status == 429 && has_retry_after)
+        && crate::shared::is_quota_exhausted(error.provider_code.as_deref(), &lowered_message);
+    if error.retryable && quota_non_retryable {
         error.retryable = false;
     }
     error
@@ -189,13 +196,13 @@ pub(crate) fn classify_http_error(
         401 | 403 => (ErrorKind::Auth, false),
         429 => (ErrorKind::RateLimit, true),
         408 => (ErrorKind::Timeout, true),
+        409 => (ErrorKind::Upstream, true),
         404 => (ErrorKind::NotFound, false),
         // HTTP 413 means the request payload is too large for the provider;
         // classify it as context overflow so compaction can recover.
         413 => (ErrorKind::ContextOverflow, false),
-        // Includes 409 conflict: the request itself is wrong, retrying the
-        // same payload will not fix it.
         400..=499 => (ErrorKind::InvalidRequest, false),
+        529 => (ErrorKind::Upstream, true),
         500..=599 => (ErrorKind::Upstream, true),
         _ => (ErrorKind::InvalidRequest, false),
     };
@@ -206,6 +213,7 @@ pub(crate) fn classify_http_error(
             .with_phase(ErrorPhase::Transport),
         code,
     );
+    let has_retry_after = retry_after.is_some_and(|value| !value.trim().is_empty());
     if let Some(retry_after) = retry_after
         && let Some(delay) = parse_retry_after(retry_after)
     {
@@ -215,7 +223,40 @@ pub(crate) fn classify_http_error(
     if let Some(provider_code) = provider_code_from_body(body) {
         error = error.with_provider_code(provider_code);
     }
-    reclassify_overflow(error, code, body)
+    reclassify_overflow(error, code, has_retry_after, body)
+}
+
+/// On HTTP 401 during the initial attempt (`attempt <= 1`, since
+/// `ModelAttemptContext` is 1-based by default), ask the auth provider to
+/// refresh credentials once. If refresh succeeds (`Ok(true)`), mark the 401
+/// error retryable so `RetryMiddleware` performs a single retry.
+pub(crate) async fn maybe_refresh_on_401(
+    mut error: LoomError,
+    attempt: u32,
+    auth: &crate::auth::ProviderAuth,
+    auth_provider: Option<&std::sync::Arc<dyn crate::auth::AuthProvider>>,
+    client: &reqwest::Client,
+    cancel: &CancellationToken,
+) -> LoomError {
+    if attempt > 1 || http_status_of(&error) != Some(401) {
+        return error;
+    }
+    let refresh_fut = async {
+        if let Some(signer) = auth_provider {
+            signer.on_unauthorized().await
+        } else {
+            auth.force_refresh(client).await
+        }
+    };
+    match crate::shared::race_cancel(refresh_fut, cancel).await {
+        Ok(Ok(true)) => {
+            error.retryable = true;
+            error
+        }
+        Ok(Ok(false)) => error,
+        Ok(Err(refresh_error)) => refresh_error,
+        Err(()) => LoomError::cancel(),
+    }
 }
 
 /// Failure to reach the provider (DNS, connection refused, TLS, request

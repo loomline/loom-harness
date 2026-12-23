@@ -96,6 +96,7 @@ fn embed_catalog() -> ModelCatalog {
             tool_call: true,
             reasoning: false,
             prompt_caching: true,
+            structured_output: Default::default(),
             pricing: None,
         },
     ));

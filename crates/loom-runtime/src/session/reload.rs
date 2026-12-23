@@ -221,6 +221,14 @@ impl RuntimeSession {
             }
 
             let contributions = host.contributions();
+            let ext_models =
+                crate::catalog::extension_catalog_models_from_contributions(&contributions);
+            let candidate_catalog = crate::catalog::try_build_catalog_with_extensions(
+                &self.config,
+                self.services.base_model_catalog().clone(),
+                &ext_models,
+            )?;
+            let catalog_changed = candidate_catalog.models() != self.catalog.models();
             let mut next_subagents = inputs.package_subagents;
             next_subagents.extend(loom_subagent::subagent_definitions_from_contributions(
                 &contributions,
@@ -232,7 +240,7 @@ impl RuntimeSession {
             );
             append_policy_diagnostics(&mut merged, &self.hook_config);
             let subagents_changed = next_subagents != self.package_subagents;
-            if !reloaded && merged == *self.resources && !subagents_changed {
+            if !reloaded && merged == *self.resources && !subagents_changed && !catalog_changed {
                 return Ok(false);
             }
             if reloaded {
@@ -258,14 +266,21 @@ impl RuntimeSession {
                 Some(policy) => policy.on_reloaded(Some(&contributions))?,
                 None => ext_provider_active,
             };
+            let mut candidate_resolved = self.resolved.clone();
+            if let Some(info) = candidate_catalog
+                .get_for_provider(&candidate_resolved.provider, &candidate_resolved.model)
+                .or_else(|| candidate_catalog.get(&candidate_resolved.model))
+            {
+                candidate_resolved.info = info.clone();
+            }
             if let Some(validator) = &self.hook_config.model_config_validator {
-                validator.validate(&self.config, &self.catalog, &self.resolved)?;
+                validator.validate(&self.config, &candidate_catalog, &candidate_resolved)?;
             }
             let candidate_provider = if reselect_provider && self.provider_override.is_none() {
                 Some(select_provider(
                     &self.services,
                     &self.config,
-                    &self.resolved,
+                    &candidate_resolved,
                     Some(&host),
                     &self.hook_config,
                 )?)
@@ -275,6 +290,8 @@ impl RuntimeSession {
             let previous_resources = Arc::clone(&self.resources);
             let previous_subagents = std::mem::replace(&mut self.package_subagents, next_subagents);
             let previous_provider = Arc::clone(&self.provider);
+            let previous_catalog = std::mem::replace(&mut self.catalog, candidate_catalog);
+            let previous_resolved = std::mem::replace(&mut self.resolved, candidate_resolved);
             self.resources = Arc::new(merged);
             if let Some(provider) = candidate_provider {
                 self.provider = provider;
@@ -283,6 +300,8 @@ impl RuntimeSession {
                 self.resources = previous_resources;
                 self.package_subagents = previous_subagents;
                 self.provider = previous_provider;
+                self.catalog = previous_catalog;
+                self.resolved = previous_resolved;
                 self.refresh_extension_scope();
                 return Err(error);
             }

@@ -155,10 +155,12 @@ impl ModelCatalog {
                 )));
             }
             let replaced = staged.get(id).is_some();
-            staged.insert(ModelInfo::new(id, provider, capabilities));
+            let info = ModelInfo::new(id, provider, capabilities);
             if replaced {
+                staged.replace_entry_by_id(id, info);
                 stats.replaced += 1;
             } else {
+                staged.insert(info);
                 stats.added += 1;
             }
         }
@@ -201,7 +203,7 @@ impl ModelCatalog {
                 })?;
                 patched.effective = effective.clone();
             }
-            staged.insert(patched);
+            staged.replace_entry_by_id(id, patched);
             stats.replaced += 1;
         }
 

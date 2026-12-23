@@ -180,6 +180,7 @@ fn capabilities(context_window: usize, max_output_tokens: usize) -> ModelCapabil
         tool_call: true,
         reasoning: false,
         prompt_caching: false,
+        structured_output: Default::default(),
         pricing: None,
     }
 }

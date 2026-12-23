@@ -838,6 +838,7 @@ fn empty_capabilities() -> ModelCapabilities {
         tool_call: false,
         reasoning: false,
         prompt_caching: false,
+        structured_output: Default::default(),
         pricing: None,
     }
 }

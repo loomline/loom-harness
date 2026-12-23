@@ -1,3 +1,6 @@
+use std::sync::Arc;
+use std::time::Duration;
+
 use loom_core::{
     ContentBlock, ErrorKind, LoomError, MediaKind, MediaSource, Message, ModelEvent, ModelProvider,
     ModelRequest, ModelStream, Role,
@@ -5,15 +8,20 @@ use loom_core::{
 use serde_json::{Map, Value, json};
 use tracing::Instrument;
 
-use crate::auth::{AuthStyle, ProviderAuth, apply_headers, request_headers};
-use crate::errors::{SendOutcome, classify_stream_read_error, send_once};
+use crate::auth::{AuthProvider, AuthStyle, ProviderAuth, apply_headers, prepare_request_headers};
+use crate::catalog::{
+    ModelCapabilities, ModelCatalog, StructuredOutputSupport, WireApi,
+    validate_request_capabilities,
+};
+use crate::errors::{SendOutcome, classify_stream_read_error, maybe_refresh_on_401, send_once};
 use crate::hooks::apply_header_hooks;
 use crate::images::{OPENAI_MEDIA_LIMITS, validate_request_media};
 use crate::openai_responses_stream::{ResponsesState, handle_responses_payload};
 use crate::params::{insert_responses_tool_choice, insert_top_p, merge_extra};
 use crate::shared::{
-    NextOutcome, ensure_json_object, json_f32, media_kind_label, next_stream_or_cancel,
-    outbound_blocks, reasoning_effort, stream_protocol_error, unsupported_media,
+    NextOutcome, ensure_json_object, json_f32, media_kind_label,
+    next_stream_or_cancel_with_timeout, outbound_blocks, reasoning_effort,
+    stream_idle_timeout_error, stream_protocol_error, unsupported_media,
 };
 use crate::sse::SseDecoder;
 
@@ -25,7 +33,11 @@ const OPENAI_RESPONSES_MIN_OUTPUT_TOKENS: u32 = 16;
 pub struct OpenAiResponsesProvider {
     client: reqwest::Client,
     auth: ProviderAuth,
+    auth_provider: Option<Arc<dyn AuthProvider>>,
     base_url: String,
+    model_capabilities: Option<ModelCapabilities>,
+    catalog: Option<ModelCatalog>,
+    stream_idle_timeout: Option<Duration>,
     pub(crate) header_hooks: Vec<std::sync::Arc<dyn crate::hooks::RequestHeaderHook>>,
 }
 
@@ -38,7 +50,11 @@ impl OpenAiResponsesProvider {
         Self {
             client: reqwest::Client::new(),
             auth: ProviderAuth::api_key(api_key),
+            auth_provider: None,
             base_url: DEFAULT_BASE_URL.to_string(),
+            model_capabilities: None,
+            catalog: None,
+            stream_idle_timeout: None,
             header_hooks: Vec::new(),
         }
     }
@@ -57,6 +73,12 @@ impl OpenAiResponsesProvider {
             self.base_url = base_url.to_string();
         }
         self.auth = auth;
+        self
+    }
+
+    /// Plug in a custom request-signing [`AuthProvider`] (SigV4, ADC, HMAC).
+    pub fn with_auth_provider(mut self, provider: Arc<dyn AuthProvider>) -> Self {
+        self.auth_provider = Some(provider);
         self
     }
 
@@ -82,8 +104,43 @@ impl OpenAiResponsesProvider {
         self
     }
 
+    /// Attach effective model capabilities for request-boundary media and
+    /// structured-output gating.
+    pub fn with_model_capabilities(mut self, capabilities: ModelCapabilities) -> Self {
+        self.model_capabilities = Some(capabilities);
+        self
+    }
+
+    /// Attach a catalog used to resolve effective model capabilities at
+    /// request time.
+    pub fn with_catalog(mut self, catalog: ModelCatalog) -> Self {
+        self.catalog = Some(catalog);
+        self
+    }
+
+    /// Configure an idle timeout enforced while awaiting each SSE chunk.
+    pub fn with_stream_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.stream_idle_timeout = Some(timeout);
+        self
+    }
+
+    pub fn stream_idle_timeout(&self) -> Option<Duration> {
+        self.stream_idle_timeout
+    }
+
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    fn effective_capabilities(&self, model: &str) -> Option<ModelCapabilities> {
+        self.model_capabilities.clone().or_else(|| {
+            let catalog = self.catalog.as_ref()?;
+            catalog
+                .get_by_key(&WireApi::OpenAiResponses, Some("openai-responses"), model)
+                .or_else(|| catalog.get_by_key(&WireApi::OpenAiResponses, None, model))
+                .or_else(|| catalog.get(model))
+                .map(|info| info.effective_capabilities().clone())
+        })
     }
 }
 
@@ -95,7 +152,10 @@ impl ModelProvider for OpenAiResponsesProvider {
     fn stream(&self, request: ModelRequest) -> ModelStream {
         let client = self.client.clone();
         let auth = self.auth.clone();
+        let auth_provider = self.auth_provider.clone();
         let base_url = self.base_url.clone();
+        let capabilities = self.effective_capabilities(&request.model);
+        let idle_timeout = self.stream_idle_timeout;
         let header_hooks = self.header_hooks.clone();
 
         Box::pin(async_stream::stream! {
@@ -111,19 +171,33 @@ impl ModelProvider for OpenAiResponsesProvider {
                 yield ModelEvent::Error(error);
                 return;
             }
-            let body = match build_responses_request(&request) {
+            if let Some(ref caps) = capabilities
+                && let Err(error) = validate_request_capabilities(&request, caps)
+            {
+                yield ModelEvent::Error(error);
+                return;
+            }
+            let body = match build_responses_request_with_capabilities(
+                &request,
+                capabilities.as_ref(),
+            ) {
                 Ok(body) => body,
                 Err(error) => {
                     yield ModelEvent::Error(error);
                     return;
                 }
             };
+            let body_text = serde_json::to_string(&body).unwrap_or_else(|_| "{}".to_string());
+            let url = format!("{}/responses", base_url.trim_end_matches('/'));
             let cancel = request.attempt.cancel.clone();
-            let mut headers = match request_headers(
+            let mut headers = match prepare_request_headers(
                 &auth,
+                auth_provider.as_ref(),
                 &client,
                 AuthStyle::Bearer,
                 &[("content-type", "application/json")],
+                &url,
+                body_text.as_bytes(),
                 &cancel,
             )
             .await
@@ -144,8 +218,6 @@ impl ModelProvider for OpenAiResponsesProvider {
                 yield ModelEvent::Error(error);
                 return;
             }
-            let body_text = serde_json::to_string(&body).unwrap_or_else(|_| "{}".to_string());
-            let url = format!("{}/responses", base_url.trim_end_matches('/'));
 
             // One attempt only: retries are owned by the core RetryMiddleware.
             let outcome = send_once("openai-responses", &cancel, || {
@@ -159,6 +231,18 @@ impl ModelProvider for OpenAiResponsesProvider {
                 SendOutcome::Error(error) => {
                     if let Some(status) = crate::errors::http_status_of(&error) {
                         request_span.record("status", status);
+                    }
+                    let error = maybe_refresh_on_401(
+                        error,
+                        request.attempt.attempt,
+                        &auth,
+                        auth_provider.as_ref(),
+                        &client,
+                        &cancel,
+                    )
+                    .await;
+                    if error.kind == ErrorKind::Cancelled {
+                        return;
                     }
                     {
                         let _enter = request_span.enter();
@@ -181,12 +265,17 @@ impl ModelProvider for OpenAiResponsesProvider {
             let mut cancelled = false;
 
             'read: loop {
-                match next_stream_or_cancel(byte_stream.as_mut(), &cancel)
+                match next_stream_or_cancel_with_timeout(byte_stream.as_mut(), &cancel, idle_timeout)
                     .instrument(request_span.clone())
                     .await
                 {
                     NextOutcome::Cancelled => {
                         cancelled = true;
+                        break 'read;
+                    }
+                    NextOutcome::TimedOut => {
+                        yield ModelEvent::Error(stream_idle_timeout_error());
+                        terminated = true;
                         break 'read;
                     }
                     NextOutcome::Eof => {
@@ -243,6 +332,15 @@ impl ModelProvider for OpenAiResponsesProvider {
 /// their call id, and tool results become `function_call_output` items whose
 /// output is plain text or, when nested media is present, an input-part array.
 pub fn build_responses_request(request: &ModelRequest) -> Result<Value, LoomError> {
+    build_responses_request_with_capabilities(request, None)
+}
+
+/// Build a Responses API request body honoring effective model capabilities
+/// for capability-driven `structured_output`.
+pub fn build_responses_request_with_capabilities(
+    request: &ModelRequest,
+    capabilities: Option<&ModelCapabilities>,
+) -> Result<Value, LoomError> {
     let mut body = Map::new();
     body.insert("model".into(), json!(request.model));
     body.insert("stream".into(), Value::Bool(true));
@@ -279,7 +377,9 @@ pub fn build_responses_request(request: &ModelRequest) -> Result<Value, LoomErro
         );
         body.insert("include".into(), json!(["reasoning.encrypted_content"]));
     }
-    if let Some(schema) = &request.params.response_schema {
+    let emit_native_schema =
+        capabilities.is_none_or(|caps| caps.structured_output == StructuredOutputSupport::Native);
+    if emit_native_schema && let Some(schema) = &request.params.response_schema {
         // Strict mode is left off so schemas with optional fields stay valid.
         body.insert(
             "text".into(),

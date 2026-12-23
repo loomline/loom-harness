@@ -312,6 +312,8 @@ pub struct ProviderAuth {
     extra_headers: Vec<(String, String)>,
     base_url: Option<String>,
     refresh_lock: Arc<AsyncMutex<()>>,
+    default_style: AuthStyle,
+    refresh_client: reqwest::Client,
 }
 
 impl ProviderAuth {
@@ -329,7 +331,23 @@ impl ProviderAuth {
             extra_headers: Vec::new(),
             base_url: None,
             refresh_lock: Arc::new(AsyncMutex::new(())),
+            default_style: AuthStyle::Bearer,
+            refresh_client: reqwest::Client::new(),
         }
+    }
+
+    /// Set the default header style used when [`AuthProvider::apply_auth`] is
+    /// called directly.
+    pub fn with_auth_style(mut self, style: AuthStyle) -> Self {
+        self.default_style = style;
+        self
+    }
+
+    /// Replace the HTTP client used by [`AuthProvider::on_unauthorized`] when
+    /// refreshing OAuth tokens.
+    pub fn with_refresh_client(mut self, client: reqwest::Client) -> Self {
+        self.refresh_client = client;
+        self
     }
 
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
@@ -385,6 +403,118 @@ impl ProviderAuth {
         }
         Ok(headers)
     }
+
+    /// Force an OAuth token refresh after an HTTP 401 response. Returns
+    /// `Ok(true)` when a fresh token was stored, `Ok(false)` for static API
+    /// keys or tokens without a refresh token.
+    pub async fn force_refresh(&self, client: &reqwest::Client) -> Result<bool, LoomError> {
+        let AuthMode::OAuth { config, store } = &self.mode else {
+            return Ok(false);
+        };
+        let key = config.credential_key();
+        let _guard = self.refresh_lock.lock().await;
+        let Some(token) = store.get(key).await else {
+            return Ok(false);
+        };
+        if token.refresh_token.is_none() {
+            return Ok(false);
+        }
+        let refreshed = refresh_token(config, &token, client).await?;
+        store.set(key, &refreshed).await?;
+        Ok(true)
+    }
+}
+
+/// Outbound HTTP request parts passed to [`AuthProvider::apply_auth`] so
+/// request-signing providers (SigV4, ADC, HMAC) can sign method, URL, headers,
+/// and serialized body bytes.
+#[derive(Debug, Clone)]
+pub struct RequestParts {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl RequestParts {
+    pub fn new(
+        method: impl Into<String>,
+        url: impl Into<String>,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    ) -> Self {
+        Self {
+            method: method.into(),
+            url: url.into(),
+            headers,
+            body,
+        }
+    }
+
+    pub fn set_header(&mut self, name: impl Into<String>, value: impl Into<String>) {
+        set_header(&mut self.headers, &name.into(), &value.into());
+    }
+
+    pub fn ensure_header(&mut self, name: impl Into<String>, value: impl Into<String>) {
+        ensure_header(&mut self.headers, &name.into(), &value.into());
+    }
+}
+
+/// Request-signing authentication seam. Providers call [`Self::apply_auth`]
+/// before sending each HTTP request, and [`Self::on_unauthorized`] once on
+/// HTTP 401 (`attempt == 0`) so `RetryMiddleware` can perform a single retry.
+#[async_trait]
+pub trait AuthProvider: Send + Sync {
+    async fn apply_auth(&self, parts: &mut RequestParts) -> Result<(), LoomError>;
+
+    async fn on_unauthorized(&self) -> Result<bool, LoomError> {
+        Ok(false)
+    }
+}
+
+#[async_trait]
+impl AuthProvider for ProviderAuth {
+    async fn apply_auth(&self, parts: &mut RequestParts) -> Result<(), LoomError> {
+        let auth_headers = self
+            .resolve_headers(&self.refresh_client, self.default_style)
+            .await?;
+        for (name, value) in auth_headers {
+            set_header(&mut parts.headers, &name, &value);
+        }
+        Ok(())
+    }
+
+    async fn on_unauthorized(&self) -> Result<bool, LoomError> {
+        self.force_refresh(&self.refresh_client).await
+    }
+}
+
+/// Resolve headers (and apply custom request-signing [`AuthProvider`] if
+/// supplied) over serialized request parts, raced against cancellation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn prepare_request_headers(
+    auth: &ProviderAuth,
+    auth_provider: Option<&Arc<dyn AuthProvider>>,
+    client: &reqwest::Client,
+    style: AuthStyle,
+    defaults: &[(&str, &str)],
+    url: &str,
+    body_bytes: &[u8],
+    cancel: &CancellationToken,
+) -> Result<Vec<(String, String)>, LoomError> {
+    if let Some(signer) = auth_provider {
+        let mut parts = RequestParts::new("POST", url, Vec::new(), body_bytes.to_vec());
+        match crate::shared::race_cancel(signer.apply_auth(&mut parts), cancel).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return Err(error),
+            Err(()) => return Err(LoomError::cancel()),
+        }
+        for (name, value) in defaults {
+            ensure_header(&mut parts.headers, name, value);
+        }
+        return Ok(parts.headers);
+    }
+    request_headers(auth, client, style, defaults, cancel).await
 }
 
 /// Insert or replace a header by case-insensitive name.

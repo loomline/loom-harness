@@ -12,7 +12,7 @@ use std::time::Duration;
 use loom_core::{LoomError, ModelParams, PermissionDecision, PermissionMode, RetryConfig};
 use loom_ext::abi::ExtensionRuntimeSettings;
 use loom_policy::PermissionRule;
-use loom_providers::{Modality, ModelCapabilities, ModelInfo, ModelPricing, OpenAiRequestFlavor};
+use loom_providers::{Modality, ModelCapabilities, ModelInfo, ModelPricing, OpenAiCompat, WireApi};
 use loom_session::CompactionConfig;
 
 pub mod loader;
@@ -299,17 +299,23 @@ impl ModelOverride {
 pub struct ProviderSettings {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub kind: String,
+    /// Optional canonical wire protocol identifier (`anthropic-messages`,
+    /// `openai-chat`, `openai-responses`, or extension-defined).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache: Option<bool>,
-    /// OpenAI Chat request-shape override: `auto` (default), `openai`,
-    /// `openai-compatible`, or `deepseek`. Applies to `openai` and
-    /// `openai-compatible` providers; unknown values fail config validation.
+    /// Legacy OpenAI Chat preset selector: `auto`, `openai`,
+    /// `openai-compatible`, or `deepseek`. Superseded by [`Self::compat`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_flavor: Option<String>,
+    /// Composable OpenAI Chat Completions compatibility switches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compat: Option<OpenAiCompat>,
     #[serde(default)]
     pub models: Vec<ProviderModelConfig>,
 }
@@ -331,6 +337,7 @@ impl ProviderSettings {
             } else {
                 overlay.kind.clone()
             },
+            api: overlay.api.clone().or_else(|| self.api.clone()),
             base_url: overlay.base_url.clone().or_else(|| self.base_url.clone()),
             api_key_env: overlay
                 .api_key_env
@@ -341,22 +348,41 @@ impl ProviderSettings {
                 .request_flavor
                 .clone()
                 .or_else(|| self.request_flavor.clone()),
+            compat: overlay.compat.clone().or_else(|| self.compat.clone()),
             models,
         }
     }
 
-    /// Resolve the configured OpenAI Chat request flavor; absent means
-    /// [`OpenAiRequestFlavor::Auto`]. Unknown names fail config validation.
-    pub fn resolve_request_flavor(
+    /// Effective wire protocol for this provider settings entry.
+    pub fn effective_api(&self, provider_name: &str) -> WireApi {
+        if let Some(api) = self.api.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return WireApi::from_provider_kind(api);
+        }
+        if !self.kind.trim().is_empty() {
+            return WireApi::from_provider_kind(&self.kind);
+        }
+        WireApi::from_provider_kind(provider_name)
+    }
+
+    /// Resolve effective [`OpenAiCompat`] switches: explicit `compat` wins
+    /// over `request_flavor` preset, which wins over `base_url` inference.
+    /// Unknown `request_flavor` names fail config validation.
+    pub fn resolve_compat(
         &self,
         provider_name: &str,
-    ) -> Result<OpenAiRequestFlavor, LoomError> {
-        match self.request_flavor.as_deref() {
-            None => Ok(OpenAiRequestFlavor::Auto),
-            Some(raw) => raw.parse().map_err(|error: LoomError| {
+        base_url: &str,
+    ) -> Result<OpenAiCompat, LoomError> {
+        let preset = match self.request_flavor.as_deref() {
+            None => None,
+            Some(raw) => Some(OpenAiCompat::from_preset(raw, base_url).map_err(|error| {
                 LoomError::config(format!("provider `{provider_name}`: {}", error.message))
-            }),
-        }
+            })?),
+        };
+        Ok(self
+            .compat
+            .clone()
+            .or(preset)
+            .unwrap_or_else(|| OpenAiCompat::from_base_url(base_url)))
     }
 }
 

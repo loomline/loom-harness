@@ -12,6 +12,7 @@
 #[cfg(feature = "app-server")]
 pub mod app_server;
 pub mod catalog;
+mod catalog_ext;
 pub mod config;
 pub mod context;
 pub mod context_files;
@@ -21,6 +22,7 @@ pub mod extension_ui;
 pub mod extensions;
 #[cfg(feature = "mcp")]
 pub mod mcp;
+pub mod media;
 pub mod middleware;
 pub mod paths;
 pub mod permission;
@@ -38,11 +40,12 @@ pub use app_server::{
     apply_persisted_model, model_list_summaries,
 };
 pub use catalog::{
-    EnvKeys, ResolvedModel, build_catalog, build_catalog_with_base, fallback_model_info,
-    infer_provider_from_id, no_env, resolve_definition_model,
+    EnvKeys, ResolvedModel, build_catalog, build_catalog_with_base,
+    extension_catalog_models_from_contributions, fallback_model_info, infer_provider_from_id,
+    no_env, parse_extension_catalog_model, resolve_definition_model,
     resolve_definition_model_with_providers, resolve_explicit_model, resolve_model,
     resolve_requested_model, resolved_thinking, try_build_catalog, try_build_catalog_with_base,
-    validate_providers,
+    try_build_catalog_with_extensions, validate_providers,
 };
 pub use config::{
     CompactionSettings, DEFAULT_MAX_CONTEXT_IMAGES, DEFAULT_READ_MAX_IMAGE_BASE64_BYTES,
@@ -99,6 +102,9 @@ pub use mcp::{
     add_user_server, format_statuses, load_mcp_config, load_mcp_file, remove_user_server,
     resolve_env_refs, resolve_server_credentials, set_user_server_disabled, validate_server_config,
     validate_server_names,
+};
+pub use media::{
+    DEFAULT_MAX_MEDIA_BYTES, MediaMiddleware, resolve_messages, resolve_messages_with_limit,
 };
 pub use middleware::{
     MiddlewareLayer, MiddlewareSlot, MiddlewareStack, order_middlewares,

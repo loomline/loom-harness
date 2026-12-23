@@ -7,6 +7,8 @@ edition.workspace = true
 async-stream.workspace = true
 async-trait.workspace = true
 futures.workspace = true
+futures-timer.workspace = true
+loom-compaction = { path = "../loom-compaction" }
 loom-core = { path = "../loom-core" }
 reqwest.workspace = true
 serde.workspace = true

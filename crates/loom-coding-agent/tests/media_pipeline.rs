@@ -27,6 +27,7 @@ fn capabilities(input_modalities: Vec<Modality>) -> ModelCapabilities {
         tool_call: true,
         reasoning: false,
         prompt_caching: false,
+        structured_output: Default::default(),
         pricing: None,
     }
 }

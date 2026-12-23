@@ -912,16 +912,23 @@ class SourceScanTests(unittest.TestCase):
         )
         self.assertEqual(self.fx.errors(), [])
 
-    def test_loom_providers_allowlisted_tokens_rs_passes(self):
+    def test_loom_providers_reexported_tokens_rs_passes_and_duplicates_fail(self):
         self.fx.write_crate("loom-providers")
         self.fx.write_source(
             "crates/loom-providers/src/tokens.rs",
-            "pub const IMAGE_TOKEN_ESTIMATE: usize = 1200;\n"
-            "pub const AUDIO_TOKEN_ESTIMATE: usize = 2000;\n"
-            "pub const FILE_TOKEN_ESTIMATE: usize = 1000;\n"
-            "pub const CHARS_PER_TOKEN_ESTIMATE: usize = 4;\n",
+            "pub use loom_compaction::{\n"
+            "    AUDIO_TOKEN_ESTIMATE, CHARS_PER_TOKEN_ESTIMATE, FILE_TOKEN_ESTIMATE,\n"
+            "    IMAGE_TOKEN_ESTIMATE, VIDEO_TOKEN_ESTIMATE, media_token_estimate,\n"
+            "};\n",
         )
         self.assertEqual(self.fx.errors(), [])
+        self.fx.write_source(
+            "crates/loom-providers/src/tokens.rs",
+            "pub const IMAGE_TOKEN_ESTIMATE: usize = 1200;\n",
+        )
+        errors = self.fx.errors()
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("IMAGE_TOKEN_ESTIMATE", errors[0])
 
 
 class CliTests(unittest.TestCase):

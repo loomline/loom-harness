@@ -167,7 +167,9 @@ async fn factory_resolves_requested_model_resumes_and_maps_missing_session() {
             base_url: None,
             api_key_env: None,
             prompt_cache: None,
+            api: None,
             request_flavor: None,
+            compat: None,
             models: vec![loom_runtime::ProviderModelConfig {
                 id: "requested-model".to_string(),
                 context_window: Some(16_000),

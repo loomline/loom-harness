@@ -321,7 +321,24 @@ impl RuntimeSession {
         #[cfg(feature = "extensions")]
         let extension_spec = loaded.spec;
         #[cfg(feature = "extensions")]
+        let mut catalog = catalog;
+        #[cfg(feature = "extensions")]
         if let Some(host) = &composite_host {
+            let ext_models =
+                crate::catalog::extension_catalog_models_from_contributions(&host.contributions());
+            if !ext_models.is_empty() {
+                catalog = crate::catalog::try_build_catalog_with_extensions(
+                    &config,
+                    services.base_model_catalog().clone(),
+                    &ext_models,
+                )?;
+                if let Some(info) = catalog
+                    .get_for_provider(&resolved.provider, &resolved.model)
+                    .or_else(|| catalog.get(&resolved.model))
+                {
+                    resolved.info = info.clone();
+                }
+            }
             host.set_active_scope(initial_scope.clone());
         }
         #[cfg_attr(not(feature = "extensions"), allow(unused_mut))]

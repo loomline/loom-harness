@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use loom_core::{LoomError, ModelProvider, ProviderHeaderContext};
 use loom_providers::{
-    AnthropicProvider, ApiKeyStore, OpenAiProvider, OpenAiRequestFlavor, OpenAiResponsesProvider,
-    ProviderRequestContext, RequestHeaderHook,
+    AnthropicProvider, ApiKeyStore, OpenAiCompat, OpenAiProvider, OpenAiResponsesProvider,
+    ProviderRequestContext, RequestHeaderHook, WireApi,
 };
 
 use crate::catalog::ResolvedModel;
@@ -61,9 +61,9 @@ pub struct ProviderBuildOptions<'a> {
     /// Host-chosen env key whose non-empty value overrides a configured
     /// provider `base_url`.
     pub base_url_env_key: Option<&'a str>,
-    /// Explicit OpenAI Chat request-shape override; wins over configured
-    /// `request_flavor`.
-    pub request_flavor: Option<OpenAiRequestFlavor>,
+    /// Explicit OpenAI Chat compatibility override; wins over configured
+    /// `compat` / `request_flavor`.
+    pub compat: Option<OpenAiCompat>,
 }
 
 impl<'a> ProviderBuildOptions<'a> {
@@ -73,7 +73,7 @@ impl<'a> ProviderBuildOptions<'a> {
             env,
             header_hook: None,
             base_url_env_key: None,
-            request_flavor: None,
+            compat: None,
         }
     }
 
@@ -92,13 +92,13 @@ impl<'a> ProviderBuildOptions<'a> {
         self
     }
 
-    pub fn with_request_flavor(mut self, flavor: OpenAiRequestFlavor) -> Self {
-        self.request_flavor = Some(flavor);
+    pub fn with_compat(mut self, compat: OpenAiCompat) -> Self {
+        self.compat = Some(compat);
         self
     }
 
-    pub fn with_request_flavor_opt(mut self, flavor: Option<OpenAiRequestFlavor>) -> Self {
-        self.request_flavor = flavor;
+    pub fn with_compat_opt(mut self, compat: Option<OpenAiCompat>) -> Self {
+        self.compat = compat;
         self
     }
 }
@@ -139,21 +139,25 @@ pub fn build_provider(
 ) -> Result<Arc<dyn ModelProvider>, LoomError> {
     let header_hook = options.header_hook.clone();
     let effective_prompt_cache = effective_prompt_cache(config, resolved);
+    let model_caps = resolved.info.effective_capabilities().clone();
     if let Some(settings) = config.providers.get(&resolved.provider) {
-        let configured_flavor = settings.resolve_request_flavor(&resolved.provider)?;
         let base_url = base_url_override(&options)
             .or_else(|| settings.base_url.clone())
             .or_else(|| resolved.base_url.clone());
+        let configured_compat =
+            settings.resolve_compat(&resolved.provider, base_url.as_deref().unwrap_or(""))?;
         let kind = settings.kind.trim();
-        match kind {
-            "anthropic" => {
+        let api = settings.effective_api(&resolved.provider);
+        match api {
+            WireApi::AnthropicMessages => {
                 let key_env = settings
                     .api_key_env
                     .as_deref()
                     .unwrap_or("ANTHROPIC_API_KEY");
                 let key = key_value(options.keys, key_env)?;
-                let mut provider =
-                    AnthropicProvider::from_api_key(key).with_prompt_cache(effective_prompt_cache);
+                let mut provider = AnthropicProvider::from_api_key(key)
+                    .with_prompt_cache(effective_prompt_cache)
+                    .with_model_capabilities(model_caps);
                 if let Some(base_url) = base_url {
                     provider = provider.with_base_url(base_url);
                 }
@@ -162,7 +166,7 @@ pub fn build_provider(
                 }
                 Ok(Arc::new(provider))
             }
-            "openai" | "openai-compatible" => {
+            WireApi::OpenAiChat => {
                 if kind == "openai-compatible" && base_url.is_none() {
                     return Err(LoomError::config(format!(
                         "provider `{}` with kind `openai-compatible` requires `base_url`",
@@ -171,8 +175,10 @@ pub fn build_provider(
                 }
                 let key_env = settings.api_key_env.as_deref().unwrap_or("OPENAI_API_KEY");
                 let key = key_value(options.keys, key_env)?;
-                let flavor = options.request_flavor.unwrap_or(configured_flavor);
-                let mut provider = OpenAiProvider::from_api_key(key).with_request_flavor(flavor);
+                let compat = options.compat.unwrap_or(configured_compat);
+                let mut provider = OpenAiProvider::from_api_key(key)
+                    .with_compat(compat)
+                    .with_model_capabilities(model_caps);
                 if let Some(base_url) = base_url {
                     provider = provider.with_base_url(base_url);
                 }
@@ -181,10 +187,11 @@ pub fn build_provider(
                 }
                 Ok(Arc::new(provider))
             }
-            "openai-responses" => {
+            WireApi::OpenAiResponses => {
                 let key_env = settings.api_key_env.as_deref().unwrap_or("OPENAI_API_KEY");
                 let key = key_value(options.keys, key_env)?;
-                let mut provider = OpenAiResponsesProvider::from_api_key(key);
+                let mut provider =
+                    OpenAiResponsesProvider::from_api_key(key).with_model_capabilities(model_caps);
                 if let Some(base_url) = base_url {
                     provider = provider.with_base_url(base_url);
                 }
@@ -193,7 +200,7 @@ pub fn build_provider(
                 }
                 Ok(Arc::new(provider))
             }
-            other => Err(LoomError::config(format!(
+            WireApi::Custom(other) => Err(LoomError::config(format!(
                 "unknown provider kind `{other}` for provider `{}`",
                 resolved.provider
             ))),
@@ -202,8 +209,9 @@ pub fn build_provider(
         match resolved.provider.as_str() {
             "anthropic" => {
                 let key = key_value(options.keys, "ANTHROPIC_API_KEY")?;
-                let mut provider =
-                    AnthropicProvider::from_api_key(key).with_prompt_cache(effective_prompt_cache);
+                let mut provider = AnthropicProvider::from_api_key(key)
+                    .with_prompt_cache(effective_prompt_cache)
+                    .with_model_capabilities(model_caps);
                 if let Some(base_url) = &resolved.base_url {
                     provider = provider.with_base_url(base_url.clone());
                 }
@@ -214,8 +222,11 @@ pub fn build_provider(
             }
             "openai" => {
                 let key = key_value(options.keys, "OPENAI_API_KEY")?;
-                let flavor = options.request_flavor.unwrap_or(OpenAiRequestFlavor::Auto);
-                let mut provider = OpenAiProvider::from_api_key(key).with_request_flavor(flavor);
+                let mut provider =
+                    OpenAiProvider::from_api_key(key).with_model_capabilities(model_caps);
+                if let Some(compat) = options.compat {
+                    provider = provider.with_compat(compat);
+                }
                 if let Some(base_url) = &resolved.base_url {
                     provider = provider.with_base_url(base_url.clone());
                 }
@@ -226,7 +237,8 @@ pub fn build_provider(
             }
             "openai-responses" => {
                 let key = key_value(options.keys, "OPENAI_API_KEY")?;
-                let mut provider = OpenAiResponsesProvider::from_api_key(key);
+                let mut provider =
+                    OpenAiResponsesProvider::from_api_key(key).with_model_capabilities(model_caps);
                 if let Some(base_url) = &resolved.base_url {
                     provider = provider.with_base_url(base_url.clone());
                 }

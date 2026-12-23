@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
 
 use loom_core::{
     ContentBlock, ErrorKind, LoomError, Message, ModelEvent, ModelProvider, ModelRequest,
@@ -7,14 +9,19 @@ use loom_core::{
 use serde_json::{Value, json};
 use tracing::Instrument;
 
-pub use crate::anthropic_request::{build_anthropic_request, build_anthropic_request_with_cache};
-use crate::auth::{AuthStyle, ProviderAuth, apply_headers, request_headers};
-use crate::errors::{SendOutcome, classify_stream_read_error, send_once};
+pub use crate::anthropic_request::{
+    build_anthropic_request, build_anthropic_request_with_cache,
+    build_anthropic_request_with_capabilities,
+};
+use crate::auth::{AuthProvider, AuthStyle, ProviderAuth, apply_headers, prepare_request_headers};
+use crate::catalog::{ModelCapabilities, ModelCatalog, WireApi, validate_request_capabilities};
+use crate::errors::{SendOutcome, classify_stream_read_error, maybe_refresh_on_401, send_once};
 use crate::hooks::apply_header_hooks;
 use crate::images::{ANTHROPIC_MEDIA_LIMITS, validate_request_media};
 use crate::shared::{
-    NextOutcome, StreamErrorMeta, build_tool_call_block, json_status, next_stream_or_cancel,
-    provider_error_from_message, stream_protocol_error,
+    NextOutcome, StreamErrorMeta, build_tool_call_block, json_status,
+    next_stream_or_cancel_with_timeout, provider_error_from_message, stream_idle_timeout_error,
+    stream_protocol_error,
 };
 use crate::sse::SseDecoder;
 
@@ -28,8 +35,12 @@ pub(crate) const REDACTED_THINKING_TEXT: &str = "[Reasoning redacted]";
 pub struct AnthropicProvider {
     pub(crate) client: reqwest::Client,
     pub(crate) auth: ProviderAuth,
+    pub(crate) auth_provider: Option<Arc<dyn AuthProvider>>,
     pub(crate) base_url: String,
     pub(crate) prompt_cache: bool,
+    pub(crate) model_capabilities: Option<ModelCapabilities>,
+    pub(crate) catalog: Option<ModelCatalog>,
+    pub(crate) stream_idle_timeout: Option<Duration>,
     pub(crate) header_hooks: Vec<std::sync::Arc<dyn crate::hooks::RequestHeaderHook>>,
 }
 
@@ -42,8 +53,12 @@ impl AnthropicProvider {
         Self {
             client: reqwest::Client::new(),
             auth: ProviderAuth::api_key(api_key),
+            auth_provider: None,
             base_url: DEFAULT_BASE_URL.to_string(),
             prompt_cache: false,
+            model_capabilities: None,
+            catalog: None,
+            stream_idle_timeout: None,
             header_hooks: Vec::new(),
         }
     }
@@ -64,6 +79,12 @@ impl AnthropicProvider {
             self.base_url = base_url.to_string();
         }
         self.auth = auth;
+        self
+    }
+
+    /// Plug in a custom request-signing [`AuthProvider`] (SigV4, ADC, HMAC).
+    pub fn with_auth_provider(mut self, provider: Arc<dyn AuthProvider>) -> Self {
+        self.auth_provider = Some(provider);
         self
     }
 
@@ -99,8 +120,43 @@ impl AnthropicProvider {
         self
     }
 
+    /// Attach effective model capabilities for request-boundary media and
+    /// structured-output gating.
+    pub fn with_model_capabilities(mut self, capabilities: ModelCapabilities) -> Self {
+        self.model_capabilities = Some(capabilities);
+        self
+    }
+
+    /// Attach a catalog used to resolve effective model capabilities at
+    /// request time.
+    pub fn with_catalog(mut self, catalog: ModelCatalog) -> Self {
+        self.catalog = Some(catalog);
+        self
+    }
+
+    /// Configure an idle timeout enforced while awaiting each SSE chunk.
+    pub fn with_stream_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.stream_idle_timeout = Some(timeout);
+        self
+    }
+
+    pub fn stream_idle_timeout(&self) -> Option<Duration> {
+        self.stream_idle_timeout
+    }
+
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    fn effective_capabilities(&self, model: &str) -> Option<ModelCapabilities> {
+        self.model_capabilities.clone().or_else(|| {
+            let catalog = self.catalog.as_ref()?;
+            catalog
+                .get_by_key(&WireApi::AnthropicMessages, Some("anthropic"), model)
+                .or_else(|| catalog.get_by_key(&WireApi::AnthropicMessages, None, model))
+                .or_else(|| catalog.get(model))
+                .map(|info| info.effective_capabilities().clone())
+        })
     }
 }
 
@@ -112,8 +168,11 @@ impl ModelProvider for AnthropicProvider {
     fn stream(&self, request: ModelRequest) -> ModelStream {
         let client = self.client.clone();
         let auth = self.auth.clone();
+        let auth_provider = self.auth_provider.clone();
         let base_url = self.base_url.clone();
         let prompt_cache = self.prompt_cache;
+        let capabilities = self.effective_capabilities(&request.model);
+        let idle_timeout = self.stream_idle_timeout;
         let header_hooks = self.header_hooks.clone();
 
         Box::pin(async_stream::stream! {
@@ -129,22 +188,37 @@ impl ModelProvider for AnthropicProvider {
                 yield ModelEvent::Error(error);
                 return;
             }
-            let body = match build_anthropic_request_with_cache(&request, prompt_cache) {
+            if let Some(ref caps) = capabilities
+                && let Err(error) = validate_request_capabilities(&request, caps)
+            {
+                yield ModelEvent::Error(error);
+                return;
+            }
+            let body = match build_anthropic_request_with_capabilities(
+                &request,
+                prompt_cache,
+                capabilities.as_ref(),
+            ) {
                 Ok(body) => body,
                 Err(error) => {
                     yield ModelEvent::Error(error);
                     return;
                 }
             };
+            let body_text = serde_json::to_string(&body).unwrap_or_else(|_| "{}".to_string());
+            let url = format!("{}/v1/messages", base_url.trim_end_matches('/'));
             let cancel = request.attempt.cancel.clone();
-            let mut headers = match request_headers(
+            let mut headers = match prepare_request_headers(
                 &auth,
+                auth_provider.as_ref(),
                 &client,
                 AuthStyle::XApiKey,
                 &[
                     ("anthropic-version", ANTHROPIC_VERSION),
                     ("content-type", "application/json"),
                 ],
+                &url,
+                body_text.as_bytes(),
                 &cancel,
             )
             .await
@@ -162,8 +236,6 @@ impl ModelProvider for AnthropicProvider {
                 yield ModelEvent::Error(error);
                 return;
             }
-            let body_text = serde_json::to_string(&body).unwrap_or_else(|_| "{}".to_string());
-            let url = format!("{}/v1/messages", base_url.trim_end_matches('/'));
 
             // One attempt only: retries are owned by the core RetryMiddleware.
             let outcome = send_once("anthropic", &cancel, || {
@@ -177,6 +249,18 @@ impl ModelProvider for AnthropicProvider {
                 SendOutcome::Error(error) => {
                     if let Some(status) = crate::errors::http_status_of(&error) {
                         request_span.record("status", status);
+                    }
+                    let error = maybe_refresh_on_401(
+                        error,
+                        request.attempt.attempt,
+                        &auth,
+                        auth_provider.as_ref(),
+                        &client,
+                        &cancel,
+                    )
+                    .await;
+                    if error.kind == ErrorKind::Cancelled {
+                        return;
                     }
                     {
                         let _enter = request_span.enter();
@@ -202,12 +286,17 @@ impl ModelProvider for AnthropicProvider {
             let mut cancelled = false;
 
             'read: loop {
-                match next_stream_or_cancel(byte_stream.as_mut(), &cancel)
+                match next_stream_or_cancel_with_timeout(byte_stream.as_mut(), &cancel, idle_timeout)
                     .instrument(request_span.clone())
                     .await
                 {
                     NextOutcome::Cancelled => {
                         cancelled = true;
+                        break 'read;
+                    }
+                    NextOutcome::TimedOut => {
+                        yield ModelEvent::Error(stream_idle_timeout_error());
+                        terminated = true;
                         break 'read;
                     }
                     NextOutcome::Eof => {
