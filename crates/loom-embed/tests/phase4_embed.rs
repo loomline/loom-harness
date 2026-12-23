@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(feature = "extensions")]
 use async_trait::async_trait;
-use loom_core::{AgentEndReason, LoomError, Message, ModelEvent};
+use loom_core::{AgentEndReason, Message, ModelEvent};
 #[cfg(feature = "extensions")]
-use loom_core::{AgentInput, CancellationToken};
+use loom_core::{AgentInput, CancellationToken, LoomError};
 #[cfg(feature = "app-server")]
 use loom_embed::RuntimeHooks;
 use loom_embed::{

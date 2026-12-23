@@ -391,6 +391,7 @@ impl RuntimeSession {
             config: &self.config,
         };
         #[cfg(feature = "mcp")]
+        #[cfg_attr(not(feature = "extensions"), allow(unused_mut))]
         let mut external_tools = self
             .mcp
             .as_ref()
@@ -639,7 +640,9 @@ impl RuntimeSession {
             .soft_limit();
         self.request_projector
             .set_soft_limit_tokens((soft_limit > 0).then_some(soft_limit));
+        #[cfg_attr(not(feature = "mcp"), allow(unused_mut))]
         let mut next_activated_groups = super::activation::normalize_names(toolkit.active_groups());
+        #[cfg_attr(not(feature = "mcp"), allow(unused_mut))]
         let mut next_activated_tools =
             super::activation::normalize_names(toolkit.extra_active_tools());
         // Preserve persisted MCP activations referencing servers that are

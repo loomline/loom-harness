@@ -482,6 +482,8 @@ impl SessionBackend for RuntimeSessionBackend {
         method: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, LoomError> {
+        #[cfg(not(feature = "extensions"))]
+        let _ = &params;
         #[cfg(feature = "extensions")]
         if let Some(composite) = self.session.composite_host() {
             let contributions = composite.contributions();

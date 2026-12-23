@@ -24,13 +24,13 @@ use crate::extensions::{
     default_host_capabilities, recover_abandoned_jobs, spec::StaticExtensionSource,
     spec::block_on_runtime,
 };
-#[cfg(feature = "packages")]
+#[cfg(all(feature = "extensions", feature = "packages"))]
 use crate::extensions::{PackageLayer, PackageLayerOptions, discover_package_layer};
-#[cfg(feature = "packages")]
+#[cfg(all(feature = "extensions", feature = "packages"))]
 use loom_layout::WorkspaceLayout;
-#[cfg(feature = "packages")]
+#[cfg(all(feature = "extensions", feature = "packages"))]
 use loom_packages::PackageValidator;
-#[cfg(feature = "packages")]
+#[cfg(all(feature = "extensions", feature = "packages"))]
 use loom_resources::ResourceError;
 
 pub(crate) struct LoadedSessionExtensions {
@@ -90,7 +90,7 @@ pub(crate) fn host_capabilities(
 
 /// Host-supplied extra package roots from runtime hooks and the active
 /// extension load policy, preserving discovery order without duplicates.
-#[cfg(feature = "packages")]
+#[cfg(all(feature = "extensions", feature = "packages"))]
 pub(crate) fn extra_package_dirs(hooks: &super::RuntimeHooks) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let policy_dirs = hooks
@@ -106,7 +106,7 @@ pub(crate) fn extra_package_dirs(hooks: &super::RuntimeHooks) -> Vec<PathBuf> {
     dirs
 }
 
-#[cfg(feature = "packages")]
+#[cfg(all(feature = "extensions", feature = "packages"))]
 pub(crate) fn discover_package_layer_for(
     layout: &WorkspaceLayout,
     config: &crate::config::RuntimeConfig,
