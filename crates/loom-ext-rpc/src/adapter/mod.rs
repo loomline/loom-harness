@@ -3,9 +3,11 @@
 
 pub mod config;
 mod contributions;
+mod contributions_hooks;
 pub mod protocol;
 mod transport;
 mod transport_io;
+mod transport_loops;
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;

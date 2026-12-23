@@ -1,0 +1,590 @@
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use loom_core::InteractionResolution;
+use loom_protocol::methods;
+use loom_protocol::params::{
+    ArtifactReadParams, AttachmentAbortParams, AttachmentBeginParams, AttachmentChunkParams,
+    AttachmentCommitParams, CommandListParams, CommandRunParams, ExtensionListParams,
+    ExtensionReloadParams, FileSearchCancelParams, FileSearchParams, InteractionResolveParams,
+    ModelListParams, PromptContent, SessionCancelParams, SessionCompactParams, SessionCreateParams,
+    SessionDeleteParams, SessionForkParams, SessionHistoryParams, SessionLoadParams,
+    SessionPlanParams, SessionPromptParams, SessionSetModelParams, SessionSetNameParams,
+    SessionSetPermissionModeParams, SessionSetThinkingParams, SessionSubscribeParams,
+    SessionSwitchLeafParams, SessionTreeParams, SessionUnsubscribeParams, StreamingBehavior,
+};
+use loom_protocol::results::{
+    ArtifactReadResult, AttachmentAbortResult, AttachmentBeginResult, AttachmentBeginState,
+    AttachmentChunkResult, AttachmentCommitResult, CommandListResult, CommandRunResult,
+    ExtensionListResult, ExtensionReloadResult, FileSearchCancelResult, FileSearchResult,
+    InteractionResolveResult, ModelListResult, SessionCancelResult, SessionCompactResult,
+    SessionDeleteResult, SessionForkResult, SessionHistoryResult, SessionIdResult,
+    SessionListResult, SessionLoadResult, SessionPlanResult, SessionPromptResult,
+    SessionSetModelResult, SessionSetNameResult, SessionSetPermissionModeResult,
+    SessionSetThinkingResult, SessionSubscribeResult, SessionSwitchLeafResult, SessionTreeResult,
+    SessionUnsubscribeResult,
+};
+use loom_protocol::ui::{ExtensionUiAction, ExtensionUiResolveParams, ExtensionUiResolveResult};
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::cursor::SessionCursor;
+use crate::error::ClientError;
+
+use super::{AppClient, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_CHUNK_BYTES, MAX_ATTACHMENT_CHUNKS};
+
+impl AppClient {
+    pub async fn model_list(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<ModelListResult, ClientError> {
+        match session_id {
+            Some(session_id) => {
+                self.request_typed(
+                    methods::MODEL_LIST,
+                    Some(&ModelListParams {
+                        session_id: Some(session_id.to_string()),
+                    }),
+                )
+                .await
+            }
+            None => {
+                self.request_typed::<ModelListParams, ModelListResult>(methods::MODEL_LIST, None)
+                    .await
+            }
+        }
+    }
+
+    pub async fn session_create(
+        &self,
+        model: Option<String>,
+    ) -> Result<SessionIdResult, ClientError> {
+        match model {
+            Some(model) => {
+                self.request_typed(
+                    methods::SESSION_CREATE,
+                    Some(&SessionCreateParams {
+                        model: Some(model),
+                        cwd: None,
+                    }),
+                )
+                .await
+            }
+            None => {
+                self.request_typed::<SessionCreateParams, SessionIdResult>(
+                    methods::SESSION_CREATE,
+                    None,
+                )
+                .await
+            }
+        }
+    }
+
+    /// Create a session scoped to an explicit workspace directory.
+    pub async fn session_create_in_cwd(
+        &self,
+        model: Option<String>,
+        cwd: Option<&str>,
+    ) -> Result<SessionIdResult, ClientError> {
+        self.request_typed(
+            methods::SESSION_CREATE,
+            Some(&SessionCreateParams {
+                model,
+                cwd: cwd.map(str::to_string),
+            }),
+        )
+        .await
+    }
+
+    pub async fn session_load(&self, session_id: &str) -> Result<SessionLoadResult, ClientError> {
+        self.request_typed(
+            methods::SESSION_LOAD,
+            Some(&SessionLoadParams {
+                session_id: session_id.to_string(),
+                cwd: None,
+            }),
+        )
+        .await
+    }
+
+    /// Load a session with an optional expected workspace directory.
+    pub async fn session_load_in_cwd(
+        &self,
+        session_id: &str,
+        cwd: Option<&str>,
+    ) -> Result<SessionLoadResult, ClientError> {
+        self.request_typed(
+            methods::SESSION_LOAD,
+            Some(&SessionLoadParams {
+                session_id: session_id.to_string(),
+                cwd: cwd.map(str::to_string),
+            }),
+        )
+        .await
+    }
+
+    pub async fn session_subscribe(
+        &self,
+        session_id: &str,
+        after: Option<&SessionCursor>,
+    ) -> Result<SessionSubscribeResult, ClientError> {
+        let params = SessionSubscribeParams {
+            session_id: session_id.to_string(),
+            after_seq: after.map(|cursor| cursor.seq),
+            log_epoch: after.map(|cursor| cursor.log_epoch),
+        };
+        self.request_typed(methods::SESSION_SUBSCRIBE, Some(&params))
+            .await
+    }
+
+    pub async fn session_unsubscribe(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionUnsubscribeResult, ClientError> {
+        self.request_typed(
+            methods::SESSION_UNSUBSCRIBE,
+            Some(&SessionUnsubscribeParams {
+                session_id: session_id.to_string(),
+            }),
+        )
+        .await
+    }
+
+    pub async fn session_resume(
+        &self,
+        cursor: &SessionCursor,
+    ) -> Result<SessionSubscribeResult, ClientError> {
+        self.request_typed(methods::SESSION_RESUME, Some(&cursor.resume()))
+            .await
+    }
+
+    pub async fn session_prompt(
+        &self,
+        session_id: &str,
+        content: Vec<PromptContent>,
+        streaming_behavior: StreamingBehavior,
+    ) -> Result<SessionPromptResult, ClientError> {
+        let params = SessionPromptParams {
+            session_id: session_id.to_string(),
+            content,
+            streaming_behavior,
+        };
+        self.request_typed(methods::SESSION_PROMPT, Some(&params))
+            .await
+    }
+
+    pub async fn session_cancel(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionCancelResult, ClientError> {
+        self.request_typed(
+            methods::SESSION_CANCEL,
+            Some(&SessionCancelParams {
+                session_id: session_id.to_string(),
+            }),
+        )
+        .await
+    }
+
+    pub async fn session_compact(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionCompactResult, ClientError> {
+        self.request_typed(
+            methods::SESSION_COMPACT,
+            Some(&SessionCompactParams {
+                session_id: session_id.to_string(),
+            }),
+        )
+        .await
+    }
+
+    pub async fn session_list(&self) -> Result<SessionListResult, ClientError> {
+        self.request_typed::<(), SessionListResult>(methods::SESSION_LIST, None)
+            .await
+    }
+
+    pub async fn session_set_model(
+        &self,
+        session_id: &str,
+        model: &str,
+    ) -> Result<SessionSetModelResult, ClientError> {
+        self.request_typed(
+            methods::SESSION_SET_MODEL,
+            Some(&SessionSetModelParams {
+                session_id: session_id.to_string(),
+                model: model.to_string(),
+            }),
+        )
+        .await
+    }
+
+    pub async fn session_set_permission_mode(
+        &self,
+        session_id: &str,
+        mode: &str,
+    ) -> Result<SessionSetPermissionModeResult, ClientError> {
+        self.request_typed(
+            methods::SESSION_SET_PERMISSION_MODE,
+            Some(&SessionSetPermissionModeParams {
+                session_id: session_id.to_string(),
+                mode: mode.to_string(),
+            }),
+        )
+        .await
+    }
+
+    pub async fn session_set_thinking(
+        &self,
+        session_id: &str,
+        level: &str,
+    ) -> Result<SessionSetThinkingResult, ClientError> {
+        self.request_typed(
+            methods::SESSION_SET_THINKING,
+            Some(&SessionSetThinkingParams {
+                session_id: session_id.to_string(),
+                level: level.to_string(),
+            }),
+        )
+        .await
+    }
+
+    pub async fn session_fork(
+        &self,
+        session_id: &str,
+        from_entry_id: Option<&str>,
+    ) -> Result<SessionForkResult, ClientError> {
+        let params = SessionForkParams {
+            session_id: session_id.to_string(),
+            from_entry_id: from_entry_id.map(str::to_string),
+        };
+        self.request_typed(methods::SESSION_FORK, Some(&params))
+            .await
+    }
+
+    pub async fn session_tree(&self, session_id: &str) -> Result<SessionTreeResult, ClientError> {
+        let params = SessionTreeParams {
+            session_id: session_id.to_string(),
+        };
+        self.request_typed(methods::SESSION_TREE, Some(&params))
+            .await
+    }
+
+    pub async fn session_history(
+        &self,
+        session_id: &str,
+        before_entry_id: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<SessionHistoryResult, ClientError> {
+        let params = SessionHistoryParams {
+            session_id: session_id.to_string(),
+            before_entry_id: before_entry_id.map(str::to_string),
+            limit,
+        };
+        self.request_typed(methods::SESSION_HISTORY, Some(&params))
+            .await
+    }
+
+    pub async fn session_switch_leaf(
+        &self,
+        session_id: &str,
+        entry_id: &str,
+        summarize: bool,
+    ) -> Result<SessionSwitchLeafResult, ClientError> {
+        let params = SessionSwitchLeafParams {
+            session_id: session_id.to_string(),
+            entry_id: entry_id.to_string(),
+            summarize,
+        };
+        self.request_typed(methods::SESSION_SWITCH_LEAF, Some(&params))
+            .await
+    }
+
+    pub async fn session_plan(
+        &self,
+        session_id: &str,
+        active: Option<bool>,
+    ) -> Result<SessionPlanResult, ClientError> {
+        let params = SessionPlanParams {
+            session_id: session_id.to_string(),
+            active,
+        };
+        self.request_typed(methods::SESSION_PLAN, Some(&params))
+            .await
+    }
+
+    pub async fn session_set_name(
+        &self,
+        session_id: &str,
+        name: &str,
+    ) -> Result<SessionSetNameResult, ClientError> {
+        self.request_typed(
+            methods::SESSION_SET_NAME,
+            Some(&SessionSetNameParams {
+                session_id: session_id.to_string(),
+                name: name.to_string(),
+            }),
+        )
+        .await
+    }
+
+    pub async fn session_delete(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionDeleteResult, ClientError> {
+        self.request_typed(
+            methods::SESSION_DELETE,
+            Some(&SessionDeleteParams {
+                session_id: session_id.to_string(),
+            }),
+        )
+        .await
+    }
+
+    pub async fn interaction_resolve(
+        &self,
+        interaction_id: &str,
+        resolution: InteractionResolution,
+    ) -> Result<InteractionResolveResult, ClientError> {
+        self.request_typed(
+            methods::INTERACTION_RESOLVE,
+            Some(&InteractionResolveParams {
+                interaction_id: interaction_id.to_string(),
+                resolution,
+            }),
+        )
+        .await
+    }
+
+    pub async fn attachment_begin(
+        &self,
+        params: AttachmentBeginParams,
+    ) -> Result<AttachmentBeginResult, ClientError> {
+        self.request_typed(methods::ATTACHMENT_BEGIN, Some(&params))
+            .await
+    }
+
+    pub async fn attachment_chunk(
+        &self,
+        params: AttachmentChunkParams,
+    ) -> Result<AttachmentChunkResult, ClientError> {
+        self.request_typed(methods::ATTACHMENT_CHUNK, Some(&params))
+            .await
+    }
+
+    pub async fn attachment_commit(
+        &self,
+        upload_id: &str,
+    ) -> Result<AttachmentCommitResult, ClientError> {
+        self.request_typed(
+            methods::ATTACHMENT_COMMIT,
+            Some(&AttachmentCommitParams {
+                upload_id: upload_id.to_string(),
+            }),
+        )
+        .await
+    }
+
+    pub async fn attachment_abort(
+        &self,
+        upload_id: &str,
+    ) -> Result<AttachmentAbortResult, ClientError> {
+        self.request_typed(
+            methods::ATTACHMENT_ABORT,
+            Some(&AttachmentAbortParams {
+                upload_id: upload_id.to_string(),
+            }),
+        )
+        .await
+    }
+
+    pub async fn artifact_read(
+        &self,
+        params: ArtifactReadParams,
+    ) -> Result<ArtifactReadResult, ClientError> {
+        self.request_typed(methods::ARTIFACT_READ, Some(&params))
+            .await
+    }
+
+    pub async fn command_list(&self, session_id: &str) -> Result<CommandListResult, ClientError> {
+        self.request_typed(
+            methods::COMMAND_LIST,
+            Some(&CommandListParams {
+                session_id: session_id.to_string(),
+            }),
+        )
+        .await
+    }
+
+    pub async fn command_run(
+        &self,
+        session_id: &str,
+        name: &str,
+        arguments: &str,
+    ) -> Result<CommandRunResult, ClientError> {
+        self.request_typed(
+            methods::COMMAND_RUN,
+            Some(&CommandRunParams {
+                session_id: session_id.to_string(),
+                name: name.to_string(),
+                arguments: arguments.to_string(),
+            }),
+        )
+        .await
+    }
+
+    pub async fn extension_list(
+        &self,
+        session_id: &str,
+    ) -> Result<ExtensionListResult, ClientError> {
+        self.request_typed(
+            methods::EXTENSION_LIST,
+            Some(&ExtensionListParams {
+                session_id: session_id.to_string(),
+            }),
+        )
+        .await
+    }
+
+    pub async fn extension_reload(
+        &self,
+        session_id: &str,
+    ) -> Result<ExtensionReloadResult, ClientError> {
+        self.request_typed(
+            methods::EXTENSION_RELOAD,
+            Some(&ExtensionReloadParams {
+                session_id: session_id.to_string(),
+            }),
+        )
+        .await
+    }
+
+    /// Resolves a pending server-initiated extension UI request. Returns
+    /// `resolved: false` for unknown, already-resolved, or wrong-session ids.
+    pub async fn extension_ui_resolve(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        action: ExtensionUiAction,
+        values: BTreeMap<String, Value>,
+    ) -> Result<ExtensionUiResolveResult, ClientError> {
+        let params = ExtensionUiResolveParams {
+            session_id: session_id.to_string(),
+            request_id: request_id.to_string(),
+            action,
+            values,
+        };
+        self.request_typed(methods::EXTENSION_UI_RESOLVE, Some(&params))
+            .await
+    }
+
+    /// Searches workspace file paths for `query` under `search_id`. The server
+    /// returns ranked workspace-relative matches bounded by `limit` (default
+    /// 50, maximum 200).
+    pub async fn files_search(
+        &self,
+        search_id: &str,
+        query: &str,
+        limit: Option<u32>,
+    ) -> Result<FileSearchResult, ClientError> {
+        let params = FileSearchParams {
+            search_id: search_id.to_string(),
+            query: query.to_string(),
+            limit,
+        };
+        self.request_typed(methods::FILES_SEARCH, Some(&params))
+            .await
+    }
+
+    /// Cancels an in-flight `files/search`; returns `cancelled: false` when
+    /// the id is unknown or already finished.
+    pub async fn files_search_cancel(
+        &self,
+        search_id: &str,
+    ) -> Result<FileSearchCancelResult, ClientError> {
+        self.request_typed(
+            methods::FILES_SEARCH_CANCEL,
+            Some(&FileSearchCancelParams {
+                search_id: search_id.to_string(),
+            }),
+        )
+        .await
+    }
+
+    /// Uploads an attachment through `attachment/begin`, `attachment/chunk`,
+    /// and `attachment/commit`. On a mid-upload error it sends a best-effort
+    /// `attachment/abort` before returning the original error.
+    pub async fn upload_attachment(
+        &self,
+        session_id: &str,
+        name: &str,
+        mime: &str,
+        bytes: &[u8],
+    ) -> Result<AttachmentCommitResult, ClientError> {
+        if bytes.len() > MAX_ATTACHMENT_BYTES {
+            return Err(ClientError::Protocol(format!(
+                "attachment exceeds maximum size of {MAX_ATTACHMENT_BYTES} bytes"
+            )));
+        }
+        let total_chunks = bytes.len().div_ceil(MAX_ATTACHMENT_CHUNK_BYTES).max(1);
+        if total_chunks > MAX_ATTACHMENT_CHUNKS {
+            return Err(ClientError::Protocol(format!(
+                "attachment requires {total_chunks} chunks; maximum is {MAX_ATTACHMENT_CHUNKS}"
+            )));
+        }
+        let begin = self
+            .attachment_begin(AttachmentBeginParams {
+                upload_id: Uuid::new_v4().simple().to_string(),
+                session_id: session_id.to_string(),
+                name: name.to_string(),
+                mime: mime.to_string(),
+                total_bytes: bytes.len(),
+                total_chunks,
+                sha256: sha256_hex(bytes),
+            })
+            .await?;
+        let upload_id = begin.upload_id;
+        if begin.state == AttachmentBeginState::Committed {
+            return match begin.attachment_ref {
+                Some(attachment_ref) => Ok(AttachmentCommitResult { attachment_ref }),
+                None => Err(ClientError::Protocol(
+                    "server returned committed upload without attachment ref".to_string(),
+                )),
+            };
+        }
+        let first_chunk = begin.next_chunk_index.unwrap_or(0);
+        let upload = async {
+            for chunk_index in first_chunk..total_chunks {
+                let start = (chunk_index * MAX_ATTACHMENT_CHUNK_BYTES).min(bytes.len());
+                let end = (start.saturating_add(MAX_ATTACHMENT_CHUNK_BYTES)).min(bytes.len());
+                let data_base64 = STANDARD.encode(&bytes[start..end]);
+                self.attachment_chunk(AttachmentChunkParams {
+                    upload_id: upload_id.clone(),
+                    chunk_index,
+                    data_base64,
+                })
+                .await?;
+            }
+            self.attachment_commit(&upload_id).await
+        }
+        .await;
+        match upload {
+            Ok(result) => Ok(result),
+            Err(error) => {
+                let _ = self.attachment_abort(&upload_id).await;
+                Err(error)
+            }
+        }
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest.as_ref() {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}

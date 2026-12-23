@@ -1,0 +1,415 @@
+use serde_json::{Map, Value};
+
+use super::{
+    any, array, boolean, enum_strings, event_variant, non_negative_integer, number, object, one_of,
+    reference, string, tagged_variant,
+};
+
+pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
+    let mut add = |name: &str, schema: Value| {
+        defs.insert(name.to_string(), schema);
+    };
+
+    add(
+        "MessageDelta",
+        one_of(vec![
+            tagged_variant(
+                "type",
+                "text_delta",
+                &["index", "delta"],
+                vec![("index", non_negative_integer()), ("delta", string())],
+            ),
+            tagged_variant(
+                "type",
+                "thinking_delta",
+                &["index", "delta"],
+                vec![("index", non_negative_integer()), ("delta", string())],
+            ),
+            tagged_variant(
+                "type",
+                "thinking_signature_delta",
+                &["index", "delta"],
+                vec![("index", non_negative_integer()), ("delta", string())],
+            ),
+            tagged_variant(
+                "type",
+                "tool_call_start",
+                &["index", "id", "name"],
+                vec![
+                    ("index", non_negative_integer()),
+                    ("id", string()),
+                    ("name", string()),
+                ],
+            ),
+            tagged_variant(
+                "type",
+                "tool_call_args_delta",
+                &["index", "delta"],
+                vec![("index", non_negative_integer()), ("delta", string())],
+            ),
+            tagged_variant(
+                "type",
+                "block_end",
+                &["index"],
+                vec![("index", non_negative_integer())],
+            ),
+        ]),
+    );
+    add(
+        "ToolUpdate",
+        one_of(vec![
+            tagged_variant(
+                "kind",
+                "stdout_delta",
+                &["delta"],
+                vec![("delta", string())],
+            ),
+            tagged_variant(
+                "kind",
+                "stderr_delta",
+                &["delta"],
+                vec![("delta", string())],
+            ),
+            tagged_variant("kind", "progress", &["data"], vec![("data", any())]),
+        ]),
+    );
+    add(
+        "Role",
+        enum_strings(&["system", "user", "assistant", "tool"]),
+    );
+    add(
+        "StopReason",
+        enum_strings(&[
+            "end_turn",
+            "tool_use",
+            "max_tokens",
+            "stop_sequence",
+            "cancelled",
+            "error",
+        ]),
+    );
+    add(
+        "AgentEndReason",
+        enum_strings(&["completed", "cancelled", "error", "max_turns"]),
+    );
+    add(
+        "RetryOutcome",
+        enum_strings(&["succeeded", "exhausted", "cancelled"]),
+    );
+    add(
+        "CompactionOutcome",
+        enum_strings(&["compacted", "skipped", "failed"]),
+    );
+    add(
+        "CompactionTrigger",
+        one_of(vec![
+            tagged_variant(
+                "type",
+                "threshold",
+                &["estimated_tokens"],
+                vec![("estimated_tokens", non_negative_integer())],
+            ),
+            tagged_variant(
+                "type",
+                "overflow",
+                &["attempt"],
+                vec![("attempt", non_negative_integer())],
+            ),
+            tagged_variant("type", "manual", &[], vec![]),
+        ]),
+    );
+    add(
+        "InteractionResolution",
+        one_of(vec![
+            tagged_variant("type", "approved", &[], vec![]),
+            tagged_variant("type", "approved_always", &[], vec![]),
+            tagged_variant("type", "denied", &[], vec![("reason", string())]),
+            tagged_variant("type", "answered", &["answer"], vec![("answer", string())]),
+        ]),
+    );
+    add(
+        "Usage",
+        object(
+            &[],
+            vec![
+                ("input_tokens", non_negative_integer()),
+                ("output_tokens", non_negative_integer()),
+                ("cache_read_input_tokens", non_negative_integer()),
+                ("cache_creation_input_tokens", non_negative_integer()),
+                ("budget_units", number()),
+            ],
+        ),
+    );
+    add(
+        "Message",
+        object(
+            &["role", "content"],
+            vec![
+                ("role", reference("Role")),
+                ("content", array(any())),
+                ("stop_reason", reference("StopReason")),
+                ("usage", reference("Usage")),
+                ("provider", string()),
+                ("model", string()),
+                ("provenance", any()),
+            ],
+        ),
+    );
+    add(
+        "TruncatedOutput",
+        object(
+            &["total_bytes", "ref"],
+            vec![("total_bytes", non_negative_integer()), ("ref", any())],
+        ),
+    );
+    add(
+        "SessionEventParams",
+        object(
+            &[
+                "session_id",
+                "log_epoch",
+                "seq",
+                "event_id",
+                "timestamp",
+                "event",
+            ],
+            vec![
+                ("session_id", string()),
+                ("log_epoch", non_negative_integer()),
+                ("seq", non_negative_integer()),
+                ("event_id", string()),
+                ("timestamp", non_negative_integer()),
+                ("event", reference("SessionEvent")),
+            ],
+        ),
+    );
+    add(
+        "SessionEvent",
+        one_of(vec![
+            event_variant("agent_start", &[], vec![]),
+            event_variant(
+                "agent_end",
+                &["reason"],
+                vec![("reason", reference("AgentEndReason"))],
+            ),
+            event_variant(
+                "state_changed",
+                &["info"],
+                vec![("info", reference("SessionInfo"))],
+            ),
+            event_variant(
+                "turn_start",
+                &["turn_id", "index"],
+                vec![("turn_id", string()), ("index", non_negative_integer())],
+            ),
+            event_variant(
+                "turn_end",
+                &["turn_id", "index"],
+                vec![
+                    ("turn_id", string()),
+                    ("index", non_negative_integer()),
+                    ("usage", reference("Usage")),
+                    ("stop_reason", reference("StopReason")),
+                    ("reason", reference("AgentEndReason")),
+                    ("context", reference("ContextUsage")),
+                ],
+            ),
+            event_variant(
+                "message_start",
+                &["message_id", "role", "turn_id"],
+                vec![
+                    ("message_id", string()),
+                    ("role", reference("Role")),
+                    ("turn_id", string()),
+                ],
+            ),
+            event_variant(
+                "message_delta",
+                &["message_id", "delta"],
+                vec![
+                    ("message_id", string()),
+                    ("delta", reference("MessageDelta")),
+                ],
+            ),
+            event_variant(
+                "message_end",
+                &["message_id", "message"],
+                vec![
+                    ("message_id", string()),
+                    ("message", reference("Message")),
+                    ("context", reference("ContextUsage")),
+                ],
+            ),
+            event_variant(
+                "tool_start",
+                &["tool_call_id", "tool_name", "arguments"],
+                vec![
+                    ("tool_call_id", string()),
+                    ("tool_name", string()),
+                    ("arguments", any()),
+                ],
+            ),
+            event_variant(
+                "tool_update",
+                &["tool_call_id", "tool_name", "update"],
+                vec![
+                    ("tool_call_id", string()),
+                    ("tool_name", string()),
+                    ("update", reference("ToolUpdate")),
+                ],
+            ),
+            event_variant(
+                "tool_end",
+                &["tool_call_id", "tool_name", "result", "is_error"],
+                vec![
+                    ("tool_call_id", string()),
+                    ("tool_name", string()),
+                    ("result", any()),
+                    ("is_error", boolean()),
+                    ("error", reference("LoomError")),
+                    ("duration_ms", non_negative_integer()),
+                    ("truncated", reference("TruncatedOutput")),
+                ],
+            ),
+            event_variant(
+                "interaction_pending",
+                &["interaction"],
+                vec![("interaction", any())],
+            ),
+            event_variant(
+                "interaction_resolved",
+                &["interaction_id", "resolution"],
+                vec![
+                    ("interaction_id", string()),
+                    ("resolution", reference("InteractionResolution")),
+                ],
+            ),
+            event_variant(
+                "retry_start",
+                &["attempt", "delay_ms", "reason"],
+                vec![
+                    ("attempt", non_negative_integer()),
+                    ("delay_ms", non_negative_integer()),
+                    ("reason", reference("LoomError")),
+                    ("status_code", non_negative_integer()),
+                    ("provider_code", string()),
+                ],
+            ),
+            event_variant(
+                "retry_end",
+                &["attempt", "outcome"],
+                vec![
+                    ("attempt", non_negative_integer()),
+                    ("outcome", reference("RetryOutcome")),
+                ],
+            ),
+            event_variant(
+                "compaction_start",
+                &["trigger"],
+                vec![("trigger", reference("CompactionTrigger"))],
+            ),
+            event_variant(
+                "compaction_end",
+                &["trigger", "outcome"],
+                vec![
+                    ("trigger", reference("CompactionTrigger")),
+                    ("outcome", reference("CompactionOutcome")),
+                    ("error", reference("LoomError")),
+                    ("context", reference("ContextUsage")),
+                ],
+            ),
+            event_variant(
+                "error",
+                &["error"],
+                vec![("error", reference("LoomError")), ("turn_id", string())],
+            ),
+            event_variant(
+                "extension_state",
+                &["extension", "key", "revision", "value"],
+                vec![
+                    ("extension", string()),
+                    ("key", string()),
+                    ("revision", non_negative_integer()),
+                    ("value", any()),
+                    ("status", reference("ExtensionStateStatus")),
+                ],
+            ),
+            event_variant(
+                "ui_descriptors",
+                &[],
+                vec![
+                    ("descriptors", array(reference("UiDescriptor"))),
+                    ("render_descriptors", array(reference("UiRenderDescriptor"))),
+                ],
+            ),
+            event_variant(
+                "ui_resources",
+                &[],
+                vec![("ui_resources", array(reference("UiResourceDeclaration")))],
+            ),
+            event_variant("custom", &[], vec![("data", any())]),
+        ]),
+    );
+    add(
+        "CommandOutputAction",
+        enum_strings(&["display", "submit_to_model"]),
+    );
+    add(
+        "CommandInfo",
+        object(
+            &["name"],
+            vec![
+                ("name", string()),
+                ("description", string()),
+                (
+                    "kind",
+                    enum_strings(&["extension", "skill", "template", "builtin"]),
+                ),
+                ("source", string()),
+                ("argument_hint", string()),
+                ("output_action", reference("CommandOutputAction")),
+                ("hidden", boolean()),
+                ("overrides_local", boolean()),
+            ],
+        ),
+    );
+    add(
+        "DiagnosticSeverity",
+        enum_strings(&["error", "warning", "info"]),
+    );
+    add(
+        "ResourceDiagnosticInfo",
+        object(
+            &["code", "severity", "path", "message"],
+            vec![
+                ("code", string()),
+                ("severity", reference("DiagnosticSeverity")),
+                ("kind", string()),
+                ("name", string()),
+                ("path", string()),
+                ("replaced_path", string()),
+                ("message", string()),
+            ],
+        ),
+    );
+    add(
+        "CommandListResult",
+        object(
+            &["commands"],
+            vec![
+                ("commands", array(reference("CommandInfo"))),
+                ("diagnostics", array(reference("ResourceDiagnosticInfo"))),
+            ],
+        ),
+    );
+    add(
+        "ExtensionReloadResult",
+        object(
+            &["reloaded"],
+            vec![
+                ("reloaded", boolean()),
+                ("diagnostics", array(reference("ResourceDiagnosticInfo"))),
+            ],
+        ),
+    );
+}

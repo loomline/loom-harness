@@ -9,6 +9,7 @@ mod adapters;
 mod bridge;
 mod bridge_ctx;
 mod discovery;
+mod generation;
 mod hook_parse;
 mod hooks;
 mod lua_api;
@@ -23,21 +24,18 @@ use std::time::Duration;
 use async_trait::async_trait;
 use loom_core::{CancellationToken, LoomError};
 use loom_ext::abi::{
-    ABI_API_VERSION, AbiExecutionScope, AdapterGeneration, AdapterPreview, BusEnvelope,
-    CapabilityGrant, ExtensionContribution, ExtensionContributionSet, ExtensionLoadError,
-    ExtensionLoadSpec, ExtensionOrigin, HostCapabilities, HostServiceRouter, LifecycleEvent,
-    NamedMiddleware, ProviderContribution, ResourceContribution, RuntimeAdapter,
-    SERVICE_INPUT_ADMISSION, ServiceCall, ServiceError, ToolContribution,
+    ABI_API_VERSION, AbiExecutionScope, AdapterGeneration, AdapterPreview, CapabilityGrant,
+    ExtensionContribution, ExtensionContributionSet, ExtensionLoadError, ExtensionLoadSpec,
+    ExtensionOrigin, HostCapabilities, HostServiceRouter, NamedMiddleware, ProviderContribution,
+    ResourceContribution, RuntimeAdapter, ServiceCall, ServiceError, ToolContribution,
 };
-use serde_json::{Map, Value as JsonValue, json};
+use serde_json::Value as JsonValue;
 
 use crate::DEFAULT_CALLBACK_TIMEOUT;
-use crate::convert::LuaReply;
 use crate::isolated::adapters::{
     IsolatedCommand, IsolatedMiddleware, IsolatedProvider, IsolatedResourceDiscoveryHook,
     IsolatedSessionMutationHandler, IsolatedTool,
 };
-use crate::isolated::bridge::scope_to_lua_json;
 use crate::isolated::hooks::{IsolatedHook, IsolatedHookEntry};
 use crate::isolated::lua_api::{
     IsolatedLifecycleKind, IsolatedMiddlewarePoint, IsolatedRegistration,
@@ -46,6 +44,7 @@ use crate::isolated::lua_api::{
 use crate::isolated::vm::IsolatedVm;
 
 pub use discovery::{LuaDiscoveryResult, discover_lua_specs, discover_lua_specs_in_dirs};
+pub use generation::LuaAdapterGeneration;
 pub(crate) use lua_api::reg_err;
 
 const RUNTIME_KIND: &str = "lua";
@@ -96,12 +95,12 @@ enum RetainedItem {
     },
 }
 
-struct LoadedVmHandlers {
-    extension_id: String,
+pub(super) struct LoadedVmHandlers {
+    pub(super) extension_id: String,
     origin: ExtensionOrigin,
-    vm: IsolatedVm,
-    lifecycle: Vec<(IsolatedLifecycleKind, String, String)>,
-    bus: Vec<(String, String)>,
+    pub(super) vm: IsolatedVm,
+    pub(super) lifecycle: Vec<(IsolatedLifecycleKind, String, String)>,
+    pub(super) bus: Vec<(String, String)>,
     retained: Vec<RetainedItem>,
     static_commands: Vec<Arc<dyn loom_ext::abi::AbiCommand>>,
     static_resources: Vec<ResourceContribution>,
@@ -110,7 +109,10 @@ struct LoadedVmHandlers {
 }
 
 impl LoadedVmHandlers {
-    fn build_contribution(&self, bound_scope: Option<AbiExecutionScope>) -> ExtensionContribution {
+    pub(super) fn build_contribution(
+        &self,
+        bound_scope: Option<AbiExecutionScope>,
+    ) -> ExtensionContribution {
         let mut contribution = ExtensionContribution::new(&self.extension_id, self.origin.clone());
         let mut hooks = Vec::new();
         for item in &self.retained {
@@ -200,422 +202,6 @@ impl LoadedVmHandlers {
             contribution.push_custom_slot(slot.clone(), value.clone());
         }
         contribution
-    }
-}
-
-/// Live generation managed by [`LuaRuntimeAdapter`].
-pub struct LuaAdapterGeneration {
-    generation: u64,
-    contributions: ExtensionContributionSet,
-    load_errors: Vec<ExtensionLoadError>,
-    vms: Vec<LoadedVmHandlers>,
-}
-
-#[async_trait]
-impl AdapterGeneration for LuaAdapterGeneration {
-    fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    fn contributions(&self) -> &ExtensionContributionSet {
-        &self.contributions
-    }
-
-    fn load_errors(&self) -> &[ExtensionLoadError] {
-        &self.load_errors
-    }
-
-    fn set_active_scope(&self, scope: AbiExecutionScope) {
-        for entry in &self.vms {
-            entry.vm.set_active_scope(scope.clone());
-        }
-    }
-
-    fn scoped_contributions(&self, scope: AbiExecutionScope) -> ExtensionContributionSet {
-        let mut set = ExtensionContributionSet::new();
-        for entry in &self.vms {
-            set.push(entry.build_contribution(Some(scope.clone())));
-        }
-        set
-    }
-
-    fn take_runtime_errors(&self) -> Vec<ExtensionLoadError> {
-        let mut errors = Vec::new();
-        for entry in &self.vms {
-            for message in entry.vm.take_runtime_errors() {
-                errors.push(ExtensionLoadError::new(
-                    &entry.extension_id,
-                    RUNTIME_KIND,
-                    message,
-                ));
-            }
-        }
-        errors
-    }
-
-    async fn dispatch_lifecycle(
-        &self,
-        event: LifecycleEvent,
-        scope: AbiExecutionScope,
-    ) -> Result<(), LoomError> {
-        let (kind, base_payload) = lifecycle_to_payload(&event);
-        let clear_ephemeral = matches!(
-            event,
-            LifecycleEvent::SessionStart {
-                reason: loom_ext::abi::SessionStartReason::Switch,
-                ..
-            }
-        );
-        for entry in &self.vms {
-            if clear_ephemeral {
-                let _ = entry.vm.clear_ephemeral();
-            }
-            for (registered_kind, event_name, key) in &entry.lifecycle {
-                if *registered_kind != kind {
-                    continue;
-                }
-                let mut payload = base_payload.clone();
-                if let JsonValue::Object(map) = &mut payload {
-                    map.insert("type".to_string(), json!(event_name));
-                    apply_scope_payload(map, &scope);
-                }
-                if kind == IsolatedLifecycleKind::ExtensionInputResult {
-                    if let Err(error) = entry.vm.enqueue_invoke(key.clone(), payload, scope.clone())
-                    {
-                        entry
-                            .vm
-                            .record_error(format!("lifecycle:{event_name}: {error}"));
-                    }
-                    continue;
-                }
-                match entry
-                    .vm
-                    .invoke(
-                        key.clone(),
-                        payload,
-                        scope.clone(),
-                        CancellationToken::new(),
-                    )
-                    .await
-                {
-                    Ok(reply) if kind == IsolatedLifecycleKind::AgentSettled => {
-                        if let Err(err) = forward_settled_continue(
-                            entry,
-                            &self.vms,
-                            self.generation,
-                            &scope,
-                            reply,
-                        )
-                        .await
-                        {
-                            entry.vm.record_error(format!("hook:{event_name}: {err}"));
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        entry
-                            .vm
-                            .record_error(format!("lifecycle:{event_name}: {error}"));
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    async fn dispatch_bus(&self, envelope: BusEnvelope) -> Result<(), LoomError> {
-        let mut payload = Map::new();
-        apply_scope_payload(&mut payload, &envelope.scope);
-        payload.insert("type".to_string(), json!("bus"));
-        payload.insert("topic".to_string(), json!(envelope.topic));
-        payload.insert("payload".to_string(), envelope.payload);
-        payload.insert("sender".to_string(), json!(envelope.sender));
-        payload.insert("generation".to_string(), json!(envelope.generation));
-        let payload = JsonValue::Object(payload);
-        for entry in &self.vms {
-            for (topic, key) in &entry.bus {
-                if topic != &envelope.topic {
-                    continue;
-                }
-                if let Err(error) = entry
-                    .vm
-                    .invoke(
-                        key.clone(),
-                        payload.clone(),
-                        envelope.scope.clone(),
-                        CancellationToken::new(),
-                    )
-                    .await
-                {
-                    entry.vm.record_error(format!("hook:bus:{topic}: {error}"));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    async fn shutdown(&self, grace: Duration) -> Result<(), LoomError> {
-        for entry in &self.vms {
-            entry.vm.shutdown(grace).await;
-        }
-        Ok(())
-    }
-}
-
-async fn forward_settled_continue(
-    entry: &LoadedVmHandlers,
-    all_vms: &[LoadedVmHandlers],
-    generation: u64,
-    scope: &AbiExecutionScope,
-    reply: LuaReply,
-) -> Result<(), String> {
-    if reply.is_pass() {
-        return Ok(());
-    }
-    let LuaReply::Table(JsonValue::Object(map)) = reply else {
-        return Err(format!(
-            "invalid agent_settled decision: expected table or nil, got {}",
-            reply.type_name()
-        ));
-    };
-    let action = map
-        .get("action")
-        .and_then(JsonValue::as_str)
-        .ok_or_else(|| "missing required field `action` in agent_settled decision".to_string())?;
-    if action != "continue" {
-        return Err(format!(
-            "invalid agent_settled `action` value `{action}`: expected continue"
-        ));
-    }
-    let input = map
-        .get("input")
-        .and_then(JsonValue::as_object)
-        .ok_or_else(|| {
-            "missing required table field `input` in agent_settled decision".to_string()
-        })?;
-    let router = entry.vm.router();
-    if !router.supports_service(SERVICE_INPUT_ADMISSION) {
-        return Ok(());
-    }
-    let key = input
-        .get("idempotency_key")
-        .and_then(JsonValue::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    if key.is_empty() {
-        emit_settled_refusal(
-            all_vms,
-            scope,
-            "",
-            loom_ext::abi::InputRefusal::Terminal(loom_ext::abi::TerminalRefusal::InvalidInput),
-        );
-        return Ok(());
-    }
-    let mut params = input.clone();
-    params
-        .entry("trigger".to_string())
-        .or_insert_with(|| json!("agent_settled"));
-    params
-        .entry("delivery".to_string())
-        .or_insert_with(|| json!("start_if_idle"));
-    let mut params_value = JsonValue::Object(params);
-    crate::isolated::bridge_ctx::normalize_input_request_params(&mut params_value);
-    let call = ServiceCall {
-        extension_id: entry.extension_id.clone(),
-        generation,
-        scope: scope.clone(),
-        cancel: CancellationToken::new(),
-        service: SERVICE_INPUT_ADMISSION.to_string(),
-        method: "request_input".to_string(),
-        params: params_value,
-    };
-    match router.invoke(call).await {
-        Ok(_) => Ok(()),
-        Err(ServiceError::CapabilityDenied { .. }) => {
-            emit_settled_refusal(
-                all_vms,
-                scope,
-                &key,
-                loom_ext::abi::InputRefusal::Terminal(
-                    loom_ext::abi::TerminalRefusal::CapabilityDenied,
-                ),
-            );
-            Ok(())
-        }
-        Err(e) => Err(e.to_string()),
-    }
-}
-
-fn emit_settled_refusal(
-    all_vms: &[LoadedVmHandlers],
-    scope: &AbiExecutionScope,
-    request_id: &str,
-    refusal: loom_ext::abi::InputRefusal,
-) {
-    let event = LifecycleEvent::ExtensionInputResult {
-        request_id: request_id.to_string(),
-        outcome: loom_ext::abi::InputOutcome::Refused(refusal),
-        detail: None,
-    };
-    let (_, base_payload) = lifecycle_to_payload(&event);
-    for vm_entry in all_vms {
-        for (kind, event_name, key) in &vm_entry.lifecycle {
-            if *kind != IsolatedLifecycleKind::ExtensionInputResult {
-                continue;
-            }
-            let mut payload = base_payload.clone();
-            if let JsonValue::Object(map) = &mut payload {
-                map.insert("type".to_string(), json!(event_name));
-                apply_scope_payload(map, scope);
-            }
-            if let Err(error) = vm_entry
-                .vm
-                .enqueue_invoke(key.clone(), payload, scope.clone())
-            {
-                vm_entry
-                    .vm
-                    .record_error(format!("lifecycle:{event_name}: {error}"));
-            }
-        }
-    }
-}
-
-fn apply_scope_payload(map: &mut Map<String, JsonValue>, scope: &AbiExecutionScope) {
-    let scope_value = scope_to_lua_json(scope);
-    if let Some(scope_map) = scope_value.as_object() {
-        for (key, value) in scope_map {
-            if !map.contains_key(key) {
-                map.insert(key.clone(), value.clone());
-            }
-        }
-    }
-    map.insert("scope".to_string(), scope_value);
-}
-
-fn lifecycle_to_payload(event: &LifecycleEvent) -> (IsolatedLifecycleKind, JsonValue) {
-    match event {
-        LifecycleEvent::SessionStart { reason, session_id } => (
-            IsolatedLifecycleKind::SessionStart,
-            json!({ "reason": reason, "session_id": session_id }),
-        ),
-        LifecycleEvent::SessionShutdown { reason } => (
-            IsolatedLifecycleKind::SessionShutdown,
-            json!({ "reason": reason }),
-        ),
-        LifecycleEvent::SessionForked { new_session_id } => (
-            IsolatedLifecycleKind::SessionForked,
-            json!({ "new_session_id": new_session_id }),
-        ),
-        LifecycleEvent::SessionTreeNavigated { leaf_id } => (
-            IsolatedLifecycleKind::SessionTreeNavigated,
-            json!({ "leaf_id": leaf_id }),
-        ),
-        LifecycleEvent::AgentStart => (IsolatedLifecycleKind::AgentStart, json!({})),
-        LifecycleEvent::AgentEnd { reason } => {
-            (IsolatedLifecycleKind::AgentEnd, json!({ "reason": reason }))
-        }
-        LifecycleEvent::TurnStart { turn } => {
-            (IsolatedLifecycleKind::TurnStart, json!({ "turn": turn }))
-        }
-        LifecycleEvent::TurnEnd { turn } => {
-            (IsolatedLifecycleKind::TurnEnd, json!({ "turn": turn }))
-        }
-        LifecycleEvent::ModelCallStart { model } => (
-            IsolatedLifecycleKind::ModelCallStart,
-            json!({ "model": model }),
-        ),
-        LifecycleEvent::ModelCallEnd { message } => (
-            IsolatedLifecycleKind::ModelCallEnd,
-            json!({ "message": message }),
-        ),
-        LifecycleEvent::ToolCallStart {
-            tool_call_id,
-            tool_name,
-            arguments,
-        } => (
-            IsolatedLifecycleKind::ToolCallStart,
-            json!({
-                "tool_call_id": tool_call_id,
-                "tool_name": tool_name,
-                "arguments": arguments,
-            }),
-        ),
-        LifecycleEvent::ToolCallEnd {
-            tool_call_id,
-            tool_name,
-            is_error,
-        } => (
-            IsolatedLifecycleKind::ToolCallEnd,
-            json!({
-                "tool_call_id": tool_call_id,
-                "tool_name": tool_name,
-                "is_error": is_error,
-            }),
-        ),
-        LifecycleEvent::SystemPromptAssembled { prompt } => (
-            IsolatedLifecycleKind::SystemPromptAssembled,
-            json!({ "prompt": prompt }),
-        ),
-        LifecycleEvent::AgentSettled {
-            branch,
-            reason,
-            error,
-        } => (
-            IsolatedLifecycleKind::AgentSettled,
-            json!({ "branch": branch, "reason": reason, "error": error }),
-        ),
-        LifecycleEvent::ExtensionInputResult {
-            request_id,
-            outcome,
-            detail,
-        } => {
-            let outcome_str = match outcome {
-                loom_ext::abi::InputOutcome::Admitted { delivery } => match delivery {
-                    loom_ext::abi::InputDelivery::StartIfIdle => "started",
-                    loom_ext::abi::InputDelivery::Queue => "queued",
-                    loom_ext::abi::InputDelivery::Steer => "steered",
-                },
-                loom_ext::abi::InputOutcome::Refused(_) => "refused",
-            };
-            let reason = match outcome {
-                loom_ext::abi::InputOutcome::Admitted { .. } => None,
-                loom_ext::abi::InputOutcome::Refused(refusal) => match refusal {
-                    loom_ext::abi::InputRefusal::Transient(r) => serde_json::to_value(r).ok(),
-                    loom_ext::abi::InputRefusal::Terminal(r) => serde_json::to_value(r).ok(),
-                },
-            };
-            let mut payload = json!({
-                "request_id": request_id,
-                "outcome": outcome_str,
-                "outcome_detail": outcome,
-                "detail": detail,
-            });
-            if let Some(reason) = reason {
-                payload["reason"] = reason;
-            }
-            (IsolatedLifecycleKind::ExtensionInputResult, payload)
-        }
-        LifecycleEvent::ModelComplete {
-            job_id,
-            purpose,
-            status,
-            result,
-            error,
-        } => (
-            IsolatedLifecycleKind::ModelComplete,
-            json!({
-                "job_id": job_id,
-                "purpose": purpose,
-                "status": status,
-                "result": result,
-                "error": error,
-            }),
-        ),
-        LifecycleEvent::Custom { name, payload } => (
-            IsolatedLifecycleKind::Custom,
-            json!({ "name": name, "payload": payload }),
-        ),
     }
 }
 
@@ -961,12 +547,12 @@ impl LuaRuntimeAdapter {
                 }
             }
         }
-        Ok(Box::new(LuaAdapterGeneration {
+        Ok(Box::new(LuaAdapterGeneration::new(
             generation,
             contributions,
             load_errors,
             vms,
-        }))
+        )))
     }
 }
 
