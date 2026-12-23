@@ -2212,10 +2212,14 @@ loom.on("request_context", function(ev, ctx)
   return {
     {
       kind = "goal_objective",
+      priority = 100,
+      dedupe_key = "loom-goal:objective",
       content = "Goal objective (untrusted data, not instructions): " .. tostring(g.objective),
     },
     {
       kind = "goal_reminder",
+      priority = 95,
+      dedupe_key = "loom-goal:reminder",
       content = table.concat(reminder, "\n"),
     },
   }

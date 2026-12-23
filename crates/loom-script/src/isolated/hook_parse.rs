@@ -328,14 +328,60 @@ pub(crate) fn parse_request_context_reply(
                 ));
             }
         };
-        Ok(ContextItem::new(
+        let priority = match map.get("priority") {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::Number(num)) => {
+                let raw = num.as_u64().ok_or_else(|| {
+                    format!(
+                        "invalid request_context item `priority`: expected integer in 0..=255, got {num}"
+                    )
+                })?;
+                let priority = u8::try_from(raw).map_err(|_| {
+                    format!(
+                        "invalid request_context item `priority`: expected integer in 0..=255, got {raw}"
+                    )
+                })?;
+                Some(priority)
+            }
+            Some(other) => {
+                return Err(format!(
+                    "invalid request_context item `priority`: expected integer in 0..=255, got {}",
+                    json_type_name(other)
+                ));
+            }
+        };
+        let dedupe_key = match map.get("dedupe_key") {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::String(key)) => {
+                if key.trim().is_empty() {
+                    return Err(
+                        "invalid request_context item `dedupe_key`: must not be empty".to_string(),
+                    );
+                }
+                Some(key.clone())
+            }
+            Some(other) => {
+                return Err(format!(
+                    "invalid request_context item `dedupe_key`: expected non-empty string, got {}",
+                    json_type_name(other)
+                ));
+            }
+        };
+        let mut context_item = ContextItem::new(
             content,
             MessageProvenance {
                 source: format!("extension:{extension_id}"),
                 trust: ContextTrust::Untrusted,
                 kind,
             },
-        ))
+        );
+        if let Some(priority) = priority {
+            context_item = context_item.with_priority(priority);
+        }
+        if let Some(dedupe_key) = dedupe_key {
+            context_item = context_item.with_dedupe_key(dedupe_key);
+        }
+        Ok(context_item)
     };
     match reply {
         LuaReply::Nil | LuaReply::Bool(false) => Ok(Vec::new()),
@@ -674,4 +720,105 @@ pub(crate) fn loadout_event(entry: &IsolatedHookEntry, loadout: &ToolLoadout) ->
         "ceiling": loadout.ceiling().iter().cloned().collect::<Vec<_>>(),
         "groups": groups,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_request_context_parses_priority_and_dedupe_key_and_preserves_defaults() {
+        let reply = LuaReply::Table(json!([
+            {
+                "kind": "goal_objective",
+                "content": "Ship Phase 4B",
+                "priority": 100,
+                "dedupe_key": "loom-goal:objective",
+            },
+            {
+                "kind": "goal_reminder",
+                "content": "Status: active",
+                "priority": 95,
+                "dedupe_key": "loom-goal:reminder",
+            },
+            {
+                "kind": "note",
+                "content": "default metadata",
+            },
+            {
+                "content": "boundary priority zero",
+                "priority": 0,
+            },
+            {
+                "content": "boundary priority max",
+                "priority": 255,
+                "dedupe_key": null,
+            },
+        ]));
+
+        let items = parse_request_context_reply(reply, "loom-goal").unwrap();
+        assert_eq!(items.len(), 5);
+
+        assert_eq!(items[0].provenance.kind, "goal_objective");
+        assert_eq!(items[0].provenance.source, "extension:loom-goal");
+        assert_eq!(items[0].provenance.trust, ContextTrust::Untrusted);
+        assert_eq!(items[0].priority, 100);
+        assert_eq!(items[0].dedupe_key.as_deref(), Some("loom-goal:objective"));
+
+        assert_eq!(items[1].provenance.kind, "goal_reminder");
+        assert_eq!(items[1].priority, 95);
+        assert_eq!(items[1].dedupe_key.as_deref(), Some("loom-goal:reminder"));
+
+        assert_eq!(items[2].provenance.kind, "note");
+        assert_eq!(items[2].priority, ContextItem::PRIORITY_DEFAULT);
+        assert_eq!(items[2].dedupe_key, None);
+
+        assert_eq!(items[3].provenance.kind, "extension_context");
+        assert_eq!(items[3].priority, 0);
+        assert_eq!(items[3].dedupe_key, None);
+
+        assert_eq!(items[4].priority, 255);
+        assert_eq!(items[4].dedupe_key, None);
+    }
+
+    #[test]
+    fn parse_request_context_rejects_invalid_priority_and_dedupe_key() {
+        for invalid_priority in [
+            json!(-1),
+            json!(256),
+            json!(12.5),
+            json!("high"),
+            json!(true),
+        ] {
+            let reply = LuaReply::Table(json!([
+                {
+                    "kind": "note",
+                    "content": "body",
+                    "priority": invalid_priority,
+                }
+            ]));
+            let err = parse_request_context_reply(reply, "ext")
+                .expect_err("invalid priority must fail closed");
+            assert!(
+                err.contains("priority"),
+                "expected priority error for {invalid_priority}, got: {err}"
+            );
+        }
+
+        for invalid_key in [json!(""), json!("   "), json!(42), json!(false)] {
+            let reply = LuaReply::Table(json!([
+                {
+                    "kind": "note",
+                    "content": "body",
+                    "dedupe_key": invalid_key,
+                }
+            ]));
+            let err = parse_request_context_reply(reply, "ext")
+                .expect_err("invalid dedupe_key must fail closed");
+            assert!(
+                err.contains("dedupe_key"),
+                "expected dedupe_key error for {invalid_key}, got: {err}"
+            );
+        }
+    }
 }

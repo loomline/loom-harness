@@ -85,6 +85,10 @@ fn skill_tool_exposes_name_description_and_schema() {
             "name": {
                 "type": "string",
                 "description": "Skill name"
+            },
+            "args": {
+                "type": "string",
+                "description": "Optional arguments for the skill"
             }
         },
         "required": ["name"]
@@ -196,4 +200,101 @@ fn execute_rejects_disable_model_invocation_skill() {
     let msg = text(&result);
     assert!(msg.contains("disable-model-invocation"), "{msg}");
     assert!(msg.contains("/skill:manual"), "{msg}");
+}
+
+#[test]
+fn execute_deduplicates_identical_skill_loads_by_content_digest() {
+    let tool = SkillTool::new(sample_set());
+    let first = block_on(tool.execute(json!({"name": "alpha"}), ctx()));
+    assert!(!first.is_error);
+    let first_text = text(&first);
+    assert!(first_text.contains("Alpha body\nline two"), "{first_text}");
+
+    let second = block_on(tool.execute(json!({"name": "alpha"}), ctx()));
+    assert!(!second.is_error);
+    let second_text = text(&second);
+    assert!(
+        second_text.starts_with("[skill `alpha` already loaded in this session (sha256:"),
+        "expected compact digest reference, got: {second_text}"
+    );
+    assert!(
+        second_text
+            .contains("refer to the earlier skill output instead of repeating the full body]"),
+        "unexpected deduplicated output: {second_text}"
+    );
+    assert!(
+        !second_text.contains("Alpha body"),
+        "deduplicated output must not repeat full body: {second_text}"
+    );
+
+    // Unrelated skill still returns its full body on first load.
+    let beta = block_on(tool.execute(json!({"name": "beta"}), ctx()));
+    assert!(!beta.is_error);
+    assert!(text(&beta).contains("Beta body"));
+}
+
+#[test]
+fn execute_returns_full_body_for_different_args_then_deduplicates_repeat() {
+    let tool = SkillTool::new(sample_set());
+
+    let no_args = block_on(tool.execute(json!({"name": "alpha"}), ctx()));
+    assert!(!no_args.is_error);
+    assert!(text(&no_args).contains("Alpha body\nline two"));
+
+    let with_args_first = block_on(tool.execute(
+        json!({"name": "alpha", "args": "src/lib.rs --strict"}),
+        ctx(),
+    ));
+    assert!(!with_args_first.is_error);
+    let first_body = text(&with_args_first);
+    assert!(first_body.contains("Alpha body\nline two"), "{first_body}");
+    assert!(
+        first_body.contains("Arguments:\nsrc/lib.rs --strict"),
+        "{first_body}"
+    );
+
+    let with_args_second = block_on(tool.execute(
+        json!({"name": "alpha", "args": "src/lib.rs --strict"}),
+        ctx(),
+    ));
+    assert!(!with_args_second.is_error);
+    let second_body = text(&with_args_second);
+    assert!(
+        second_body.starts_with("[skill `alpha` already loaded in this session (sha256:"),
+        "expected compact digest reference for repeated args, got: {second_body}"
+    );
+    assert!(!second_body.contains("Alpha body"));
+
+    // A different args string produces a different expanded body and loads in full.
+    let other_args = block_on(tool.execute(json!({"name": "alpha", "args": "src/main.rs"}), ctx()));
+    assert!(!other_args.is_error);
+    assert!(text(&other_args).contains("Arguments:\nsrc/main.rs"));
+}
+
+#[test]
+fn execute_respects_disable_deduplication_and_clear_loaded_cache() {
+    let no_dedupe = SkillTool::new(sample_set()).with_deduplication(false);
+    let first = block_on(no_dedupe.execute(json!({"name": "alpha"}), ctx()));
+    let second = block_on(no_dedupe.execute(json!({"name": "alpha"}), ctx()));
+    assert!(!first.is_error);
+    assert!(!second.is_error);
+    assert_eq!(text(&first), text(&second));
+    assert!(text(&second).contains("Alpha body\nline two"));
+
+    let tool = SkillTool::new(sample_set());
+    let first = block_on(tool.execute(json!({"name": "alpha"}), ctx()));
+    assert!(text(&first).contains("Alpha body\nline two"));
+    let second = block_on(tool.execute(json!({"name": "alpha"}), ctx()));
+    assert!(text(&second).starts_with("[skill `alpha` already loaded in this session (sha256:"));
+
+    tool.clear_loaded_cache();
+    let after_clear = block_on(tool.execute(json!({"name": "alpha"}), ctx()));
+    assert!(!after_clear.is_error);
+    assert_eq!(text(&after_clear), text(&first));
+
+    let after_clear_repeat = block_on(tool.execute(json!({"name": "alpha"}), ctx()));
+    assert!(
+        text(&after_clear_repeat)
+            .starts_with("[skill `alpha` already loaded in this session (sha256:")
+    );
 }

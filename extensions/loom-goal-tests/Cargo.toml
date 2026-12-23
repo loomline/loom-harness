@@ -8,8 +8,10 @@ publish = false
 loom-coding-agent = { path = "../../crates/loom-coding-agent", features = ["scripting"] }
 loom-app-server = { path = "../../crates/loom-app-server" }
 loom-core = { path = "../../crates/loom-core" }
+loom-ext = { path = "../../crates/loom-ext" }
 loom-packages = { path = "../../crates/loom-packages" }
 loom-protocol = { path = "../../crates/loom-protocol", features = ["io"] }
+loom-script = { path = "../../crates/loom-script" }
 loom-session = { path = "../../crates/loom-session" }
 async-trait = "0.1"
 base64 = "0.22"

@@ -440,3 +440,173 @@ async fn cancelled_active_turn_pauses_goal_and_explicit_resume_clears_gate() {
     assert_eq!(session.take_extension_wake_inputs().len(), 1);
     assert!(verification_records(&session).is_empty());
 }
+
+#[tokio::test]
+async fn goal_request_context_emits_s3_priority_and_dedupe_metadata() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::Path;
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use loom_core::{
+        ContextTrust, ModelParams, PromptSection, RequestContext, SystemPrompt, ToolContext,
+    };
+    use loom_ext::abi::{
+        COMMAND_REGISTER, EVENT_SUBSCRIBE, HOOK_REGISTER, HostServiceRouter, MODEL_CALL,
+        RuntimeAdapter, SESSION_READ, SESSION_WRITE, STATE_WRITE, ServiceCall, ServiceError,
+        TOOL_REGISTER, TURN_REQUEST, UI_REQUEST,
+    };
+    use loom_script::{LuaRuntimeAdapter, discover_lua_specs_in_dirs};
+
+    #[derive(Default)]
+    struct GoalStateRouter {
+        entries: Mutex<Vec<Value>>,
+    }
+
+    #[async_trait]
+    impl HostServiceRouter for GoalStateRouter {
+        async fn invoke(&self, call: ServiceCall) -> Result<Value, ServiceError> {
+            match (call.service.as_str(), call.method.as_str()) {
+                ("session_log", "set_state") => {
+                    let key = call.params.get("key").and_then(Value::as_str).unwrap_or("");
+                    let value = call.params.get("value").cloned().unwrap_or(Value::Null);
+                    let mut entries = self.entries.lock().unwrap();
+                    let rev = entries.len() + 1;
+                    let id = format!("state-{rev}");
+                    entries.push(json!({
+                        "id": id,
+                        "type": "state",
+                        "key": key,
+                        "revision": rev,
+                        "value": value,
+                    }));
+                    Ok(json!(id))
+                }
+                ("session_log", "read_entries") => {
+                    let entries = self.entries.lock().unwrap().clone();
+                    Ok(json!({ "entries": entries }))
+                }
+                _ => Ok(json!({})),
+            }
+        }
+
+        fn supports_service(&self, _service: &str) -> bool {
+            true
+        }
+
+        fn service_names(&self) -> Vec<String> {
+            vec![
+                "jobs".into(),
+                "session_log".into(),
+                "session_control".into(),
+                "ui".into(),
+                "input_admission".into(),
+            ]
+        }
+    }
+
+    let extensions_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("extensions parent directory");
+    let discovery = discover_lua_specs_in_dirs(
+        &[],
+        &[extensions_dir.join("loom-goal")],
+        &[],
+        &BTreeMap::new(),
+    );
+    assert!(
+        discovery.load_errors.is_empty(),
+        "discovery errors: {:?}",
+        discovery.load_errors
+    );
+    let goal_spec = discovery
+        .specs
+        .into_iter()
+        .find(|spec| spec.manifest.name == "loom-goal")
+        .expect("bundled loom-goal spec");
+
+    let caps: BTreeSet<String> = [
+        EVENT_SUBSCRIBE,
+        HOOK_REGISTER,
+        TOOL_REGISTER,
+        COMMAND_REGISTER,
+        SESSION_WRITE,
+        SESSION_READ,
+        TURN_REQUEST,
+        MODEL_CALL,
+        STATE_WRITE,
+        UI_REQUEST,
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+
+    let adapter = LuaRuntimeAdapter::new();
+    let router: Arc<dyn HostServiceRouter> = Arc::new(GoalStateRouter::default());
+    let generation = adapter
+        .load_generation(1, &[goal_spec], &caps, router)
+        .await
+        .unwrap();
+    assert!(
+        generation.load_errors().is_empty(),
+        "load errors: {:?}",
+        generation.load_errors()
+    );
+
+    let create_tool = generation
+        .contributions()
+        .tools()
+        .find(|tool| tool.tool.name() == "create_goal")
+        .expect("create_goal tool")
+        .tool
+        .clone();
+    let create_res = create_tool
+        .execute(
+            json!({"objective": "Verify S3 recitation metadata"}),
+            ToolContext {
+                call_id: "call-create-goal".to_string(),
+                tool_name: "create_goal".to_string(),
+                cancel: CancellationToken::new(),
+                updates: None,
+                nested_depth: 0,
+            },
+        )
+        .await;
+    assert!(!create_res.is_error, "{}", result_text(&create_res));
+
+    let hook = generation
+        .contributions()
+        .hooks()
+        .next()
+        .expect("loom-goal hook")
+        .clone();
+    let prompt = SystemPrompt {
+        sections: vec![PromptSection::new("base", "Base", "system")],
+    };
+    let params = ModelParams::default();
+    let req_ctx = RequestContext {
+        messages: &[],
+        system_prompt: &prompt,
+        tools: &[],
+        params: &params,
+    };
+    let items = hook.request_context(&req_ctx).await.unwrap();
+    assert_eq!(items.len(), 2);
+
+    assert_eq!(items[0].provenance.source, "extension:loom-goal");
+    assert_eq!(items[0].provenance.trust, ContextTrust::Untrusted);
+    assert_eq!(items[0].provenance.kind, "goal_objective");
+    assert_eq!(items[0].priority, 100);
+    assert_eq!(items[0].dedupe_key.as_deref(), Some("loom-goal:objective"));
+
+    assert_eq!(items[1].provenance.source, "extension:loom-goal");
+    assert_eq!(items[1].provenance.trust, ContextTrust::Untrusted);
+    assert_eq!(items[1].provenance.kind, "goal_reminder");
+    assert_eq!(items[1].priority, 95);
+    assert_eq!(items[1].dedupe_key.as_deref(), Some("loom-goal:reminder"));
+
+    generation
+        .shutdown(Duration::from_millis(200))
+        .await
+        .unwrap();
+}
