@@ -153,6 +153,7 @@ loom.register_tool{
             open_world_hint: true,
             file_edit_hint: true,
             shell_command_arg: Some("cmd".to_string()),
+            workdir_arg: None,
             path_arg: None,
         }
     );

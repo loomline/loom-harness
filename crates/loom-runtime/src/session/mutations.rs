@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 #[cfg(feature = "mcp")]
 use std::path::PathBuf;
+#[cfg(feature = "mcp")]
 use std::sync::Arc;
 
 #[cfg(feature = "mcp")]

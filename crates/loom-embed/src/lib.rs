@@ -76,3 +76,10 @@ pub use loom_runtime::{McpConfig, McpSettings};
 #[cfg(feature = "app-server")]
 pub use loom_runtime::{RuntimeSessionBackend, app_server_factory, model_list_summaries};
 pub use loom_session::{SessionStore, Summarizer};
+#[cfg(feature = "tools")]
+pub use loom_tools::{
+    BaseToolsConfig, BashTool, EditTool, GlobRequest, GlobTool, GrepRequest, GrepTool,
+    ImageProcessingConfig, LocalShellBackend, LocalWalkSearchBackend, ReadTool, SearchBackend,
+    ShellBackend, ShellExecOutput, ShellExecRequest, ShellOutputSink, ShellStream, WriteTool,
+    base_tool_groups, base_tools,
+};

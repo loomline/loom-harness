@@ -12,7 +12,7 @@ use loom_tui::tool::{
     render_output_text, single_line, string_arg, tool_span, u64_arg,
 };
 use loom_tui::width::sanitize_text;
-use loom_tui::{Theme, render_file_diff};
+use loom_tui::{Theme, render_file_diff, render_unified_diff};
 use loom_tui::{TranscriptItem, TranscriptItemRenderer, TranscriptItemRendererRegistry};
 use serde_json::Value;
 
@@ -24,13 +24,75 @@ const SUBAGENT_SESSION_PREFIX: &str = "subagent session:";
 pub struct CodingToolRenderer;
 
 impl CodingToolRenderer {
+    fn structured_edit_diff(
+        &self,
+        structured: Option<&Value>,
+        theme: &Theme,
+        width: usize,
+    ) -> Option<Vec<Line<'static>>> {
+        let obj = structured?.as_object()?;
+        if obj.get("kind").and_then(Value::as_str) != Some("file_edit") {
+            return None;
+        }
+        let path = obj.get("path").and_then(Value::as_str);
+        let mut lines = Vec::new();
+        if let Some(path) = path {
+            let line = Line::from(vec![dim_span(single_line(path), theme)]).style(theme.dim);
+            lines.extend(loom_tui::width::wrap_line(line, width));
+        }
+        if let Some(unified) = obj.get("unified_diff").and_then(Value::as_str)
+            && !unified.is_empty()
+        {
+            let raw_lines: Vec<&str> = unified.lines().collect();
+            let skip = if raw_lines.len() >= 2
+                && raw_lines[0].starts_with("--- ")
+                && raw_lines[1].starts_with("+++ ")
+            {
+                2
+            } else {
+                0
+            };
+            let body = raw_lines[skip..].join("\n");
+            lines.extend(render_unified_diff(&body, theme, width));
+            return (!lines.is_empty()).then_some(lines);
+        }
+        if let Some(hunks) = obj.get("hunks").and_then(Value::as_array) {
+            let mut body = Vec::new();
+            for hunk in hunks {
+                let old_start = hunk.get("old_start").and_then(Value::as_u64).unwrap_or(0);
+                let old_lines = hunk.get("old_lines").and_then(Value::as_u64).unwrap_or(0);
+                let new_start = hunk.get("new_start").and_then(Value::as_u64).unwrap_or(0);
+                let new_lines = hunk.get("new_lines").and_then(Value::as_u64).unwrap_or(0);
+                body.push(format!(
+                    "@@ -{old_start},{old_lines} +{new_start},{new_lines} @@"
+                ));
+                if let Some(hunk_lines) = hunk.get("lines").and_then(Value::as_array) {
+                    for line in hunk_lines.iter().filter_map(Value::as_str) {
+                        body.push(line.to_string());
+                    }
+                }
+            }
+            if !body.is_empty() {
+                lines.extend(render_unified_diff(&body.join("\n"), theme, width));
+                return (!lines.is_empty()).then_some(lines);
+            }
+        }
+        None
+    }
+
     fn edit_diff(
         &self,
         name: &str,
         arguments: &Value,
+        structured: Option<&Value>,
         theme: &Theme,
         width: usize,
     ) -> Option<Vec<Line<'static>>> {
+        if name == "edit"
+            && let Some(lines) = self.structured_edit_diff(structured, theme, width)
+        {
+            return Some(lines);
+        }
         let path = string_arg(arguments, &["path"]);
         let lines = if name == "write" {
             let content = string_arg(arguments, &["content"])?;
@@ -57,10 +119,15 @@ impl ToolRenderer for CodingToolRenderer {
         let spans = match name {
             "bash" => {
                 let command = string_arg(arguments, &["command"]).unwrap_or("");
-                vec![
-                    Span::styled("$ ", theme.tool),
-                    base_span(single_line(command), theme),
-                ]
+                let mut spans = Vec::new();
+                if let Some(workdir) =
+                    string_arg(arguments, &["workdir"]).filter(|w| !w.trim().is_empty())
+                {
+                    spans.push(dim_span(format!("(in {}) ", single_line(workdir)), theme));
+                }
+                spans.push(Span::styled("$ ", theme.tool));
+                spans.push(base_span(single_line(command), theme));
+                spans
             }
             "read" => {
                 let path = string_arg(arguments, &["path"]).unwrap_or("");
@@ -154,7 +221,13 @@ impl ToolRenderer for CodingToolRenderer {
     ) -> Vec<Line<'static>> {
         if !view.is_error
             && matches!(view.name, "write" | "edit")
-            && let Some(mut diff) = self.edit_diff(view.name, view.arguments, theme, width)
+            && let Some(mut diff) = self.edit_diff(
+                view.name,
+                view.arguments,
+                view.structured_output,
+                theme,
+                width,
+            )
         {
             if let Some(meta) = metadata_lines(false, view.duration_ms, theme, width) {
                 diff.extend(meta);

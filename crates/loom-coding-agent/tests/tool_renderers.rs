@@ -38,6 +38,7 @@ fn done_view<'a>(name: &'a str, arguments: &'a serde_json::Value, output: &'a st
         is_error: false,
         duration_ms: None,
         truncated: false,
+        structured_output: None,
     }
 }
 
@@ -312,4 +313,88 @@ fn transcript_item_renderer_classifies_and_renders_subagent_notifications() {
 
     let plain = loom_core::Message::user("ordinary prompt");
     assert!(renderers.classify(&plain).is_none());
+}
+
+#[test]
+fn coding_renderer_prefers_structured_edit_diff_and_shows_bash_workdir() {
+    let registry = coding_tool_renderers();
+    let theme = Theme::dark();
+
+    assert_eq!(
+        header(
+            &registry,
+            "bash",
+            json!({"command": "cargo test", "workdir": "crates/core"})
+        ),
+        "(in crates/core) $ cargo test"
+    );
+
+    let edit_args = json!({
+        "path": "src/lib.rs",
+        "edits": [
+            {"old_string": "a", "new_string": "A"},
+            {"old_string": "b", "new_string": "B"}
+        ]
+    });
+    let structured = json!({
+        "kind": "file_edit",
+        "path": "src/lib.rs",
+        "replacements": 2,
+        "match_modes": ["exact", "exact"],
+        "hunks": [
+            {
+                "old_start": 1,
+                "old_lines": 1,
+                "new_start": 1,
+                "new_lines": 1,
+                "lines": ["-a", "+A"]
+            }
+        ],
+        "unified_diff": "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,1 @@\n-a\n+A\n@@ -10,1 +10,1 @@\n-b\n+B\n"
+    });
+    let view = ToolView {
+        name: "edit",
+        arguments: &edit_args,
+        status: ToolStatus::Done,
+        output: Some("edited src/lib.rs (2 replacement(s))"),
+        is_error: false,
+        duration_ms: None,
+        truncated: false,
+        structured_output: Some(&structured),
+    };
+    let lines = render_tool_with(registry.resolve("edit"), &view, false, &theme, 80);
+    let text = lines_to_text(&lines);
+    assert!(text.contains("-a"), "{text}");
+    assert!(text.contains("+A"), "{text}");
+    assert!(text.contains("-b"), "{text}");
+    assert!(text.contains("+B"), "{text}");
+    assert!(!text.contains("edited src/lib.rs"), "{text}");
+
+    // Also verify hunks fallback when unified_diff is absent.
+    let hunks_only = json!({
+        "kind": "file_edit",
+        "path": "src/lib.rs",
+        "hunks": [
+            {
+                "old_start": 5,
+                "old_lines": 1,
+                "new_start": 5,
+                "new_lines": 1,
+                "lines": ["-old_val", "+new_val"]
+            }
+        ]
+    });
+    let fallback_view = ToolView {
+        structured_output: Some(&hunks_only),
+        ..view
+    };
+    let fallback_text = lines_to_text(&render_tool_with(
+        registry.resolve("edit"),
+        &fallback_view,
+        false,
+        &theme,
+        80,
+    ));
+    assert!(fallback_text.contains("-old_val"), "{fallback_text}");
+    assert!(fallback_text.contains("+new_val"), "{fallback_text}");
 }

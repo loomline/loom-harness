@@ -7,8 +7,8 @@ use loom_core::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use super::file_lock::with_file_mutation_lock;
-use super::resolve_path;
+use crate::file_lock::with_file_mutation_lock;
+use crate::path::{atomic_write_file, resolve_path};
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct WriteArgs {
@@ -65,11 +65,12 @@ impl Tool for WriteTool {
         with_file_mutation_lock(&full_path, async {
             let path = &args.path;
             if let Some(parent) = full_path.parent()
+                && !parent.as_os_str().is_empty()
                 && let Err(err) = std::fs::create_dir_all(parent)
             {
                 return ToolResult::error(format!("failed to write {path}: {err}"));
             }
-            if let Err(err) = std::fs::write(&full_path, args.content.as_bytes()) {
+            if let Err(err) = atomic_write_file(&full_path, args.content.as_bytes()) {
                 return ToolResult::error(format!("failed to write {path}: {err}"));
             }
             let bytes = args.content.len();

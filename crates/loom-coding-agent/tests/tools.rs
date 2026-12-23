@@ -666,7 +666,7 @@ fn builtin_tools_have_expected_names_modes_and_specs() {
     let expected_required = [
         json!(["path"]),
         json!(["path", "content"]),
-        json!(["path", "old_string", "new_string"]),
+        json!(["path"]),
         json!(["command"]),
         json!(["pattern"]),
         json!(["pattern"]),

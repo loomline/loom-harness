@@ -67,6 +67,8 @@ pub enum CellKind {
         duration_ms: Option<u64>,
         /// Whether upstream output was truncated.
         truncated: bool,
+        /// Optional machine-readable output payload attached by the tool.
+        structured_output: Option<Value>,
         /// Plain-text fallback supplied by a matching tool render descriptor.
         render_text: Option<String>,
     },

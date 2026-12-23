@@ -15,8 +15,26 @@ pub(crate) fn dangerous_command_reason_for(
     arguments: &Value,
     shell_command_arg: Option<&str>,
 ) -> Option<String> {
+    dangerous_command_reason_for_with_workdir(arguments, shell_command_arg, None, None)
+}
+
+/// Same heuristic as [`dangerous_command_reason_for`], additionally inspecting
+/// `workdir_arg` when declared so destructive relative operations inside root,
+/// home, or system directories escalate to `Ask`.
+pub(crate) fn dangerous_command_reason_for_with_workdir(
+    arguments: &Value,
+    shell_command_arg: Option<&str>,
+    workdir_arg: Option<&str>,
+    workspace_root: Option<&std::path::Path>,
+) -> Option<String> {
     let command = extract_command(arguments, shell_command_arg)?;
-    analyze_command(command, 4)
+    if let Some(reason) = analyze_command(command, 4) {
+        return Some(reason);
+    }
+    if let Some(workdir) = annotated_workdir(arguments, workdir_arg) {
+        return crate::danger_workdir::dangerous_workdir_reason(command, workdir, workspace_root);
+    }
+    None
 }
 
 /// String command argument for rule matching: annotated key when present,
@@ -28,6 +46,19 @@ pub(crate) fn annotated_command<'a>(
     arguments
         .get(shell_command_arg.unwrap_or("command"))
         .and_then(Value::as_str)
+}
+
+/// String working-directory argument for rule matching and danger analysis.
+/// Only read when the tool explicitly declares `workdir_arg`.
+pub(crate) fn annotated_workdir<'a>(
+    arguments: &'a Value,
+    workdir_arg: Option<&str>,
+) -> Option<&'a str> {
+    let key = workdir_arg?;
+    arguments
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
 }
 
 fn analyze_command(command: &str, depth: usize) -> Option<String> {
@@ -107,7 +138,7 @@ fn extract_command<'a>(arguments: &'a Value, shell_command_arg: Option<&str>) ->
 /// match. Quotes are removed before tokenization so partially quoted words such
 /// as `"$HOME"/` or `"$HOME"/*` collapse to the same token as their unquoted
 /// form.
-fn strip_quotes(lower: &str) -> String {
+pub(crate) fn strip_quotes(lower: &str) -> String {
     lower
         .chars()
         .filter(|ch| !matches!(ch, '"' | '\'' | '`'))
@@ -134,7 +165,7 @@ fn shell_tokens(lower: &str) -> Vec<&str> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum ShellItem {
+pub(crate) enum ShellItem {
     Word(String),
     Pipe,
     Sep,
@@ -144,7 +175,7 @@ enum ShellItem {
 /// separators (`|`) and command separators (`;`, `&&`, `||`, newlines). Quote
 /// characters are removed from words but shell operators inside quotes stay
 /// literal text.
-fn shell_items(text: &str) -> Vec<ShellItem> {
+pub(crate) fn shell_items(text: &str) -> Vec<ShellItem> {
     let mut items = Vec::new();
     let mut word = String::new();
     let mut quote: Option<char> = None;
@@ -192,7 +223,7 @@ fn shell_items(text: &str) -> Vec<ShellItem> {
     items
 }
 
-fn command_segments<'a>(items: &'a [ShellItem]) -> Vec<Vec<&'a str>> {
+pub(crate) fn command_segments<'a>(items: &'a [ShellItem]) -> Vec<Vec<&'a str>> {
     let mut segments = Vec::new();
     let mut current: Vec<&'a str> = Vec::new();
     for item in items {
@@ -234,7 +265,7 @@ fn normalize_shell(lower: &str) -> String {
         .join(" ")
 }
 
-fn basename(token: &str) -> &str {
+pub(crate) fn basename(token: &str) -> &str {
     token.rsplit('/').next().unwrap_or(token)
 }
 
@@ -242,7 +273,7 @@ fn basename(token: &str) -> &str {
 /// `/tmp/..` or `/etc/../usr` are compared by their resolved path. Home
 /// anchors (`~`, `~root`, `$HOME`, `${HOME}`) that are popped by `..` resolve
 /// to the filesystem root conservatively.
-fn normalize_target(token: &str) -> String {
+pub(crate) fn normalize_target(token: &str) -> String {
     let mut absolute = token.starts_with('/');
     let mut anchored = false;
     let mut stack: Vec<&str> = Vec::new();
@@ -287,7 +318,7 @@ fn normalize_target(token: &str) -> String {
     normalized
 }
 
-fn is_root_or_home_target(token: &str) -> bool {
+pub(crate) fn is_root_or_home_target(token: &str) -> bool {
     let normalized = normalize_target(token);
     matches!(
         normalized.as_str(),
@@ -308,7 +339,7 @@ const SYSTEM_DIR_PREFIXES: [&str; 13] = [
     "/opt", "/root",
 ];
 
-fn is_system_dir_target(token: &str) -> bool {
+pub(crate) fn is_system_dir_target(token: &str) -> bool {
     let normalized = normalize_target(token);
     SYSTEM_DIR_PREFIXES.iter().any(|root| {
         normalized == *root
@@ -326,7 +357,7 @@ fn command_name<'a>(segment: &'a [&'a str]) -> Option<&'a str> {
 
 /// Arguments after a shell's `-c` flag when the segment invokes a shell with
 /// an inline command string (quotes are already stripped by the caller).
-fn shell_c_payload<'a>(rest: &'a [&'a str]) -> Option<&'a [&'a str]> {
+pub(crate) fn shell_c_payload<'a>(rest: &'a [&'a str]) -> Option<&'a [&'a str]> {
     const VALUE_OPTIONS: [&str; 6] = ["-o", "+o", "-O", "+O", "--rcfile", "--init-file"];
     let mut index = 0;
     while index < rest.len() {
@@ -354,7 +385,7 @@ fn shell_c_payload<'a>(rest: &'a [&'a str]) -> Option<&'a [&'a str]> {
     None
 }
 
-fn rm_arguments<'a>(segment: &'a [&'a str], depth: usize) -> Option<&'a [&'a str]> {
+pub(crate) fn rm_arguments<'a>(segment: &'a [&'a str], depth: usize) -> Option<&'a [&'a str]> {
     if depth == 0 {
         return None;
     }
@@ -388,7 +419,7 @@ fn is_recursive_rm_matching(segments: &[Vec<&str>], target_matches: impl Fn(&str
 /// Short-option clusters are recursive when any flag is `r`/`R`; long options
 /// only count when they are exactly `--recursive`, so `--force` is not treated
 /// as recursive.
-fn is_recursive_flag(token: &str) -> bool {
+pub(crate) fn is_recursive_flag(token: &str) -> bool {
     if token == "--recursive" {
         return true;
     }
@@ -563,7 +594,7 @@ fn is_shell_invocation(command: &[&str]) -> bool {
     is_shell_name(name)
 }
 
-fn is_shell_name(name: &str) -> bool {
+pub(crate) fn is_shell_name(name: &str) -> bool {
     SHELL_NAMES.contains(&name)
 }
 
@@ -582,7 +613,7 @@ fn is_env_assignment(token: &str) -> bool {
 /// Skips wrappers (`env`, `sudo`, `nice`, `xargs`, `nohup`, `exec`, `setsid`,
 /// `time`, `timeout`, `eval`) and their options so the real command name is
 /// inspected for download and shell detection.
-fn skip_command_prefix<'s, 'a>(command: &'s [&'a str]) -> &'s [&'a str] {
+pub(crate) fn skip_command_prefix<'s, 'a>(command: &'s [&'a str]) -> &'s [&'a str] {
     skip_prefix(command, true)
 }
 
@@ -716,7 +747,7 @@ fn skip_wrapper_options(command: &[&str], mut index: usize, with_value: &[&str])
     index
 }
 
-fn chmod_arguments<'a>(segment: &'a [&'a str], depth: usize) -> Option<&'a [&'a str]> {
+pub(crate) fn chmod_arguments<'a>(segment: &'a [&'a str], depth: usize) -> Option<&'a [&'a str]> {
     if depth == 0 {
         return None;
     }

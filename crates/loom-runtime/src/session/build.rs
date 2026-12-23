@@ -503,7 +503,8 @@ impl RuntimeSession {
 
         let middlewares = self.build_middlewares(&extension_middlewares);
         let policy = RuntimePermissionPolicy::new(
-            PolicyEngine::with_rules(self.permission_mode.clone(), self.permission_rules.clone()),
+            PolicyEngine::with_rules(self.permission_mode.clone(), self.permission_rules.clone())
+                .with_workspace_root(self.workspace.clone()),
             self.hook_config.permission_overlay.clone(),
             self.plan_state.clone(),
         );

@@ -204,9 +204,9 @@ pub(crate) fn assemble_tools(
     config: &Config,
 ) -> AssembledTools {
     let disabled = config.disabled_builtins();
-    let base = crate::tools::base_builtin_tools_with_image_limit(
+    let base = crate::tools::base_builtin_tools_with_image_config(
         workspace.to_path_buf(),
-        config.media.resolved_read_max_image_bytes(),
+        crate::tools::image_config_from_media(&config.media),
     );
     let crate::extensions::ExtensionToolSet {
         tools: extension_tools,

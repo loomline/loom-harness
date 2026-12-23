@@ -228,9 +228,9 @@ fn base_tools(
 ) -> Vec<Arc<dyn Tool>> {
     let disabled = config.disabled_builtins();
     let plan: PlanModeState = state.plan();
-    let mut tools = crate::tools::base_builtin_tools_with_image_limit(
+    let mut tools = crate::tools::base_builtin_tools_with_image_config(
         state.workspace().to_path_buf(),
-        config.media.resolved_read_max_image_bytes(),
+        crate::tools::image_config_from_media(&config.media),
     );
     if !disabled.is_tool("enter_plan_mode") {
         tools.push(Arc::new(EnterPlanModeTool::new(plan.clone())));

@@ -12,8 +12,11 @@ use loom_core::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use super::resolve_path;
-use crate::config::DEFAULT_READ_MAX_IMAGE_BYTES;
+use crate::image::{
+    DEFAULT_READ_MAX_IMAGE_BASE64_BYTES, ImageProcessingConfig, detect_image_media_type,
+    process_image_bytes,
+};
+use crate::path::{resolve_path, truncate_to_bytes};
 
 const DEFAULT_LIMIT: u64 = 2000;
 pub const DEFAULT_MAX_BYTES: usize = 50 * 1024;
@@ -34,51 +37,52 @@ struct ReadArgs {
 
 pub struct ReadTool {
     root: PathBuf,
-    max_image_bytes: usize,
+    image_config: ImageProcessingConfig,
 }
 
 impl ReadTool {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self::with_max_image_bytes(root, DEFAULT_READ_MAX_IMAGE_BYTES)
+        Self::with_image_config(root, ImageProcessingConfig::default())
     }
 
     pub fn with_max_image_bytes(root: impl Into<PathBuf>, max_image_bytes: usize) -> Self {
+        let default = ImageProcessingConfig::default();
+        let config = ImageProcessingConfig {
+            max_file_bytes: default.max_file_bytes.min(max_image_bytes),
+            max_base64_bytes: max_image_bytes,
+            ..default
+        };
+        Self::with_image_config(root, config)
+    }
+
+    pub fn with_image_config(
+        root: impl Into<PathBuf>,
+        image_config: ImageProcessingConfig,
+    ) -> Self {
         Self {
             root: root.into(),
-            max_image_bytes,
+            image_config,
         }
+    }
+
+    pub fn default_max_image_base64_bytes() -> usize {
+        DEFAULT_READ_MAX_IMAGE_BASE64_BYTES
     }
 }
 
-fn magic_media_type(path: &Path) -> Option<&'static str> {
+fn sniff_image_header(path: &Path) -> Option<&'static str> {
     let mut file = File::open(path).ok()?;
     let mut header = [0u8; 12];
     let read = file.read(&mut header).ok()?;
-    let header = &header[..read];
-    if header.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
-        return Some("image/png");
-    }
-    if header.starts_with(&[0xff, 0xd8, 0xff]) {
-        return Some("image/jpeg");
-    }
-    if header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a") {
-        return Some("image/gif");
-    }
-    if header.len() >= 12 && &header[0..4] == b"RIFF" && &header[8..12] == b"WEBP" {
-        return Some("image/webp");
-    }
-    None
+    detect_image_media_type(&header[..read])
 }
 
-/// Image media type for a path: only a recognised content signature counts as
-/// an image, so empty or bogus files with an image extension are read as text
-/// instead of being sent to the provider as invalid media.
-fn detect_image_media_type(path: &Path) -> Option<&'static str> {
-    magic_media_type(path)
-}
-
-fn read_image(full_path: &Path, args_path: &str, max_image_bytes: usize) -> Option<ToolResult> {
-    let media_type = detect_image_media_type(full_path)?;
+fn read_image(
+    full_path: &Path,
+    args_path: &str,
+    image_config: &ImageProcessingConfig,
+) -> Option<ToolResult> {
+    let sniffed = sniff_image_header(full_path)?;
     let metadata = match std::fs::metadata(full_path) {
         Ok(metadata) => metadata,
         Err(err) => {
@@ -87,11 +91,12 @@ fn read_image(full_path: &Path, args_path: &str, max_image_bytes: usize) -> Opti
             )));
         }
     };
-    if metadata.len() > max_image_bytes as u64 {
+    if metadata.len() > image_config.max_file_bytes as u64 {
         return Some(ToolResult::error_kind(
             ErrorKind::ToolError,
             format!(
-                "image {args_path} exceeds maximum size of {max_image_bytes} bytes ({} bytes)",
+                "image {args_path} exceeds maximum size of {} bytes ({} bytes)",
+                image_config.max_file_bytes,
                 metadata.len()
             ),
         ));
@@ -104,15 +109,24 @@ fn read_image(full_path: &Path, args_path: &str, max_image_bytes: usize) -> Opti
             )));
         }
     };
+    let processed = match process_image_bytes(&bytes, Some(sniffed), image_config) {
+        Ok(processed) => processed,
+        Err(err) => {
+            return Some(ToolResult::error_kind(
+                ErrorKind::ToolError,
+                format!("image {args_path}: {err}"),
+            ));
+        }
+    };
     let name = full_path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned());
     Some(ToolResult {
         content: vec![ContentBlock::Media {
             kind: MediaKind::Image,
-            media_type: media_type.to_string(),
+            media_type: processed.media_type,
             source: MediaSource::Base64 {
-                data: STANDARD.encode(&bytes),
+                data: STANDARD.encode(&processed.bytes),
             },
             name,
         }],
@@ -423,7 +437,7 @@ impl Tool for ReadTool {
         }
         let full_path = resolve_path(&self.root, &args.path);
         let args_path = args.path;
-        let max_image_bytes = self.max_image_bytes;
+        let image_config = self.image_config;
         let offset = args.offset.unwrap_or(1).max(1) as usize;
         let limit = args.limit.unwrap_or(DEFAULT_LIMIT).min(DEFAULT_LIMIT) as usize;
         let cancel = ctx.cancel;
@@ -431,7 +445,7 @@ impl Tool for ReadTool {
             if cancel.is_cancelled() {
                 return ToolResult::error_kind(ErrorKind::Cancelled, "read cancelled");
             }
-            if let Some(result) = read_image(&full_path, &args_path, max_image_bytes) {
+            if let Some(result) = read_image(&full_path, &args_path, &image_config) {
                 return result;
             }
             read_text_streaming(&full_path, &args_path, offset, limit, &cancel)
@@ -442,19 +456,4 @@ impl Tool for ReadTool {
             Err(err) => ToolResult::error(format!("read task failed: {err}")),
         }
     }
-}
-
-fn truncate_to_bytes(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_string();
-    }
-    let mut end = 0;
-    for (index, ch) in text.char_indices() {
-        let next = index + ch.len_utf8();
-        if next > max_bytes {
-            break;
-        }
-        end = next;
-    }
-    text[..end].to_string()
 }

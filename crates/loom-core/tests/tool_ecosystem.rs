@@ -216,12 +216,14 @@ fn tool_annotations_default_false_and_serde_tolerates_partial_fields() {
         open_world_hint: true,
         file_edit_hint: true,
         shell_command_arg: Some("cmd".to_string()),
+        workdir_arg: Some("dir".to_string()),
         path_arg: Some("file".to_string()),
     };
     let value = serde_json::to_value(&full).unwrap();
     assert_eq!(value["destructive_hint"], json!(true));
     assert_eq!(value["file_edit_hint"], json!(true));
     assert_eq!(value["shell_command_arg"], json!("cmd"));
+    assert_eq!(value["workdir_arg"], json!("dir"));
     assert_eq!(value["path_arg"], json!("file"));
     assert_eq!(
         serde_json::from_value::<ToolAnnotations>(value).unwrap(),

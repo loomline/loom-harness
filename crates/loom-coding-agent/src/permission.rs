@@ -182,9 +182,10 @@ impl PlanModeState {
             return PermissionDecision::allow();
         }
         if request.annotations.file_edit_hint {
+            let path_key = request.annotations.path_arg.as_deref().unwrap_or("path");
             let Some(raw_path) = request
                 .arguments
-                .get("path")
+                .get(path_key)
                 .and_then(|value| value.as_str())
             else {
                 return PermissionDecision::deny(PLAN_WRITE_DENIED);

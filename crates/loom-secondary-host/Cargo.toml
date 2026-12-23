@@ -20,10 +20,12 @@ futures = "0.3"
 loom-app-server = { path = "../loom-app-server" }
 loom-compaction = { path = "../loom-compaction" }
 loom-ext-rpc = { path = "../loom-ext-rpc" }
+loom-policy = { path = "../loom-policy" }
 loom-protocol = { path = "../loom-protocol" }
 loom-providers = { path = "../loom-providers" }
 loom-resources = { path = "../loom-resources" }
 loom-session = { path = "../loom-session" }
 loom-subagent = { path = "../loom-subagent" }
+loom-tools = { path = "../loom-tools" }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }

@@ -110,6 +110,8 @@ read_max_image_bytes = 1024
         MediaSettings {
             max_context_images: Some(2),
             read_max_image_bytes: Some(1024),
+            read_max_image_dimension: None,
+            read_max_image_base64_bytes: None,
         }
     );
     assert_eq!(parsed.media.resolved_max_context_images(), 2);
@@ -227,6 +229,7 @@ reason = "blocked"
                     tool: "bash".to_string(),
                     command: Some("git *".to_string()),
                     path: None,
+                    workdir: None,
                     argument_contains: None,
                     reason: None,
                 },
@@ -235,6 +238,7 @@ reason = "blocked"
                     tool: "write".to_string(),
                     command: None,
                     path: Some("src/**".to_string()),
+                    workdir: None,
                     argument_contains: None,
                     reason: None,
                 },
@@ -243,6 +247,7 @@ reason = "blocked"
                     tool: "bash".to_string(),
                     command: None,
                     path: None,
+                    workdir: None,
                     argument_contains: Some("rm -rf".to_string()),
                     reason: Some("blocked".to_string()),
                 },

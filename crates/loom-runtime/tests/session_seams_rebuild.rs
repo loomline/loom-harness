@@ -299,6 +299,7 @@ fn permission_rules_from_config_start_the_session_and_new_rules_add_on_top() -> 
             tool: "configured".to_string(),
             command: None,
             path: None,
+            workdir: None,
             argument_contains: None,
             reason: None,
         }],

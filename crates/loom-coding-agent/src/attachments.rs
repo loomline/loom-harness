@@ -116,6 +116,17 @@ pub async fn try_build_input(
             }
             Err(_) => continue,
         };
+        let (bytes, media_type) = if kind == MediaKind::Image {
+            let processed = loom_tools::image::process_image_bytes(
+                &bytes,
+                None,
+                &loom_tools::image::ImageProcessingConfig::default(),
+            )
+            .map_err(|err| format!("attachment `{raw_path}`: {err}"))?;
+            (processed.bytes, processed.media_type)
+        } else {
+            (bytes, media_type.to_string())
+        };
         let artifact = match store.put(bytes).await {
             Ok(artifact) => artifact,
             Err(_) => continue,
@@ -125,7 +136,7 @@ pub async fn try_build_input(
             .map(|name| name.to_string_lossy().into_owned());
         media_blocks.push(ContentBlock::Media {
             kind,
-            media_type: media_type.to_string(),
+            media_type,
             source: MediaSource::Artifact(artifact),
             name,
         });

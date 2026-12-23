@@ -29,10 +29,10 @@ pub use extensions::{
 };
 pub use keymap::{UiKeymapSettings, resolved_ui_keymap};
 pub use loom_runtime::{
-    CompactionSettings, DEFAULT_MAX_CONTEXT_IMAGES, DEFAULT_READ_MAX_IMAGE_BYTES,
-    FALLBACK_CONTEXT_WINDOW, FALLBACK_MAX_OUTPUT_TOKENS, MediaSettings, ModelOverride,
-    PermissionRuleConfig, PermissionsSettings, ProviderModelConfig, ProviderSettings,
-    RetrySettings, ToolsSettings,
+    CompactionSettings, DEFAULT_MAX_CONTEXT_IMAGES, DEFAULT_READ_MAX_IMAGE_BASE64_BYTES,
+    DEFAULT_READ_MAX_IMAGE_BYTES, DEFAULT_READ_MAX_IMAGE_DIMENSION, FALLBACK_CONTEXT_WINDOW,
+    FALLBACK_MAX_OUTPUT_TOKENS, MediaSettings, ModelOverride, PermissionRuleConfig,
+    PermissionsSettings, ProviderModelConfig, ProviderSettings, RetrySettings, ToolsSettings,
 };
 pub use loom_subagent::{
     ChildSessionCleanup, SubagentBudgetSettings, SubagentDefinitionConfig, SubagentSettings,

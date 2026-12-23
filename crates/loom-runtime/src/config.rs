@@ -26,6 +26,10 @@ pub const FALLBACK_MAX_OUTPUT_TOKENS: usize = 8_192;
 pub const DEFAULT_MAX_CONTEXT_IMAGES: usize = 5;
 /// Default image byte limit accepted by tools.
 pub const DEFAULT_READ_MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+/// Default maximum image width/height before proportional resizing.
+pub const DEFAULT_READ_MAX_IMAGE_DIMENSION: u32 = 2048;
+/// Default maximum base64-encoded image payload size accepted by tools.
+pub const DEFAULT_READ_MAX_IMAGE_BASE64_BYTES: usize = 5 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct RuntimeConfig {
@@ -103,6 +107,8 @@ pub struct PermissionRuleConfig {
     pub command: Option<String>,
     #[serde(default)]
     pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<String>,
     #[serde(default)]
     pub argument_contains: Option<String>,
     #[serde(default)]
@@ -189,6 +195,10 @@ impl ToolsSettings {
 pub struct MediaSettings {
     pub max_context_images: Option<usize>,
     pub read_max_image_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_max_image_dimension: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_max_image_base64_bytes: Option<usize>,
 }
 
 impl MediaSettings {
@@ -202,10 +212,27 @@ impl MediaSettings {
             .unwrap_or(DEFAULT_READ_MAX_IMAGE_BYTES)
     }
 
+    pub fn resolved_read_max_image_dimension(&self) -> u32 {
+        self.read_max_image_dimension
+            .unwrap_or(DEFAULT_READ_MAX_IMAGE_DIMENSION)
+    }
+
+    pub fn resolved_read_max_image_base64_bytes(&self) -> usize {
+        self.read_max_image_base64_bytes
+            .or(self.read_max_image_bytes)
+            .unwrap_or(DEFAULT_READ_MAX_IMAGE_BASE64_BYTES)
+    }
+
     fn merged_with(&self, overlay: &MediaSettings) -> MediaSettings {
         MediaSettings {
             max_context_images: overlay.max_context_images.or(self.max_context_images),
             read_max_image_bytes: overlay.read_max_image_bytes.or(self.read_max_image_bytes),
+            read_max_image_dimension: overlay
+                .read_max_image_dimension
+                .or(self.read_max_image_dimension),
+            read_max_image_base64_bytes: overlay
+                .read_max_image_base64_bytes
+                .or(self.read_max_image_base64_bytes),
         }
     }
 }
@@ -536,6 +563,9 @@ impl RuntimeConfig {
             }
             if let Some(path) = &entry.path {
                 rule = rule.with_path(path.clone());
+            }
+            if let Some(workdir) = &entry.workdir {
+                rule = rule.with_workdir(workdir.clone());
             }
             if let Some(argument_contains) = &entry.argument_contains {
                 rule = rule.with_argument_contains(argument_contains.clone());

@@ -13,23 +13,30 @@ use loom_policy::{
 
 /// Builds the allow rule recorded when a user chooses "always allow" for a
 /// tool approval: tools annotated with a shell command argument are scoped by
-/// that command glob, tools annotated as file edits by the path glob, and
-/// other tools by tool name only.
+/// that command glob, tools annotated as file edits by the annotated path arg
+/// (falling back to `path`), and tools declaring `workdir_arg` additionally
+/// bind the working directory glob when present.
 pub fn always_allow_rule(
     tool_name: &str,
     arguments: &serde_json::Value,
     annotations: &ToolAnnotations,
 ) -> PermissionRule {
-    let rule = PermissionRule::new(tool_name.to_string(), PermissionDecision::allow());
+    let mut rule = PermissionRule::new(tool_name.to_string(), PermissionDecision::allow());
     if let Some(command_key) = annotations.shell_command_arg.as_deref()
         && let Some(command) = arguments.get(command_key).and_then(|value| value.as_str())
     {
-        return rule.with_command(escape_glob(command));
+        rule = rule.with_command(escape_glob(command));
+    } else if annotations.file_edit_hint {
+        let path_key = annotations.path_arg.as_deref().unwrap_or("path");
+        if let Some(path) = arguments.get(path_key).and_then(|value| value.as_str()) {
+            rule = rule.with_path(escape_glob(path));
+        }
     }
-    if annotations.file_edit_hint
-        && let Some(path) = arguments.get("path").and_then(|value| value.as_str())
+    if let Some(workdir_key) = annotations.workdir_arg.as_deref()
+        && let Some(workdir) = arguments.get(workdir_key).and_then(|value| value.as_str())
+        && !workdir.trim().is_empty()
     {
-        return rule.with_path(escape_glob(path));
+        rule = rule.with_workdir(escape_glob(workdir));
     }
     rule
 }
@@ -166,6 +173,11 @@ impl PermissionPolicySnapshot {
         self
     }
 
+    pub fn with_workspace_root(mut self, root: impl Into<std::path::PathBuf>) -> Self {
+        self.base = self.base.with_workspace_root(root);
+        self
+    }
+
     pub fn mode(&self) -> &PermissionMode {
         &self.mode
     }
@@ -189,12 +201,11 @@ impl PermissionPolicySnapshot {
         let Some(mode) = mode else {
             return narrowed;
         };
-        narrowed
-            .restrictions
-            .push(Arc::new(PolicyEngine::with_rules(
-                mode.clone(),
-                self.base.rules().to_vec(),
-            )));
+        let mut engine = PolicyEngine::with_rules(mode.clone(), self.base.rules().to_vec());
+        if let Some(root) = self.base.workspace_root() {
+            engine = engine.with_workspace_root(root.to_path_buf());
+        }
+        narrowed.restrictions.push(Arc::new(engine));
         if mode_restrictiveness(mode) > mode_restrictiveness(&self.mode) {
             narrowed.mode = mode.clone();
         }

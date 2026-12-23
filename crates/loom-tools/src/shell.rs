@@ -1,51 +1,93 @@
+//! Replaceable shell execution backend for [`crate::BashTool`].
+
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_timer::Delay;
-use loom_core::{
-    ErrorKind, ExecutionMode, Tool, ToolAnnotations, ToolContext, ToolResult, parse_tool_args,
-    schema_for,
-};
-use schemars::JsonSchema;
-use serde::Deserialize;
-use std::process::Stdio;
+use loom_core::CancellationToken;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 
-const MAX_OUTPUT_CHARS: usize = 30_000;
+pub const MAX_OUTPUT_CHARS: usize = 30_000;
 const COALESCE_WINDOW: Duration = Duration::from_millis(30);
 const FLUSH_THRESHOLD_BYTES: usize = 16 * 1024;
 const EXIT_IDLE_GRACE: Duration = Duration::from_millis(150);
 const ABORT_DRAIN_GRACE: Duration = Duration::from_millis(100);
-/// Upper bound for a configured timeout, mirroring common shell tool limits
-/// and keeping `Instant` deadline arithmetic representable.
-const MAX_TIMEOUT_SECS: u64 = 2_147_483;
 const STDOUT_KIND: &str = "stdout_delta";
 const STDERR_KIND: &str = "stderr_delta";
 
 static NEXT_SPILL_ID: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Debug, Deserialize, JsonSchema)]
-struct BashArgs {
-    #[schemars(description = "Shell command to run in the workspace root")]
-    command: String,
-    #[schemars(description = "Optional timeout in seconds")]
-    timeout: Option<u64>,
+/// Stream kind emitted by a [`ShellBackend`] while a command runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellStream {
+    Stdout,
+    Stderr,
 }
 
-pub struct BashTool {
-    root: PathBuf,
+impl ShellStream {
+    pub fn event_kind(self) -> &'static str {
+        match self {
+            Self::Stdout => STDOUT_KIND,
+            Self::Stderr => STDERR_KIND,
+        }
+    }
 }
 
-impl BashTool {
-    pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+/// Callback sink invoked by a [`ShellBackend`] for incremental output deltas.
+pub type ShellOutputSink<'a> = &'a mut (dyn FnMut(ShellStream, &str) + Send);
+
+/// Parameters passed to [`ShellBackend::exec`].
+#[derive(Debug, Clone)]
+pub struct ShellExecRequest {
+    pub command: String,
+    pub workdir: PathBuf,
+    pub timeout: Option<Duration>,
+}
+
+/// Outcome returned by [`ShellBackend::exec`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShellExecOutput {
+    Exited {
+        output: String,
+        exit_code: Option<i32>,
+        signal: Option<i32>,
+    },
+    TimedOut {
+        partial_output: String,
+        timeout: Duration,
+    },
+    Cancelled {
+        partial_output: String,
+    },
+}
+
+/// Host-replaceable backend executing shell commands for [`crate::BashTool`].
+#[async_trait]
+pub trait ShellBackend: Send + Sync {
+    async fn exec(
+        &self,
+        request: ShellExecRequest,
+        cancel: CancellationToken,
+        on_output: ShellOutputSink<'_>,
+    ) -> Result<ShellExecOutput, String>;
+}
+
+/// Default local shell backend using `/bin/bash` (fallback `sh`) with Unix
+/// process-group isolation, 30ms output coalescing, and temp-file spilling.
+#[derive(Debug, Default)]
+pub struct LocalShellBackend;
+
+impl LocalShellBackend {
+    pub fn new() -> Self {
+        Self
     }
 }
 
@@ -128,10 +170,6 @@ impl Drop for ProcessGroupGuard {
     }
 }
 
-/// Incremental UTF-8 decoder for streamed tool output: bytes are decoded as
-/// soon as a complete scalar value is available, while an incomplete trailing
-/// multi-byte sequence stays buffered across coalescing flushes. Lossy
-/// replacement is applied only when the stream ends.
 struct Utf8Decoder {
     bytes: Vec<u8>,
     text: String,
@@ -201,8 +239,6 @@ impl Utf8Decoder {
     }
 }
 
-/// Caps the total number of characters across all streaming updates so a huge
-/// command cannot flood frontends even though the final result is bounded.
 struct UpdateBudget {
     remaining_chars: usize,
 }
@@ -235,9 +271,6 @@ impl UpdateBudget {
     }
 }
 
-/// Bounded, arrival-ordered output buffer. Keeps the most recent
-/// `MAX_OUTPUT_CHARS` characters in memory; once output exceeds the budget the
-/// full stream is spilled to a temporary file so the notice can point at it.
 struct OutputAccumulator {
     text: String,
     total_chars: usize,
@@ -279,7 +312,7 @@ impl OutputAccumulator {
     fn begin_spill(&mut self) {
         self.truncated = true;
         let path = std::env::temp_dir().join(format!(
-            "loom-bash-{}-{}.txt",
+            "shell-output-{}-{}.txt",
             std::process::id(),
             NEXT_SPILL_ID.fetch_add(1, Ordering::Relaxed)
         ));
@@ -330,10 +363,8 @@ impl OutputAccumulator {
     }
 }
 
-/// Collects decoded output for both streams, keeps arrival order for the final
-/// result, and emits coalesced streaming updates.
 struct StreamCollector<'a> {
-    ctx: &'a ToolContext,
+    on_output: ShellOutputSink<'a>,
     out_decoder: Utf8Decoder,
     err_decoder: Utf8Decoder,
     accumulator: OutputAccumulator,
@@ -343,9 +374,9 @@ struct StreamCollector<'a> {
 }
 
 impl<'a> StreamCollector<'a> {
-    fn new(ctx: &'a ToolContext) -> Self {
+    fn new(on_output: ShellOutputSink<'a>) -> Self {
         Self {
-            ctx,
+            on_output,
             out_decoder: Utf8Decoder::new(),
             err_decoder: Utf8Decoder::new(),
             accumulator: OutputAccumulator::new(),
@@ -382,9 +413,12 @@ impl<'a> StreamCollector<'a> {
         if delta.is_empty() {
             return;
         }
-        let name = if kind == 0 { STDOUT_KIND } else { STDERR_KIND };
-        self.ctx
-            .emit_update(serde_json::json!({"kind": name, "delta": delta}));
+        let stream = if kind == 0 {
+            ShellStream::Stdout
+        } else {
+            ShellStream::Stderr
+        };
+        (self.on_output)(stream, &delta);
     }
 
     fn flush_pending(&mut self) {
@@ -441,84 +475,47 @@ async fn terminate_child(child: &mut tokio::process::Child, pid: Option<u32>) {
     let _ = child.wait().await;
 }
 
-fn exit_code_detail(status: &std::process::ExitStatus) -> String {
+fn exit_signal(status: &std::process::ExitStatus) -> Option<i32> {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
-        if let Some(signal) = status.signal() {
-            return format!("(exit code {})", 128 + signal);
-        }
+        status.signal()
     }
-    match status.code() {
-        Some(code) => format!("(exit code {code})"),
-        None => "(exit code unknown)".to_string(),
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        None
     }
 }
 
 #[async_trait]
-impl Tool for BashTool {
-    fn name(&self) -> &str {
-        "bash"
-    }
-
-    fn description(&self) -> &str {
-        "Run a shell command in the workspace root and return its combined stdout and stderr."
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        schema_for::<BashArgs>()
-    }
-
-    fn execution_mode(&self) -> ExecutionMode {
-        ExecutionMode::Sequential
-    }
-
-    fn annotations(&self) -> ToolAnnotations {
-        ToolAnnotations::default().with_shell_command_arg("command")
-    }
-
-    fn is_concurrency_safe(&self) -> bool {
-        false
-    }
-
-    async fn execute(&self, args: serde_json::Value, ctx: ToolContext) -> ToolResult {
-        let args = match parse_tool_args::<BashArgs>(args) {
-            Ok(args) => args,
-            Err(err) => return err,
-        };
-        if let Some(timeout) = args.timeout {
-            if timeout == 0 {
-                return ToolResult::error_kind(
-                    ErrorKind::InvalidRequest,
-                    "timeout must be greater than 0 seconds",
-                );
-            }
-            if timeout > MAX_TIMEOUT_SECS {
-                return ToolResult::error_kind(
-                    ErrorKind::InvalidRequest,
-                    format!("timeout exceeds maximum of {MAX_TIMEOUT_SECS} seconds"),
-                );
-            }
-        }
-        if ctx.is_cancelled() {
-            return ToolResult::error("command cancelled");
+impl ShellBackend for LocalShellBackend {
+    async fn exec(
+        &self,
+        request: ShellExecRequest,
+        cancel: CancellationToken,
+        on_output: ShellOutputSink<'_>,
+    ) -> Result<ShellExecOutput, String> {
+        if cancel.is_cancelled() {
+            return Ok(ShellExecOutput::Cancelled {
+                partial_output: String::new(),
+            });
         }
         let shell = resolve_shell();
         let mut command = Command::new(&shell);
         command
             .arg("-c")
-            .arg(&args.command)
-            .current_dir(&self.root)
+            .arg(&request.command)
+            .current_dir(&request.workdir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         #[cfg(unix)]
         command.process_group(0);
-        let mut child = match command.spawn() {
-            Ok(child) => child,
-            Err(err) => return ToolResult::error(format!("failed to run command: {err}")),
-        };
+        let mut child = command
+            .spawn()
+            .map_err(|err| format!("failed to run command: {err}"))?;
         let pid = child.id();
 
         let (tx, mut rx) = mpsc::unbounded_channel::<(u8, Vec<u8>)>();
@@ -534,15 +531,15 @@ impl Tool for BashTool {
 
         let mut ticker = tokio::time::interval(COALESCE_WINDOW);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let mut collector = StreamCollector::new(&ctx);
+        let mut collector = StreamCollector::new(on_output);
         let mut readers_open = true;
         let mut exit: Option<std::io::Result<std::process::ExitStatus>> = None;
         let mut abort: Option<AbortReason> = None;
         let mut idle_deadline: Option<tokio::time::Instant> = None;
-        let timeout_secs = args.timeout;
+        let timeout = request.timeout;
         let timeout_fut = async {
-            match timeout_secs {
-                Some(secs) => Delay::new(Duration::from_secs(secs)).await,
+            match timeout {
+                Some(duration) => Delay::new(duration).await,
                 None => std::future::pending::<()>().await,
             }
         };
@@ -582,9 +579,6 @@ impl Tool for BashTool {
                     while let Ok((kind, bytes)) = rx.try_recv() {
                         collector.push(kind, &bytes);
                     }
-                    // Normal shell exit already disarmed process-group kill:
-                    // abort readers and return promptly while leaving
-                    // intentionally backgrounded descendants alive.
                     guard.abort_readers();
                     readers_open = false;
                     idle_deadline = None;
@@ -596,7 +590,7 @@ impl Tool for BashTool {
                 _ = &mut timeout_fut => {
                     abort = Some(AbortReason::Timeout);
                 }
-                _ = ctx.cancel.cancelled() => {
+                _ = cancel.cancelled() => {
                     abort = Some(AbortReason::Cancelled);
                 }
             }
@@ -614,32 +608,29 @@ impl Tool for BashTool {
             guard.abort_readers();
             collector.finish();
             let partial = collector.render();
-            let header = match reason {
-                AbortReason::Timeout => format!(
-                    "command timed out after {}s",
-                    timeout_secs.unwrap_or_default()
-                ),
-                AbortReason::Cancelled => "command cancelled".to_string(),
-            };
-            return if partial == "(no output)" {
-                ToolResult::error(header)
-            } else {
-                ToolResult::error(format!("{header}\n{partial}"))
-            };
+            return Ok(match reason {
+                AbortReason::Timeout => ShellExecOutput::TimedOut {
+                    partial_output: partial,
+                    timeout: timeout.unwrap_or_default(),
+                },
+                AbortReason::Cancelled => ShellExecOutput::Cancelled {
+                    partial_output: partial,
+                },
+            });
         }
 
         guard.abort_readers();
         collector.finish();
         let status = match exit {
             Some(Ok(status)) => status,
-            Some(Err(err)) => return ToolResult::error(format!("failed to run command: {err}")),
-            None => return ToolResult::error("failed to run command: no exit status"),
+            Some(Err(err)) => return Err(format!("failed to run command: {err}")),
+            None => return Err("failed to run command: no exit status".to_string()),
         };
-        let text = collector.render();
-        if status.success() {
-            ToolResult::text(text)
-        } else {
-            ToolResult::error(format!("{text}\n{}", exit_code_detail(&status)))
-        }
+        let output = collector.render();
+        Ok(ShellExecOutput::Exited {
+            output,
+            exit_code: status.code(),
+            signal: exit_signal(&status),
+        })
     }
 }

@@ -74,6 +74,7 @@ fn snapshot_reconstructs_cells_in_order() {
             is_error,
             duration_ms,
             truncated,
+            structured_output: _,
             render_text: _,
         } => {
             assert_eq!(call_id, "c1");
@@ -584,6 +585,7 @@ fn tool_end_without_start_and_error_fallbacks() {
             is_error,
             duration_ms,
             truncated,
+            structured_output: _,
             render_text: _,
         } => {
             assert_eq!(call_id, "c1");
@@ -928,4 +930,33 @@ fn late_tool_progress_after_tool_end_is_ignored() {
     let rendered = lines_to_text(&render_all(&mut transcript, 200));
     assert!(rendered.contains("final output"), "{rendered}");
     assert!(!rendered.contains("progress"), "{rendered}");
+}
+
+#[test]
+fn tool_end_propagates_structured_output_to_cell_and_renderer() {
+    let mut transcript = Transcript::new();
+    let payload = json!({"kind": "file_edit", "path": "a.rs", "replacements": 1});
+    transcript.apply_event(&tool_start("c1", "custom_edit", json!({"path": "a.rs"})));
+    transcript.apply_event(&tool_end(
+        "c1",
+        "custom_edit",
+        ToolResult {
+            content: vec![text_block("edited a.rs")],
+            is_error: false,
+            error: None,
+            structured_output: Some(payload.clone()),
+        },
+        false,
+        None,
+        None,
+        None,
+    ));
+    match transcript.cells()[0].kind() {
+        CellKind::Tool {
+            structured_output, ..
+        } => {
+            assert_eq!(structured_output.as_ref(), Some(&payload));
+        }
+        other => panic!("unexpected cell: {other:?}"),
+    }
 }

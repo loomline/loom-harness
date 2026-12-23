@@ -30,6 +30,7 @@ loom-providers = { path = "../loom-providers" }
 loom-resources = { path = "../loom-resources" }
 loom-runtime = { path = "../loom-runtime" }
 loom-session = { path = "../loom-session" }
+loom-tools = { path = "../loom-tools" }
 loom-ui-contract = { path = "../loom-ui-contract" }
 loom-script = { path = "../loom-script", optional = true }
 async-trait = "0.1"
@@ -54,6 +55,7 @@ uuid = { version = "1", features = ["v4"] }
 libc = "0.2"
 
 [dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 loom-testing = { path = "../loom-testing" }
 loom-protocol = { path = "../loom-protocol", features = ["io"] }
 portable-pty = "0.9"

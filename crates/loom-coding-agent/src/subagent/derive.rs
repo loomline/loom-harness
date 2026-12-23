@@ -53,7 +53,7 @@ pub(crate) fn derive_child_context(
     let child_workspace = worktree_path
         .map(Path::to_path_buf)
         .unwrap_or_else(|| parent.workspace.clone());
-    let max_image_bytes = parent.config.media.resolved_read_max_image_bytes();
+    let image_config = crate::tools::image_config_from_media(&parent.config.media);
     let parent_tools = parent.toolkit.active_tools_with_origins();
     let legacy_empty_parent = parent_tools.is_empty();
     // Legacy hand-built test contexts do not populate origin tracking; treat
@@ -257,7 +257,7 @@ pub(crate) fn derive_child_context(
         if worktree_path.is_some()
             && is_parent_builtin(name)
             && let Some(rebound) =
-                workspace_tool(name, &child_workspace, max_image_bytes, &parent.config)
+                workspace_tool(name, &child_workspace, image_config, &parent.config)
         {
             assembled_pairs.push((rebound, origin.clone()));
         } else {
@@ -476,13 +476,13 @@ fn wrap_child_tool(tool: Arc<dyn Tool>, config: &crate::config::Config) -> Arc<d
 fn workspace_tool(
     name: &str,
     workspace: &Path,
-    max_image_bytes: usize,
+    image_config: crate::tools::ImageProcessingConfig,
     config: &crate::config::Config,
 ) -> Option<Arc<dyn Tool>> {
     let tool: Arc<dyn Tool> = match name {
-        "read" => Arc::new(crate::tools::ReadTool::with_max_image_bytes(
+        "read" => Arc::new(crate::tools::ReadTool::with_image_config(
             workspace.to_path_buf(),
-            max_image_bytes,
+            image_config,
         )),
         "write" => Arc::new(crate::tools::WriteTool::new(workspace.to_path_buf())),
         "edit" => Arc::new(crate::tools::EditTool::new(workspace.to_path_buf())),

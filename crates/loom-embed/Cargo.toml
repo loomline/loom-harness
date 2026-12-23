@@ -4,11 +4,12 @@ version.workspace = true
 edition.workspace = true
 
 [features]
-default = ["extensions", "packages", "mcp", "app-server"]
+default = ["extensions", "packages", "mcp", "app-server", "tools"]
 extensions = ["loom-runtime/extensions", "dep:loom-ext-host"]
 packages = ["loom-runtime/packages"]
 mcp = ["loom-runtime/mcp", "dep:loom-mcp"]
 app-server = ["loom-runtime/app-server", "dep:loom-app-server"]
+tools = ["dep:loom-tools"]
 scripting = ["extensions", "packages", "dep:loom-script"]
 
 [dependencies]
@@ -25,6 +26,7 @@ loom-resources = { path = "../loom-resources" }
 loom-runtime = { path = "../loom-runtime", default-features = false }
 loom-script = { path = "../loom-script", optional = true }
 loom-session = { path = "../loom-session" }
+loom-tools = { path = "../loom-tools", optional = true }
 loom-ui-contract = { path = "../loom-ui-contract" }
 async-trait = "0.1"
 futures = "0.3"

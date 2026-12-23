@@ -49,6 +49,8 @@ pub struct ToolView<'a> {
     pub duration_ms: Option<u64>,
     /// Whether upstream output was already truncated.
     pub truncated: bool,
+    /// Optional machine-readable output payload attached by the tool.
+    pub structured_output: Option<&'a Value>,
 }
 
 /// Host-supplied rendering for one tool name or namespace.
@@ -439,6 +441,7 @@ pub fn render_tool_output(
         is_error,
         duration_ms,
         truncated: false,
+        structured_output: None,
     };
     GenericToolRenderer.render_output(&view, expanded, theme, width)
 }

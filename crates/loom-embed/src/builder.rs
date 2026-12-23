@@ -378,6 +378,24 @@ impl EmbeddingBuilder {
         self
     }
 
+    /// Registers the standard base tool set (`read`, `write`, `edit`, `bash`,
+    /// `glob`, `grep`) bound to this builder's workspace root using default
+    /// local backends and image limits.
+    #[cfg(feature = "tools")]
+    pub fn with_default_tools(self) -> Self {
+        self.with_tools_config(loom_tools::BaseToolsConfig::default())
+    }
+
+    /// Registers the standard base tool set bound to this builder's workspace
+    /// root using the supplied [`loom_tools::BaseToolsConfig`] (for example to
+    /// replace the shell or search backend or tighten image limits).
+    #[cfg(feature = "tools")]
+    pub fn with_tools_config(mut self, config: loom_tools::BaseToolsConfig) -> Self {
+        let tools = loom_tools::base_tools(self.workspace.clone(), config);
+        self.hooks.base_tools.extend(tools);
+        self
+    }
+
     /// Selects the extension host used by sessions built from this builder.
     pub fn with_extension_host(mut self, option: ExtensionHostOption) -> Self {
         if matches!(option, ExtensionHostOption::Disabled) {

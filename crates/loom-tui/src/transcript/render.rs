@@ -23,6 +23,7 @@ struct ToolFields<'a> {
     is_error: bool,
     duration_ms: Option<u64>,
     truncated: bool,
+    structured_output: Option<&'a serde_json::Value>,
 }
 
 /// Render one cell's kind into styled lines fitting `width`.
@@ -47,6 +48,7 @@ pub(crate) fn render_cell(
             is_error,
             duration_ms,
             truncated,
+            structured_output,
             render_text,
             ..
         } => {
@@ -62,6 +64,7 @@ pub(crate) fn render_cell(
                 is_error: *is_error,
                 duration_ms: *duration_ms,
                 truncated: *truncated,
+                structured_output: structured_output.as_ref(),
             };
             let renderer = renderers.resolve(name);
             render_tool_lines(&fields, options.tools_expanded, theme, width, renderer)
@@ -287,6 +290,7 @@ fn render_tool_lines(
         is_error: fields.is_error,
         duration_ms: fields.duration_ms,
         truncated: fields.truncated,
+        structured_output: fields.structured_output,
     };
     let inner = width.saturating_sub(2);
     // With fewer than two content columns a prefix plus wrapped content cannot

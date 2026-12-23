@@ -202,6 +202,8 @@ async fn run_turn_caps_context_images_without_mutating_session_log() {
     config.media = MediaSettings {
         max_context_images: Some(1),
         read_max_image_bytes: None,
+        read_max_image_dimension: None,
+        read_max_image_base64_bytes: None,
     };
     let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
         Message::assistant_text("ok"),

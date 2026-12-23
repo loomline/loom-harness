@@ -1,7 +1,9 @@
 use std::fs;
+use std::io::Cursor;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use image::{DynamicImage, ImageFormat};
 use loom_coding_agent::render::Renderer;
 use loom_coding_agent::tools::ReadTool;
 use loom_core::{
@@ -11,7 +13,16 @@ use loom_core::{
 use serde_json::json;
 use tempfile::tempdir;
 
-const PNG_HEADER: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+fn encode_1x1(format: ImageFormat) -> Vec<u8> {
+    let img = match format {
+        ImageFormat::Jpeg => DynamicImage::new_rgb8(1, 1),
+        _ => DynamicImage::new_rgba8(1, 1),
+    };
+    let mut out = Vec::new();
+    img.write_to(&mut Cursor::new(&mut out), format)
+        .expect("encode 1x1 test image");
+    out
+}
 
 fn ctx() -> ToolContext {
     ToolContext {
@@ -38,7 +49,7 @@ fn text_of(result: &ToolResult) -> String {
 #[tokio::test]
 async fn read_returns_png_as_base64_media_block() {
     let dir = tempdir().unwrap();
-    let bytes = [PNG_HEADER, &[1, 2, 3, 4]].concat();
+    let bytes = encode_1x1(ImageFormat::Png);
     fs::write(dir.path().join("pixel.png"), &bytes).unwrap();
     let tool = ReadTool::new(dir.path());
     let result = tool.execute(json!({"path": "pixel.png"}), ctx()).await;
@@ -70,14 +81,10 @@ async fn read_returns_png_as_base64_media_block() {
 async fn read_detects_image_type_from_magic_bytes_over_extension() {
     let dir = tempdir().unwrap();
     let cases: [(&str, Vec<u8>, &str); 4] = [
-        ("png.dat", PNG_HEADER.to_vec(), "image/png"),
-        ("jpeg.dat", vec![0xff, 0xd8, 0xff, 0xe0, 0, 0], "image/jpeg"),
-        ("gif.dat", b"GIF89a....".to_vec(), "image/gif"),
-        (
-            "webp.dat",
-            b"RIFF\x10\x00\x00\x00WEBPVP8 ".to_vec(),
-            "image/webp",
-        ),
+        ("png.dat", encode_1x1(ImageFormat::Png), "image/png"),
+        ("jpeg.dat", encode_1x1(ImageFormat::Jpeg), "image/jpeg"),
+        ("gif.dat", encode_1x1(ImageFormat::Gif), "image/gif"),
+        ("webp.dat", encode_1x1(ImageFormat::WebP), "image/webp"),
     ];
     let tool = ReadTool::new(dir.path());
     for (name, bytes, expected_type) in cases {
@@ -94,6 +101,20 @@ async fn read_detects_image_type_from_magic_bytes_over_extension() {
             other => panic!("{name}: expected media block, got {other:?}"),
         }
     }
+}
+
+#[tokio::test]
+async fn read_rejects_corrupt_image_with_magic_header() {
+    let dir = tempdir().unwrap();
+    let corrupt = b"\x89PNG\r\n\x1a\ntruncated-garbage";
+    fs::write(dir.path().join("corrupt.png"), corrupt).unwrap();
+    let tool = ReadTool::new(dir.path());
+    let result = tool.execute(json!({"path": "corrupt.png"}), ctx()).await;
+    assert!(result.is_error, "corrupt PNG must fail decoding");
+    assert_eq!(
+        result.error.as_ref().map(|e| e.kind),
+        Some(loom_core::ErrorKind::ToolError)
+    );
 }
 
 #[tokio::test]
@@ -132,7 +153,7 @@ async fn read_does_not_treat_empty_or_invalid_image_files_as_media() {
 #[tokio::test]
 async fn read_rejects_oversize_image_with_tool_error() {
     let dir = tempdir().unwrap();
-    let bytes = [PNG_HEADER, &[9; 32]].concat();
+    let bytes = encode_1x1(ImageFormat::Png);
     fs::write(dir.path().join("big.png"), &bytes).unwrap();
     let tool = ReadTool::with_max_image_bytes(dir.path(), 16);
     let result = tool.execute(json!({"path": "big.png"}), ctx()).await;

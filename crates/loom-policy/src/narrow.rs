@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use loom_core::{PermissionDecision, PermissionPolicy, PermissionRequest};
@@ -16,11 +17,25 @@ use crate::engine::{PermissionRule, PolicyEngine, evaluate_policy};
 pub struct PolicySnapshot {
     mode: loom_core::PermissionMode,
     rules: Vec<PermissionRule>,
+    workspace_root: Option<PathBuf>,
 }
 
 impl PolicySnapshot {
     pub fn new(mode: loom_core::PermissionMode, rules: Vec<PermissionRule>) -> Self {
-        Self { mode, rules }
+        Self {
+            mode,
+            rules,
+            workspace_root: None,
+        }
+    }
+
+    pub fn with_workspace_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.workspace_root = Some(root.into());
+        self
+    }
+
+    pub fn workspace_root(&self) -> Option<&Path> {
+        self.workspace_root.as_deref()
     }
 
     pub fn mode(&self) -> &loom_core::PermissionMode {
@@ -32,7 +47,9 @@ impl PolicySnapshot {
     }
 
     pub fn has_matching_rule(&self, request: &PermissionRequest) -> bool {
-        self.rules.iter().any(|rule| rule.matches(request))
+        self.rules
+            .iter()
+            .any(|rule| rule.matches_in_workspace(request, self.workspace_root.as_deref()))
     }
 
     /// Derive a child policy from this snapshot. The optional restriction can
@@ -44,14 +61,24 @@ impl PolicySnapshot {
 
 impl PermissionPolicy for PolicySnapshot {
     fn evaluate(&self, request: &PermissionRequest) -> PermissionDecision {
-        evaluate_policy(&self.mode, &self.rules, request, false)
+        evaluate_policy(
+            &self.mode,
+            &self.rules,
+            request,
+            false,
+            self.workspace_root.as_deref(),
+        )
     }
 }
 
 impl PolicyEngine {
     /// Capture the current mode and rules as an immutable snapshot.
     pub fn snapshot(&self) -> PolicySnapshot {
-        PolicySnapshot::new(self.mode().clone(), self.rules().to_vec())
+        let mut snapshot = PolicySnapshot::new(self.mode().clone(), self.rules().to_vec());
+        if let Some(root) = self.workspace_root() {
+            snapshot = snapshot.with_workspace_root(root.to_path_buf());
+        }
+        snapshot
     }
 
     /// Derive a child policy from this engine's snapshot.

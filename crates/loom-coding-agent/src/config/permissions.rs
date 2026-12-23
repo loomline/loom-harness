@@ -45,6 +45,9 @@ fn permission_rule_toml(rule: &PermissionRule) -> String {
     if let Some(path) = &rule.path {
         entry.insert("path".to_string(), toml::Value::String(path.clone()));
     }
+    if let Some(workdir) = &rule.workdir {
+        entry.insert("workdir".to_string(), toml::Value::String(workdir.clone()));
+    }
     if let Some(argument_contains) = &rule.argument_contains {
         entry.insert(
             "argument_contains".to_string(),

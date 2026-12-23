@@ -67,6 +67,10 @@ pub struct ToolAnnotations {
     /// Argument key carrying the shell command string, when the tool runs one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell_command_arg: Option<String>,
+    /// Argument key carrying the working directory string, when the tool
+    /// accepts a per-call directory override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir_arg: Option<String>,
     /// Argument key carrying the primary path for path-scoped permission
     /// rules; unannotated tools fall back to `path`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -81,6 +85,11 @@ impl ToolAnnotations {
 
     pub fn with_shell_command_arg(mut self, key: impl Into<String>) -> Self {
         self.shell_command_arg = Some(key.into());
+        self
+    }
+
+    pub fn with_workdir_arg(mut self, key: impl Into<String>) -> Self {
+        self.workdir_arg = Some(key.into());
         self
     }
 
@@ -392,5 +401,20 @@ mod tests {
         assert!(!ToolOrigin::mcp("server").is_builtin());
         assert!(!ToolOrigin::custom("voice").is_builtin());
         assert!(!ToolOrigin::custom("builtin").is_builtin());
+    }
+
+    #[test]
+    fn tool_annotations_workdir_arg_serde_roundtrip() {
+        let empty = ToolAnnotations::default();
+        let json = serde_json::to_value(&empty).unwrap();
+        assert!(json.get("workdir_arg").is_none());
+
+        let with_workdir = ToolAnnotations::default()
+            .with_shell_command_arg("command")
+            .with_workdir_arg("workdir");
+        let encoded = serde_json::to_value(&with_workdir).unwrap();
+        assert_eq!(encoded["workdir_arg"], serde_json::json!("workdir"));
+        let decoded: ToolAnnotations = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, with_workdir);
     }
 }

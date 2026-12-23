@@ -302,6 +302,7 @@ impl Transcript {
                                 is_error: false,
                                 duration_ms: None,
                                 truncated: false,
+                                structured_output: None,
                                 render_text: descriptors::tool_render_text(
                                     name,
                                     &self.render_descriptors,
@@ -349,6 +350,7 @@ impl Transcript {
                                     is_error: *is_error,
                                     duration_ms: None,
                                     truncated: false,
+                                    structured_output: None,
                                     render_text: descriptors::tool_render_text(
                                         tool_name.as_deref().unwrap_or("tool"),
                                         &self.render_descriptors,
@@ -711,6 +713,7 @@ impl Transcript {
                 is_error,
                 duration_ms,
                 truncated,
+                structured_output,
                 render_text,
                 ..
             } = &mut self.cells[index].kind
@@ -723,6 +726,7 @@ impl Transcript {
                 *is_error = false;
                 *duration_ms = None;
                 *truncated = false;
+                *structured_output = None;
                 *render_text = descriptors::tool_render_text(tool_name, &self.render_descriptors);
             }
             self.cells[index].invalidate();
@@ -739,6 +743,7 @@ impl Transcript {
                     is_error: false,
                     duration_ms: None,
                     truncated: false,
+                    structured_output: None,
                     render_text: descriptors::tool_render_text(tool_name, &self.render_descriptors),
                 },
                 false,
@@ -821,6 +826,7 @@ impl Transcript {
                 is_error: cell_error,
                 duration_ms: cell_duration,
                 truncated: cell_truncated,
+                structured_output: cell_structured_output,
                 ..
             } = &mut self.cells[index].kind
             {
@@ -830,6 +836,7 @@ impl Transcript {
                 *cell_error = is_error;
                 *cell_duration = duration_ms;
                 *cell_truncated = truncated;
+                *cell_structured_output = result.structured_output.clone();
             }
             self.cells[index].invalidate();
             self.cells[index].set_finalized(true);
@@ -845,6 +852,7 @@ impl Transcript {
                     is_error,
                     duration_ms,
                     truncated,
+                    structured_output: result.structured_output.clone(),
                     render_text: descriptors::tool_render_text(tool_name, &self.render_descriptors),
                 },
                 true,

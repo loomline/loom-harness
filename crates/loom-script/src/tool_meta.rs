@@ -219,6 +219,7 @@ pub(crate) fn parse_annotations_with_read_only(
                     open_world_hint: annotation_flag(&table, "open_world_hint", context)?,
                     file_edit_hint: annotation_flag(&table, "file_edit_hint", context)?,
                     shell_command_arg: annotation_shell_command_arg(&table, context)?,
+                    workdir_arg: None,
                     path_arg: annotation_path_arg(&table, context)?,
                 },
             ))

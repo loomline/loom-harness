@@ -18,7 +18,11 @@ use loom_session::SessionStore;
 use loom_testing::ScriptedProvider;
 use tempfile::tempdir;
 
-const PNG_BYTES: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4];
+const PNG_BYTES: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0,
+    0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 240, 31, 0,
+    5, 0, 1, 255, 137, 153, 61, 29, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
 
 fn vision_config() -> Config {
     Config {
@@ -319,5 +323,19 @@ async fn repl_reports_attachment_error_without_sending_turn() {
     assert!(
         provider.requests().is_empty(),
         "attachment errors must not be sent to the model as a prompt"
+    );
+}
+
+#[tokio::test]
+async fn build_input_rejects_corrupt_image_attachment() {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("bad.png"), b"\x89PNG\r\n\x1a\nbroken").unwrap();
+    let store = FileBlobStore::for_layout(&WorkspaceLayout::new(dir.path(), ".loom"));
+    let input = build_input("inspect @bad.png", dir.path(), &store).await;
+    let text = text_of_build_input(&input);
+    assert!(text.contains("error: attachment"), "{text}");
+    assert!(
+        !dir.path().join(".loom/blobs").exists(),
+        "corrupt image attachment must not be stored"
     );
 }

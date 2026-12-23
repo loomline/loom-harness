@@ -200,6 +200,7 @@ async fn broker_deny_and_explicit_rule_deny_fail_closed() {
             tool: "ruled".into(),
             command: None,
             path: None,
+            workdir: None,
             argument_contains: None,
             reason: Some("blocked by policy".into()),
         });
