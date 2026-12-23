@@ -161,11 +161,23 @@ python tools/verify_agent_notes.py --seal-archive
 Run only the checks that match the surface you changed: `python
 tools/check_changes.py` selects them from files changed against `origin/main`
 (rustfmt on changed `.rs`, clippy and tests for affected crates, file size,
-boundary checks, agent notes, tool tests) and `--all` runs every CI gate. Before finishing Rust
-changes, the full equivalents are `cargo fmt --all -- --check` and `cargo
-clippy --workspace --all-targets --all-features -- -D warnings`; run focused
-tests while iterating and `cargo test --workspace --all-features` when the
-change crosses crates.
+boundary checks, agent notes, tool tests) and `--all` runs every CI gate.
+
+For multi-slice / subagent-driven work, use tiered verification instead of
+running full `--workspace --all-features` tests on every small slice:
+
+- **Per slice / sub-commit**: run `cargo fmt --all -- --check`, targeted
+  `cargo clippy -p <affected_crates> --all-targets -- -D warnings`, targeted
+  unit/integration tests for changed crates and direct dependents (skip
+  `--all-features` unless feature-gated code changed), plus
+  `python tools/check_file_size.py` and `python tools/check_boundaries.py`.
+  During review, reuse the subagent's passing test results when no code was
+  modified; if review edits code, re-run only the affected targeted tests.
+- **Per phase boundary**: run `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+  and full tests (with `--all-features` and `loom-secondary-host`) for crates
+  touched in that phase.
+- **Final pre-merge gate**: run `python tools/check_changes.py --all` (full
+  `cargo test --workspace --all-features`, agent notes, and tool self-tests).
 
 ## CI gates
 
