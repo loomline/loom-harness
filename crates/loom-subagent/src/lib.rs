@@ -6,6 +6,7 @@ mod definition;
 mod extension;
 mod host;
 mod isolation;
+mod manifest;
 mod notifications;
 mod runner;
 mod runtime;
@@ -37,6 +38,9 @@ pub use host::{
 };
 pub use isolation::{
     ChildExtensionIsolation, ChildJobGuard, ChildScopedHeaderHook, ScopedProviderHeadersFn,
+};
+pub use manifest::{
+    ChildContextManifest, ChildReturnEnvelope, ScopedBlobStore, ScopedHandlePolicy,
 };
 pub use notifications::{
     ADVISORY_WAKE_TURN_LIMIT, ChildEventForwarder, ChildEventSerializer, ChildEventSink,

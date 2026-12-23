@@ -2,7 +2,10 @@ use std::path::{Path, PathBuf};
 
 use loom_core::{ErrorKind, LoomError};
 use loom_session::{EntryKind, Session};
-use loom_subagent::{ChildSessionHandle, ChildSessionSpec, ParentChildRecord, SubagentDefinition};
+use loom_subagent::{
+    ChildContextManifest, ChildSessionHandle, ChildSessionSpec, ParentChildRecord,
+    SubagentDefinition,
+};
 use serde_json::{Value, json};
 
 use super::worktree::{create_worktree, remove_worktree, worktree_path_for};
@@ -17,6 +20,7 @@ pub(crate) struct ChildMetadata {
     pub(crate) depth: Option<usize>,
     pub(crate) worktree: bool,
     pub(crate) worktree_path: Option<PathBuf>,
+    pub(crate) context_manifest: Option<ChildContextManifest>,
 }
 
 pub(crate) fn child_metadata(session: &Session) -> Option<ChildMetadata> {
@@ -63,6 +67,10 @@ pub(crate) fn child_metadata(session: &Session) -> Option<ChildMetadata> {
                 .unwrap_or(false)
                 || worktree_path.is_some(),
             worktree_path,
+            context_manifest: data
+                .get("context_manifest")
+                .cloned()
+                .and_then(|value| serde_json::from_value::<ChildContextManifest>(value).ok()),
         })
     })
 }
@@ -189,6 +197,14 @@ impl SubagentHost {
         });
         if let Some(path) = &worktree_path {
             data["worktree_path"] = json!(path.display().to_string());
+        }
+        if let Some(manifest) = &spec.context_manifest {
+            data["context_manifest"] = serde_json::to_value(manifest).map_err(|error| {
+                LoomError::new(
+                    ErrorKind::Internal,
+                    format!("failed to serialize child context manifest: {error}"),
+                )
+            })?;
         }
         if let Err(error) = context.store.append(
             &child.id,

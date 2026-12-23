@@ -379,6 +379,7 @@ impl SubagentRuntime {
         }
         spec.definition = definition.clone();
         spec.depth = depth;
+        let context_manifest = spec.context_manifest.clone();
         let handle = match AssertUnwindSafe(launcher.spawn_child(spec))
             .catch_unwind()
             .await
@@ -411,6 +412,7 @@ impl SubagentRuntime {
             prompt: prompt.to_string(),
             max_turns,
             timeout_ms,
+            context_manifest: context_manifest.clone(),
         };
         let run_result = {
             let run = AssertUnwindSafe(runner.run_child(run_spec, child_cancel.clone(), progress))
@@ -446,7 +448,8 @@ impl SubagentRuntime {
         if let Some(guard) = &job_guard {
             let _ = guard.cancel_child_jobs().await;
         }
-        let return_budget = self.return_budget();
+        let manifest_cap = context_manifest.as_ref().and_then(|m| m.return_budget);
+        let return_budget = self.return_budget().narrowed_by(manifest_cap);
         let outcome = match result {
             Ok(mut result) => {
                 if result.diff_summary.is_none() {

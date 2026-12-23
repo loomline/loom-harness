@@ -188,6 +188,7 @@ fn run_spec(child_session_id: &str, definition: &SubagentDefinition) -> ChildRun
         prompt: "task".to_string(),
         max_turns: 3,
         timeout_ms: None,
+        context_manifest: None,
     }
 }
 
@@ -560,4 +561,190 @@ async fn dropped_foreground_future_finalizes_as_abandoned_and_cleans_worktree() 
         store.load(&child.id).is_ok(),
         "abandoned/cancelled child session must not be deleted"
     );
+}
+
+struct FailAfterResponse;
+
+#[async_trait::async_trait]
+impl loom_core::Hook for FailAfterResponse {
+    async fn after_provider_response(&self, _message: &mut Message) -> Result<(), LoomError> {
+        Err(LoomError::new(
+            ErrorKind::Internal,
+            "fail after provider response",
+        ))
+    }
+}
+
+struct BlockingToolAppendStore {
+    inner: FileSessionStore,
+    target: std::sync::Mutex<Option<String>>,
+    entered: std::sync::atomic::AtomicBool,
+    released: (std::sync::Mutex<bool>, std::sync::Condvar),
+}
+
+impl BlockingToolAppendStore {
+    fn release(&self) {
+        let (lock, ready) = &self.released;
+        *lock.lock().unwrap() = true;
+        ready.notify_all();
+    }
+}
+
+impl SessionStore for BlockingToolAppendStore {
+    fn create(&self) -> Result<loom_session::Session, LoomError> {
+        self.inner.create()
+    }
+
+    fn load(&self, id: &str) -> Result<loom_session::Session, LoomError> {
+        self.inner.load(id)
+    }
+
+    fn list(&self) -> Result<Vec<loom_session::SessionSummary>, LoomError> {
+        self.inner.list()
+    }
+
+    fn append(&self, id: &str, kind: EntryKind) -> Result<loom_session::SessionEntry, LoomError> {
+        let targeted = self.target.lock().unwrap().as_deref() == Some(id);
+        let is_tool_message = matches!(
+            &kind,
+            EntryKind::Message { message } if message.role == loom_core::Role::Tool
+        );
+        if targeted && is_tool_message {
+            self.entered
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let (lock, ready) = &self.released;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = ready.wait(released).unwrap();
+            }
+        }
+        self.inner.append(id, kind)
+    }
+
+    fn append_from(
+        &self,
+        id: &str,
+        parent_id: &loom_session::EntryId,
+        kind: EntryKind,
+    ) -> Result<loom_session::SessionEntry, LoomError> {
+        self.inner.append_from(id, parent_id, kind)
+    }
+
+    fn set_leaf(&self, id: &str, leaf: &loom_session::EntryId) -> Result<(), LoomError> {
+        self.inner.set_leaf(id, leaf)
+    }
+
+    fn fork(
+        &self,
+        id: &str,
+        entry_id: &loom_session::EntryId,
+    ) -> Result<loom_session::Session, LoomError> {
+        self.inner.fork(id, entry_id)
+    }
+
+    fn delete(&self, id: &str) -> Result<(), LoomError> {
+        self.inner.delete(id)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steer_child_rejects_input_after_loop_before_tail_persistence() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let config = test_config();
+    let message = Message {
+        provenance: None,
+        provider: None,
+        model: None,
+        role: loom_core::Role::Assistant,
+        content: vec![loom_core::ContentBlock::tool_call(
+            "call_read",
+            "read",
+            json!({"path": "missing.txt"}),
+        )],
+        stop_reason: Some(loom_core::StopReason::ToolUse),
+        usage: Some(loom_core::Usage::default()),
+    };
+    let provider: Arc<dyn ModelProvider> =
+        Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
+            message,
+        )]]));
+    let blocking = Arc::new(BlockingToolAppendStore {
+        inner: FileSessionStore::new(sessions_dir(&workspace)),
+        target: std::sync::Mutex::new(None),
+        entered: std::sync::atomic::AtomicBool::new(false),
+        released: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+    });
+    let store: Arc<dyn SessionStore> = blocking.clone();
+    let parent = store.create().unwrap();
+    let context = SubagentContext {
+        workspace: workspace.clone(),
+        store: store.clone(),
+        services: None,
+        provider,
+        provider_name: "openai".to_string(),
+        model: "test-model".to_string(),
+        params: ModelParams::default(),
+        config,
+        session_id: parent.id.clone(),
+        permission_snapshot: CodingPermissionSnapshot::new(
+            PermissionMode::new("bypass"),
+            Vec::new(),
+            PlanModeState::new(&workspace, &parent.id),
+        ),
+        resources: Arc::new(ResourceSet::default()),
+        toolkit: Toolkit::new(
+            vec![Arc::new(crate::tools::ReadTool::new(workspace.clone()))
+                as Arc<dyn loom_core::Tool>],
+            Vec::new(),
+        ),
+        hooks: HookRegistry::new().with(Arc::new(FailAfterResponse)),
+        middlewares: Vec::new(),
+        context_hook: None,
+        provider_resolver: None,
+        notifications: None,
+        budget: None,
+        extension_definitions: Vec::new(),
+        model_info: None,
+        builtin_tool_names: Default::default(),
+        extension_hooks: loom_core::HookRegistry::new(),
+        extension_set: None,
+    };
+    let host = SubagentHost::new(context).unwrap();
+    let definition = host.resolve_definition("default").unwrap();
+    let handle = host
+        .spawn_child_with_worktree(
+            ChildSessionSpec::new(parent.id.clone(), ChildSessionMode::Fresh)
+                .with_definition(definition.clone())
+                .with_depth(1),
+            false,
+        )
+        .await
+        .unwrap();
+    let child_id = handle.child_session_id;
+    *blocking.target.lock().unwrap() = Some(child_id.clone());
+    let spec = run_spec(&child_id, &definition);
+    let run_host = host.clone();
+    let join = tokio::spawn(async move {
+        run_host
+            .run_child_with_worktree(&spec, false, CancellationToken::new(), None)
+            .await
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !blocking.entered.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "tail tool-result append did not block"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let steered = host.steer_child(&child_id, "late").unwrap();
+    blocking.release();
+    assert!(
+        !steered,
+        "steer must be rejected once the child loop stopped consuming input"
+    );
+    let result = join.await.unwrap();
+    assert!(result.is_err(), "hook rejection must fail the child run");
 }

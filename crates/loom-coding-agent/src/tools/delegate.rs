@@ -1,12 +1,13 @@
 use async_trait::async_trait;
+use loom_artifacts::parse_context_handle_ref;
 use loom_core::{
     CancellationToken, ErrorKind, ExecutionMode, LoomError, Tool, ToolContext, ToolResult,
     parse_tool_args,
 };
 use loom_subagent::{
-    ChildAgentRunner, ChildFinalizeContext, ChildRunResult, ChildRunSpec, ChildSessionHandle,
-    ChildSessionLauncher, ChildSessionMode, ChildSessionSpec, DELEGATE_TOOL_NAME, SubagentProgress,
-    SubagentRegistry,
+    ChildAgentRunner, ChildContextManifest, ChildFinalizeContext, ChildRunResult, ChildRunSpec,
+    ChildSessionHandle, ChildSessionLauncher, ChildSessionMode, ChildSessionSpec,
+    DELEGATE_TOOL_NAME, SubagentProgress, SubagentRegistry,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -22,6 +23,10 @@ struct DelegateArgs {
     worktree: bool,
     #[serde(default)]
     run_in_background: Option<bool>,
+    #[serde(default)]
+    context_refs: Vec<String>,
+    #[serde(default)]
+    return_budget: Option<usize>,
 }
 
 pub(crate) fn delegate_description(registry: &SubagentRegistry) -> String {
@@ -171,6 +176,16 @@ impl Tool for DelegateTool {
                 "run_in_background": {
                     "type": "boolean",
                     "description": "Run the subagent in the background and return immediately; the parent is notified when the child completes. Defaults to the [subagent] default_background setting."
+                },
+                "context_refs": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional canonical context handles (`blob:<sha256>` or `entry:<id>`) explicitly authorized for this child session's context_read tool."
+                },
+                "return_budget": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional stricter character cap for the child's return payload (can only narrow from the parent's return budget)."
                 }
             },
             "required": ["prompt"]
@@ -236,10 +251,30 @@ impl Tool for DelegateTool {
             }
         };
         let events = status_event_sink(context.store.clone(), parent_session_id.clone());
-        let spec = ChildSessionSpec::new(parent_session_id, ChildSessionMode::Fresh)
+        let mut parsed_refs = Vec::with_capacity(args.context_refs.len());
+        for raw_handle in &args.context_refs {
+            match parse_context_handle_ref(raw_handle) {
+                Ok(parsed) => parsed_refs.push(parsed),
+                Err(error) => {
+                    return ToolResult::with_error(
+                        error.clone(),
+                        format!("delegation failed: {error}"),
+                    );
+                }
+            }
+        }
+        let mut spec = ChildSessionSpec::new(parent_session_id, ChildSessionMode::Fresh)
             .with_name(brief_name(&args.prompt))
             .with_definition(definition.clone())
             .with_depth(depth);
+        if !parsed_refs.is_empty() || args.return_budget.is_some() {
+            let mut manifest =
+                ChildContextManifest::new(&args.prompt).with_context_refs(parsed_refs);
+            if let Some(budget) = args.return_budget {
+                manifest = manifest.with_return_budget(budget);
+            }
+            spec = spec.with_context_manifest(manifest);
+        }
         let updates = ctx.updates.clone();
         let progress: SubagentProgress = std::sync::Arc::new(move |update: Value| {
             if let Some(sender) = &updates {

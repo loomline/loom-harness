@@ -300,7 +300,13 @@ impl BackgroundRun {
         if let Some(guard) = &self.job_guard {
             let _ = guard.cancel_child_jobs_sync();
         }
-        let return_budget = inner.return_budget();
+        let manifest_cap = self
+            .setup
+            .spec
+            .context_manifest
+            .as_ref()
+            .and_then(|manifest| manifest.return_budget);
+        let return_budget = inner.return_budget().narrowed_by(manifest_cap);
         let definition = {
             let name = self.setup.spec.definition.name.trim();
             (!name.is_empty()).then(|| self.setup.spec.definition.name.clone())
@@ -395,6 +401,7 @@ pub(super) async fn run_background_attempt(
             prompt,
             max_turns: run.setup.max_turns,
             timeout_ms: run.setup.timeout_ms,
+            context_manifest: run.setup.spec.context_manifest.clone(),
         };
         let runner = run.setup.runner.clone();
         let progress = run.setup.progress.clone();

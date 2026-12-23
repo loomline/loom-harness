@@ -264,6 +264,9 @@ impl SubagentHost {
         if let Some(parent_entry_id) = link.parent_entry_id.clone() {
             spec = spec.with_parent_entry(parent_entry_id);
         }
+        if let Some(manifest) = metadata.and_then(|meta| meta.context_manifest) {
+            spec = spec.with_context_manifest(manifest);
+        }
         let launcher = self.background_launcher(worktree);
         let runner = self.background_runner(worktree);
         let events = status_event_sink(context.store.clone(), caller_session_id.to_string());

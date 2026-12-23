@@ -351,6 +351,7 @@ async fn delegate_runs_fresh_child_with_restricted_tools_and_persists_session() 
             "bash",
             "glob",
             "grep",
+            "context_read",
             "tool_search",
             "respond_to_coordinator"
         ]

@@ -2,21 +2,27 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use loom_artifacts::{BlobStore, OutputBudgetConfig, OutputBudgetMiddleware};
+use loom_artifacts::{
+    BlobStore, ContextHandleRef, OutputBudgetConfig, OutputBudgetMiddleware,
+    extract_context_handle_refs,
+};
 use loom_compaction::{CompactionHandler, CompactionMiddleware};
 use loom_core::{
-    HookRegistry, LoomError, Middleware, RetryMiddleware, Tool, ToolExposure, ToolOrigin,
-    ToolScope, Toolkit,
+    ContentBlock, HookRegistry, LoomError, MediaSource, Middleware, RetryMiddleware, Tool,
+    ToolExposure, ToolOrigin, ToolScope, Toolkit,
 };
 use loom_ext::abi::AbiExecutionScope;
 use loom_providers::ModelInfo;
-use loom_session::Summarizer;
+use loom_runtime::tools::ToolSearchTool;
+use loom_runtime::{ContextReadTool, ContextSearchTool};
+use loom_session::{EntryKind, Summarizer};
 use loom_subagent::{
-    ChildDerivationOptions, CoordinatorHandler, DELEGATE_TOOL_NAME, ParentContext,
-    RESPOND_TO_COORDINATOR_TOOL_NAME, RespondToCoordinatorTool, SUBAGENT_EXCLUDED_TOOLS,
-    SubagentDefinition, SubagentPermissionSnapshot, derive_child_context as host_derive_child,
+    ChildContextManifest, ChildDerivationOptions, CoordinatorHandler, DELEGATE_TOOL_NAME,
+    ParentContext, RESPOND_TO_COORDINATOR_TOOL_NAME, RespondToCoordinatorTool,
+    SUBAGENT_EXCLUDED_TOOLS, ScopedBlobStore, ScopedHandlePolicy, SubagentDefinition,
+    SubagentPermissionSnapshot, derive_child_context as host_derive_child,
 };
 
 use crate::artifacts::FileBlobStore;
@@ -38,6 +44,67 @@ const HOST_DELEGATION_TOOL_NAMES: [&str; 3] = [
     STOP_SUBAGENT_TOOL_NAME,
 ];
 
+fn collect_block_handles(blocks: &[ContentBlock], policy: &ScopedHandlePolicy) {
+    for block in blocks {
+        match block {
+            ContentBlock::Text { text } => {
+                policy.allow_handles(extract_context_handle_refs(text));
+            }
+            ContentBlock::Hint { hint } => {
+                policy.allow_handles(extract_context_handle_refs(hint));
+            }
+            ContentBlock::ToolResult { content, .. } => {
+                collect_block_handles(content, policy);
+            }
+            ContentBlock::Media {
+                source: MediaSource::Artifact(reference),
+                ..
+            } => {
+                policy.allow_handle(ContextHandleRef::Blob(reference.id.clone()));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Build the fail-closed handle policy and scoped blob store for one child run.
+///
+/// The policy starts exclusively from `manifest.context_refs`. When resuming an
+/// existing child session (`seed_existing_session`), entries and artifact
+/// handles already persisted inside that child's own session log are also
+/// authorized so the child keeps access to its own prior turns and spilled
+/// artifacts without widening access to parent blobs.
+pub(crate) fn prepare_child_handle_scope(
+    parent: &SubagentContext,
+    child_session_id: &str,
+    child_workspace: &Path,
+    manifest: Option<&ChildContextManifest>,
+    seed_existing_session: bool,
+) -> (ScopedHandlePolicy, Arc<dyn BlobStore>) {
+    let policy = ScopedHandlePolicy::from_manifest(manifest);
+    if seed_existing_session && let Ok(session) = parent.store.load(child_session_id) {
+        for entry in &session.entries {
+            policy.allow_handle(ContextHandleRef::SessionEntry(entry.id.clone()));
+            // Only extract blob handles from non-assistant messages (tool
+            // receipts and user/media attachments) so model-authored assistant
+            // text cannot smuggle an unauthorized parent SHA-256 across resume.
+            if let EntryKind::Message { message } = &entry.kind
+                && message.role != loom_core::Role::Assistant
+            {
+                collect_block_handles(&message.content, &policy);
+            }
+        }
+    }
+    let raw_blob_store: Arc<dyn BlobStore> = match &parent.services {
+        Some(services) => services.blob_store_for_workspace(child_workspace),
+        None => Arc::new(FileBlobStore::for_layout(&config::workspace_layout(
+            child_workspace,
+        ))),
+    };
+    let scoped: Arc<dyn BlobStore> = Arc::new(ScopedBlobStore::new(raw_blob_store, policy.clone()));
+    (policy, scoped)
+}
+
 /// Derive a child's effective context from the immediate parent's context.
 /// Filtering, permission narrowing, workspace selection, and model resolution
 /// all start from the parent's already-narrowed values rather than the root.
@@ -49,12 +116,51 @@ pub(crate) fn derive_child_context(
     depth: usize,
     worktree_path: Option<&Path>,
 ) -> Result<SubagentContext, LoomError> {
+    let child_workspace = worktree_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| parent.workspace.clone());
+    let (handle_policy, scoped_blob_store) =
+        prepare_child_handle_scope(parent, child_session_id, &child_workspace, None, false);
+    derive_child_context_with_scope(
+        host,
+        parent,
+        child_session_id,
+        definition,
+        depth,
+        worktree_path,
+        &handle_policy,
+        &scoped_blob_store,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn derive_child_context_with_scope(
+    host: &SubagentHost,
+    parent: &SubagentContext,
+    child_session_id: &str,
+    definition: &SubagentDefinition,
+    depth: usize,
+    worktree_path: Option<&Path>,
+    handle_policy: &ScopedHandlePolicy,
+    scoped_blob_store: &Arc<dyn BlobStore>,
+) -> Result<SubagentContext, LoomError> {
     let max_depth = host.runtime().limits().max_depth;
     let child_workspace = worktree_path
         .map(Path::to_path_buf)
         .unwrap_or_else(|| parent.workspace.clone());
     let image_config = crate::tools::image_config_from_media(&parent.config.media);
-    let parent_tools = parent.toolkit.active_tools_with_origins();
+    let mut parent_tools = parent.toolkit.active_tools_with_origins();
+    let mut seen_parent_tools: HashSet<String> = parent_tools
+        .iter()
+        .map(|(tool, _)| tool.name().to_string())
+        .collect();
+    for (tool, origin) in parent.toolkit.nested_tools_with_origins() {
+        if tool.exposure() == ToolExposure::Deferred
+            && seen_parent_tools.insert(tool.name().to_string())
+        {
+            parent_tools.push((tool, origin));
+        }
+    }
     let legacy_empty_parent = parent_tools.is_empty();
     // Legacy hand-built test contexts do not populate origin tracking; treat
     // an absent set as all-built-in so existing host tests keep working. The
@@ -254,6 +360,32 @@ pub(crate) fn derive_child_context(
             }
             continue;
         }
+        if name == "context_read" && is_parent_builtin(name) {
+            let reader: Arc<dyn Tool> = wrap_child_tool(
+                Arc::new(
+                    ContextReadTool::new(
+                        parent.store.clone(),
+                        Arc::new(Mutex::new(child_session_id.to_string())),
+                        Some(scoped_blob_store.clone()),
+                    )
+                    .with_access_policy(handle_policy.as_access_policy()),
+                ),
+                &parent.config,
+            );
+            assembled_pairs.push((reader, origin.clone()));
+            continue;
+        }
+        if name == "context_search" && is_parent_builtin(name) {
+            let searcher: Arc<dyn Tool> = wrap_child_tool(
+                Arc::new(ContextSearchTool::new(
+                    parent.store.clone(),
+                    Arc::new(Mutex::new(child_session_id.to_string())),
+                )),
+                &parent.config,
+            );
+            assembled_pairs.push((searcher, origin.clone()));
+            continue;
+        }
         if worktree_path.is_some()
             && is_parent_builtin(name)
             && let Some(rebound) =
@@ -264,15 +396,10 @@ pub(crate) fn derive_child_context(
             assembled_pairs.push((tool.clone(), origin.clone()));
         }
     }
-    // The generic host derivation consumes the parent's active toolkit, so
-    // rebuild it from the coding-agent-adjusted tools and re-activate deferred
-    // entries; children inherit the same active set without adding groups.
+    // Preserve deferred exposure discipline: unselected deferred tools stay
+    // inactive in the child toolkit until discovered via `tool_search` or
+    // explicitly selected in `definition.tools` inside `host_derive_child`.
     let parent_toolkit = Toolkit::new_with_origins(assembled_pairs, Vec::new());
-    for (tool, _) in parent_toolkit.all_tools_with_origins() {
-        if tool.exposure() == ToolExposure::Deferred {
-            let _ = parent_toolkit.activate_tool(tool.name());
-        }
-    }
     let handler_host = host.clone();
     let handler_child_id = child_session_id.to_string();
     let coordinator_handler: CoordinatorHandler =
@@ -311,8 +438,16 @@ pub(crate) fn derive_child_context(
         &derivation_options,
         respond,
     )?;
-    let builtin_tool_names: HashSet<String> = derived
-        .toolkit
+    let child_toolkit = if derived.toolkit.origin_of("tool_search") == Some(ToolOrigin::Builtin) {
+        let search_tool: Arc<dyn Tool> = wrap_child_tool(
+            Arc::new(ToolSearchTool::new(derived.toolkit.clone())),
+            &parent.config,
+        );
+        derived.toolkit.with_replaced_tool(search_tool)
+    } else {
+        derived.toolkit
+    };
+    let builtin_tool_names: HashSet<String> = child_toolkit
         .all_tools_with_origins()
         .into_iter()
         .map(|(tool, _)| tool.name().to_string())
@@ -351,7 +486,7 @@ pub(crate) fn derive_child_context(
         session_id: child_session_id.to_string(),
         permission_snapshot,
         resources: parent.resources.clone(),
-        toolkit: derived.toolkit,
+        toolkit: child_toolkit,
         builtin_tool_names,
         // `hooks` carries only stateless shared hooks; the workspace-bound
         // context hook lives in `context_hook` and is rebuilt for each
@@ -371,8 +506,12 @@ pub(crate) fn derive_child_context(
 }
 
 /// Runtime middleware chain for one child run, rebuilt from the child's own
-/// session id/store, resolved model capabilities, workspace, and blob store.
-pub(crate) fn child_runtime_middlewares(context: &SubagentContext) -> Vec<Arc<dyn Middleware>> {
+/// session id/store, resolved model capabilities, workspace, and scoped blob
+/// store.
+pub(crate) fn child_runtime_middlewares(
+    context: &SubagentContext,
+    scoped_blob_store: Arc<dyn BlobStore>,
+) -> Vec<Arc<dyn Middleware>> {
     let catalog = match &context.services {
         Some(services) => services.build_model_catalog(&context.config),
         None => crate::config::build_catalog(&context.config),
@@ -382,12 +521,7 @@ pub(crate) fn child_runtime_middlewares(context: &SubagentContext) -> Vec<Arc<dy
         .clone()
         .or_else(|| catalog.get(&context.model).cloned())
         .unwrap_or_else(|| config::fallback_model_info(&context.model, &context.provider_name));
-    let blob_store: Arc<dyn BlobStore> = match &context.services {
-        Some(services) => services.blob_store_for_workspace(&context.workspace),
-        None => Arc::new(FileBlobStore::for_layout(&config::workspace_layout(
-            &context.workspace,
-        ))),
-    };
+    let blob_store = scoped_blob_store;
     // Mirrors `session_build::runtime_middlewares` order with child-bound
     // components: media resolution and capability gating, retry, compaction
     // against the child session, shared budget, output-budget artifacts in the

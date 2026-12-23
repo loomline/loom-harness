@@ -842,6 +842,7 @@ async fn cleanup_failure_warning_is_attached_to_run_error() {
         prompt: "task".to_string(),
         max_turns: 2,
         timeout_ms: None,
+        context_manifest: None,
     };
     let error = host
         .run_child_with_worktree(&run_spec, true, CancellationToken::new(), None)

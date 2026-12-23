@@ -81,6 +81,26 @@ impl ReturnBudget {
         self.blob_store = store;
         self
     }
+
+    /// Narrow this budget by an optional child manifest return cap.
+    ///
+    /// A child manifest can only tighten the parent's cap, never widen it:
+    /// `None` and `Some(0)` keep the parent's cap unchanged, while a positive
+    /// cap applies when the parent is unlimited (`0`) or stricter than the
+    /// parent's existing `max_chars`.
+    pub fn narrowed_by(&self, child_max_chars: Option<usize>) -> Self {
+        let mut narrowed = self.clone();
+        if let Some(cap) = child_max_chars
+            && cap > 0
+        {
+            narrowed.max_chars = if narrowed.max_chars == 0 {
+                cap
+            } else {
+                narrowed.max_chars.min(cap)
+            };
+        }
+        narrowed
+    }
 }
 
 /// Result of bounding a subagent payload against a character budget.

@@ -7,6 +7,7 @@ use serde_json::Value;
 use loom_core::error::LoomError;
 
 use crate::definition::SubagentDefinition;
+use crate::manifest::ChildContextManifest;
 
 fn default_child_depth() -> usize {
     1
@@ -35,6 +36,10 @@ pub struct ChildSessionSpec {
     /// Depth of the child being spawned (root agent is 0, direct child is 1).
     #[serde(default = "default_child_depth")]
     pub depth: usize,
+    /// Optional structured context manifest authorizing specific parent
+    /// context handles and narrowing child return budgets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_manifest: Option<ChildContextManifest>,
 }
 
 impl ChildSessionSpec {
@@ -46,6 +51,7 @@ impl ChildSessionSpec {
             name: None,
             definition: SubagentDefinition::default(),
             depth: default_child_depth(),
+            context_manifest: None,
         }
     }
 
@@ -66,6 +72,11 @@ impl ChildSessionSpec {
 
     pub fn with_depth(mut self, depth: usize) -> Self {
         self.depth = depth;
+        self
+    }
+
+    pub fn with_context_manifest(mut self, manifest: ChildContextManifest) -> Self {
+        self.context_manifest = Some(manifest);
         self
     }
 }

@@ -4,7 +4,7 @@
 //! snapshot, toolset, hooks, and middleware stack from the immediate parent's
 //! effective state without depending on an application-specific subagent host.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -376,16 +376,35 @@ pub fn derive_child_context(
     let permission_snapshot = parent
         .permission_snapshot
         .narrowed_by_mode(definition.permission_mode.as_ref());
-    let parent_tools = parent.toolkit.active_tools_with_origins();
+    let parent_active = parent.toolkit.active_tools_with_origins();
     let mut origin_by_name: HashMap<String, ToolOrigin> = HashMap::new();
-    let mut candidate_tools: Vec<Arc<dyn Tool>> = Vec::with_capacity(parent_tools.len());
-    for (tool, origin) in parent_tools {
+    let mut seen_names: HashSet<String> = HashSet::with_capacity(parent_active.len());
+    let mut candidate_tools: Vec<Arc<dyn Tool>> = Vec::with_capacity(parent_active.len());
+    for (tool, origin) in parent_active {
         let name = tool.name();
         if tool.scope() == ToolScope::Main || name == RESPOND_TO_COORDINATOR_TOOL_NAME {
             continue;
         }
-        origin_by_name.insert(name.to_string(), origin);
-        candidate_tools.push(tool);
+        if seen_names.insert(name.to_string()) {
+            origin_by_name.insert(name.to_string(), origin);
+            candidate_tools.push(tool);
+        }
+    }
+    // Carry eligible deferred tools from the parent catalog into the child
+    // toolkit so explicitly allowlisted deferred tools activate immediately
+    // while unselected deferred tools remain discoverable via `tool_search`.
+    for (tool, origin) in parent.toolkit.nested_tools_with_origins() {
+        let name = tool.name();
+        if tool.exposure() != ToolExposure::Deferred
+            || tool.scope() == ToolScope::Main
+            || name == RESPOND_TO_COORDINATOR_TOOL_NAME
+        {
+            continue;
+        }
+        if seen_names.insert(name.to_string()) {
+            origin_by_name.insert(name.to_string(), origin);
+            candidate_tools.push(tool);
+        }
     }
     let filtered = apply_tool_filter_with_delegation_names(
         candidate_tools,
@@ -411,7 +430,13 @@ pub fn derive_child_context(
     let toolkit = Toolkit::new_with_origins(child_pairs, Vec::new());
     for (tool, _) in toolkit.all_tools_with_origins() {
         if tool.exposure() == ToolExposure::Deferred {
-            let _ = toolkit.activate_tool(tool.name());
+            let explicitly_allowed = definition
+                .tools
+                .as_ref()
+                .is_some_and(|allowlist| allowlist.iter().any(|name| name == tool.name()));
+            if explicitly_allowed || tool.default_active() {
+                let _ = toolkit.activate_tool(tool.name());
+            }
         }
     }
     let mut hooks = HookRegistry::new();

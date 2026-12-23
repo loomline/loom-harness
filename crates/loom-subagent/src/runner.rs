@@ -5,8 +5,10 @@ use async_trait::async_trait;
 
 use loom_core::cancellation::CancellationToken;
 use loom_core::error::{ErrorKind, LoomError};
+use serde::{Deserialize, Serialize};
 
 use crate::definition::SubagentDefinition;
+use crate::manifest::ChildContextManifest;
 
 /// Sink forwarded to a child runner for structured progress updates.
 pub type SubagentProgress = Arc<dyn Fn(serde_json::Value) + Send + Sync>;
@@ -20,7 +22,7 @@ pub struct ChildRunResult {
 
 /// Resolved inputs for one child run, assembled by the runtime from the
 /// definition and call site.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChildRunSpec {
     pub child_session_id: String,
     pub definition: SubagentDefinition,
@@ -28,6 +30,34 @@ pub struct ChildRunSpec {
     pub prompt: String,
     pub max_turns: usize,
     pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_manifest: Option<ChildContextManifest>,
+}
+
+impl ChildRunSpec {
+    pub fn new(
+        child_session_id: impl Into<String>,
+        definition: SubagentDefinition,
+        depth: usize,
+        prompt: impl Into<String>,
+        max_turns: usize,
+        timeout_ms: Option<u64>,
+    ) -> Self {
+        Self {
+            child_session_id: child_session_id.into(),
+            definition,
+            depth,
+            prompt: prompt.into(),
+            max_turns,
+            timeout_ms,
+            context_manifest: None,
+        }
+    }
+
+    pub fn with_context_manifest(mut self, manifest: ChildContextManifest) -> Self {
+        self.context_manifest = Some(manifest);
+        self
+    }
 }
 
 /// Why a child run ended, passed to [`ChildAgentRunner::finalize_child`].

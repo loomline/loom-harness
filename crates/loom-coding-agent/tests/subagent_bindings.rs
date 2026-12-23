@@ -541,6 +541,7 @@ async fn child_artifact_media_resolves_from_child_workspace_blob_store() {
         prompt: "describe".to_string(),
         max_turns: 2,
         timeout_ms: None,
+        context_manifest: None,
     };
     let result = host
         .resume_child_with_worktree(&run_spec, CancellationToken::new(), None)
