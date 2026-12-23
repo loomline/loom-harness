@@ -6,7 +6,7 @@ use futures::future::Either;
 
 use crate::error::LoomError;
 use crate::event::{ModelEvent, RetryOutcome};
-use crate::middleware::{Middleware, ModelCallNext};
+use crate::middleware::{Middleware, MiddlewarePoint, ModelCallNext};
 use crate::provider::{ModelRequest, ModelStream};
 
 /// Retry policy for model calls: the single owner of retry decisions in the
@@ -122,6 +122,18 @@ impl Default for RetryMiddleware {
 
 #[async_trait]
 impl Middleware for RetryMiddleware {
+    fn name(&self) -> &str {
+        "retry"
+    }
+
+    fn max_next_calls(&self, point: MiddlewarePoint) -> Option<u32> {
+        if point == MiddlewarePoint::ModelCall {
+            Some(self.config.max_retries.saturating_add(2))
+        } else {
+            None
+        }
+    }
+
     async fn model_call(&self, request: ModelRequest, next: ModelCallNext) -> ModelStream {
         let config = self.config.clone();
         Box::pin(

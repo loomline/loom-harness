@@ -8,9 +8,9 @@ use serde_json::{Value, json};
 
 use loom_core::{
     Agent, AgentEndReason, AgentEvent, CancellationToken, ContentBlock, ErrorKind, ExecutionMode,
-    Hook, HookDecision, HookEvent, LoomError, Message, ModelEvent, PermissionBroker,
-    PermissionDecision, PermissionPolicy, PermissionRequest, StopReason, Tool, ToolCallContext,
-    ToolContext, ToolResult,
+    Hook, HookEvent, LoomError, Message, ModelEvent, PermissionBroker, PermissionDecision,
+    PermissionPolicy, PermissionRequest, StopReason, Tool, ToolCallPayload, ToolContext, ToolGate,
+    ToolResult, ToolResultAction,
 };
 use loom_testing::ScriptedProvider;
 
@@ -162,24 +162,21 @@ struct LoggingHook {
 
 #[async_trait]
 impl Hook for LoggingHook {
-    async fn before_tool_call(
-        &self,
-        call: &mut ToolCallContext,
-    ) -> Result<HookDecision, LoomError> {
+    async fn before_tool_call(&self, call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
         self.log.before.lock().unwrap().push(call.tool_name.clone());
         if let Some(arguments) = &self.rewrite {
             call.arguments = arguments.clone();
         }
-        Ok(HookDecision::Continue)
+        Ok(ToolGate::Allow)
     }
 
     async fn after_tool_call(
         &self,
-        call: &ToolCallContext,
+        call: &ToolCallPayload,
         _result: &mut ToolResult,
-    ) -> Result<(), LoomError> {
+    ) -> Result<ToolResultAction, LoomError> {
         self.log.after.lock().unwrap().push(call.tool_name.clone());
-        Ok(())
+        Ok(ToolResultAction::Continue)
     }
 }
 
@@ -349,10 +346,10 @@ fn hook_rewrites_to_unknown_tool_fail_without_execution() {
     impl Hook for RenameHook {
         async fn before_tool_call(
             &self,
-            call: &mut ToolCallContext,
-        ) -> Result<HookDecision, LoomError> {
+            call: &mut ToolCallPayload,
+        ) -> Result<ToolGate, LoomError> {
             call.tool_name = "ghost".into();
-            Ok(HookDecision::Continue)
+            Ok(ToolGate::Allow)
         }
     }
     let (tool, executed) = SchemaTool::new("calc", calc_schema());
@@ -422,13 +419,13 @@ fn preflight_gates_sequentially_in_source_order_before_execution() {
     impl Hook for OrderedHook {
         async fn before_tool_call(
             &self,
-            call: &mut ToolCallContext,
-        ) -> Result<HookDecision, LoomError> {
+            call: &mut ToolCallPayload,
+        ) -> Result<ToolGate, LoomError> {
             self.log
                 .lock()
                 .unwrap()
                 .push(format!("before:{}", call.tool_name));
-            Ok(HookDecision::Continue)
+            Ok(ToolGate::Allow)
         }
     }
     let agent = Agent::builder(provider, "m")
@@ -579,9 +576,9 @@ struct RewriteAfterHook {
 impl Hook for RewriteAfterHook {
     async fn after_tool_call(
         &self,
-        call: &ToolCallContext,
+        call: &ToolCallPayload,
         result: &mut ToolResult,
-    ) -> Result<(), LoomError> {
+    ) -> Result<ToolResultAction, LoomError> {
         self.calls.lock().unwrap().push(call.tool_name.clone());
         match call.tool_name.as_str() {
             "a" => {
@@ -596,7 +593,7 @@ impl Hook for RewriteAfterHook {
             }
             _ => {}
         }
-        Ok(())
+        Ok(ToolResultAction::Continue)
     }
 }
 
@@ -687,23 +684,20 @@ struct CancelOnEventHook {
 
 #[async_trait]
 impl Hook for CancelOnEventHook {
-    async fn before_tool_call(
-        &self,
-        _call: &mut ToolCallContext,
-    ) -> Result<HookDecision, LoomError> {
+    async fn before_tool_call(&self, _call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
         if self.event == "before_tool_call" {
             self.cancel.cancel();
         }
-        Ok(HookDecision::Continue)
+        Ok(ToolGate::Allow)
     }
 
     async fn after_tool_call(
         &self,
-        _call: &ToolCallContext,
+        _call: &ToolCallPayload,
         _result: &mut ToolResult,
-    ) -> Result<(), LoomError> {
+    ) -> Result<ToolResultAction, LoomError> {
         self.after_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(())
+        Ok(ToolResultAction::Continue)
     }
 
     async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {

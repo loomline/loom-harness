@@ -5,10 +5,10 @@ use std::collections::BTreeSet;
 use async_trait::async_trait;
 use futures::StreamExt;
 use loom_core::{
-    ContextTransform, ErrorKind, ErrorPhase, Hook, HookDecision, LoomError, Message, Middleware,
-    ModelCallNext, ModelEvent, ModelParams, ModelRequest, ModelSelectionAction,
-    ModelSelectionContext, ModelStream, PromptSection, ProviderHeaderContext, ToolCallContext,
-    ToolLoadout, ToolResult,
+    ContextTransform, ErrorKind, ErrorPhase, Hook, LoomError, Message, Middleware, ModelCallNext,
+    ModelEvent, ModelParams, ModelRequest, ModelSelectionAction, ModelSelectionContext,
+    ModelStream, PromptSection, ProviderHeaderContext, ToolCallPayload, ToolGate, ToolLoadout,
+    ToolResult, ToolResultAction, Verdict,
 };
 use loom_ext::abi::AbiExecutionScope;
 use serde_json::{Value, json};
@@ -86,17 +86,18 @@ impl RpcAbiHook {
 
 #[async_trait]
 impl Hook for RpcAbiHook {
-    async fn before_tool_call(
-        &self,
-        call: &mut ToolCallContext,
-    ) -> Result<HookDecision, LoomError> {
+    async fn before_tool_call(&self, call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
         if !self.supports("before_tool_call") {
-            return Ok(HookDecision::Continue);
+            return Ok(ToolGate::Allow);
         }
         let payload = json!({
             "call_id": call.call_id,
             "tool_name": call.tool_name,
             "arguments": call.arguments,
+            "origin": call.origin.as_ref().map(ToString::to_string),
+            "namespace": call.namespace,
+            "exposure": call.exposure,
+            "annotations": call.annotations,
         });
         let value = self
             .call_hook("before_tool_call", payload, Some(&call.cancel))
@@ -111,29 +112,46 @@ impl Hook for RpcAbiHook {
         if let Some(tool_name) = response.tool_name {
             call.tool_name = tool_name;
         }
+        let rewritten_args = response.arguments.clone();
         if let Some(arguments) = response.arguments {
             call.arguments = arguments;
         }
-        parse_hook_decision(&response.decision, response.reason)
+        match parse_hook_decision(&response.decision, response.reason)? {
+            Verdict::Continue => match rewritten_args {
+                Some(arguments) => Ok(ToolGate::Rewrite { arguments }),
+                None => Ok(ToolGate::Allow),
+            },
+            Verdict::Deny { reason } => Ok(ToolGate::DenyToModel { reason }),
+            Verdict::Ask { reason } => Ok(ToolGate::Ask { reason }),
+        }
     }
 
     async fn after_tool_call(
         &self,
-        call: &ToolCallContext,
+        call: &ToolCallPayload,
         result: &mut ToolResult,
-    ) -> Result<(), LoomError> {
+    ) -> Result<ToolResultAction, LoomError> {
         if !self.supports("after_tool_call") {
-            return Ok(());
+            return Ok(ToolResultAction::Continue);
         }
         let payload = json!({
             "call_id": call.call_id,
             "tool_name": call.tool_name,
             "arguments": call.arguments,
             "result": serde_json::to_value(&*result).unwrap_or(Value::Null),
+            "origin": call.origin.as_ref().map(ToString::to_string),
+            "namespace": call.namespace,
+            "exposure": call.exposure,
+            "annotations": call.annotations,
         });
         let value = self
             .call_hook("after_tool_call", payload, Some(&call.cancel))
             .await?;
+        if let Some(reason) = value.get("block").and_then(Value::as_str) {
+            return Ok(ToolResultAction::Block {
+                reason: reason.to_string(),
+            });
+        }
         if let Some(replacement) = value.get("replace_result").filter(|v| !v.is_null()) {
             let parsed: ToolResult =
                 serde_json::from_value(replacement.clone()).map_err(|error| {
@@ -143,9 +161,9 @@ impl Hook for RpcAbiHook {
                     )
                     .with_phase(ErrorPhase::Hook)
                 })?;
-            *result = parsed;
+            return Ok(ToolResultAction::Replace(parsed));
         }
-        Ok(())
+        Ok(ToolResultAction::Continue)
     }
 
     async fn on_system_prompt(&self, sections: &mut Vec<PromptSection>) -> Result<(), LoomError> {
@@ -196,9 +214,9 @@ impl Hook for RpcAbiHook {
     async fn before_provider_request(
         &self,
         request: &mut ModelRequest,
-    ) -> Result<HookDecision, LoomError> {
+    ) -> Result<Verdict, LoomError> {
         if !self.supports("before_provider_request") {
-            return Ok(HookDecision::Continue);
+            return Ok(Verdict::Continue);
         }
         let payload = serialize_model_request(request);
         let value = self
@@ -589,17 +607,15 @@ impl Middleware for RpcAbiMiddleware {
     }
 }
 
-fn parse_hook_decision(decision: &str, reason: Option<String>) -> Result<HookDecision, LoomError> {
+fn parse_hook_decision(decision: &str, reason: Option<String>) -> Result<Verdict, LoomError> {
     match decision {
-        "" | "continue" => Ok(HookDecision::Continue),
-        "deny" => Ok(HookDecision::Deny(
-            reason.unwrap_or_else(|| "denied by RPC hook".to_string()),
-        )),
-        "ask" => {
-            Ok(HookDecision::Ask(reason.unwrap_or_else(|| {
-                "approval requested by RPC hook".to_string()
-            })))
-        }
+        "" | "continue" => Ok(Verdict::Continue),
+        "deny" => Ok(Verdict::Deny {
+            reason: reason.unwrap_or_else(|| "denied by RPC hook".to_string()),
+        }),
+        "ask" => Ok(Verdict::Ask {
+            reason: reason.unwrap_or_else(|| "approval requested by RPC hook".to_string()),
+        }),
         other => Err(LoomError::new(
             ErrorKind::Upstream,
             format!("unknown hook decision `{other}`"),

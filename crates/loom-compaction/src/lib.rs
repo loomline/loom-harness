@@ -7,6 +7,7 @@ pub use budget::{
     DEFAULT_S3_RETRIEVAL_MAX_TOKENS, DEFAULT_SAFETY_MARGIN_TOKENS,
 };
 
+use std::future::Future;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -15,6 +16,7 @@ use futures::StreamExt;
 use loom_core::CancellationToken;
 use loom_core::error::{ErrorKind, LoomError};
 use loom_core::event::{CompactionOutcome, CompactionTrigger, ModelEvent};
+use loom_core::hooks::{HookEvent, HookRegistry, Verdict};
 use loom_core::message::{ContentBlock, MediaKind, Message};
 use loom_core::middleware::{Middleware, ModelCallNext};
 use loom_core::provider::{ModelRequest, ModelStream};
@@ -147,6 +149,74 @@ fn estimate_blocks_chars(blocks: &[ContentBlock]) -> usize {
     })
 }
 
+/// Evaluate `compact.before` (`Gate`, `FailClosed`).
+///
+/// Returns `Ok(true)` when compaction may proceed, or `Ok(false)` when a hook
+/// vetoes compaction cleanly via `Verdict::Deny` or `Verdict::Ask`.
+pub async fn run_compact_before(
+    hooks: &HookRegistry,
+    messages: &[Message],
+    cancel: &CancellationToken,
+) -> Result<bool, LoomError> {
+    match hooks.compact_before_with_cancel(messages, cancel).await? {
+        Verdict::Continue => Ok(true),
+        Verdict::Deny { .. } | Verdict::Ask { .. } => Ok(false),
+    }
+}
+
+/// Resolve a compaction summary through `compact.summary` (`Claim`, `FailOpen`,
+/// quarantine-eligible), falling back to `default_summarizer` when no hook
+/// claims it or when a hook fails/times out. Emits `compact.after` or
+/// `compact.failed` notifications.
+pub async fn run_compact_summary_with_fallback<F, Fut>(
+    hooks: &HookRegistry,
+    messages: &[Message],
+    cancel: &CancellationToken,
+    default_summarizer: F,
+) -> Result<String, LoomError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<String, LoomError>>,
+{
+    let summary = match hooks.compact_summary_with_cancel(messages, cancel).await? {
+        Some(claimed) => claimed,
+        None => match default_summarizer().await {
+            Ok(text) => text,
+            Err(error) => {
+                let _ = hooks
+                    .emit_with_cancel(
+                        &HookEvent::CompactFailed {
+                            error: error.message.clone(),
+                        },
+                        cancel,
+                    )
+                    .await;
+                return Err(error);
+            }
+        },
+    };
+    let _ = hooks
+        .emit_with_cancel(
+            &HookEvent::CompactAfter {
+                summary_len: summary.len(),
+            },
+            cancel,
+        )
+        .await;
+    Ok(summary)
+}
+
+fn messages_summary_len(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .map(|block| match block {
+            ContentBlock::Text { text } => text.len(),
+            _ => 0,
+        })
+        .sum()
+}
+
 /// Middleware that proactively compacts on a token estimate and recovers from
 /// provider context-overflow errors by compacting and retrying the call.
 pub struct CompactionMiddleware {
@@ -154,6 +224,7 @@ pub struct CompactionMiddleware {
     max_overflow_retries: usize,
     check_before_call: bool,
     estimator: Arc<dyn TokenEstimator>,
+    hooks: Option<HookRegistry>,
 }
 
 impl CompactionMiddleware {
@@ -163,6 +234,7 @@ impl CompactionMiddleware {
             max_overflow_retries: 1,
             check_before_call: true,
             estimator: Arc::new(HeuristicTokenEstimator),
+            hooks: None,
         }
     }
 
@@ -182,6 +254,13 @@ impl CompactionMiddleware {
         self
     }
 
+    /// Attach a [`HookRegistry`] so `compact.before`, `compact.after`, and
+    /// `compact.failed` fire around compaction triggers.
+    pub fn with_hooks(mut self, hooks: HookRegistry) -> Self {
+        self.hooks = Some(hooks);
+        self
+    }
+
     pub fn max_overflow_retries(&self) -> usize {
         self.max_overflow_retries
     }
@@ -193,11 +272,16 @@ impl CompactionMiddleware {
 
 #[async_trait]
 impl Middleware for CompactionMiddleware {
+    fn name(&self) -> &str {
+        "compaction"
+    }
+
     async fn model_call(&self, request: ModelRequest, next: ModelCallNext) -> ModelStream {
         let handler = self.handler.clone();
         let max_retries = self.max_overflow_retries;
         let check_before_call = self.check_before_call;
         let estimator = self.estimator.clone();
+        let hooks = self.hooks.clone();
         let cancel = request.attempt.cancel.clone();
 
         Box::pin(
@@ -210,44 +294,101 @@ impl Middleware for CompactionMiddleware {
                         estimated_tokens: estimator.estimate_request_tokens(&request),
                     };
                     yield ModelEvent::CompactionStart { trigger: trigger.clone() };
-                    // A failing proactive check must not block the call: the
-                    // provider overflow path is the safety net.
-                    match handler.compact_with_cancel(trigger.clone(), &cancel).await {
-                        Ok(Some(messages)) => {
-                            yield ModelEvent::CompactionEnd {
-                                trigger,
-                                outcome: CompactionOutcome::Compacted,
-                                error: None,
-                            };
-                            if cancel.is_cancelled() {
-                                yield ModelEvent::Error(LoomError::cancel());
+                    let allowed = if let Some(ref hooks) = hooks {
+                        match run_compact_before(hooks, &request.messages, &cancel).await {
+                            Ok(allowed) => allowed,
+                            Err(e) => {
+                                let cancelled =
+                                    cancel.is_cancelled() || e.kind == ErrorKind::Cancelled;
+                                let _ = hooks
+                                    .emit_with_cancel(
+                                        &HookEvent::CompactFailed {
+                                            error: e.message.clone(),
+                                        },
+                                        &cancel,
+                                    )
+                                    .await;
+                                yield ModelEvent::CompactionEnd {
+                                    trigger: trigger.clone(),
+                                    outcome: CompactionOutcome::Failed,
+                                    error: Some(e),
+                                };
+                                if cancelled {
+                                    yield ModelEvent::Error(LoomError::cancel());
+                                    return;
+                                }
+                                false
+                            }
+                        }
+                    } else {
+                        true
+                    };
+                    if !allowed {
+                        yield ModelEvent::CompactionEnd {
+                            trigger,
+                            outcome: CompactionOutcome::Skipped,
+                            error: None,
+                        };
+                    } else {
+                        // A failing proactive check must not block the call: the
+                        // provider overflow path is the safety net.
+                        match handler.compact_with_cancel(trigger.clone(), &cancel).await {
+                            Ok(Some(messages)) => {
+                                if let Some(ref hooks) = hooks {
+                                    let _ = hooks
+                                        .emit_with_cancel(
+                                            &HookEvent::CompactAfter {
+                                                summary_len: messages_summary_len(&messages),
+                                            },
+                                            &cancel,
+                                        )
+                                        .await;
+                                }
+                                yield ModelEvent::CompactionEnd {
+                                    trigger,
+                                    outcome: CompactionOutcome::Compacted,
+                                    error: None,
+                                };
+                                if cancel.is_cancelled() {
+                                    yield ModelEvent::Error(LoomError::cancel());
+                                    return;
+                                }
+                                // Yield `ContextReplaced` and return cleanly so
+                                // `Agent` re-projects the compacted transcript
+                                // through the full pipeline instead of bypassing
+                                // hooks and outer middleware.
+                                yield ModelEvent::ContextReplaced { messages };
                                 return;
                             }
-                            // Yield `ContextReplaced` and return cleanly so
-                            // `Agent` re-projects the compacted transcript
-                            // through the full pipeline instead of bypassing
-                            // hooks and outer middleware.
-                            yield ModelEvent::ContextReplaced { messages };
-                            return;
-                        }
-                        Ok(None) => {
-                            yield ModelEvent::CompactionEnd {
-                                trigger,
-                                outcome: CompactionOutcome::Skipped,
-                                error: None,
-                            };
-                        }
-                        Err(e) => {
-                            let cancelled =
-                                cancel.is_cancelled() || e.kind == ErrorKind::Cancelled;
-                            yield ModelEvent::CompactionEnd {
-                                trigger,
-                                outcome: CompactionOutcome::Failed,
-                                error: Some(e),
-                            };
-                            if cancelled {
-                                yield ModelEvent::Error(LoomError::cancel());
-                                return;
+                            Ok(None) => {
+                                yield ModelEvent::CompactionEnd {
+                                    trigger,
+                                    outcome: CompactionOutcome::Skipped,
+                                    error: None,
+                                };
+                            }
+                            Err(e) => {
+                                let cancelled =
+                                    cancel.is_cancelled() || e.kind == ErrorKind::Cancelled;
+                                if let Some(ref hooks) = hooks {
+                                    let _ = hooks
+                                        .emit_with_cancel(
+                                            &HookEvent::CompactFailed {
+                                                error: e.message.clone(),
+                                            },
+                                            &cancel,
+                                        )
+                                        .await;
+                                }
+                                yield ModelEvent::CompactionEnd {
+                                    trigger,
+                                    outcome: CompactionOutcome::Failed,
+                                    error: Some(e),
+                                };
+                                if cancelled {
+                                    yield ModelEvent::Error(LoomError::cancel());
+                                    return;
+                                }
                             }
                         }
                     }
@@ -258,6 +399,7 @@ impl Middleware for CompactionMiddleware {
                 }
 
                 let overflow_attempt = request.overflow_compaction_attempt;
+                let overflow_messages = request.messages.clone();
                 let mut stream = next(request).await;
                 // Only the first event is inspected: once content has been
                 // emitted the caller has seen it, so a retry would duplicate it.
@@ -270,8 +412,61 @@ impl Middleware for CompactionMiddleware {
                                 attempt: overflow_attempt + 1,
                             };
                             yield ModelEvent::CompactionStart { trigger: trigger.clone() };
+                            let allowed = if let Some(ref hooks) = hooks {
+                                match run_compact_before(hooks, &overflow_messages, &cancel).await {
+                                    Ok(allowed) => allowed,
+                                    Err(e) => {
+                                        let cancelled = cancel.is_cancelled()
+                                            || e.kind == ErrorKind::Cancelled;
+                                        let _ = hooks
+                                            .emit_with_cancel(
+                                                &HookEvent::CompactFailed {
+                                                    error: e.message.clone(),
+                                                },
+                                                &cancel,
+                                            )
+                                            .await;
+                                        yield ModelEvent::CompactionEnd {
+                                            trigger,
+                                            outcome: CompactionOutcome::Failed,
+                                            error: Some(e),
+                                        };
+                                        yield ModelEvent::Error(if cancelled {
+                                            LoomError::cancel()
+                                        } else {
+                                            err
+                                        });
+                                        return;
+                                    }
+                                }
+                            } else {
+                                true
+                            };
+                            if !allowed {
+                                yield ModelEvent::CompactionEnd {
+                                    trigger,
+                                    outcome: CompactionOutcome::Skipped,
+                                    error: None,
+                                };
+                                yield ModelEvent::Error(if cancel.is_cancelled() {
+                                    LoomError::cancel()
+                                } else {
+                                    err
+                                });
+                                return;
+                            }
                             match handler.compact_with_cancel(trigger.clone(), &cancel).await {
                                 Ok(Some(messages)) => {
+                                    if let Some(ref hooks) = hooks {
+                                        let _ = hooks
+                                            .emit_with_cancel(
+                                                &HookEvent::CompactAfter {
+                                                    summary_len: messages_summary_len(&messages),
+                                                },
+                                                &cancel,
+                                            )
+                                            .await;
+                                    }
                                     yield ModelEvent::CompactionEnd {
                                         trigger,
                                         outcome: CompactionOutcome::Compacted,
@@ -298,6 +493,16 @@ impl Middleware for CompactionMiddleware {
                                 Err(e) => {
                                     let cancelled = cancel.is_cancelled()
                                         || e.kind == ErrorKind::Cancelled;
+                                    if let Some(ref hooks) = hooks {
+                                        let _ = hooks
+                                            .emit_with_cancel(
+                                                &HookEvent::CompactFailed {
+                                                    error: e.message.clone(),
+                                                },
+                                                &cancel,
+                                            )
+                                            .await;
+                                    }
                                     yield ModelEvent::CompactionEnd {
                                         trigger,
                                         outcome: CompactionOutcome::Failed,

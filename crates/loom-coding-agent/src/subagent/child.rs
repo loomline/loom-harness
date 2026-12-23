@@ -506,9 +506,17 @@ impl SubagentHost {
         let child_provider_name = context.provider_name.clone();
         let child_model = context.model.clone();
         let child_params = context.params.clone();
+        let mut child_hooks = context.hooks_for_child_run();
+        if let Some(budget) = &context.budget
+            && !context.config.disabled_builtins().is_middleware("budget")
+        {
+            child_hooks.add(Arc::new(crate::budget::BudgetUsageHook::new(Arc::clone(
+                budget,
+            ))));
+        }
         let mut builder = Agent::builder(child_provider, child_model.clone())
             .toolkit(context.toolkit.clone())
-            .hooks(context.hooks_for_child_run())
+            .hooks(child_hooks)
             .params(child_params)
             .max_turns(max_turns)
             .system_prompt(system_prompt.clone())

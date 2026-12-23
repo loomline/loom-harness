@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use crate::event::MessageDelta;
-use crate::message::{ContentBlock, Message, StopReason};
+use crate::message::{ContentBlock, Message, StopReason, Usage};
 use crate::streaming_json::parse_partial_json;
 
 #[derive(Default)]
@@ -21,6 +21,7 @@ pub(crate) struct PartialAssistant {
     blocks: BTreeMap<usize, PartialBlock>,
     provider: Option<String>,
     model: Option<String>,
+    usage: Option<Usage>,
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +49,7 @@ impl PartialAssistant {
         let mut partial = Self {
             provider: message.provider.clone(),
             model: message.model.clone(),
+            usage: message.usage,
             ..Self::default()
         };
         for (index, block) in message.content.iter().enumerate() {
@@ -182,6 +184,7 @@ impl PartialAssistant {
             blocks,
             provider,
             model,
+            usage,
         } = self;
         let content = blocks
             .into_values()
@@ -218,6 +221,7 @@ impl PartialAssistant {
         message.stop_reason = Some(stop_reason);
         message.provider = provider;
         message.model = model;
+        message.usage = usage;
         message
     }
 }

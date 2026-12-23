@@ -8,8 +8,8 @@ use futures::executor::block_on;
 use serde_json::{Value, json};
 
 use loom_core::{
-    Agent, AgentEvent, CancellationToken, ContentBlock, ErrorKind, ExecutionMode, Hook, HookEvent,
-    LoomError, Message, ModelEvent, Tool, ToolContext, ToolResult,
+    Agent, AgentEvent, CancellationToken, ContentBlock, ExecutionMode, Hook, HookEvent, LoomError,
+    Message, ModelEvent, Tool, ToolContext, ToolResult,
 };
 use loom_testing::ScriptedProvider;
 
@@ -151,7 +151,9 @@ impl Hook for FailToolEndHook {
         if let HookEvent::ToolCallEnd { tool_name, .. } = event
             && tool_name == "a"
         {
-            return Err(LoomError::new(ErrorKind::Internal, "tool end hook failed"));
+            // Normal Notify errors fail open; a panic aborts the batch and
+            // must cancel sibling tool tokens.
+            panic!("tool end hook failed");
         }
         Ok(())
     }

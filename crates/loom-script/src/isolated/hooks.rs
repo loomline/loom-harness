@@ -3,9 +3,9 @@
 use async_trait::async_trait;
 use loom_core::{
     AgentInput, CancellationToken, ContentBlock, ContextItem, ContextTransform, ErrorKind,
-    ErrorPhase, Hook, HookDecision, LoomError, Message, ModelRequest, ModelSelectionAction,
-    ModelSelectionContext, PromptSection, ProviderHeaderContext, RequestContext, ToolCallContext,
-    ToolCallPayload, ToolLoadout, ToolResult, ToolResultAction,
+    ErrorPhase, Hook, LoomError, Message, ModelRequest, ModelSelectionAction,
+    ModelSelectionContext, PromptSection, ProviderHeaderContext, RequestContext, ToolCallPayload,
+    ToolGate, ToolLoadout, ToolResult, ToolResultAction, Verdict,
 };
 use loom_ext::abi::AbiExecutionScope;
 use serde::Serialize;
@@ -208,7 +208,7 @@ impl Hook for IsolatedHook {
     async fn before_provider_request(
         &self,
         request: &mut ModelRequest,
-    ) -> Result<HookDecision, LoomError> {
+    ) -> Result<Verdict, LoomError> {
         for entry in self.hooks_for(IsolatedHookKind::BeforeProviderRequest) {
             let mut payload = Map::new();
             payload.insert("type".to_string(), json!(entry.event_name));
@@ -242,8 +242,8 @@ impl Hook for IsolatedHook {
             {
                 match decision {
                     Decision::Continue => continue,
-                    Decision::Deny(reason) => return Ok(HookDecision::Deny(reason)),
-                    Decision::Ask(reason) => return Ok(HookDecision::Ask(reason)),
+                    Decision::Deny(reason) => return Ok(Verdict::Deny { reason }),
+                    Decision::Ask(reason) => return Ok(Verdict::Ask { reason }),
                     Decision::Modify => {
                         let mut candidate = request.clone();
                         apply_modify_before_model(&map, &mut candidate)
@@ -257,9 +257,15 @@ impl Hook for IsolatedHook {
                 match deny {
                     JsonValue::Null | JsonValue::Bool(false) => {}
                     JsonValue::Bool(true) => {
-                        return Ok(HookDecision::Deny("denied by extension".to_string()));
+                        return Ok(Verdict::Deny {
+                            reason: "denied by extension".to_string(),
+                        });
                     }
-                    JsonValue::String(reason) => return Ok(HookDecision::Deny(reason.clone())),
+                    JsonValue::String(reason) => {
+                        return Ok(Verdict::Deny {
+                            reason: reason.clone(),
+                        });
+                    }
                     other => {
                         return Err(self.fail(
                             entry,
@@ -275,7 +281,7 @@ impl Hook for IsolatedHook {
             apply_modify_before_model(&map, &mut candidate).map_err(|e| self.fail(entry, e))?;
             *request = candidate;
         }
-        Ok(HookDecision::Continue)
+        Ok(Verdict::Continue)
     }
 
     async fn after_provider_response(&self, message: &mut Message) -> Result<(), LoomError> {
@@ -318,35 +324,7 @@ impl Hook for IsolatedHook {
         Ok(())
     }
 
-    async fn before_tool_call(
-        &self,
-        call: &mut ToolCallContext,
-    ) -> Result<HookDecision, LoomError> {
-        for entry in self.hooks_for(IsolatedHookKind::BeforeToolCall) {
-            let payload = json!({
-                "type": entry.event_name,
-                "tool_call_id": call.call_id,
-                "tool_name": call.tool_name,
-                "arguments": call.arguments,
-            });
-            let reply = self.call(entry, payload, call.cancel.clone()).await?;
-            let mut tool_name = call.tool_name.clone();
-            let mut arguments = call.arguments.clone();
-            if let Some(decision) =
-                apply_before_tool_reply(self, entry, reply, &mut tool_name, &mut arguments)?
-            {
-                return Ok(decision);
-            }
-            call.tool_name = tool_name;
-            call.arguments = arguments;
-        }
-        Ok(HookDecision::Continue)
-    }
-
-    async fn before_tool_call_typed(
-        &self,
-        call: &mut ToolCallPayload,
-    ) -> Result<HookDecision, LoomError> {
+    async fn before_tool_call(&self, call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
         for entry in self.hooks_for(IsolatedHookKind::BeforeToolCall) {
             let payload = typed_tool_event(entry, call, None);
             let reply = self.call(entry, payload, call.cancel.clone()).await?;
@@ -360,39 +338,10 @@ impl Hook for IsolatedHook {
             call.tool_name = tool_name;
             call.arguments = arguments;
         }
-        Ok(HookDecision::Continue)
+        Ok(ToolGate::Allow)
     }
 
     async fn after_tool_call(
-        &self,
-        call: &ToolCallContext,
-        result: &mut ToolResult,
-    ) -> Result<(), LoomError> {
-        for entry in self.hooks_for(IsolatedHookKind::AfterToolCall) {
-            let payload = json!({
-                "type": entry.event_name,
-                "tool_call_id": call.call_id,
-                "tool_name": call.tool_name,
-                "arguments": call.arguments,
-                "result": self.serialize(entry, "result", &*result)?,
-            });
-            let reply = self.call(entry, payload, call.cancel.clone()).await?;
-            match parse_after_tool_reply(self, entry, result, reply)? {
-                AfterToolOutcome::Continue => {}
-                AfterToolOutcome::Replace(replacement) => *result = replacement,
-                AfterToolOutcome::Block(reason) => {
-                    *result = ToolResult::error_kind(
-                        ErrorKind::Permission,
-                        format!("tool result blocked: {reason}"),
-                    );
-                    return Ok(());
-                }
-            }
-        }
-        Ok(())
-    }
-
-    async fn after_tool_call_action(
         &self,
         call: &ToolCallPayload,
         result: &mut ToolResult,
@@ -404,7 +353,7 @@ impl Hook for IsolatedHook {
             match parse_after_tool_reply(self, entry, result, reply)? {
                 AfterToolOutcome::Continue => {}
                 AfterToolOutcome::Replace(replacement) => *result = replacement,
-                AfterToolOutcome::Block(reason) => return Ok(ToolResultAction::Block(reason)),
+                AfterToolOutcome::Block(reason) => return Ok(ToolResultAction::Block { reason }),
             }
         }
         Ok(ToolResultAction::Continue)

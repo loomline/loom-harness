@@ -50,10 +50,11 @@ fn failing_turn_end_hook_is_not_invoked_twice() {
         1,
         "the TurnEnd hook is attempted once even when it fails"
     );
+    // Notify hooks fail open under the unified hook contract.
     assert_eq!(
         events.last(),
         Some(&AgentEvent::AgentEnd {
-            reason: AgentEndReason::Error
+            reason: AgentEndReason::Completed
         })
     );
 }

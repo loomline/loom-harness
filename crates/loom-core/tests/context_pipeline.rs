@@ -7,9 +7,9 @@ use serde_json::{Value, json};
 
 use loom_core::{
     Agent, AgentEndReason, AgentEvent, CancellationToken, ContentBlock, ContextTransform, Hook,
-    HookDecision, HookEvent, LoomError, Message, Middleware, ModelCallNext, ModelEvent,
-    ModelParams, ModelRequest, ModelStream, PromptSection, Role, SystemPrompt, SystemPromptNext,
-    Tool, ToolContext, ToolResult,
+    HookEvent, LoomError, Message, Middleware, ModelCallNext, ModelEvent, ModelParams,
+    ModelRequest, ModelStream, PromptSection, Role, SystemPrompt, SystemPromptNext, Tool,
+    ToolContext, ToolResult, Verdict,
 };
 use loom_testing::ScriptedProvider;
 
@@ -129,7 +129,7 @@ impl Hook for PipelineHook {
     async fn before_provider_request(
         &self,
         request: &mut ModelRequest,
-    ) -> Result<HookDecision, LoomError> {
+    ) -> Result<Verdict, LoomError> {
         self.log
             .lock()
             .unwrap()
@@ -148,7 +148,7 @@ impl Hook for PipelineHook {
             request.params.max_tokens.unwrap_or(0),
             last,
         ));
-        Ok(HookDecision::Continue)
+        Ok(Verdict::Continue)
     }
 
     async fn after_provider_response(&self, message: &mut Message) -> Result<(), LoomError> {
@@ -497,7 +497,7 @@ fn convert_to_llm_error_ends_run_before_provider_request() {
 
 struct GateHook {
     name: &'static str,
-    decision: HookDecision,
+    decision: Verdict,
     log: Arc<Mutex<Vec<String>>>,
     capture: Option<Arc<Mutex<Option<String>>>>,
 }
@@ -507,7 +507,7 @@ impl Hook for GateHook {
     async fn before_provider_request(
         &self,
         request: &mut ModelRequest,
-    ) -> Result<HookDecision, LoomError> {
+    ) -> Result<Verdict, LoomError> {
         self.log.lock().unwrap().push(self.name.to_string());
         if let Some(capture) = &self.capture {
             *capture.lock().unwrap() = Some(format!(
@@ -526,12 +526,17 @@ impl Hook for GateHook {
 #[test]
 fn provider_gate_hooks_run_in_order_and_first_non_continue_wins() {
     for decision in [
-        HookDecision::Deny("blocked".into()),
-        HookDecision::Ask("needs approval".into()),
+        Verdict::Deny {
+            reason: "blocked".into(),
+        },
+        Verdict::Ask {
+            reason: "needs approval".into(),
+        },
     ] {
-        let reason = match &decision {
-            HookDecision::Deny(reason) | HookDecision::Ask(reason) => reason.clone(),
-            HookDecision::Continue => unreachable!(),
+        let expected = match &decision {
+            Verdict::Deny { reason } => format!("model call denied: {reason}"),
+            Verdict::Ask { reason } => format!("model call denied: approval required: {reason}"),
+            Verdict::Continue => unreachable!(),
         };
         let log = Arc::new(Mutex::new(Vec::new()));
         let capture = Arc::new(Mutex::new(None));
@@ -550,7 +555,7 @@ fn provider_gate_hooks_run_in_order_and_first_non_continue_wins() {
             }))
             .hook(Arc::new(GateHook {
                 name: "first",
-                decision: HookDecision::Continue,
+                decision: Verdict::Continue,
                 log: log.clone(),
                 capture: Some(capture.clone()),
             }))
@@ -562,7 +567,7 @@ fn provider_gate_hooks_run_in_order_and_first_non_continue_wins() {
             }))
             .hook(Arc::new(GateHook {
                 name: "third",
-                decision: HookDecision::Continue,
+                decision: Verdict::Continue,
                 log: log.clone(),
                 capture: None,
             }))
@@ -582,10 +587,7 @@ fn provider_gate_hooks_run_in_order_and_first_non_continue_wins() {
             vec![
                 AgentEvent::AgentStart,
                 AgentEvent::Error {
-                    error: LoomError::new(
-                        loom_core::ErrorKind::Permission,
-                        format!("model call denied: {reason}")
-                    ),
+                    error: LoomError::new(loom_core::ErrorKind::Permission, expected),
                 },
                 AgentEvent::AgentEnd {
                     reason: AgentEndReason::Error

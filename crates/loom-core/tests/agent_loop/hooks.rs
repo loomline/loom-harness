@@ -6,7 +6,9 @@ use serde_json::json;
 use loom_core::agent::Agent;
 use loom_core::error::LoomError;
 use loom_core::event::{AgentEndReason, AgentEvent, ModelEvent};
-use loom_core::hooks::{ContextTransform, Hook, HookDecision, ToolCallContext};
+use loom_core::hooks::{
+    ContextTransform, Hook, ToolCallPayload, ToolGate, ToolResultAction, Verdict,
+};
 use loom_core::message::{AgentInput, ContentBlock, Message, Role, ToolResult};
 use loom_core::provider::ModelRequest;
 use loom_testing::ScriptedProvider;
@@ -54,13 +56,13 @@ impl Hook for RecordingHook {
     async fn before_provider_request(
         &self,
         request: &mut ModelRequest,
-    ) -> Result<HookDecision, LoomError> {
+    ) -> Result<Verdict, LoomError> {
         self.log
             .lock()
             .unwrap()
             .push(format!("before_provider_request:{}", request.model));
         request.params.temperature = Some(0.5);
-        Ok(HookDecision::Continue)
+        Ok(Verdict::Continue)
     }
 
     async fn after_provider_response(&self, message: &mut Message) -> Result<(), LoomError> {
@@ -74,28 +76,27 @@ impl Hook for RecordingHook {
         Ok(())
     }
 
-    async fn before_tool_call(
-        &self,
-        call: &mut ToolCallContext,
-    ) -> Result<HookDecision, LoomError> {
+    async fn before_tool_call(&self, call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
         self.log
             .lock()
             .unwrap()
             .push(format!("before_tool_call:{}", call.tool_name));
         if call.tool_name == "denied" {
-            return Ok(HookDecision::Deny("policy".into()));
+            return Ok(ToolGate::DenyToModel {
+                reason: "policy".into(),
+            });
         }
         if call.tool_name == "echo" {
             call.arguments = json!({"value": 99});
         }
-        Ok(HookDecision::Continue)
+        Ok(ToolGate::Allow)
     }
 
     async fn after_tool_call(
         &self,
-        call: &ToolCallContext,
+        call: &ToolCallPayload,
         result: &mut ToolResult,
-    ) -> Result<(), LoomError> {
+    ) -> Result<ToolResultAction, LoomError> {
         self.log
             .lock()
             .unwrap()
@@ -103,7 +104,7 @@ impl Hook for RecordingHook {
         if call.tool_name == "echo" {
             result.content = vec![ContentBlock::text("rewritten-result")];
         }
-        Ok(())
+        Ok(ToolResultAction::Continue)
     }
 }
 

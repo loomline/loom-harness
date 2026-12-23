@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 
 use loom_core::{
     Agent, AgentEndReason, AgentEvent, AgentInput, CancellationToken, ContentBlock, ErrorKind,
-    Hook, LoomError, Message, ModelEvent, Role, StopReason, Tool, ToolCallContext, ToolContext,
-    ToolResult, normalize_request_messages,
+    Hook, LoomError, Message, ModelEvent, Role, StopReason, Tool, ToolContext, ToolResult,
+    normalize_request_messages,
 };
 use loom_testing::ScriptedProvider;
 
@@ -70,19 +70,19 @@ struct RecordingToolHooks {
 impl Hook for RecordingToolHooks {
     async fn before_tool_call(
         &self,
-        call: &mut ToolCallContext,
-    ) -> Result<loom_core::HookDecision, LoomError> {
+        call: &mut loom_core::ToolCallPayload,
+    ) -> Result<loom_core::ToolGate, LoomError> {
         self.before.lock().unwrap().push(call.call_id.clone());
-        Ok(loom_core::HookDecision::Continue)
+        Ok(loom_core::ToolGate::Allow)
     }
 
     async fn after_tool_call(
         &self,
-        call: &ToolCallContext,
+        call: &loom_core::ToolCallPayload,
         _result: &mut ToolResult,
-    ) -> Result<(), LoomError> {
+    ) -> Result<loom_core::ToolResultAction, LoomError> {
         self.after.lock().unwrap().push(call.call_id.clone());
-        Ok(())
+        Ok(loom_core::ToolResultAction::Continue)
     }
 }
 

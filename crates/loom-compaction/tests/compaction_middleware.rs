@@ -768,8 +768,8 @@ fn retry_over_compaction_retains_context_replaced_and_updates_agent_transcript()
 #[test]
 fn compaction_reprojection_reruns_projector_hooks_outer_middleware_and_normalize() {
     use loom_core::{
-        ArtifactRef, ContextItem, ContextTransform, ContextTrust, Hook, HookDecision, MediaKind,
-        MediaSource, MessageProvenance, ProjectionInput, RequestContext, RequestProjector, Role,
+        ArtifactRef, ContextItem, ContextTransform, ContextTrust, Hook, MediaKind, MediaSource,
+        MessageProvenance, ProjectionInput, RequestContext, RequestProjector, Role, Verdict,
     };
 
     struct RecordingProjector {
@@ -827,12 +827,12 @@ fn compaction_reprojection_reruns_projector_hooks_outer_middleware_and_normalize
         async fn before_provider_request(
             &self,
             _request: &mut ModelRequest,
-        ) -> Result<HookDecision, LoomError> {
+        ) -> Result<Verdict, LoomError> {
             self.stages
                 .lock()
                 .unwrap()
                 .push("before_provider_request".into());
-            Ok(HookDecision::Continue)
+            Ok(Verdict::Continue)
         }
     }
 

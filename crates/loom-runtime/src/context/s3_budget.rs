@@ -25,8 +25,7 @@ use loom_compaction::{
     estimate_content_tokens, media_token_estimate,
 };
 use loom_core::{
-    ContentBlock, ContextItem, Hook, HookDecision, LoomError, Message, MessageProvenance,
-    ModelRequest,
+    ContentBlock, ContextItem, Hook, LoomError, Message, MessageProvenance, ModelRequest, Verdict,
 };
 use serde::{Deserialize, Serialize};
 
@@ -791,7 +790,7 @@ impl Hook for RuntimeRequestHook {
     async fn before_provider_request(
         &self,
         request: &mut ModelRequest,
-    ) -> Result<HookDecision, LoomError> {
+    ) -> Result<Verdict, LoomError> {
         let s3_config = *self.s3_budget.lock().unwrap_or_else(|e| e.into_inner());
         let stats = S3BudgetGate::new(s3_config).apply_messages(&mut request.ephemeral_tail);
         if let Some(formatter) = self
@@ -816,7 +815,7 @@ impl Hook for RuntimeRequestHook {
                 request.prompt_cache_key = Some(deterministic_session_cache_key(&session_id));
             }
         }
-        Ok(HookDecision::Continue)
+        Ok(Verdict::Continue)
     }
 }
 

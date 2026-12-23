@@ -13,9 +13,10 @@ use crate::error::{ErrorKind, ErrorPhase, LoomError};
 use crate::event::ModelEvent;
 use crate::execution::ModelAttemptContext;
 use crate::guard::{guard_hook, guard_sync, guarded, panic_error};
-use crate::hooks::{ContextTransform, HookDecision, HookEvent, HookRegistry, RequestContext};
+use crate::hooks::{ContextTransform, HookEvent, HookRegistry, RequestContext, Verdict};
 use crate::message::{Message, Role};
 use crate::middleware::MiddlewareRegistry;
+use crate::permission::{PermissionBroker, PermissionDecision, PermissionMode, PermissionRequest};
 use crate::prompt::SystemPrompt;
 use crate::provider::{ModelParams, ModelProvider, ModelRequest, ModelStream};
 use crate::tool::ToolDefinition;
@@ -71,6 +72,8 @@ pub(crate) struct AssembleRequestArgs<'a> {
     pub reprojection_attempt: usize,
     pub overflow_compaction_attempt: usize,
     pub emit_system_prompt_assembled: bool,
+    pub permission_mode: &'a PermissionMode,
+    pub permission_broker: Option<&'a Arc<dyn PermissionBroker>>,
     pub turn_span: &'a tracing::Span,
 }
 
@@ -104,14 +107,21 @@ pub(crate) async fn assemble_model_request(
         tools: args.tool_definitions,
         params: args.params,
     };
-    guard_hook(args.hooks.transform_context(&mut context))
-        .instrument(args.turn_span.clone())
-        .await?;
+    let cancel = &args.attempt.cancel;
+    guard_hook(
+        args.hooks
+            .transform_context_with_cancel(&mut context, cancel),
+    )
+    .instrument(args.turn_span.clone())
+    .await?;
 
     if args.emit_system_prompt_assembled {
-        guard_hook(args.hooks.emit(&HookEvent::SystemPromptAssembled {
-            prompt: args.rendered_system.to_string(),
-        }))
+        guard_hook(args.hooks.emit_with_cancel(
+            &HookEvent::SystemPromptAssembled {
+                prompt: args.rendered_system.to_string(),
+            },
+            cancel,
+        ))
         .instrument(args.turn_span.clone())
         .await?;
     }
@@ -122,9 +132,12 @@ pub(crate) async fn assemble_model_request(
         tools: args.tool_definitions,
         params: args.params,
     };
-    let context_items = guard_hook(args.hooks.request_context(&request_context))
-        .instrument(args.turn_span.clone())
-        .await?;
+    let context_items = guard_hook(
+        args.hooks
+            .request_context_with_cancel(&request_context, cancel),
+    )
+    .instrument(args.turn_span.clone())
+    .await?;
     // Materialize S3 request_context items into `ephemeral_tail` so they stay
     // structurally separate from S1+S2 (`request.messages`) and never interfere
     // with S2 tool-call pairing or provider history cache breakpoints.
@@ -133,9 +146,12 @@ pub(crate) async fn assemble_model_request(
         .map(|item| Message::new(Role::User, item.content).with_provenance(item.provenance))
         .collect();
 
-    guard_hook(args.hooks.convert_to_llm(&mut request_messages))
-        .instrument(args.turn_span.clone())
-        .await?;
+    guard_hook(
+        args.hooks
+            .convert_to_llm_with_cancel(&mut request_messages, cancel),
+    )
+    .instrument(args.turn_span.clone())
+    .await?;
     crate::normalize::normalize_request_messages(&mut request_messages);
 
     let mut request = ModelRequest {
@@ -155,13 +171,49 @@ pub(crate) async fn assemble_model_request(
         overflow_compaction_attempt: args.overflow_compaction_attempt,
     };
 
-    match guard_hook(args.hooks.before_provider_request(&mut request))
-        .instrument(args.turn_span.clone())
-        .await?
+    match guard_hook(
+        args.hooks
+            .before_provider_request_with_cancel(&mut request, cancel),
+    )
+    .instrument(args.turn_span.clone())
+    .await?
     {
-        HookDecision::Continue => Ok(request),
-        // Model calls have no approval channel; both Deny and Ask fail closed.
-        HookDecision::Deny(reason) | HookDecision::Ask(reason) => Err(model_call_denied(&reason)),
+        Verdict::Continue => Ok(request),
+        Verdict::Deny { reason } => Err(model_call_denied(&reason)),
+        // C2: route `model.request` Ask through the permission broker; fail
+        // closed without a broker or on denial/ask/error.
+        Verdict::Ask { reason } => {
+            let Some(broker) = args.permission_broker else {
+                return Err(model_call_denied(&format!("approval required: {reason}")));
+            };
+            if cancel.is_cancelled() {
+                return Err(LoomError::cancel());
+            }
+            let perm_request = PermissionRequest::new(
+                args.attempt.model_call_id.clone(),
+                "model.request",
+                serde_json::json!({ "model": request.model, "reason": reason }),
+                args.permission_mode.clone(),
+                false,
+            );
+            let approval = guarded(ErrorPhase::Setup, "permission broker", async {
+                broker.request_approval(&perm_request).await
+            });
+            futures::pin_mut!(approval);
+            let cancel_fut = cancel.cancelled();
+            futures::pin_mut!(cancel_fut);
+            match futures::future::select(approval, cancel_fut).await {
+                Either::Right(_) => Err(LoomError::cancel()),
+                Either::Left((Ok(PermissionDecision::Allow), _)) => Ok(request),
+                Either::Left((Ok(PermissionDecision::Deny { reason }), _)) => {
+                    Err(model_call_denied(&reason))
+                }
+                Either::Left((Ok(PermissionDecision::Ask { reason }), _)) => {
+                    Err(model_call_denied(&format!("approval required: {reason}")))
+                }
+                Either::Left((Err(error), _)) => Err(model_call_denied(&error.message)),
+            }
+        }
     }
 }
 
@@ -173,22 +225,46 @@ pub(crate) enum StartStreamOutcome {
 
 /// Start one model stream through the middleware onion, guaranteeing that
 /// `normalize_request_messages` runs at the innermost provider boundary right
-/// before `provider.stream(req)` even if a hook or middleware mutated messages.
+/// before `provider.stream(req)` and emitting `model.attempt_start` /
+/// `model.attempt_end` around every physical provider attempt (including retries).
 pub(crate) async fn start_model_stream(
     provider: &Arc<dyn ModelProvider>,
     middlewares: &MiddlewareRegistry,
+    hooks: &HookRegistry,
     request: ModelRequest,
     cancel: &CancellationToken,
     model_span: &tracing::Span,
 ) -> StartStreamOutcome {
     let provider_for_call = Arc::clone(provider);
+    let hooks_for_call = hooks.clone();
     let call_fut = middlewares.run_model_call(request, move |mut req| {
         let provider = Arc::clone(&provider_for_call);
+        let hooks = hooks_for_call.clone();
         Box::pin(async move {
+            let attempt_model = req.model.clone();
+            let model_call_id = req.attempt.model_call_id.clone();
+            let attempt_num = req.attempt.attempt;
+            let attempt_cancel = req.attempt.cancel.clone();
+            if let Err(error) = guard_hook(hooks.emit_with_cancel(
+                &HookEvent::ModelAttemptStart {
+                    model: attempt_model.clone(),
+                    model_call_id: model_call_id.clone(),
+                    attempt: attempt_num,
+                },
+                &attempt_cancel,
+            ))
+            .await
+            {
+                let stream: ModelStream =
+                    Box::pin(futures::stream::once(
+                        async move { ModelEvent::Error(error) },
+                    ));
+                return stream;
+            }
             // Provider panics are contained here (sync construction) or in
             // next_or_cancel (stream polling) and surface as a terminal stream
             // error with phase Stream.
-            match guarded(ErrorPhase::Stream, "model provider", async move {
+            let inner = match guarded(ErrorPhase::Stream, "model provider", async move {
                 crate::normalize::normalize_request_messages(&mut req.messages);
                 provider.stream(req)
             })
@@ -196,13 +272,78 @@ pub(crate) async fn start_model_stream(
             {
                 Ok(stream) => stream,
                 Err(error) => {
+                    let _ = guard_hook(hooks.emit_with_cancel(
+                        &HookEvent::ModelAttemptEnd {
+                            model: attempt_model,
+                            model_call_id,
+                            attempt: attempt_num,
+                            adopted: false,
+                            error: Some(error.message.clone()),
+                        },
+                        &attempt_cancel,
+                    ))
+                    .await;
                     let stream: ModelStream =
                         Box::pin(futures::stream::once(
                             async move { ModelEvent::Error(error) },
                         ));
-                    stream
+                    return stream;
                 }
-            }
+            };
+            let stream: ModelStream = Box::pin(async_stream::stream! {
+                let mut inner = inner;
+                let mut settled = false;
+                while let Some(event) = inner.next().await {
+                    if !settled {
+                        match &event {
+                            ModelEvent::Message(_) => {
+                                settled = true;
+                                let _ = guard_hook(hooks.emit_with_cancel(
+                                    &HookEvent::ModelAttemptEnd {
+                                        model: attempt_model.clone(),
+                                        model_call_id: model_call_id.clone(),
+                                        attempt: attempt_num,
+                                        adopted: true,
+                                        error: None,
+                                    },
+                                    &attempt_cancel,
+                                ))
+                                .await;
+                            }
+                            ModelEvent::Error(err) => {
+                                settled = true;
+                                let _ = guard_hook(hooks.emit_with_cancel(
+                                    &HookEvent::ModelAttemptEnd {
+                                        model: attempt_model.clone(),
+                                        model_call_id: model_call_id.clone(),
+                                        attempt: attempt_num,
+                                        adopted: false,
+                                        error: Some(err.message.clone()),
+                                    },
+                                    &attempt_cancel,
+                                ))
+                                .await;
+                            }
+                            _ => {}
+                        }
+                    }
+                    yield event;
+                }
+                if !settled {
+                    let _ = guard_hook(hooks.emit_with_cancel(
+                        &HookEvent::ModelAttemptEnd {
+                            model: attempt_model,
+                            model_call_id,
+                            attempt: attempt_num,
+                            adopted: false,
+                            error: Some("stream ended without terminal message".to_string()),
+                        },
+                        &attempt_cancel,
+                    ))
+                    .await;
+                }
+            });
+            stream
         })
     });
     let guarded_call = guarded(ErrorPhase::Middleware, "middleware", call_fut);

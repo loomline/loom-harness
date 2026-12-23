@@ -6,8 +6,8 @@ use futures::executor::block_on;
 use serde_json::{Value, json};
 
 use loom_core::{
-    Agent, AgentEndReason, AgentEvent, CancellationToken, ContentBlock, ErrorKind, Hook, HookEvent,
-    LoomError, MediaKind, MediaSource, Message, ModelEvent, Role, StopReason,
+    Agent, AgentEndReason, AgentEvent, CancellationToken, ContentBlock, ErrorKind, Hook, LoomError,
+    MediaKind, MediaSource, Message, ModelEvent, Role, StopReason,
 };
 use loom_testing::ScriptedProvider;
 
@@ -15,11 +15,11 @@ struct FailModelCallEndHook;
 
 #[async_trait]
 impl Hook for FailModelCallEndHook {
-    async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
-        if matches!(event, HookEvent::ModelCallEnd { .. }) {
-            return Err(LoomError::new(ErrorKind::Internal, "model end hook failed"));
-        }
-        Ok(())
+    async fn after_provider_response(&self, _message: &mut Message) -> Result<(), LoomError> {
+        Err(LoomError::new(
+            ErrorKind::Internal,
+            "after_provider_response failed",
+        ))
     }
 }
 

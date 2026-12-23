@@ -8,7 +8,7 @@ use loom_core::agent::Agent;
 use loom_core::cancellation::CancellationToken;
 use loom_core::error::ErrorKind;
 use loom_core::hooks::ToolCallContext;
-use loom_core::hooks::{Hook, HookDecision, HookRegistry, ToolCallPayload, ToolResultAction};
+use loom_core::hooks::{Hook, HookRegistry, ToolCallPayload, ToolGate, ToolResultAction};
 use loom_core::message::ToolResult;
 use loom_core::middleware::{Middleware, ToolCallNext};
 use loom_core::permission::{PermissionDecision, PermissionPolicy, PermissionRequest};
@@ -109,15 +109,15 @@ struct RecordHook {
 
 #[async_trait]
 impl Hook for RecordHook {
-    async fn before_tool_call_typed(
+    async fn before_tool_call(
         &self,
         call: &mut ToolCallPayload,
-    ) -> Result<HookDecision, loom_core::LoomError> {
+    ) -> Result<ToolGate, loom_core::LoomError> {
         self.payloads.lock().unwrap().push(call.clone());
-        Ok(HookDecision::Continue)
+        Ok(ToolGate::Allow)
     }
 
-    async fn after_tool_call_action(
+    async fn after_tool_call(
         &self,
         _call: &ToolCallPayload,
         result: &mut ToolResult,
@@ -293,7 +293,9 @@ fn nested_execution_after_hook_block_replaces_result() {
     let mut hooks = HookRegistry::new();
     hooks.add(Arc::new(RecordHook {
         payloads,
-        after: Some(ToolResultAction::Block("nope".into())),
+        after: Some(ToolResultAction::Block {
+            reason: "nope".into(),
+        }),
     }));
     let provider = Arc::new(ScriptedProvider::new(Vec::new()));
     let agent = Agent::builder(provider, "model")

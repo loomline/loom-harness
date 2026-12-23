@@ -8,8 +8,8 @@ use loom_compaction::{
     CHARS_PER_TOKEN_ESTIMATE, estimate_content_tokens, estimate_messages_tokens,
 };
 use loom_core::{
-    AgentEndReason, CancellationToken, ContentBlock, ContextItem, ContextTrust, Hook, HookDecision,
-    LoomError, Message, MessageProvenance, ModelRequest, RequestContext,
+    AgentEndReason, CancellationToken, ContentBlock, ContextItem, ContextTrust, Hook, LoomError,
+    Message, MessageProvenance, ModelRequest, RequestContext, Verdict,
 };
 use loom_evals::{
     Expect, ScenarioHost, evaluate_request_assertions, parse_scenario, run_scenario_with,
@@ -433,12 +433,12 @@ impl Hook for ProvenanceFormattingHook {
     async fn before_provider_request(
         &self,
         request: &mut ModelRequest,
-    ) -> Result<HookDecision, LoomError> {
+    ) -> Result<Verdict, LoomError> {
         let formatter = DefaultProvenanceFormatter;
         for msg in &mut request.ephemeral_tail {
             formatter.format_s3_message(msg);
         }
-        Ok(HookDecision::Continue)
+        Ok(Verdict::Continue)
     }
 }
 

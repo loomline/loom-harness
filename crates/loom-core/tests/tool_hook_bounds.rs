@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use loom_core::{
     Agent, AgentEndReason, AgentEvent, CancellationToken, ContentBlock, ErrorKind, Hook, LoomError,
-    Message, ModelEvent, Tool, ToolCallContext, ToolContext, ToolResult,
+    Message, ModelEvent, Tool, ToolContext, ToolResult,
 };
 use loom_testing::ScriptedProvider;
 
@@ -46,11 +46,11 @@ struct HangingAfterHook;
 impl Hook for HangingAfterHook {
     async fn after_tool_call(
         &self,
-        _call: &ToolCallContext,
+        _call: &loom_core::ToolCallPayload,
         _result: &mut ToolResult,
-    ) -> Result<(), LoomError> {
+    ) -> Result<loom_core::ToolResultAction, LoomError> {
         futures::future::pending::<()>().await;
-        Ok(())
+        Ok(loom_core::ToolResultAction::Continue)
     }
 }
 
@@ -174,13 +174,13 @@ struct BlockThenCancelAfterHook;
 impl Hook for BlockThenCancelAfterHook {
     async fn after_tool_call(
         &self,
-        call: &ToolCallContext,
+        call: &loom_core::ToolCallPayload,
         _result: &mut ToolResult,
-    ) -> Result<(), LoomError> {
+    ) -> Result<loom_core::ToolResultAction, LoomError> {
         std::thread::sleep(Duration::from_millis(40));
         call.cancel.cancel();
         futures::future::pending::<()>().await;
-        Ok(())
+        Ok(loom_core::ToolResultAction::Continue)
     }
 }
 

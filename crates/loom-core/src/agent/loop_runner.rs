@@ -12,8 +12,8 @@ use crate::error::{ErrorKind, ErrorPhase, LoomError};
 use crate::event::{AgentEndReason, AgentEvent, CompactionOutcome, CompactionTrigger, ModelEvent};
 use crate::execution::InvocationContext;
 use crate::guard::{guard_hook, guard_sync, guarded};
-use crate::hooks::HookEvent;
-use crate::message::{AgentInput, ContentBlock, Message, StopReason};
+use crate::hooks::{DEFAULT_MAX_CONTINUATIONS, HookEvent, TurnControl};
+use crate::message::{AgentInput, ContentBlock, Message, Role, StopReason};
 use crate::projector::{
     AssembleRequestArgs, NextEvent, StartStreamOutcome, assemble_model_request, next_or_cancel,
     record_model_error, start_model_stream,
@@ -59,30 +59,76 @@ pub(super) fn run_agent_loop(
         };
 
         yield AgentEvent::AgentStart;
-        if let Err(e) = guard_hook(hooks.emit(&HookEvent::AgentStart)).await {
+        if let Err(e) = guard_hook(hooks.emit_with_cancel(&HookEvent::AgentStart, &cancel)).await {
+            let reason = if cancel.is_cancelled() || e.kind == ErrorKind::Cancelled {
+                AgentEndReason::Cancelled
+            } else {
+                yield AgentEvent::Error { error: e };
+                AgentEndReason::Error
+            };
             steering.close();
-            let _ = guard_hook(
-                hooks.emit(&HookEvent::AgentEnd {
-                    reason: AgentEndReason::Error,
-                }),
-            )
+            let _ = guard_hook(hooks.emit(&HookEvent::AgentEnd {
+                reason: reason.clone(),
+            }))
             .await;
-            yield AgentEvent::Error { error: e };
-            yield AgentEvent::AgentEnd { reason: AgentEndReason::Error };
+            yield AgentEvent::AgentEnd { reason: reason.clone() };
+            let _ = guard_hook(hooks.emit(&HookEvent::RunSettled { reason })).await;
             return;
         }
 
-        if let Err(e) = guard_hook(hooks.transform_input(&mut input)).await {
+        if let Err(e) = guard_hook(hooks.transform_input_with_cancel(&mut input, &cancel)).await {
+            let reason = if cancel.is_cancelled() || e.kind == ErrorKind::Cancelled {
+                AgentEndReason::Cancelled
+            } else {
+                yield AgentEvent::Error { error: e };
+                AgentEndReason::Error
+            };
             steering.close();
-            let _ = guard_hook(
-                hooks.emit(&HookEvent::AgentEnd {
-                    reason: AgentEndReason::Error,
-                }),
-            )
+            let _ = guard_hook(hooks.emit(&HookEvent::AgentEnd {
+                reason: reason.clone(),
+            }))
             .await;
-            yield AgentEvent::Error { error: e };
-            yield AgentEvent::AgentEnd { reason: AgentEndReason::Error };
+            yield AgentEvent::AgentEnd { reason: reason.clone() };
+            let _ = guard_hook(hooks.emit(&HookEvent::RunSettled { reason })).await;
             return;
+        }
+
+        // `input.claim`: allow hooks to consume the input without calling the model.
+        if !input.is_empty() {
+            match guard_hook(hooks.claim_input_with_cancel(&input, &cancel)).await {
+                Ok(Some(_claimed)) => {
+                    steering.close();
+                    let _ = guard_hook(hooks.emit(&HookEvent::AgentEnd {
+                        reason: AgentEndReason::Completed,
+                    }))
+                    .await;
+                    yield AgentEvent::AgentEnd {
+                        reason: AgentEndReason::Completed,
+                    };
+                    let _ = guard_hook(hooks.emit(&HookEvent::RunSettled {
+                        reason: AgentEndReason::Completed,
+                    }))
+                    .await;
+                    return;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let reason = if cancel.is_cancelled() || e.kind == ErrorKind::Cancelled {
+                        AgentEndReason::Cancelled
+                    } else {
+                        yield AgentEvent::Error { error: e };
+                        AgentEndReason::Error
+                    };
+                    steering.close();
+                    let _ = guard_hook(hooks.emit(&HookEvent::AgentEnd {
+                        reason: reason.clone(),
+                    }))
+                    .await;
+                    yield AgentEvent::AgentEnd { reason: reason.clone() };
+                    let _ = guard_hook(hooks.emit(&HookEvent::RunSettled { reason })).await;
+                    return;
+                }
+            }
         }
 
         let mut messages = context;
@@ -97,6 +143,7 @@ pub(super) fn run_agent_loop(
         let mut undelivered_steers: Vec<AgentInput> = Vec::new();
 
         let mut turn: usize = 0;
+        let mut consecutive_continuations: usize = 0;
         let mut assistant: Option<PartialAssistant> = None;
         let mut turn_open = false;
         let mut open_turn = 0usize;
@@ -117,14 +164,31 @@ pub(super) fn run_agent_loop(
                 let drained = steering.drain_all();
                 undelivered_steers.extend(drained.iter().cloned());
                 for mut input in drained {
-                    if let Err(e) = guard_hook(hooks.transform_input(&mut input))
+                    if let Err(e) = guard_hook(hooks.transform_input_with_cancel(&mut input, &cancel))
                         .instrument(turn_span.clone())
                         .await
                     {
+                        if cancel.is_cancelled() || e.kind == ErrorKind::Cancelled {
+                            break 'run AgentEndReason::Cancelled;
+                        }
                         yield AgentEvent::Error { error: e };
                         break 'run AgentEndReason::Error;
                     }
                     if !input.is_empty() {
+                        match guard_hook(hooks.claim_input_with_cancel(&input, &cancel))
+                            .instrument(turn_span.clone())
+                            .await
+                        {
+                            Ok(Some(_)) => continue,
+                            Ok(None) => {}
+                            Err(e) => {
+                                if cancel.is_cancelled() || e.kind == ErrorKind::Cancelled {
+                                    break 'run AgentEndReason::Cancelled;
+                                }
+                                yield AgentEvent::Error { error: e };
+                                break 'run AgentEndReason::Error;
+                            }
+                        }
                         let message = input.to_user_message();
                         messages.push(message.clone());
                         pending_user_events.push(message);
@@ -133,10 +197,13 @@ pub(super) fn run_agent_loop(
             }
 
             let mut prompt = config.system_prompt.clone();
-            if let Err(e) = guard_hook(hooks.on_system_prompt(&mut prompt.sections))
+            if let Err(e) = guard_hook(hooks.on_system_prompt_with_cancel(&mut prompt.sections, &cancel))
                 .instrument(turn_span.clone())
                 .await
             {
+                if cancel.is_cancelled() || e.kind == ErrorKind::Cancelled {
+                    break 'run AgentEndReason::Cancelled;
+                }
                 yield AgentEvent::Error { error: e };
                 break 'run AgentEndReason::Error;
             }
@@ -165,10 +232,13 @@ pub(super) fn run_agent_loop(
                             break 'run AgentEndReason::Error;
                         }
                     };
-                    if let Err(e) = guard_hook(hooks.tool_loadout(&mut loadout))
+                    if let Err(e) = guard_hook(hooks.tool_loadout_with_cancel(&mut loadout, &cancel))
                         .instrument(turn_span.clone())
                         .await
                     {
+                        if cancel.is_cancelled() || e.kind == ErrorKind::Cancelled {
+                            break 'run AgentEndReason::Cancelled;
+                        }
                         yield AgentEvent::Error { error: e };
                         break 'run AgentEndReason::Error;
                     }
@@ -239,12 +309,17 @@ pub(super) fn run_agent_loop(
                     reprojection_attempt,
                     overflow_compaction_attempt,
                     emit_system_prompt_assembled: reprojection_attempt == 0,
+                    permission_mode: &config.permission_mode,
+                    permission_broker: config.permission_broker.as_ref(),
                     turn_span: &turn_span,
                 })
                 .await
                 {
                     Ok(request) => request,
                     Err(error) => {
+                        if cancel.is_cancelled() || error.kind == ErrorKind::Cancelled {
+                            break 'run AgentEndReason::Cancelled;
+                        }
                         yield AgentEvent::Error { error };
                         break 'run AgentEndReason::Error;
                     }
@@ -255,10 +330,14 @@ pub(super) fn run_agent_loop(
                     turn_open = true;
                     open_turn = turn;
                     turn_end_hook_attempted = false;
-                    if let Err(e) = guard_hook(hooks.emit(&HookEvent::TurnStart { turn }))
-                        .instrument(turn_span.clone())
-                        .await
+                    if let Err(e) =
+                        guard_hook(hooks.emit_with_cancel(&HookEvent::TurnStart { turn }, &cancel))
+                            .instrument(turn_span.clone())
+                            .await
                     {
+                        if cancel.is_cancelled() || e.kind == ErrorKind::Cancelled {
+                            break 'run AgentEndReason::Cancelled;
+                        }
                         yield AgentEvent::Error { error: e };
                         break 'run AgentEndReason::Error;
                     }
@@ -282,12 +361,18 @@ pub(super) fn run_agent_loop(
                     yield AgentEvent::MessageStart {
                         message: Message::assistant(Vec::new()),
                     };
-                    if let Err(e) = guard_hook(hooks.emit(&HookEvent::ModelCallStart {
-                        model: request.model.clone(),
-                    }))
+                    if let Err(e) = guard_hook(hooks.emit_with_cancel(
+                        &HookEvent::ModelCallStart {
+                            model: request.model.clone(),
+                        },
+                        &cancel,
+                    ))
                     .instrument(turn_span.clone())
                     .await
                     {
+                        if cancel.is_cancelled() || e.kind == ErrorKind::Cancelled {
+                            break 'run AgentEndReason::Cancelled;
+                        }
                         yield AgentEvent::Error { error: e };
                         break 'run AgentEndReason::Error;
                     }
@@ -304,6 +389,7 @@ pub(super) fn run_agent_loop(
                 let mut model_stream = match start_model_stream(
                     &provider,
                     &middlewares,
+                    &hooks,
                     request,
                     &cancel,
                     &model_span,
@@ -367,22 +453,31 @@ pub(super) fn run_agent_loop(
                                     *partial = PartialAssistant::from_message(&msg);
                                 }
                                 if let Err(e) =
-                                    guard_hook(hooks.after_provider_response(&mut msg))
+                                    guard_hook(hooks.after_provider_response_with_cancel(&mut msg, &cancel))
                                         .instrument(turn_span.clone())
                                         .await
                                 {
+                                    if cancel.is_cancelled() || e.kind == ErrorKind::Cancelled {
+                                        break 'run AgentEndReason::Cancelled;
+                                    }
                                     yield AgentEvent::Error { error: e };
                                     break 'run AgentEndReason::Error;
                                 }
                                 if let Some(partial) = assistant.as_mut() {
                                     *partial = PartialAssistant::from_message(&msg);
                                 }
-                                if let Err(e) = guard_hook(hooks.emit(&HookEvent::ModelCallEnd {
-                                    message: msg.clone(),
-                                }))
+                                if let Err(e) = guard_hook(hooks.emit_with_cancel(
+                                    &HookEvent::ModelCallEnd {
+                                        message: msg.clone(),
+                                    },
+                                    &cancel,
+                                ))
                                 .instrument(turn_span.clone())
                                 .await
                                 {
+                                    if cancel.is_cancelled() || e.kind == ErrorKind::Cancelled {
+                                        break 'run AgentEndReason::Cancelled;
+                                    }
                                     yield AgentEvent::Error { error: e };
                                     break 'run AgentEndReason::Error;
                                 }
@@ -453,21 +548,6 @@ pub(super) fn run_agent_loop(
                     }
                 }
             };
-
-            match guarded(
-                ErrorPhase::Middleware,
-                "middleware",
-                middlewares.run_after_assistant_message(&assistant),
-            )
-            .instrument(turn_span.clone())
-            .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) | Err(error) => {
-                    yield AgentEvent::Error { error };
-                    break 'run AgentEndReason::Error;
-                }
-            }
 
             let tool_calls: Vec<ToolCallSpec> = assistant
                 .content
@@ -594,11 +674,46 @@ pub(super) fn run_agent_loop(
                 }
             }
 
+            if has_tool_calls {
+                consecutive_continuations = 0;
+            }
+            let continuation_active = consecutive_continuations > 0;
             turn_end_hook_attempted = true;
-            if let Err(e) = guard_hook(hooks.emit(&HookEvent::TurnEnd { turn }))
+            let mut force_continue_requested = false;
+            match guard_hook(hooks.on_turn_end_with_cancel(turn, continuation_active, &cancel))
                 .instrument(turn_span.clone())
                 .await
             {
+                Ok(action) => {
+                    for item in action.items {
+                        let message = Message::new(Role::User, item.content)
+                            .with_provenance(item.provenance);
+                        messages.push(message.clone());
+                        yield AgentEvent::MessageStart {
+                            message: message.clone(),
+                        };
+                        yield AgentEvent::MessageEnd { message };
+                    }
+                    if action.control == TurnControl::ForceContinue {
+                        force_continue_requested = true;
+                    }
+                }
+                Err(e) => {
+                    if cancel.is_cancelled() || e.kind == ErrorKind::Cancelled {
+                        break 'run AgentEndReason::Cancelled;
+                    }
+                    yield AgentEvent::Error { error: e };
+                    break 'run AgentEndReason::Error;
+                }
+            }
+            if let Err(e) =
+                guard_hook(hooks.emit_with_cancel(&HookEvent::TurnEnd { turn }, &cancel))
+                    .instrument(turn_span.clone())
+                    .await
+            {
+                if cancel.is_cancelled() || e.kind == ErrorKind::Cancelled {
+                    break 'run AgentEndReason::Cancelled;
+                }
                 yield AgentEvent::Error { error: e };
                 break 'run AgentEndReason::Error;
             }
@@ -619,6 +734,49 @@ pub(super) fn run_agent_loop(
             }
             if has_tool_calls {
                 continue 'run;
+            }
+            let mut continuation_cap_hit = false;
+            if force_continue_requested {
+                if consecutive_continuations < DEFAULT_MAX_CONTINUATIONS {
+                    consecutive_continuations += 1;
+                    continue 'run;
+                }
+                hooks.record_continuation_cap_refusal();
+                continuation_cap_hit = true;
+            }
+            if !continuation_cap_hit && steering.is_empty() {
+                let continuation_active = consecutive_continuations > 0;
+                match guard_hook(hooks.before_settle_with_cancel(continuation_active, &cancel))
+                    .instrument(turn_span.clone())
+                    .await
+                {
+                    Ok(Some(action)) => {
+                        for item in action.items {
+                            let message = Message::new(Role::User, item.content)
+                                .with_provenance(item.provenance);
+                            messages.push(message.clone());
+                            yield AgentEvent::MessageStart {
+                                message: message.clone(),
+                            };
+                            yield AgentEvent::MessageEnd { message };
+                        }
+                        if action.control == TurnControl::ForceContinue {
+                            if consecutive_continuations < DEFAULT_MAX_CONTINUATIONS {
+                                consecutive_continuations += 1;
+                                continue 'run;
+                            }
+                            hooks.record_continuation_cap_refusal();
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        if cancel.is_cancelled() || e.kind == ErrorKind::Cancelled {
+                            break 'run AgentEndReason::Cancelled;
+                        }
+                        yield AgentEvent::Error { error: e };
+                        break 'run AgentEndReason::Error;
+                    }
+                }
             }
             if steering.close_if_empty() {
                 break 'run AgentEndReason::Completed;
@@ -646,18 +804,28 @@ pub(super) fn run_agent_loop(
             yield AgentEvent::TurnEnd { turn: open_turn };
         }
 
-        match guard_hook(hooks.emit(&HookEvent::AgentEnd {
+        let settled_reason = match guard_hook(hooks.emit(&HookEvent::AgentEnd {
             reason: end_reason.clone(),
         }))
         .await
         {
-            Ok(()) => yield AgentEvent::AgentEnd { reason: end_reason },
+            Ok(()) => {
+                yield AgentEvent::AgentEnd {
+                    reason: end_reason.clone(),
+                };
+                end_reason
+            }
             Err(e) => {
                 yield AgentEvent::Error { error: e };
                 yield AgentEvent::AgentEnd {
                     reason: AgentEndReason::Error,
                 };
+                AgentEndReason::Error
             }
-        }
+        };
+        let _ = guard_hook(hooks.emit(&HookEvent::RunSettled {
+            reason: settled_reason,
+        }))
+        .await;
     })
 }

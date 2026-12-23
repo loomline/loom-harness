@@ -3,14 +3,13 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::StreamExt;
 use loom_core::middleware::ModelCallNext;
-use loom_core::{LoomError, Message, Middleware, ModelEvent, ModelRequest, ModelStream};
+use loom_core::{Hook, LoomError, Message, Middleware, ModelEvent, ModelRequest, ModelStream};
 use loom_subagent::RolloutBudget;
 
-/// Request-only reminder injection and rollout budget enforcement. Reminders
-/// are recomputed from remaining tokens on each request and never persisted.
-/// Usage is charged in `after_assistant_message` so the final assistant message
-/// and its `EntryKind::Usage` entry are persisted before exhaustion halts the
-/// run (skipping any tool calls on that final message).
+/// Request-only reminder injection and pre-call rollout budget enforcement.
+/// Reminders are recomputed from remaining tokens on each request and never
+/// persisted. Usage recording and post-response exhaustion checks run through
+/// [`BudgetUsageHook`] on the `model.response` hook (`after_provider_response`).
 pub struct BudgetMiddleware {
     budget: Arc<RolloutBudget>,
 }
@@ -29,6 +28,10 @@ impl BudgetMiddleware {
 
 #[async_trait]
 impl Middleware for BudgetMiddleware {
+    fn name(&self) -> &str {
+        "budget"
+    }
+
     async fn model_call(&self, mut request: ModelRequest, next: ModelCallNext) -> ModelStream {
         if let Err(error) = self.budget.check_exhausted() {
             return futures::stream::once(async move { ModelEvent::Error(error) }).boxed();
@@ -41,8 +44,23 @@ impl Middleware for BudgetMiddleware {
         }
         next(request).await
     }
+}
 
-    async fn after_assistant_message(&self, message: &Message) -> Result<(), LoomError> {
+/// Post-response hook that charges assistant message usage against the shared
+/// [`RolloutBudget`] and halts the run cleanly when exhausted.
+pub struct BudgetUsageHook {
+    budget: Arc<RolloutBudget>,
+}
+
+impl BudgetUsageHook {
+    pub fn new(budget: Arc<RolloutBudget>) -> Self {
+        Self { budget }
+    }
+}
+
+#[async_trait]
+impl Hook for BudgetUsageHook {
+    async fn after_provider_response(&self, message: &mut Message) -> Result<(), LoomError> {
         if let Some(usage) = &message.usage {
             self.budget.record_usage(usage);
         }

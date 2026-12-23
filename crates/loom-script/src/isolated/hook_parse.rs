@@ -1,9 +1,9 @@
 //! Parsing and payload-formatting helpers for [`super::hooks::IsolatedHook`].
 
 use loom_core::{
-    AgentInput, ContentBlock, ContextItem, ContextTrust, ErrorKind, ErrorPhase, HookDecision,
-    LoomError, Message, MessageProvenance, ModelParams, ModelSelectionContext, ThinkingConfig,
-    ToolAnnotations, ToolCallPayload, ToolExposure, ToolLoadout, ToolResult, ToolSpec,
+    AgentInput, ContentBlock, ContextItem, ContextTrust, ErrorKind, ErrorPhase, LoomError, Message,
+    MessageProvenance, ModelParams, ModelSelectionContext, ThinkingConfig, ToolAnnotations,
+    ToolCallPayload, ToolExposure, ToolGate, ToolLoadout, ToolResult, ToolSpec,
 };
 use serde_json::{Map, Value as JsonValue, json};
 
@@ -138,7 +138,7 @@ pub(crate) fn apply_before_tool_reply(
     reply: LuaReply,
     tool_name: &mut String,
     arguments: &mut JsonValue,
-) -> Result<Option<HookDecision>, LoomError> {
+) -> Result<Option<ToolGate>, LoomError> {
     if reply.is_pass() {
         return Ok(None);
     }
@@ -153,8 +153,8 @@ pub(crate) fn apply_before_tool_reply(
     {
         match decision {
             Decision::Continue => return Ok(None),
-            Decision::Deny(reason) => return Ok(Some(HookDecision::Deny(reason))),
-            Decision::Ask(reason) => return Ok(Some(HookDecision::Ask(reason))),
+            Decision::Deny(reason) => return Ok(Some(ToolGate::DenyToModel { reason })),
+            Decision::Ask(reason) => return Ok(Some(ToolGate::Ask { reason })),
             Decision::Modify => {
                 apply_tool_rewrite(map, tool_name, arguments).map_err(|e| hook.fail(entry, e))?;
                 return Ok(None);
@@ -165,9 +165,15 @@ pub(crate) fn apply_before_tool_reply(
         match deny {
             JsonValue::Null | JsonValue::Bool(false) => {}
             JsonValue::Bool(true) => {
-                return Ok(Some(HookDecision::Deny("denied by extension".to_string())));
+                return Ok(Some(ToolGate::DenyToModel {
+                    reason: "denied by extension".to_string(),
+                }));
             }
-            JsonValue::String(reason) => return Ok(Some(HookDecision::Deny(reason.clone()))),
+            JsonValue::String(reason) => {
+                return Ok(Some(ToolGate::DenyToModel {
+                    reason: reason.clone(),
+                }));
+            }
             other => {
                 return Err(hook.fail(
                     entry,

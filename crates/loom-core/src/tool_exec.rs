@@ -13,7 +13,7 @@ use crate::execution::{
     OperationCommitPort, OperationKind,
 };
 use crate::guard::{guard_hook, guard_sync, guarded};
-use crate::hooks::{HookDecision, HookRegistry, ToolCallContext, ToolCallPayload};
+use crate::hooks::{HookRegistry, ToolCallContext, ToolCallPayload, ToolGate};
 use crate::message::ToolResult;
 use crate::middleware::MiddlewareRegistry;
 use crate::permission::{PermissionBroker, PermissionDecision, PermissionRequest};
@@ -55,6 +55,9 @@ pub(crate) enum PreflightOutcome {
     },
     Result {
         result: ToolResult,
+    },
+    Abort {
+        error: LoomError,
     },
     Cancelled,
 }
@@ -308,7 +311,7 @@ pub(crate) async fn preflight_tool_call(
             };
         }
     };
-    let hook_result = guard_hook(hooks.before_tool_call_typed_with(&mut payload, |payload| {
+    let hook_result = guard_hook(hooks.before_tool_call_with(&mut payload, |payload| {
         refresh_payload(payload, tools, origins)
     }))
     .await;
@@ -324,14 +327,26 @@ pub(crate) async fn preflight_tool_call(
                 result: ToolResult::with_error(error.clone(), format!("tool hook error: {error}")),
             };
         }
-        Ok(HookDecision::Deny(reason)) => {
+        Ok(ToolGate::DenyToModel { reason }) => {
             cancel_guard.disarm();
             return PreflightOutcome::Result {
                 result: denied(&reason),
             };
         }
-        Ok(HookDecision::Ask(reason)) => Some(reason),
-        Ok(HookDecision::Continue) => None,
+        Ok(ToolGate::AbortRun { reason }) => {
+            cancel_guard.disarm();
+            return PreflightOutcome::Abort {
+                error: LoomError::new(
+                    ErrorKind::Permission,
+                    format!("tool gate aborted run: {reason}"),
+                )
+                .with_retryable(false)
+                .with_phase(ErrorPhase::Hook)
+                .with_details(serde_json::json!({ "code": "tool_gate_abort" })),
+            };
+        }
+        Ok(ToolGate::Ask { reason }) => Some(reason),
+        Ok(ToolGate::Allow | ToolGate::Rewrite { .. }) => None,
     };
 
     // A hook may rewrite the tool name or arguments. Resolve the effective
@@ -727,7 +742,7 @@ async fn execute_tool_call_inner(
         };
         let hook_outcome = {
             let hook = Box::pin(guard_hook(
-                hooks.after_tool_call_typed(&after_payload, &mut result),
+                hooks.after_tool_call(&after_payload, &mut result),
             ));
             match deadline {
                 Some(deadline) => {

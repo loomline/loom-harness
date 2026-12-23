@@ -245,15 +245,22 @@ pub(crate) fn run_tool_batch(
                 arguments: call.arguments.clone(),
             });
             started[index] = true;
-            if let Err(e) = guard_hook(exec.hooks.emit(&HookEvent::ToolCallStart {
-                tool_call_id: call.id.clone(),
-                tool_name: call.name.clone(),
-                arguments: call.arguments.clone(),
-            }))
+            if let Err(e) = guard_hook(exec.hooks.emit_with_cancel(
+                &HookEvent::ToolCallStart {
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    arguments: call.arguments.clone(),
+                },
+                &exec.cancel,
+            ))
             .instrument(turn_span.clone())
             .await
             {
-                end = BatchEnd::Failed(e);
+                end = if exec.cancel.is_cancelled() || e.kind == ErrorKind::Cancelled {
+                    BatchEnd::Cancelled
+                } else {
+                    BatchEnd::Failed(e)
+                };
                 break;
             }
             match preflight_tool_call(
@@ -267,6 +274,10 @@ pub(crate) fn run_tool_batch(
             {
                 PreflightOutcome::Cancelled => {
                     end = BatchEnd::Cancelled;
+                    break;
+                }
+                PreflightOutcome::Abort { error } => {
+                    end = BatchEnd::Failed(error);
                     break;
                 }
                 PreflightOutcome::Execute {
@@ -364,15 +375,22 @@ pub(crate) fn run_tool_batch(
                                 is_error: result.is_error,
                             });
                             ended[index] = true;
-                            if let Err(e) = guard_hook(exec.hooks.emit(&HookEvent::ToolCallEnd {
-                                tool_call_id: call.id.clone(),
-                                tool_name: call.name.clone(),
-                                is_error: result.is_error,
-                            }))
+                            if let Err(e) = guard_hook(exec.hooks.emit_with_cancel(
+                                &HookEvent::ToolCallEnd {
+                                    tool_call_id: call.id.clone(),
+                                    tool_name: call.name.clone(),
+                                    is_error: result.is_error,
+                                },
+                                &exec.cancel,
+                            ))
                             .instrument(turn_span.clone())
                             .await
                             {
-                                end = BatchEnd::Failed(e);
+                                end = if exec.cancel.is_cancelled() || e.kind == ErrorKind::Cancelled {
+                                    BatchEnd::Cancelled
+                                } else {
+                                    BatchEnd::Failed(e)
+                                };
                                 break 'sequential;
                             }
                         }
@@ -408,6 +426,16 @@ pub(crate) fn run_tool_batch(
                                 match step {
                                     Ok(outcome) => break outcome,
                                     Err(Some(update)) => {
+                                        let _ = guard_hook(exec.hooks.emit_with_cancel(
+                                            &HookEvent::ToolProgress {
+                                                tool_call_id: call.id.clone(),
+                                                tool_name: call.name.clone(),
+                                                update: update.clone(),
+                                            },
+                                            &exec.cancel,
+                                        ))
+                                        .instrument(turn_span.clone())
+                                        .await;
                                         yield ToolBatchEvent::Event(
                                             AgentEvent::ToolExecutionUpdate {
                                                 tool_call_id: call.id.clone(),
@@ -420,6 +448,16 @@ pub(crate) fn run_tool_batch(
                                 }
                             };
                             while let Ok(update) = rx.try_recv() {
+                                let _ = guard_hook(exec.hooks.emit_with_cancel(
+                                    &HookEvent::ToolProgress {
+                                        tool_call_id: call.id.clone(),
+                                        tool_name: call.name.clone(),
+                                        update: update.clone(),
+                                    },
+                                    &exec.cancel,
+                                ))
+                                .instrument(turn_span.clone())
+                                .await;
                                 yield ToolBatchEvent::Event(AgentEvent::ToolExecutionUpdate {
                                     tool_call_id: call.id.clone(),
                                     tool_name: call.name.clone(),
@@ -468,15 +506,22 @@ pub(crate) fn run_tool_batch(
                                             },
                                         );
                                         if let Err(e) =
-                                            guard_hook(exec.hooks.emit(&HookEvent::ToolCallEnd {
-                                                tool_call_id: call.id.clone(),
-                                                tool_name: call.name.clone(),
-                                                is_error: result.is_error,
-                                            }))
+                                            guard_hook(exec.hooks.emit_with_cancel(
+                                                &HookEvent::ToolCallEnd {
+                                                    tool_call_id: call.id.clone(),
+                                                    tool_name: call.name.clone(),
+                                                    is_error: result.is_error,
+                                                },
+                                                &exec.cancel,
+                                            ))
                                             .instrument(turn_span.clone())
                                             .await
                                         {
-                                            end = BatchEnd::Failed(e);
+                                            end = if exec.cancel.is_cancelled() || e.kind == ErrorKind::Cancelled {
+                                                BatchEnd::Cancelled
+                                            } else {
+                                                BatchEnd::Failed(e)
+                                            };
                                             break 'sequential;
                                         }
                                     }
@@ -522,15 +567,22 @@ pub(crate) fn run_tool_batch(
                             });
                             ended[index] = true;
                             if let Err(e) =
-                                guard_hook(exec.hooks.emit(&HookEvent::ToolCallEnd {
-                                    tool_call_id: call.id.clone(),
-                                    tool_name: call.name.clone(),
-                                    is_error: result.is_error,
-                                }))
+                                guard_hook(exec.hooks.emit_with_cancel(
+                                    &HookEvent::ToolCallEnd {
+                                        tool_call_id: call.id.clone(),
+                                        tool_name: call.name.clone(),
+                                        is_error: result.is_error,
+                                    },
+                                    &exec.cancel,
+                                ))
                                 .instrument(turn_span.clone())
                                 .await
                             {
-                                end = BatchEnd::Failed(e);
+                                end = if exec.cancel.is_cancelled() || e.kind == ErrorKind::Cancelled {
+                                    BatchEnd::Cancelled
+                                } else {
+                                    BatchEnd::Failed(e)
+                                };
                                 break;
                             }
                             if exec.cancel.is_cancelled() {
@@ -612,6 +664,16 @@ pub(crate) fn run_tool_batch(
                             remaining -= 1;
                             while let Ok((update_index, update)) = update_rx.try_recv() {
                                 let call = &calls[update_index];
+                                let _ = guard_hook(exec.hooks.emit_with_cancel(
+                                    &HookEvent::ToolProgress {
+                                        tool_call_id: call.id.clone(),
+                                        tool_name: call.name.clone(),
+                                        update: update.clone(),
+                                    },
+                                    &exec.cancel,
+                                ))
+                                .instrument(turn_span.clone())
+                                .await;
                                 yield ToolBatchEvent::Event(AgentEvent::ToolExecutionUpdate {
                                     tool_call_id: call.id.clone(),
                                     tool_name: call.name.clone(),
@@ -662,15 +724,22 @@ pub(crate) fn run_tool_batch(
                                             },
                                         );
                                         if let Err(e) =
-                                            guard_hook(exec.hooks.emit(&HookEvent::ToolCallEnd {
-                                                tool_call_id: call.id.clone(),
-                                                tool_name: call.name.clone(),
-                                                is_error: result.is_error,
-                                            }))
+                                            guard_hook(exec.hooks.emit_with_cancel(
+                                                &HookEvent::ToolCallEnd {
+                                                    tool_call_id: call.id.clone(),
+                                                    tool_name: call.name.clone(),
+                                                    is_error: result.is_error,
+                                                },
+                                                &exec.cancel,
+                                            ))
                                             .instrument(turn_span.clone())
                                             .await
                                         {
-                                            end = BatchEnd::Failed(e);
+                                            end = if exec.cancel.is_cancelled() || e.kind == ErrorKind::Cancelled {
+                                                BatchEnd::Cancelled
+                                            } else {
+                                                BatchEnd::Failed(e)
+                                            };
                                             break 'parallel;
                                         }
                                     }
@@ -684,6 +753,16 @@ pub(crate) fn run_tool_batch(
                         ParallelStep::Outcome(None) => break 'parallel,
                         ParallelStep::Update(Some((index, update))) => {
                             let call = &calls[index];
+                            let _ = guard_hook(exec.hooks.emit_with_cancel(
+                                &HookEvent::ToolProgress {
+                                    tool_call_id: call.id.clone(),
+                                    tool_name: call.name.clone(),
+                                    update: update.clone(),
+                                },
+                                &exec.cancel,
+                            ))
+                            .instrument(turn_span.clone())
+                            .await;
                             yield ToolBatchEvent::Event(AgentEvent::ToolExecutionUpdate {
                                 tool_call_id: call.id.clone(),
                                 tool_name: call.name.clone(),
@@ -698,6 +777,16 @@ pub(crate) fn run_tool_batch(
                 }
                 while let Ok((index, update)) = update_rx.try_recv() {
                     let call = &calls[index];
+                    let _ = guard_hook(exec.hooks.emit_with_cancel(
+                        &HookEvent::ToolProgress {
+                            tool_call_id: call.id.clone(),
+                            tool_name: call.name.clone(),
+                            update: update.clone(),
+                        },
+                        &exec.cancel,
+                    ))
+                    .instrument(turn_span.clone())
+                    .await;
                     yield ToolBatchEvent::Event(AgentEvent::ToolExecutionUpdate {
                         tool_call_id: call.id.clone(),
                         tool_name: call.name.clone(),
@@ -775,7 +864,11 @@ pub(crate) fn run_tool_batch(
                 .await
                 {
                     if matches!(&end, BatchEnd::Completed) {
-                        end = BatchEnd::Failed(e);
+                        end = if exec.cancel.is_cancelled() || e.kind == ErrorKind::Cancelled {
+                            BatchEnd::Cancelled
+                        } else {
+                            BatchEnd::Failed(e)
+                        };
                     } else {
                         tracing::debug!(
                             error = %e,

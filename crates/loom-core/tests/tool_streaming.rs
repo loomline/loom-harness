@@ -11,7 +11,7 @@ use loom_core::agent::Agent;
 use loom_core::cancellation::CancellationToken;
 use loom_core::error::ErrorKind;
 use loom_core::event::{AgentEndReason, AgentEvent, ModelEvent};
-use loom_core::hooks::{Hook, HookDecision, ToolCallContext};
+use loom_core::hooks::{Hook, ToolCallPayload, ToolGate};
 use loom_core::message::{ContentBlock, Message, ToolResult};
 use loom_core::tool::{ExecutionMode, Tool, ToolContext, ToolUpdateSender};
 use loom_testing::ScriptedProvider;
@@ -391,12 +391,14 @@ struct DenyHook;
 impl Hook for DenyHook {
     async fn before_tool_call(
         &self,
-        call: &mut ToolCallContext,
-    ) -> Result<HookDecision, loom_core::LoomError> {
+        call: &mut ToolCallPayload,
+    ) -> Result<ToolGate, loom_core::LoomError> {
         if call.tool_name == "denied" {
-            return Ok(HookDecision::Deny("nope".into()));
+            return Ok(ToolGate::DenyToModel {
+                reason: "nope".into(),
+            });
         }
-        Ok(HookDecision::Continue)
+        Ok(ToolGate::Allow)
     }
 }
 

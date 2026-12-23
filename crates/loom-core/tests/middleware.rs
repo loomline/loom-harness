@@ -498,14 +498,14 @@ struct AfterRecorder {
 impl Hook for AfterRecorder {
     async fn after_tool_call(
         &self,
-        call: &ToolCallContext,
+        call: &loom_core::ToolCallPayload,
         _result: &mut ToolResult,
-    ) -> Result<(), LoomError> {
+    ) -> Result<loom_core::ToolResultAction, LoomError> {
         self.calls
             .lock()
             .unwrap()
             .push((call.tool_name.clone(), call.arguments.clone()));
-        Ok(())
+        Ok(loom_core::ToolResultAction::Continue)
     }
 }
 
@@ -674,6 +674,29 @@ fn hook_event_tag(event: &HookEvent) -> String {
             ..
         } => format!("tool_call_end:{tool_name}:{is_error}"),
         HookEvent::SystemPromptAssembled { .. } => "system_prompt_assembled".into(),
+        HookEvent::RunSettled { reason } => format!(
+            "run_settled:{}",
+            match reason {
+                AgentEndReason::Completed => "completed",
+                AgentEndReason::Cancelled => "cancelled",
+                AgentEndReason::Error => "error",
+                AgentEndReason::MaxTurns => "max_turns",
+                AgentEndReason::Suspended => "suspended",
+            }
+        ),
+        HookEvent::ModelAttemptStart { attempt, .. } => format!("model_attempt_start:{attempt}"),
+        HookEvent::ModelAttemptEnd {
+            attempt, adopted, ..
+        } => format!("model_attempt_end:{attempt}:{adopted}"),
+        HookEvent::ToolProgress { tool_name, .. } => format!("tool_progress:{tool_name}"),
+        HookEvent::CompactAfter { .. } => "compact_after".into(),
+        HookEvent::CompactFailed { .. } => "compact_failed".into(),
+        HookEvent::SubagentSpawned { .. } => "subagent_spawned".into(),
+        HookEvent::SubagentProgress { .. } => "subagent_progress".into(),
+        HookEvent::SubagentEnded { .. } => "subagent_ended".into(),
+        HookEvent::TaskSpawned { .. } => "task_spawned".into(),
+        HookEvent::TaskProgress { .. } => "task_progress".into(),
+        HookEvent::TaskEnded { .. } => "task_ended".into(),
         HookEvent::Custom { name, .. } => format!("custom:{name}"),
     }
 }
@@ -719,6 +742,8 @@ fn hook_events_and_system_prompt_sections_are_delivered_to_hooks() {
             "system_prompt_assembled",
             "turn_start:1",
             "model_call_start",
+            "model_attempt_start:1",
+            "model_attempt_end:1:true",
             "model_call_end",
             "tool_call_start:echo",
             "tool_call_end:echo:false",
@@ -726,9 +751,12 @@ fn hook_events_and_system_prompt_sections_are_delivered_to_hooks() {
             "system_prompt_assembled",
             "turn_start:2",
             "model_call_start",
+            "model_attempt_start:1",
+            "model_attempt_end:1:true",
             "model_call_end",
             "turn_end:2",
             "agent_end:completed",
+            "run_settled:completed",
         ]
     );
     let assembled: Vec<String> = captured
@@ -750,7 +778,7 @@ fn hook_events_and_system_prompt_sections_are_delivered_to_hooks() {
         HookEvent::ModelCallStart { model } if model == "m"
     ));
     assert!(matches!(
-        &captured[4],
+        &captured[6],
         HookEvent::ModelCallEnd { message } if !message.content.is_empty()
     ));
 
@@ -809,16 +837,13 @@ fn hook_emit_and_on_system_prompt_propagate_errors_and_stop_the_chain() {
         name: "note".into(),
         payload: json!({"x": 1}),
     };
-    let err = block_on(registry.emit(&custom)).unwrap_err();
-    assert_eq!(err, LoomError::config("bad event"));
-    assert!(captured.lock().unwrap().is_empty());
+    // Notify hooks fail open: errors are recorded and swallowed so later hooks still run.
+    block_on(registry.emit(&custom)).unwrap();
+    assert_eq!(captured.lock().unwrap().as_slice(), &[custom]);
 
-    // A non-failing event reaches the second hook.
+    // A non-failing event also reaches the second hook.
     block_on(registry.emit(&HookEvent::AgentStart)).unwrap();
-    assert_eq!(
-        captured.lock().unwrap().as_slice(),
-        &[HookEvent::AgentStart]
-    );
+    assert_eq!(captured.lock().unwrap().len(), 2);
 }
 
 #[test]
@@ -855,7 +880,7 @@ fn hook_error_during_system_prompt_ends_run_with_error_event() {
 }
 
 #[test]
-fn hook_emit_error_during_turn_ends_run_with_error_event() {
+fn hook_emit_error_during_turn_fails_open() {
     struct FailingTurnHook;
     #[async_trait]
     impl Hook for FailingTurnHook {
@@ -868,7 +893,7 @@ fn hook_emit_error_during_turn_ends_run_with_error_event() {
         }
     }
     let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
-        Message::assistant_text("unused"),
+        Message::assistant_text("ok"),
     )]]));
     let agent = Agent::builder(provider.clone(), "m")
         .hook(Arc::new(FailingTurnHook))
@@ -876,26 +901,16 @@ fn hook_emit_error_during_turn_ends_run_with_error_event() {
 
     let events = run_all(&agent, vec![], "hi");
     assert_eq!(
-        tags(&events),
-        vec![
-            "agent_start",
-            "turn_start:1",
-            "error",
-            "turn_end:1",
-            "agent_end:error"
-        ]
+        events.last(),
+        Some(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Completed
+        })
     );
-    assert_eq!(
-        events[2],
-        AgentEvent::Error {
-            error: LoomError::config("turn hook failed")
-        }
-    );
-    assert!(provider.requests().is_empty());
+    assert_eq!(provider.requests().len(), 1);
 }
 
 #[test]
-fn agent_start_hook_error_emits_agent_end_hook_event_once() {
+fn agent_start_hook_error_fails_open_and_continues() {
     struct FailingAgentStartHook {
         events: Arc<Mutex<Vec<HookEvent>>>,
     }
@@ -911,7 +926,7 @@ fn agent_start_hook_error_emits_agent_end_hook_event_once() {
         }
     }
     let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
-        Message::assistant_text("unused"),
+        Message::assistant_text("ok"),
     )]]));
     let captured = Arc::new(Mutex::new(Vec::new()));
     let agent = Agent::builder(provider.clone(), "m")
@@ -922,33 +937,26 @@ fn agent_start_hook_error_emits_agent_end_hook_event_once() {
 
     let events = run_all(&agent, vec![], "hi");
     assert_eq!(
-        tags(&events),
-        vec!["agent_start", "error", "agent_end:error"]
+        events.last(),
+        Some(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Completed
+        })
     );
-    assert_eq!(
-        events[1],
-        AgentEvent::Error {
-            error: LoomError::config("agent start failed")
-        }
-    );
-    let captured = captured.lock().unwrap();
-    let hook_tags: Vec<String> = captured.iter().map(hook_event_tag).collect();
-    assert_eq!(hook_tags, vec!["agent_start", "agent_end:error"]);
-    assert_eq!(
+    assert_eq!(provider.requests().len(), 1);
+    assert!(
         captured
+            .lock()
+            .unwrap()
             .iter()
-            .filter(|event| matches!(event, HookEvent::AgentEnd { .. }))
-            .count(),
-        1
+            .any(|e| matches!(e, HookEvent::AgentEnd { .. }))
     );
-    assert_eq!(
-        events
+    assert!(
+        captured
+            .lock()
+            .unwrap()
             .iter()
-            .filter(|event| matches!(event, AgentEvent::AgentEnd { .. }))
-            .count(),
-        1
+            .any(|e| matches!(e, HookEvent::RunSettled { .. }))
     );
-    assert!(provider.requests().is_empty());
 }
 
 struct HangingTool;

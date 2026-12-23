@@ -10,9 +10,7 @@ use loom_core::agent::Agent;
 use loom_core::cancellation::CancellationToken;
 use loom_core::error::{ErrorKind, LoomError};
 use loom_core::event::{AgentEvent, ModelEvent};
-use loom_core::hooks::{
-    Hook, HookDecision, HookRegistry, ToolCallContext, ToolCallPayload, ToolResultAction,
-};
+use loom_core::hooks::{Hook, HookRegistry, ToolCallPayload, ToolGate, ToolResultAction};
 use loom_core::loadout::ToolLoadout;
 use loom_core::message::{ContentBlock, Message, ToolResult};
 use loom_core::tool::{
@@ -774,10 +772,7 @@ struct TypedBeforeHook {
 
 #[async_trait]
 impl Hook for TypedBeforeHook {
-    async fn before_tool_call_typed(
-        &self,
-        call: &mut ToolCallPayload,
-    ) -> Result<HookDecision, LoomError> {
+    async fn before_tool_call(&self, call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
         self.seen.lock().unwrap().push((
             call.tool_name.clone(),
             call.origin.clone(),
@@ -792,7 +787,7 @@ impl Hook for TypedBeforeHook {
         if let Some(name) = self.rename {
             call.tool_name = name.to_string();
         }
-        Ok(HookDecision::Continue)
+        Ok(ToolGate::Allow)
     }
 }
 
@@ -802,28 +797,25 @@ struct RecordingLegacyHook {
 
 #[async_trait]
 impl Hook for RecordingLegacyHook {
-    async fn before_tool_call(
-        &self,
-        call: &mut ToolCallContext,
-    ) -> Result<HookDecision, LoomError> {
+    async fn before_tool_call(&self, call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
         self.log
             .lock()
             .unwrap()
             .push(format!("before:{}:{:?}", call.tool_name, call.arguments));
-        Ok(HookDecision::Continue)
+        Ok(ToolGate::Allow)
     }
 
     async fn after_tool_call(
         &self,
-        call: &ToolCallContext,
+        call: &ToolCallPayload,
         result: &mut ToolResult,
-    ) -> Result<(), LoomError> {
+    ) -> Result<ToolResultAction, LoomError> {
         self.log
             .lock()
             .unwrap()
             .push(format!("after:{}", call.tool_name));
         result.content = vec![ContentBlock::text("legacy rewrite")];
-        Ok(())
+        Ok(ToolResultAction::Continue)
     }
 }
 
@@ -962,7 +954,7 @@ struct TypedAfterActionHook {
 
 #[async_trait]
 impl Hook for TypedAfterActionHook {
-    async fn after_tool_call_action(
+    async fn after_tool_call(
         &self,
         _call: &ToolCallPayload,
         _result: &mut ToolResult,
@@ -976,7 +968,9 @@ impl Hook for TypedAfterActionHook {
 fn typed_after_hook_can_block_or_replace_results() {
     for (action, expected_error, expected_text) in [
         (
-            ToolResultAction::Block("policy".into()),
+            ToolResultAction::Block {
+                reason: "policy".into(),
+            },
             Some(ErrorKind::Permission),
             "tool result blocked: policy",
         ),

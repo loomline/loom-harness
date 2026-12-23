@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use loom_core::{
     Agent, AgentEndReason, AgentEvent, CancellationToken, ContentBlock, ErrorKind, Hook, HookEvent,
-    LoomError, Message, Middleware, ModelEvent, Role, Tool, ToolContext, ToolResult,
+    LoomError, Message, ModelEvent, Role, Tool, ToolContext, ToolResult,
 };
 use loom_testing::ScriptedProvider;
 
@@ -79,11 +79,11 @@ impl Tool for SimpleTool {
     }
 }
 
-struct FailAfterAssistantMessage;
+struct FailAfterProviderResponse;
 
 #[async_trait]
-impl Middleware for FailAfterAssistantMessage {
-    async fn after_assistant_message(&self, _message: &Message) -> Result<(), LoomError> {
+impl Hook for FailAfterProviderResponse {
+    async fn after_provider_response(&self, _message: &mut Message) -> Result<(), LoomError> {
         Err(LoomError::new(
             ErrorKind::InvalidRequest,
             "post-message policy stop",
@@ -269,7 +269,7 @@ fn steer_handle_closes_atomically_at_turn_end_and_drains_undelivered_in_order() 
 }
 
 #[test]
-fn after_assistant_message_error_fires_after_message_end_and_skips_tools() {
+fn after_provider_response_error_emits_error_and_skips_tools() {
     let hook_events = Arc::new(Mutex::new(Vec::new()));
     let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
         Message::assistant(vec![ContentBlock::tool_call("c1", "ping", json!({}))]),
@@ -279,7 +279,7 @@ fn after_assistant_message_error_fires_after_message_end_and_skips_tools() {
         .hook(Arc::new(RecordingHook {
             events: hook_events.clone(),
         }))
-        .middleware(Arc::new(FailAfterAssistantMessage))
+        .hook(Arc::new(FailAfterProviderResponse))
         .build();
 
     let (run, _steer) = agent
@@ -295,12 +295,12 @@ fn after_assistant_message_error_fires_after_message_end_and_skips_tools() {
         .iter()
         .position(|event| matches!(event, AgentEvent::Error { .. }))
         .expect("Error must be emitted");
-    assert!(msg_end_pos < error_pos);
+    assert!(error_pos < msg_end_pos);
     assert!(
         !events
             .iter()
             .any(|event| matches!(event, AgentEvent::ToolExecutionStart { .. })),
-        "tool calls must not execute after after_assistant_message fails"
+        "tool calls must not execute after after_provider_response fails"
     );
     assert_eq!(
         events.last(),

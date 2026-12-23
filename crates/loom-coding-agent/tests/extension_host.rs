@@ -8,9 +8,9 @@ use async_trait::async_trait;
 use loom_coding_agent::config::{Config, ModelOverride};
 use loom_coding_agent::session::{CodingSession, SessionOptions};
 use loom_core::{
-    AgentEndReason, AgentEvent, CancellationToken, ContentBlock, Hook, HookDecision, HookEvent,
-    LoomError, Message, Middleware, ModelEvent, PromptSection, Role, StopReason, SystemPrompt,
-    Tool, ToolCallContext, ToolContext, ToolResult,
+    AgentEndReason, AgentEvent, CancellationToken, ContentBlock, Hook, HookEvent, LoomError,
+    Message, Middleware, ModelEvent, PromptSection, Role, StopReason, SystemPrompt, Tool,
+    ToolCallPayload, ToolContext, ToolGate, ToolResult,
 };
 use loom_ext::abi::{
     ABI_API_VERSION, AbiCommand, AbiManifest, CommandContext, CommandOutcome,
@@ -116,15 +116,12 @@ struct InjectHook {
 
 #[async_trait]
 impl Hook for InjectHook {
-    async fn before_tool_call(
-        &self,
-        call: &mut ToolCallContext,
-    ) -> Result<HookDecision, LoomError> {
+    async fn before_tool_call(&self, call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
         self.log
             .lock()
             .unwrap()
             .push(format!("before:{}", call.tool_name));
-        Ok(HookDecision::Continue)
+        Ok(ToolGate::Allow)
     }
 
     async fn on_event(&self, _event: &HookEvent) -> Result<(), LoomError> {

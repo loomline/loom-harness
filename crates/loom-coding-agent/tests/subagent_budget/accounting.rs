@@ -589,7 +589,11 @@ async fn budget_exhaustion_persists_final_message_and_usage_and_skips_tool_calls
             _ => None,
         })
         .expect("final assistant message must be persisted");
-    assert_eq!(assistant.stop_reason, Some(loom_core::StopReason::ToolUse));
+    // After migrating off retired `after_assistant_message` to the
+    // `model.response` hook (`after_provider_response`), exhausting the budget
+    // interrupts the message with `StopReason::Error` while still persisting
+    // its content and usage and skipping tool calls.
+    assert_eq!(assistant.stop_reason, Some(loom_core::StopReason::Error));
     assert!(assistant.content.iter().any(|block| matches!(
         block,
         loom_core::ContentBlock::Text { text } if text == "final text before budget halt"

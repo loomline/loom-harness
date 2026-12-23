@@ -2,9 +2,10 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use loom_core::{
-    AgentInput, CancellationToken, ContextTransform, ErrorKind, Hook, HookDecision, HookRegistry,
-    LoomError, Middleware, ModelCallNext, PermissionDecision, PermissionMode, PermissionPolicy,
+    AgentInput, CancellationToken, ContextTransform, ErrorKind, Hook, HookRegistry, LoomError,
+    Middleware, ModelCallNext, PermissionDecision, PermissionMode, PermissionPolicy,
     PermissionRequest, Tool, ToolContext, ToolExposure, ToolOrigin, ToolResult, ToolScope, Toolkit,
+    Verdict,
 };
 use loom_policy::PermissionRule;
 use serde_json::{Value, json};
@@ -90,8 +91,8 @@ impl Hook for MarkerHook {
     async fn before_provider_request(
         &self,
         _request: &mut loom_core::ModelRequest,
-    ) -> Result<HookDecision, LoomError> {
-        Ok(HookDecision::Continue)
+    ) -> Result<Verdict, LoomError> {
+        Ok(Verdict::Continue)
     }
 
     async fn on_event(&self, _event: &loom_core::HookEvent) -> Result<(), LoomError> {

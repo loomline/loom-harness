@@ -7,9 +7,9 @@ use futures::executor::block_on;
 use serde_json::{Value, json};
 
 use loom_core::{
-    Agent, AgentEndReason, AgentEvent, CancellationToken, ContentBlock, Hook, HookDecision,
-    LoomError, Message, ModelEvent, PermissionBroker, PermissionDecision, PermissionPolicy,
-    PermissionRequest, Tool, ToolCallContext, ToolContext, ToolResult,
+    Agent, AgentEndReason, AgentEvent, CancellationToken, ContentBlock, Hook, LoomError, Message,
+    ModelEvent, PermissionBroker, PermissionDecision, PermissionPolicy, PermissionRequest, Tool,
+    ToolCallPayload, ToolContext, ToolGate, ToolResult,
 };
 use loom_testing::ScriptedProvider;
 
@@ -50,11 +50,10 @@ struct AskHook;
 
 #[async_trait]
 impl Hook for AskHook {
-    async fn before_tool_call(
-        &self,
-        _call: &mut ToolCallContext,
-    ) -> Result<HookDecision, LoomError> {
-        Ok(HookDecision::Ask("hook asks".into()))
+    async fn before_tool_call(&self, _call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
+        Ok(ToolGate::Ask {
+            reason: "hook asks".into(),
+        })
     }
 }
 

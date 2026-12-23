@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use futures::StreamExt;
 use loom_core::{
-    CancellationToken, ContentBlock, ErrorKind, HookDecision, Message, ModelEvent, ModelParams,
-    ModelRequest, PromptSection, ToolCallContext, ToolContext, ToolUpdateSender,
+    CancellationToken, ContentBlock, ErrorKind, ExecutionMode, Message, ModelEvent, ModelParams,
+    ModelRequest, PromptSection, ToolAnnotations, ToolCallPayload, ToolContext, ToolExposure,
+    ToolGate, ToolSpec, ToolUpdateSender,
 };
 use loom_ext::abi::{
     ABI_API_VERSION, AbiExecutionScope, AbiManifest, BusEnvelope, COMMAND_REGISTER, CommandContext,
@@ -291,25 +292,54 @@ async fn full_lifecycle_tools_commands_hooks_middleware_bus_and_rpc_method() {
 
     // Hook: before_tool_call deny & rewrite, plus on_system_prompt.
     let hook = contributions.hooks().next().unwrap().clone();
-    let mut blocked = ToolCallContext {
+    let test_spec = |name: &str| ToolSpec {
+        name: name.to_string(),
+        description: String::new(),
+        parameters: json!({ "type": "object" }),
+        timeout: None,
+        execution_mode: ExecutionMode::Parallel,
+        result_compactability: loom_core::ResultCompactability::Default,
+        exposure: ToolExposure::Direct,
+        namespace: None,
+        default_active: true,
+        annotations: ToolAnnotations::default(),
+    };
+    let mut blocked = ToolCallPayload {
         call_id: "h1".to_string(),
         tool_name: "blocked".to_string(),
         arguments: json!({}),
         cancel: CancellationToken::new(),
+        spec: test_spec("blocked"),
+        origin: None,
+        namespace: None,
+        exposure: ToolExposure::Direct,
+        annotations: ToolAnnotations::default(),
     };
     let decision = hook.before_tool_call(&mut blocked).await.unwrap();
     assert_eq!(
         decision,
-        HookDecision::Deny("blocked by v2 hook".to_string())
+        ToolGate::DenyToModel {
+            reason: "blocked by v2 hook".to_string()
+        }
     );
-    let mut rewrite = ToolCallContext {
+    let mut rewrite = ToolCallPayload {
         call_id: "h2".to_string(),
         tool_name: "rewrite_me".to_string(),
         arguments: json!({ "x": 1 }),
         cancel: CancellationToken::new(),
+        spec: test_spec("rewrite_me"),
+        origin: None,
+        namespace: None,
+        exposure: ToolExposure::Direct,
+        annotations: ToolAnnotations::default(),
     };
     let decision = hook.before_tool_call(&mut rewrite).await.unwrap();
-    assert_eq!(decision, HookDecision::Continue);
+    assert_eq!(
+        decision,
+        ToolGate::Rewrite {
+            arguments: json!({ "original": { "x": 1 }, "rewritten": true })
+        }
+    );
     assert_eq!(rewrite.tool_name, "rewritten");
     assert_eq!(rewrite.arguments["rewritten"], json!(true));
 

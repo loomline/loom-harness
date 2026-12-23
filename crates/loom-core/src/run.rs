@@ -89,6 +89,12 @@ impl SteerHandle {
         state.queue.drain(..).collect()
     }
 
+    /// Returns `true` when no steering inputs are currently queued.
+    pub(crate) fn is_empty(&self) -> bool {
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state.queue.is_empty()
+    }
+
     /// Atomically close steering if the queue is empty. Returns `true` when
     /// closed (no steers pending), or `false` when at least one steer remains
     /// queued for another turn.

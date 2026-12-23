@@ -1,27 +1,30 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::executor::block_on;
 
 use loom_core::{
-    Agent, AgentEndReason, AgentEvent, CancellationToken, Hook, HookEvent, LoomError, Message,
-    ModelEvent, Role,
+    Agent, AgentEndReason, AgentEvent, CancellationToken, Hook, LoomError, Message, ModelEvent,
+    Role,
 };
 use loom_testing::ScriptedProvider;
 
 struct FailFirstTurnEndHook {
-    failed: AtomicBool,
+    calls: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait]
 impl Hook for FailFirstTurnEndHook {
-    async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
-        if matches!(event, HookEvent::TurnEnd { .. }) && !self.failed.swap(true, Ordering::SeqCst) {
+    async fn on_system_prompt(
+        &self,
+        _sections: &mut Vec<loom_core::PromptSection>,
+    ) -> Result<(), LoomError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 1 {
             return Err(LoomError::new(
                 loom_core::ErrorKind::Internal,
-                "turn end hook failed",
+                "setup hook failed on second turn",
             ));
         }
         Ok(())
@@ -37,7 +40,7 @@ fn steering_survives_turn_end_hook_failure_in_drain_undelivered() {
     ]));
     let agent = Agent::builder(provider.clone(), "m")
         .hook(Arc::new(FailFirstTurnEndHook {
-            failed: AtomicBool::new(false),
+            calls: std::sync::atomic::AtomicUsize::new(0),
         }))
         .build();
 

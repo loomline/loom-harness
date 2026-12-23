@@ -10,7 +10,7 @@ use loom_core::agent::Agent;
 use loom_core::cancellation::CancellationToken;
 use loom_core::error::{ErrorKind, ErrorPhase};
 use loom_core::event::{AgentEndReason, AgentEvent, ModelEvent};
-use loom_core::hooks::{Hook, HookDecision, ToolCallContext};
+use loom_core::hooks::{Hook, ToolCallContext, ToolCallPayload, ToolResultAction, Verdict};
 use loom_core::message::{AgentInput, ContentBlock, Message, ToolResult};
 use loom_core::middleware::{Middleware, ModelCallNext, ToolCallNext};
 use loom_core::provider::{ModelProvider, ModelRequest, ModelStream};
@@ -92,14 +92,14 @@ struct RecordingAfterHook {
 impl Hook for RecordingAfterHook {
     async fn after_tool_call(
         &self,
-        call: &ToolCallContext,
+        call: &ToolCallPayload,
         _result: &mut ToolResult,
-    ) -> Result<(), LoomError> {
+    ) -> Result<ToolResultAction, LoomError> {
         self.after_calls
             .lock()
             .unwrap()
             .push(call.tool_name.clone());
-        Ok(())
+        Ok(ToolResultAction::Continue)
     }
 }
 
@@ -194,7 +194,7 @@ impl Hook for PanicModelHook {
     async fn before_provider_request(
         &self,
         _request: &mut ModelRequest,
-    ) -> Result<HookDecision, LoomError> {
+    ) -> Result<Verdict, LoomError> {
         panic!("model hook boom");
     }
 }

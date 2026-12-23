@@ -8,10 +8,10 @@ use futures::executor::block_on;
 use serde_json::{Value, json};
 
 use loom_core::{
-    Agent, AgentEndReason, AgentEvent, CancellationToken, ContentBlock, Hook, HookDecision,
-    LoomError, Message, ModelEvent, ModelRequest, PermissionBroker, PermissionDecision,
-    PermissionMode, PermissionPolicy, PermissionRequest, Tool, ToolCallContext, ToolContext,
-    ToolResult,
+    Agent, AgentEndReason, AgentEvent, CancellationToken, ContentBlock, Hook, LoomError, Message,
+    ModelEvent, ModelRequest, PermissionBroker, PermissionDecision, PermissionMode,
+    PermissionPolicy, PermissionRequest, Tool, ToolCallPayload, ToolContext, ToolGate, ToolResult,
+    ToolResultAction, Verdict,
 };
 
 // ---------------------------------------------------------------------------
@@ -217,16 +217,13 @@ impl PermissionBroker for PendingBroker {
 }
 
 struct FixedToolHook {
-    decision: HookDecision,
+    decision: ToolGate,
     rewrite: Option<(String, Value)>,
 }
 
 #[async_trait]
 impl Hook for FixedToolHook {
-    async fn before_tool_call(
-        &self,
-        call: &mut ToolCallContext,
-    ) -> Result<HookDecision, LoomError> {
+    async fn before_tool_call(&self, call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
         if let Some((name, arguments)) = &self.rewrite {
             call.tool_name = name.clone();
             call.arguments = arguments.clone();
@@ -236,7 +233,7 @@ impl Hook for FixedToolHook {
 }
 
 struct FixedModelHook {
-    decision: HookDecision,
+    decision: Verdict,
 }
 
 #[async_trait]
@@ -244,7 +241,7 @@ impl Hook for FixedModelHook {
     async fn before_provider_request(
         &self,
         _request: &mut ModelRequest,
-    ) -> Result<HookDecision, LoomError> {
+    ) -> Result<Verdict, LoomError> {
         Ok(self.decision.clone())
     }
 }
@@ -257,11 +254,11 @@ struct CountingAfterHook {
 impl Hook for CountingAfterHook {
     async fn after_tool_call(
         &self,
-        _call: &ToolCallContext,
+        _call: &ToolCallPayload,
         _result: &mut ToolResult,
-    ) -> Result<(), LoomError> {
+    ) -> Result<ToolResultAction, LoomError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(())
+        Ok(ToolResultAction::Continue)
     }
 }
 
@@ -540,7 +537,7 @@ fn policy_sees_post_hook_rewritten_call_and_read_only_override() {
     let (tool, handle) = test_tool("reader", true);
     let policy = StaticPolicy::new(PermissionDecision::allow());
     let hook = FixedToolHook {
-        decision: HookDecision::Continue,
+        decision: ToolGate::Allow,
         rewrite: Some(("reader".into(), json!({"path": "rewritten"}))),
     };
     let agent = Agent::builder(provider, "m")
@@ -575,7 +572,9 @@ fn hook_tool_ask_with_broker_allow_executes() {
     let (tool, handle) = test_tool("echo", true);
     let broker = StaticBroker::new(PermissionDecision::allow());
     let hook = FixedToolHook {
-        decision: HookDecision::Ask("hook asks".into()),
+        decision: ToolGate::Ask {
+            reason: "hook asks".into(),
+        },
         rewrite: Some(("echo".into(), json!({"x": 4}))),
     };
     let agent = Agent::builder(provider, "m")
@@ -624,7 +623,9 @@ fn hook_tool_ask_with_broker_deny_or_ask_or_missing_denies() {
         let mut builder = Agent::builder(provider, "m")
             .tool(tool)
             .hook(Arc::new(FixedToolHook {
-                decision: HookDecision::Ask("hook asks".into()),
+                decision: ToolGate::Ask {
+                    reason: "hook asks".into(),
+                },
                 rewrite: None,
             }));
         if let Some(decision) = broker_decision {
@@ -680,7 +681,9 @@ fn hook_tool_ask_with_unknown_rewrite_does_not_call_broker() {
     let (tool, handle) = test_tool("echo", false);
     let broker = StaticBroker::new(PermissionDecision::allow());
     let hook = FixedToolHook {
-        decision: HookDecision::Ask("hook asks".into()),
+        decision: ToolGate::Ask {
+            reason: "hook asks".into(),
+        },
         rewrite: Some(("ghost".into(), json!({}))),
     };
     let agent = Agent::builder(provider, "m")
@@ -712,7 +715,9 @@ fn hook_tool_ask_with_invalid_rewrite_does_not_call_broker() {
     let (tool, handle) = test_tool("echo", false);
     let broker = StaticBroker::new(PermissionDecision::allow());
     let hook = FixedToolHook {
-        decision: HookDecision::Ask("hook asks".into()),
+        decision: ToolGate::Ask {
+            reason: "hook asks".into(),
+        },
         rewrite: Some(("echo".into(), json!("not-an-object"))),
     };
     let agent = Agent::builder(provider, "m")
@@ -752,7 +757,9 @@ fn hook_tool_ask_broker_observes_validated_rewrite_and_effective_read_only() {
     });
     let broker = StaticBroker::new(PermissionDecision::allow());
     let hook = FixedToolHook {
-        decision: HookDecision::Ask("hook asks".into()),
+        decision: ToolGate::Ask {
+            reason: "hook asks".into(),
+        },
         rewrite: Some(("int_tool".into(), json!({"count": "7"}))),
     };
     let agent = Agent::builder(provider, "m")
@@ -788,7 +795,9 @@ fn hook_tool_ask_with_broker_allow_still_applies_policy() {
         .permission_policy(policy)
         .permission_broker(broker)
         .hook(Arc::new(FixedToolHook {
-            decision: HookDecision::Ask("hook asks".into()),
+            decision: ToolGate::Ask {
+                reason: "hook asks".into(),
+            },
             rewrite: None,
         }))
         .build();
@@ -809,7 +818,9 @@ fn hook_model_ask_fails_closed() {
     )]]));
     let agent = Agent::builder(provider.clone(), "m")
         .hook(Arc::new(FixedModelHook {
-            decision: HookDecision::Ask("model approval".into()),
+            decision: Verdict::Ask {
+                reason: "model approval".into(),
+            },
         }))
         .build();
 
@@ -821,7 +832,10 @@ fn hook_model_ask_fails_closed() {
         AgentEvent::Error { error } => {
             assert_eq!(error.kind, loom_core::ErrorKind::Permission);
             assert!(!error.retryable, "hook denial must not be retryable");
-            assert_eq!(error.message, "model call denied: model approval");
+            assert_eq!(
+                error.message,
+                "model call denied: approval required: model approval"
+            );
         }
         other => panic!("expected error event, got {other:?}"),
     }
