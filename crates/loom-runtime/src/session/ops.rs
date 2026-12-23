@@ -26,7 +26,7 @@ use crate::context::EpochSwitchReason;
 
 use super::RuntimeSession;
 use super::build::{compaction_middleware_resolver, select_provider};
-use super::compaction::{RuntimeCompactionHandler, latest_relevant_usage};
+use super::compaction::{RuntimeCompactionHandler, latest_relevant_usage_and_delta};
 use super::selection;
 
 impl RuntimeSession {
@@ -427,23 +427,26 @@ impl RuntimeSession {
         let trigger = if force {
             CompactionTrigger::Manual
         } else {
-            let relevant_usage = latest_relevant_usage(&session)?;
-            let estimated_tokens = match relevant_usage {
-                Some(usage) => usize::try_from(usage.prompt_tokens()).unwrap_or(usize::MAX),
-                None => {
-                    let request = loom_core::ModelRequest {
-                        model: self.resolved.model.clone(),
-                        system: None,
-                        messages: session.project()?,
-                        tools: self.toolkit.active_definitions(),
-                        params: self.resolved.params.clone(),
-                        cancel: CancellationToken::new(),
-                        ..Default::default()
-                    };
-                    loom_compaction::estimate_request_tokens(&request)
-                }
+            let (relevant_usage, delta_tokens) = latest_relevant_usage_and_delta(&session)?;
+            let rendered_system = self.system_prompt.render();
+            let request = loom_core::ModelRequest {
+                model: self.resolved.model.clone(),
+                system: (!rendered_system.is_empty()).then_some(rendered_system),
+                messages: session.project()?,
+                tools: self.toolkit.active_definitions(),
+                params: self.resolved.params.clone(),
+                cancel: CancellationToken::new(),
+                ..Default::default()
             };
-            CompactionTrigger::Threshold { estimated_tokens }
+            let local_estimate = loom_compaction::estimate_request_tokens(&request);
+            let anchored_estimate = relevant_usage.map_or(0, |usage| {
+                usize::try_from(usage.prompt_tokens())
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(delta_tokens)
+            });
+            CompactionTrigger::Threshold {
+                estimated_tokens: local_estimate.max(anchored_estimate),
+            }
         };
         let handler: Arc<dyn CompactionHandler> = match &self.hook_config.compaction_handler {
             Some(handler) => Arc::clone(handler),

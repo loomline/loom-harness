@@ -1,5 +1,12 @@
 //! Compaction middleware and provider-agnostic token estimates.
 
+pub mod budget;
+
+pub use budget::{
+    ContextBudget, DEFAULT_MICROCOMPACT_RATIO, DEFAULT_RESERVE_RATIO, DEFAULT_S3_MAX_TOKENS,
+    DEFAULT_S3_RETRIEVAL_MAX_TOKENS, DEFAULT_SAFETY_MARGIN_TOKENS,
+};
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -95,7 +102,26 @@ pub fn estimate_request_tokens(request: &ModelRequest) -> usize {
                 + tool.parameters.to_string().chars().count(),
         );
     }
-    chars.div_ceil(4)
+    chars.div_ceil(CHARS_PER_TOKEN_ESTIMATE)
+}
+
+/// Deterministic chars/4 plus flat media token estimate for a single message.
+pub fn estimate_message_tokens(message: &Message) -> usize {
+    estimate_blocks_chars(&message.content).div_ceil(CHARS_PER_TOKEN_ESTIMATE)
+}
+
+/// Deterministic chars/4 plus flat media token estimate for a slice of
+/// messages.
+pub fn estimate_messages_tokens(messages: &[Message]) -> usize {
+    let chars = messages.iter().fold(0usize, |acc, msg| {
+        acc.saturating_add(estimate_blocks_chars(&msg.content))
+    });
+    chars.div_ceil(CHARS_PER_TOKEN_ESTIMATE)
+}
+
+/// Deterministic chars/4 plus flat media token estimate for content blocks.
+pub fn estimate_content_tokens(blocks: &[ContentBlock]) -> usize {
+    estimate_blocks_chars(blocks).div_ceil(CHARS_PER_TOKEN_ESTIMATE)
 }
 
 fn estimate_blocks_chars(blocks: &[ContentBlock]) -> usize {

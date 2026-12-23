@@ -5,7 +5,7 @@
 //! stability measurement, and [`ContextReport`] emission.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use loom_compaction::{CHARS_PER_TOKEN_ESTIMATE, media_token_estimate};
@@ -24,6 +24,7 @@ use super::epoch::{
 };
 use super::ledger::{CompactedView, ProjectionLedger};
 use super::report::{ContextReport, ContextReportObserver};
+use super::s3_budget::S3GateStats;
 
 /// Session-aware [`RequestProjector`] installed on `RuntimeSession`'s `Agent`
 /// unless overridden or disabled by the host.
@@ -35,6 +36,8 @@ pub struct RuntimeRequestProjector {
     microcompact_config: MicroCompactionConfig,
     observers: Arc<Mutex<Vec<Arc<dyn ContextReportObserver>>>>,
     last_report: Arc<Mutex<Option<ContextReport>>>,
+    defer_observer_notify: AtomicBool,
+    pending_observer_report: Arc<Mutex<Option<ContextReport>>>,
 }
 
 impl RuntimeRequestProjector {
@@ -52,6 +55,8 @@ impl RuntimeRequestProjector {
             microcompact_config: MicroCompactionConfig::default(),
             observers: Arc::new(Mutex::new(Vec::new())),
             last_report: Arc::new(Mutex::new(None)),
+            defer_observer_notify: AtomicBool::new(false),
+            pending_observer_report: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -66,6 +71,8 @@ impl RuntimeRequestProjector {
             microcompact_config: MicroCompactionConfig::default(),
             observers: Arc::new(Mutex::new(Vec::new())),
             last_report: Arc::new(Mutex::new(None)),
+            defer_observer_notify: AtomicBool::new(false),
+            pending_observer_report: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -91,6 +98,44 @@ impl RuntimeRequestProjector {
 
     pub fn set_max_context_images(&self, max_images: usize) {
         self.max_context_images.store(max_images, Ordering::SeqCst);
+    }
+
+    /// When enabled, `project()` stashes the report until
+    /// [`Self::record_s3_stats`] finalizes S3 token/trim/drop metrics so
+    /// observers receive a single complete [`ContextReport`] per request.
+    pub(crate) fn set_defer_observer_notify(&self, defer: bool) {
+        self.defer_observer_notify.store(defer, Ordering::SeqCst);
+    }
+
+    /// Record S3 budget-gate statistics onto the current request's
+    /// [`ContextReport`] and flush any deferred observer notification.
+    pub fn record_s3_stats(&self, stats: S3GateStats) {
+        {
+            let mut last = self.last_report.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(report) = last.as_mut() {
+                report.s3_estimated_tokens = stats.estimated_tokens;
+                report.s3_trimmed_count = stats.trimmed_count;
+                report.s3_dropped_count = stats.dropped_count;
+            }
+        }
+        let pending = self
+            .pending_observer_report
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(mut report) = pending {
+            report.s3_estimated_tokens = stats.estimated_tokens;
+            report.s3_trimmed_count = stats.trimmed_count;
+            report.s3_dropped_count = stats.dropped_count;
+            let observers = self
+                .observers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            for observer in observers {
+                observer.on_report(&report);
+            }
+        }
     }
 
     pub fn last_report(&self) -> Option<ContextReport> {
@@ -288,6 +333,8 @@ impl RequestProjector for RuntimeRequestProjector {
                 s1_estimated_tokens,
                 s2_estimated_tokens,
                 s3_estimated_tokens: 0,
+                s3_trimmed_count: 0,
+                s3_dropped_count: 0,
                 system_digest: sys_digest,
                 tool_schema_digest: tools_digest,
                 stable_prefix_hash,
@@ -301,13 +348,20 @@ impl RequestProjector for RuntimeRequestProjector {
         };
 
         *self.last_report.lock().unwrap_or_else(|e| e.into_inner()) = Some(report.clone());
-        let observers = self
-            .observers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        for observer in observers {
-            observer.on_report(&report);
+        if self.defer_observer_notify.load(Ordering::SeqCst) {
+            *self
+                .pending_observer_report
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(report);
+        } else {
+            let observers = self
+                .observers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            for observer in observers {
+                observer.on_report(&report);
+            }
         }
 
         Ok(projected)

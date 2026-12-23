@@ -43,6 +43,7 @@ use crate::catalog::{ResolvedModel, resolved_thinking, try_build_catalog_with_ba
 use crate::config::RuntimeConfig;
 use crate::context::{
     ContextReport, ContextReportObserver, EpochSwitchReason, RuntimeRequestProjector,
+    S3BudgetConfig,
 };
 #[cfg(feature = "app-server")]
 use crate::extension_ui::ExtensionUiSlot;
@@ -56,7 +57,10 @@ use crate::services::{SessionOptions, SessionServices};
 use build::{PromptCapture, session_scope, tool_names_from_definitions};
 
 pub use activation::{TOOLKIT_ACTIVATION_KEY, TOOLKIT_METADATA_NAMESPACE};
-pub use compaction::{RuntimeCompactionHandler, latest_relevant_usage};
+pub use compaction::{
+    RuntimeCompactionHandler, latest_relevant_usage, latest_relevant_usage_and_delta,
+    should_compact_for_threshold,
+};
 use hooks::PlanState;
 pub use hooks::{
     BaseToolsProvider, CommandHandler, CommandHandlerFn, HostUiDescriptorsProvider,
@@ -133,6 +137,7 @@ pub struct RuntimeSession {
     pub(crate) custom_permission_modes: Vec<String>,
     pub(crate) hook_config: RuntimeHooks,
     pub(crate) request_projector: Arc<RuntimeRequestProjector>,
+    pub(crate) s3_budget: Arc<Mutex<S3BudgetConfig>>,
     pub(crate) prompt_capture: PromptCapture,
     pub(crate) steer_router: SteerRouter,
     pub(crate) active_cancel: Arc<Mutex<Option<CancellationToken>>>,
@@ -377,12 +382,14 @@ impl RuntimeSession {
             Arc::clone(&session_id_shared),
             config.media.resolved_max_context_images(),
         ));
+        request_projector.set_defer_observer_notify(true);
         if let Some(observer) = services.context_report_observer() {
             request_projector.add_observer(observer);
         }
         if let Some(observer) = &hooks.context_report_observer {
             request_projector.add_observer(Arc::clone(observer));
         }
+        let s3_budget = Arc::new(Mutex::new(hooks.s3_budget));
         let permission_broker = hooks.permission_broker.clone();
         let plan_state = hooks.plan_state.clone();
         let hook_config = hooks;
@@ -433,6 +440,7 @@ impl RuntimeSession {
             custom_permission_modes,
             hook_config,
             request_projector,
+            s3_budget,
             prompt_capture: PromptCapture::new(),
             steer_router,
             active_cancel: Arc::new(Mutex::new(None)),
@@ -696,6 +704,18 @@ impl RuntimeSession {
     /// projector.
     pub fn set_context_report_observer(&self, observer: Option<Arc<dyn ContextReportObserver>>) {
         self.request_projector.set_observer(observer);
+    }
+
+    /// Current [`S3BudgetConfig`] applied to ephemeral S3 items before
+    /// provider dispatch.
+    pub fn s3_budget(&self) -> S3BudgetConfig {
+        *self.s3_budget.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Update the [`S3BudgetConfig`] enforced on subsequent model requests
+    /// (pass [`S3BudgetConfig::disabled`] to disable S3 budgeting).
+    pub fn set_s3_budget(&self, config: S3BudgetConfig) {
+        *self.s3_budget.lock().unwrap_or_else(|e| e.into_inner()) = config;
     }
 
     pub fn context_usage(&self) -> Result<Option<ContextUsage>, LoomError> {

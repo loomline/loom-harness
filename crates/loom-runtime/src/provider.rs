@@ -117,6 +117,18 @@ fn base_url_override(options: &ProviderBuildOptions<'_>) -> Option<String> {
     (options.env)(key).filter(|value| !value.trim().is_empty())
 }
 
+/// Resolve whether prompt caching is enabled for `resolved` under `config`:
+/// provider-specific override > global `config.prompt_cache` > model catalog
+/// capability default.
+pub fn effective_prompt_cache(config: &RuntimeConfig, resolved: &ResolvedModel) -> bool {
+    config
+        .providers
+        .get(&resolved.provider)
+        .and_then(|settings| settings.prompt_cache)
+        .or(config.prompt_cache)
+        .unwrap_or(resolved.info.effective_capabilities().prompt_caching)
+}
+
 /// Build a provider using config-defined provider settings (base URL, API key
 /// reference, prompt caching) when one matches the resolved provider. Without
 /// a matching provider entry, the resolved provider name selects the adapter.
@@ -126,12 +138,9 @@ pub fn build_provider(
     options: ProviderBuildOptions<'_>,
 ) -> Result<Arc<dyn ModelProvider>, LoomError> {
     let header_hook = options.header_hook.clone();
+    let effective_prompt_cache = effective_prompt_cache(config, resolved);
     if let Some(settings) = config.providers.get(&resolved.provider) {
         let configured_flavor = settings.resolve_request_flavor(&resolved.provider)?;
-        let effective_prompt_cache = settings
-            .prompt_cache
-            .or(config.prompt_cache)
-            .unwrap_or(resolved.info.effective_capabilities().prompt_caching);
         let base_url = base_url_override(&options)
             .or_else(|| settings.base_url.clone())
             .or_else(|| resolved.base_url.clone());
@@ -190,9 +199,6 @@ pub fn build_provider(
             ))),
         }
     } else {
-        let effective_prompt_cache = config
-            .prompt_cache
-            .unwrap_or(resolved.info.effective_capabilities().prompt_caching);
         match resolved.provider.as_str() {
             "anthropic" => {
                 let key = key_value(options.keys, "ANTHROPIC_API_KEY")?;

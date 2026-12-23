@@ -17,6 +17,10 @@ pub struct ContextReport {
     pub s1_estimated_tokens: usize,
     pub s2_estimated_tokens: usize,
     pub s3_estimated_tokens: usize,
+    #[serde(default)]
+    pub s3_trimmed_count: usize,
+    #[serde(default)]
+    pub s3_dropped_count: usize,
     pub system_digest: String,
     pub tool_schema_digest: String,
     pub stable_prefix_hash: String,

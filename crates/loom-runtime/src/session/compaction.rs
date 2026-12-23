@@ -9,35 +9,58 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use loom_compaction::CompactionHandler;
+use loom_compaction::{
+    CompactionHandler, ContextBudget, estimate_message_tokens, estimate_messages_tokens,
+};
 use loom_core::{
     CancellationToken, CompactionTrigger, LoomError, Message, MiddlewareRegistry, Role, Usage,
 };
 use loom_session::compaction::compact_session_with_options_and_cancel;
 use loom_session::{
     CompactionConfig, CompactionOptions, EntryKind, MiddlewareSummarizer, Session, SessionStore,
-    Summarizer, needs_compaction_with_usage,
+    Summarizer,
 };
 
 /// Resolves the live middleware registry applied to compaction summarization.
 pub type MiddlewareRegistryResolver = Arc<dyn Fn() -> MiddlewareRegistry + Send + Sync>;
 
-/// Usage reported after the last compaction on the current path. Usage entries
-/// older than the last compaction describe a pre-compaction transcript and must
-/// not retrigger compaction.
-pub fn latest_relevant_usage(session: &Session) -> Result<Option<Usage>, LoomError> {
+/// Usage reported after the last compaction on the current path, paired with
+/// the local token estimate of canonical message entries appended after that
+/// usage anchor (for example newly produced tool results or user messages).
+/// Usage entries older than the last compaction describe a pre-compaction
+/// epoch and must not retrigger compaction.
+pub fn latest_relevant_usage_and_delta(
+    session: &Session,
+) -> Result<(Option<Usage>, usize), LoomError> {
     let path = session.current_path()?;
     let mut usage = None;
+    let mut delta_tokens = 0usize;
     for entry in path {
         match &entry.kind {
             EntryKind::Usage {
                 usage: observed, ..
-            } => usage = Some(*observed),
-            EntryKind::Compaction { .. } => usage = None,
+            } => {
+                usage = Some(*observed);
+                delta_tokens = 0;
+            }
+            EntryKind::Compaction { .. } => {
+                usage = None;
+                delta_tokens = 0;
+            }
+            EntryKind::Message { message } if usage.is_some() => {
+                delta_tokens = delta_tokens.saturating_add(estimate_message_tokens(message));
+            }
             _ => {}
         }
     }
-    Ok(usage)
+    Ok((usage, delta_tokens))
+}
+
+/// Usage reported after the last compaction on the current path. Usage entries
+/// older than the last compaction describe a pre-compaction transcript and must
+/// not retrigger compaction.
+pub fn latest_relevant_usage(session: &Session) -> Result<Option<Usage>, LoomError> {
+    latest_relevant_usage_and_delta(session).map(|(usage, _)| usage)
 }
 
 /// True when the most recent transcript boundary on the current path is a
@@ -51,6 +74,35 @@ pub fn has_unattempted_compaction(session: &Session) -> Result<bool, LoomError> 
         }
     }
     Ok(false)
+}
+
+/// Decide whether a proactive [`CompactionTrigger::Threshold`] should compact
+/// `session`.
+///
+/// Combines the full-request local estimate (`S0 + tools + S1 + S2 + S3`)
+/// reported by `CompactionMiddleware`, the persisted projection estimate, and
+/// the epoch-scoped provider usage anchor plus post-anchor delta via
+/// [`ContextBudget::effective_input_tokens`]. Skips when a compaction just
+/// occurred without any assistant response yet (`usage.is_none() &&
+/// has_unattempted_compaction`) to prevent double-compaction loops.
+pub fn should_compact_for_threshold(
+    session: &Session,
+    config: &CompactionConfig,
+    estimated_tokens: usize,
+) -> Result<bool, LoomError> {
+    let (usage, delta_tokens) = latest_relevant_usage_and_delta(session)?;
+    if usage.is_none() && has_unattempted_compaction(session)? {
+        return Ok(false);
+    }
+    let projected = session.project()?;
+    let projected_estimate = estimate_messages_tokens(&projected);
+    let full_request_estimate = estimated_tokens.max(projected_estimate);
+    let anchor_prompt_tokens =
+        usage.map(|u| usize::try_from(u.prompt_tokens()).unwrap_or(usize::MAX));
+    let budget = ContextBudget::new(config.context_window).with_reserve_ratio(config.reserve_ratio);
+    let effective_tokens =
+        budget.effective_input_tokens(full_request_estimate, anchor_prompt_tokens, delta_tokens);
+    Ok(budget.needs_compaction(effective_tokens))
 }
 
 /// Session-backed compaction handler for `CompactionMiddleware` and manual
@@ -152,18 +204,9 @@ impl CompactionHandler for RuntimeCompactionHandler {
             return Err(LoomError::cancel());
         }
         match trigger {
-            CompactionTrigger::Threshold { .. } => {
+            CompactionTrigger::Threshold { estimated_tokens } => {
                 let session = self.store.load(&self.session_id)?;
-                let usage = latest_relevant_usage(&session)?;
-                if usage.is_none() && has_unattempted_compaction(&session)? {
-                    return Ok(None);
-                }
-                let projected = session.project()?;
-                if !needs_compaction_with_usage(
-                    &projected,
-                    &self.config,
-                    usage.map(|usage| usage.prompt_tokens()),
-                ) {
+                if !should_compact_for_threshold(&session, &self.config, estimated_tokens)? {
                     return Ok(None);
                 }
                 self.compact_forced(instructions, cancel).await

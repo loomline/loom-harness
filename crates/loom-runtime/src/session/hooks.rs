@@ -21,7 +21,7 @@ use loom_subagent::RolloutBudget;
 
 use crate::catalog::{EnvKeys, ResolvedModel};
 use crate::config::RuntimeConfig;
-use crate::context::ContextReportObserver;
+use crate::context::{ContextReportObserver, S3BudgetConfig};
 use crate::context_files::ContextFilePolicy;
 use crate::extensions::ResourcePolicyFn;
 #[cfg(feature = "extensions")]
@@ -258,6 +258,10 @@ pub struct RuntimeHooks {
     /// Optional observer notified with a [`crate::ContextReport`] on every
     /// model request projected by the default runtime projector.
     pub context_report_observer: Option<Arc<dyn ContextReportObserver>>,
+    /// Ephemeral S3 tail budget policy applied before provider requests.
+    /// Defaults to [`S3BudgetConfig::default`] (2,000 total tokens, 600
+    /// retrieval tokens, enabled).
+    pub s3_budget: S3BudgetConfig,
 }
 
 impl Default for RuntimeHooks {
@@ -300,6 +304,7 @@ impl Default for RuntimeHooks {
             session_switch_hook: None,
             request_projector: None,
             context_report_observer: None,
+            s3_budget: S3BudgetConfig::default(),
         }
     }
 }
@@ -576,6 +581,19 @@ impl RuntimeHooks {
         observer: Arc<dyn ContextReportObserver>,
     ) -> Self {
         self.context_report_observer = Some(observer);
+        self
+    }
+
+    /// Configure the [`S3BudgetConfig`] enforced on ephemeral S3 context items
+    /// (`ModelRequest.ephemeral_tail`) before provider dispatch.
+    pub fn with_s3_budget(mut self, config: S3BudgetConfig) -> Self {
+        self.s3_budget = config;
+        self
+    }
+
+    /// Disable runtime S3 budget enforcement on `ModelRequest.ephemeral_tail`.
+    pub fn without_s3_budget(mut self) -> Self {
+        self.s3_budget = S3BudgetConfig::disabled();
         self
     }
 }

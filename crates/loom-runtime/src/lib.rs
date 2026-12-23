@@ -51,7 +51,8 @@ pub use config::{
 };
 pub use context::{
     CompactedView, ContextReport, ContextReportObserver, EpochSwitchReason, ProjectionLedger,
-    RuntimeRequestProjector, S0Evaluation, sha256_hex, system_prompt_digest,
+    RuntimeRequestProjector, S0Evaluation, S3BudgetConfig, S3BudgetGate, S3GateStats,
+    deterministic_session_cache_key, priority_for_provenance, sha256_hex, system_prompt_digest,
     tool_definition_digest, tool_schema_digest,
 };
 pub use context_files::{
@@ -101,6 +102,7 @@ pub use permission::{
 pub use prompt::{PromptParts, build_prompt};
 pub use provider::{
     ProviderBuildOptions, RequestHeaderBridge, build_provider, build_provider_with_env,
+    effective_prompt_cache,
 };
 pub use services::{
     Clock, DEFAULT_SESSIONS_SUBDIR, SessionEventSink, SessionOptions, SessionServices, SystemClock,
@@ -111,6 +113,7 @@ pub use session::{
     PromptContext, RuntimeCompactionHandler, RuntimeHooks, RuntimeSession, ScopeMetadataProvider,
     SessionHooks, SessionPlanState, SessionStatus, SimplePlanState, SteerHandle,
     TOOLKIT_ACTIVATION_KEY, TOOLKIT_METADATA_NAMESPACE, latest_relevant_usage,
+    latest_relevant_usage_and_delta, should_compact_for_threshold,
 };
 pub use summarizer::{ProviderSummarizer, render_transcript};
 pub use tools::{

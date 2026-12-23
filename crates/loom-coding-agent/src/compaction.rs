@@ -3,11 +3,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use loom_compaction::CompactionHandler;
 use loom_core::{CancellationToken, CompactionTrigger, LoomError, Message, MiddlewareRegistry};
-use loom_runtime::session::compaction::has_unattempted_compaction;
+use loom_runtime::session::compaction::should_compact_for_threshold;
 use loom_session::compaction::compact_session_with_options_and_cancel;
 use loom_session::{
     CompactionConfig, CompactionOptions, MiddlewareSummarizer, SessionStore, Summarizer,
-    needs_compaction_with_usage,
 };
 
 pub use loom_runtime::{ProviderSummarizer, latest_relevant_usage, render_transcript};
@@ -114,18 +113,9 @@ impl CompactionHandler for CodingCompactionHandler {
             return Err(LoomError::cancel());
         }
         match trigger {
-            CompactionTrigger::Threshold { .. } => {
+            CompactionTrigger::Threshold { estimated_tokens } => {
                 let session = self.store.load(&self.session_id)?;
-                let usage = latest_relevant_usage(&session)?;
-                if usage.is_none() && has_unattempted_compaction(&session)? {
-                    return Ok(None);
-                }
-                let projected = session.project()?;
-                if !needs_compaction_with_usage(
-                    &projected,
-                    &self.config,
-                    usage.map(|usage| usage.prompt_tokens()),
-                ) {
+                if !should_compact_for_threshold(&session, &self.config, estimated_tokens)? {
                     return Ok(None);
                 }
                 self.compact_forced(instructions, cancel).await

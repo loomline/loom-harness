@@ -17,6 +17,7 @@ use loom_policy::PolicyEngine;
 
 use crate::catalog::ResolvedModel;
 use crate::config::RuntimeConfig;
+use crate::context::s3_budget::RuntimeRequestHook;
 use crate::context_files::load_context_files;
 #[cfg(feature = "mcp")]
 use crate::mcp::McpManager;
@@ -533,9 +534,16 @@ impl RuntimeSession {
             .unwrap_or_else(|| {
                 Arc::clone(&self.request_projector) as Arc<dyn loom_core::RequestProjector>
             });
+        let mut agent_hooks = merged_hooks.clone();
+        agent_hooks.add(Arc::new(RuntimeRequestHook::new(
+            Arc::clone(&self.request_projector),
+            Arc::clone(&self.s3_budget),
+            Arc::clone(&self.session_id_shared),
+            crate::provider::effective_prompt_cache(&self.config, &self.resolved),
+        )));
         let mut builder = Agent::builder(Arc::clone(&self.provider), self.resolved.model.clone())
             .toolkit(toolkit.clone())
-            .hooks(merged_hooks.clone())
+            .hooks(agent_hooks)
             .params(self.resolved.params.clone())
             .system_prompt(system_prompt.clone())
             .projector(projector)
