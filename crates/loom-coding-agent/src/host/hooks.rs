@@ -141,9 +141,12 @@ impl BackgroundInputHook for CodingBackgroundInputHook {
     }
 
     fn summary(&self) -> BackgroundWorkSummary {
+        let task_registry = self.state.task_registry();
         BackgroundWorkSummary {
-            active: self.state.subagent().background_active_count(),
-            queued: self.state.notifications().pending_wake_count(),
+            active: self.state.subagent().background_active_count()
+                + task_registry.active_count(&self.state.session_id()),
+            queued: self.state.notifications().pending_wake_count()
+                + task_registry.pending_wake_count(),
         }
     }
 
@@ -226,10 +229,48 @@ fn base_tools(
 ) -> Vec<Arc<dyn Tool>> {
     let disabled = config.disabled_builtins();
     let plan: PlanModeState = state.plan();
-    let mut tools = crate::tools::base_builtin_tools_with_image_config(
+    let task_registry = Arc::clone(state.task_registry());
+    let session_id_slot = state.session_id_shared();
+    let mut tools: Vec<Arc<dyn Tool>> = crate::tools::base_builtin_tools_with_image_config(
         state.workspace().to_path_buf(),
         crate::tools::image_config_from_media(&config.media),
-    );
+    )
+    .into_iter()
+    .map(|tool| {
+        if tool.name() == "bash" {
+            Arc::new(crate::tasks::BackgroundBashTool::new(
+                state.workspace().to_path_buf(),
+                Arc::clone(&task_registry),
+                Arc::clone(&session_id_slot),
+            )) as Arc<dyn Tool>
+        } else {
+            tool
+        }
+    })
+    .collect();
+    if !disabled.is_tool(loom_tasks::TASK_OUTPUT_TOOL_NAME) {
+        tools.push(Arc::new(
+            loom_tasks::TaskOutputTool::new(Arc::clone(&task_registry), "")
+                .with_session_id_slot(Arc::clone(&session_id_slot)),
+        ));
+    }
+    if !disabled.is_tool(loom_tasks::TASK_INPUT_TOOL_NAME) {
+        tools.push(Arc::new(
+            loom_tasks::TaskInputTool::new(Arc::clone(&task_registry), "")
+                .with_session_id_slot(Arc::clone(&session_id_slot)),
+        ));
+    }
+    if !disabled.is_tool(loom_tasks::TASK_STOP_TOOL_NAME) {
+        tools.push(Arc::new(
+            loom_tasks::TaskStopTool::new(Arc::clone(&task_registry), "")
+                .with_session_id_slot(Arc::clone(&session_id_slot)),
+        ));
+    }
+    if !disabled.is_tool(loom_tasks::TASK_LIST_TOOL_NAME) {
+        tools.push(Arc::new(
+            loom_tasks::TaskListTool::new(task_registry, "").with_session_id_slot(session_id_slot),
+        ));
+    }
     if !disabled.is_tool("enter_plan_mode") {
         tools.push(Arc::new(EnterPlanModeTool::new(plan.clone())));
     }

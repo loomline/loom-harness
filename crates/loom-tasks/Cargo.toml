@@ -1,0 +1,22 @@
+[package]
+name = "loom-tasks"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+loom-artifacts = { path = "../loom-artifacts" }
+loom-core = { path = "../loom-core" }
+loom-session = { path = "../loom-session" }
+async-trait.workspace = true
+futures.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+loom-testing = { path = "../loom-testing" }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }

@@ -348,7 +348,7 @@ async fn delegate_child_keeps_parent_ask_rule_and_fails_closed_without_broker() 
     let child_id = child_session_id(&results[0].text);
     let child_results = child_tool_result_text(&session, &child_id);
     assert!(
-        child_results.contains("tool call denied: approval required: confirm shell"),
+        child_results.contains("has no granted approval broker: confirm shell"),
         "{child_results}"
     );
 }

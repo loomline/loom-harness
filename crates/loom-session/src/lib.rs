@@ -67,8 +67,9 @@ pub use projections::{
 };
 pub use prompt::{PromptSnapshotRecord, latest_prompt_snapshot, record_prompt_snapshot};
 pub use session::{
-    Session, is_client_visible_entry, is_subagent_notification_message, project_messages,
-    subagent_notification_message,
+    Session, is_client_visible_entry, is_subagent_notification_message,
+    is_task_notification_message, project_messages, subagent_notification_message,
+    task_notification_message,
 };
 pub use store::{FileSessionStore, SessionStore, SessionSummary, validate_session_id};
 pub use tree::{SessionTree, SessionTreeNode, session_tree};

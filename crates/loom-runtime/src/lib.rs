@@ -94,6 +94,17 @@ pub use extensions::{
 };
 #[cfg(feature = "packages")]
 pub use loom_packages::PackageValidator;
+#[cfg(feature = "tasks")]
+pub use loom_tasks::{
+    LaunchAuthorityDescriptor, RunningTask, TASK_INPUT_TOOL_NAME, TASK_LIST_TOOL_NAME,
+    TASK_OUTPUT_TOOL_NAME, TASK_RECORD_METADATA_NAMESPACE, TASK_STOP_TOOL_NAME, TaskBackend,
+    TaskCancelReason, TaskClocks, TaskControlAction, TaskControlAuthorizer, TaskError, TaskExit,
+    TaskId, TaskInputTool, TaskKind, TaskLimits, TaskListTool, TaskNotifications, TaskOutcome,
+    TaskOutputBuffer, TaskOutputRead, TaskOutputSink, TaskOutputState, TaskOutputTool, TaskRecord,
+    TaskRegistry, TaskSnapshot, TaskSpawner, TaskSpec, TaskState, TaskStopTool, TaskSummary,
+    TaskTimeoutKind, TaskWakeInput, TokioTaskSpawner, persist_task_record,
+    reconcile_orphan_running_tasks,
+};
 #[cfg(feature = "mcp")]
 pub use mcp::{
     FileOAuthTokenStore, MCP_COMMAND_DESCRIPTION, MCP_CONNECT_TIMEOUT, McpCommandOutcome,

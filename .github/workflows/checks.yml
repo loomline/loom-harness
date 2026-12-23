@@ -40,14 +40,14 @@ jobs:
       - name: Check loom-runtime feature matrix
         run: |
           cargo check -p loom-runtime --no-default-features --all-targets
-          for feat in extensions packages mcp app-server; do
+          for feat in extensions packages mcp app-server tasks; do
             cargo check -p loom-runtime --no-default-features --features "$feat" --all-targets
           done
           cargo check -p loom-runtime --all-features --all-targets
       - name: Check loom-embed feature matrix
         run: |
           cargo check -p loom-embed --no-default-features --all-targets
-          for feat in extensions packages mcp app-server tools scripting; do
+          for feat in extensions packages mcp app-server tools tasks scripting; do
             cargo check -p loom-embed --no-default-features --features "$feat" --all-targets
           done
           cargo check -p loom-embed --all-features --all-targets

@@ -245,6 +245,34 @@ pub const BUILTIN_POLICY: &[BuiltinPolicyEntry] = &[
         "mandatory child-agent tool",
     ),
     entry(
+        BuiltinKind::Tool,
+        "task_output",
+        true,
+        true,
+        "background task output reader tool",
+    ),
+    entry(
+        BuiltinKind::Tool,
+        "task_input",
+        true,
+        true,
+        "background task input tool",
+    ),
+    entry(
+        BuiltinKind::Tool,
+        "task_stop",
+        true,
+        true,
+        "background task stop tool",
+    ),
+    entry(
+        BuiltinKind::Tool,
+        "task_list",
+        true,
+        true,
+        "background task listing tool",
+    ),
+    entry(
         BuiltinKind::Command,
         "mcp",
         true,
@@ -278,6 +306,13 @@ pub const BUILTIN_POLICY: &[BuiltinPolicyEntry] = &[
         true,
         true,
         "builtin extension package command",
+    ),
+    entry(
+        BuiltinKind::Command,
+        "tasks",
+        true,
+        true,
+        "builtin background task listing and stop command",
     ),
     entry(
         BuiltinKind::Command,

@@ -1592,6 +1592,7 @@ dependencies = [
  "loom-script",
  "loom-session",
  "loom-subagent",
+ "loom-tasks",
  "loom-testing",
  "loom-tools",
  "loom-tui",
@@ -1664,6 +1665,7 @@ dependencies = [
  "loom-script",
  "loom-session",
  "loom-subagent",
+ "loom-tasks",
  "loom-testing",
  "loom-tools",
  "loom-ui-contract",
@@ -1896,6 +1898,7 @@ dependencies = [
  "loom-resources",
  "loom-session",
  "loom-subagent",
+ "loom-tasks",
  "loom-testing",
  "loom-ui-contract",
  "ring",
@@ -1950,6 +1953,7 @@ dependencies = [
  "loom-runtime",
  "loom-session",
  "loom-subagent",
+ "loom-tasks",
  "loom-testing",
  "loom-tools",
  "serde_json",
@@ -2005,6 +2009,25 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "loom-tasks"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "loom-artifacts",
+ "loom-core",
+ "loom-session",
+ "loom-testing",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

@@ -176,6 +176,8 @@ pub struct EmbeddingBuilder {
     custom_permission_modes: Vec<String>,
     #[cfg(feature = "packages")]
     package_validator: Option<Arc<dyn PackageValidator>>,
+    #[cfg(feature = "tasks")]
+    task_registry: Option<Arc<loom_tasks::TaskRegistry>>,
     hooks: RuntimeHooks,
     #[cfg(feature = "app-server")]
     ui_broker: Option<Arc<dyn UiBrokerBackend>>,
@@ -226,6 +228,8 @@ impl EmbeddingBuilder {
             custom_permission_modes: Vec::new(),
             #[cfg(feature = "packages")]
             package_validator: None,
+            #[cfg(feature = "tasks")]
+            task_registry: None,
             hooks: RuntimeHooks::default(),
             #[cfg(feature = "app-server")]
             ui_broker: None,
@@ -499,6 +503,14 @@ impl EmbeddingBuilder {
         self
     }
 
+    /// Attaches an optional [`loom_tasks::TaskRegistry`] to sessions built from
+    /// this builder.
+    #[cfg(feature = "tasks")]
+    pub fn with_task_registry(mut self, registry: Arc<loom_tasks::TaskRegistry>) -> Self {
+        self.task_registry = Some(registry);
+        self
+    }
+
     /// Effective extension host option (defaulting to [`ExtensionHostOption::Default`]).
     pub fn extension_host_option(&self) -> ExtensionHostOption {
         self.extension_host
@@ -700,6 +712,10 @@ impl EmbeddingBuilder {
                     None => options,
                 },
             };
+        }
+        #[cfg(feature = "tasks")]
+        if let Some(registry) = &self.task_registry {
+            options = options.with_task_registry(registry.clone());
         }
         options
     }

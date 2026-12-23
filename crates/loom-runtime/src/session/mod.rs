@@ -158,6 +158,8 @@ pub struct RuntimeSession {
     pub(crate) activated_tools: Vec<String>,
     #[cfg(feature = "mcp")]
     pub(crate) mcp: Option<McpManager>,
+    #[cfg(feature = "tasks")]
+    pub(crate) task_registry: Option<Arc<loom_tasks::TaskRegistry>>,
     #[cfg_attr(not(feature = "extensions"), allow(dead_code))]
     pub(crate) last_extension_fingerprint: Option<u64>,
     pub(crate) shutdown_called: bool,
@@ -450,6 +452,8 @@ impl RuntimeSession {
         let plan_state = hooks.plan_state.clone();
         let hook_config = hooks;
         let user_input_slot = services.user_input_slot().unwrap_or_default();
+        #[cfg(feature = "tasks")]
+        let task_registry = services.task_registry();
         let steer_router = SteerRouter::new(None);
         #[cfg(feature = "extensions")]
         if let Some(controller) = &extension_controller {
@@ -511,6 +515,8 @@ impl RuntimeSession {
             activated_tools: Vec::new(),
             #[cfg(feature = "mcp")]
             mcp,
+            #[cfg(feature = "tasks")]
+            task_registry,
             last_extension_fingerprint,
             shutdown_called: false,
         };
@@ -599,12 +605,18 @@ impl RuntimeSession {
         self.composite_host.as_ref()
     }
 
+    /// Attached detached background task registry, when configured.
+    #[cfg(feature = "tasks")]
+    pub fn task_registry(&self) -> Option<&Arc<loom_tasks::TaskRegistry>> {
+        self.task_registry.as_ref()
+    }
+
     /// Whether `mode` is a builtin permission mode or registered by the host.
     pub fn is_valid_permission_mode(&self, mode: &str) -> bool {
         is_allowed_permission_mode(mode, &self.custom_permission_modes)
     }
 
-    /// Whether the session has no active turn, jobs, or queued extension work.
+    /// Whether the session has no active turn, jobs, tasks, or queued extension work.
     pub fn is_session_idle(&self) -> bool {
         #[cfg(feature = "extensions")]
         let ext_idle = self
@@ -613,7 +625,14 @@ impl RuntimeSession {
             .is_none_or(|host| host.is_idle(&self.session_id));
         #[cfg(not(feature = "extensions"))]
         let ext_idle = true;
-        ext_idle
+        #[cfg(feature = "tasks")]
+        let tasks_idle = self
+            .task_registry
+            .as_ref()
+            .is_none_or(|registry| registry.active_count(&self.session_id) == 0);
+        #[cfg(not(feature = "tasks"))]
+        let tasks_idle = true;
+        ext_idle && tasks_idle
     }
 
     pub fn model_catalog(&self) -> &ModelCatalog {
@@ -858,6 +877,10 @@ impl RuntimeSession {
         #[cfg(feature = "mcp")]
         if let Some(mcp) = &mut self.mcp {
             mcp.shutdown();
+        }
+        #[cfg(feature = "tasks")]
+        if let Some(registry) = &self.task_registry {
+            registry.shutdown_session(&self.session_id);
         }
         #[cfg(feature = "extensions")]
         if let Some(controller) = &self.extension_controller {

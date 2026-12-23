@@ -4,7 +4,9 @@ use loom_artifacts::{ContextHandleRef, extract_context_handle_refs};
 use loom_compaction::estimate_messages_tokens;
 use loom_core::{ContentBlock, Message, Role};
 
-use crate::session::{is_subagent_notification_message, is_synthetic_summary_message};
+use crate::session::{
+    is_subagent_notification_message, is_synthetic_summary_message, is_task_notification_message,
+};
 
 pub const DEFAULT_MICROCOMPACT_KEEP_TURNS: usize = 2;
 pub const DEFAULT_MICROCOMPACT_KEEP_BATCHES: usize = 5;
@@ -219,7 +221,8 @@ pub fn microcompact_messages(messages: &[Message], config: &MicroCompactionConfi
         .filter_map(|(idx, message)| {
             (message.role == Role::User
                 && !is_synthetic_summary_message(message)
-                && !is_subagent_notification_message(message))
+                && !is_subagent_notification_message(message)
+                && !is_task_notification_message(message))
             .then_some(idx)
         })
         .collect();

@@ -547,6 +547,20 @@ impl RuntimeSession {
         if let Some(hook) = &self.hook_config.background_input_hook {
             inputs.extend(hook.take_wake_inputs());
         }
+        #[cfg(feature = "tasks")]
+        if let Some(registry) = &self.task_registry {
+            inputs.extend(
+                registry
+                    .take_wake_inputs()
+                    .into_iter()
+                    .map(|wake| WakeInput {
+                        input: wake.input,
+                        entry_backed: wake.entry_backed,
+                        reserved_slot: wake.reserved_slot,
+                        queue_only: wake.queue_only,
+                    }),
+            );
+        }
         inputs
     }
 

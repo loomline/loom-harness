@@ -140,6 +140,9 @@ pub struct SessionOptions {
     pub host_state_backend: Option<Arc<dyn HostStateBackend>>,
     /// Optional scoped artifact facade attached to invocation execution services.
     pub artifact_facade: Option<Arc<ScopedArtifactFacade>>,
+    /// Optional detached background task registry attached to this session.
+    #[cfg(feature = "tasks")]
+    pub task_registry: Option<Arc<loom_tasks::TaskRegistry>>,
     /// Whether `RuntimeSession::new` / `resume` acquires an exclusive writer
     /// lease when the backing store supports leases. Defaults to `true`.
     pub acquire_writer_lease: bool,
@@ -176,6 +179,8 @@ impl Default for SessionOptions {
             user_input_slot: None,
             host_state_backend: None,
             artifact_facade: None,
+            #[cfg(feature = "tasks")]
+            task_registry: None,
             acquire_writer_lease: true,
         }
     }
@@ -406,6 +411,13 @@ impl SessionOptions {
         self
     }
 
+    /// Attach an optional [`loom_tasks::TaskRegistry`] to this session.
+    #[cfg(feature = "tasks")]
+    pub fn with_task_registry(mut self, registry: Arc<loom_tasks::TaskRegistry>) -> Self {
+        self.task_registry = Some(registry);
+        self
+    }
+
     /// Configure whether `RuntimeSession` acquires an exclusive writer lease
     /// on stores that support writer leases (defaults to `true`).
     pub fn with_acquire_writer_lease(mut self, acquire: bool) -> Self {
@@ -460,6 +472,8 @@ pub struct SessionServices {
     user_input_slot: Option<UserInputSlot>,
     host_state_backend: Option<Arc<dyn HostStateBackend>>,
     artifact_facade: Option<Arc<ScopedArtifactFacade>>,
+    #[cfg(feature = "tasks")]
+    task_registry: Option<Arc<loom_tasks::TaskRegistry>>,
     acquire_writer_lease: bool,
 }
 
@@ -527,6 +541,8 @@ impl SessionServices {
             user_input_slot: options.user_input_slot,
             host_state_backend: options.host_state_backend,
             artifact_facade: options.artifact_facade,
+            #[cfg(feature = "tasks")]
+            task_registry: options.task_registry,
             acquire_writer_lease: options.acquire_writer_lease,
         }
     }
@@ -539,6 +555,12 @@ impl SessionServices {
     /// Optional scoped artifact facade attached to execution services.
     pub fn artifact_facade(&self) -> Option<Arc<ScopedArtifactFacade>> {
         self.artifact_facade.clone()
+    }
+
+    /// Optional detached background task registry attached to this session.
+    #[cfg(feature = "tasks")]
+    pub fn task_registry(&self) -> Option<Arc<loom_tasks::TaskRegistry>> {
+        self.task_registry.clone()
     }
 
     /// Whether `RuntimeSession` should acquire a writer lease when supported.

@@ -76,6 +76,17 @@ pub use loom_runtime::{McpConfig, McpConnectPolicy, McpSettings};
 #[cfg(feature = "app-server")]
 pub use loom_runtime::{RuntimeSessionBackend, app_server_factory, model_list_summaries};
 pub use loom_session::{SessionStore, Summarizer};
+#[cfg(feature = "tasks")]
+pub use loom_tasks::{
+    LaunchAuthorityDescriptor, RunningTask, TASK_INPUT_TOOL_NAME, TASK_LIST_TOOL_NAME,
+    TASK_OUTPUT_TOOL_NAME, TASK_RECORD_METADATA_NAMESPACE, TASK_STOP_TOOL_NAME, TaskBackend,
+    TaskCancelReason, TaskClocks, TaskControlAction, TaskControlAuthorizer, TaskError, TaskExit,
+    TaskId, TaskInputTool, TaskKind, TaskLimits, TaskListTool, TaskNotifications, TaskOutcome,
+    TaskOutputBuffer, TaskOutputRead, TaskOutputSink, TaskOutputState, TaskOutputTool, TaskRecord,
+    TaskRegistry, TaskSnapshot, TaskSpawner, TaskSpec, TaskState, TaskStopTool, TaskSummary,
+    TaskTimeoutKind, TaskWakeInput, TokioTaskSpawner, persist_task_record,
+    reconcile_orphan_running_tasks,
+};
 #[cfg(feature = "tools")]
 pub use loom_tools::{
     BaseToolsConfig, BashTool, EditTool, GlobRequest, GlobTool, GrepRequest, GrepTool,

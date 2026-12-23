@@ -40,10 +40,10 @@ PYTHON = sys.executable or "python"
 
 WORKSPACE_MANIFESTS = {"Cargo.toml", "Cargo.lock", "rustfmt.toml", ".rustfmt.toml"}
 FEATURE_MATRIX_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("loom-runtime", ("extensions", "packages", "mcp", "app-server")),
+    ("loom-runtime", ("extensions", "packages", "mcp", "app-server", "tasks")),
     (
         "loom-embed",
-        ("extensions", "packages", "mcp", "app-server", "tools", "scripting"),
+        ("extensions", "packages", "mcp", "app-server", "tools", "tasks", "scripting"),
     ),
 )
 PACKAGE_NAME_RE = re.compile(r'^\s*name\s*=\s*"(?P<name>[^"]+)"')

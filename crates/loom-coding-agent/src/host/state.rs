@@ -73,6 +73,7 @@ pub(crate) struct CodingHostStateInit {
     pub(crate) budget: Option<Arc<RolloutBudget>>,
     pub(crate) notifications: SubagentNotifications,
     pub(crate) subagent: SubagentHost,
+    pub(crate) task_registry: Arc<loom_tasks::TaskRegistry>,
     pub(crate) pending_approval_rules: Arc<Mutex<Vec<PermissionRule>>>,
     pub(crate) user_input_slot: UserInputSlot,
     pub(crate) user_config_path: PathBuf,
@@ -94,12 +95,13 @@ struct CodingHostInner {
     provider_override: Option<Arc<dyn ModelProvider>>,
     services: SessionServices,
     store: Mutex<Arc<dyn SessionStore>>,
-    session_id: Mutex<String>,
+    session_id: Arc<Mutex<String>>,
     plan: PlanModeState,
     plan_previous_active: Mutex<Option<bool>>,
     budget: Option<Arc<RolloutBudget>>,
     notifications: SubagentNotifications,
     subagent: SubagentHost,
+    task_registry: Arc<loom_tasks::TaskRegistry>,
     pending_approval_rules: Arc<Mutex<Vec<PermissionRule>>>,
     user_input_slot: UserInputSlot,
     user_config_path: Arc<Mutex<PathBuf>>,
@@ -134,12 +136,13 @@ impl CodingHostState {
                 provider_override: init.provider_override,
                 services: init.services,
                 store: Mutex::new(init.store),
-                session_id: Mutex::new(init.session_id),
+                session_id: Arc::new(Mutex::new(init.session_id)),
                 plan: init.plan,
                 plan_previous_active: Mutex::new(None),
                 budget: init.budget,
                 notifications: init.notifications,
                 subagent: init.subagent,
+                task_registry: init.task_registry,
                 pending_approval_rules: init.pending_approval_rules,
                 user_input_slot: init.user_input_slot,
                 user_config_path: Arc::new(Mutex::new(init.user_config_path)),
@@ -224,6 +227,14 @@ impl CodingHostState {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
+    }
+
+    pub fn session_id_shared(&self) -> Arc<Mutex<String>> {
+        Arc::clone(&self.inner.session_id)
+    }
+
+    pub fn task_registry(&self) -> &Arc<loom_tasks::TaskRegistry> {
+        &self.inner.task_registry
     }
 
     pub(crate) fn set_session_id(&self, session_id: &str) {
@@ -477,7 +488,11 @@ impl CodingHostState {
             .store
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = store.clone();
-        self.inner.notifications.set_store(store);
+        self.inner.notifications.set_store(store.clone());
+        if let Some(task_notifications) = self.inner.task_registry.notifications() {
+            task_notifications.set_store(store);
+            task_notifications.set_owner(session.session_id().to_string());
+        }
         self.sync_mirrors_from_session(session);
         self.inner
             .notifications
@@ -812,6 +827,9 @@ impl SessionSwitchHook for CodingSessionSwitchHook {
         self.state
             .notifications()
             .set_owner(to_session_id.to_string());
+        if let Some(task_notifications) = self.state.task_registry().notifications() {
+            task_notifications.set_owner(to_session_id.to_string());
+        }
     }
 
     fn on_rollback(&self, restored_session_id: &str) {
@@ -829,6 +847,9 @@ impl SessionSwitchHook for CodingSessionSwitchHook {
         self.state
             .notifications()
             .set_owner(restored_session_id.to_string());
+        if let Some(task_notifications) = self.state.task_registry().notifications() {
+            task_notifications.set_owner(restored_session_id.to_string());
+        }
     }
 }
 
@@ -908,6 +929,9 @@ mod tests {
             budget: None,
             notifications,
             subagent,
+            task_registry: Arc::new(loom_tasks::TaskRegistry::new(Arc::new(
+                crate::tasks::ShellTaskBackend::new(&workspace),
+            ))),
             pending_approval_rules: Arc::new(Mutex::new(Vec::new())),
             user_input_slot: UserInputSlot::default(),
             user_config_path: workspace.join("config.toml"),

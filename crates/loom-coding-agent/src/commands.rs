@@ -24,6 +24,7 @@ pub(crate) const INIT_DESCRIPTION: &str = "Ask the model to create or update AGE
 pub(crate) const MODE_DESCRIPTION: &str = "Show or set the permission mode";
 pub(crate) const PLAN_DESCRIPTION: &str = "Show the plan or toggle plan mode";
 pub(crate) const EXT_DESCRIPTION: &str = "Manage extension packages";
+pub(crate) const TASKS_DESCRIPTION: &str = "List or stop background tasks";
 pub(crate) const MODEL_DESCRIPTION: &str = "Show or switch the model";
 pub(crate) const NEW_DESCRIPTION: &str = "Start a new session";
 pub(crate) const SESSIONS_DESCRIPTION: &str = "List, resume, rename, or delete sessions";
@@ -79,6 +80,14 @@ fn coding_commands() -> Vec<CodingCommand> {
             description: EXT_DESCRIPTION,
             kind: CommandKind::Extension,
             hint: Some("list|search|install|remove|update ..."),
+            output_action: CommandOutputAction::Display,
+            action: None,
+        },
+        CodingCommand {
+            name: "tasks",
+            description: TASKS_DESCRIPTION,
+            kind: CommandKind::Extension,
+            hint: Some("[list|stop <task_id>]"),
             output_action: CommandOutputAction::Display,
             action: None,
         },

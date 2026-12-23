@@ -30,6 +30,7 @@ loom-providers = { path = "../loom-providers" }
 loom-resources = { path = "../loom-resources" }
 loom-runtime = { path = "../loom-runtime" }
 loom-session = { path = "../loom-session" }
+loom-tasks = { path = "../loom-tasks" }
 loom-tools = { path = "../loom-tools" }
 loom-ui-contract = { path = "../loom-ui-contract" }
 loom-script = { path = "../loom-script", optional = true }

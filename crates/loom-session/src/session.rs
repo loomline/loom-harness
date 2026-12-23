@@ -283,14 +283,13 @@ pub(crate) fn project_entry(entry: &SessionEntry) -> Option<Message> {
             text,
             ..
         } => Some(
-            Message::user(format!(
-                "[task notification: {kind}]\ntask: {task_id}\n\n{text}"
-            ))
-            .with_provenance(MessageProvenance {
-                source: format!("task:{task_id}"),
-                trust: ContextTrust::Untrusted,
-                kind: "task_notification".to_string(),
-            }),
+            Message::user(task_notification_message(kind, task_id, text)).with_provenance(
+                MessageProvenance {
+                    source: format!("task:{task_id}"),
+                    trust: ContextTrust::Untrusted,
+                    kind: "task_notification".to_string(),
+                },
+            ),
         ),
         _ => None,
     }
@@ -358,6 +357,28 @@ pub fn is_subagent_notification_message(message: &Message) -> bool {
             _ => None,
         })
         .is_some_and(|text| text.starts_with("[subagent notification: "))
+}
+
+/// Render a background task notification entry as the fixed user-role framing
+/// seen by the model. The blank line separates header lines from the body.
+pub fn task_notification_message(kind: &str, task_id: &str, text: &str) -> String {
+    format!("[task notification: {kind}]\ntask: {task_id}\n\n{text}")
+}
+
+/// True for the synthetic user-role framing produced by a background task
+/// notification entry, using the same detection rule across hosts and UIs.
+pub fn is_task_notification_message(message: &Message) -> bool {
+    if message.role != Role::User {
+        return false;
+    }
+    message
+        .content
+        .iter()
+        .find_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .is_some_and(|text| text.starts_with("[task notification: "))
 }
 
 /// True for synthetic user-role messages inserted by compaction or branch

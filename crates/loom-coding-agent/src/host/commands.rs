@@ -22,6 +22,7 @@ use crate::builtin_policy::BuiltinDisableSet;
 use crate::builtins::{BUILTIN_GENERATION, MCP_COMMAND_DESCRIPTION, builtin_extension_infos};
 use crate::commands::{
     EXT_DESCRIPTION, INIT_DESCRIPTION, INIT_PROMPT, MODE_DESCRIPTION, PLAN_DESCRIPTION,
+    TASKS_DESCRIPTION,
 };
 use crate::ext_commands;
 
@@ -219,7 +220,59 @@ pub(crate) fn coding_command_handlers(
             Arc::new(ExtCommandHandler::new(state.clone())),
         );
     }
+    if !disabled.is_command("tasks") {
+        handlers.insert(
+            "tasks".to_string(),
+            Arc::new(TasksCommandHandler::new(state.clone())),
+        );
+    }
     handlers
+}
+
+pub(crate) struct TasksCommandHandler {
+    state: CodingHostState,
+}
+
+impl TasksCommandHandler {
+    pub(crate) fn new(state: CodingHostState) -> Self {
+        Self { state }
+    }
+}
+
+#[async_trait]
+impl CommandHandler for TasksCommandHandler {
+    fn description(&self) -> &str {
+        TASKS_DESCRIPTION
+    }
+
+    async fn handle(&self, args: &str) -> Result<String, LoomError> {
+        let session_id = self.state.session_id();
+        let registry = self.state.task_registry();
+        let trimmed = args.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("list") {
+            let summaries = registry.list(&session_id);
+            return Ok(crate::tasks::format_tasks_list(&summaries));
+        }
+        if let Some(task_id) = trimmed.strip_prefix("stop ") {
+            let task_id = task_id.trim();
+            if task_id.is_empty() {
+                return Err(LoomError::new(
+                    ErrorKind::InvalidRequest,
+                    "usage: /tasks [list|stop <task_id>]",
+                ));
+            }
+            let snapshot = registry.stop(&session_id, task_id).await?;
+            return Ok(format!(
+                "stopped task {} [{}]",
+                snapshot.record.id,
+                snapshot.record.state.status_label()
+            ));
+        }
+        Err(LoomError::new(
+            ErrorKind::InvalidRequest,
+            "usage: /tasks [list|stop <task_id>]",
+        ))
+    }
 }
 
 fn extensions_report_for_session(session: &RuntimeSession, state: &CodingHostState) -> String {
@@ -264,7 +317,7 @@ pub(crate) async fn run_host_builtin_command(
     name: &str,
     args: &str,
 ) -> Result<Option<String>, LoomError> {
-    if !matches!(name, "init" | "mode" | "plan" | "ext") || disabled.is_command(name) {
+    if !matches!(name, "init" | "mode" | "plan" | "ext" | "tasks") || disabled.is_command(name) {
         return Ok(None);
     }
     let arg = args.trim();
@@ -359,6 +412,32 @@ pub(crate) async fn run_host_builtin_command(
                         ));
                     }
                 }
+            }
+        }
+        "tasks" => {
+            let session_id = session.session_id().to_string();
+            let registry = state.task_registry();
+            if arg.is_empty() || arg.eq_ignore_ascii_case("list") {
+                crate::tasks::format_tasks_list(&registry.list(&session_id))
+            } else if let Some(task_id) = arg.strip_prefix("stop ") {
+                let task_id = task_id.trim();
+                if task_id.is_empty() {
+                    return Err(LoomError::new(
+                        ErrorKind::InvalidRequest,
+                        "usage: /tasks [list|stop <task_id>]",
+                    ));
+                }
+                let snapshot = registry.stop(&session_id, task_id).await?;
+                format!(
+                    "stopped task {} [{}]",
+                    snapshot.record.id,
+                    snapshot.record.state.status_label()
+                )
+            } else {
+                return Err(LoomError::new(
+                    ErrorKind::InvalidRequest,
+                    "usage: /tasks [list|stop <task_id>]",
+                ));
             }
         }
         _ => return Ok(None),

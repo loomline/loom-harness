@@ -27,6 +27,7 @@ loom-providers = { path = "../loom-providers" }
 loom-resources = { path = "../loom-resources" }
 loom-session = { path = "../loom-session" }
 loom-subagent = { path = "../loom-subagent" }
+loom-tasks = { path = "../loom-tasks" }
 loom-tools = { path = "../loom-tools" }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }

@@ -4,11 +4,12 @@ version.workspace = true
 edition.workspace = true
 
 [features]
-default = ["extensions", "packages", "mcp", "app-server"]
+default = ["extensions", "packages", "mcp", "app-server", "tasks"]
 extensions = ["dep:loom-ext-host"]
 packages = ["dep:loom-packages"]
 mcp = ["dep:loom-mcp"]
 app-server = ["dep:loom-app-server"]
+tasks = ["dep:loom-tasks"]
 
 [dependencies]
 loom-app-server = { path = "../loom-app-server", optional = true }
@@ -26,6 +27,7 @@ loom-providers = { path = "../loom-providers" }
 loom-resources = { path = "../loom-resources" }
 loom-session = { path = "../loom-session" }
 loom-subagent = { path = "../loom-subagent" }
+loom-tasks = { path = "../loom-tasks", optional = true }
 loom-ui-contract = { path = "../loom-ui-contract" }
 async-trait.workspace = true
 base64.workspace = true

@@ -525,6 +525,12 @@ fn prepare_coding_host(
         let media_capabilities = resolved.info.effective_capabilities().clone();
         let pending_approval_rules = Arc::new(Mutex::new(Vec::new()));
         let plan_for_ext = plan.clone();
+        let task_notifications = loom_tasks::TaskNotifications::new(Arc::clone(&pinned_store));
+        task_notifications.set_owner(session_id.clone());
+        let task_backend = Arc::new(crate::tasks::ShellTaskBackend::new(workspace.clone()));
+        let task_registry = Arc::new(
+            loom_tasks::TaskRegistry::new(task_backend).with_notifications(task_notifications),
+        );
         let state = CodingHostState::new(CodingHostStateInit {
             workspace: workspace.clone(),
             config: config.clone(),
@@ -540,6 +546,7 @@ fn prepare_coding_host(
             budget: budget.clone(),
             notifications,
             subagent,
+            task_registry: Arc::clone(&task_registry),
             pending_approval_rules,
             user_input_slot: user_input_slot.clone(),
             user_config_path: user_config_path.clone(),
@@ -620,6 +627,7 @@ fn prepare_coding_host(
             custom_permission_modes: Vec::new(),
             package_validator: crate::packages::package_validator(),
             user_input_slot: Some(user_input_slot.clone()),
+            task_registry: Some(task_registry),
             ..Default::default()
         };
         let paths = SessionPaths::new(workspace.clone(), crate::config::DEFAULT_STATE_DIR_NAME)

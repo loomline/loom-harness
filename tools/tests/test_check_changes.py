@@ -111,12 +111,12 @@ class PlanTests(unittest.TestCase):
         steps_rt = checks.plan_steps(["crates/loom-runtime/Cargo.toml"], ROOT)
         rt_names = [n for n in names(steps_rt) if n.startswith("feature matrix")]
         self.assertTrue(all("loom-runtime" in n for n in rt_names), rt_names)
-        self.assertEqual(len(rt_names), 6)
+        self.assertEqual(len(rt_names), 7)
 
         steps_em = checks.plan_steps(["crates/loom-embed/src/lib.rs"], ROOT)
         em_names = [n for n in names(steps_em) if n.startswith("feature matrix")]
         self.assertTrue(all("loom-embed" in n for n in em_names), em_names)
-        self.assertEqual(len(em_names), 8)
+        self.assertEqual(len(em_names), 9)
 
     def test_full_plan_matches_ci_gates(self):
         steps = checks.full_plan()

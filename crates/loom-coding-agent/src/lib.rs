@@ -24,6 +24,7 @@ pub mod session;
 mod session_build;
 pub use session_build::{SESSIONS_SUBDIR, sessions_dir};
 pub mod subagent;
+pub mod tasks;
 pub mod tools;
 
 pub use app_server::{
