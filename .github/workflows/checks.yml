@@ -24,8 +24,33 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Protocol schema drift gate
+        run: cargo test -p loom-protocol --test schema
       - name: Tests
         run: cargo test --workspace --all-features
+
+  # Feature-flag compilation matrix for loom-runtime and loom-embed.
+  feature-matrix:
+    name: Feature-flag matrix
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Check loom-runtime feature matrix
+        run: |
+          cargo check -p loom-runtime --no-default-features --all-targets
+          for feat in extensions packages mcp app-server; do
+            cargo check -p loom-runtime --no-default-features --features "$feat" --all-targets
+          done
+          cargo check -p loom-runtime --all-features --all-targets
+      - name: Check loom-embed feature matrix
+        run: |
+          cargo check -p loom-embed --no-default-features --all-targets
+          for feat in extensions packages mcp app-server tools scripting; do
+            cargo check -p loom-embed --no-default-features --features "$feat" --all-targets
+          done
+          cargo check -p loom-embed --all-features --all-targets
 
   # Cross-platform compile and tests for the protocol client and terminal UI.
   platform:

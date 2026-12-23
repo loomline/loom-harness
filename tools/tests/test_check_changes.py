@@ -88,20 +88,50 @@ class PlanTests(unittest.TestCase):
         steps = checks.plan_steps(["extensions/loom-goal-tests/Cargo.toml"], ROOT)
         self.assertIn("boundaries", names(steps))
 
+    def test_protocol_change_runs_schema_drift_gate(self):
+        steps = checks.plan_steps(["docs/protocol/schema.json"], ROOT)
+        self.assertEqual(names(steps), ["protocol schema"])
+        self.assertEqual(
+            command_for(steps, "protocol schema"),
+            ["cargo", "test", "-p", "loom-protocol", "--test", "schema"],
+        )
+        steps_crate = checks.plan_steps(["crates/loom-protocol/src/lib.rs"], ROOT)
+        self.assertIn("protocol schema", names(steps_crate))
+
+    def test_feature_matrix_runs_on_root_cargo_or_matrix_crates(self):
+        steps_root = checks.plan_steps(["Cargo.toml"], ROOT)
+        matrix_names = [n for n in names(steps_root) if n.startswith("feature matrix")]
+        self.assertIn("feature matrix (loom-runtime: none)", matrix_names)
+        self.assertIn("feature matrix (loom-runtime: extensions)", matrix_names)
+        self.assertIn("feature matrix (loom-runtime: all)", matrix_names)
+        self.assertIn("feature matrix (loom-embed: none)", matrix_names)
+        self.assertIn("feature matrix (loom-embed: scripting)", matrix_names)
+        self.assertIn("feature matrix (loom-embed: all)", matrix_names)
+
+        steps_rt = checks.plan_steps(["crates/loom-runtime/Cargo.toml"], ROOT)
+        rt_names = [n for n in names(steps_rt) if n.startswith("feature matrix")]
+        self.assertTrue(all("loom-runtime" in n for n in rt_names), rt_names)
+        self.assertEqual(len(rt_names), 6)
+
+        steps_em = checks.plan_steps(["crates/loom-embed/src/lib.rs"], ROOT)
+        em_names = [n for n in names(steps_em) if n.startswith("feature matrix")]
+        self.assertTrue(all("loom-embed" in n for n in em_names), em_names)
+        self.assertEqual(len(em_names), 8)
+
     def test_full_plan_matches_ci_gates(self):
         steps = checks.full_plan()
-        self.assertEqual(
-            names(steps),
-            [
-                "cargo fmt",
-                "cargo clippy",
-                "cargo test",
-                "agent notes",
-                "file size",
-                "boundaries",
-                "tool tests",
-            ],
-        )
+        expected = [
+            "cargo fmt",
+            "cargo clippy",
+            "protocol schema",
+            "cargo test",
+            *[s.name for s in checks.feature_matrix_steps()],
+            "agent notes",
+            "file size",
+            "boundaries",
+            "tool tests",
+        ]
+        self.assertEqual(names(steps), expected)
         self.assertIn("--workspace", command_for(steps, "cargo clippy"))
         self.assertIn("--all-features", command_for(steps, "cargo test"))
         self.assertIn("--no-fail-fast", command_for(steps, "cargo test"))

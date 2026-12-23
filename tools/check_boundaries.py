@@ -19,13 +19,16 @@ Source scan: non-test production source (``src/``) of crates other than
 ``loom-coding-agent`` may not contain coding-agent state-dir default literals
 (``.loom`` path segments), coding-agent-specific user-facing strings
 (``loom ext`` command text, ``loom: `` notification titles), hardcoded job log
-namespaces (``loom:jobs``), ``plan_mode``/``mode:plan`` leaks in
-``loom-ext``/``loom-runtime``/``loom-ext-host``, ``main.lua`` outside
-``loom-script``, or ``builtin:`` origin prefixes in ``loom-ext``/``loom-ext-host``.
-Comments, inline ``#[cfg(test)]`` modules, and test-only files/``tests/``
-subdirectories are skipped. Known in-progress violations are recorded in
-``SOURCE_ALLOWLIST`` with a reason; the list is expected to shrink as
-remediation lands.
+namespaces (``loom:jobs``), hardcoded coding tool names (``ask_user``,
+``enter_plan_mode``, ``exit_plan_mode``), ``plan_mode``/``mode:plan`` leaks in
+``loom-ext``/``loom-runtime``/``loom-ext-host``, shell/coding strings in
+``loom-tasks``, ``main.lua`` outside ``loom-script``, ``builtin:`` origin
+prefixes in ``loom-ext``/``loom-ext-host``, or duplicate token/media constant
+definitions in ``loom-providers`` outside the tracked allowlist. No crate may
+declare platform sandbox dependencies. Comments, inline ``#[cfg(test)]``
+modules, and test-only files/``tests/`` subdirectories are skipped. Known
+in-progress violations are recorded in ``SOURCE_ALLOWLIST`` with a reason; the
+list is expected to shrink as remediation lands.
 
 Usage:
     python tools/check_boundaries.py [--root DIR]
@@ -52,6 +55,19 @@ DEPENDENCY_KINDS = {
     "dev-dependencies": "dev",
     "build-dependencies": "build",
 }
+
+# Platform sandbox dependencies are forbidden across all workspace crates.
+FORBIDDEN_SANDBOX_DEPS = frozenset(
+    {
+        "landlock",
+        "seccompiler",
+        "libseccomp",
+        "libseccomp-sys",
+        "sandbox",
+        "seatbelt",
+        "bubblewrap",
+    }
+)
 
 # Harness crates that must never take the listed dependency edges regardless of
 # dependency kind. Coding-agent edges are handled globally for every non-host
@@ -204,9 +220,17 @@ STATE_DIR_RE = re.compile(r"(?:^|[/\\])\.loom(?:$|[/\\])")
 LOOM_EXT_RE = re.compile(r"\bloom ext\b")
 NOTIFICATION_TITLE_RE = re.compile(r"(?:^|[\s;])loom: ")
 JOB_LOG_NAMESPACE_RE = re.compile(r"loom:jobs")
+CODING_TOOL_NAME_RE = re.compile(r"\b(?:ask_user|enter_plan_mode|exit_plan_mode)\b")
 PLAN_MODE_RE = re.compile(r"plan_mode|mode:plan")
+TASKS_SHELL_CODING_RE = re.compile(
+    r"\b(?:bash|sh -c|cmd\.exe|powershell|git|plan_mode)\b"
+)
 LUA_ENTRY_RE = re.compile(r"main\.lua")
 BUILTIN_PREFIX_RE = re.compile(r"builtin:")
+DUPLICATE_TOKEN_CONST_RE = re.compile(
+    r"\bconst\s+(?P<name>CHARS_PER_TOKEN_ESTIMATE|IMAGE_TOKEN_ESTIMATE|"
+    r"AUDIO_TOKEN_ESTIMATE|FILE_TOKEN_ESTIMATE|PDF_PAGE_TOKEN_ESTIMATE)\b"
+)
 
 PLAN_MODE_FORBIDDEN_CRATES = frozenset({"loom-ext", "loom-runtime", "loom-ext-host"})
 BUILTIN_PREFIX_FORBIDDEN_CRATES = frozenset({"loom-ext", "loom-ext-host"})
@@ -216,9 +240,12 @@ RULE_DETAILS = {
     "coding-agent-command": "coding-agent CLI text",
     "coding-agent-notification": "coding-agent notification title",
     "job-log-namespace": "hardcoded job log namespace",
+    "coding-tool-name": "hardcoded coding tool name",
     "plan-mode": "coding-agent plan-mode leak",
+    "tasks-shell-coding": "shell or coding-agent string in loom-tasks",
     "lua-entry-default": "Lua default entry filename",
     "builtin-prefix": "hardcoded builtin: origin prefix",
+    "duplicate-token-constant": "duplicate token/media constant definition",
 }
 
 
@@ -244,8 +271,51 @@ class AllowlistEntry:
     reason: str
 
 
-# All legacy violations have been removed; keep this empty so regressions fail.
-SOURCE_ALLOWLIST: tuple[AllowlistEntry, ...] = ()
+# Known in-progress violations tracked for future remediation phases.
+SOURCE_ALLOWLIST: tuple[AllowlistEntry, ...] = (
+    AllowlistEntry(
+        path="crates/loom-subagent/src/host.rs",
+        rule="coding-tool-name",
+        substring="ask_user",
+        reason="Tracked for Phase 5 C10 removal",
+    ),
+    AllowlistEntry(
+        path="crates/loom-subagent/src/host.rs",
+        rule="coding-tool-name",
+        substring="enter_plan_mode",
+        reason="Tracked for Phase 5 C10 removal",
+    ),
+    AllowlistEntry(
+        path="crates/loom-subagent/src/host.rs",
+        rule="coding-tool-name",
+        substring="exit_plan_mode",
+        reason="Tracked for Phase 5 C10 removal",
+    ),
+    AllowlistEntry(
+        path="crates/loom-providers/src/tokens.rs",
+        rule="duplicate-token-constant",
+        substring="CHARS_PER_TOKEN_ESTIMATE",
+        reason="Tracked for Phase 4A single-source loom-compaction consolidation",
+    ),
+    AllowlistEntry(
+        path="crates/loom-providers/src/tokens.rs",
+        rule="duplicate-token-constant",
+        substring="IMAGE_TOKEN_ESTIMATE",
+        reason="Tracked for Phase 4A single-source loom-compaction consolidation",
+    ),
+    AllowlistEntry(
+        path="crates/loom-providers/src/tokens.rs",
+        rule="duplicate-token-constant",
+        substring="AUDIO_TOKEN_ESTIMATE",
+        reason="Tracked for Phase 4A single-source loom-compaction consolidation",
+    ),
+    AllowlistEntry(
+        path="crates/loom-providers/src/tokens.rs",
+        rule="duplicate-token-constant",
+        substring="FILE_TOKEN_ESTIMATE",
+        reason="Tracked for Phase 4A single-source loom-compaction consolidation",
+    ),
+)
 
 
 def _extract_section_header(stripped: str) -> str | None:
@@ -445,11 +515,21 @@ def _dependency_errors(root: Path, manifest_path: Path) -> list[str]:
     name = manifest.name
     errors: list[str] = []
 
+    for dep in manifest.dependencies:
+        if dep.name in FORBIDDEN_SANDBOX_DEPS:
+            location = f"{rel}:{dep.line}"
+            errors.append(
+                f"{location}: crate '{name}' must not depend on platform "
+                f"sandbox dependency '{dep.name}' ({dep.kind} dependency)"
+            )
+
     if name == CODING_AGENT:
         return errors
 
     forbidden = FORBIDDEN_EDGES.get(name, frozenset())
     for dep in manifest.dependencies:
+        if dep.name in FORBIDDEN_SANDBOX_DEPS:
+            continue
         location = f"{rel}:{dep.line}"
         if dep.name == CODING_AGENT:
             if _is_extension_test_crate(manifest_path, rel) and dep.kind == "dev":
@@ -662,15 +742,37 @@ def _source_errors(root: Path, manifests: list[Manifest]) -> list[str]:
                     check_file_size.strip_comments(source)
                 )
                 rel = path.relative_to(root).as_posix()
+                if crate_name == "loom-providers":
+                    for lineno, raw in enumerate(stripped.splitlines(), 1):
+                        for match in DUPLICATE_TOKEN_CONST_RE.finditer(raw):
+                            const_name = match.group("name")
+                            if any(
+                                _allowlisted(
+                                    entry, rel, "duplicate-token-constant", const_name
+                                )
+                                for entry in SOURCE_ALLOWLIST
+                            ):
+                                continue
+                            detail = (
+                                f"harness crate '{crate_name}' contains "
+                                f"{RULE_DETAILS['duplicate-token-constant']} "
+                                f"'{const_name}'"
+                            )
+                            errors.append(f"{rel}:{lineno}: {detail}")
                 for line, content in string_literals(stripped):
                     checks: list[tuple[str, re.Pattern[str], str]] = [
                         ("state-dir-default", STATE_DIR_RE, content),
                         ("coding-agent-command", LOOM_EXT_RE, content),
                         ("coding-agent-notification", NOTIFICATION_TITLE_RE, content),
                         ("job-log-namespace", JOB_LOG_NAMESPACE_RE, content),
+                        ("coding-tool-name", CODING_TOOL_NAME_RE, content),
                     ]
                     if crate_name in PLAN_MODE_FORBIDDEN_CRATES:
                         checks.append(("plan-mode", PLAN_MODE_RE, content))
+                    if crate_name == "loom-tasks":
+                        checks.append(
+                            ("tasks-shell-coding", TASKS_SHELL_CODING_RE, content)
+                        )
                     if crate_name != "loom-script":
                         checks.append(("lua-entry-default", LUA_ENTRY_RE, content))
                     if crate_name in BUILTIN_PREFIX_FORBIDDEN_CRATES:

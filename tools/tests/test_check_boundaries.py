@@ -79,6 +79,23 @@ class RepoTests(unittest.TestCase):
     def test_repository_passes_boundaries(self):
         self.assertEqual(boundaries.check(ROOT), [])
 
+    def test_allowlist_entries_have_reasons_and_are_live(self):
+        for entry in boundaries.SOURCE_ALLOWLIST:
+            with self.subTest(entry=entry):
+                self.assertTrue(entry.reason.strip(), f"missing reason for {entry}")
+                without = tuple(
+                    item for item in boundaries.SOURCE_ALLOWLIST if item != entry
+                )
+                with mock.patch.object(boundaries, "SOURCE_ALLOWLIST", without):
+                    errors = boundaries.check(ROOT)
+                self.assertTrue(
+                    any(
+                        entry.path in e and entry.substring in e
+                        for e in errors
+                    ),
+                    f"stale allowlist entry: {entry}",
+                )
+
 
 class DependencyEdgeTests(unittest.TestCase):
     def setUp(self):
@@ -498,6 +515,48 @@ class DependencyEdgeTests(unittest.TestCase):
         self.fx.write_crate("loom-ext-host", normal='loom-ext = { path = "../loom-ext" }')
         self.assertEqual(self.fx.errors(), [])
 
+    def test_sandbox_dependencies_rejected_across_all_crates_and_kinds(self):
+        for dep in (
+            "landlock",
+            "seccompiler",
+            "libseccomp",
+            "libseccomp-sys",
+            "sandbox",
+            "seatbelt",
+            "bubblewrap",
+        ):
+            for kind, kwarg in (
+                ("normal", "normal"),
+                ("dev", "dev"),
+                ("build", "build"),
+            ):
+                with self.subTest(dep=dep, kind=kind):
+                    tmp = tempfile.TemporaryDirectory()
+                    try:
+                        fx = Fixture(Path(tmp.name))
+                        fx.write_crate("loom-runtime", **{kwarg: f'{dep} = "1"'})
+                        errors = fx.errors()
+                        self.assertTrue(
+                            any(
+                                f"platform sandbox dependency '{dep}'" in e
+                                and f"({kind} dependency)" in e
+                                for e in errors
+                            ),
+                            errors,
+                        )
+                    finally:
+                        tmp.cleanup()
+
+    def test_sandbox_dependency_rejected_even_in_coding_agent(self):
+        self.fx.write_crate("loom-coding-agent", normal='landlock = "0.4"')
+        errors = self.fx.errors()
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("platform sandbox dependency 'landlock'", errors[0])
+
+    def test_sandbox_dependency_positive_unrelated_dep_passes(self):
+        self.fx.write_crate("loom-runtime", normal='serde = "1"')
+        self.assertEqual(self.fx.errors(), [])
+
 
 class SourceScanTests(unittest.TestCase):
     def setUp(self):
@@ -740,6 +799,129 @@ class SourceScanTests(unittest.TestCase):
         )
         with mock.patch.object(boundaries, "SOURCE_ALLOWLIST", (entry,)):
             self.assertEqual(self.fx.errors(), [])
+
+    def test_coding_tool_names_fail_in_harness_crates(self):
+        self.fx.write_crate("loom-subagent")
+        self.fx.write_source(
+            "crates/loom-subagent/src/lib.rs",
+            'pub const A: &str = "ask_user";\n'
+            'pub const B: &str = "enter_plan_mode";\n'
+            'pub const C: &str = "exit_plan_mode";\n'
+            'pub const D: &str = "call ask_user here";\n',
+        )
+        errors = self.fx.errors()
+        self.assertEqual(len(errors), 4, errors)
+        for line in (1, 2, 3, 4):
+            self.assertTrue(
+                any(
+                    f"crates/loom-subagent/src/lib.rs:{line}:" in e
+                    and "coding tool name" in e
+                    for e in errors
+                ),
+                errors,
+            )
+
+    def test_coding_tool_names_allowed_in_coding_agent_and_unrelated_names(self):
+        self.fx.write_source(
+            "crates/loom-coding-agent/src/lib.rs",
+            'pub const A: &str = "ask_user";\n',
+        )
+        self.fx.write_source(
+            "crates/loom-ext/src/lib.rs",
+            'pub const OK: &str = "ask_user_timeout";\n'
+            'pub const OK2: &str = "custom_tool";\n',
+        )
+        self.assertEqual(self.fx.errors(), [])
+
+    def test_loom_tasks_forbids_shell_and_coding_strings(self):
+        self.fx.write_crate("loom-tasks")
+        self.fx.write_source(
+            "crates/loom-tasks/src/lib.rs",
+            'pub const A: &str = "bash";\n'
+            'pub const B: &str = "sh -c";\n'
+            'pub const C: &str = "cmd.exe";\n'
+            'pub const D: &str = "powershell";\n'
+            'pub const E: &str = "git";\n'
+            'pub const F: &str = "plan_mode";\n',
+        )
+        errors = self.fx.errors()
+        self.assertEqual(len(errors), 6, errors)
+        for line in (1, 2, 3, 4, 5, 6):
+            self.assertTrue(
+                any(
+                    f"crates/loom-tasks/src/lib.rs:{line}:" in e
+                    and "loom-tasks" in e
+                    for e in errors
+                ),
+                errors,
+            )
+
+    def test_loom_tasks_allows_unrelated_strings_and_other_crates_unaffected(self):
+        self.fx.write_crate("loom-tasks")
+        self.fx.write_source(
+            "crates/loom-tasks/src/lib.rs",
+            'pub const A: &str = "digital";\n'
+            'pub const B: &str = "task_runner";\n',
+        )
+        self.fx.write_crate("loom-tools")
+        self.fx.write_source(
+            "crates/loom-tools/src/lib.rs",
+            'pub const SHELL: &str = "bash";\n'
+            'pub const VCS: &str = "git";\n',
+        )
+        self.assertEqual(self.fx.errors(), [])
+
+    def test_loom_providers_forbids_duplicate_token_constants(self):
+        self.fx.write_crate("loom-providers")
+        self.fx.write_source(
+            "crates/loom-providers/src/other.rs",
+            "pub const CHARS_PER_TOKEN_ESTIMATE: usize = 4;\n"
+            "pub const IMAGE_TOKEN_ESTIMATE: usize = 1200;\n"
+            "pub const AUDIO_TOKEN_ESTIMATE: usize = 2000;\n"
+            "pub const FILE_TOKEN_ESTIMATE: usize = 1000;\n"
+            "pub const PDF_PAGE_TOKEN_ESTIMATE: usize = 500;\n",
+        )
+        errors = self.fx.errors()
+        self.assertEqual(len(errors), 5, errors)
+        for line, name in (
+            (1, "CHARS_PER_TOKEN_ESTIMATE"),
+            (2, "IMAGE_TOKEN_ESTIMATE"),
+            (3, "AUDIO_TOKEN_ESTIMATE"),
+            (4, "FILE_TOKEN_ESTIMATE"),
+            (5, "PDF_PAGE_TOKEN_ESTIMATE"),
+        ):
+            self.assertTrue(
+                any(
+                    f"crates/loom-providers/src/other.rs:{line}:" in e
+                    and name in e
+                    for e in errors
+                ),
+                errors,
+            )
+
+    def test_loom_providers_ignores_comments_tests_and_other_constants(self):
+        self.fx.write_crate("loom-providers")
+        self.fx.write_source(
+            "crates/loom-providers/src/other.rs",
+            "// pub const CHARS_PER_TOKEN_ESTIMATE: usize = 4;\n"
+            "pub const VIDEO_TOKEN_ESTIMATE: usize = 4000;\n"
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            "    const IMAGE_TOKEN_ESTIMATE: usize = 1;\n"
+            "}\n",
+        )
+        self.assertEqual(self.fx.errors(), [])
+
+    def test_loom_providers_allowlisted_tokens_rs_passes(self):
+        self.fx.write_crate("loom-providers")
+        self.fx.write_source(
+            "crates/loom-providers/src/tokens.rs",
+            "pub const IMAGE_TOKEN_ESTIMATE: usize = 1200;\n"
+            "pub const AUDIO_TOKEN_ESTIMATE: usize = 2000;\n"
+            "pub const FILE_TOKEN_ESTIMATE: usize = 1000;\n"
+            "pub const CHARS_PER_TOKEN_ESTIMATE: usize = 4;\n",
+        )
+        self.assertEqual(self.fx.errors(), [])
 
 
 class CliTests(unittest.TestCase):

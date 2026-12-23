@@ -9,6 +9,10 @@ and then ``HEAD``. Only the checks whose inputs changed are run:
   tests for the affected crates, and the file-size ratchet
 - workspace manifests (``Cargo.toml``, ``Cargo.lock``, ``rustfmt.toml``): the
   workspace-wide clippy and test commands
+- ``Cargo.toml``, ``crates/loom-runtime/``, or ``crates/loom-embed/``: the
+  feature-flag compilation matrix for ``loom-runtime`` and ``loom-embed``
+- ``crates/loom-protocol/`` or ``docs/protocol/schema.json``: the protocol
+  schema drift gate (``cargo test -p loom-protocol --test schema``)
 - crate/extension changes or ``tools/check_boundaries.py``: the harness
   boundary checks
 - ``.agents/notes`` or note tooling: ``tools/verify_agent_notes.py``
@@ -35,6 +39,13 @@ DEFAULT_ROOT = Path(__file__).resolve().parents[1]
 PYTHON = sys.executable or "python"
 
 WORKSPACE_MANIFESTS = {"Cargo.toml", "Cargo.lock", "rustfmt.toml", ".rustfmt.toml"}
+FEATURE_MATRIX_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("loom-runtime", ("extensions", "packages", "mcp", "app-server")),
+    (
+        "loom-embed",
+        ("extensions", "packages", "mcp", "app-server", "tools", "scripting"),
+    ),
+)
 PACKAGE_NAME_RE = re.compile(r'^\s*name\s*=\s*"(?P<name>[^"]+)"')
 HUNG_TEST_RE = re.compile(r"^test\s+(?P<name>\S+)\s+has been running for over \d+ seconds")
 FAILED_TEST_RE = re.compile(r"^test\s+(?P<name>\S+)\s+\.\.\.\s+FAILED\b")
@@ -108,6 +119,45 @@ def crate_for_path(root: Path, path: str) -> str | None:
     if not (crate_dir / "Cargo.toml").is_file():
         return None
     return crate_name(root, crate_dir)
+
+
+def feature_matrix_steps(
+    crates: tuple[str, ...] | None = None,
+) -> list[Step]:
+    """Build cargo check commands for each feature combination."""
+    steps: list[Step] = []
+    for crate, features in FEATURE_MATRIX_SPECS:
+        if crates is not None and crate not in crates:
+            continue
+        steps.append(
+            Step(
+                f"feature matrix ({crate}: none)",
+                ["cargo", "check", "-p", crate, "--no-default-features", "--all-targets"],
+            )
+        )
+        for feat in features:
+            steps.append(
+                Step(
+                    f"feature matrix ({crate}: {feat})",
+                    [
+                        "cargo",
+                        "check",
+                        "-p",
+                        crate,
+                        "--no-default-features",
+                        "--features",
+                        feat,
+                        "--all-targets",
+                    ],
+                )
+            )
+        steps.append(
+            Step(
+                f"feature matrix ({crate}: all)",
+                ["cargo", "check", "-p", crate, "--all-features", "--all-targets"],
+            )
+        )
+    return steps
 
 
 def plan_steps(
@@ -189,6 +239,27 @@ def plan_steps(
             )
         )
 
+    if any(
+        path.startswith("crates/loom-protocol/") or path == "docs/protocol/schema.json"
+        for path in changed
+    ):
+        steps.append(
+            Step(
+                "protocol schema",
+                ["cargo", "test", "-p", "loom-protocol", "--test", "schema"],
+            )
+        )
+
+    matrix_crates: list[str] = []
+    if "Cargo.toml" in changed:
+        matrix_crates = [crate for crate, _ in FEATURE_MATRIX_SPECS]
+    else:
+        for crate, _ in FEATURE_MATRIX_SPECS:
+            if any(path.startswith(f"crates/{crate}/") for path in changed):
+                matrix_crates.append(crate)
+    if matrix_crates:
+        steps.extend(feature_matrix_steps(tuple(matrix_crates)))
+
     if rust_changed or any(
         path in {"tools/check_file_size.py", "tools/file-size-baseline.json"}
         for path in changed
@@ -239,9 +310,14 @@ def full_plan(*, test_fail_fast: bool = False) -> list[Step]:
             ],
         ),
         Step(
+            "protocol schema",
+            ["cargo", "test", "-p", "loom-protocol", "--test", "schema"],
+        ),
+        Step(
             "cargo test",
             ["cargo", "test", "--workspace", "--all-features", *test_extra],
         ),
+        *feature_matrix_steps(),
         Step("agent notes", [PYTHON, "tools/verify_agent_notes.py"]),
         Step("file size", [PYTHON, "tools/check_file_size.py"]),
         Step("boundaries", [PYTHON, "tools/check_boundaries.py"]),
