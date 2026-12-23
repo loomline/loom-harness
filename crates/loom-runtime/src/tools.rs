@@ -12,7 +12,8 @@ use loom_core::{Tool, ToolOrigin};
 
 pub mod tool_search;
 pub use tool_search::{
-    ToolSearchTool, toolkit_with_tool_search, toolkit_with_tool_search_with_origins,
+    LazyGroupLoadOutcome, LazyGroupLoader, ToolSearchTool, toolkit_with_tool_search,
+    toolkit_with_tool_search_and_loader, toolkit_with_tool_search_with_origins,
     toolkit_with_tool_search_with_origins_policy,
 };
 

@@ -522,6 +522,7 @@ impl RuntimeSession {
         }
         if !summarize {
             let outcome = switch_leaf(self.store.as_ref(), &self.session_id, entry_id)?;
+            self.restore_activation_from_store_and_rebuild()?;
             #[cfg(feature = "extensions")]
             if let Some(controller) = &self.extension_controller {
                 let _ = crate::extensions::recover_abandoned_jobs(
@@ -560,6 +561,7 @@ impl RuntimeSession {
             summarizer.as_ref(),
         )
         .await?;
+        self.restore_activation_from_store_and_rebuild()?;
         #[cfg(feature = "extensions")]
         if let Some(controller) = &self.extension_controller {
             let _ = crate::extensions::recover_abandoned_jobs(
@@ -627,6 +629,7 @@ impl RuntimeSession {
             summarizer.as_ref(),
         )
         .await?;
+        self.restore_activation_from_store_and_rebuild()?;
         #[cfg(feature = "extensions")]
         if let Some(controller) = &self.extension_controller {
             let _ = crate::extensions::recover_abandoned_jobs(

@@ -121,8 +121,9 @@ fn toolkit_with_tool_search_injects_description_and_parameters() {
         .find(|tool| tool.name() == "tool_search")
         .unwrap();
     let description = search.description();
-    assert!(description.contains("- web: browse the web (tools: fetch, missing)"));
-    assert!(description.contains("on-demand tool groups"));
+    assert!(description.contains("Available groups: web, empty."));
+    assert!(description.contains("BM25 ranked"));
+    assert!(!description.contains("fetch a url"));
     assert_eq!(
         search.parameters(),
         json!({
@@ -130,7 +131,13 @@ fn toolkit_with_tool_search_injects_description_and_parameters() {
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Keywords naming a tool group or capability to activate"
+                    "description": "Keywords naming a tool, group, or capability to activate"
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum tools to activate (default 8, max 32)",
+                    "minimum": 1,
+                    "maximum": 32
                 }
             },
             "required": ["query"]
@@ -180,7 +187,7 @@ fn tool_search_reports_no_match_and_invalid_arguments() {
     assert!(!no_match.is_error);
     assert_eq!(
         text_of(&no_match.content),
-        "no tool groups matched; available groups: web"
+        "no tools matched; available groups: web"
     );
 
     let invalid = block_on(search.execute(json!({}), tool_context("tool_search")));
@@ -319,11 +326,11 @@ fn tool_search_discovers_deferred_tools_and_namespaces_and_excludes_hidden() {
         names(&toolkit.all_tools()),
         vec!["read_file", "fetch", "secret_tool", "tool_search"]
     );
-    assert_eq!(toolkit.origin_of("tool_search"), Some(&ToolOrigin::Builtin));
-    assert_eq!(toolkit.origin_of("read_file"), Some(&ToolOrigin::Builtin));
+    assert_eq!(toolkit.origin_of("tool_search"), Some(ToolOrigin::Builtin));
+    assert_eq!(toolkit.origin_of("read_file"), Some(ToolOrigin::Builtin));
     assert_eq!(
         toolkit.origin_of("fetch"),
-        Some(&ToolOrigin::extension("ext"))
+        Some(ToolOrigin::extension("ext"))
     );
     assert!(!toolkit.is_tool_active("fetch"));
     assert!(!toolkit.is_tool_active("secret_tool"));
@@ -334,14 +341,9 @@ fn tool_search_discovers_deferred_tools_and_namespaces_and_excludes_hidden() {
         .find(|tool| tool.name() == "tool_search")
         .unwrap();
     let description = search.description();
-    assert!(
-        description.contains("Available namespaces:\n- web"),
-        "{description}"
-    );
-    assert!(
-        description.contains("Available deferred tools:\n- fetch: fetch a url"),
-        "{description}"
-    );
+    assert!(description.contains("Namespaces: web."), "{description}");
+    assert!(description.contains("Deferred tools: 1."), "{description}");
+    assert!(!description.contains("fetch a url"), "{description}");
     assert!(!description.contains("secret"), "{description}");
     assert!(!description.contains("secret_tool"), "{description}");
 
@@ -349,14 +351,14 @@ fn tool_search_discovers_deferred_tools_and_namespaces_and_excludes_hidden() {
     assert!(!hidden.is_error);
     assert_eq!(
         text_of(&hidden.content),
-        "no tool groups matched; available groups: (none)\navailable namespaces: web\navailable deferred tools: fetch"
+        "no tools matched; available groups: (none)\navailable namespaces: web\navailable deferred tools: 1"
     );
 
     let activated = block_on(search.execute(json!({"query": "web"}), tool_context("tool_search")));
     assert!(!activated.is_error);
     assert_eq!(
         text_of(&activated.content),
-        "matched groups: none\nmatched namespaces: web\nmatched tools: none\nnewly activated tools: fetch"
+        "matched groups: none\nmatched namespaces: web\nmatched tools: fetch\nnewly activated tools: fetch"
     );
     assert!(toolkit.is_tool_active("fetch"));
     assert!(!toolkit.is_tool_active("secret_tool"));
@@ -381,7 +383,7 @@ fn tool_search_respects_loadout_overlay_denials() {
     assert!(!result.is_error);
     assert_eq!(
         text_of(&result.content),
-        "matched groups: none\nmatched namespaces: none\nmatched tools: fetch\nnewly activated tools: none"
+        "matched groups: none\nmatched namespaces: web\nmatched tools: fetch\nnewly activated tools: none"
     );
     assert!(!derived.is_tool_active("fetch"));
     assert!(!toolkit.is_tool_active("fetch"));

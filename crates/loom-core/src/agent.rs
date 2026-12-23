@@ -260,7 +260,7 @@ impl Agent {
     /// Origin stamped for `name`, if the tool is registered.
     pub fn tool_origin(&self, name: &str) -> Option<ToolOrigin> {
         if let Some(toolkit) = &self.toolkit {
-            return toolkit.origin_of(name).cloned();
+            return toolkit.origin_of(name);
         }
         self.tools
             .iter()

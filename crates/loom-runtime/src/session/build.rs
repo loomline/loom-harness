@@ -363,13 +363,20 @@ impl RuntimeSession {
 
     pub(crate) fn rebuild_agent(&mut self) -> Result<(), LoomError> {
         self.refresh_extension_scope();
-        // Hosts may activate groups directly on the shared toolkit between
-        // rebuilds; carry those activations into the candidate toolkit without
-        // mutating session state until rebuild hooks accept the commit.
+        // Hosts may activate groups or individual tools directly on the shared
+        // toolkit between rebuilds; carry those activations into the candidate
+        // toolkit without mutating session state until rebuild hooks accept
+        // the commit.
         let mut active_groups = self.activated_groups.clone();
         for group in self.toolkit.active_groups() {
             if !active_groups.contains(&group) {
                 active_groups.push(group);
+            }
+        }
+        let mut active_tools = self.activated_tools.clone();
+        for tool in self.toolkit.extra_active_tools() {
+            if !active_tools.contains(&tool) {
+                active_tools.push(tool);
             }
         }
         #[cfg_attr(not(feature = "extensions"), allow(unused_mut))]
@@ -460,9 +467,7 @@ impl RuntimeSession {
             groups,
             !self.config.is_tool_disabled("tool_search"),
         );
-        for group in &active_groups {
-            let _ = toolkit.activate_group(group);
-        }
+        toolkit.restore_activation(&active_groups, &active_tools);
         let definitions = toolkit.active_definitions();
 
         let loaded_context = load_context_files(
@@ -564,7 +569,8 @@ impl RuntimeSession {
         }
 
         self.services.set_header_hooks(&merged_hooks);
-        self.activated_groups = toolkit.active_groups();
+        self.activated_groups = super::activation::normalize_names(toolkit.active_groups());
+        self.activated_tools = super::activation::normalize_names(toolkit.extra_active_tools());
         self.tools = tools;
         self.tool_origins = tool_origins;
         self.toolkit = toolkit;

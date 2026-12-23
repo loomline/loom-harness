@@ -151,11 +151,11 @@ async fn session_connects_mcp_before_turn_and_tool_search_exposes_it() {
 
     assert_eq!(
         session.toolkit().origin_of("mcp__fake__echo"),
-        Some(&ToolOrigin::mcp("fake"))
+        Some(ToolOrigin::mcp("fake"))
     );
     assert_eq!(
         session.toolkit().origin_of("mcp__fake__read_resource"),
-        Some(&ToolOrigin::mcp("fake"))
+        Some(ToolOrigin::mcp("fake"))
     );
     let statuses = session.mcp_statuses();
     assert_eq!(statuses.len(), 1);
@@ -170,7 +170,7 @@ async fn session_connects_mcp_before_turn_and_tool_search_exposes_it() {
     let group = session
         .toolkit()
         .groups()
-        .iter()
+        .into_iter()
         .find(|group| group.name == "mcp:fake")
         .expect("MCP group registered in session toolkit");
     assert!(!group.default_active);

@@ -156,11 +156,11 @@ async fn session_with_injected_mcp_server_connects_and_rebuilds_on_tool_list_cha
 
     assert_eq!(
         session.toolkit().origin_of("mcp__fake__echo"),
-        Some(&ToolOrigin::mcp("fake"))
+        Some(ToolOrigin::mcp("fake"))
     );
     assert_eq!(
         session.toolkit().origin_of("mcp__fake__read_resource"),
-        Some(&ToolOrigin::mcp("fake"))
+        Some(ToolOrigin::mcp("fake"))
     );
     let statuses = session.mcp_statuses();
     assert_eq!(statuses.len(), 1);
@@ -174,7 +174,7 @@ async fn session_with_injected_mcp_server_connects_and_rebuilds_on_tool_list_cha
     let group = session
         .toolkit()
         .groups()
-        .iter()
+        .into_iter()
         .find(|group| group.name == "mcp:fake")
         .expect("MCP group registered in session toolkit");
     assert!(!group.default_active);
@@ -209,8 +209,8 @@ async fn session_with_injected_mcp_server_connects_and_rebuilds_on_tool_list_cha
         search.description
     );
     assert!(
-        search.description.contains("mcp__fake__echo"),
-        "{}",
+        !search.description.contains("mcp__fake__echo"),
+        "compact description must not list individual tools: {}",
         search.description
     );
     let second_tools: Vec<String> = requests[1]
@@ -246,8 +246,13 @@ async fn session_with_injected_mcp_server_connects_and_rebuilds_on_tool_list_cha
         .find(|tool| tool.name == "tool_search")
         .expect("tool_search present on next turn");
     assert!(
-        search.description.contains("mcp__fake__dynamic_tool"),
+        search.description.contains("mcp:fake"),
         "{}",
+        search.description
+    );
+    assert!(
+        !search.description.contains("mcp__fake__dynamic_tool"),
+        "compact description must not list individual tools: {}",
         search.description
     );
     let tools: Vec<String> = requests[4]
@@ -261,12 +266,12 @@ async fn session_with_injected_mcp_server_connects_and_rebuilds_on_tool_list_cha
     );
     assert_eq!(
         session.toolkit().origin_of("mcp__fake__dynamic_tool"),
-        Some(&ToolOrigin::mcp("fake"))
+        Some(ToolOrigin::mcp("fake"))
     );
     let group = session
         .toolkit()
         .groups()
-        .iter()
+        .into_iter()
         .find(|group| group.name == "mcp:fake")
         .unwrap();
     assert!(

@@ -94,7 +94,7 @@ async fn set_mcp_user_config_path_creates_manager_loads_tools_and_clears_config(
     assert_eq!(reason, loom_core::AgentEndReason::Completed);
     assert_eq!(
         session.toolkit().origin_of("mcp__fake__echo"),
-        Some(&loom_core::ToolOrigin::mcp("fake"))
+        Some(loom_core::ToolOrigin::mcp("fake"))
     );
 
     assert!(session.set_mcp_user_config_path(None).unwrap());
@@ -135,7 +135,7 @@ async fn set_mcp_user_config_path_with_existing_manager_rebuilds_and_rolls_back(
         .unwrap();
     assert_eq!(
         session.toolkit().origin_of("mcp__fake__echo"),
-        Some(&loom_core::ToolOrigin::mcp("fake"))
+        Some(loom_core::ToolOrigin::mcp("fake"))
     );
     assert!(
         session
@@ -157,7 +157,7 @@ async fn set_mcp_user_config_path_with_existing_manager_rebuilds_and_rolls_back(
     assert_eq!(manager.statuses()[0].name, "fake");
     assert_eq!(
         session.toolkit().origin_of("mcp__fake__echo"),
-        Some(&loom_core::ToolOrigin::mcp("fake"))
+        Some(loom_core::ToolOrigin::mcp("fake"))
     );
 
     hook.set_reject(None);

@@ -354,11 +354,11 @@ fn disabled_builtins_remove_tools_groups_commands_resources_and_default_subagent
     assert_eq!(planning.tools, vec!["exit_plan_mode".to_string()]);
     assert_eq!(
         session.toolkit().origin_of("read"),
-        Some(&ToolOrigin::Builtin)
+        Some(ToolOrigin::Builtin)
     );
     assert_eq!(
         session.toolkit().origin_of("exit_plan_mode"),
-        Some(&ToolOrigin::Builtin)
+        Some(ToolOrigin::Builtin)
     );
 
     let commands = session.command_infos();
@@ -611,7 +611,7 @@ async fn disabled_builtin_tools_and_commands_survive_lua_replacements() {
         CodingSession::new_with_provider(&ws, config, provider.clone() as Arc<_>).unwrap();
     assert_eq!(
         session.toolkit().origin_of("bash"),
-        Some(&ToolOrigin::Extension("override".to_string()))
+        Some(ToolOrigin::Extension("override".to_string()))
     );
     let (reason, _) = run_turn(&mut session, "use bash").await;
     assert_eq!(reason, AgentEndReason::Completed);
@@ -679,7 +679,7 @@ async fn non_replaceable_builtin_tool_rejects_external_overlay() {
     // Replaceable builtins still accept later external registrations.
     assert_eq!(
         session.toolkit().origin_of("bash"),
-        Some(&ToolOrigin::Extension("reserved".to_string()))
+        Some(ToolOrigin::Extension("reserved".to_string()))
     );
     assert!(session.take_extension_errors().is_empty());
 }

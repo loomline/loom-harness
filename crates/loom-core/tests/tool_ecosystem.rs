@@ -432,8 +432,9 @@ fn toolkit_search_matches_namespaces_and_activates_deferred_tools_only() {
 
     let by_namespace = toolkit.search_and_activate("WEB");
     assert_eq!(by_namespace.matched_namespaces, vec!["web"]);
-    assert_eq!(by_namespace.matched_tools, Vec::<String>::new());
-    assert_eq!(by_namespace.newly_active_tools, vec!["fetch", "crawl"]);
+    assert_eq!(by_namespace.matched_tools, vec!["crawl", "fetch"]);
+    assert_eq!(by_namespace.newly_active_tools, vec!["crawl", "fetch"]);
+    assert_eq!(by_namespace.total_matches, 2);
     assert!(toolkit.is_tool_active("fetch"));
     assert!(toolkit.is_tool_active("crawl"));
     assert!(!toolkit.is_tool_active("secret"));
@@ -441,7 +442,7 @@ fn toolkit_search_matches_namespaces_and_activates_deferred_tools_only() {
 
     let by_tool = toolkit.search_and_activate("read");
     assert_eq!(by_tool.matched_tools, vec!["read"]);
-    assert!(by_tool.matched_namespaces.is_empty());
+    assert_eq!(by_tool.matched_namespaces, vec!["files"]);
     assert_eq!(by_tool.newly_active_tools, vec!["read"]);
     assert!(toolkit.is_tool_active("read"));
 
@@ -596,8 +597,8 @@ fn apply_loadout_derives_narrowed_toolkit_and_preserves_origin_and_groups() {
     assert!(!derived.is_tool_active("read"));
     assert!(!derived.is_tool_active("gated"));
     assert!(derived.is_tool_active("fetch"));
-    assert_eq!(derived.origin_of("fetch"), Some(&extension));
-    assert_eq!(derived.origin_of("read"), Some(&ToolOrigin::Builtin));
+    assert_eq!(derived.origin_of("fetch"), Some(extension));
+    assert_eq!(derived.origin_of("read"), Some(ToolOrigin::Builtin));
 
     // Derived views preserve the overlay: adding a new tool cannot widen the
     // ceiling, and replacement rebinding keeps the overlay restrictions.
@@ -610,7 +611,7 @@ fn apply_loadout_derives_narrowed_toolkit_and_preserves_origin_and_groups() {
     assert!(!replaced.is_tool_active("read"));
     assert_eq!(
         replaced.origin_of("read"),
-        Some(&ToolOrigin::Extension("pkg".into()))
+        Some(ToolOrigin::Extension("pkg".into()))
     );
 
     // Applying another loadout can only narrow the existing ceiling further.

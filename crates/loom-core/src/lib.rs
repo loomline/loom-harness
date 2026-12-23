@@ -29,6 +29,7 @@ mod tool_batch;
 mod tool_exec;
 pub mod tool_validate;
 pub mod toolkit;
+pub mod toolkit_search;
 
 pub use agent::{Agent, AgentBuilder, AgentConfig};
 pub use artifact::ArtifactRef;
@@ -77,3 +78,4 @@ pub use tool::{
 };
 pub use tool_validate::{coerce_tool_arguments, validate_tool_arguments};
 pub use toolkit::{SearchOutcome, ToolGroup, Toolkit};
+pub use toolkit_search::{DEFAULT_TOOL_SEARCH_LIMIT, MAX_TOOL_SEARCH_LIMIT, tokenize_search_terms};

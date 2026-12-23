@@ -530,7 +530,7 @@ fn session_toolkit_injects_tool_search_for_tool_groups() {
         .iter()
         .find(|definition| definition.name == "tool_search")
         .expect("tool_search injected for groups");
-    assert!(search.description.contains("web: browse the web"));
+    assert!(search.description.contains("Available groups: web."));
     assert!(
         session
             .toolkit()

@@ -401,11 +401,11 @@ fn child_derivation_inherits_context_and_injects_non_removable_responder() {
     assert!(child.toolkit.is_tool_active("read"));
     assert_eq!(
         child.toolkit.origin_of("custom_tool"),
-        Some(&ToolOrigin::extension("ext-1"))
+        Some(ToolOrigin::extension("ext-1"))
     );
     assert_eq!(
         child.toolkit.origin_of(RESPOND_TO_COORDINATOR_TOOL_NAME),
-        Some(&ToolOrigin::Builtin)
+        Some(ToolOrigin::Builtin)
     );
 
     assert_eq!(child.hooks.hooks().len(), 2);

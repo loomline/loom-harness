@@ -1,18 +1,48 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use loom_core::{
-    ExecutionMode, Tool, ToolAnnotations, ToolContext, ToolExposure, ToolGroup, ToolOrigin,
-    ToolResult, Toolkit, parse_tool_args,
+    CancellationToken, DEFAULT_TOOL_SEARCH_LIMIT, ErrorKind, ExecutionMode, MAX_TOOL_SEARCH_LIMIT,
+    Tool, ToolAnnotations, ToolContext, ToolExposure, ToolGroup, ToolOrigin, ToolResult, Toolkit,
+    parse_tool_args, tokenize_search_terms,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-/// Tool that activates deferred tools and [`ToolGroup`]s by keyword.
+const MAX_DESCRIPTION_BYTES: usize = 2048;
+
+/// Outcome of loading one or more lazy tool groups into a [`Toolkit`].
+#[derive(Debug, Clone, Default)]
+pub struct LazyGroupLoadOutcome {
+    pub loaded_groups: Vec<String>,
+    pub errors: Vec<(String, String)>,
+}
+
+/// Host-supplied hook for lazily registering tool groups on demand when
+/// [`ToolSearchTool`] runs.
+#[async_trait]
+pub trait LazyGroupLoader: Send + Sync {
+    /// Returns `(group_name, description)` pairs for groups that are not yet
+    /// loaded into the toolkit.
+    fn pending_groups(&self) -> Vec<(String, String)>;
+
+    /// Load the requested groups, registering their tools via
+    /// [`Toolkit::register_dynamic_group`].
+    async fn load_groups(
+        &self,
+        group_names: &[String],
+        toolkit: &Toolkit,
+        cancel: CancellationToken,
+    ) -> LazyGroupLoadOutcome;
+}
+
+/// Tool that discovers and activates on-demand tools using BM25 ranking with
+/// optional two-tier lazy group loading.
 pub struct ToolSearchTool {
     description: String,
     toolkit: Toolkit,
+    lazy_loader: Option<Arc<dyn LazyGroupLoader>>,
 }
 
 fn searchable_namespaces(toolkit: &Toolkit) -> Vec<String> {
@@ -28,47 +58,90 @@ fn searchable_namespaces(toolkit: &Toolkit) -> Vec<String> {
     namespaces.into_iter().collect()
 }
 
-fn deferred_tool_lines(toolkit: &Toolkit) -> Vec<String> {
+fn deferred_tool_count(toolkit: &Toolkit) -> usize {
     toolkit
         .all_tools()
         .into_iter()
         .filter(|tool| tool.exposure() == ToolExposure::Deferred)
-        .map(|tool| format!("- {}: {}", tool.name(), tool.description()))
-        .collect()
+        .count()
 }
 
 fn has_searchable_deferred_tool(toolkit: &Toolkit) -> bool {
-    toolkit
-        .all_tools()
-        .iter()
-        .any(|tool| tool.exposure() == ToolExposure::Deferred)
+    deferred_tool_count(toolkit) > 0
+}
+
+fn available_group_names(
+    toolkit: &Toolkit,
+    lazy_loader: Option<&Arc<dyn LazyGroupLoader>>,
+) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut names: Vec<String> = Vec::new();
+    for group in toolkit.groups() {
+        if seen.insert(group.name.clone()) {
+            names.push(group.name);
+        }
+    }
+    if let Some(loader) = lazy_loader {
+        for (name, _) in loader.pending_groups() {
+            if seen.insert(name.clone()) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let suffix = "...";
+    let target = max_bytes.saturating_sub(suffix.len());
+    let mut end = 0;
+    for (idx, ch) in text.char_indices() {
+        if idx + ch.len_utf8() > target {
+            break;
+        }
+        end = idx + ch.len_utf8();
+    }
+    let mut out = text[..end].to_string();
+    out.push_str(suffix);
+    out
+}
+
+fn build_description(toolkit: &Toolkit, lazy_loader: Option<&Arc<dyn LazyGroupLoader>>) -> String {
+    let mut parts = vec![format!(
+        "Search and activate on-demand tools by keyword (BM25 ranked). Matched tools become available on the next turn. Use query and optional limit (default {DEFAULT_TOOL_SEARCH_LIMIT}, max {MAX_TOOL_SEARCH_LIMIT})."
+    )];
+    let groups = available_group_names(toolkit, lazy_loader);
+    if !groups.is_empty() {
+        parts.push(format!("Available groups: {}.", groups.join(", ")));
+    }
+    let namespaces = searchable_namespaces(toolkit);
+    if !namespaces.is_empty() {
+        parts.push(format!("Namespaces: {}.", namespaces.join(", ")));
+    }
+    let deferred = deferred_tool_count(toolkit);
+    if deferred > 0 {
+        parts.push(format!("Deferred tools: {deferred}."));
+    }
+    truncate_utf8(&parts.join(" "), MAX_DESCRIPTION_BYTES)
 }
 
 impl ToolSearchTool {
     pub fn new(toolkit: Toolkit) -> Self {
-        let mut description = format!(
-            "Activate on-demand tool groups by keyword. Matched groups become available on the next turn.\nAvailable groups:\n{}",
-            toolkit.groups_metadata()
-        );
-        let namespaces = searchable_namespaces(&toolkit);
-        if !namespaces.is_empty() {
-            description.push_str("\nAvailable namespaces:\n");
-            for namespace in namespaces {
-                description.push_str(&format!("- {namespace}\n"));
-            }
-            if description.ends_with('\n') {
-                description.pop();
-            }
-        }
-        let deferred = deferred_tool_lines(&toolkit);
-        if !deferred.is_empty() {
-            description.push_str("\nAvailable deferred tools:\n");
-            description.push_str(&deferred.join("\n"));
-        }
+        let description = build_description(&toolkit, None);
         Self {
             description,
             toolkit,
+            lazy_loader: None,
         }
+    }
+
+    pub fn with_lazy_loader(mut self, loader: Option<Arc<dyn LazyGroupLoader>>) -> Self {
+        self.description = build_description(&self.toolkit, loader.as_ref());
+        self.lazy_loader = loader;
+        self
     }
 }
 
@@ -98,6 +171,18 @@ pub fn toolkit_with_tool_search_with_origins_policy(
     groups: Vec<ToolGroup>,
     inject_search: bool,
 ) -> Toolkit {
+    toolkit_with_tool_search_and_loader(tools, groups, inject_search, None)
+}
+
+/// [`toolkit_with_tool_search_with_origins_policy`] with an optional
+/// [`LazyGroupLoader`]. When the loader reports pending groups, `tool_search`
+/// is injected even if no groups or deferred tools are currently registered.
+pub fn toolkit_with_tool_search_and_loader(
+    tools: Vec<(Arc<dyn Tool>, ToolOrigin)>,
+    groups: Vec<ToolGroup>,
+    inject_search: bool,
+    lazy_loader: Option<Arc<dyn LazyGroupLoader>>,
+) -> Toolkit {
     let toolkit = Toolkit::new_with_origins(tools, groups);
     if !inject_search {
         return toolkit;
@@ -106,16 +191,23 @@ pub fn toolkit_with_tool_search_with_origins_policy(
         .all_tools()
         .iter()
         .any(|tool| tool.name() == "tool_search");
-    if has_search || (toolkit.groups().is_empty() && !has_searchable_deferred_tool(&toolkit)) {
+    let has_pending = lazy_loader
+        .as_ref()
+        .is_some_and(|loader| !loader.pending_groups().is_empty());
+    if has_search
+        || (toolkit.groups().is_empty() && !has_searchable_deferred_tool(&toolkit) && !has_pending)
+    {
         return toolkit;
     }
-    let search = Arc::new(ToolSearchTool::new(toolkit.clone()));
+    let search = Arc::new(ToolSearchTool::new(toolkit.clone()).with_lazy_loader(lazy_loader));
     toolkit.with_tool_origin(search, ToolOrigin::Builtin)
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct ToolSearchArgs {
     query: String,
+    #[serde(default)]
+    limit: Option<usize>,
 }
 
 fn display_matches(matches: &[String]) -> String {
@@ -124,6 +216,40 @@ fn display_matches(matches: &[String]) -> String {
     } else {
         matches.join(", ")
     }
+}
+
+fn format_load_errors(errors: &[(String, String)]) -> String {
+    errors
+        .iter()
+        .map(|(group, err)| format!("{group}: {err}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn match_pending_groups(query: &str, pending: &[(String, String)]) -> Vec<String> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let query_tokens: HashSet<String> = tokenize_search_terms(&needle).into_iter().collect();
+    if query_tokens.is_empty() {
+        return Vec::new();
+    }
+    pending
+        .iter()
+        .filter(|(name, desc)| {
+            if name.to_lowercase() == needle {
+                return true;
+            }
+            tokenize_search_terms(name)
+                .into_iter()
+                .any(|token| query_tokens.contains(&token))
+                || tokenize_search_terms(desc)
+                    .into_iter()
+                    .any(|token| query_tokens.contains(&token))
+        })
+        .map(|(name, _)| name.clone())
+        .collect()
 }
 
 #[async_trait]
@@ -142,7 +268,13 @@ impl Tool for ToolSearchTool {
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Keywords naming a tool group or capability to activate"
+                    "description": "Keywords naming a tool, group, or capability to activate"
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": format!("Maximum tools to activate (default {DEFAULT_TOOL_SEARCH_LIMIT}, max {MAX_TOOL_SEARCH_LIMIT})"),
+                    "minimum": 1,
+                    "maximum": MAX_TOOL_SEARCH_LIMIT
                 }
             },
             "required": ["query"]
@@ -172,28 +304,73 @@ impl Tool for ToolSearchTool {
         false
     }
 
-    async fn execute(&self, args: Value, _ctx: ToolContext) -> ToolResult {
+    async fn execute(&self, args: Value, ctx: ToolContext) -> ToolResult {
         let args: ToolSearchArgs = match parse_tool_args(args) {
             Ok(args) => args,
             Err(err) => return err,
         };
-        let outcome = self.toolkit.search_and_activate(&args.query);
-        if outcome.matched_groups.is_empty()
-            && outcome.matched_namespaces.is_empty()
-            && outcome.matched_tools.is_empty()
+        if ctx.cancel.is_cancelled() {
+            return ToolResult::error_kind(ErrorKind::Cancelled, "tool search cancelled");
+        }
+        let limit = args.limit.unwrap_or(DEFAULT_TOOL_SEARCH_LIMIT);
+        let mut attempted: HashSet<String> = HashSet::new();
+        let mut load_errors: Vec<(String, String)> = Vec::new();
+
+        // Tier 1: match pending lazy groups directly against query tokens so
+        // targeted queries load only the matching group(s).
+        if let Some(loader) = &self.lazy_loader {
+            let pending = loader.pending_groups();
+            let targeted = match_pending_groups(&args.query, &pending);
+            if !targeted.is_empty() {
+                attempted.extend(targeted.iter().cloned());
+                let loaded = loader
+                    .load_groups(&targeted, &self.toolkit, ctx.cancel.clone())
+                    .await;
+                load_errors.extend(loaded.errors);
+                if ctx.cancel.is_cancelled() {
+                    return ToolResult::error_kind(ErrorKind::Cancelled, "tool search cancelled");
+                }
+            }
+        }
+
+        let mut outcome = self
+            .toolkit
+            .search_and_activate_with_limit(&args.query, limit);
+
+        // Tier 2: if nothing matched, lazily load remaining unloaded groups
+        // and re-run the search so generic capability queries still succeed.
+        if outcome.matched_tools.is_empty()
+            && !ctx.cancel.is_cancelled()
+            && let Some(loader) = &self.lazy_loader
         {
-            let available: Vec<&str> = self
-                .toolkit
-                .groups()
-                .iter()
-                .map(|group| group.name.as_str())
+            let remaining: Vec<String> = loader
+                .pending_groups()
+                .into_iter()
+                .map(|(name, _)| name)
+                .filter(|name| !attempted.contains(name))
                 .collect();
-            let available = if available.is_empty() {
+            if !remaining.is_empty() {
+                let loaded = loader
+                    .load_groups(&remaining, &self.toolkit, ctx.cancel.clone())
+                    .await;
+                load_errors.extend(loaded.errors);
+                if ctx.cancel.is_cancelled() {
+                    return ToolResult::error_kind(ErrorKind::Cancelled, "tool search cancelled");
+                }
+                outcome = self
+                    .toolkit
+                    .search_and_activate_with_limit(&args.query, limit);
+            }
+        }
+
+        if outcome.matched_tools.is_empty() {
+            let groups = available_group_names(&self.toolkit, self.lazy_loader.as_ref());
+            let available = if groups.is_empty() {
                 "(none)".to_string()
             } else {
-                available.join(", ")
+                groups.join(", ")
             };
-            let mut message = format!("no tool groups matched; available groups: {available}");
+            let mut message = format!("no tools matched; available groups: {available}");
             let namespaces = searchable_namespaces(&self.toolkit);
             if !namespaces.is_empty() {
                 message.push_str(&format!(
@@ -201,27 +378,57 @@ impl Tool for ToolSearchTool {
                     namespaces.join(", ")
                 ));
             }
-            let deferred: Vec<String> = self
-                .toolkit
-                .all_tools()
-                .into_iter()
-                .filter(|tool| tool.exposure() == ToolExposure::Deferred)
-                .map(|tool| tool.name().to_string())
-                .collect();
-            if !deferred.is_empty() {
+            let deferred = deferred_tool_count(&self.toolkit);
+            if deferred > 0 {
+                message.push_str(&format!("\navailable deferred tools: {deferred}"));
+            }
+            if !load_errors.is_empty() {
                 message.push_str(&format!(
-                    "\navailable deferred tools: {}",
-                    deferred.join(", ")
+                    "\nlazy load errors: {}",
+                    format_load_errors(&load_errors)
                 ));
             }
             return ToolResult::text(message);
         }
-        ToolResult::text(format!(
+
+        let newly_set: HashSet<&str> = outcome
+            .newly_active_tools
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let already_active: Vec<String> = outcome
+            .matched_tools
+            .iter()
+            .filter(|name| !newly_set.contains(name.as_str()) && self.toolkit.is_tool_active(name))
+            .cloned()
+            .collect();
+
+        let mut message = format!(
             "matched groups: {}\nmatched namespaces: {}\nmatched tools: {}\nnewly activated tools: {}",
             display_matches(&outcome.matched_groups),
             display_matches(&outcome.matched_namespaces),
             display_matches(&outcome.matched_tools),
             display_matches(&outcome.newly_active_tools),
-        ))
+        );
+        if !already_active.is_empty() {
+            message.push_str(&format!(
+                "\nalready active tools: {}",
+                already_active.join(", ")
+            ));
+        }
+        if outcome.total_matches > outcome.matched_tools.len() {
+            message.push_str(&format!(
+                "\ntotal matches: {} (showing top {}; pass a larger limit up to {MAX_TOOL_SEARCH_LIMIT} to see more)",
+                outcome.total_matches,
+                outcome.matched_tools.len()
+            ));
+        }
+        if !load_errors.is_empty() {
+            message.push_str(&format!(
+                "\nlazy load errors: {}",
+                format_load_errors(&load_errors)
+            ));
+        }
+        ToolResult::text(message)
     }
 }

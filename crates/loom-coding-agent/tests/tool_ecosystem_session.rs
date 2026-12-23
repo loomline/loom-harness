@@ -110,19 +110,19 @@ async fn session_tools_carry_origins_metadata_and_typed_hook_payloads() {
     assert!(session.take_extension_errors().is_empty());
 
     let toolkit = session.toolkit();
-    assert_eq!(toolkit.origin_of("read"), Some(&ToolOrigin::Builtin));
+    assert_eq!(toolkit.origin_of("read"), Some(ToolOrigin::Builtin));
     assert_eq!(
         toolkit.origin_of("enter_plan_mode"),
-        Some(&ToolOrigin::Builtin)
+        Some(ToolOrigin::Builtin)
     );
-    assert_eq!(toolkit.origin_of("tool_search"), Some(&ToolOrigin::Builtin));
+    assert_eq!(toolkit.origin_of("tool_search"), Some(ToolOrigin::Builtin));
     assert_eq!(
         toolkit.origin_of("ext_origin_probe"),
-        Some(&ToolOrigin::extension("origins"))
+        Some(ToolOrigin::extension("origins"))
     );
     assert_eq!(
         toolkit.origin_of("origin_dump"),
-        Some(&ToolOrigin::extension("origins"))
+        Some(ToolOrigin::extension("origins"))
     );
 
     let probe = session
@@ -187,7 +187,7 @@ loom.register_tool{
     assert!(!session.is_plan_mode());
     assert_eq!(
         session.toolkit().origin_of("enter_plan_mode"),
-        Some(&ToolOrigin::extension("replace"))
+        Some(ToolOrigin::extension("replace"))
     );
     let results = tool_results(&session);
     assert_eq!(

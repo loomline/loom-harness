@@ -102,7 +102,10 @@ pub use session::{
     CommandHandler, CommandHandlerFn, ContextUsage, HostUiDescriptorsProvider, PromptAssembler,
     PromptContext, RuntimeCompactionHandler, RuntimeHooks, RuntimeSession, ScopeMetadataProvider,
     SessionHooks, SessionPlanState, SessionStatus, SimplePlanState, SteerHandle,
-    latest_relevant_usage,
+    TOOLKIT_ACTIVATION_KEY, TOOLKIT_METADATA_NAMESPACE, latest_relevant_usage,
 };
 pub use summarizer::{ProviderSummarizer, render_transcript};
-pub use tools::{AllowAllToolPolicy, ToolOverlay, ToolOverlayPolicy, overlay_tools};
+pub use tools::{
+    AllowAllToolPolicy, LazyGroupLoadOutcome, LazyGroupLoader, ToolOverlay, ToolOverlayPolicy,
+    overlay_tools,
+};

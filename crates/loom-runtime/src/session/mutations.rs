@@ -219,6 +219,7 @@ impl RuntimeSession {
         }
         let old_id = self.session_id.clone();
         let old_groups = self.activated_groups.clone();
+        let old_tools = self.activated_tools.clone();
         let old_toolkit = self.toolkit.clone();
         if let Some(hook) = &self.hook_config.session_switch_hook {
             hook.before_switch(&old_id, &new_id);
@@ -229,9 +230,10 @@ impl RuntimeSession {
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = new_id.clone();
         self.activated_groups.clear();
+        self.activated_tools.clear();
         self.toolkit = Toolkit::new(Vec::new(), Vec::new());
         if let Err(error) = self.rebuild_agent() {
-            self.restore_failed_reset(&old_id, old_groups, old_toolkit);
+            self.restore_failed_reset(&old_id, old_groups, old_tools, old_toolkit);
             let _ = self.store.delete(&new_id);
             return Err(error);
         }
@@ -243,7 +245,7 @@ impl RuntimeSession {
             &self.system_prompt,
             &tool_names_from_definitions(&definitions),
         ) {
-            self.restore_failed_reset(&old_id, old_groups, old_toolkit);
+            self.restore_failed_reset(&old_id, old_groups, old_tools, old_toolkit);
             let _ = self.store.delete(&new_id);
             let _ = self.rebuild_agent();
             self.refresh_extension_scope();
@@ -287,6 +289,7 @@ impl RuntimeSession {
         &mut self,
         old_id: &str,
         old_groups: Vec<String>,
+        old_tools: Vec<String>,
         old_toolkit: Toolkit,
     ) {
         self.session_id = old_id.to_string();
@@ -298,6 +301,7 @@ impl RuntimeSession {
             hook.on_rollback(old_id);
         }
         self.activated_groups = old_groups;
+        self.activated_tools = old_tools;
         self.toolkit = old_toolkit;
         self.refresh_extension_scope();
     }

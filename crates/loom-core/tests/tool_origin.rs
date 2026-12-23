@@ -161,7 +161,7 @@ fn tool_origin_rejects_unknown_and_empty_ids() {
 #[test]
 fn toolkit_defaults_origins_to_builtin_and_tracks_custom_origins() {
     let toolkit = Toolkit::new(vec![tool("a"), tool("b")], vec![]);
-    assert_eq!(toolkit.origin_of("a"), Some(&ToolOrigin::Builtin));
+    assert_eq!(toolkit.origin_of("a"), Some(ToolOrigin::Builtin));
     assert_eq!(toolkit.origin_of("missing"), None);
     assert_eq!(
         origin_pairs(&toolkit.all_tools_with_origins()),
@@ -181,8 +181,8 @@ fn toolkit_defaults_origins_to_builtin_and_tracks_custom_origins() {
         ],
         vec![],
     );
-    assert_eq!(custom.origin_of("goal_tool"), Some(&extension));
-    assert_eq!(custom.origin_of("pkg_tool"), Some(&package));
+    assert_eq!(custom.origin_of("goal_tool"), Some(extension.clone()));
+    assert_eq!(custom.origin_of("pkg_tool"), Some(package.clone()));
     assert_eq!(
         origin_pairs(&custom.all_tools_with_origins()),
         vec![
@@ -213,7 +213,7 @@ fn toolkit_origins_survive_group_activation_and_filtering() {
         origin_pairs(&toolkit.active_tools_with_origins()),
         vec![("plain".to_string(), ToolOrigin::Builtin)]
     );
-    assert_eq!(toolkit.origin_of("goal_tool"), Some(&extension));
+    assert_eq!(toolkit.origin_of("goal_tool"), Some(extension.clone()));
     toolkit.activate_group("goal").unwrap();
     assert_eq!(
         origin_pairs(&toolkit.active_tools_with_origins()),
@@ -223,7 +223,7 @@ fn toolkit_origins_survive_group_activation_and_filtering() {
         ]
     );
     // Inactive tools still report their origin.
-    assert_eq!(toolkit.origin_of("mcp_tool"), Some(&mcp));
+    assert_eq!(toolkit.origin_of("mcp_tool"), Some(mcp));
 }
 
 #[test]
@@ -236,8 +236,8 @@ fn toolkit_with_tool_preserves_existing_origins_and_stamps_new_as_builtin() {
     toolkit.activate_group("g").unwrap();
 
     let with_added = toolkit.with_tool(tool("added"));
-    assert_eq!(with_added.origin_of("existing"), Some(&extension));
-    assert_eq!(with_added.origin_of("added"), Some(&ToolOrigin::Builtin));
+    assert_eq!(with_added.origin_of("existing"), Some(extension.clone()));
+    assert_eq!(with_added.origin_of("added"), Some(ToolOrigin::Builtin));
     assert_eq!(
         origin_pairs(&with_added.all_tools_with_origins()),
         vec![
@@ -255,8 +255,8 @@ fn toolkit_with_tool_preserves_existing_origins_and_stamps_new_as_builtin() {
 
     let package = ToolOrigin::Package("pkg".into());
     let with_origin = toolkit.with_tool_origin(tool("added"), package.clone());
-    assert_eq!(with_origin.origin_of("existing"), Some(&extension));
-    assert_eq!(with_origin.origin_of("added"), Some(&package));
+    assert_eq!(with_origin.origin_of("existing"), Some(extension));
+    assert_eq!(with_origin.origin_of("added"), Some(package));
     assert!(with_origin.is_tool_active("added"));
 }
 
@@ -273,8 +273,8 @@ fn toolkit_replacement_stamps_new_origin_and_preserves_others() {
     );
 
     let replaced = toolkit.with_replaced_tool(tool("replace_me"));
-    assert_eq!(replaced.origin_of("replace_me"), Some(&ToolOrigin::Builtin));
-    assert_eq!(replaced.origin_of("keep"), Some(&pkg));
+    assert_eq!(replaced.origin_of("replace_me"), Some(ToolOrigin::Builtin));
+    assert_eq!(replaced.origin_of("keep"), Some(pkg.clone()));
     assert_eq!(replaced.all_tools().len(), 2);
     assert_eq!(
         origin_pairs(&replaced.all_tools_with_origins()),
@@ -286,12 +286,15 @@ fn toolkit_replacement_stamps_new_origin_and_preserves_others() {
 
     let extension = ToolOrigin::Extension("new".into());
     let replaced_origin = toolkit.with_replaced_tool_origin(tool("replace_me"), extension.clone());
-    assert_eq!(replaced_origin.origin_of("replace_me"), Some(&extension));
-    assert_eq!(replaced_origin.origin_of("keep"), Some(&pkg));
+    assert_eq!(
+        replaced_origin.origin_of("replace_me"),
+        Some(extension.clone())
+    );
+    assert_eq!(replaced_origin.origin_of("keep"), Some(pkg.clone()));
 
     let appended = toolkit.with_replaced_tool_origin(tool("fresh"), extension.clone());
-    assert_eq!(appended.origin_of("fresh"), Some(&extension));
-    assert_eq!(appended.origin_of("replace_me"), Some(&goal));
-    assert_eq!(appended.origin_of("keep"), Some(&pkg));
+    assert_eq!(appended.origin_of("fresh"), Some(extension));
+    assert_eq!(appended.origin_of("replace_me"), Some(goal));
+    assert_eq!(appended.origin_of("keep"), Some(pkg));
     assert_eq!(appended.all_tools().len(), 3);
 }

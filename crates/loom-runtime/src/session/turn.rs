@@ -501,7 +501,13 @@ impl RuntimeSession {
             controller.jobs.cancel_session(&self.session_id).await;
         }
         turn_guard.finish(interrupted);
+        if loop_result.is_err() {
+            // Best-effort persistence so activations completed before a
+            // failure are not lost without masking the original turn error.
+            let _ = self.sync_toolkit_activation();
+        }
         loop_result?;
+        self.sync_toolkit_activation()?;
 
         if !turn_tool_results.is_empty() {
             let blocks = std::mem::take(&mut turn_tool_results);

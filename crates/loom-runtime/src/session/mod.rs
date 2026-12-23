@@ -7,6 +7,7 @@
 //! model switching, branching, and session metadata without depending on the
 //! reference coding agent or a script host.
 
+pub mod activation;
 pub mod build;
 pub mod compaction;
 pub mod extensions;
@@ -51,6 +52,7 @@ use crate::services::{SessionOptions, SessionServices};
 
 use build::{PromptCapture, session_scope, tool_names_from_definitions};
 
+pub use activation::{TOOLKIT_ACTIVATION_KEY, TOOLKIT_METADATA_NAMESPACE};
 pub use compaction::{RuntimeCompactionHandler, latest_relevant_usage};
 use hooks::PlanState;
 pub use hooks::{
@@ -133,6 +135,7 @@ pub struct RuntimeSession {
     pub(crate) extension_errors: Vec<String>,
     pub(crate) reported_resource_errors: HashSet<String>,
     pub(crate) activated_groups: Vec<String>,
+    pub(crate) activated_tools: Vec<String>,
     #[cfg(feature = "mcp")]
     pub(crate) mcp: Option<McpManager>,
     #[cfg_attr(not(feature = "extensions"), allow(dead_code))]
@@ -414,11 +417,18 @@ impl RuntimeSession {
             extension_errors,
             reported_resource_errors: HashSet::new(),
             activated_groups: Vec::new(),
+            activated_tools: Vec::new(),
             #[cfg(feature = "mcp")]
             mcp,
             last_extension_fingerprint,
             shutdown_called: false,
         };
+        if !initial_entries {
+            let existing = session.store.load(&session.session_id)?;
+            let (groups, tools) = activation::read_persisted_activation(&existing);
+            session.activated_groups = groups;
+            session.activated_tools = tools;
+        }
         session.rebuild_agent()?;
         if initial_entries {
             let definitions = session.toolkit.active_definitions();

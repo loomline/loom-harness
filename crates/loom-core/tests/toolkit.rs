@@ -197,13 +197,14 @@ fn search_and_activate_matches_and_reports_new_tools() {
             newly_active_tools: vec![],
             matched_namespaces: vec![],
             matched_tools: vec![],
+            total_matches: 0,
         }
     );
 
-    // Case-insensitive group name match.
+    // Case-insensitive group/name match: BM25 ranks `web_search` (name match) ahead of `fetch`.
     let by_name = toolkit.search_and_activate("WEB");
     assert_eq!(by_name.matched_groups, vec!["web"]);
-    assert_eq!(by_name.newly_active_tools, vec!["fetch", "web_search"]);
+    assert_eq!(by_name.newly_active_tools, vec!["web_search", "fetch"]);
     assert!(toolkit.is_tool_active("fetch"));
     assert!(!toolkit.is_tool_active("read_file"));
 
