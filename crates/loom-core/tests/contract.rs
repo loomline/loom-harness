@@ -385,6 +385,7 @@ fn scripted_provider_contract() {
         tools: vec![],
         params: ModelParams::default(),
         cancel: CancellationToken::new(),
+        ..Default::default()
     };
     let provider: Arc<dyn ModelProvider> = Arc::new(provider);
     let events: Vec<ModelEvent> = block_on(async {
@@ -401,6 +402,7 @@ fn scripted_provider_contract() {
         tools: vec![],
         params: ModelParams::default(),
         cancel: CancellationToken::new(),
+        ..Default::default()
     };
     let events: Vec<ModelEvent> = block_on(async {
         use futures::StreamExt;

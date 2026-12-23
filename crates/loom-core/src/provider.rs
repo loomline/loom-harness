@@ -83,7 +83,7 @@ pub struct ModelParams {
     pub extra: Option<serde_json::Map<String, Value>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ModelRequest {
     pub model: String,
     /// Rendered request-time system prompt; canonical in v2. Legacy callers
@@ -93,6 +93,11 @@ pub struct ModelRequest {
     pub tools: Vec<ToolDefinition>,
     pub params: ModelParams,
     pub cancel: CancellationToken,
+    /// Number of compaction-triggered re-projections already performed in this
+    /// turn (`0` on the initial model attempt).
+    pub reprojection_attempt: usize,
+    /// Number of overflow-triggered compactions already performed in this turn.
+    pub overflow_compaction_attempt: usize,
 }
 
 pub type ModelStream = futures::stream::BoxStream<'static, ModelEvent>;

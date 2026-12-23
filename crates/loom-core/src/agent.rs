@@ -1,23 +1,26 @@
 use std::collections::HashMap;
-use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
-use futures::future::Either;
-use futures::{FutureExt, StreamExt};
+use futures::StreamExt;
 use tracing::Instrument;
 
 use crate::assistant::PartialAssistant;
 use crate::cancellation::CancellationToken;
 use crate::error::{ErrorKind, ErrorPhase, LoomError};
-use crate::event::{AgentEndReason, AgentEvent, ModelEvent};
-use crate::guard::{guard_hook, guard_sync, guarded, panic_error};
-use crate::hooks::{ContextTransform, Hook, HookDecision, HookEvent, HookRegistry, RequestContext};
-use crate::message::{AgentInput, ContentBlock, Message, Role, StopReason, ToolResult};
+use crate::event::{AgentEndReason, AgentEvent, CompactionOutcome, CompactionTrigger, ModelEvent};
+use crate::guard::{guard_hook, guard_sync, guarded};
+use crate::hooks::{Hook, HookEvent, HookRegistry};
+use crate::message::{AgentInput, ContentBlock, Message, StopReason, ToolResult};
 use crate::middleware::{Middleware, MiddlewareRegistry};
 use crate::permission::{PermissionBroker, PermissionMode, PermissionPolicy};
+use crate::projector::{
+    AssembleRequestArgs, DEFAULT_MAX_COMPACTION_REPROJECTIONS, IdentityRequestProjector, NextEvent,
+    RequestProjector, StartStreamOutcome, assemble_model_request, next_or_cancel,
+    record_model_error, start_model_stream,
+};
 use crate::prompt::SystemPrompt;
-use crate::provider::{ModelParams, ModelProvider, ModelRequest, ModelStream};
+use crate::provider::{ModelParams, ModelProvider};
 use crate::run::{RunControl, RunHandle, SteerHandle};
 use crate::tool::{Tool, ToolDefinition, ToolOrigin};
 use crate::tool_batch::{ToolBatchEvent, ToolCallSpec, run_tool_batch};
@@ -28,15 +31,31 @@ use crate::toolkit::{Toolkit, TurnToolkitGuard};
 
 /// Configuration for an [`Agent`]. `Debug` is omitted because policies and
 /// brokers are trait objects.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct AgentConfig {
     pub model: String,
     pub params: ModelParams,
     pub max_turns: Option<usize>,
+    pub max_compaction_reprojections: usize,
     pub system_prompt: SystemPrompt,
     pub permission_mode: PermissionMode,
     pub permission_policy: Option<Arc<dyn PermissionPolicy>>,
     pub permission_broker: Option<Arc<dyn PermissionBroker>>,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            model: String::new(),
+            params: ModelParams::default(),
+            max_turns: None,
+            max_compaction_reprojections: DEFAULT_MAX_COMPACTION_REPROJECTIONS,
+            system_prompt: SystemPrompt::default(),
+            permission_mode: PermissionMode::default(),
+            permission_policy: None,
+            permission_broker: None,
+        }
+    }
 }
 
 /// A pi-style minimal agent blueprint: provider + tools + hooks + middleware.
@@ -51,6 +70,7 @@ pub struct Agent {
     active_turn_toolkit: Arc<RwLock<Option<Toolkit>>>,
     hooks: HookRegistry,
     middlewares: MiddlewareRegistry,
+    projector: Arc<dyn RequestProjector>,
     config: AgentConfig,
     in_flight: Arc<AtomicBool>,
 }
@@ -64,8 +84,10 @@ pub struct AgentBuilder {
     toolkit: Option<Toolkit>,
     hooks: HookRegistry,
     middlewares: MiddlewareRegistry,
+    projector: Arc<dyn RequestProjector>,
     params: ModelParams,
     max_turns: Option<usize>,
+    max_compaction_reprojections: usize,
     system_prompt: SystemPrompt,
     permission_mode: PermissionMode,
     permission_policy: Option<Arc<dyn PermissionPolicy>>,
@@ -135,6 +157,18 @@ impl AgentBuilder {
         self
     }
 
+    pub fn max_compaction_reprojections(mut self, limit: usize) -> Self {
+        self.max_compaction_reprojections = limit;
+        self
+    }
+
+    /// Install a custom zero-I/O [`RequestProjector`] invoked at the start of
+    /// every model attempt (initial call and compaction re-projections).
+    pub fn projector(mut self, projector: Arc<dyn RequestProjector>) -> Self {
+        self.projector = projector;
+        self
+    }
+
     pub fn system_prompt(mut self, system_prompt: SystemPrompt) -> Self {
         self.system_prompt = system_prompt;
         self
@@ -148,10 +182,12 @@ impl AgentBuilder {
             active_turn_toolkit: Arc::new(RwLock::new(None)),
             hooks: self.hooks,
             middlewares: self.middlewares,
+            projector: self.projector,
             config: AgentConfig {
                 model: self.model,
                 params: self.params,
                 max_turns: self.max_turns,
+                max_compaction_reprojections: self.max_compaction_reprojections,
                 system_prompt: self.system_prompt,
                 permission_mode: self.permission_mode,
                 permission_policy: self.permission_policy,
@@ -171,8 +207,10 @@ impl Agent {
             toolkit: None,
             hooks: HookRegistry::new(),
             middlewares: MiddlewareRegistry::new(),
+            projector: Arc::new(IdentityRequestProjector),
             params: ModelParams::default(),
             max_turns: None,
+            max_compaction_reprojections: DEFAULT_MAX_COMPACTION_REPROJECTIONS,
             system_prompt: SystemPrompt::default(),
             permission_mode: PermissionMode::default(),
             permission_policy: None,
@@ -193,6 +231,7 @@ impl Agent {
             active_turn_toolkit: Arc::new(RwLock::new(None)),
             hooks,
             middlewares: MiddlewareRegistry::new(),
+            projector: Arc::new(IdentityRequestProjector),
             config,
             in_flight: Arc::new(AtomicBool::new(false)),
         }
@@ -367,6 +406,7 @@ impl Agent {
                 active_turn_toolkit,
                 hooks,
                 middlewares,
+                projector,
                 config,
                 in_flight: _,
             } = agent;
@@ -437,15 +477,25 @@ impl Agent {
                 }
                 turn += 1;
                 let turn_span = tracing::debug_span!("agent.turn", turn);
-                // Drain steering only once the turn is committed to run; if a
-                // later setup step aborts this turn, the inputs are re-queued
-                // in the cleanup below instead of being lost.
+                // Drain steering only once the turn is committed to run; keep
+                // raw inputs in `undelivered_steers` until turn delivery so a
+                // failed setup hook requeues them without double-transforming.
                 if turn > 1 {
-                    for input in steering.drain_all() {
-                        let message = input.to_user_message();
-                        messages.push(message.clone());
-                        pending_user_events.push(message);
-                        undelivered_steers.push(input);
+                    let drained = steering.drain_all();
+                    undelivered_steers.extend(drained.iter().cloned());
+                    for mut input in drained {
+                        if let Err(e) = guard_hook(hooks.transform_input(&mut input))
+                            .instrument(turn_span.clone())
+                            .await
+                        {
+                            yield AgentEvent::Error { error: e };
+                            break 'run AgentEndReason::Error;
+                        }
+                        if !input.is_empty() {
+                            let message = input.to_user_message();
+                            messages.push(message.clone());
+                            pending_user_events.push(message);
+                        }
                     }
                 }
 
@@ -534,295 +584,235 @@ impl Agent {
                         }
                     }
                 };
-                // Context transforms see the complete assembled context and may
-                // mutate the working transcript; prompt sections, tools, and
-                // params stay visible read-only.
-                let mut context = ContextTransform {
-                    messages: &mut messages,
-                    system_prompt: &prompt,
-                    tools: &tool_definitions,
-                    params: &config.params,
-                };
-                if let Err(e) = guard_hook(hooks.transform_context(&mut context))
-                    .instrument(turn_span.clone())
-                    .await
-                {
-                    yield AgentEvent::Error { error: e };
-                    break 'run AgentEndReason::Error;
-                }
                 let rendered_system = prompt.render();
-                if let Err(e) = guard_hook(
-                    hooks.emit(&HookEvent::SystemPromptAssembled {
-                        prompt: rendered_system.clone(),
-                    }),
-                )
-                .instrument(turn_span.clone())
-                .await
-                {
-                    yield AgentEvent::Error { error: e };
-                    break 'run AgentEndReason::Error;
-                }
+                let mut reprojection_attempt: usize = 0;
+                let mut overflow_compaction_attempt: usize = 0;
 
-                // Provider-bound message copy: convert_to_llm rewrites only what
-                // the model sees and never mutates the working transcript.
-                let mut request_messages = messages.clone();
-                let request_context = RequestContext {
-                    messages: &messages,
-                    system_prompt: &prompt,
-                    tools: &tool_definitions,
-                    params: &config.params,
-                };
-                let context_items = match guard_hook(hooks.request_context(&request_context))
-                    .instrument(turn_span.clone())
+                let assistant = 'attempt: loop {
+                    let request = match assemble_model_request(AssembleRequestArgs {
+                        model: &config.model,
+                        messages: &messages,
+                        prompt: &prompt,
+                        rendered_system: &rendered_system,
+                        tool_definitions: &tool_definitions,
+                        params: &config.params,
+                        cancel: &cancel,
+                        projector: projector.as_ref(),
+                        hooks: &hooks,
+                        reprojection_attempt,
+                        overflow_compaction_attempt,
+                        emit_system_prompt_assembled: reprojection_attempt == 0,
+                        turn_span: &turn_span,
+                    })
                     .await
-                {
-                    Ok(items) => items,
-                    Err(e) => {
-                        yield AgentEvent::Error { error: e };
-                        break 'run AgentEndReason::Error;
-                    }
-                };
-                for item in context_items {
-                    request_messages.push(
-                        Message::new(Role::User, item.content).with_provenance(item.provenance),
-                    );
-                }
-                if let Err(e) = guard_hook(hooks.convert_to_llm(&mut request_messages))
-                    .instrument(turn_span.clone())
-                    .await
-                {
-                    yield AgentEvent::Error { error: e };
-                    break 'run AgentEndReason::Error;
-                }
-                crate::normalize::normalize_request_messages(&mut request_messages);
-                let mut request = ModelRequest {
-                    model: config.model.clone(),
-                    system: if rendered_system.is_empty() {
-                        None
-                    } else {
-                        Some(rendered_system)
-                    },
-                    messages: request_messages,
-                    tools: tool_definitions,
-                    params: config.params.clone(),
-                    cancel: cancel.clone(),
-                };
+                    {
+                        Ok(request) => request,
+                        Err(error) => {
+                            yield AgentEvent::Error { error };
+                            break 'run AgentEndReason::Error;
+                        }
+                    };
 
-                match guard_hook(hooks.before_provider_request(&mut request))
-                    .instrument(turn_span.clone())
-                    .await
-                {
-                    Ok(HookDecision::Continue) => {}
-                    Ok(HookDecision::Deny(reason)) => {
-                        yield AgentEvent::Error {
-                            error: model_call_denied(&reason),
-                        };
-                        break 'run AgentEndReason::Error;
-                    }
-                    // Model calls have no approval channel; fail closed.
-                    Ok(HookDecision::Ask(reason)) => {
-                        yield AgentEvent::Error {
-                            error: model_call_denied(&reason),
-                        };
-                        break 'run AgentEndReason::Error;
-                    }
-                    Err(e) => {
-                        yield AgentEvent::Error { error: e };
-                        break 'run AgentEndReason::Error;
-                    }
-                }
-
-                yield AgentEvent::TurnStart { turn };
-                turn_open = true;
-                open_turn = turn;
-                turn_end_hook_attempted = false;
-                if let Err(e) = guard_hook(hooks.emit(&HookEvent::TurnStart { turn }))
-                    .instrument(turn_span.clone())
-                    .await
-                {
-                    yield AgentEvent::Error { error: e };
-                    break 'run AgentEndReason::Error;
-                }
-                if turn == 1 {
-                    if let Some(message) = initial_message.take() {
+                    if reprojection_attempt == 0 {
+                        yield AgentEvent::TurnStart { turn };
+                        turn_open = true;
+                        open_turn = turn;
+                        turn_end_hook_attempted = false;
+                        if let Err(e) = guard_hook(hooks.emit(&HookEvent::TurnStart { turn }))
+                            .instrument(turn_span.clone())
+                            .await
+                        {
+                            yield AgentEvent::Error { error: e };
+                            break 'run AgentEndReason::Error;
+                        }
+                        if turn == 1 {
+                            if let Some(message) = initial_message.take() {
+                                yield AgentEvent::MessageStart {
+                                    message: message.clone(),
+                                };
+                                yield AgentEvent::MessageEnd { message };
+                            }
+                        } else {
+                            for message in std::mem::take(&mut pending_user_events) {
+                                yield AgentEvent::MessageStart {
+                                    message: message.clone(),
+                                };
+                                yield AgentEvent::MessageEnd { message };
+                            }
+                        }
+                        undelivered_steers.clear();
+                        assistant = Some(PartialAssistant::default());
                         yield AgentEvent::MessageStart {
-                            message: message.clone(),
+                            message: Message::assistant(Vec::new()),
                         };
-                        yield AgentEvent::MessageEnd { message };
+                        if let Err(e) = guard_hook(hooks.emit(&HookEvent::ModelCallStart {
+                            model: request.model.clone(),
+                        }))
+                        .instrument(turn_span.clone())
+                        .await
+                        {
+                            yield AgentEvent::Error { error: e };
+                            break 'run AgentEndReason::Error;
+                        }
                     }
-                } else {
-                    for message in std::mem::take(&mut pending_user_events) {
-                        yield AgentEvent::MessageStart {
-                            message: message.clone(),
-                        };
-                        yield AgentEvent::MessageEnd { message };
-                    }
-                }
-                undelivered_steers.clear();
-                assistant = Some(PartialAssistant::default());
-                yield AgentEvent::MessageStart {
-                    message: Message::assistant(Vec::new()),
-                };
-                if let Err(e) = guard_hook(hooks.emit(&HookEvent::ModelCallStart {
-                    model: request.model.clone(),
-                }))
-                .instrument(turn_span.clone())
-                .await
-                {
-                    yield AgentEvent::Error { error: e };
-                    break 'run AgentEndReason::Error;
-                }
 
-                let assistant = {
                     let model_span = tracing::debug_span!(
                         parent: &turn_span,
                         "model.call",
                         model = %request.model,
                         error = tracing::field::Empty,
                     );
-                    let provider_for_call = provider.clone();
-                let call_fut = middlewares.run_model_call(request, move |req| {
-                    let provider = provider_for_call.clone();
-                    Box::pin(async move {
-                        // Provider panics are contained here (sync construction)
-                        // or in next_or_cancel (stream polling) and surface as a
-                        // terminal stream error with phase Stream.
-                        match guarded(
-                            ErrorPhase::Stream,
-                            "model provider",
-                            async move { provider.stream(req) },
-                        )
-                        .await
-                        {
-                            Ok(stream) => stream,
-                            Err(error) => {
-                                let stream: ModelStream = Box::pin(futures::stream::once(
-                                    async move { ModelEvent::Error(error) },
-                                ));
-                                stream
-                            }
-                        }
-                    })
-                });
-                let guarded_call = guarded(ErrorPhase::Middleware, "middleware", call_fut);
-                let mut guarded_call = Box::pin(guarded_call);
-                let cancel_fut = cancel.cancelled();
-                futures::pin_mut!(cancel_fut);
-                let mut model_stream = match futures::future::select(
-                    guarded_call.as_mut().instrument(model_span.clone()),
-                    cancel_fut,
-                )
-                .await
-                {
-                    Either::Left((Ok(stream), _)) => stream,
-                    Either::Left((Err(error), _)) => {
-                        record_model_error(&model_span, &error);
-                        yield AgentEvent::Error { error };
-                        break 'run AgentEndReason::Error;
-                    }
-                    Either::Right((_, _)) => break 'run AgentEndReason::Cancelled,
-                };
-
-                'stream: loop {
-                    match next_or_cancel(&mut model_stream, &cancel, stream_owner)
-                        .instrument(model_span.clone())
-                        .await
+                    let mut model_stream = match start_model_stream(
+                        &provider,
+                        &middlewares,
+                        request,
+                        &cancel,
+                        &model_span,
+                    )
+                    .await
                     {
-                        NextEvent::Cancelled => break 'run AgentEndReason::Cancelled,
-                        NextEvent::Panicked(error) => {
+                        StartStreamOutcome::Stream(stream) => stream,
+                        StartStreamOutcome::Error(error) => {
                             record_model_error(&model_span, &error);
                             yield AgentEvent::Error { error };
                             break 'run AgentEndReason::Error;
                         }
-                        NextEvent::Ended => {
-                            let error = LoomError::provider(
-                                "model stream ended without terminal message",
-                            );
-                            record_model_error(&model_span, &error);
-                            yield AgentEvent::Error { error };
-                            break 'run AgentEndReason::Error;
-                        }
-                        NextEvent::Event(event) => match event {
-                            ModelEvent::Message(mut msg) => {
-                                if let Some(partial) = assistant.as_mut() {
-                                    *partial = PartialAssistant::from_message(&msg);
-                                }
-                                if let Err(e) = guard_hook(hooks.after_provider_response(&mut msg))
-                                    .instrument(turn_span.clone())
-                                    .await
-                                {
-                                    yield AgentEvent::Error { error: e };
-                                    break 'run AgentEndReason::Error;
-                                }
-                                if let Some(partial) = assistant.as_mut() {
-                                    *partial = PartialAssistant::from_message(&msg);
-                                }
-                                if let Err(e) = guard_hook(hooks.emit(&HookEvent::ModelCallEnd {
-                                    message: msg.clone(),
-                                }))
-                                .instrument(turn_span.clone())
-                                .await
-                                {
-                                    yield AgentEvent::Error { error: e };
-                                    break 'run AgentEndReason::Error;
-                                }
-                                messages.push(msg.clone());
-                                yield AgentEvent::MessageEnd {
-                                    message: msg.clone(),
-                                };
-                                assistant = None;
-                                break 'stream msg;
-                            }
-                            ModelEvent::Error(error) => {
-                                if error.kind == ErrorKind::Cancelled {
-                                    break 'run AgentEndReason::Cancelled;
-                                }
+                        StartStreamOutcome::Cancelled => break 'run AgentEndReason::Cancelled,
+                    };
+
+                    let mut context_replaced_for_reprojection = false;
+                    let mut saw_assistant_content = false;
+                    let mut overflow_compacted = false;
+
+                    'stream: loop {
+                        match next_or_cancel(&mut model_stream, &cancel, stream_owner)
+                            .instrument(model_span.clone())
+                            .await
+                        {
+                            NextEvent::Cancelled => break 'run AgentEndReason::Cancelled,
+                            NextEvent::Panicked(error) => {
                                 record_model_error(&model_span, &error);
                                 yield AgentEvent::Error { error };
                                 break 'run AgentEndReason::Error;
                             }
-                            ModelEvent::RetryStart {
-                                attempt,
-                                delay_ms,
-                                reason,
-                            } => {
-                                yield AgentEvent::RetryStart {
+                            NextEvent::Ended => {
+                                if context_replaced_for_reprojection && !saw_assistant_content {
+                                    if cancel.is_cancelled() {
+                                        break 'run AgentEndReason::Cancelled;
+                                    }
+                                    if reprojection_attempt >= config.max_compaction_reprojections {
+                                        let error = LoomError::new(
+                                            ErrorKind::Internal,
+                                            "compaction reprojection limit exceeded",
+                                        );
+                                        record_model_error(&model_span, &error);
+                                        yield AgentEvent::Error { error };
+                                        break 'run AgentEndReason::Error;
+                                    }
+                                    reprojection_attempt += 1;
+                                    if overflow_compacted {
+                                        overflow_compaction_attempt += 1;
+                                    }
+                                    break 'stream;
+                                }
+                                let error = LoomError::provider(
+                                    "model stream ended without terminal message",
+                                );
+                                record_model_error(&model_span, &error);
+                                yield AgentEvent::Error { error };
+                                break 'run AgentEndReason::Error;
+                            }
+                            NextEvent::Event(event) => match event {
+                                ModelEvent::Message(mut msg) => {
+                                    if let Some(partial) = assistant.as_mut() {
+                                        *partial = PartialAssistant::from_message(&msg);
+                                    }
+                                    if let Err(e) =
+                                        guard_hook(hooks.after_provider_response(&mut msg))
+                                            .instrument(turn_span.clone())
+                                            .await
+                                    {
+                                        yield AgentEvent::Error { error: e };
+                                        break 'run AgentEndReason::Error;
+                                    }
+                                    if let Some(partial) = assistant.as_mut() {
+                                        *partial = PartialAssistant::from_message(&msg);
+                                    }
+                                    if let Err(e) = guard_hook(hooks.emit(&HookEvent::ModelCallEnd {
+                                        message: msg.clone(),
+                                    }))
+                                    .instrument(turn_span.clone())
+                                    .await
+                                    {
+                                        yield AgentEvent::Error { error: e };
+                                        break 'run AgentEndReason::Error;
+                                    }
+                                    messages.push(msg.clone());
+                                    yield AgentEvent::MessageEnd {
+                                        message: msg.clone(),
+                                    };
+                                    assistant = None;
+                                    break 'attempt msg;
+                                }
+                                ModelEvent::Error(error) => {
+                                    if error.kind == ErrorKind::Cancelled {
+                                        break 'run AgentEndReason::Cancelled;
+                                    }
+                                    record_model_error(&model_span, &error);
+                                    yield AgentEvent::Error { error };
+                                    break 'run AgentEndReason::Error;
+                                }
+                                ModelEvent::RetryStart {
                                     attempt,
                                     delay_ms,
                                     reason,
-                                };
-                            }
-                            ModelEvent::RetryEnd { attempt, outcome } => {
-                                yield AgentEvent::RetryEnd { attempt, outcome };
-                            }
-                            ModelEvent::CompactionStart { trigger } => {
-                                yield AgentEvent::CompactionStart { trigger };
-                            }
-                            ModelEvent::CompactionEnd {
-                                trigger,
-                                outcome,
-                                error,
-                            } => {
-                                yield AgentEvent::CompactionEnd {
+                                } => {
+                                    yield AgentEvent::RetryStart {
+                                        attempt,
+                                        delay_ms,
+                                        reason,
+                                    };
+                                }
+                                ModelEvent::RetryEnd { attempt, outcome } => {
+                                    yield AgentEvent::RetryEnd { attempt, outcome };
+                                }
+                                ModelEvent::CompactionStart { trigger } => {
+                                    yield AgentEvent::CompactionStart { trigger };
+                                }
+                                ModelEvent::CompactionEnd {
                                     trigger,
                                     outcome,
                                     error,
-                                };
-                            }
-                            ModelEvent::ContextReplaced { messages: replacement } => {
-                                messages = replacement;
-                            }
-                            other => {
-                                if let Some(delta) = other.to_delta() {
-                                    if let Some(partial) = assistant.as_mut() {
-                                        partial.apply(&delta);
+                                } => {
+                                    if matches!(trigger, CompactionTrigger::Overflow { .. })
+                                        && outcome == CompactionOutcome::Compacted
+                                    {
+                                        overflow_compacted = true;
                                     }
-                                    yield AgentEvent::MessageUpdate { delta };
+                                    yield AgentEvent::CompactionEnd {
+                                        trigger,
+                                        outcome,
+                                        error,
+                                    };
                                 }
-                            }
-                        },
+                                ModelEvent::ContextReplaced {
+                                    messages: replacement,
+                                } => {
+                                    messages = replacement;
+                                    context_replaced_for_reprojection = true;
+                                }
+                                other => {
+                                    if let Some(delta) = other.to_delta() {
+                                        saw_assistant_content = true;
+                                        if let Some(partial) = assistant.as_mut() {
+                                            partial.apply(&delta);
+                                        }
+                                        yield AgentEvent::MessageUpdate { delta };
+                                    }
+                                }
+                            },
+                        }
                     }
-                }
                 };
 
                 match guarded(
@@ -1032,83 +1022,5 @@ impl Agent {
             RunHandle::new(stream, control, steering.clone(), in_flight),
             steering,
         ))
-    }
-}
-
-fn model_call_denied(reason: &str) -> LoomError {
-    // A deliberate hook denial is a policy failure, not a transient provider
-    // error; classifying it as retryable would make callers retry a refusal.
-    LoomError::new(
-        ErrorKind::Permission,
-        format!("model call denied: {reason}"),
-    )
-}
-
-fn record_model_error(span: &tracing::Span, error: &LoomError) {
-    span.record("error", true);
-    let _enter = span.enter();
-    tracing::debug!(error = %error, "model call failed");
-}
-
-enum NextEvent {
-    Event(ModelEvent),
-    Ended,
-    Cancelled,
-    Panicked(LoomError),
-}
-
-async fn next_or_cancel(
-    stream: &mut ModelStream,
-    cancel: &CancellationToken,
-    what: &str,
-) -> NextEvent {
-    // When cancellation is already requested, still drain the lifecycle
-    // notices a middleware may have queued to explain it (for example
-    // `RetryEnd(Cancelled)` after `RetryStart`) so the event stream never
-    // leaves a start event unbalanced. Everything else ends the run.
-    if cancel.is_cancelled() {
-        let next_fut = AssertUnwindSafe(stream.next()).catch_unwind();
-        futures::pin_mut!(next_fut);
-        return match next_fut.now_or_never() {
-            Some(Ok(Some(event @ ModelEvent::RetryEnd { .. })))
-            | Some(Ok(Some(event @ ModelEvent::CompactionEnd { .. }))) => NextEvent::Event(event),
-            Some(Err(payload)) => {
-                NextEvent::Panicked(panic_error(ErrorPhase::Stream, what, payload))
-            }
-            _ => NextEvent::Cancelled,
-        };
-    }
-    let next_fut = AssertUnwindSafe(stream.next()).catch_unwind();
-    futures::pin_mut!(next_fut);
-    let cancel_fut = cancel.cancelled();
-    futures::pin_mut!(cancel_fut);
-    match futures::future::select(next_fut, cancel_fut).await {
-        Either::Left((result, _)) => match result {
-            Ok(Some(event)) => {
-                if !cancel.is_cancelled() {
-                    return NextEvent::Event(event);
-                }
-                match event {
-                    // Keep lifecycle closures balanced when cancellation races
-                    // a terminal notice; the next poll drains or cancels.
-                    ModelEvent::RetryEnd { .. } | ModelEvent::CompactionEnd { .. } => {
-                        NextEvent::Event(event)
-                    }
-                    // Cancellation that arrived while the stream was in flight
-                    // wins over the interrupted error, matching `retry.rs`.
-                    ModelEvent::Error(_) => NextEvent::Cancelled,
-                    other => NextEvent::Event(other),
-                }
-            }
-            Ok(None) => {
-                if cancel.is_cancelled() {
-                    NextEvent::Cancelled
-                } else {
-                    NextEvent::Ended
-                }
-            }
-            Err(payload) => NextEvent::Panicked(panic_error(ErrorPhase::Stream, what, payload)),
-        },
-        Either::Right((_, _)) => NextEvent::Cancelled,
     }
 }

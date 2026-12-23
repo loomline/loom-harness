@@ -35,6 +35,7 @@ fn sample_request(messages: Vec<Message>) -> ModelRequest {
         tools: vec![],
         params: Default::default(),
         cancel: CancellationToken::new(),
+        ..Default::default()
     }
 }
 
@@ -754,4 +755,297 @@ fn retry_over_compaction_retains_context_replaced_and_updates_agent_transcript()
     assert_eq!(requests[1].messages, compacted);
     assert_eq!(requests[2].messages[..2], compacted[..]);
     assert_eq!(requests[2].messages.len(), 4);
+}
+
+#[test]
+fn compaction_reprojection_reruns_projector_hooks_outer_middleware_and_normalize() {
+    use loom_core::{
+        ArtifactRef, ContextItem, ContextTransform, ContextTrust, Hook, HookDecision, MediaKind,
+        MediaSource, MessageProvenance, ProjectionInput, RequestContext, RequestProjector, Role,
+    };
+
+    struct RecordingProjector {
+        attempts: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl RequestProjector for RecordingProjector {
+        fn project(&self, input: &ProjectionInput<'_>) -> Result<Vec<Message>, LoomError> {
+            self.attempts.lock().unwrap().push(input.compaction_attempt);
+            let mut out = input.messages.to_vec();
+            out.push(Message::user(format!(
+                "projected:{}",
+                input.compaction_attempt
+            )));
+            Ok(out)
+        }
+    }
+
+    struct PipelineSpyHook {
+        stages: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl Hook for PipelineSpyHook {
+        async fn transform_context(
+            &self,
+            context: &mut ContextTransform<'_>,
+        ) -> Result<(), LoomError> {
+            self.stages.lock().unwrap().push("transform_context".into());
+            context.messages.push(Message::user("ctx-scratch"));
+            Ok(())
+        }
+
+        async fn request_context(
+            &self,
+            _context: &RequestContext<'_>,
+        ) -> Result<Vec<ContextItem>, LoomError> {
+            self.stages.lock().unwrap().push("request_context".into());
+            Ok(vec![ContextItem::new(
+                vec![ContentBlock::text("s3-item")],
+                MessageProvenance {
+                    source: "test".into(),
+                    trust: ContextTrust::Trusted,
+                    kind: "reminder".into(),
+                },
+            )])
+        }
+
+        async fn convert_to_llm(&self, messages: &mut Vec<Message>) -> Result<(), LoomError> {
+            self.stages.lock().unwrap().push("convert_to_llm".into());
+            messages.push(Message::user("converted"));
+            Ok(())
+        }
+
+        async fn before_provider_request(
+            &self,
+            _request: &mut ModelRequest,
+        ) -> Result<HookDecision, LoomError> {
+            self.stages
+                .lock()
+                .unwrap()
+                .push("before_provider_request".into());
+            Ok(HookDecision::Continue)
+        }
+    }
+
+    // Simulates an outer MediaMiddleware that resolves MediaSource::Artifact
+    // to Base64 on every model attempt, plus verifies innermost normalize runs.
+    struct ArtifactResolverOuterMiddleware {
+        calls: Arc<Mutex<Vec<usize>>>,
+    }
+
+    #[async_trait]
+    impl Middleware for ArtifactResolverOuterMiddleware {
+        async fn model_call(&self, mut request: ModelRequest, next: ModelCallNext) -> ModelStream {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(request.reprojection_attempt);
+            for message in &mut request.messages {
+                for block in &mut message.content {
+                    if let ContentBlock::Media { source, .. } = block
+                        && matches!(source, MediaSource::Artifact(_))
+                    {
+                        *source = MediaSource::Base64 {
+                            data: "cmVzb2x2ZWQ=".into(),
+                        };
+                    }
+                }
+            }
+            next(request).await
+        }
+    }
+
+    // Replacement transcript contains an unresolved Artifact media block AND an
+    // unpaired assistant tool call to prove outer middleware + innermost
+    // normalize both run on the re-projected request.
+    let compacted_with_artifact_and_unpaired_call = vec![
+        Message::new(
+            Role::User,
+            vec![
+                ContentBlock::text("summary"),
+                ContentBlock::media(
+                    MediaKind::Image,
+                    "image/png",
+                    MediaSource::Artifact(ArtifactRef {
+                        id: "blob-1".into(),
+                        location: "mem://blob-1".into(),
+                        bytes: 8,
+                        sha256: None,
+                    }),
+                ),
+            ],
+        ),
+        Message::assistant(vec![ContentBlock::tool_call(
+            "unpaired_c1",
+            "read",
+            json!({"path": "a"}),
+        )]),
+    ];
+
+    for (check_before_call, provider_responses) in [
+        // 1. Proactive threshold compaction
+        (
+            true,
+            vec![vec![ModelEvent::Message(Message::assistant_text("ok"))]],
+        ),
+        // 2. Overflow recovery compaction
+        (
+            false,
+            vec![
+                vec![ModelEvent::Error(LoomError::context_overflow("too big"))],
+                vec![ModelEvent::Message(Message::assistant_text("ok"))],
+            ],
+        ),
+    ] {
+        let projector_attempts = Arc::new(Mutex::new(Vec::new()));
+        let stages = Arc::new(Mutex::new(Vec::new()));
+        let outer_calls = Arc::new(Mutex::new(Vec::new()));
+
+        let handler = if check_before_call {
+            Arc::new(TestHandler::new().with_threshold(HandlerAction::Replace(
+                compacted_with_artifact_and_unpaired_call.clone(),
+            )))
+        } else {
+            Arc::new(TestHandler::new().with_overflow(HandlerAction::Replace(
+                compacted_with_artifact_and_unpaired_call.clone(),
+            )))
+        };
+
+        let mut registry = MiddlewareRegistry::new();
+        registry.add(Arc::new(ArtifactResolverOuterMiddleware {
+            calls: outer_calls.clone(),
+        }));
+        registry.add(Arc::new(
+            CompactionMiddleware::new(handler).with_check_before_call(check_before_call),
+        ));
+
+        let provider = Arc::new(ScriptedProvider::new(provider_responses));
+        let agent = Agent::builder(provider.clone(), "m")
+            .projector(Arc::new(RecordingProjector {
+                attempts: projector_attempts.clone(),
+            }))
+            .hook(Arc::new(PipelineSpyHook {
+                stages: stages.clone(),
+            }))
+            .middlewares(registry)
+            .build();
+
+        let events = run_all(&agent, vec![], "hi");
+        assert_eq!(
+            events.last(),
+            Some(&AgentEvent::AgentEnd {
+                reason: AgentEndReason::Completed
+            })
+        );
+
+        // Both initial (0) and compacted re-projected (1) attempts ran the
+        // full projector, hooks, and outer middleware stack.
+        assert_eq!(*projector_attempts.lock().unwrap(), vec![0, 1]);
+        assert_eq!(*outer_calls.lock().unwrap(), vec![0, 1]);
+        assert_eq!(
+            *stages.lock().unwrap(),
+            vec![
+                "transform_context",
+                "request_context",
+                "convert_to_llm",
+                "before_provider_request",
+                "transform_context",
+                "request_context",
+                "convert_to_llm",
+                "before_provider_request",
+            ]
+        );
+
+        let requests = provider.requests();
+        let final_req = requests.last().expect("final provider request");
+        // Outer middleware resolved the Artifact media block to Base64.
+        assert!(
+            matches!(
+                &final_req.messages[0].content[1],
+                ContentBlock::Media {
+                    source: MediaSource::Base64 { data },
+                    ..
+                } if data == "cmVzb2x2ZWQ="
+            ),
+            "outer middleware must resolve Artifact after compaction: {:?}",
+            final_req.messages
+        );
+        // Innermost normalize paired the unpaired assistant tool call with a
+        // synthetic interrupted result before the deferred projected/S3 user messages.
+        assert_eq!(final_req.messages[1].role, Role::Assistant);
+        assert_eq!(final_req.messages[2].role, Role::Tool);
+        assert!(matches!(
+            &final_req.messages[2].content[0],
+            ContentBlock::ToolResult {
+                tool_call_id,
+                is_error: true,
+                synthetic: true,
+                ..
+            } if tool_call_id == "unpaired_c1"
+        ));
+        // Projected, scratch, request_context, and convert_to_llm messages are
+        // all present on the compacted request.
+        let tail_texts: Vec<String> = final_req.messages[3..]
+            .iter()
+            .map(|m| {
+                m.content
+                    .iter()
+                    .filter_map(|b| match b {
+                        ContentBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<String>()
+            })
+            .collect();
+        assert_eq!(
+            tail_texts,
+            vec!["projected:1", "ctx-scratch", "s3-item", "converted"]
+        );
+    }
+}
+
+#[test]
+fn retry_then_overflow_compaction_reprojects_cleanly_without_empty_stream_error() {
+    use loom_core::{ErrorKind, RetryConfig, RetryMiddleware, RetryOutcome};
+    use std::time::Duration;
+
+    let handler =
+        Arc::new(TestHandler::new().with_overflow(HandlerAction::Replace(replacement_messages())));
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        // Attempt 0, retry 0: transient rate limit (retried by RetryMiddleware)
+        vec![ModelEvent::Error(LoomError::new(
+            ErrorKind::RateLimit,
+            "rate limit",
+        ))],
+        // Attempt 0, retry 1: context overflow (compacted -> clean stream end)
+        vec![ModelEvent::Error(LoomError::context_overflow("too long"))],
+        // Attempt 1 (re-projected): succeeds
+        vec![ModelEvent::Message(Message::assistant_text("recovered"))],
+    ]));
+    let mut registry = MiddlewareRegistry::new();
+    registry.add(Arc::new(RetryMiddleware::new(
+        RetryConfig::new(2, Duration::from_millis(1), Duration::from_millis(5)).with_jitter(false),
+    )));
+    registry.add(Arc::new(
+        CompactionMiddleware::new(handler.clone()).with_check_before_call(false),
+    ));
+    let agent = Agent::builder(provider.clone(), "m")
+        .middlewares(registry)
+        .build();
+
+    let events = run_all(&agent, vec![], "hi");
+    assert_eq!(
+        events.last(),
+        Some(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Completed
+        }),
+        "events: {events:?}"
+    );
+    assert!(events.contains(&AgentEvent::RetryEnd {
+        attempt: 1,
+        outcome: RetryOutcome::Succeeded,
+    }));
+    assert_eq!(provider.requests().len(), 3);
+    assert_eq!(provider.requests()[2].messages, replacement_messages());
 }

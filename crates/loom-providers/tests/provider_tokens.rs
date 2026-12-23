@@ -35,6 +35,7 @@ fn request(messages: Vec<Message>) -> ModelRequest {
         tools: vec![],
         params: ModelParams::default(),
         cancel: CancellationToken::new(),
+        ..Default::default()
     }
 }
 
@@ -96,6 +97,7 @@ fn heuristic_uses_flat_media_budgets_and_nested_tool_media() {
                 tool_name: Some("read".into()),
                 content: vec![image_block()],
                 is_error: false,
+                synthetic: false,
             },
         ])])
     };

@@ -209,6 +209,7 @@ fn multi_turn_loop_with_tool_call_preserves_system_context() {
             tool_name,
             content,
             is_error,
+            ..
         } => {
             assert_eq!(tool_call_id, "call-1");
             assert_eq!(tool_name.as_deref(), Some("echo"));

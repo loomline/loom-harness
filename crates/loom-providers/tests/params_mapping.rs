@@ -10,6 +10,7 @@ fn request(params: ModelParams) -> ModelRequest {
         tools: vec![],
         params,
         cancel: CancellationToken::new(),
+        ..Default::default()
     }
 }
 

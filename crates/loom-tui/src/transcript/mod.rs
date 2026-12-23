@@ -321,6 +321,7 @@ impl Transcript {
                         tool_name,
                         content,
                         is_error,
+                        ..
                     } = block
                     {
                         let output = extract_content_output(content);

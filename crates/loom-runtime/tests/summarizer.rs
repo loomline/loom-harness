@@ -283,6 +283,7 @@ fn render_transcript_formats_blocks_and_truncates_tool_results() {
         tool_name: Some("bash".into()),
         content: vec![ContentBlock::text(long)],
         is_error: false,
+        synthetic: false,
     };
     let media = ContentBlock::Media {
         kind: MediaKind::Image,
@@ -329,6 +330,7 @@ fn render_transcript_formats_blocks_and_truncates_tool_results() {
         tool_name: None,
         content: vec![ContentBlock::text("boom")],
         is_error: true,
+        synthetic: false,
     };
     let rendered = render_transcript(&[Message::tool_results(vec![error_result])]);
     assert!(rendered.contains("tool_result call-2 [error]: boom"));

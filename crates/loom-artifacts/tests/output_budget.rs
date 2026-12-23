@@ -260,6 +260,7 @@ fn nested_tool_result_truncates_recursively() {
             tool_name,
             content,
             is_error,
+            ..
         } => {
             assert_eq!(tool_call_id, "nested-call");
             assert_eq!(tool_name.as_deref(), Some("inner"));

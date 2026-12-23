@@ -645,6 +645,7 @@ fn resolve_defaults_anthropic_max_tokens_to_catalog_output_limit() {
         tools: vec![],
         params: resolved.params,
         cancel: CancellationToken::new(),
+        ..Default::default()
     })
     .unwrap();
     let max_tokens = body["max_tokens"].as_u64().unwrap();

@@ -57,6 +57,7 @@ fn truncate_blocks(blocks: &[ContentBlock], max_chars: usize) -> Vec<ContentBloc
                 tool_name,
                 content,
                 is_error,
+                synthetic,
             } => {
                 let content = if count_text_chars(content) > max_chars {
                     let mut text = String::new();
@@ -78,6 +79,7 @@ fn truncate_blocks(blocks: &[ContentBlock], max_chars: usize) -> Vec<ContentBloc
                     tool_name: tool_name.clone(),
                     content,
                     is_error: *is_error,
+                    synthetic: *synthetic,
                 }
             }
             other => other.clone(),

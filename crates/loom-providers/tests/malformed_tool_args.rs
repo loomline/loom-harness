@@ -19,6 +19,7 @@ fn stream_request(model: &str) -> ModelRequest {
         tools: vec![],
         params: ModelParams::default(),
         cancel: CancellationToken::new(),
+        ..Default::default()
     }
 }
 
@@ -133,6 +134,7 @@ fn outbound_providers_coerce_non_object_tool_args_and_skip_empty_signatures_and_
         tools: vec![],
         params: ModelParams::default(),
         cancel: CancellationToken::new(),
+        ..Default::default()
     };
 
     let anthropic = build_anthropic_request(&request).unwrap();

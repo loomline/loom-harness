@@ -110,6 +110,7 @@ fn truncate_blocks(blocks: &[ContentBlock], budget: &mut usize) -> Vec<ContentBl
                 tool_name,
                 content,
                 is_error,
+                synthetic,
             } => {
                 let nested = truncate_blocks(content, budget);
                 out.push(ContentBlock::ToolResult {
@@ -117,6 +118,7 @@ fn truncate_blocks(blocks: &[ContentBlock], budget: &mut usize) -> Vec<ContentBl
                     tool_name: tool_name.clone(),
                     content: nested,
                     is_error: *is_error,
+                    synthetic: *synthetic,
                 });
             }
             ContentBlock::Custom { .. } => {

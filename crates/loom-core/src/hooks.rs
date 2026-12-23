@@ -120,9 +120,11 @@ pub enum ToolResultAction {
 
 /// Full context visible to [`Hook::transform_context`].
 ///
-/// The messages are mutable and become the working transcript; the assembled
-/// system prompt, active tool definitions, and model params are read-only so
-/// context transforms can reason about the complete request without rewriting
+/// The messages are a mutable request-only scratch copy projected from the
+/// canonical working transcript; changes affect only this model attempt and
+/// never mutate `Agent`'s working transcript. The assembled system prompt,
+/// active tool definitions, and model params are read-only so context
+/// transforms can reason about the complete request without rewriting
 /// unrelated state.
 pub struct ContextTransform<'a> {
     pub messages: &'a mut Vec<Message>,
@@ -151,8 +153,9 @@ impl ContextItem {
 
 /// Read-only request snapshot visible to [`Hook::request_context`].
 ///
-/// `messages` is the working transcript after `transform_context`; returned
-/// context items are appended only to the provider-bound copy.
+/// `messages` is the request-only scratch copy after projection and
+/// `transform_context`; returned context items are appended only to the
+/// provider-bound copy.
 pub struct RequestContext<'a> {
     pub messages: &'a [Message],
     pub system_prompt: &'a SystemPrompt,

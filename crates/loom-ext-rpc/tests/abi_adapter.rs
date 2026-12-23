@@ -324,6 +324,7 @@ async fn full_lifecycle_tools_commands_hooks_middleware_bus_and_rpc_method() {
         tools: Vec::new(),
         params: ModelParams::default(),
         cancel: CancellationToken::new(),
+        ..Default::default()
     };
     let mut stream = mw
         .middleware

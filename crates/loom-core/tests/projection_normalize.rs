@@ -514,7 +514,344 @@ fn reused_call_id_on_interrupted_turn_does_not_steal_result_from_unpaired_earlie
             .contains("interrupted")
     );
     match &messages[2].content[0] {
-        ContentBlock::ToolResult { is_error, .. } => assert!(*is_error),
+        ContentBlock::ToolResult {
+            is_error,
+            synthetic,
+            ..
+        } => {
+            assert!(*is_error);
+            assert!(*synthetic);
+        }
         other => panic!("expected synthetic error result, got {other:?}"),
     }
+}
+
+#[test]
+fn intervening_user_message_preserves_real_tool_result_and_real_error_without_synthetic_overwrite()
+{
+    let mut messages = vec![
+        Message::user("start"),
+        Message::assistant(vec![
+            ContentBlock::tool_call("c1", "read", json!({"path": "ok.txt"})),
+            ContentBlock::tool_call("c2", "read", json!({"path": "missing.txt"})),
+        ]),
+        Message::user("intervening user steer"),
+        Message::tool_results(vec![
+            ContentBlock::tool_result(
+                "c1",
+                Some("read".into()),
+                vec![ContentBlock::text("file contents")],
+                false,
+            ),
+            ContentBlock::tool_result(
+                "c2",
+                Some("read".into()),
+                vec![ContentBlock::text("ENOENT: missing.txt")],
+                true,
+            ),
+        ]),
+        Message::user("follow up"),
+    ];
+
+    normalize_request_messages(&mut messages);
+
+    assert_eq!(messages.len(), 5);
+    assert_eq!(messages[0], Message::user("start"));
+    assert_eq!(messages[1].role, Role::Assistant);
+    assert_eq!(messages[2].role, Role::Tool);
+    assert_eq!(messages[2].content.len(), 2);
+
+    match &messages[2].content[0] {
+        ContentBlock::ToolResult {
+            tool_call_id,
+            is_error,
+            synthetic,
+            ..
+        } => {
+            assert_eq!(tool_call_id, "c1");
+            assert!(!*is_error);
+            assert!(!*synthetic);
+        }
+        other => panic!("expected real result for c1, got {other:?}"),
+    }
+    assert_eq!(
+        tool_result_text(&messages[2].content[0]).as_deref(),
+        Some("file contents")
+    );
+
+    match &messages[2].content[1] {
+        ContentBlock::ToolResult {
+            tool_call_id,
+            is_error,
+            synthetic,
+            ..
+        } => {
+            assert_eq!(tool_call_id, "c2");
+            assert!(*is_error);
+            assert!(!*synthetic, "real tool error must not be marked synthetic");
+        }
+        other => panic!("expected real error result for c2, got {other:?}"),
+    }
+    assert_eq!(
+        tool_result_text(&messages[2].content[1]).as_deref(),
+        Some("ENOENT: missing.txt")
+    );
+    assert_eq!(messages[3], Message::user("intervening user steer"));
+    assert_eq!(messages[4], Message::user("follow up"));
+
+    // Strictly idempotent.
+    let once = messages.clone();
+    normalize_request_messages(&mut messages);
+    assert_eq!(messages, once);
+}
+
+#[test]
+fn mixed_user_text_and_tool_result_continues_scanning_for_remaining_batch_results() {
+    let mut messages = vec![
+        Message::user("go"),
+        Message::assistant(vec![
+            ContentBlock::tool_call("c1", "read", json!({"path": "1"})),
+            ContentBlock::tool_call("c2", "read", json!({"path": "2"})),
+        ]),
+        Message::new(
+            Role::User,
+            vec![
+                ContentBlock::text("user note during batch"),
+                ContentBlock::tool_result(
+                    "c1",
+                    Some("read".into()),
+                    vec![ContentBlock::text("res-1")],
+                    false,
+                ),
+            ],
+        ),
+        Message::tool_results(vec![ContentBlock::tool_result(
+            "c2",
+            Some("read".into()),
+            vec![ContentBlock::text("res-2")],
+            true,
+        )]),
+        Message::user("after"),
+    ];
+
+    normalize_request_messages(&mut messages);
+
+    assert_eq!(messages.len(), 5);
+    assert_eq!(messages[2].role, Role::Tool);
+    assert_eq!(messages[2].content.len(), 2);
+    assert_eq!(
+        tool_result_text(&messages[2].content[0]).as_deref(),
+        Some("res-1")
+    );
+    assert_eq!(
+        tool_result_text(&messages[2].content[1]).as_deref(),
+        Some("res-2")
+    );
+    assert!(messages[2].content.iter().all(|block| matches!(
+        block,
+        ContentBlock::ToolResult {
+            synthetic: false,
+            ..
+        }
+    )));
+    assert_eq!(messages[3], Message::user("user note during batch"));
+    assert_eq!(messages[4], Message::user("after"));
+
+    let once = messages.clone();
+    normalize_request_messages(&mut messages);
+    assert_eq!(messages, once);
+}
+
+#[test]
+fn non_tool_result_blocks_on_role_tool_are_relocated_to_role_user_preserving_provenance() {
+    let prov_run = loom_core::MessageProvenance {
+        source: "ext:tool-note".into(),
+        trust: loom_core::ContextTrust::Untrusted,
+        kind: "note".into(),
+    };
+    let prov_orphan = loom_core::MessageProvenance {
+        source: "ext:orphan".into(),
+        trust: loom_core::ContextTrust::Trusted,
+        kind: "reminder".into(),
+    };
+
+    let mut messages = vec![
+        Message::user("hi"),
+        Message::new(
+            Role::Tool,
+            vec![
+                ContentBlock::tool_result(
+                    "orphan",
+                    Some("read".into()),
+                    vec![ContentBlock::text("drop me")],
+                    false,
+                ),
+                ContentBlock::text("orphaned tool text"),
+            ],
+        )
+        .with_provenance(prov_orphan.clone()),
+        Message::assistant(vec![ContentBlock::tool_call(
+            "c1",
+            "read",
+            json!({"path": "a"}),
+        )]),
+        Message::new(
+            Role::Tool,
+            vec![
+                ContentBlock::tool_result(
+                    "c1",
+                    Some("read".into()),
+                    vec![ContentBlock::text("ok")],
+                    false,
+                ),
+                ContentBlock::text("sideband note"),
+                ContentBlock::image("image/png", "QUJD"),
+            ],
+        )
+        .with_provenance(prov_run.clone()),
+        Message::user("next"),
+    ];
+
+    normalize_request_messages(&mut messages);
+
+    // No Role::Tool message may retain top-level non-ToolResult blocks.
+    for msg in &messages {
+        if msg.role == Role::Tool {
+            assert!(
+                msg.content
+                    .iter()
+                    .all(|b| matches!(b, ContentBlock::ToolResult { .. })),
+                "Role::Tool must contain only ToolResult blocks: {msg:?}"
+            );
+        }
+    }
+
+    assert_eq!(messages.len(), 6);
+    assert_eq!(messages[0], Message::user("hi"));
+    assert_eq!(messages[1].role, Role::User);
+    assert_eq!(
+        messages[1].content,
+        vec![ContentBlock::text("orphaned tool text")]
+    );
+    assert_eq!(messages[1].provenance, Some(prov_orphan));
+    assert_eq!(messages[2].role, Role::Assistant);
+    assert_eq!(messages[3].role, Role::Tool);
+    assert_eq!(messages[3].content.len(), 1);
+    assert_eq!(messages[4].role, Role::User);
+    assert_eq!(
+        messages[4].content,
+        vec![
+            ContentBlock::text("sideband note"),
+            ContentBlock::image("image/png", "QUJD"),
+        ]
+    );
+    assert_eq!(messages[4].provenance, Some(prov_run));
+    assert_eq!(messages[5], Message::user("next"));
+
+    let once = messages.clone();
+    normalize_request_messages(&mut messages);
+    assert_eq!(messages, once);
+}
+
+#[test]
+fn synthetic_tool_result_serde_omits_false_and_roundtrips_true() {
+    let real = ContentBlock::tool_result(
+        "c1",
+        Some("read".into()),
+        vec![ContentBlock::text("err")],
+        true,
+    );
+    let real_json = serde_json::to_value(&real).unwrap();
+    assert!(
+        real_json.get("synthetic").is_none(),
+        "synthetic: false should be omitted on the wire: {real_json}"
+    );
+    let real_back: ContentBlock = serde_json::from_value(real_json).unwrap();
+    assert_eq!(real_back, real);
+
+    let synth = ContentBlock::synthetic_tool_result(
+        "c2",
+        Some("read".into()),
+        vec![ContentBlock::text("interrupted")],
+        true,
+    );
+    let synth_json = serde_json::to_value(&synth).unwrap();
+    assert_eq!(synth_json.get("synthetic"), Some(&json!(true)));
+    let synth_back: ContentBlock = serde_json::from_value(synth_json).unwrap();
+    assert_eq!(synth_back, synth);
+}
+
+#[test]
+fn middleware_malformed_tool_framing_is_sanitized_at_provider_boundary() {
+    use loom_core::{Middleware, ModelCallNext, ModelRequest, ModelStream};
+
+    struct CorruptingMiddleware;
+
+    #[async_trait]
+    impl Middleware for CorruptingMiddleware {
+        async fn model_call(&self, mut request: ModelRequest, next: ModelCallNext) -> ModelStream {
+            // Inject an unpaired assistant tool call and an orphaned tool
+            // result carrying top-level text after hooks have already run.
+            request
+                .messages
+                .push(Message::assistant(vec![ContentBlock::tool_call(
+                    "mw_call",
+                    "read",
+                    json!({"path": "x"}),
+                )]));
+            request.messages.push(Message::new(
+                Role::Tool,
+                vec![
+                    ContentBlock::tool_result(
+                        "orphan_id",
+                        Some("read".into()),
+                        vec![ContentBlock::text("orphan")],
+                        false,
+                    ),
+                    ContentBlock::text("relocate me"),
+                ],
+            ));
+            next(request).await
+        }
+    }
+
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
+        Message::assistant_text("ok"),
+    )]]));
+    let agent = Agent::builder(provider.clone(), "m")
+        .middleware(Arc::new(CorruptingMiddleware))
+        .build();
+
+    let events = block_on(
+        agent
+            .start(vec![], "hi", CancellationToken::new())
+            .unwrap()
+            .0
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(
+        events.last(),
+        Some(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Completed
+        })
+    );
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1);
+    let msgs = &requests[0].messages;
+    assert_eq!(msgs.len(), 4, "{msgs:?}");
+    assert_eq!(msgs[0], Message::user("hi"));
+    assert_eq!(msgs[1].role, Role::Assistant);
+    assert_eq!(msgs[2].role, Role::Tool);
+    assert_eq!(msgs[2].content.len(), 1);
+    assert!(matches!(
+        &msgs[2].content[0],
+        ContentBlock::ToolResult {
+            tool_call_id,
+            is_error: true,
+            synthetic: true,
+            ..
+        } if tool_call_id == "mw_call"
+    ));
+    assert_eq!(msgs[3], Message::user("relocate me"));
 }

@@ -220,7 +220,7 @@ impl Middleware for PromptMiddleware {
 }
 
 #[test]
-fn transform_context_sees_full_context_in_pipeline_order_and_mutates_transcript() {
+fn transform_context_sees_full_context_in_pipeline_order_on_scratch_copy() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::new(Mutex::new(Vec::new()));
     let schema = json!({
@@ -636,4 +636,156 @@ fn hook_turn_end_is_emitted_when_model_call_fails() {
         *log.lock().unwrap(),
         vec!["AgentStart", "TurnStart:1", "TurnEnd:1", "AgentEnd"]
     );
+}
+
+#[test]
+fn transform_context_does_not_mutate_canonical_working_messages_across_turns() {
+    struct InjectOncePerAttemptHook {
+        seen_counts: Arc<Mutex<Vec<usize>>>,
+    }
+
+    #[async_trait]
+    impl Hook for InjectOncePerAttemptHook {
+        async fn transform_context(
+            &self,
+            context: &mut ContextTransform<'_>,
+        ) -> Result<(), LoomError> {
+            self.seen_counts
+                .lock()
+                .unwrap()
+                .push(context.messages.len());
+            // Mutate scratch copy: must NOT leak into canonical transcript on turn 2.
+            context.messages.push(Message::user("ephemeral-ctx"));
+            Ok(())
+        }
+    }
+
+    let seen_counts = Arc::new(Mutex::new(Vec::new()));
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Message(Message::assistant(vec![
+            ContentBlock::tool_call("c1", "probe", json!({})),
+        ]))],
+        vec![ModelEvent::Message(Message::assistant_text("done"))],
+    ]));
+    let agent = Agent::builder(provider.clone(), "m")
+        .tool(Arc::new(ProbeTool {
+            schema: json!({"type": "object"}),
+        }))
+        .hook(Arc::new(InjectOncePerAttemptHook {
+            seen_counts: seen_counts.clone(),
+        }))
+        .build();
+
+    let events = run_all(&agent);
+    assert_eq!(
+        events.last(),
+        Some(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Completed
+        })
+    );
+
+    // Turn 1 starts with [user("hello")] (len 1).
+    // Turn 2 starts with [user("hello"), assistant(tool_call), tool(result)] (len 3),
+    // NOT len 4 with turn 1's "ephemeral-ctx".
+    assert_eq!(*seen_counts.lock().unwrap(), vec![1, 3]);
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0]
+            .messages
+            .iter()
+            .filter(|m| message_text(m) == "ephemeral-ctx")
+            .count(),
+        1
+    );
+    assert_eq!(
+        requests[1]
+            .messages
+            .iter()
+            .filter(|m| message_text(m) == "ephemeral-ctx")
+            .count(),
+        1,
+        "ephemeral transform_context message must appear only once per request, never accumulate"
+    );
+}
+
+#[test]
+fn transform_input_runs_on_steered_inputs_and_requeues_raw_on_error() {
+    use loom_core::AgentInput;
+
+    struct PrefixOrFailInputHook {
+        fail_on: Option<&'static str>,
+    }
+
+    #[async_trait]
+    impl Hook for PrefixOrFailInputHook {
+        async fn transform_input(&self, input: &mut AgentInput) -> Result<(), LoomError> {
+            for block in &mut input.content {
+                if let ContentBlock::Text { text } = block {
+                    if self.fail_on == Some(text.as_str()) {
+                        return Err(LoomError::new(
+                            loom_core::ErrorKind::InvalidRequest,
+                            "bad steer",
+                        ));
+                    }
+                    *text = format!("tx:{text}");
+                }
+            }
+            Ok(())
+        }
+    }
+
+    // Success case: both initial and steered inputs are transformed.
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Message(Message::assistant_text("first"))],
+        vec![ModelEvent::Message(Message::assistant_text("second"))],
+    ]));
+    let agent = Agent::builder(provider.clone(), "m")
+        .hook(Arc::new(PrefixOrFailInputHook { fail_on: None }))
+        .build();
+    let (run, steer) = agent
+        .start(vec![], "init", CancellationToken::new())
+        .unwrap();
+    assert!(steer.steer("steered"));
+    let events: Vec<AgentEvent> = block_on(run.collect());
+    assert_eq!(
+        events.last(),
+        Some(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Completed
+        })
+    );
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(message_text(&requests[0].messages[0]), "tx:init");
+    assert_eq!(
+        message_text(requests[1].messages.last().unwrap()),
+        "tx:steered"
+    );
+
+    // Failure case: transform_input error on steer fails closed and requeues
+    // the raw (untransformed) steered input.
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Message(Message::assistant_text("first"))],
+        vec![ModelEvent::Message(Message::assistant_text("unused"))],
+    ]));
+    let agent = Agent::builder(provider.clone(), "m")
+        .hook(Arc::new(PrefixOrFailInputHook {
+            fail_on: Some("reject-me"),
+        }))
+        .build();
+    let (run, steer) = agent
+        .start(vec![], "init", CancellationToken::new())
+        .unwrap();
+    assert!(steer.steer("reject-me"));
+    let events: Vec<AgentEvent> = block_on(run.collect());
+    assert_eq!(
+        events.last(),
+        Some(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Error
+        })
+    );
+    assert_eq!(provider.requests().len(), 1);
+    let undelivered = steer.drain_undelivered();
+    assert_eq!(undelivered, vec![AgentInput::text("reject-me")]);
 }

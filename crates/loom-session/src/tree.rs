@@ -213,6 +213,7 @@ fn collect_preview<'a>(
             tool_name,
             content,
             is_error,
+            ..
         } => {
             let nested_text: Vec<&str> = content
                 .iter()

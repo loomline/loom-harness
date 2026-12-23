@@ -19,6 +19,7 @@ fn request_with_content(content: Vec<ContentBlock>) -> ModelRequest {
         tools: vec![],
         params: ModelParams::default(),
         cancel: CancellationToken::new(),
+        ..Default::default()
     }
 }
 
@@ -324,13 +325,16 @@ fn validate_images_checks_decoded_size_and_nested_tool_results() {
                     tool_name: None,
                     content: vec![image("image/svg+xml", "YWJj")],
                     is_error: false,
+                    synthetic: false,
                 },
             ],
             is_error: false,
+            synthetic: false,
         }])],
         tools: vec![],
         params: ModelParams::default(),
         cancel: CancellationToken::new(),
+        ..Default::default()
     };
     let err = validate_request_images(&nested, 1024).unwrap_err();
     assert_unsupported(&err, "unsupported image media type: image/svg+xml");
@@ -345,6 +349,7 @@ async fn providers_reject_invalid_image_without_network() {
         tools: vec![],
         params: ModelParams::default(),
         cancel: CancellationToken::new(),
+        ..Default::default()
     };
     let anthropic = AnthropicProvider::new("test-key").with_base_url("http://127.0.0.1:9");
     let event = anthropic.stream(request.clone()).next().await.unwrap();
@@ -375,6 +380,7 @@ fn text_request(model: &str) -> ModelRequest {
         tools: vec![],
         params: ModelParams::default(),
         cancel: CancellationToken::new(),
+        ..Default::default()
     }
 }
 

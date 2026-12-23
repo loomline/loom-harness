@@ -22,6 +22,7 @@ fn request_with_system(
         tools,
         params,
         cancel: CancellationToken::new(),
+        ..Default::default()
     }
 }
 
@@ -88,12 +89,14 @@ fn responses_request_mapping_full() {
                 tool_name: Some("read".into()),
                 content: vec![ContentBlock::text("contents")],
                 is_error: false,
+                synthetic: false,
             },
             ContentBlock::ToolResult {
                 tool_call_id: "call_2".into(),
                 tool_name: Some("glob".into()),
                 content: vec![ContentBlock::text("a.rs"), ContentBlock::text("b.rs")],
                 is_error: false,
+                synthetic: false,
             },
         ]),
         // Tool message with no ToolResult blocks is skipped.
@@ -285,6 +288,7 @@ fn responses_tool_result_with_nested_image_uses_content_parts() {
                 ContentBlock::image("image/png", "YWJj"),
             ],
             is_error: false,
+            synthetic: false,
         }]),
     ]);
     let body = build_responses_request(&req).unwrap();

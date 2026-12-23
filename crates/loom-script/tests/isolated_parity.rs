@@ -250,6 +250,7 @@ loom.register_provider{
         tools: Vec::new(),
         params: ModelParams::default(),
         cancel: CancellationToken::new(),
+        ..Default::default()
     };
     let events: Vec<ModelEvent> = providers[0].provider.stream(req.clone()).collect().await;
     assert_eq!(events.len(), 2, "{events:?}");
@@ -371,6 +372,7 @@ end)
         tools: Vec::new(),
         params: ModelParams::default(),
         cancel: CancellationToken::new(),
+        ..Default::default()
     };
     hook.before_provider_request(&mut req).await.unwrap();
     assert_eq!(req.model, "m-mod");

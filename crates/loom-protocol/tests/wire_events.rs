@@ -467,6 +467,7 @@ fn media_message_end_roundtrip_preserves_media() {
                     },
                 ],
                 is_error: false,
+                synthetic: false,
             }],
         ),
         context: None,

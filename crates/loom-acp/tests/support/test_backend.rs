@@ -168,6 +168,7 @@ impl SessionBackend for ScriptedBackend {
                 tools: Vec::new(),
                 params: ModelParams::default(),
                 cancel: cancel.clone(),
+                ..Default::default()
             };
             let stream = self.provider.stream(request);
             tokio::pin!(stream);

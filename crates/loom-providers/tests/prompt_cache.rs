@@ -22,6 +22,7 @@ fn request_with_system(
         tools,
         params: ModelParams::default(),
         cancel: CancellationToken::new(),
+        ..Default::default()
     }
 }
 

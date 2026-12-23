@@ -24,6 +24,7 @@ fn request(messages: Vec<Message>, params: ModelParams) -> ModelRequest {
         tools: vec![],
         params,
         cancel: CancellationToken::new(),
+        ..Default::default()
     }
 }
 
@@ -35,6 +36,7 @@ fn stream_request(model: &str) -> ModelRequest {
         tools: vec![],
         params: ModelParams::default(),
         cancel: CancellationToken::new(),
+        ..Default::default()
     }
 }
 

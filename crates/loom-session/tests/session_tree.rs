@@ -249,12 +249,14 @@ fn tree_labels_tool_results_thinking_and_prompt_snapshots() {
                     text: "file contents".into(),
                 }],
                 is_error: false,
+                synthetic: false,
             },
             loom_core::ContentBlock::ToolResult {
                 tool_call_id: "call-2".into(),
                 tool_name: Some("bash".into()),
                 content: Vec::new(),
                 is_error: true,
+                synthetic: false,
             },
         ],
     );

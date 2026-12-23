@@ -38,6 +38,7 @@ fn request() -> ModelRequest {
             ..Default::default()
         },
         cancel: CancellationToken::new(),
+        ..Default::default()
     }
 }
 

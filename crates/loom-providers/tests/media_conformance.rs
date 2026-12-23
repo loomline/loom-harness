@@ -17,6 +17,7 @@ fn request(messages: Vec<Message>) -> ModelRequest {
         tools: vec![],
         params: ModelParams::default(),
         cancel: CancellationToken::new(),
+        ..Default::default()
     }
 }
 
@@ -51,6 +52,7 @@ fn tool_result(call_id: &str, content: Vec<ContentBlock>, is_error: bool) -> Con
         tool_name: Some("read".into()),
         content,
         is_error,
+        synthetic: false,
     }
 }
 
@@ -375,6 +377,7 @@ fn openai_collects_media_across_consecutive_tool_messages_and_nested_results() {
                     tool_name: None,
                     content: vec![ContentBlock::image("image/jpeg", "ZGF0YQ==")],
                     is_error: false,
+                    synthetic: false,
                 },
             ],
             false,

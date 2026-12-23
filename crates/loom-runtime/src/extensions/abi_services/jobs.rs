@@ -360,6 +360,7 @@ impl JobExecutor for RuntimeJobExecutor {
             tools: Vec::new(),
             params,
             cancel: cancel.clone(),
+            ..Default::default()
         };
         let timeout = self.settings.model_job_timeout();
         let outcome = tokio::select! {

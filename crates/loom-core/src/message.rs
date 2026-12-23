@@ -70,6 +70,10 @@ pub enum ContentBlock {
         tool_name: Option<String>,
         content: Vec<ContentBlock>,
         is_error: bool,
+        /// `true` when this result was synthesized by the harness (for example
+        /// to close an interrupted tool call during normalization) rather than
+        /// produced by a real tool execution.
+        synthetic: bool,
     },
     Media {
         kind: MediaKind,
@@ -113,6 +117,8 @@ enum RawContentBlock {
         content: Vec<ContentBlock>,
         #[serde(default)]
         is_error: bool,
+        #[serde(default)]
+        synthetic: bool,
     },
     Media {
         kind: MediaKind,
@@ -174,11 +180,13 @@ impl<'de> Deserialize<'de> for ContentBlock {
                 tool_name,
                 content,
                 is_error,
+                synthetic,
             } => ContentBlock::ToolResult {
                 tool_call_id,
                 tool_name,
                 content,
                 is_error,
+                synthetic,
             },
             RawContentBlock::Media {
                 kind,
@@ -246,6 +254,22 @@ impl ContentBlock {
             tool_name,
             content,
             is_error,
+            synthetic: false,
+        }
+    }
+
+    pub fn synthetic_tool_result(
+        tool_call_id: impl Into<String>,
+        tool_name: Option<String>,
+        content: Vec<ContentBlock>,
+        is_error: bool,
+    ) -> Self {
+        Self::ToolResult {
+            tool_call_id: tool_call_id.into(),
+            tool_name,
+            content,
+            is_error,
+            synthetic: true,
         }
     }
 
@@ -553,11 +577,13 @@ impl Serialize for ContentBlock {
                 tool_name,
                 content,
                 is_error,
+                synthetic,
             } => SerializedContentBlock::ToolResult {
                 tool_call_id: tool_call_id.clone(),
                 tool_name: tool_name.clone(),
                 content: content.clone(),
                 is_error: *is_error,
+                synthetic: *synthetic,
             },
             ContentBlock::Media {
                 kind,
@@ -604,6 +630,8 @@ enum SerializedContentBlock {
         tool_name: Option<String>,
         content: Vec<ContentBlock>,
         is_error: bool,
+        #[serde(skip_serializing_if = "is_false")]
+        synthetic: bool,
     },
     Media {
         kind: MediaKind,
@@ -619,4 +647,8 @@ enum SerializedContentBlock {
         kind: String,
         data: serde_json::Value,
     },
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }

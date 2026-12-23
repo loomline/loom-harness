@@ -66,6 +66,7 @@ fn request(messages: Vec<Message>) -> ModelRequest {
         tools: vec![],
         params: Default::default(),
         cancel: CancellationToken::new(),
+        ..Default::default()
     }
 }
 
@@ -133,7 +134,8 @@ fn triggers_and_outcomes_serialize_snake_case() {
 }
 
 #[test]
-fn proactive_threshold_compaction_emits_start_end_and_replaces_messages() {
+fn proactive_threshold_compaction_emits_start_end_and_replaces_messages_without_bypassing_pipeline()
+{
     let summary = vec![Message::user("summary")];
     let handler = ScriptedHandler::new(vec![Behavior::Replace(summary.clone())]);
     let middleware = CompactionMiddleware::new(handler.clone());
@@ -161,13 +163,13 @@ fn proactive_threshold_compaction_emits_start_end_and_replaces_messages() {
             ModelEvent::ContextReplaced {
                 messages: summary.clone(),
             },
-            ModelEvent::Message(Message::assistant_text("ok")),
         ]
     );
     assert_eq!(handler.triggers(), vec![expected_trigger]);
-    let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), 1);
-    assert_eq!(seen[0].messages, summary);
+    // CompactionMiddleware must return cleanly so Agent re-projects the
+    // compacted transcript through hooks and outer middleware rather than
+    // calling `next` directly with raw replacement messages.
+    assert!(seen.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -227,7 +229,7 @@ fn proactive_threshold_skip_and_failure_still_forward_request() {
 }
 
 #[test]
-fn overflow_compaction_compacts_and_retries_with_replaced_messages() {
+fn overflow_compaction_compacts_and_signals_reprojection_without_bypassing_pipeline() {
     let summary = vec![Message::user("summary")];
     let handler = ScriptedHandler::new(vec![Behavior::Replace(summary.clone())]);
     let middleware = CompactionMiddleware::new(handler.clone()).with_check_before_call(false);
@@ -255,14 +257,14 @@ fn overflow_compaction_compacts_and_retries_with_replaced_messages() {
             ModelEvent::ContextReplaced {
                 messages: summary.clone(),
             },
-            ModelEvent::Message(Message::assistant_text("done")),
         ]
     );
     assert_eq!(handler.triggers(), vec![trigger]);
+    // Only the overflowing attempt reached `next`; the retry must re-enter
+    // through Agent's full projection pipeline.
     let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), 2);
+    assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].messages, vec![Message::user("huge")]);
-    assert_eq!(seen[1].messages, summary);
 }
 
 #[test]

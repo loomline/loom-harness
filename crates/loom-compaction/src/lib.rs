@@ -176,8 +176,10 @@ impl Middleware for CompactionMiddleware {
 
         Box::pin(
             async_stream::stream! {
-                let mut request = request;
-                if check_before_call {
+                // Only run the proactive threshold check on the initial attempt
+                // of a turn; re-projected attempts after compaction skip straight
+                // to the model call (with overflow recovery still active).
+                if check_before_call && request.reprojection_attempt == 0 {
                     let trigger = CompactionTrigger::Threshold {
                         estimated_tokens: estimator.estimate_request_tokens(&request),
                     };
@@ -186,13 +188,21 @@ impl Middleware for CompactionMiddleware {
                     // provider overflow path is the safety net.
                     match handler.compact_with_cancel(trigger.clone(), &cancel).await {
                         Ok(Some(messages)) => {
-                            request.messages = messages.clone();
                             yield ModelEvent::CompactionEnd {
                                 trigger,
                                 outcome: CompactionOutcome::Compacted,
                                 error: None,
                             };
+                            if cancel.is_cancelled() {
+                                yield ModelEvent::Error(LoomError::cancel());
+                                return;
+                            }
+                            // Yield `ContextReplaced` and return cleanly so
+                            // `Agent` re-projects the compacted transcript
+                            // through the full pipeline instead of bypassing
+                            // hooks and outer middleware.
                             yield ModelEvent::ContextReplaced { messages };
+                            return;
                         }
                         Ok(None) => {
                             yield ModelEvent::CompactionEnd {
@@ -221,16 +231,18 @@ impl Middleware for CompactionMiddleware {
                     return;
                 }
 
-                let mut attempt: usize = 0;
-                let mut stream = next(request.clone()).await;
+                let overflow_attempt = request.overflow_compaction_attempt;
+                let mut stream = next(request).await;
                 // Only the first event is inspected: once content has been
                 // emitted the caller has seen it, so a retry would duplicate it.
-                while let Some(first) = stream.next().await {
+                if let Some(first) = stream.next().await {
                     match first {
                         ModelEvent::Error(err)
-                            if err.is_context_overflow() && attempt < max_retries =>
+                            if err.is_context_overflow() && overflow_attempt < max_retries =>
                         {
-                            let trigger = CompactionTrigger::Overflow { attempt: attempt + 1 };
+                            let trigger = CompactionTrigger::Overflow {
+                                attempt: overflow_attempt + 1,
+                            };
                             yield ModelEvent::CompactionStart { trigger: trigger.clone() };
                             match handler.compact_with_cancel(trigger.clone(), &cancel).await {
                                 Ok(Some(messages)) => {
@@ -239,14 +251,11 @@ impl Middleware for CompactionMiddleware {
                                         outcome: CompactionOutcome::Compacted,
                                         error: None,
                                     };
-                                    request.messages = messages.clone();
-                                    yield ModelEvent::ContextReplaced { messages };
-                                    attempt += 1;
                                     if cancel.is_cancelled() {
                                         yield ModelEvent::Error(LoomError::cancel());
-                                        break;
+                                        return;
                                     }
-                                    stream = next(request.clone()).await;
+                                    yield ModelEvent::ContextReplaced { messages };
                                 }
                                 Ok(None) => {
                                     yield ModelEvent::CompactionEnd {
@@ -259,7 +268,6 @@ impl Middleware for CompactionMiddleware {
                                     } else {
                                         err
                                     });
-                                    break;
                                 }
                                 Err(e) => {
                                     let cancelled = cancel.is_cancelled()
@@ -274,7 +282,6 @@ impl Middleware for CompactionMiddleware {
                                     } else {
                                         err
                                     });
-                                    break;
                                 }
                             }
                         }
@@ -283,7 +290,6 @@ impl Middleware for CompactionMiddleware {
                             while let Some(event) = stream.next().await {
                                 yield event;
                             }
-                            break;
                         }
                     }
                 }

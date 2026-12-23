@@ -254,9 +254,10 @@ fn content_blocks_flow_through_transform_input_transcript_and_steering() {
         }
     )));
 
-    // Hook saw the original blocks and appended a hint block.
+    // Hook saw both the initial input and the steered input, appending a hint
+    // block to each.
     let seen = hook.seen.lock().unwrap();
-    assert_eq!(seen.len(), 1);
+    assert_eq!(seen.len(), 2);
     assert_eq!(
         seen[0],
         vec![
@@ -264,6 +265,7 @@ fn content_blocks_flow_through_transform_input_transcript_and_steering() {
             ContentBlock::image("image/png", "QUJD")
         ]
     );
+    assert_eq!(seen[1][0], ContentBlock::text("steered"));
 
     let requests = provider.requests();
     assert_eq!(requests.len(), 2);
@@ -288,6 +290,7 @@ fn content_blocks_flow_through_transform_input_transcript_and_steering() {
             ..
         }
     ));
+    assert_eq!(steered.content[2], ContentBlock::hint("hooked"));
 }
 
 #[test]

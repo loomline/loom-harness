@@ -21,6 +21,7 @@ fn request() -> ModelRequest {
         tools: vec![],
         params: Default::default(),
         cancel: CancellationToken::new(),
+        ..Default::default()
     }
 }
 

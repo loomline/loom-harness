@@ -46,6 +46,7 @@ fn middleware_forwards_request_cancel_token_to_handler() {
         tools: vec![],
         params: Default::default(),
         cancel: cancel.clone(),
+        ..Default::default()
     };
     let next: ModelCallNext = Arc::new(move |_request: ModelRequest| {
         let events = vec![ModelEvent::Message(Message::assistant(vec![
@@ -111,6 +112,7 @@ fn proactive_compaction_cancellation_stops_before_provider_call() {
         tools: vec![],
         params: Default::default(),
         cancel: cancel.clone(),
+        ..Default::default()
     };
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_for_next = calls.clone();
@@ -158,6 +160,7 @@ fn overflow_compaction_cancellation_reports_cancelled_not_overflow() {
         tools: vec![],
         params: Default::default(),
         cancel: cancel.clone(),
+        ..Default::default()
     };
     let next: ModelCallNext = Arc::new(move |_request: ModelRequest| {
         Box::pin(async move {

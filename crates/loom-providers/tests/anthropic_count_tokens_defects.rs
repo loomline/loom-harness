@@ -30,6 +30,7 @@ async fn count_tokens_request_drops_generation_only_fields() {
             ..Default::default()
         },
         cancel: CancellationToken::new(),
+        ..Default::default()
     };
     let estimate = provider.count_tokens(&request).await.unwrap();
     assert_eq!(estimate.input_tokens, 7);

@@ -49,6 +49,7 @@ async fn loom_base_url_overrides_provider_settings_base_url() {
         tools: vec![],
         params: ModelParams::default(),
         cancel: CancellationToken::new(),
+        ..Default::default()
     };
     let events: Vec<ModelEvent> = provider.stream(request).collect().await;
     assert!(

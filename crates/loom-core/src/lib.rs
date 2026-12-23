@@ -19,6 +19,7 @@ pub mod middleware;
 pub mod nested_tool;
 pub mod normalize;
 pub mod permission;
+pub mod projector;
 pub mod prompt;
 pub mod provider;
 pub mod retry;
@@ -64,6 +65,10 @@ pub use nested_tool::{
 pub use normalize::normalize_request_messages;
 pub use permission::{
     PermissionBroker, PermissionDecision, PermissionMode, PermissionPolicy, PermissionRequest,
+};
+pub use projector::{
+    DEFAULT_MAX_COMPACTION_REPROJECTIONS, IdentityRequestProjector, ProjectionInput,
+    RequestProjector,
 };
 pub use prompt::{PromptDiff, PromptSection, SystemPrompt};
 pub use provider::{

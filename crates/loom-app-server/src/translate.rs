@@ -403,11 +403,13 @@ fn preview_blocks(blocks: &[ContentBlock], preview_text: bool) -> Vec<ContentBlo
                 tool_name,
                 content,
                 is_error,
+                synthetic,
             } => ContentBlock::ToolResult {
                 tool_call_id: tool_call_id.clone(),
                 tool_name: tool_name.clone(),
                 content: preview_blocks(content, preview_text),
                 is_error: *is_error,
+                synthetic: *synthetic,
             },
             _ => preview_media(block).unwrap_or_else(|| block.clone()),
         })

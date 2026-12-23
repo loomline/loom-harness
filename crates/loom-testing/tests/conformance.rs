@@ -396,6 +396,7 @@ async fn fixtures_integrate_session_store_ui_backend_and_provider() {
         tools: Vec::new(),
         params: Default::default(),
         cancel: CancellationToken::new(),
+        ..Default::default()
     };
     let events: Vec<ModelEvent> = provider.stream(request).collect::<Vec<_>>().await;
     assert_eq!(events.len(), 2, "{events:?}");

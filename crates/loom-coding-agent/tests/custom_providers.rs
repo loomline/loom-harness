@@ -385,6 +385,7 @@ max_output_tokens = 64000
         tools: vec![],
         params: resolved.params.clone(),
         cancel: loom_core::CancellationToken::new(),
+        ..Default::default()
     })
     .unwrap();
     assert_eq!(body["max_tokens"].as_u64(), Some(64_000));

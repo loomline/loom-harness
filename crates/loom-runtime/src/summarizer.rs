@@ -136,6 +136,7 @@ impl ProviderSummarizer {
             tools: Vec::new(),
             params: summarizer_params(&self.params),
             cancel: cancel.clone(),
+            ..Default::default()
         };
         let mut stream = self.provider.stream(request);
         loop {

@@ -37,6 +37,7 @@ fn request_with_tool_turn() -> ModelRequest {
             ..Default::default()
         },
         cancel: CancellationToken::new(),
+        ..Default::default()
     }
 }
 

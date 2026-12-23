@@ -189,7 +189,18 @@ impl Middleware for RetryMiddleware {
                         for event in leading {
                             yield event;
                         }
-                        if attempt > 0 {
+                        if attempt_replaced_context {
+                            // Compaction ended the inner stream cleanly after
+                            // emitting `ContextReplaced` so `Agent` can
+                            // re-project. Close any open retry notice without
+                            // synthesizing an empty-stream error.
+                            if attempt > 0 {
+                                yield ModelEvent::RetryEnd {
+                                    attempt,
+                                    outcome: RetryOutcome::Succeeded,
+                                };
+                            }
+                        } else if attempt > 0 {
                             yield ModelEvent::RetryEnd {
                                 attempt,
                                 outcome: RetryOutcome::Exhausted,

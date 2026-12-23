@@ -26,6 +26,7 @@ fn request_with_system(
         tools,
         params,
         cancel: CancellationToken::new(),
+        ..Default::default()
     }
 }
 
@@ -69,6 +70,7 @@ fn anthropic_request_mapping_full() {
                 tool_name: Some("read".into()),
                 content: vec![ContentBlock::text("file contents")],
                 is_error: false,
+                synthetic: false,
             },
             ContentBlock::ToolResult {
                 tool_call_id: "call_2".into(),
@@ -80,6 +82,7 @@ fn anthropic_request_mapping_full() {
                     },
                 ],
                 is_error: true,
+                synthetic: false,
             },
         ]),
         Message::user("steered follow-up"),
@@ -329,12 +332,14 @@ fn openai_request_mapping_full() {
                 tool_name: Some("read".into()),
                 content: vec![ContentBlock::text("contents")],
                 is_error: false,
+                synthetic: false,
             },
             ContentBlock::ToolResult {
                 tool_call_id: "call_2".into(),
                 tool_name: Some("glob".into()),
                 content: vec![ContentBlock::text("a.rs"), ContentBlock::text("b.rs")],
                 is_error: false,
+                synthetic: false,
             },
         ]),
         // Tool message with no ToolResult blocks is skipped.
@@ -527,6 +532,7 @@ fn anthropic_hint_renders_as_text_and_custom_is_skipped() {
                 ContentBlock::custom("app-only", json!({})),
             ],
             is_error: false,
+            synthetic: false,
         }]),
     ];
     let body = build_anthropic_request(&request(messages, vec![], ModelParams::default())).unwrap();
@@ -592,6 +598,7 @@ fn openai_system_prepended_legacy_system_ignored_hint_text_and_custom_skipped() 
                 ContentBlock::custom("app-only", json!({})),
             ],
             is_error: false,
+            synthetic: false,
         }]),
     ];
     let body = build_openai_request(&request_with_system(
@@ -724,6 +731,7 @@ fn openai_request_replays_thinking_in_its_stream_reasoning_field() {
             tool_name: Some("read".into()),
             content: vec![ContentBlock::text("ok")],
             is_error: false,
+            synthetic: false,
         }]),
         Message::assistant(vec![
             ContentBlock::Thinking {
