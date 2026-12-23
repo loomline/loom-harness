@@ -451,7 +451,7 @@ pub(crate) fn child_runtime_middlewares(context: &SubagentContext) -> Vec<Arc<dy
     {
         middlewares.push(Arc::new(BudgetMiddleware::new(Arc::clone(budget))));
     }
-    if let Some(max_output_chars) = context.config.output_budget_chars
+    if let Some(max_output_chars) = context.config.resolved_output_budget_chars()
         && max_output_chars > 0
         && !disabled.is_middleware("output_budget")
     {

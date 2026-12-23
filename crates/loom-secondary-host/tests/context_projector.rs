@@ -8,9 +8,12 @@ use loom_compaction::{CHARS_PER_TOKEN_ESTIMATE, estimate_messages_tokens};
 use loom_core::{
     AgentEndReason, AgentInput, CancellationToken, ContentBlock, ContextItem, ContextTrust, Hook,
     IdentityRequestProjector, LoomError, MediaKind, MediaSource, Message, MessageProvenance,
-    ModelEvent, ProjectionInput, RequestContext, RequestProjector, Role,
+    ModelEvent, ProjectionInput, RequestContext, RequestProjector, Role, SearchOutcome, StopReason,
+    Toolkit,
 };
-use loom_runtime::{RuntimeHooks, S3BudgetConfig};
+use loom_runtime::{
+    ContextHandleRef, HandleAccessPolicy, RuntimeHooks, S3BudgetConfig, ToolSearchIndex,
+};
 use loom_session::{EntryKind, SessionStore, count_context_media};
 use loom_testing::ScriptedProvider;
 use support::{HostEnv, host_config};
@@ -225,5 +228,204 @@ async fn secondary_host_can_customize_and_disable_s3_budget_gate_without_coding_
     assert_eq!(
         estimate_messages_tokens(&provider3.requests()[0].ephemeral_tail),
         3_000
+    );
+}
+
+struct SecondaryCustomSearchIndex {
+    calls: Arc<AtomicUsize>,
+}
+
+impl ToolSearchIndex for SecondaryCustomSearchIndex {
+    fn search_and_activate(&self, toolkit: &Toolkit, query: &str, _limit: usize) -> SearchOutcome {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if query == "history-lookup" {
+            let newly = if toolkit.activate_tool("context_search").unwrap_or(false) {
+                vec!["context_search".to_string()]
+            } else {
+                Vec::new()
+            };
+            return SearchOutcome {
+                matched_groups: Vec::new(),
+                newly_active_tools: newly,
+                matched_namespaces: Vec::new(),
+                matched_tools: vec!["context_search".to_string()],
+                total_matches: 1,
+            };
+        }
+        SearchOutcome {
+            matched_groups: Vec::new(),
+            newly_active_tools: Vec::new(),
+            matched_namespaces: Vec::new(),
+            matched_tools: Vec::new(),
+            total_matches: 0,
+        }
+    }
+}
+
+#[tokio::test]
+async fn secondary_host_can_enable_replace_and_disable_context_tools_and_search_index() {
+    // 1. Default in loom-runtime: context_read and context_search are disabled.
+    let env = HostEnv::new();
+    let default_session = env.start(
+        host_config("host-model", Some("bypass")),
+        "host-model",
+        Some(Arc::new(ScriptedProvider::new(vec![]))),
+        env.options(),
+        RuntimeHooks::new(),
+    );
+    assert!(
+        !default_session
+            .toolkit()
+            .all_tools()
+            .iter()
+            .any(|t| t.name() == "context_read" || t.name() == "context_search"),
+        "context tools must be opt-in in loom-runtime"
+    );
+
+    // 2. Enable context_read (with HandleAccessPolicy) + deferred context_search
+    //    + custom ToolSearchIndex without loom-coding-agent.
+    let search_calls = Arc::new(AtomicUsize::new(0));
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        // Step 1: call context_read on an unauthorized entry -> policy denies.
+        vec![ModelEvent::Message(Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_call(
+                "c1",
+                "context_read",
+                serde_json::json!({"handle": "entry:forbidden"}),
+            )],
+            stop_reason: Some(StopReason::ToolUse),
+            usage: None,
+            provider: None,
+            model: None,
+            provenance: None,
+        })],
+        // Step 2: activate deferred context_search via custom ToolSearchIndex.
+        vec![ModelEvent::Message(Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_call(
+                "c2",
+                "tool_search",
+                serde_json::json!({"query": "history-lookup"}),
+            )],
+            stop_reason: Some(StopReason::ToolUse),
+            usage: None,
+            provider: None,
+            model: None,
+            provenance: None,
+        })],
+        // Step 3: call newly activated context_search.
+        vec![ModelEvent::Message(Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_call(
+                "c3",
+                "context_search",
+                serde_json::json!({"query": "canary"}),
+            )],
+            stop_reason: Some(StopReason::ToolUse),
+            usage: None,
+            provider: None,
+            model: None,
+            provenance: None,
+        })],
+        vec![ModelEvent::Message(Message::assistant_text("all done"))],
+    ]));
+
+    let deny_entries: HandleAccessPolicy =
+        Arc::new(|handle: &ContextHandleRef| matches!(handle, ContextHandleRef::Blob(_)));
+    let hooks = RuntimeHooks::new()
+        .with_context_read(true)
+        .with_context_search(true)
+        .with_handle_access_policy(deny_entries)
+        .with_tool_search_index(Arc::new(SecondaryCustomSearchIndex {
+            calls: Arc::clone(&search_calls),
+        }));
+
+    let mut session = env.start(
+        host_config("host-model", Some("bypass")),
+        "host-model",
+        Some(provider.clone()),
+        env.options(),
+        hooks,
+    );
+    assert!(session.toolkit().is_tool_active("context_read"));
+    assert!(!session.toolkit().is_tool_active("context_search"));
+    assert!(session.toolkit().is_tool_active("tool_search"));
+
+    let seeded = env
+        .store
+        .append(
+            session.session_id(),
+            EntryKind::Message {
+                message: Message::user("secondary host canary fact"),
+            },
+        )
+        .unwrap();
+
+    let reason = session
+        .run_turn("investigate", CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap();
+    assert_eq!(reason, AgentEndReason::Completed);
+    assert_eq!(search_calls.load(Ordering::SeqCst), 1);
+    assert!(session.toolkit().is_tool_active("context_search"));
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 4);
+    // Verify c1 was denied by HandleAccessPolicy.
+    let c1_denied = requests[1].messages.iter().flat_map(|m| &m.content).any(|b| {
+        matches!(
+            b,
+            ContentBlock::ToolResult {
+                tool_call_id,
+                is_error: true,
+                content,
+                ..
+            } if tool_call_id == "c1"
+                && content.iter().any(|c| matches!(c, ContentBlock::Text { text } if text.contains("access denied")))
+        )
+    });
+    assert!(
+        c1_denied,
+        "HandleAccessPolicy must fail closed on unauthorized handle"
+    );
+
+    // Verify c3 returned the seeded entry handle via context_search.
+    let c3_found = requests[3].messages.iter().flat_map(|m| &m.content).any(|b| {
+        matches!(
+            b,
+            ContentBlock::ToolResult {
+                tool_call_id,
+                is_error: false,
+                content,
+                ..
+            } if tool_call_id == "c3"
+                && content.iter().any(|c| matches!(c, ContentBlock::Text { text } if text.contains(&format!("entry:{}", seeded.id))))
+        )
+    });
+    assert!(
+        c3_found,
+        "activated context_search must return seeded entry handle"
+    );
+
+    // 3. Disabling via config.disabled_tools suppresses enabled context tools.
+    let mut disabled_cfg = host_config("host-model", Some("bypass"));
+    disabled_cfg.disabled_tools = vec!["context_read".to_string(), "context_search".to_string()];
+    let disabled_session = env.start(
+        disabled_cfg,
+        "host-model",
+        Some(Arc::new(ScriptedProvider::new(vec![]))),
+        env.options(),
+        RuntimeHooks::new()
+            .with_context_read(true)
+            .with_context_search(true),
+    );
+    assert!(
+        !disabled_session
+            .toolkit()
+            .all_tools()
+            .iter()
+            .any(|t| t.name() == "context_read" || t.name() == "context_search"),
+        "disabled_tools must remove context_read and context_search"
     );
 }

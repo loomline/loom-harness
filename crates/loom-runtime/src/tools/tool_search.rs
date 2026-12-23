@@ -4,8 +4,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use loom_core::{
     CancellationToken, DEFAULT_TOOL_SEARCH_LIMIT, ErrorKind, ExecutionMode, MAX_TOOL_SEARCH_LIMIT,
-    Tool, ToolAnnotations, ToolContext, ToolExposure, ToolGroup, ToolOrigin, ToolResult, Toolkit,
-    parse_tool_args, tokenize_search_terms,
+    SearchOutcome, Tool, ToolAnnotations, ToolContext, ToolExposure, ToolGroup, ToolOrigin,
+    ToolResult, Toolkit, parse_tool_args, tokenize_search_terms,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -37,12 +37,35 @@ pub trait LazyGroupLoader: Send + Sync {
     ) -> LazyGroupLoadOutcome;
 }
 
-/// Tool that discovers and activates on-demand tools using BM25 ranking with
-/// optional two-tier lazy group loading.
+/// Pluggable search and activation backend used by [`ToolSearchTool`].
+///
+/// The default implementation ([`DefaultBm25ToolSearchIndex`]) delegates to
+/// [`Toolkit::search_and_activate_with_limit`]. Secondary hosts may swap in a
+/// custom keyword, semantic, or vector search index via
+/// [`ToolSearchTool::with_search_index`] or
+/// [`crate::RuntimeHooks::with_tool_search_index`].
+pub trait ToolSearchIndex: Send + Sync {
+    fn search_and_activate(&self, toolkit: &Toolkit, query: &str, limit: usize) -> SearchOutcome;
+}
+
+/// Default deterministic BM25 tool search index backed by [`Toolkit`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DefaultBm25ToolSearchIndex;
+
+impl ToolSearchIndex for DefaultBm25ToolSearchIndex {
+    fn search_and_activate(&self, toolkit: &Toolkit, query: &str, limit: usize) -> SearchOutcome {
+        toolkit.search_and_activate_with_limit(query, limit)
+    }
+}
+
+/// Tool that discovers and activates on-demand tools using a pluggable
+/// [`ToolSearchIndex`] (defaulting to deterministic BM25 ranking) with optional
+/// two-tier lazy group loading.
 pub struct ToolSearchTool {
     description: String,
     toolkit: Toolkit,
     lazy_loader: Option<Arc<dyn LazyGroupLoader>>,
+    search_index: Arc<dyn ToolSearchIndex>,
 }
 
 fn searchable_namespaces(toolkit: &Toolkit) -> Vec<String> {
@@ -130,12 +153,20 @@ impl ToolSearchTool {
             description,
             toolkit,
             lazy_loader: None,
+            search_index: Arc::new(DefaultBm25ToolSearchIndex),
         }
     }
 
     pub fn with_lazy_loader(mut self, loader: Option<Arc<dyn LazyGroupLoader>>) -> Self {
         self.description = build_description(&self.toolkit, loader.as_ref());
         self.lazy_loader = loader;
+        self
+    }
+
+    /// Replace the tool search index backend (default:
+    /// [`DefaultBm25ToolSearchIndex`]).
+    pub fn with_search_index(mut self, index: Arc<dyn ToolSearchIndex>) -> Self {
+        self.search_index = index;
         self
     }
 }
@@ -178,6 +209,18 @@ pub fn toolkit_with_tool_search_and_loader(
     inject_search: bool,
     lazy_loader: Option<Arc<dyn LazyGroupLoader>>,
 ) -> Toolkit {
+    toolkit_with_tool_search_and_loader_and_index(tools, groups, inject_search, lazy_loader, None)
+}
+
+/// [`toolkit_with_tool_search_and_loader`] with an optional custom
+/// [`ToolSearchIndex`].
+pub fn toolkit_with_tool_search_and_loader_and_index(
+    tools: Vec<(Arc<dyn Tool>, ToolOrigin)>,
+    groups: Vec<ToolGroup>,
+    inject_search: bool,
+    lazy_loader: Option<Arc<dyn LazyGroupLoader>>,
+    search_index: Option<Arc<dyn ToolSearchIndex>>,
+) -> Toolkit {
     let toolkit = Toolkit::new_with_origins(tools, groups);
     if !inject_search {
         return toolkit;
@@ -194,8 +237,11 @@ pub fn toolkit_with_tool_search_and_loader(
     {
         return toolkit;
     }
-    let search = Arc::new(ToolSearchTool::new(toolkit.clone()).with_lazy_loader(lazy_loader));
-    toolkit.with_tool_origin(search, ToolOrigin::Builtin)
+    let mut search = ToolSearchTool::new(toolkit.clone()).with_lazy_loader(lazy_loader);
+    if let Some(index) = search_index {
+        search = search.with_search_index(index);
+    }
+    toolkit.with_tool_origin(Arc::new(search), ToolOrigin::Builtin)
 }
 
 #[derive(Debug, Deserialize)]
@@ -329,8 +375,8 @@ impl Tool for ToolSearchTool {
         }
 
         let mut outcome = self
-            .toolkit
-            .search_and_activate_with_limit(&args.query, limit);
+            .search_index
+            .search_and_activate(&self.toolkit, &args.query, limit);
 
         // Tier 2: if no inactive/deferred tool was newly activated (either 0
         // matches or only already-active built-ins matched a common verb like
@@ -355,8 +401,8 @@ impl Tool for ToolSearchTool {
                     return ToolResult::error_kind(ErrorKind::Cancelled, "tool search cancelled");
                 }
                 outcome = self
-                    .toolkit
-                    .search_and_activate_with_limit(&args.query, limit);
+                    .search_index
+                    .search_and_activate(&self.toolkit, &args.query, limit);
             }
         }
 

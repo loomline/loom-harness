@@ -4,13 +4,15 @@
 //! selection, structured output, stop sequences, and provider extras from the
 //! main agent request are cleared so they cannot break or truncate it.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::StreamExt;
+use loom_artifacts::extract_context_handle_refs;
 use loom_core::{
-    CancellationToken, ContentBlock, LoomError, MediaKind, Message, ModelEvent, ModelParams,
-    ModelProvider, ModelRequest, Role, StopReason,
+    CancellationToken, ContentBlock, LoomError, MediaKind, MediaSource, Message, ModelEvent,
+    ModelParams, ModelProvider, ModelRequest, Role, StopReason,
 };
 use loom_session::Summarizer;
 use loom_subagent::RolloutBudget;
@@ -38,13 +40,19 @@ Use this exact format:
 ## Key Decisions
 - **[Decision]**: [Brief rationale]
 
+## Failed Approaches & Error Evidence
+- [What was tried, how it failed, key error lines, and any recovery handle]
+
 ## Next Steps
 1. [Ordered list of what should happen next]
 
 ## Critical Context
 - [Data, paths, examples, or references needed to continue]
 
-Keep each section concise. Preserve exact file paths, function names, and error messages.";
+## Recovery Handles
+- [Key blob:<sha256> and entry:<id> handles for externalized outputs and omitted media]
+
+Keep each section concise. Preserve exact file paths, function names, error messages, and recovery handles.";
 
 const TURN_PREFIX_SYSTEM_PROMPT: &str = "You summarize the earlier context of an ongoing conversation for context compaction. Later messages are stored separately and do not need to be reconstructed. Do not continue the conversation or answer questions in it; reply with the checkpoint text only.
 
@@ -56,8 +64,14 @@ Use this exact format:
 ## Progress So Far
 - [Key decisions and work completed in these messages]
 
+## Failed Approaches & Error Evidence
+- [Failed attempts, error snippets, and handles from these messages, if any]
+
 ## Context Needed to Continue
 - [Information from these messages needed to understand the later work]
+
+## Recovery Handles
+- [Key blob:<sha256> and entry:<id> handles from these messages, if any]
 
 Only summarize information explicitly present above. Do not infer or recreate later messages.";
 
@@ -270,17 +284,132 @@ fn render_message(message: &Message) -> String {
     lines.join("\n")
 }
 
-fn truncate_summary_text(text: &str, max_chars: usize) -> String {
+fn take_head_chars(text: &str, max_chars: usize) -> &str {
+    if max_chars == 0 {
+        return "";
+    }
+    match text.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => &text[..byte_idx],
+        None => text,
+    }
+}
+
+fn take_tail_chars(text: &str, max_chars: usize) -> &str {
+    if max_chars == 0 {
+        return "";
+    }
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text;
+    }
+    let skip = total - max_chars;
+    match text.char_indices().nth(skip) {
+        Some((byte_idx, _)) => &text[byte_idx..],
+        None => "",
+    }
+}
+
+/// Prefer starting on a clean line boundary when retaining trailing error root
+/// causes, provided snapping forward keeps at least 75% of the tail window.
+fn take_tail_lines(text: &str, max_chars: usize) -> &str {
+    let tail = take_tail_chars(text, max_chars);
+    if tail.len() == text.len() {
+        return tail;
+    }
+    if let Some(newline) = tail.find('\n')
+        && newline < tail.len() / 4
+    {
+        return &tail[newline + 1..];
+    }
+    tail
+}
+
+fn append_missing_handles(original: &str, rendered: &mut String) {
+    let all_handles = extract_context_handle_refs(original);
+    if all_handles.is_empty() {
+        return;
+    }
+    let kept: HashSet<String> = extract_context_handle_refs(rendered)
+        .into_iter()
+        .map(|h| h.canonical())
+        .collect();
+    let missing: Vec<String> = all_handles
+        .into_iter()
+        .map(|h| h.canonical())
+        .filter(|h| !kept.contains(h))
+        .collect();
+    if !missing.is_empty() {
+        if !rendered.is_empty() {
+            rendered.push('\n');
+        }
+        rendered.push_str(&format!("[handles: {}]", missing.join(", ")));
+    }
+}
+
+fn truncate_summary_text(text: &str, max_chars: usize, is_error: bool) -> String {
     let total_chars = text.chars().count();
     if total_chars <= max_chars {
         return text.to_string();
     }
-    let mut truncated: String = text.chars().take(max_chars).collect();
-    truncated.push_str(&format!(
-        "\n\n[... {} more characters truncated]",
-        total_chars - max_chars
-    ));
+    let omitted = total_chars - max_chars;
+    let mut truncated = if is_error {
+        let tail = take_tail_lines(text, max_chars);
+        format!("[... {omitted} earlier characters truncated]\n\n{tail}")
+    } else {
+        let head_chars = ((max_chars * 3) / 5).max(1);
+        let tail_chars = max_chars.saturating_sub(head_chars);
+        let head = take_head_chars(text, head_chars);
+        let tail = take_tail_chars(text, tail_chars);
+        format!("{head}\n\n[... {omitted} more characters truncated]\n\n{tail}")
+    };
+    append_missing_handles(text, &mut truncated);
     truncated
+}
+
+fn render_media_block(kind: &MediaKind, source: &MediaSource) -> String {
+    let label = match kind {
+        MediaKind::Image => "image",
+        MediaKind::Audio => "audio",
+        MediaKind::Video => "video",
+        MediaKind::File => "file",
+    };
+    match source {
+        MediaSource::Artifact(reference) => {
+            format!("[{label} blob:{}]", reference.id.to_ascii_lowercase())
+        }
+        MediaSource::Base64 { .. } | MediaSource::Url { .. } => format!("[{label}]"),
+    }
+}
+
+fn collect_tool_result_parts(
+    blocks: &[ContentBlock],
+    text_parts: &mut Vec<String>,
+    media_parts: &mut Vec<String>,
+) {
+    for inner in blocks {
+        match inner {
+            ContentBlock::Text { text } => {
+                if !text.is_empty() {
+                    text_parts.push(text.clone());
+                }
+            }
+            ContentBlock::Hint { hint } => {
+                if !hint.is_empty() {
+                    text_parts.push(format!("[hint] {hint}"));
+                }
+            }
+            ContentBlock::Media { kind, source, .. } => {
+                media_parts.push(render_media_block(kind, source));
+            }
+            ContentBlock::ToolResult { content, .. } => {
+                collect_tool_result_parts(content, text_parts, media_parts);
+            }
+            ContentBlock::Custom { kind, .. } => {
+                text_parts.push(format!("[custom {kind}]"));
+            }
+            ContentBlock::Thinking { .. } | ContentBlock::ToolCall { .. } => {}
+        }
+    }
 }
 
 fn render_block(block: &ContentBlock) -> String {
@@ -302,24 +431,22 @@ fn render_block(block: &ContentBlock) -> String {
             is_error,
             ..
         } => {
-            let text = content
-                .iter()
-                .filter_map(|inner| match inner {
-                    ContentBlock::Text { text } => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            let text = truncate_summary_text(&text, SUMMARY_TOOL_RESULT_CHARS);
+            let mut text_parts = Vec::new();
+            let mut media_parts = Vec::new();
+            collect_tool_result_parts(content, &mut text_parts, &mut media_parts);
+            let combined_text = text_parts.join("\n");
+            let mut body =
+                truncate_summary_text(&combined_text, SUMMARY_TOOL_RESULT_CHARS, *is_error);
+            if !media_parts.is_empty() {
+                if !body.is_empty() {
+                    body.push('\n');
+                }
+                body.push_str(&media_parts.join("\n"));
+            }
             let marker = if *is_error { " [error]" } else { "" };
-            format!("tool_result {tool_call_id}{marker}: {text}")
+            format!("tool_result {tool_call_id}{marker}: {body}")
         }
-        ContentBlock::Media { kind, .. } => match kind {
-            MediaKind::Image => "[image]".to_string(),
-            MediaKind::Audio => "[audio]".to_string(),
-            MediaKind::Video => "[video]".to_string(),
-            MediaKind::File => "[file]".to_string(),
-        },
+        ContentBlock::Media { kind, source, .. } => render_media_block(kind, source),
         ContentBlock::Hint { hint } => format!("[hint] {hint}"),
         ContentBlock::Custom { kind, .. } => format!("[custom {kind}]"),
     }

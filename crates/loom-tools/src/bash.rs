@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use loom_core::{
-    ErrorKind, ExecutionMode, Tool, ToolAnnotations, ToolContext, ToolResult, parse_tool_args,
-    schema_for,
+    ErrorKind, ExecutionMode, ResultCompactability, Tool, ToolAnnotations, ToolContext, ToolResult,
+    parse_tool_args, schema_for,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -108,6 +108,10 @@ impl Tool for BashTool {
             .with_workdir_arg("workdir")
     }
 
+    fn result_compactability(&self) -> ResultCompactability {
+        ResultCompactability::Compactable
+    }
+
     fn is_concurrency_safe(&self) -> bool {
         false
     }
@@ -186,5 +190,21 @@ impl Tool for BashTool {
             }
             Err(err) => ToolResult::error(err),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bash_tool_spec_declares_result_compactable() {
+        let tool = BashTool::new(PathBuf::from("."));
+        let spec = tool.spec();
+        assert_eq!(
+            spec.result_compactability,
+            ResultCompactability::Compactable
+        );
+        assert!(spec.is_result_compactable());
     }
 }

@@ -315,6 +315,7 @@ pub(crate) fn build_runtime_hooks(
         )
     }));
     hooks.tool_groups = groups;
+    hooks = hooks.with_context_tools(loom_runtime::ContextToolsConfig::enabled());
     hooks.tool_policy = Arc::new(CodingHostToolPolicy {
         disabled: disabled.clone(),
     });

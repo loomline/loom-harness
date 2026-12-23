@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::future::BoxFuture;
@@ -17,11 +18,12 @@ use loom_core::{
     ToolGroup,
 };
 use loom_resources::{ResourceFilterSet, ResourceSet};
+use loom_session::MicroCompactionConfig;
 use loom_subagent::RolloutBudget;
 
 use crate::catalog::{EnvKeys, ResolvedModel};
 use crate::config::RuntimeConfig;
-use crate::context::{ContextReportObserver, S3BudgetConfig};
+use crate::context::{ClockFn, ContextReportObserver, S3BudgetConfig};
 use crate::context_files::ContextFilePolicy;
 use crate::extensions::ResourcePolicyFn;
 #[cfg(feature = "extensions")]
@@ -29,7 +31,7 @@ use crate::extensions::RuntimeExtensionController;
 use crate::middleware::MiddlewareLayer;
 use crate::permission::PermissionOverlay;
 use crate::prompt::PromptParts;
-use crate::tools::ToolOverlayPolicy;
+use crate::tools::{ContextToolsConfig, HandleAccessPolicy, ToolOverlayPolicy, ToolSearchIndex};
 
 use super::seams::{
     BackgroundInputHook, ExtensionLoadPolicy, ModelConfigValidator, RebuildHook, SessionSwitchHook,
@@ -262,6 +264,21 @@ pub struct RuntimeHooks {
     /// Defaults to [`S3BudgetConfig::default`] (2,000 total tokens, 600
     /// retrieval tokens, enabled).
     pub s3_budget: S3BudgetConfig,
+    /// Opt-in configuration for built-in context recovery tools (`context_read`
+    /// and deferred `context_search`). Disabled by default in `loom-runtime`.
+    pub context_tools: ContextToolsConfig,
+    /// Optional custom [`ToolSearchIndex`] injected into runtime `tool_search`.
+    pub tool_search_index: Option<Arc<dyn ToolSearchIndex>>,
+    /// Optional batch microcompaction configuration for the default
+    /// [`crate::RuntimeRequestProjector`].
+    pub microcompact_config: Option<MicroCompactionConfig>,
+    /// Optional override for the default projector's idle cache TTL trigger.
+    /// `None` keeps [`crate::DEFAULT_IDLE_CACHE_TTL`]; `Some(None)` disables it;
+    /// `Some(Some(d))` sets a custom TTL.
+    pub idle_cache_ttl: Option<Option<Duration>>,
+    /// Optional deterministic monotonic clock injected into the default
+    /// [`crate::RuntimeRequestProjector`].
+    pub projector_clock: Option<ClockFn>,
 }
 
 impl Default for RuntimeHooks {
@@ -305,6 +322,11 @@ impl Default for RuntimeHooks {
             request_projector: None,
             context_report_observer: None,
             s3_budget: S3BudgetConfig::default(),
+            context_tools: ContextToolsConfig::disabled(),
+            tool_search_index: None,
+            microcompact_config: None,
+            idle_cache_ttl: None,
+            projector_clock: None,
         }
     }
 }
@@ -594,6 +616,57 @@ impl RuntimeHooks {
     /// Disable runtime S3 budget enforcement on `ModelRequest.ephemeral_tail`.
     pub fn without_s3_budget(mut self) -> Self {
         self.s3_budget = S3BudgetConfig::disabled();
+        self
+    }
+
+    /// Configure opt-in built-in context recovery tools (`context_read` and
+    /// deferred `context_search`).
+    pub fn with_context_tools(mut self, config: ContextToolsConfig) -> Self {
+        self.context_tools = config;
+        self
+    }
+
+    /// Enable or disable the built-in `context_read` tool.
+    pub fn with_context_read(mut self, enabled: bool) -> Self {
+        self.context_tools.enable_context_read = enabled;
+        self
+    }
+
+    /// Enable or disable the built-in deferred `context_search` tool.
+    pub fn with_context_search(mut self, enabled: bool) -> Self {
+        self.context_tools.enable_context_search = enabled;
+        self
+    }
+
+    /// Attach a [`HandleAccessPolicy`] allowlist to the built-in `context_read`
+    /// tool.
+    pub fn with_handle_access_policy(mut self, policy: HandleAccessPolicy) -> Self {
+        self.context_tools.handle_access_policy = Some(policy);
+        self
+    }
+
+    /// Swap the [`ToolSearchIndex`] used by runtime-injected `tool_search`.
+    pub fn with_tool_search_index(mut self, index: Arc<dyn ToolSearchIndex>) -> Self {
+        self.tool_search_index = Some(index);
+        self
+    }
+
+    /// Override batch microcompaction settings on the default runtime projector.
+    pub fn with_microcompact_config(mut self, config: MicroCompactionConfig) -> Self {
+        self.microcompact_config = Some(config);
+        self
+    }
+
+    /// Override the idle cache TTL trigger on the default runtime projector
+    /// (`None` disables the idle-TTL trigger).
+    pub fn with_idle_cache_ttl(mut self, ttl: Option<Duration>) -> Self {
+        self.idle_cache_ttl = Some(ttl);
+        self
+    }
+
+    /// Inject a deterministic monotonic clock into the default runtime projector.
+    pub fn with_projector_clock(mut self, clock: ClockFn) -> Self {
+        self.projector_clock = Some(clock);
         self
     }
 }

@@ -225,6 +225,20 @@ pub const BUILTIN_POLICY: &[BuiltinPolicyEntry] = &[
     ),
     entry(
         BuiltinKind::Tool,
+        "context_read",
+        true,
+        true,
+        "runtime context handle reader tool",
+    ),
+    entry(
+        BuiltinKind::Tool,
+        "context_search",
+        true,
+        true,
+        "runtime deferred session history search tool",
+    ),
+    entry(
+        BuiltinKind::Tool,
         "respond_to_coordinator",
         false,
         false,

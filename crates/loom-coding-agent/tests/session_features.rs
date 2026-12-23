@@ -96,6 +96,7 @@ fn expected_initial_tools() -> Vec<String> {
         "delegate",
         "send_message",
         "stop_subagent",
+        "context_read",
     ]
     .into_iter()
     .map(String::from)
@@ -200,29 +201,35 @@ async fn unknown_tool_group_is_rejected_at_session_construction() {
 #[tokio::test]
 async fn microcompaction_truncates_old_tool_results_in_request_only() {
     let (_dir, workspace) = make_workspace();
+    // 6 bash tool batches (1 big + 5 small) so batch 1 exceeds keep_batches=5
+    // and BashTool's ResultCompactability::Compactable allows batch compaction
+    // on epoch switch while keeping intra-epoch requests verbatim.
     let provider = Arc::new(ScriptedProvider::new(vec![
         assistant_call("call_big", "bash", json!({"command": "printf '%05000d' 0"})),
+        assistant_call("call_2", "bash", json!({"command": "echo b2"})),
+        assistant_call("call_3", "bash", json!({"command": "echo b3"})),
+        assistant_call("call_4", "bash", json!({"command": "echo b4"})),
+        assistant_call("call_5", "bash", json!({"command": "echo b5"})),
+        assistant_call("call_6", "bash", json!({"command": "echo b6"})),
         assistant_text("first done"),
         assistant_text("second done"),
         assistant_text("third done"),
-        assistant_text("fourth done"),
     ]));
     let mut session =
         CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
 
     assert_eq!(run(&mut session, "first").await, AgentEndReason::Completed);
     assert_eq!(run(&mut session, "second").await, AgentEndReason::Completed);
-    assert_eq!(run(&mut session, "third").await, AgentEndReason::Completed);
 
     // Within a single epoch, previously sent tool results stay verbatim so the
     // request prefix never mutates mid-epoch.
-    let intra_epoch_results = tool_result_texts(&provider.requests()[3].messages);
-    assert_eq!(intra_epoch_results.len(), 1);
-    assert!(!intra_epoch_results[0].1.contains("[truncated]"));
+    let intra_epoch_results = tool_result_texts(&provider.requests()[7].messages);
+    assert_eq!(intra_epoch_results.len(), 6);
+    assert!(!intra_epoch_results[0].1.contains("[microcompacted:"));
 
-    // Starting a new epoch (for example resuming the session) computes and
-    // freezes request-only microcompaction for older tool results while keeping
-    // the canonical session store intact.
+    // Starting a new epoch (resuming the session) computes and freezes
+    // request-only batch microcompaction for older compactable tool results
+    // while keeping the canonical session store intact.
     let session_id = session.session_id().to_string();
     drop(session);
     let mut resumed = CodingSession::resume_with_provider(
@@ -232,22 +239,70 @@ async fn microcompaction_truncates_old_tool_results_in_request_only() {
         provider.clone(),
     )
     .unwrap();
-    assert_eq!(run(&mut resumed, "fourth").await, AgentEndReason::Completed);
+    assert_eq!(run(&mut resumed, "third").await, AgentEndReason::Completed);
 
     let requests = provider.requests();
-    assert_eq!(requests.len(), 5);
-    let request_results = tool_result_texts(&requests[4].messages);
-    assert_eq!(request_results.len(), 1);
+    assert_eq!(requests.len(), 9);
+    let request_results = tool_result_texts(&requests[8].messages);
+    assert_eq!(request_results.len(), 6);
     assert!(
-        request_results[0].1.contains("[truncated]"),
-        "older tool result must be microcompacted in the request on a new epoch"
+        request_results[0].1.contains("[microcompacted:")
+            && request_results[0].1.contains("entry:"),
+        "older bash tool result must be microcompacted with entry handle on new epoch, got: {}",
+        request_results[0].1
     );
 
     let stored_results = tool_result_texts(&resumed.project().unwrap());
-    assert_eq!(stored_results.len(), 1);
+    assert_eq!(stored_results.len(), 6);
     assert!(
-        !stored_results[0].1.contains("[truncated]"),
+        !stored_results[0].1.contains("[microcompacted:"),
         "session projection keeps full tool result"
     );
     assert!(stored_results[0].1.len() >= 5000);
+}
+
+#[tokio::test]
+async fn coding_agent_defaults_output_budget_to_32k_and_zero_disables_it() {
+    let (_dir, workspace) = make_workspace();
+    // Write a 40 KiB file (below ReadTool's 50 KiB cap, above coding-agent's
+    // default 32 KiB OutputBudgetMiddleware cap).
+    let line = format!("{}\n", "x".repeat(79));
+    std::fs::write(workspace.join("big.txt"), line.repeat(500)).unwrap();
+
+    // Default config omits output_budget_chars -> 32 KiB output budget is active.
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_call("call_40k", "read", json!({"path": "big.txt"})),
+        assistant_text("done"),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    assert_eq!(
+        run(&mut session, "big output").await,
+        AgentEndReason::Completed
+    );
+    let results = tool_result_texts(&provider.requests()[1].messages);
+    assert_eq!(results.len(), 1);
+    assert!(
+        results[0].1.contains("[output truncated:") && results[0].1.contains("handle blob:"),
+        "expected default 32 KiB output budget truncation with blob handle, got len={}",
+        results[0].1.len()
+    );
+
+    // Explicit output_budget_chars = Some(0) disables output budgeting.
+    let mut disabled_cfg = test_config();
+    disabled_cfg.output_budget_chars = Some(0);
+    let provider2 = Arc::new(ScriptedProvider::new(vec![
+        assistant_call("call_40k", "read", json!({"path": "big.txt"})),
+        assistant_text("done"),
+    ]));
+    let mut session2 =
+        CodingSession::new_with_provider(&workspace, disabled_cfg, provider2.clone()).unwrap();
+    assert_eq!(
+        run(&mut session2, "big output").await,
+        AgentEndReason::Completed
+    );
+    let results2 = tool_result_texts(&provider2.requests()[1].messages);
+    assert_eq!(results2.len(), 1);
+    assert!(!results2[0].1.contains("[output truncated:"));
+    assert!(results2[0].1.len() >= 40_000);
 }

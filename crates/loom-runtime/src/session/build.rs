@@ -26,7 +26,7 @@ use crate::permission::PermissionOverlay;
 use crate::prompt::{PromptParts, build_prompt};
 use crate::provider::ProviderBuildOptions;
 use crate::services::SessionServices;
-use crate::tools::{ToolOverlayPolicy, overlay_tools};
+use crate::tools::{ContextReadTool, ContextSearchTool, ToolOverlayPolicy, overlay_tools};
 
 use super::RuntimeSession;
 use super::compaction::RuntimeCompactionHandler;
@@ -415,7 +415,7 @@ impl RuntimeSession {
                 ));
             }
         }
-        let base_tools = match &self.hook_config.base_tools_provider {
+        let mut base_tools = match &self.hook_config.base_tools_provider {
             Some(provider) => provider(&super::ToolBuildContext {
                 resources: &self.resources,
                 config: &self.config,
@@ -427,6 +427,32 @@ impl RuntimeSession {
             }),
             None => self.hook_config.base_tools.clone(),
         };
+        if self.hook_config.context_tools.enable_context_read
+            && !base_tools.iter().any(|tool| tool.name() == "context_read")
+        {
+            let mut reader = ContextReadTool::new(
+                Arc::clone(&self.store),
+                Arc::clone(&self.session_id_shared),
+                Some(self.services.blob_store()),
+            )
+            .with_default_limit(self.hook_config.context_tools.default_read_limit);
+            if let Some(policy) = &self.hook_config.context_tools.handle_access_policy {
+                reader = reader.with_access_policy(Arc::clone(policy));
+            }
+            base_tools.push(Arc::new(reader));
+        }
+        if self.hook_config.context_tools.enable_context_search
+            && !base_tools
+                .iter()
+                .any(|tool| tool.name() == "context_search")
+        {
+            let searcher = ContextSearchTool::new(
+                Arc::clone(&self.store),
+                Arc::clone(&self.session_id_shared),
+            )
+            .with_max_tokens(self.hook_config.context_tools.max_search_tokens);
+            base_tools.push(Arc::new(searcher));
+        }
         let overlay = overlay_tools(base_tools, external_tools, &tool_policy);
         let tool_origins: HashMap<String, ToolOrigin> = overlay.origins.clone();
         let tools = overlay.tools;
@@ -475,11 +501,12 @@ impl RuntimeSession {
             });
         #[cfg(not(feature = "mcp"))]
         let lazy_loader: Option<Arc<dyn crate::tools::LazyGroupLoader>> = None;
-        let toolkit = crate::tools::toolkit_with_tool_search_and_loader(
+        let toolkit = crate::tools::toolkit_with_tool_search_and_loader_and_index(
             tools_with_origins.clone(),
             groups,
             !self.config.is_tool_disabled("tool_search"),
             lazy_loader,
+            self.hook_config.tool_search_index.clone(),
         );
         toolkit.restore_activation(&active_groups, &active_tools);
         let definitions = toolkit.active_definitions();
@@ -600,6 +627,13 @@ impl RuntimeSession {
         self.services.set_header_hooks(&merged_hooks);
         self.request_projector
             .set_max_context_images(self.config.media.resolved_max_context_images());
+        self.request_projector.sync_toolkit_compactability(&toolkit);
+        let compaction_cfg = self.config.compaction_config(&self.resolved.info);
+        let soft_limit = loom_compaction::ContextBudget::new(compaction_cfg.context_window)
+            .with_reserve_ratio(compaction_cfg.reserve_ratio)
+            .soft_limit();
+        self.request_projector
+            .set_soft_limit_tokens((soft_limit > 0).then_some(soft_limit));
         let mut next_activated_groups = super::activation::normalize_names(toolkit.active_groups());
         let mut next_activated_tools =
             super::activation::normalize_names(toolkit.extra_active_tools());

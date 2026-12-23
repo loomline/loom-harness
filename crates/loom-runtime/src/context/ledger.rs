@@ -2,6 +2,7 @@
 //! stability, frozen intra-epoch microcompact overrides, and prefix continuity.
 
 use std::collections::HashMap;
+use std::time::Instant;
 
 use loom_core::ContentBlock;
 use loom_session::EntryId;
@@ -36,6 +37,7 @@ pub struct ProjectionLedger {
     pub last_leaf_id: Option<EntryId>,
     pub frozen_overrides: HashMap<String, CompactedView>,
     pub last_stable_prefix_bytes: Vec<u8>,
+    pub last_request_at: Option<Instant>,
     pub(crate) initialized: bool,
     pub(crate) pending_switch_reason: Option<EpochSwitchReason>,
     pub(crate) last_omitted_media_count: usize,
@@ -59,6 +61,7 @@ impl ProjectionLedger {
             last_leaf_id: None,
             frozen_overrides: HashMap::new(),
             last_stable_prefix_bytes: Vec::new(),
+            last_request_at: None,
             initialized: false,
             pending_switch_reason: None,
             last_omitted_media_count: 0,
@@ -75,6 +78,7 @@ impl ProjectionLedger {
         self.last_leaf_id = None;
         self.s1_compaction_entry_id = None;
         self.last_omitted_media_count = 0;
+        self.last_request_at = None;
         self.initialized = false;
     }
 

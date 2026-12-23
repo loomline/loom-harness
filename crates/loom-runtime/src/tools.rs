@@ -10,10 +10,15 @@ use std::sync::Arc;
 
 use loom_core::{Tool, ToolOrigin};
 
+pub mod context_tools;
 pub mod tool_search;
+pub use context_tools::{
+    ContextHandleRef, ContextReadTool, ContextSearchTool, ContextToolsConfig, HandleAccessPolicy,
+};
 pub use tool_search::{
-    LazyGroupLoadOutcome, LazyGroupLoader, ToolSearchTool, toolkit_with_tool_search,
-    toolkit_with_tool_search_and_loader, toolkit_with_tool_search_with_origins,
+    DefaultBm25ToolSearchIndex, LazyGroupLoadOutcome, LazyGroupLoader, ToolSearchIndex,
+    ToolSearchTool, toolkit_with_tool_search, toolkit_with_tool_search_and_loader,
+    toolkit_with_tool_search_and_loader_and_index, toolkit_with_tool_search_with_origins,
     toolkit_with_tool_search_with_origins_policy,
 };
 

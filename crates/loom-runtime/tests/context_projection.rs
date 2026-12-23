@@ -287,19 +287,30 @@ async fn multi_turn_session_preserves_intra_epoch_prefix_without_sliding_microco
     let env = TestEnv::new();
     let observer = Arc::new(RecordingObserver::new());
     let big_output = "X".repeat(4_500);
+    // 6 tool batches in epoch 1 (batch 1 is 4,500 chars, batches 2..=6 are small)
+    // so batch 1 is eligible for batch microcompaction (keep_batches = 5) once a
+    // new Microcompact epoch starts, while staying verbatim within epoch 1.
     let provider = Arc::new(ScriptedProvider::new(vec![
         assistant_call("call-big", "big_tool", json!({})),
+        assistant_call("call-2", "small_tool", json!({})),
+        assistant_call("call-3", "small_tool", json!({})),
+        assistant_call("call-4", "small_tool", json!({})),
+        assistant_call("call-5", "small_tool", json!({})),
+        assistant_call("call-6", "small_tool", json!({})),
         assistant_text("turn 1 done"),
         assistant_text("turn 2 done"),
-        assistant_text("turn 3 done"),
-        assistant_text("turn 4 done"),
-        assistant_text("turn 5 after epoch reset"),
+        assistant_text("turn 3 after epoch reset"),
     ]));
     let hooks = RuntimeHooks::new()
         .with_tool(Arc::new(
             TestTool::new("big_tool")
                 .read_only()
                 .result(big_output.clone()),
+        ))
+        .with_tool(Arc::new(
+            TestTool::new("small_tool")
+                .read_only()
+                .result("ok".to_string()),
         ))
         .with_context_report_observer(observer.clone());
     let mut session = env.start(
@@ -309,7 +320,7 @@ async fn multi_turn_session_preserves_intra_epoch_prefix_without_sliding_microco
         hooks,
     );
 
-    for prompt in ["turn 1", "turn 2", "turn 3", "turn 4"] {
+    for prompt in ["turn 1", "turn 2"] {
         let reason = session
             .run_turn(prompt, CancellationToken::new(), &mut |_| {})
             .await
@@ -318,8 +329,8 @@ async fn multi_turn_session_preserves_intra_epoch_prefix_without_sliding_microco
     }
 
     let reports = observer.reports();
-    // 5 requests: turn 1 (call + final), turn 2, turn 3, turn 4.
-    assert_eq!(reports.len(), 5);
+    // 8 requests: turn 1 (6 calls + final) + turn 2.
+    assert_eq!(reports.len(), 8);
     assert_eq!(reports[0].context_epoch, 1);
     assert_eq!(
         reports[0].epoch_switch_reason,
@@ -335,35 +346,40 @@ async fn multi_turn_session_preserves_intra_epoch_prefix_without_sliding_microco
         assert!(report.lcp_bytes > 0);
     }
     assert_eq!(session.context_epoch(), 1);
-    assert_eq!(session.last_context_report(), Some(reports[4].clone()));
+    assert_eq!(session.last_context_report(), Some(reports[7].clone()));
 
-    // Verify turn 4 request still carries the verbatim 4500-char tool result
-    // (no mid-epoch sliding microcompaction).
-    let turn4_results = tool_result_texts(&provider.requests()[4].messages);
-    assert_eq!(turn4_results, vec![big_output]);
+    // Verify turn 2 request still carries the verbatim 4500-char tool result
+    // (no mid-epoch sliding microcompaction before soft_limit or idle TTL).
+    let turn2_results = tool_result_texts(&provider.requests()[7].messages);
+    assert_eq!(turn2_results[0], big_output);
 
-    // Explicitly starting a Microcompact epoch freezes the compacted override
-    // for the new epoch while leaving canonical session storage intact.
+    // Explicitly starting a Microcompact epoch freezes the batch-compacted
+    // override for the new epoch while leaving canonical session storage intact.
     session.reset_context_epoch(EpochSwitchReason::Microcompact);
     assert_eq!(session.context_epoch(), 2);
     let reason = session
-        .run_turn("turn 5", CancellationToken::new(), &mut |_| {})
+        .run_turn("turn 3", CancellationToken::new(), &mut |_| {})
         .await
         .unwrap();
     assert_eq!(reason, AgentEndReason::Completed);
 
-    let report5 = session.last_context_report().unwrap();
-    assert_eq!(report5.context_epoch, 2);
+    let report3 = session.last_context_report().unwrap();
+    assert_eq!(report3.context_epoch, 2);
     assert_eq!(
-        report5.epoch_switch_reason,
+        report3.epoch_switch_reason,
         Some(EpochSwitchReason::Microcompact)
     );
-    assert_eq!(report5.first_unexpected_divergence, None);
-    assert_eq!(report5.microcompacted_count, 1);
-    let turn5_results = tool_result_texts(&provider.requests()[5].messages);
-    assert!(turn5_results[0].contains("[truncated]"));
+    assert_eq!(report3.first_unexpected_divergence, None);
+    assert_eq!(report3.microcompacted_count, 1);
+    let turn3_results = tool_result_texts(&provider.requests()[8].messages);
+    assert!(
+        turn3_results[0].contains("[microcompacted:"),
+        "{}",
+        turn3_results[0]
+    );
+    assert!(turn3_results[0].contains("entry:"), "{}", turn3_results[0]);
     let stored_results = tool_result_texts(&session.project().unwrap());
-    assert!(!stored_results[0].contains("[truncated]"));
+    assert!(!stored_results[0].contains("[microcompacted:"));
     assert_eq!(stored_results[0].len(), 4_500);
 }
 

@@ -74,6 +74,8 @@ pub(crate) fn capability_tool_names(resources: &ResourceSet) -> Vec<String> {
         "delegate",
         "send_message",
         "stop_subagent",
+        "context_read",
+        "context_search",
         "tool_search",
     ]
     .into_iter()

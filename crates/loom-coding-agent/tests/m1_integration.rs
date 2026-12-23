@@ -129,6 +129,7 @@ fn expected_tool_names() -> Vec<String> {
         "delegate",
         "send_message",
         "stop_subagent",
+        "context_read",
     ]
     .into_iter()
     .map(String::from)

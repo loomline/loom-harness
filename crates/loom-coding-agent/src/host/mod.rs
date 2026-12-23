@@ -466,6 +466,14 @@ fn prepare_coding_host(
         })?;
         let runtime_config = {
             let mut runtime = config.runtime_config();
+            // Default coding-agent tool output budgeting to 32 KiB when
+            // omitted; explicit `0` preserves `Some(0)` so budgeting stays
+            // disabled across runtime and subagent derivations.
+            runtime.output_budget_chars = Some(
+                config
+                    .output_budget_chars
+                    .unwrap_or(crate::config::DEFAULT_OUTPUT_BUDGET_CHARS),
+            );
             let (tools, middlewares) = disabled_runtime_names(&disabled);
             runtime.disabled_tools = tools;
             runtime.disabled_middlewares = middlewares;

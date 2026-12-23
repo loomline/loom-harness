@@ -48,6 +48,10 @@ pub use vim::resolved_ui_vim;
 
 pub const DEFAULT_MODEL: &str = "claude-sonnet-4-5";
 pub const BUILTIN_TOOL_GROUP_NAMES: [&str; 4] = ["files", "search", "shell", "planning"];
+/// Default character budget for tool outputs in `loom-coding-agent` when
+/// `output_budget_chars` is omitted in config (32 KiB). Setting `0` disables
+/// output budgeting.
+pub const DEFAULT_OUTPUT_BUDGET_CHARS: usize = 32 * 1024;
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct Config {
@@ -356,6 +360,17 @@ impl Config {
 
     pub fn project_config_path(cwd: &Path) -> PathBuf {
         workspace_layout(cwd).state_dir().join("config.toml")
+    }
+
+    /// Effective character budget for tool outputs in `loom-coding-agent`.
+    /// `None` in config defaults to [`DEFAULT_OUTPUT_BUDGET_CHARS`] (32 KiB);
+    /// `Some(0)` disables output budgeting.
+    pub fn resolved_output_budget_chars(&self) -> Option<usize> {
+        match self.output_budget_chars {
+            None => Some(DEFAULT_OUTPUT_BUDGET_CHARS),
+            Some(0) => None,
+            Some(limit) => Some(limit),
+        }
     }
 
     /// Whether `.agents/skills` roots are enabled (default `true` for coding-agent).

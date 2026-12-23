@@ -1,5 +1,6 @@
 //! Default extension host selection for the coding agent.
 
+#[cfg(feature = "scripting")]
 use std::sync::Arc;
 
 #[cfg(feature = "scripting")]

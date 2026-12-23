@@ -170,9 +170,48 @@ fn agents_context_truncates_at_cap_on_char_boundary() {
     let truncated = body
         .strip_suffix(marker)
         .expect("truncated context ends with marker");
-    assert!(truncated.len() <= CONTEXT_MAX_BYTES);
-    assert!(truncated.len() + 4 > CONTEXT_MAX_BYTES, "cut too early");
+    assert!(
+        body.len() <= CONTEXT_MAX_BYTES,
+        "body len {} > {CONTEXT_MAX_BYTES}",
+        body.len()
+    );
+    assert!(body.len() + 4 > CONTEXT_MAX_BYTES, "cut too early");
     assert!(truncated.starts_with("# "));
+}
+
+#[test]
+fn agents_context_over_32k_keeps_user_and_workspace_nearest_and_trims_outermost_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let user_config = dir.path().join("config");
+    let outer = dir.path().join("outer");
+    let workspace = outer.join("ws");
+    std::fs::create_dir_all(&user_config).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    std::fs::write(user_config.join("AGENTS.md"), "USER_RULES_INTACT").unwrap();
+    std::fs::write(
+        outer.join("AGENTS.md"),
+        format!(
+            "OUTER_HEAD_{}_OUTER_TAIL",
+            "x".repeat(CONTEXT_MAX_BYTES + 4096)
+        ),
+    )
+    .unwrap();
+    std::fs::write(workspace.join("AGENTS.md"), "WORKSPACE_RULES_INTACT").unwrap();
+
+    let sections = load_context_sections(&workspace, &user_config);
+    assert_eq!(section_ids(&sections), vec!["context"]);
+    let body = &sections[0].body;
+    assert!(
+        body.len() <= CONTEXT_MAX_BYTES,
+        "len {} > {CONTEXT_MAX_BYTES}",
+        body.len()
+    );
+    assert!(body.ends_with("\n[context truncated]"));
+    assert!(body.contains("USER_RULES_INTACT"));
+    assert!(body.contains("WORKSPACE_RULES_INTACT"));
+    assert!(!body.contains("OUTER_TAIL"));
+    assert!(body.find("USER_RULES_INTACT").unwrap() < body.find("WORKSPACE_RULES_INTACT").unwrap());
 }
 
 #[test]

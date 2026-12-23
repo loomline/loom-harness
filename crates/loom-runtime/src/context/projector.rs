@@ -7,15 +7,16 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use loom_compaction::{CHARS_PER_TOKEN_ESTIMATE, media_token_estimate};
 use loom_core::{
     ContentBlock, LoomError, Message, ProjectionInput, RequestProjector, Role, SystemPrompt,
-    ToolDefinition,
+    ToolDefinition, Toolkit,
 };
 use loom_session::{
     EntryId, EntryKind, MicroCompactionConfig, SessionStore, limit_context_media,
-    microcompact_messages,
+    microcompact_tool_batches,
 };
 
 use super::epoch::{
@@ -26,6 +27,25 @@ use super::ledger::{CompactedView, ProjectionLedger};
 use super::report::{ContextReport, ContextReportObserver};
 use super::s3_budget::S3GateStats;
 
+/// Default idle cache TTL after which intra-epoch microcompaction becomes
+/// eligible to reclaim older tool batches (5 minutes).
+pub const DEFAULT_IDLE_CACHE_TTL: Duration = Duration::from_secs(300);
+
+/// Deterministic monotonic clock callback injected into
+/// [`RuntimeRequestProjector`] for idle cache TTL evaluation.
+pub type ClockFn = Arc<dyn Fn() -> Instant + Send + Sync>;
+
+fn default_clock() -> ClockFn {
+    Arc::new(Instant::now)
+}
+
+struct SessionAnchors {
+    leaf_id: Option<EntryId>,
+    path_ids: Vec<EntryId>,
+    latest_compaction_id: Option<EntryId>,
+    call_entry_ids: HashMap<String, EntryId>,
+}
+
 /// Session-aware [`RequestProjector`] installed on `RuntimeSession`'s `Agent`
 /// unless overridden or disabled by the host.
 pub struct RuntimeRequestProjector {
@@ -34,6 +54,11 @@ pub struct RuntimeRequestProjector {
     session_id: Arc<Mutex<String>>,
     max_context_images: Arc<AtomicUsize>,
     microcompact_config: MicroCompactionConfig,
+    clock: ClockFn,
+    idle_cache_ttl: Arc<Mutex<Option<Duration>>>,
+    soft_limit_tokens: Arc<Mutex<Option<usize>>>,
+    tool_compactability: Arc<Mutex<HashMap<String, bool>>>,
+    tool_compactability_configured: AtomicBool,
     observers: Arc<Mutex<Vec<Arc<dyn ContextReportObserver>>>>,
     last_report: Arc<Mutex<Option<ContextReport>>>,
     defer_observer_notify: AtomicBool,
@@ -53,6 +78,11 @@ impl RuntimeRequestProjector {
             session_id,
             max_context_images: Arc::new(AtomicUsize::new(max_context_images)),
             microcompact_config: MicroCompactionConfig::default(),
+            clock: default_clock(),
+            idle_cache_ttl: Arc::new(Mutex::new(Some(DEFAULT_IDLE_CACHE_TTL))),
+            soft_limit_tokens: Arc::new(Mutex::new(None)),
+            tool_compactability: Arc::new(Mutex::new(HashMap::new())),
+            tool_compactability_configured: AtomicBool::new(false),
             observers: Arc::new(Mutex::new(Vec::new())),
             last_report: Arc::new(Mutex::new(None)),
             defer_observer_notify: AtomicBool::new(false),
@@ -69,6 +99,11 @@ impl RuntimeRequestProjector {
             session_id: Arc::new(Mutex::new(String::new())),
             max_context_images: Arc::new(AtomicUsize::new(max_context_images)),
             microcompact_config: MicroCompactionConfig::default(),
+            clock: default_clock(),
+            idle_cache_ttl: Arc::new(Mutex::new(Some(DEFAULT_IDLE_CACHE_TTL))),
+            soft_limit_tokens: Arc::new(Mutex::new(None)),
+            tool_compactability: Arc::new(Mutex::new(HashMap::new())),
+            tool_compactability_configured: AtomicBool::new(false),
             observers: Arc::new(Mutex::new(Vec::new())),
             last_report: Arc::new(Mutex::new(None)),
             defer_observer_notify: AtomicBool::new(false),
@@ -79,6 +114,60 @@ impl RuntimeRequestProjector {
     pub fn with_microcompact_config(mut self, config: MicroCompactionConfig) -> Self {
         self.microcompact_config = config;
         self
+    }
+
+    /// Inject a deterministic monotonic clock for idle cache TTL evaluation.
+    pub fn with_clock(mut self, clock: ClockFn) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Configure the idle cache TTL trigger (`None` disables the idle-TTL trigger).
+    pub fn with_idle_cache_ttl(self, ttl: Option<Duration>) -> Self {
+        self.set_idle_cache_ttl(ttl);
+        self
+    }
+
+    /// Configure the soft token limit trigger for intra-epoch batch microcompaction.
+    pub fn with_soft_limit_tokens(self, soft_limit_tokens: Option<usize>) -> Self {
+        self.set_soft_limit_tokens(soft_limit_tokens);
+        self
+    }
+
+    pub fn set_idle_cache_ttl(&self, ttl: Option<Duration>) {
+        *self
+            .idle_cache_ttl
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = ttl;
+    }
+
+    pub fn set_soft_limit_tokens(&self, soft_limit_tokens: Option<usize>) {
+        *self
+            .soft_limit_tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = soft_limit_tokens;
+    }
+
+    /// Explicitly set per-tool result compactability flags (`true` = eligible
+    /// for microcompaction, `false` = protected).
+    pub fn set_tool_compactability(&self, map: HashMap<String, bool>) {
+        *self
+            .tool_compactability
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = map;
+        self.tool_compactability_configured
+            .store(true, Ordering::SeqCst);
+    }
+
+    /// Populate per-tool result compactability from every tool's
+    /// [`loom_core::ToolSpec::is_result_compactable`] metadata.
+    pub fn sync_toolkit_compactability(&self, toolkit: &Toolkit) {
+        let mut map = HashMap::new();
+        for tool in toolkit.all_tools() {
+            let spec = tool.spec();
+            map.insert(spec.name.clone(), spec.is_result_compactable());
+        }
+        self.set_tool_compactability(map);
     }
 
     pub fn add_observer(&self, observer: Arc<dyn ContextReportObserver>) {
@@ -178,9 +267,15 @@ impl RuntimeRequestProjector {
         }
     }
 
-    fn inspect_session_anchors(&self) -> (Option<EntryId>, Vec<EntryId>, Option<EntryId>) {
+    fn inspect_session_anchors(&self) -> SessionAnchors {
+        let empty = || SessionAnchors {
+            leaf_id: None,
+            path_ids: Vec::new(),
+            latest_compaction_id: None,
+            call_entry_ids: HashMap::new(),
+        };
         let Some(store) = &self.store else {
-            return (None, Vec::new(), None);
+            return empty();
         };
         let session_id = self
             .session_id
@@ -188,29 +283,61 @@ impl RuntimeRequestProjector {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let Ok(session) = store.load(&session_id) else {
-            return (None, Vec::new(), None);
+            return empty();
         };
         let Ok(path) = session.current_path() else {
-            return (session.leaf, Vec::new(), None);
+            return SessionAnchors {
+                leaf_id: session.leaf,
+                path_ids: Vec::new(),
+                latest_compaction_id: None,
+                call_entry_ids: HashMap::new(),
+            };
         };
         let path_ids: Vec<EntryId> = path.iter().map(|entry| entry.id.clone()).collect();
-        let latest_compaction = path
+        let latest_compaction_id = path
             .iter()
             .rev()
             .find(|entry| matches!(entry.kind, EntryKind::Compaction { .. }))
             .map(|entry| entry.id.clone());
-        (session.leaf, path_ids, latest_compaction)
+        let mut call_entry_ids = HashMap::new();
+        for entry in path {
+            if let EntryKind::Message { message } = &entry.kind {
+                index_tool_result_entry_ids(&message.content, &entry.id, &mut call_entry_ids);
+            }
+        }
+        SessionAnchors {
+            leaf_id: session.leaf,
+            path_ids,
+            latest_compaction_id,
+            call_entry_ids,
+        }
     }
 }
 
 impl RequestProjector for RuntimeRequestProjector {
     fn project(&self, input: &ProjectionInput<'_>) -> Result<Vec<Message>, LoomError> {
-        let (current_leaf_id, current_path_ids, latest_compaction_id) =
-            self.inspect_session_anchors();
+        let now = (self.clock)();
+        let anchors = self.inspect_session_anchors();
         let sys_digest = system_prompt_digest(input.system_prompt);
         let tool_defs = tool_definitions_with_digests(input.tools);
         let tools_digest = tool_schema_digest(input.tools);
         let max_images = self.max_context_images.load(Ordering::SeqCst);
+        let s0_estimated_tokens = estimate_s0_tokens(input.system_prompt, input.tools);
+        let compactability_configured = self.tool_compactability_configured.load(Ordering::SeqCst);
+        let compactability_map = self
+            .tool_compactability
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let is_compactable = |tool_name: &str| -> bool {
+            if !compactability_configured {
+                return true;
+            }
+            compactability_map.get(tool_name).copied().unwrap_or(false)
+        };
+        let entry_id_for_call = |tool_call_id: &str| -> Option<String> {
+            anchors.call_entry_ids.get(tool_call_id).cloned()
+        };
 
         let (projected, report) = {
             let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
@@ -232,8 +359,8 @@ impl RequestProjector for RuntimeRequestProjector {
                 ledger.system_digest = sys_digest.clone();
                 ledger.tool_schema_digest = tools_digest.clone();
                 ledger.exposed_tool_defs = tool_defs;
-                ledger.s1_compaction_entry_id = latest_compaction_id;
-                ledger.last_leaf_id = current_leaf_id;
+                ledger.s1_compaction_entry_id = anchors.latest_compaction_id;
+                ledger.last_leaf_id = anchors.leaf_id;
                 ledger.frozen_overrides.clear();
                 ledger.last_omitted_media_count = 0;
                 ledger.initialized = true;
@@ -242,13 +369,13 @@ impl RequestProjector for RuntimeRequestProjector {
                 // Priority order for epoch transitions:
                 // BranchSwitch > DurableCompaction > SystemPromptChanged > ToolSchemaChanged.
                 let branch_switched =
-                    ledger.invalidate_if_leaf_diverged(current_leaf_id.as_ref(), &current_path_ids);
+                    ledger.invalidate_if_leaf_diverged(anchors.leaf_id.as_ref(), &anchors.path_ids);
                 if branch_switched {
                     epoch_switch_reason = Some(EpochSwitchReason::BranchSwitch);
                 }
 
                 let compacted = input.compaction_attempt > 0
-                    || latest_compaction_id != ledger.s1_compaction_entry_id;
+                    || anchors.latest_compaction_id != ledger.s1_compaction_entry_id;
                 if compacted && epoch_switch_reason.is_none() {
                     ledger.bump_epoch(EpochSwitchReason::DurableCompaction);
                     epoch_switch_reason = Some(EpochSwitchReason::DurableCompaction);
@@ -260,8 +387,8 @@ impl RequestProjector for RuntimeRequestProjector {
                     ledger.system_digest = sys_digest.clone();
                     ledger.tool_schema_digest = tools_digest.clone();
                     ledger.exposed_tool_defs = tool_defs;
-                    ledger.s1_compaction_entry_id = latest_compaction_id;
-                    ledger.last_leaf_id = current_leaf_id;
+                    ledger.s1_compaction_entry_id = anchors.latest_compaction_id;
+                    ledger.last_leaf_id = anchors.leaf_id;
                 } else {
                     let s0 =
                         ledger.evaluate_s0(sys_digest.clone(), tools_digest.clone(), tool_defs);
@@ -269,26 +396,74 @@ impl RequestProjector for RuntimeRequestProjector {
                         epoch_switch_reason = s0.reason;
                     }
                     tool_activation_extended = s0.tool_activation_extended;
-                    ledger.s1_compaction_entry_id = latest_compaction_id;
-                    ledger.last_leaf_id = current_leaf_id;
+                    ledger.s1_compaction_entry_id = anchors.latest_compaction_id;
+                    ledger.last_leaf_id = anchors.leaf_id;
                 }
             }
 
-            // Apply epoch-consistent microcompaction:
-            // - At epoch start, compute microcompact once and freeze any
-            //   modified tool results in `ledger.frozen_overrides`.
-            // - Within an epoch, never mutate previously sent entries: replay
-            //   only the epoch's frozen overrides onto the canonical messages.
+            // Apply epoch-consistent batch microcompaction:
+            // - At epoch start, evaluate `microcompact_tool_batches` once and
+            //   freeze any applied overrides in `ledger.frozen_overrides`.
+            // - Within an active epoch, replay `ledger.frozen_overrides`
+            //   unchanged unless token pressure (`soft_limit_tokens`) or idle
+            //   cache TTL triggers `microcompact_tool_batches` with sufficient
+            //   savings (`applied == true`), in which case bump to a new
+            //   `Microcompact` epoch and freeze the updated overrides.
             let (mut projected, microcompacted_count) = if epoch_switch_reason.is_some() {
-                let compacted = microcompact_messages(input.messages, &self.microcompact_config);
-                let overrides = capture_microcompact_overrides(input.messages, &compacted);
-                let count = overrides.len();
-                ledger.frozen_overrides = overrides;
-                (compacted, count)
+                let outcome = microcompact_tool_batches(
+                    input.messages,
+                    &self.microcompact_config,
+                    is_compactable,
+                    entry_id_for_call,
+                );
+                if outcome.applied {
+                    let overrides =
+                        capture_microcompact_overrides(input.messages, &outcome.messages);
+                    let count = overrides.len();
+                    ledger.frozen_overrides = overrides;
+                    (outcome.messages, count)
+                } else {
+                    ledger.frozen_overrides.clear();
+                    (input.messages.to_vec(), 0)
+                }
             } else {
-                let mut cloned = input.messages.to_vec();
-                let count = apply_frozen_overrides(&mut cloned, &ledger.frozen_overrides);
-                (cloned, count)
+                let mut current = input.messages.to_vec();
+                let mut count = apply_frozen_overrides(&mut current, &ledger.frozen_overrides);
+                let current_request_tokens =
+                    s0_estimated_tokens.saturating_add(estimate_messages_tokens(&current));
+                let soft_limit = *self
+                    .soft_limit_tokens
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let pressure_triggered =
+                    soft_limit.is_some_and(|limit| limit > 0 && current_request_tokens >= limit);
+                let idle_ttl = *self
+                    .idle_cache_ttl
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let ttl_triggered = match (idle_ttl, ledger.last_request_at) {
+                    (Some(ttl), Some(last)) => now.saturating_duration_since(last) >= ttl,
+                    _ => false,
+                };
+                if pressure_triggered || ttl_triggered {
+                    let outcome = microcompact_tool_batches(
+                        &current,
+                        &self.microcompact_config,
+                        is_compactable,
+                        entry_id_for_call,
+                    );
+                    if outcome.applied {
+                        let overrides =
+                            capture_microcompact_overrides(input.messages, &outcome.messages);
+                        count = overrides.len();
+                        ledger.epoch_id = ledger.epoch_id.saturating_add(1);
+                        ledger.epoch_reason = EpochSwitchReason::Microcompact;
+                        ledger.frozen_overrides = overrides;
+                        epoch_switch_reason = Some(EpochSwitchReason::Microcompact);
+                        current = outcome.messages;
+                    }
+                }
+                (current, count)
             };
 
             // Media capping always runs on every attempt, including
@@ -322,8 +497,8 @@ impl RequestProjector for RuntimeRequestProjector {
 
             ledger.last_stable_prefix_bytes = current_prefix_bytes;
             ledger.last_omitted_media_count = omitted_media_count;
+            ledger.last_request_at = Some(now);
 
-            let s0_estimated_tokens = estimate_s0_tokens(input.system_prompt, input.tools);
             let (s1_estimated_tokens, s2_estimated_tokens) = estimate_s1_s2_tokens(&projected);
 
             let report = ContextReport {
@@ -365,6 +540,26 @@ impl RequestProjector for RuntimeRequestProjector {
         }
 
         Ok(projected)
+    }
+}
+
+fn index_tool_result_entry_ids(
+    blocks: &[ContentBlock],
+    entry_id: &EntryId,
+    out: &mut HashMap<String, EntryId>,
+) {
+    for block in blocks {
+        if let ContentBlock::ToolResult {
+            tool_call_id,
+            content,
+            ..
+        } = block
+        {
+            if !tool_call_id.is_empty() {
+                out.insert(tool_call_id.clone(), entry_id.clone());
+            }
+            index_tool_result_entry_ids(content, entry_id, out);
+        }
     }
 }
 
@@ -600,8 +795,9 @@ mod tests {
     fn media_cap_epoch_promotion_preserves_frozen_microcompact_overrides() {
         let projector = RuntimeRequestProjector::standalone(1).with_microcompact_config(
             MicroCompactionConfig {
-                keep_turns: 1,
+                keep_batches: 0,
                 max_tool_result_chars: 32,
+                min_savings_tokens: 1,
                 ..MicroCompactionConfig::default()
             },
         );

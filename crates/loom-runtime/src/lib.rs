@@ -50,10 +50,10 @@ pub use config::{
     ToolsSettings, load_config_file, load_config_layers, load_layered_toml, merge_params,
 };
 pub use context::{
-    CompactedView, ContextReport, ContextReportObserver, EpochSwitchReason, ProjectionLedger,
-    RuntimeRequestProjector, S0Evaluation, S3BudgetConfig, S3BudgetGate, S3GateStats,
-    deterministic_session_cache_key, priority_for_provenance, sha256_hex, system_prompt_digest,
-    tool_definition_digest, tool_schema_digest,
+    ClockFn, CompactedView, ContextReport, ContextReportObserver, DEFAULT_IDLE_CACHE_TTL,
+    EpochSwitchReason, ProjectionLedger, RuntimeRequestProjector, S0Evaluation, S3BudgetConfig,
+    S3BudgetGate, S3GateStats, deterministic_session_cache_key, priority_for_provenance,
+    sha256_hex, system_prompt_digest, tool_definition_digest, tool_schema_digest,
 };
 pub use context_files::{
     ContextFileEntry, ContextFilePolicy, ContextFileStrategy, DEFAULT_CONTEXT_MAX_BYTES,
@@ -117,6 +117,7 @@ pub use session::{
 };
 pub use summarizer::{ProviderSummarizer, render_transcript};
 pub use tools::{
-    AllowAllToolPolicy, LazyGroupLoadOutcome, LazyGroupLoader, ToolOverlay, ToolOverlayPolicy,
-    overlay_tools,
+    AllowAllToolPolicy, ContextHandleRef, ContextReadTool, ContextSearchTool, ContextToolsConfig,
+    DefaultBm25ToolSearchIndex, HandleAccessPolicy, LazyGroupLoadOutcome, LazyGroupLoader,
+    ToolOverlay, ToolOverlayPolicy, ToolSearchIndex, overlay_tools,
 };

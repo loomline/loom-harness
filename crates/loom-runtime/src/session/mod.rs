@@ -377,11 +377,21 @@ impl RuntimeSession {
             None => None,
         };
         let agent = Agent::builder(Arc::clone(&provider), resolved.model.clone()).build();
-        let request_projector = Arc::new(RuntimeRequestProjector::new(
+        let mut projector = RuntimeRequestProjector::new(
             Arc::clone(&store),
             Arc::clone(&session_id_shared),
             config.media.resolved_max_context_images(),
-        ));
+        );
+        if let Some(microcompact) = hooks.microcompact_config.clone() {
+            projector = projector.with_microcompact_config(microcompact);
+        }
+        if let Some(ttl) = hooks.idle_cache_ttl {
+            projector = projector.with_idle_cache_ttl(ttl);
+        }
+        if let Some(clock) = hooks.projector_clock.clone() {
+            projector = projector.with_clock(clock);
+        }
+        let request_projector = Arc::new(projector);
         request_projector.set_defer_observer_notify(true);
         if let Some(observer) = services.context_report_observer() {
             request_projector.add_observer(observer);

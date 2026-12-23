@@ -335,3 +335,123 @@ fn render_transcript_formats_blocks_and_truncates_tool_results() {
     let rendered = render_transcript(&[Message::tool_results(vec![error_result])]);
     assert!(rendered.contains("tool_result call-2 [error]: boom"));
 }
+
+#[tokio::test]
+async fn summarizer_prompts_include_failed_approaches_and_recovery_handles_sections() {
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Message(assistant_message(
+            vec![ContentBlock::text("summary 1")],
+            Some(StopReason::EndTurn),
+        ))],
+        vec![ModelEvent::Message(assistant_message(
+            vec![ContentBlock::text("summary 2")],
+            Some(StopReason::EndTurn),
+        ))],
+    ]));
+    let summarizer = ProviderSummarizer::new(provider.clone(), "m", ModelParams::default());
+    let cancel = CancellationToken::new();
+    let messages = vec![Message::user("work")];
+
+    summarizer.summarize(&messages).await.unwrap();
+    summarizer
+        .summarize_turn_prefix_with_cancel(&messages, None, &cancel)
+        .await
+        .unwrap();
+
+    let requests = provider.requests();
+    let main_sys = requests[0].system.as_deref().unwrap();
+    assert!(main_sys.contains("## Failed Approaches & Error Evidence"));
+    assert!(main_sys.contains("## Recovery Handles"));
+
+    let prefix_sys = requests[1].system.as_deref().unwrap();
+    assert!(prefix_sys.contains("## Failed Approaches & Error Evidence"));
+    assert!(prefix_sys.contains("## Recovery Handles"));
+}
+
+#[test]
+fn render_transcript_preserves_error_tails_handles_and_media_artifact_refs() {
+    let blob_id = "a".repeat(64);
+    let media_blob_id = "b".repeat(64);
+    let top_media_blob_id = "c".repeat(64);
+
+    // Oversized error tool result (> 2,000 chars): trailing root cause + mid-text handles survive.
+    let error_output = format!(
+        "prefix noise\n{}\nsee entry:e-42 and blob:{blob_id}\n{}\nROOT_CAUSE_PANIC: assertion failed at src/main.rs:99",
+        "verbose log line\n".repeat(120),
+        "more stack noise\n".repeat(120),
+    );
+    let error_result = ContentBlock::ToolResult {
+        tool_call_id: "call-err".into(),
+        tool_name: Some("cmd".into()),
+        content: vec![ContentBlock::text(error_output)],
+        is_error: true,
+        synthetic: false,
+    };
+
+    // Oversized normal tool result (> 2,000 chars) with head, tail, middle handle, and nested media ref.
+    let normal_output = format!(
+        "NORMAL_HEAD_MARKER\n{}\nmid handle blob:{blob_id}\n{}\nNORMAL_TAIL_MARKER",
+        "x".repeat(1_600),
+        "y".repeat(1_600),
+    );
+    let nested_media = ContentBlock::Media {
+        kind: MediaKind::Image,
+        media_type: "image/png".into(),
+        source: MediaSource::Artifact(loom_core::ArtifactRef {
+            id: media_blob_id.clone(),
+            location: "blobs/b".into(),
+            bytes: 128,
+            sha256: Some(media_blob_id.clone()),
+        }),
+        name: Some("shot.png".into()),
+    };
+    let normal_result = ContentBlock::ToolResult {
+        tool_call_id: "call-ok".into(),
+        tool_name: Some("reader".into()),
+        content: vec![ContentBlock::text(normal_output), nested_media],
+        is_error: false,
+        synthetic: false,
+    };
+
+    let top_media = ContentBlock::Media {
+        kind: MediaKind::File,
+        media_type: "application/pdf".into(),
+        source: MediaSource::Artifact(loom_core::ArtifactRef {
+            id: top_media_blob_id.clone(),
+            location: "blobs/c".into(),
+            bytes: 256,
+            sha256: Some(top_media_blob_id.clone()),
+        }),
+        name: Some("report.pdf".into()),
+    };
+
+    let rendered = render_transcript(&[
+        Message::tool_results(vec![error_result, normal_result]),
+        Message::new(loom_core::Role::User, vec![top_media]),
+    ]);
+
+    assert!(
+        rendered.contains("ROOT_CAUSE_PANIC: assertion failed at src/main.rs:99"),
+        "error tail must be preserved: {rendered}"
+    );
+    assert!(
+        rendered.contains(&format!("blob:{blob_id}")),
+        "blob handle must be preserved: {rendered}"
+    );
+    assert!(
+        rendered.contains("entry:e-42"),
+        "entry handle must be preserved: {rendered}"
+    );
+    assert!(
+        rendered.contains("NORMAL_HEAD_MARKER") && rendered.contains("NORMAL_TAIL_MARKER"),
+        "normal tool result must preserve head + tail: {rendered}"
+    );
+    assert!(
+        rendered.contains(&format!("[image blob:{media_blob_id}]")),
+        "nested media artifact ref must be preserved: {rendered}"
+    );
+    assert!(
+        rendered.contains(&format!("[file blob:{top_media_blob_id}]")),
+        "top-level media artifact ref must be preserved: {rendered}"
+    );
+}
