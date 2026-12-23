@@ -448,11 +448,11 @@ fn migration_preserves_mid_transcript_reminders_without_masking_prompt() {
     let assistant = parse_entry(
         r#"{"id":"a1","parentId":"s1","type":"message","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}"#,
     );
-    let session = Session {
-        id: "s".to_string(),
-        entries: vec![root, user, reminder, assistant],
-        leaf: Some("a1".to_string()),
-    };
+    let session = Session::from_entries(
+        "s",
+        vec![root, user, reminder, assistant],
+        Some("a1".to_string()),
+    );
     assert!(matches!(
         session.entries[0].kind,
         EntryKind::PromptSnapshot { .. }
@@ -493,7 +493,9 @@ fn store_load_migrates_v1_entries_in_memory() {
         r#"{"id":"u1","parentId":"s0","type":"message","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}"#,
         r#"{"type":"leaf","leafId":"u1"}"#,
     ];
-    fs::write(store.session_path("legacy"), lines.join("\n") + "\n").unwrap();
+    let bare = lines.join("\n") + "\n";
+    let converted = loom_session::convert_bare_jsonl_to_committed("legacy", &bare).unwrap();
+    fs::write(store.session_path("legacy"), converted).unwrap();
 
     let loaded = store.load("legacy").unwrap();
     assert_eq!(loaded.entries.len(), 2);

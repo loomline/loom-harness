@@ -1957,9 +1957,11 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "futures",
+ "libc",
  "loom-artifacts",
  "loom-compaction",
  "loom-core",
+ "loom-testing",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

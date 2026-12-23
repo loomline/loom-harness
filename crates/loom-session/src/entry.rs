@@ -1,9 +1,12 @@
 use loom_core::{
-    ContentBlock, InteractionResolution, LoomError, Message, MessageProvenance, PendingInteraction,
-    PromptSection, Role, Usage,
+    ArtifactRef, CommitSeq, ContentBlock, ExecutionRef, ExecutionTrigger, InteractionResolution,
+    LoomError, Message, MessageProvenance, OperationIntentRecord, OperationOutcomeRecord,
+    PendingInteraction, PromptSection, Role, SuspensionRequest, Usage,
 };
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::commit::{BranchId, CommitRecord, InvocationEndStatus};
 
 pub type EntryId = String;
 
@@ -190,6 +193,76 @@ pub enum EntryKind {
         provenance: MessageProvenance,
         content: Vec<ContentBlock>,
     },
+    /// Durable invocation start record stamped with execution lineage.
+    InvocationStarted {
+        execution: ExecutionRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_invocation_id: Option<String>,
+        root_invocation_id: String,
+        trigger: ExecutionTrigger,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_request_id: Option<String>,
+    },
+    /// Durable invocation terminal/interrupted record.
+    InvocationEnded {
+        execution: ExecutionRef,
+        status: InvocationEndStatus,
+    },
+    /// Write-ahead logical operation intent committed before execution.
+    OperationIntent {
+        intent: OperationIntentRecord,
+    },
+    /// Terminal or interrupted outcome of a logical operation.
+    OperationOutcome {
+        outcome: OperationOutcomeRecord,
+    },
+    /// Durable suspension request bound to an operation and interaction id.
+    SuspensionRecord {
+        execution: ExecutionRef,
+        request: SuspensionRequest,
+    },
+    /// Resolution of a durable suspension with optional external grant reference.
+    SuspensionResolved {
+        execution: ExecutionRef,
+        interaction_id: String,
+        resolution: InteractionResolution,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant_ref: Option<String>,
+    },
+    /// Branch-scoped durable execution state deltas tied to monotonic `CommitSeq`.
+    StateDelta {
+        execution: ExecutionRef,
+        branch_id: BranchId,
+        expected_revision: CommitSeq,
+        resulting_revision: CommitSeq,
+        deltas: Vec<loom_core::StateDelta>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        committed_at_ms: Option<u64>,
+    },
+    /// Explicit branch creation and fork provenance record.
+    BranchCreated {
+        branch_id: BranchId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_branch_id: Option<BranchId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_entry_id: Option<EntryId>,
+    },
+    /// Explicit branch head movement record.
+    BranchHead {
+        branch_id: BranchId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        head: Option<EntryId>,
+    },
+    /// Bounded model-visible notification emitted by a background task.
+    TaskNotification {
+        task_id: String,
+        kind: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        artifact_ref: Option<ArtifactRef>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -333,12 +406,13 @@ impl<'de> Deserialize<'de> for LeafRecord {
     }
 }
 
-// Public parser result shape; boxing `SessionEntry` would change call sites.
+// Public parser result shape; boxing variants would change call sites.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum ParsedLine {
     Entry(SessionEntry),
     Leaf(LeafRecord),
+    Commit(CommitRecord),
 }
 
 fn parse_trimmed_line(line: &str) -> Result<ParsedLine, String> {
@@ -348,14 +422,27 @@ fn parse_trimmed_line(line: &str) -> Result<ParsedLine, String> {
         .get("type")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| "missing or non-string `type` field".to_string())?;
-    if type_name == "leaf" {
-        serde_json::from_value::<LeafRecord>(value)
+    match type_name {
+        "leaf" => serde_json::from_value::<LeafRecord>(value)
             .map(ParsedLine::Leaf)
-            .map_err(|err| err.to_string())
-    } else {
-        let entry: SessionEntry = serde_json::from_value(value).map_err(|err| err.to_string())?;
-        let entry = migrate_entry(entry).map_err(|err| err.to_string())?;
-        Ok(ParsedLine::Entry(entry))
+            .map_err(|err| err.to_string()),
+        "commit" => {
+            let record: CommitRecord =
+                serde_json::from_value(value).map_err(|err| err.to_string())?;
+            if record.schema_version > CURRENT_SCHEMA_VERSION {
+                return Err(format!(
+                    "unsupported session schema version: {} (newest supported: {CURRENT_SCHEMA_VERSION})",
+                    record.schema_version
+                ));
+            }
+            Ok(ParsedLine::Commit(record))
+        }
+        _ => {
+            let entry: SessionEntry =
+                serde_json::from_value(value).map_err(|err| err.to_string())?;
+            let entry = migrate_entry(entry).map_err(|err| err.to_string())?;
+            Ok(ParsedLine::Entry(entry))
+        }
     }
 }
 

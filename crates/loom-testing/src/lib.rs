@@ -7,11 +7,14 @@
 //!   SHA-256 content keys matching `FileBlobStore` semantics.
 //! - [`MockUiBroker`] implements `loom_ext::abi::UiBrokerBackend` with recorded
 //!   calls, deterministic request ids, and scripted responses or errors.
+//! - [`run_session_store_conformance`] and
+//!   [`run_file_session_store_crash_conformance`] verify canonical store invariants.
 
 pub mod cache_sim;
 mod memory_blob;
 mod memory_session;
 mod mock_ui;
+pub mod session_conformance;
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -26,6 +29,9 @@ pub use cache_sim::{
 pub use memory_blob::MemoryBlobStore;
 pub use memory_session::MemorySessionStore;
 pub use mock_ui::{MockUiBroker, MockUiCall};
+pub use session_conformance::{
+    run_file_session_store_crash_conformance, run_session_store_conformance,
+};
 
 /// Scripted [`ModelProvider`] returning queued event batches in order and
 /// recording every received request for assertions.

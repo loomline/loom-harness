@@ -193,6 +193,43 @@ impl SessionStore for PinnedSessionStore {
         self.inner.append_transaction(id, decide)
     }
 
+    fn acquire_writer(&self, id: &str) -> Result<loom_session::WriterLease, LoomError> {
+        self.inner.acquire_writer(id)
+    }
+
+    fn takeover_writer(&self, id: &str) -> Result<loom_session::WriterLease, LoomError> {
+        self.inner.takeover_writer(id)
+    }
+
+    fn release_writer(&self, lease: &loom_session::WriterLease) -> Result<(), LoomError> {
+        self.inner.release_writer(lease)
+    }
+
+    fn current_writer_epoch(&self, id: &str) -> Result<u64, LoomError> {
+        self.inner.current_writer_epoch(id)
+    }
+
+    fn commit_batch(
+        &self,
+        id: &str,
+        lease: Option<&loom_session::WriterLease>,
+        branch_id: &str,
+        entries: Vec<EntryKind>,
+        parent_id: Option<&EntryId>,
+        expected_revision: Option<loom_core::CommitSeq>,
+        durability: loom_session::DurabilityLevel,
+    ) -> Result<loom_session::CommitReceipt, LoomError> {
+        self.inner.commit_batch(
+            id,
+            lease,
+            branch_id,
+            entries,
+            parent_id,
+            expected_revision,
+            durability,
+        )
+    }
+
     fn delete(&self, id: &str) -> Result<(), LoomError> {
         self.inner.delete(id)
     }

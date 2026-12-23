@@ -46,11 +46,7 @@ fn message_entry(id: &str, parent: Option<&str>, message: Message) -> SessionEnt
 }
 
 fn session_from(entries: Vec<SessionEntry>, leaf: Option<&str>) -> Session {
-    Session {
-        id: "s".to_string(),
-        entries,
-        leaf: leaf.map(str::to_string),
-    }
+    Session::from_entries("s", entries, leaf.map(str::to_string))
 }
 
 /// Four user turns, each user+assistant message 400 chars = 100 tokens, so

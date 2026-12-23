@@ -73,11 +73,7 @@ fn content_entry(
 }
 
 fn session(entries: Vec<SessionEntry>, leaf: Option<&str>) -> Session {
-    Session {
-        id: "s".to_string(),
-        entries,
-        leaf: leaf.map(str::to_string),
-    }
+    Session::from_entries("s", entries, leaf.map(str::to_string))
 }
 
 fn invalid(err: loom_core::LoomError) -> loom_core::LoomError {

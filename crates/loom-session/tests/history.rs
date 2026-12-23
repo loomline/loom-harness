@@ -79,11 +79,11 @@ fn build_compacted_session() -> Session {
         },
     );
 
-    Session {
-        id: "sess-1".to_string(),
-        entries: vec![e1, e2, e3, e4, e5, e6, abandoned],
-        leaf: Some("e6".to_string()),
-    }
+    Session::from_entries(
+        "sess-1",
+        vec![e1, e2, e3, e4, e5, e6, abandoned],
+        Some("e6".to_string()),
+    )
 }
 
 #[test]
@@ -172,11 +172,7 @@ fn search_session_history_enforces_strict_max_tokens_budget() {
         ));
         parent = Some(id);
     }
-    let session = Session {
-        id: "sess-budget".to_string(),
-        entries,
-        leaf: parent,
-    };
+    let session = Session::from_entries("sess-budget", entries, parent);
 
     let budget_tokens = 120;
     let hits = search_session_history(

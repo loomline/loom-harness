@@ -89,6 +89,16 @@ fn entry_kind_name(kind: &EntryKind) -> &'static str {
         EntryKind::ExtensionState { .. } => "extension_state",
         EntryKind::SessionMetadata { .. } => "session_metadata",
         EntryKind::ExtensionContent { .. } => "extension_content",
+        EntryKind::InvocationStarted { .. } => "invocation_started",
+        EntryKind::InvocationEnded { .. } => "invocation_ended",
+        EntryKind::OperationIntent { .. } => "operation_intent",
+        EntryKind::OperationOutcome { .. } => "operation_outcome",
+        EntryKind::SuspensionRecord { .. } => "suspension_record",
+        EntryKind::SuspensionResolved { .. } => "suspension_resolved",
+        EntryKind::StateDelta { .. } => "state_delta",
+        EntryKind::BranchCreated { .. } => "branch_created",
+        EntryKind::BranchHead { .. } => "branch_head",
+        EntryKind::TaskNotification { .. } => "task_notification",
     }
 }
 
@@ -164,6 +174,42 @@ fn entry_label(entry: &SessionEntry) -> Option<String> {
             custom_type,
             ..
         } => format!("extension content: {extension}.{custom_type}"),
+        EntryKind::InvocationStarted { execution, .. } => {
+            format!("invocation started: {}", execution.invocation_id)
+        }
+        EntryKind::InvocationEnded { execution, status } => {
+            format!("invocation ended: {} ({status:?})", execution.invocation_id)
+        }
+        EntryKind::OperationIntent { intent } => {
+            format!("operation intent: {}", intent.tool_name)
+        }
+        EntryKind::OperationOutcome { outcome } => {
+            format!("operation outcome: {}", outcome.tool_name)
+        }
+        EntryKind::SuspensionRecord { request, .. } => {
+            format!("suspension: {}", request.interaction_id())
+        }
+        EntryKind::SuspensionResolved { interaction_id, .. } => {
+            format!("suspension resolved: {interaction_id}")
+        }
+        EntryKind::StateDelta {
+            branch_id,
+            resulting_revision,
+            deltas,
+            ..
+        } => format!(
+            "state delta: {branch_id}@{resulting_revision} ({})",
+            deltas.len()
+        ),
+        EntryKind::BranchCreated { branch_id, .. } => {
+            format!("branch created: {branch_id}")
+        }
+        EntryKind::BranchHead { branch_id, .. } => {
+            format!("branch head: {branch_id}")
+        }
+        EntryKind::TaskNotification { task_id, kind, .. } => {
+            format!("task {kind}: {task_id}")
+        }
     };
     preview(&label)
 }

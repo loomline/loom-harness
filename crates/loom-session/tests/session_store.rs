@@ -92,15 +92,15 @@ fn create_append_load_projects_root_to_leaf() {
     let lines: Vec<&str> = contents.lines().collect();
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0], e1.to_json_line());
-    assert_eq!(
-        lines[1],
-        format!(r#"{{"type":"leaf","leafId":"{}"}}"#, e1.id)
-    );
+    let c1: loom_session::CommitRecord = serde_json::from_str(lines[1]).unwrap();
+    assert_eq!(c1.commit_seq, loom_core::CommitSeq::new(1));
+    assert_eq!(c1.head.as_deref(), Some(e1.id.as_str()));
+    assert_eq!(c1.record_ids, vec![e1.id.clone()]);
     assert_eq!(lines[2], e2.to_json_line());
-    assert_eq!(
-        lines[3],
-        format!(r#"{{"type":"leaf","leafId":"{}"}}"#, e2.id)
-    );
+    let c2: loom_session::CommitRecord = serde_json::from_str(lines[3]).unwrap();
+    assert_eq!(c2.commit_seq, loom_core::CommitSeq::new(2));
+    assert_eq!(c2.head.as_deref(), Some(e2.id.as_str()));
+    assert_eq!(c2.record_ids, vec![e2.id.clone()]);
 }
 
 #[test]
@@ -227,7 +227,7 @@ fn fork_creates_independent_branches_sharing_prefix() {
     assert_eq!(branch_ids(&e3.id), vec![e1.id.clone(), e3.id.clone()]);
     assert_eq!(branch_ids(&e2.id), vec![e1.id.clone(), e2.id.clone()]);
 
-    // Both branches are stored in the same file.
+    // Both branches are stored in the same file (3 entries + 4 commits).
     let contents = fs::read_to_string(store.session_path(&session.id)).unwrap();
     assert_eq!(contents.lines().count(), 7);
 }
@@ -575,15 +575,19 @@ fn malformed_lines_report_line_numbers() {
     drop(file);
     assert_session_error_contains(store.load(&session.id), "line 3");
 
-    // Unknown leaf target.
-    let unknown_leaf_path = store.session_path("manual");
+    // Unknown commit head target.
+    let unknown_head_path = store.session_path("manual");
+    let bad_commit = loom_session::CommitRecord::new(
+        loom_core::CommitSeq::new(1),
+        0,
+        loom_session::DEFAULT_BRANCH_ID,
+        Some("ghost".to_string()),
+        std::slice::from_ref(&entry),
+        loom_session::DurabilityLevel::Process,
+    );
     fs::write(
-        &unknown_leaf_path,
-        format!(
-            "{}\n{}\n",
-            entry.to_json_line(),
-            r#"{"type":"leaf","leafId":"ghost"}"#
-        ),
+        &unknown_head_path,
+        format!("{}\n{}\n", entry.to_json_line(), bad_commit.to_json_line()),
     )
     .unwrap();
     assert_session_error_contains(store.load("manual"), "line 2");
@@ -606,14 +610,7 @@ fn empty_file_loads_as_empty_session() {
     let store = FileSessionStore::new(&root);
     fs::write(store.session_path("empty"), "").unwrap();
     let loaded = store.load("empty").unwrap();
-    assert_eq!(
-        loaded,
-        Session {
-            id: "empty".to_string(),
-            entries: vec![],
-            leaf: None,
-        }
-    );
+    assert_eq!(loaded, Session::empty("empty"));
     assert_eq!(loaded.project().unwrap(), vec![]);
 }
 

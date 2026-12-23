@@ -1,12 +1,15 @@
 pub mod branch;
+pub mod commit;
 pub mod compaction;
 pub mod entry;
 pub mod extension;
 pub mod history;
 pub mod interaction;
+pub mod legacy;
 pub mod media;
 pub mod metadata;
 pub mod microcompact;
+pub mod projections;
 pub mod prompt;
 pub mod session;
 pub mod store;
@@ -18,6 +21,10 @@ pub use branch::{
     branch_since, fork_with_summary, fork_with_summary_with_budget, summarize_branch,
     summarize_branch_with_budget, switch_leaf, switch_leaf_with_summary,
     switch_leaf_with_summary_with_budget,
+};
+pub use commit::{
+    BranchId, CommitReceipt, CommitRecord, DEFAULT_BRANCH_ID, DurabilityLevel, InvocationEndStatus,
+    WriterLease, compute_commit_payload_hash,
 };
 pub use compaction::{
     CompactionConfig, CompactionOptions, CompactionPlan, MiddlewareSummarizer, Summarizer,
@@ -39,6 +46,7 @@ pub use history::{
     HistorySearchOptions, SessionEntryPage, read_session_entry_page, search_session_history,
 };
 pub use interaction::{pending_interactions, resolve_interaction};
+pub use legacy::{convert_bare_jsonl_to_committed, read_bare_jsonl};
 pub use media::{count_context_media, limit_context_media};
 pub use metadata::{
     SESSION_METADATA_NAMESPACE, SessionBookmark, add_session_label, clear_session_name,
@@ -52,6 +60,10 @@ pub use microcompact::{
     DEFAULT_MICROCOMPACT_MAX_TOOL_RESULT_CHARS, DEFAULT_MICROCOMPACT_MIN_SAVINGS_TOKENS,
     MicroCompactionConfig, MicroCompactionOutcome, microcompact_messages,
     microcompact_tool_batches,
+};
+pub use projections::{
+    AuditProjection, ClientProjection, ModelProjection, project_audit, project_client,
+    project_model, replay_branch_state,
 };
 pub use prompt::{PromptSnapshotRecord, latest_prompt_snapshot, record_prompt_snapshot};
 pub use session::{

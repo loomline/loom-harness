@@ -2,17 +2,42 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use loom_core::LoomError;
+use loom_core::{CommitSeq, LoomError};
+use loom_session::commit::{
+    BranchId, CommitReceipt, CommitRecord, DEFAULT_BRANCH_ID, DurabilityLevel, WriterLease,
+};
 use loom_session::entry::{EntryId, EntryKind, SessionEntry};
 use loom_session::session::Session;
 use loom_session::store::{SessionStore, SessionSummary, validate_session_id};
 
-#[derive(Default)]
 struct StoredSession {
     entries: Vec<SessionEntry>,
     leaf: Option<EntryId>,
+    commit_seq: CommitSeq,
+    writer_epoch: u64,
+    active_writer_epoch: Option<u64>,
+    branch_id: BranchId,
+    branches: BTreeMap<BranchId, Option<EntryId>>,
+    commits: Vec<CommitRecord>,
     updated_at: u64,
     next_entry: u64,
+}
+
+impl Default for StoredSession {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            leaf: None,
+            commit_seq: CommitSeq::ZERO,
+            writer_epoch: 0,
+            active_writer_epoch: None,
+            branch_id: DEFAULT_BRANCH_ID.to_string(),
+            branches: BTreeMap::new(),
+            commits: Vec::new(),
+            updated_at: 0,
+            next_entry: 0,
+        }
+    }
 }
 
 impl StoredSession {
@@ -21,26 +46,140 @@ impl StoredSession {
             id: id.to_string(),
             entries: self.entries.clone(),
             leaf: self.leaf.clone(),
+            commit_seq: self.commit_seq,
+            writer_epoch: self.writer_epoch,
+            branch_id: self.branch_id.clone(),
+            branches: self.branches.clone(),
+            commits: self.commits.clone(),
         }
     }
 
-    fn generate_entry_id(&mut self) -> EntryId {
+    fn generate_entry_id(&mut self, staged: &[SessionEntry]) -> EntryId {
         loop {
             self.next_entry += 1;
             let id = format!("entry-{}", self.next_entry);
-            if self.entries.iter().all(|entry| entry.id != id) {
+            if self.entries.iter().all(|entry| entry.id != id)
+                && staged.iter().all(|entry| entry.id != id)
+            {
                 return id;
             }
         }
     }
 
-    fn append(&mut self, parent_id: Option<EntryId>, kind: EntryKind) -> SessionEntry {
-        let id = self.generate_entry_id();
-        let entry = SessionEntry::new(id.clone(), parent_id, kind);
-        self.entries.push(entry.clone());
-        self.leaf = Some(id);
+    fn check_authority(
+        &self,
+        session_id: &str,
+        lease: Option<&WriterLease>,
+    ) -> Result<u64, LoomError> {
+        match lease {
+            Some(lease) => {
+                if lease.session_id != session_id {
+                    return Err(LoomError::writer_fenced(format!(
+                        "writer lease is for session `{}`, not `{session_id}`",
+                        lease.session_id
+                    )));
+                }
+                match self.active_writer_epoch {
+                    Some(active) if active == lease.writer_epoch => Ok(active),
+                    Some(active) => Err(LoomError::writer_fenced(format!(
+                        "stale writer epoch {} (active epoch is {active})",
+                        lease.writer_epoch
+                    ))),
+                    None => Err(LoomError::writer_fenced(format!(
+                        "writer lease epoch {} is no longer active",
+                        lease.writer_epoch
+                    ))),
+                }
+            }
+            None => {
+                if let Some(active) = self.active_writer_epoch {
+                    return Err(LoomError::session_active(format!(
+                        "session is locked by active writer epoch {active}"
+                    )));
+                }
+                Ok(self.writer_epoch)
+            }
+        }
+    }
+
+    fn commit(
+        &mut self,
+        writer_epoch: u64,
+        branch_id: &str,
+        kinds: Vec<EntryKind>,
+        explicit_parent: Option<&EntryId>,
+        durability: DurabilityLevel,
+    ) -> Result<CommitReceipt, LoomError> {
+        let effective_branch = if branch_id.is_empty() {
+            self.branch_id.clone()
+        } else {
+            branch_id.to_string()
+        };
+        let branch_head = if effective_branch == self.branch_id {
+            self.leaf.clone()
+        } else {
+            self.branches.get(&effective_branch).cloned().flatten()
+        };
+        let mut current_parent = match explicit_parent {
+            Some(parent_id) => {
+                if self.entries.iter().all(|entry| &entry.id != parent_id) {
+                    return Err(LoomError::session(format!(
+                        "unknown parent entry: {parent_id}"
+                    )));
+                }
+                Some(parent_id.clone())
+            }
+            None => {
+                if let Some(leaf) = branch_head.as_deref()
+                    && self.entries.iter().all(|entry| entry.id != leaf)
+                {
+                    return Err(LoomError::session(format!(
+                        "leaf references unknown entry: {leaf}"
+                    )));
+                }
+                branch_head
+            }
+        };
+
+        let mut new_entries = Vec::with_capacity(kinds.len());
+        for kind in kinds {
+            let id = self.generate_entry_id(&new_entries);
+            let entry = SessionEntry::new(id, current_parent, kind);
+            current_parent = Some(entry.id.clone());
+            new_entries.push(entry);
+        }
+
+        let head = if new_entries.is_empty() {
+            current_parent
+        } else {
+            new_entries.last().map(|entry| entry.id.clone())
+        };
+        let commit_seq = self.commit_seq.next();
+        let record = CommitRecord::new(
+            commit_seq,
+            writer_epoch,
+            &effective_branch,
+            head.clone(),
+            &new_entries,
+            durability,
+        );
+
+        self.commit_seq = commit_seq;
+        self.writer_epoch = self.writer_epoch.max(writer_epoch);
+        self.entries.extend(new_entries.iter().cloned());
+        self.branches.insert(effective_branch.clone(), head.clone());
+        self.branch_id = effective_branch.clone();
+        self.leaf = head.clone();
+        self.commits.push(record);
         self.updated_at = now_millis();
-        entry
+
+        Ok(CommitReceipt {
+            commit_seq,
+            writer_epoch,
+            branch_id: effective_branch,
+            head,
+            entries: new_entries,
+        })
     }
 }
 
@@ -51,8 +190,8 @@ struct State {
 }
 
 /// In-memory [`SessionStore`] with deterministic ids (`session-1`, `session-2`,
-/// per-session `entry-1`, `entry-2`, ...) and the same branch, fork, and error
-/// semantics as `FileSessionStore`.
+/// per-session `entry-1`, `entry-2`, ...) and the same commit, lease, branch,
+/// fork, and error semantics as `FileSessionStore`.
 #[derive(Clone, Default)]
 pub struct MemorySessionStore {
     state: Arc<Mutex<State>>,
@@ -72,16 +211,6 @@ impl MemorySessionStore {
             .sessions
             .get_mut(id)
             .ok_or_else(|| LoomError::session(format!("session not found: {id}")))
-    }
-
-    fn append_locked(
-        state: &mut State,
-        id: &str,
-        parent_id: Option<EntryId>,
-        kind: EntryKind,
-    ) -> Result<SessionEntry, LoomError> {
-        let session = Self::session_mut(state, id)?;
-        Ok(session.append(parent_id, kind))
     }
 
     /// Snapshot of every session summary, sorted by id.
@@ -146,11 +275,7 @@ impl SessionStore for MemorySessionStore {
                 ..StoredSession::default()
             },
         );
-        Ok(Session {
-            id,
-            entries: Vec::new(),
-            leaf: None,
-        })
+        Ok(Session::empty(id))
     }
 
     fn load(&self, id: &str) -> Result<Session, LoomError> {
@@ -167,21 +292,97 @@ impl SessionStore for MemorySessionStore {
         Ok(self.sessions())
     }
 
-    fn append(&self, id: &str, kind: EntryKind) -> Result<SessionEntry, LoomError> {
+    fn acquire_writer(&self, id: &str) -> Result<WriterLease, LoomError> {
         validate_session_id(id)?;
         let mut state = self.lock();
-        let parent_id = {
-            let session = Self::session_mut(&mut state, id)?;
-            if let Some(leaf) = session.leaf.as_deref()
-                && session.entries.iter().all(|entry| entry.id != leaf)
-            {
-                return Err(LoomError::session(format!(
-                    "leaf references unknown entry: {leaf}"
-                )));
-            }
-            session.leaf.clone()
-        };
-        Self::append_locked(&mut state, id, parent_id, kind)
+        let session = Self::session_mut(&mut state, id)?;
+        if session.active_writer_epoch.is_some() {
+            return Err(LoomError::session_active(format!(
+                "session already has an active writer lease: {id}"
+            )));
+        }
+        session.writer_epoch = session.writer_epoch.saturating_add(1);
+        session.active_writer_epoch = Some(session.writer_epoch);
+        Ok(WriterLease {
+            session_id: id.to_string(),
+            writer_epoch: session.writer_epoch,
+        })
+    }
+
+    fn takeover_writer(&self, id: &str) -> Result<WriterLease, LoomError> {
+        validate_session_id(id)?;
+        let mut state = self.lock();
+        let session = Self::session_mut(&mut state, id)?;
+        session.writer_epoch = session.writer_epoch.saturating_add(1);
+        session.active_writer_epoch = Some(session.writer_epoch);
+        Ok(WriterLease {
+            session_id: id.to_string(),
+            writer_epoch: session.writer_epoch,
+        })
+    }
+
+    fn release_writer(&self, lease: &WriterLease) -> Result<(), LoomError> {
+        validate_session_id(&lease.session_id)?;
+        let mut state = self.lock();
+        let session = Self::session_mut(&mut state, &lease.session_id)?;
+        if let Some(active) = session.active_writer_epoch
+            && active != lease.writer_epoch
+        {
+            return Err(LoomError::writer_fenced(format!(
+                "cannot release fenced lease epoch {} (active epoch is {active})",
+                lease.writer_epoch
+            )));
+        }
+        session.active_writer_epoch = None;
+        Ok(())
+    }
+
+    fn current_writer_epoch(&self, id: &str) -> Result<u64, LoomError> {
+        validate_session_id(id)?;
+        let state = self.lock();
+        let session = state
+            .sessions
+            .get(id)
+            .ok_or_else(|| LoomError::session(format!("session not found: {id}")))?;
+        Ok(session.writer_epoch)
+    }
+
+    fn commit_batch(
+        &self,
+        id: &str,
+        lease: Option<&WriterLease>,
+        branch_id: &str,
+        entries: Vec<EntryKind>,
+        parent_id: Option<&EntryId>,
+        expected_revision: Option<CommitSeq>,
+        durability: DurabilityLevel,
+    ) -> Result<CommitReceipt, LoomError> {
+        validate_session_id(id)?;
+        let mut state = self.lock();
+        let session = Self::session_mut(&mut state, id)?;
+        let epoch = session.check_authority(id, lease)?;
+        if let Some(expected) = expected_revision
+            && session.commit_seq != expected
+        {
+            return Err(LoomError::stale_revision(format!(
+                "expected revision {expected}, found {}",
+                session.commit_seq
+            )));
+        }
+        session.commit(epoch, branch_id, entries, parent_id, durability)
+    }
+
+    fn append(&self, id: &str, kind: EntryKind) -> Result<SessionEntry, LoomError> {
+        let mut receipt = self.commit_batch(
+            id,
+            None,
+            DEFAULT_BRANCH_ID,
+            vec![kind],
+            None,
+            None,
+            DurabilityLevel::Process,
+        )?;
+        Ok(receipt.entries.pop().expect("single entry committed"))
     }
 
     fn append_transaction(
@@ -191,8 +392,9 @@ impl SessionStore for MemorySessionStore {
     ) -> Result<Option<SessionEntry>, LoomError> {
         validate_session_id(id)?;
         let mut state = self.lock();
-        let snapshot = {
+        let (epoch, snapshot, branch) = {
             let session = Self::session_mut(&mut state, id)?;
+            let epoch = session.check_authority(id, None)?;
             if let Some(leaf) = session.leaf.as_deref()
                 && session.entries.iter().all(|entry| entry.id != leaf)
             {
@@ -200,13 +402,15 @@ impl SessionStore for MemorySessionStore {
                     "leaf references unknown entry: {leaf}"
                 )));
             }
-            session.snapshot(id)
+            (epoch, session.snapshot(id), session.branch_id.clone())
         };
         let Some(kind) = decide(&snapshot)? else {
             return Ok(None);
         };
-        let parent_id = snapshot.leaf;
-        Self::append_locked(&mut state, id, parent_id, kind).map(Some)
+        let session = Self::session_mut(&mut state, id)?;
+        let mut receipt =
+            session.commit(epoch, &branch, vec![kind], None, DurabilityLevel::Process)?;
+        Ok(receipt.entries.pop())
     }
 
     fn append_from(
@@ -215,28 +419,34 @@ impl SessionStore for MemorySessionStore {
         parent_id: &EntryId,
         kind: EntryKind,
     ) -> Result<SessionEntry, LoomError> {
-        validate_session_id(id)?;
-        let mut state = self.lock();
-        {
-            let session = Self::session_mut(&mut state, id)?;
-            if session.entries.iter().all(|entry| &entry.id != parent_id) {
-                return Err(LoomError::session(format!(
-                    "unknown parent entry: {parent_id}"
-                )));
-            }
-        }
-        Self::append_locked(&mut state, id, Some(parent_id.clone()), kind)
+        let mut receipt = self.commit_batch(
+            id,
+            None,
+            "",
+            vec![kind],
+            Some(parent_id),
+            None,
+            DurabilityLevel::Process,
+        )?;
+        Ok(receipt.entries.pop().expect("single entry committed"))
     }
 
     fn set_leaf(&self, id: &str, leaf: &EntryId) -> Result<(), LoomError> {
         validate_session_id(id)?;
         let mut state = self.lock();
         let session = Self::session_mut(&mut state, id)?;
+        let epoch = session.check_authority(id, None)?;
         if session.entries.iter().all(|entry| &entry.id != leaf) {
             return Err(LoomError::session(format!("unknown leaf entry: {leaf}")));
         }
-        session.leaf = Some(leaf.clone());
-        session.updated_at = now_millis();
+        let branch = session.branch_id.clone();
+        session.commit(
+            epoch,
+            &branch,
+            Vec::new(),
+            Some(leaf),
+            DurabilityLevel::Process,
+        )?;
         Ok(())
     }
 
@@ -244,13 +454,20 @@ impl SessionStore for MemorySessionStore {
         validate_session_id(id)?;
         let mut state = self.lock();
         let session = Self::session_mut(&mut state, id)?;
+        let epoch = session.check_authority(id, None)?;
         if session.entries.iter().all(|entry| &entry.id != entry_id) {
             return Err(LoomError::session(format!(
                 "unknown fork entry: {entry_id}"
             )));
         }
-        session.leaf = Some(entry_id.clone());
-        session.updated_at = now_millis();
+        let branch = session.branch_id.clone();
+        session.commit(
+            epoch,
+            &branch,
+            Vec::new(),
+            Some(entry_id),
+            DurabilityLevel::Process,
+        )?;
         Ok(session.snapshot(id))
     }
 
@@ -262,15 +479,22 @@ impl SessionStore for MemorySessionStore {
     ) -> Result<SessionEntry, LoomError> {
         validate_session_id(id)?;
         let mut state = self.lock();
-        {
-            let session = Self::session_mut(&mut state, id)?;
-            if session.entries.iter().all(|entry| &entry.id != entry_id) {
-                return Err(LoomError::session(format!(
-                    "unknown fork entry: {entry_id}"
-                )));
-            }
+        let session = Self::session_mut(&mut state, id)?;
+        let epoch = session.check_authority(id, None)?;
+        if session.entries.iter().all(|entry| &entry.id != entry_id) {
+            return Err(LoomError::session(format!(
+                "unknown fork entry: {entry_id}"
+            )));
         }
-        Self::append_locked(&mut state, id, Some(entry_id.clone()), kind)
+        let branch = session.branch_id.clone();
+        let mut receipt = session.commit(
+            epoch,
+            &branch,
+            vec![kind],
+            Some(entry_id),
+            DurabilityLevel::Process,
+        )?;
+        Ok(receipt.entries.pop().expect("single entry committed"))
     }
 
     fn fork_checked(
@@ -282,28 +506,26 @@ impl SessionStore for MemorySessionStore {
     ) -> Result<Option<SessionEntry>, LoomError> {
         validate_session_id(id)?;
         let mut state = self.lock();
-        {
-            let session = Self::session_mut(&mut state, id)?;
-            if session.leaf.as_ref() != expected_leaf {
-                return Err(LoomError::session("session branch changed concurrently"));
-            }
-            if session.entries.iter().all(|entry| &entry.id != entry_id) {
-                return Err(LoomError::session(format!(
-                    "unknown fork entry: {entry_id}"
-                )));
-            }
+        let session = Self::session_mut(&mut state, id)?;
+        let epoch = session.check_authority(id, None)?;
+        if session.leaf.as_ref() != expected_leaf {
+            return Err(LoomError::session("session branch changed concurrently"));
         }
-        match kind {
-            Some(kind) => {
-                Self::append_locked(&mut state, id, Some(entry_id.clone()), kind).map(Some)
-            }
-            None => {
-                let session = Self::session_mut(&mut state, id)?;
-                session.leaf = Some(entry_id.clone());
-                session.updated_at = now_millis();
-                Ok(None)
-            }
+        if session.entries.iter().all(|entry| &entry.id != entry_id) {
+            return Err(LoomError::session(format!(
+                "unknown fork entry: {entry_id}"
+            )));
         }
+        let branch = session.branch_id.clone();
+        let kinds = kind.into_iter().collect();
+        let mut receipt = session.commit(
+            epoch,
+            &branch,
+            kinds,
+            Some(entry_id),
+            DurabilityLevel::Process,
+        )?;
+        Ok(receipt.entries.pop())
     }
 
     fn delete(&self, id: &str) -> Result<(), LoomError> {

@@ -69,11 +69,7 @@ fn fork_and_append_rolls_back_to_none_leaf_when_append_fails() {
         },
     );
     let store = NoneLeafStore {
-        session: Mutex::new(Session {
-            id: "s1".to_string(),
-            entries: vec![root],
-            leaf: None,
-        }),
+        session: Mutex::new(Session::from_entries("s1", vec![root], None)),
     };
 
     let result = store.fork_and_append(

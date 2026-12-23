@@ -106,11 +106,7 @@ fn subagent_notification_projects_as_user_message_in_path_order() {
             },
         ),
     ];
-    let session = Session {
-        id: "s".to_string(),
-        entries,
-        leaf: Some("a1".to_string()),
-    };
+    let session = Session::from_entries("s", entries, Some("a1".to_string()));
     let expected = subagent_notification_message(
         SubagentNotificationKind::Completed,
         "child-1",
@@ -184,11 +180,7 @@ fn subagent_notification_is_retained_after_compaction_boundary() {
             },
         ),
     ];
-    let session = Session {
-        id: "s".to_string(),
-        entries,
-        leaf: Some("c1".to_string()),
-    };
+    let session = Session::from_entries("s", entries, Some("c1".to_string()));
     let expected_notice = subagent_notification_message(
         SubagentNotificationKind::Message,
         "child-1",
@@ -228,11 +220,7 @@ fn existing_v2_entry_projection_is_unaffected() {
             },
         ),
     ];
-    let session = Session {
-        id: "s".to_string(),
-        entries,
-        leaf: Some("x1".to_string()),
-    };
+    let session = Session::from_entries("s", entries, Some("x1".to_string()));
     assert_eq!(
         session.project().unwrap(),
         vec![Message::user("[branch summary]\ndid work")]

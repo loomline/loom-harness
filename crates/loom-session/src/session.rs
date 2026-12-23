@@ -1,7 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use loom_core::{ContentBlock, ContextTrust, LoomError, Message, MessageProvenance, Role};
+use loom_core::{
+    CommitSeq, ContentBlock, ContextTrust, LoomError, Message, MessageProvenance, Role,
+};
 
+use crate::commit::{BranchId, CommitRecord, DEFAULT_BRANCH_ID};
 use crate::entry::{
     EntryId, EntryKind, ExtensionContentVisibility, ExtensionInputVisibility, SessionEntry,
     SubagentNotificationKind,
@@ -12,9 +15,48 @@ pub struct Session {
     pub id: String,
     pub entries: Vec<SessionEntry>,
     pub leaf: Option<EntryId>,
+    pub commit_seq: CommitSeq,
+    pub writer_epoch: u64,
+    pub branch_id: BranchId,
+    pub branches: BTreeMap<BranchId, Option<EntryId>>,
+    pub commits: Vec<CommitRecord>,
 }
 
 impl Session {
+    /// Construct an empty session on the default branch with sequence zero.
+    pub fn empty(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            entries: Vec::new(),
+            leaf: None,
+            commit_seq: CommitSeq::ZERO,
+            writer_epoch: 0,
+            branch_id: DEFAULT_BRANCH_ID.to_string(),
+            branches: BTreeMap::new(),
+            commits: Vec::new(),
+        }
+    }
+
+    /// Construct an in-memory session from entries and an optional leaf on the
+    /// default branch.
+    pub fn from_entries(
+        id: impl Into<String>,
+        entries: Vec<SessionEntry>,
+        leaf: Option<EntryId>,
+    ) -> Self {
+        let mut branches = BTreeMap::new();
+        branches.insert(DEFAULT_BRANCH_ID.to_string(), leaf.clone());
+        Self {
+            id: id.into(),
+            entries,
+            leaf,
+            commit_seq: CommitSeq::ZERO,
+            writer_epoch: 0,
+            branch_id: DEFAULT_BRANCH_ID.to_string(),
+            branches,
+            commits: Vec::new(),
+        }
+    }
     pub fn get(&self, id: &str) -> Option<&SessionEntry> {
         self.entries.iter().find(|entry| entry.id == id)
     }
@@ -112,6 +154,15 @@ pub fn is_client_visible_entry(entry: &SessionEntry) -> bool {
             visibility: ExtensionContentVisibility::ModelOnly,
             ..
         } | EntryKind::SessionMetadata { .. }
+            | EntryKind::InvocationStarted { .. }
+            | EntryKind::InvocationEnded { .. }
+            | EntryKind::OperationIntent { .. }
+            | EntryKind::OperationOutcome { .. }
+            | EntryKind::SuspensionRecord { .. }
+            | EntryKind::SuspensionResolved { .. }
+            | EntryKind::StateDelta { .. }
+            | EntryKind::BranchCreated { .. }
+            | EntryKind::BranchHead { .. }
     )
 }
 
@@ -226,6 +277,21 @@ pub(crate) fn project_entry(entry: &SessionEntry) -> Option<Message> {
                 Some(Message::new(Role::User, content.clone()).with_provenance(provenance.clone()))
             }
         },
+        EntryKind::TaskNotification {
+            task_id,
+            kind,
+            text,
+            ..
+        } => Some(
+            Message::user(format!(
+                "[task notification: {kind}]\ntask: {task_id}\n\n{text}"
+            ))
+            .with_provenance(MessageProvenance {
+                source: format!("task:{task_id}"),
+                trust: ContextTrust::Untrusted,
+                kind: "task_notification".to_string(),
+            }),
+        ),
         _ => None,
     }
 }

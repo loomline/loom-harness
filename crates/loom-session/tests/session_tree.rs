@@ -63,11 +63,7 @@ impl Summarizer for MockSummarizer {
 }
 
 fn session_with(entries: Vec<SessionEntry>, leaf: Option<&str>) -> Session {
-    Session {
-        id: "s".to_string(),
-        entries,
-        leaf: leaf.map(str::to_string),
-    }
+    Session::from_entries("s", entries, leaf.map(str::to_string))
 }
 
 fn message_entry(id: &str, parent: Option<&str>, message: Message) -> SessionEntry {
@@ -527,13 +523,21 @@ fn switch_leaf_with_compacted_abandoned_branch_keeps_summary_prefix() {
     let dir = TempDir::new();
     let store = FileSessionStore::new(dir.path());
     let created = store.create().unwrap();
-    // Write the handcrafted session log directly.
+    // Write the handcrafted session log directly as a commit envelope.
     let mut log = String::new();
     for entry in &session.entries {
         log.push_str(&entry.to_json_line());
         log.push('\n');
     }
-    log.push_str(&loom_session::LeafRecord::new("a2".to_string()).to_json_line());
+    let commit = loom_session::CommitRecord::new(
+        loom_core::CommitSeq::new(1),
+        0,
+        loom_session::DEFAULT_BRANCH_ID,
+        Some("a2".to_string()),
+        &session.entries,
+        loom_session::DurabilityLevel::Process,
+    );
+    log.push_str(&commit.to_json_line());
     log.push('\n');
     fs::write(store.session_path(&created.id), log).unwrap();
 

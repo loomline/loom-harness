@@ -452,9 +452,9 @@ mod tests {
     fn parent_child_lookup_requires_link_record_fields() {
         let caller = "parent";
         let child = "child";
-        let session = Session {
-            id: caller.to_string(),
-            entries: vec![
+        let session = Session::from_entries(
+            caller,
+            vec![
                 // Child metadata shares the namespace and parent field but is
                 // not an ownership link.
                 custom(
@@ -486,13 +486,13 @@ mod tests {
                     }),
                 ),
             ],
-            leaf: None,
-        };
+            None,
+        );
         assert!(parent_child_record(&session, caller, child).is_none());
 
-        let linked = Session {
-            id: caller.to_string(),
-            entries: vec![custom(
+        let linked = Session::from_entries(
+            caller,
+            vec![custom(
                 "link",
                 json!({
                     "parent_session_id": caller,
@@ -500,8 +500,8 @@ mod tests {
                     "mode": "fresh",
                 }),
             )],
-            leaf: None,
-        };
+            None,
+        );
         let record = parent_child_record(&linked, caller, child).expect("valid link");
         assert_eq!(record.parent_session_id, caller);
         assert_eq!(record.child_session_id, child);

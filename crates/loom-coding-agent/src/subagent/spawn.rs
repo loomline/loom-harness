@@ -245,11 +245,7 @@ mod tests {
     }
 
     fn session(entries: Vec<SessionEntry>) -> Session {
-        Session {
-            id: "child".to_string(),
-            entries,
-            leaf: None,
-        }
+        Session::from_entries("child", entries, None)
     }
 
     fn definition(name: &str) -> SubagentDefinition {

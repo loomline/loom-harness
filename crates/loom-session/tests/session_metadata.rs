@@ -86,15 +86,15 @@ fn session_metadata_entry_wire_format_tree_projection_and_roundtrip() {
         r#"{"id":"m2","parentId":"m1","v":2,"type":"session_metadata","namespace":"acme","key":"flag","value":null}"#
     );
 
-    let session = Session {
-        id: "s".to_string(),
-        entries: vec![
+    let session = Session::from_entries(
+        "s",
+        vec![
             message_entry("u1", None, Message::user("q")),
             entry.clone(),
             message_entry("a1", Some("m1"), Message::assistant_text("a")),
         ],
-        leaf: Some("a1".to_string()),
-    };
+        Some("a1".to_string()),
+    );
     assert_eq!(
         session.project().unwrap(),
         vec![Message::user("q"), Message::assistant_text("a")]
@@ -114,9 +114,9 @@ fn session_metadata_entry_wire_format_tree_projection_and_roundtrip() {
 
 #[test]
 fn metadata_only_session_projects_to_nothing() {
-    let metadata_only = Session {
-        id: "s".to_string(),
-        entries: vec![SessionEntry::new(
+    let metadata_only = Session::from_entries(
+        "s",
+        vec![SessionEntry::new(
             "m1",
             None,
             EntryKind::SessionMetadata {
@@ -125,8 +125,8 @@ fn metadata_only_session_projects_to_nothing() {
                 value: json!("named"),
             },
         )],
-        leaf: Some("m1".to_string()),
-    };
+        Some("m1".to_string()),
+    );
     assert!(metadata_only.project().unwrap().is_empty());
     assert!(metadata_only.project_client().unwrap().is_empty());
     assert_eq!(session_name(&metadata_only).as_deref(), Some("named"));

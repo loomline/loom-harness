@@ -56,11 +56,7 @@ fn usage_entry(id: &str, parent: Option<&str>, value: Usage) -> SessionEntry {
 
 #[test]
 fn latest_usage_is_none_on_empty_session() {
-    let session = Session {
-        id: "s".to_string(),
-        entries: vec![],
-        leaf: None,
-    };
+    let session = Session::empty("s");
     assert_eq!(latest_usage(&session).unwrap(), None);
 }
 
@@ -86,18 +82,10 @@ fn latest_usage_reads_last_usage_on_current_path_only() {
         ),
         usage_entry("g3", Some("u2"), usage(999, 999)),
     ];
-    let session = Session {
-        id: "s".to_string(),
-        entries,
-        leaf: Some("g2".to_string()),
-    };
+    let session = Session::from_entries("s", entries, Some("g2".to_string()));
     assert_eq!(latest_usage(&session).unwrap(), Some(usage(20, 2)));
 
-    let other_branch = Session {
-        id: "s".to_string(),
-        entries: session.entries.clone(),
-        leaf: Some("g3".to_string()),
-    };
+    let other_branch = Session::from_entries("s", session.entries.clone(), Some("g3".to_string()));
     assert_eq!(latest_usage(&other_branch).unwrap(), Some(usage(999, 999)));
 }
 
@@ -117,18 +105,10 @@ fn latest_usage_resets_at_latest_compaction() {
         ),
         usage_entry("g2", Some("c1"), usage(20, 2)),
     ];
-    let session = Session {
-        id: "s".to_string(),
-        entries,
-        leaf: Some("g2".to_string()),
-    };
+    let session = Session::from_entries("s", entries, Some("g2".to_string()));
     assert_eq!(latest_usage(&session).unwrap(), Some(usage(20, 2)));
 
-    let stale = Session {
-        id: "s".to_string(),
-        entries: session.entries[..2].to_vec(),
-        leaf: Some("c1".to_string()),
-    };
+    let stale = Session::from_entries("s", session.entries[..2].to_vec(), Some("c1".to_string()));
     assert_eq!(latest_usage(&stale).unwrap(), None);
 }
 
@@ -198,11 +178,7 @@ fn model_usage_entry(
 
 #[test]
 fn usage_totals_is_empty_without_usage_entries() {
-    let session = Session {
-        id: "s".to_string(),
-        entries: vec![],
-        leaf: None,
-    };
+    let session = Session::empty("s");
     assert_eq!(usage_totals(&session).unwrap(), vec![]);
 }
 
@@ -235,11 +211,7 @@ fn usage_totals_groups_by_model_ordered_with_none_first() {
         model_usage_entry("g3", Some("g2"), zombie, None),
         model_usage_entry("g4", Some("g3"), b, Some("model-b")),
     ];
-    let session = Session {
-        id: "s".to_string(),
-        entries,
-        leaf: Some("g4".to_string()),
-    };
+    let session = Session::from_entries("s", entries, Some("g4".to_string()));
     let totals = usage_totals(&session).unwrap();
     assert_eq!(
         totals,
@@ -287,11 +259,7 @@ fn usage_totals_covers_compaction_history_but_only_current_branch() {
         // Sibling branch usage that is not on the current path.
         model_usage_entry("g3", Some("c1"), usage(999, 999), Some("model-a")),
     ];
-    let session = Session {
-        id: "s".to_string(),
-        entries,
-        leaf: Some("g2".to_string()),
-    };
+    let session = Session::from_entries("s", entries, Some("g2".to_string()));
     assert_eq!(
         usage_totals(&session).unwrap(),
         vec![ModelUsageTotals {
