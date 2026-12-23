@@ -66,5 +66,5 @@ required-features = ["scripting", "app-server"]
 
 [[test]]
 name = "multi_runtime_composite"
-path = "tests/multi_runtime_composite.rs"
+path = "tests/multi_runtime_composite/main.rs"
 required-features = ["scripting", "extensions"]
