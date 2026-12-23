@@ -42,8 +42,8 @@ use loom_session::{
 use crate::catalog::{ResolvedModel, resolved_thinking, try_build_catalog_with_base};
 use crate::config::RuntimeConfig;
 use crate::context::{
-    ContextReport, ContextReportObserver, EpochSwitchReason, RuntimeRequestProjector,
-    S3BudgetConfig,
+    AntiLoopConfig, ContextReport, ContextReportObserver, EpochSwitchReason, ProvenanceFormatter,
+    RuntimeRequestProjector, S3BudgetConfig,
 };
 #[cfg(feature = "app-server")]
 use crate::extension_ui::ExtensionUiSlot;
@@ -138,6 +138,8 @@ pub struct RuntimeSession {
     pub(crate) hook_config: RuntimeHooks,
     pub(crate) request_projector: Arc<RuntimeRequestProjector>,
     pub(crate) s3_budget: Arc<Mutex<S3BudgetConfig>>,
+    pub(crate) provenance_formatter: Arc<Mutex<Option<Arc<dyn ProvenanceFormatter>>>>,
+    pub(crate) anti_loop: Arc<Mutex<AntiLoopConfig>>,
     pub(crate) prompt_capture: PromptCapture,
     pub(crate) steer_router: SteerRouter,
     pub(crate) active_cancel: Arc<Mutex<Option<CancellationToken>>>,
@@ -400,6 +402,8 @@ impl RuntimeSession {
             request_projector.add_observer(Arc::clone(observer));
         }
         let s3_budget = Arc::new(Mutex::new(hooks.s3_budget));
+        let provenance_formatter = Arc::new(Mutex::new(hooks.provenance_formatter.clone()));
+        let anti_loop = Arc::new(Mutex::new(hooks.anti_loop));
         let permission_broker = hooks.permission_broker.clone();
         let plan_state = hooks.plan_state.clone();
         let hook_config = hooks;
@@ -451,6 +455,8 @@ impl RuntimeSession {
             hook_config,
             request_projector,
             s3_budget,
+            provenance_formatter,
+            anti_loop,
             prompt_capture: PromptCapture::new(),
             steer_router,
             active_cancel: Arc::new(Mutex::new(None)),
@@ -726,6 +732,35 @@ impl RuntimeSession {
     /// (pass [`S3BudgetConfig::disabled`] to disable S3 budgeting).
     pub fn set_s3_budget(&self, config: S3BudgetConfig) {
         *self.s3_budget.lock().unwrap_or_else(|e| e.into_inner()) = config;
+    }
+
+    /// Current [`ProvenanceFormatter`] applied to surviving S3 items before
+    /// provider dispatch, or `None` when disabled.
+    pub fn provenance_formatter(&self) -> Option<Arc<dyn ProvenanceFormatter>> {
+        self.provenance_formatter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Replace or disable the [`ProvenanceFormatter`] on subsequent model
+    /// requests.
+    pub fn set_provenance_formatter(&self, formatter: Option<Arc<dyn ProvenanceFormatter>>) {
+        *self
+            .provenance_formatter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = formatter;
+    }
+
+    /// Current [`AntiLoopConfig`] for the runtime anti-loop S3 contributor.
+    pub fn anti_loop(&self) -> AntiLoopConfig {
+        *self.anti_loop.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Update the [`AntiLoopConfig`] enforced on subsequent model requests
+    /// (pass [`AntiLoopConfig::disabled`] to disable anti-loop nudges).
+    pub fn set_anti_loop(&self, config: AntiLoopConfig) {
+        *self.anti_loop.lock().unwrap_or_else(|e| e.into_inner()) = config;
     }
 
     pub fn context_usage(&self) -> Result<Option<ContextUsage>, LoomError> {

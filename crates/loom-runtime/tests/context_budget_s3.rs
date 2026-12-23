@@ -3,7 +3,7 @@ mod session_support;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use loom_compaction::{CHARS_PER_TOKEN_ESTIMATE, estimate_messages_tokens};
+use loom_compaction::CHARS_PER_TOKEN_ESTIMATE;
 use loom_core::{
     AgentEndReason, AgentEvent, CancellationToken, CompactionOutcome, CompactionTrigger,
     ContentBlock, ContextItem, ContextTrust, Hook, LoomError, Message, MessageProvenance,
@@ -475,11 +475,6 @@ async fn s3_budget_gate_enforces_five_step_hierarchy_and_records_context_report_
     assert_eq!(reason, AgentEndReason::Completed);
 
     let req = &provider.requests()[0];
-    let tail_tokens = estimate_messages_tokens(&req.ephemeral_tail);
-    assert!(
-        tail_tokens <= 2_000,
-        "S3 tail must be capped to default 2,000 tokens, got {tail_tokens}"
-    );
     // Plan (truncated to 1,100) + Goal (intact 900) survive; duplicate reminder,
     // latest reminder, and retrieval were dropped in exact hierarchy order.
     let surviving_kinds: Vec<&str> = req
@@ -490,19 +485,37 @@ async fn s3_budget_gate_enforces_five_step_hierarchy_and_records_context_report_
     assert_eq!(surviving_kinds, vec!["plan_context", "goal_objective"]);
     assert_eq!(
         text_of(&req.ephemeral_tail[1]),
-        tokens_text(900, 'g'),
-        "goal_objective must be preserved verbatim"
+        format!(
+            "[context-item source=\"ext:goal\" trust=\"untrusted\" kind=\"goal_objective\"]\n{}\n[/context-item]",
+            tokens_text(900, 'g')
+        ),
+        "goal_objective body must be preserved verbatim inside its provenance envelope"
+    );
+    let plan_text = text_of(&req.ephemeral_tail[0]);
+    assert!(
+        plan_text.starts_with(
+            "[context-item source=\"host:plan\" trust=\"untrusted\" kind=\"plan_context\"]\n"
+        ),
+        "plan_context must carry its provenance header: {plan_text}"
     );
     assert!(
-        text_of(&req.ephemeral_tail[0]).contains("[s3 truncated]"),
+        plan_text.contains("[s3 truncated]"),
         "plan_context should be truncated to fit remaining budget"
+    );
+    assert!(
+        plan_text.ends_with("\n[/context-item]"),
+        "truncation must happen before provenance wrapping so closing tag stays intact"
     );
 
     let reports = observer.reports();
     assert_eq!(reports.len(), 1);
     let report = &reports[0];
     assert_eq!(session.last_context_report().as_ref(), Some(report));
-    assert!(report.s3_estimated_tokens <= 2_000);
+    assert!(
+        report.s3_estimated_tokens <= 2_000,
+        "S3 tail budget must be capped to default 2,000 tokens, got {}",
+        report.s3_estimated_tokens
+    );
     assert!(report.s3_estimated_tokens > 0);
     assert_eq!(report.s3_trimmed_count, 1);
     assert_eq!(report.s3_dropped_count, 3);
@@ -540,15 +553,16 @@ async fn s3_budget_gate_caps_retrieval_to_600_token_sub_budget() {
 
     let req = &provider.requests()[0];
     assert_eq!(req.ephemeral_tail.len(), 2);
+    let retrieval_text = text_of(&req.ephemeral_tail[0]);
+    assert!(retrieval_text.contains("[s3 truncated]"));
+    assert!(retrieval_text.ends_with("\n[/context-item]"));
     assert_eq!(
-        estimate_messages_tokens(&req.ephemeral_tail[..1]),
-        600,
-        "retrieval must be capped at 600-token sub-budget"
-    );
-    assert_eq!(
-        estimate_messages_tokens(&req.ephemeral_tail[1..]),
-        200,
-        "goal stays intact"
+        text_of(&req.ephemeral_tail[1]),
+        format!(
+            "[context-item source=\"ext:goal\" trust=\"untrusted\" kind=\"goal_objective\"]\n{}\n[/context-item]",
+            tokens_text(200, 'g')
+        ),
+        "goal stays intact inside provenance envelope"
     );
     let report = session.last_context_report().unwrap();
     assert_eq!(report.s3_estimated_tokens, 800);

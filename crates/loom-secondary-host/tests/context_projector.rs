@@ -9,10 +9,11 @@ use loom_core::{
     AgentEndReason, AgentInput, CancellationToken, ContentBlock, ContextItem, ContextTrust, Hook,
     IdentityRequestProjector, LoomError, MediaKind, MediaSource, Message, MessageProvenance,
     ModelEvent, ProjectionInput, RequestContext, RequestProjector, Role, SearchOutcome, StopReason,
-    Toolkit,
+    Tool, ToolContext, ToolResult, Toolkit,
 };
 use loom_runtime::{
-    ContextHandleRef, HandleAccessPolicy, RuntimeHooks, S3BudgetConfig, ToolSearchIndex,
+    AntiLoopConfig, ContextHandleRef, HandleAccessPolicy, ProvenanceFormatter, RuntimeHooks,
+    S3BudgetConfig, ToolSearchIndex,
 };
 use loom_session::{EntryKind, SessionStore, count_context_media};
 use loom_testing::ScriptedProvider;
@@ -165,7 +166,8 @@ async fn secondary_host_can_customize_and_disable_s3_budget_gate_without_coding_
     ]));
     let hooks = RuntimeHooks::new()
         .with_hook(Arc::new(OversizedS3Hook { tokens: 500 }))
-        .with_s3_budget(S3BudgetConfig::new(150, 100));
+        .with_s3_budget(S3BudgetConfig::new(150, 100))
+        .without_provenance_formatter();
     let mut session = env.start(
         host_config("host-model", Some("bypass")),
         "host-model",
@@ -219,7 +221,8 @@ async fn secondary_host_can_customize_and_disable_s3_budget_gate_without_coding_
         env.options(),
         RuntimeHooks::new()
             .with_hook(Arc::new(OversizedS3Hook { tokens: 3_000 }))
-            .without_s3_budget(),
+            .without_s3_budget()
+            .without_provenance_formatter(),
     );
     disabled_session
         .run_turn("bypass s3", CancellationToken::new(), &mut |_| {})
@@ -427,5 +430,195 @@ async fn secondary_host_can_enable_replace_and_disable_context_tools_and_search_
             .iter()
             .any(|t| t.name() == "context_read" || t.name() == "context_search"),
         "disabled_tools must remove context_read and context_search"
+    );
+}
+
+struct CustomPrefixProvenanceFormatter {
+    prefix: &'static str,
+}
+
+impl ProvenanceFormatter for CustomPrefixProvenanceFormatter {
+    fn format_s3_message(&self, message: &mut Message) {
+        for block in &mut message.content {
+            if let ContentBlock::Text { text } = block {
+                *text = format!("{}{text}", self.prefix);
+            }
+        }
+    }
+}
+
+struct SecondaryS3ItemHook {
+    text: &'static str,
+}
+
+#[async_trait]
+impl Hook for SecondaryS3ItemHook {
+    async fn request_context(
+        &self,
+        _context: &RequestContext<'_>,
+    ) -> Result<Vec<ContextItem>, LoomError> {
+        Ok(vec![ContextItem::new(
+            vec![ContentBlock::text(self.text)],
+            MessageProvenance {
+                source: "secondary:mem".to_string(),
+                trust: ContextTrust::Untrusted,
+                kind: "retrieval".to_string(),
+            },
+        )])
+    }
+}
+
+struct FailingProbeTool;
+
+#[async_trait]
+impl Tool for FailingProbeTool {
+    fn name(&self) -> &str {
+        "probe"
+    }
+
+    fn description(&self) -> &str {
+        "always returns an error"
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object"})
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    async fn execute(&self, _args: serde_json::Value, _ctx: ToolContext) -> ToolResult {
+        ToolResult::error("probe failed")
+    }
+}
+
+fn s3_text(msg: &Message) -> String {
+    msg.content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test]
+async fn secondary_host_can_replace_or_disable_provenance_formatter_and_anti_loop_without_coding_agent()
+ {
+    // 1. Replace ProvenanceFormatter with a custom host formatter.
+    let env = HostEnv::new();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Message(Message::assistant_text("first"))],
+        vec![ModelEvent::Message(Message::assistant_text("second"))],
+    ]));
+    let hooks = RuntimeHooks::new()
+        .with_hook(Arc::new(SecondaryS3ItemHook { text: "payload" }))
+        .with_provenance_formatter(Arc::new(CustomPrefixProvenanceFormatter {
+            prefix: "[custom-host] ",
+        }));
+    let mut session = env.start(
+        host_config("host-model", Some("bypass")),
+        "host-model",
+        Some(provider.clone()),
+        env.options(),
+        hooks,
+    );
+    session
+        .run_turn("turn 1", CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap();
+    assert_eq!(
+        s3_text(&provider.requests()[0].ephemeral_tail[0]),
+        "[custom-host] payload"
+    );
+
+    // 2. Disable ProvenanceFormatter live -> raw S3 text passes through unwrapped.
+    session.set_provenance_formatter(None);
+    assert!(session.provenance_formatter().is_none());
+    session
+        .run_turn("turn 2", CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap();
+    assert_eq!(
+        s3_text(&provider.requests()[1].ephemeral_tail[0]),
+        "payload"
+    );
+
+    // 3. Disable AntiLoopHook via RuntimeHooks::without_anti_loop() -> 2 identical
+    //    errors produce zero anti-loop S3 nudges.
+    let call_probe = |id: &str| {
+        vec![ModelEvent::Message(Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_call(id, "probe", serde_json::json!({}))],
+            stop_reason: Some(StopReason::ToolUse),
+            usage: None,
+            provider: None,
+            model: None,
+            provenance: None,
+        })]
+    };
+    let provider_no_loop = Arc::new(ScriptedProvider::new(vec![
+        call_probe("c1"),
+        call_probe("c2"),
+        vec![ModelEvent::Message(Message::assistant_text("done"))],
+    ]));
+    let mut no_loop_session = env.start(
+        host_config("host-model", Some("bypass")),
+        "host-model",
+        Some(provider_no_loop.clone()),
+        env.options(),
+        RuntimeHooks::new()
+            .with_tool(Arc::new(FailingProbeTool))
+            .without_anti_loop()
+            .without_provenance_formatter(),
+    );
+    assert!(!no_loop_session.anti_loop().enabled);
+    no_loop_session
+        .run_turn("run probe", CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap();
+    for req in provider_no_loop.requests() {
+        assert!(
+            req.ephemeral_tail.is_empty(),
+            "disabled anti-loop must emit no S3 items: {:?}",
+            req.ephemeral_tail
+        );
+    }
+
+    // 4. Customize AntiLoopConfig (error_threshold = 3) -> silent at 2 errors,
+    //    fires at 3 errors.
+    let provider_custom_loop = Arc::new(ScriptedProvider::new(vec![
+        call_probe("k1"),
+        call_probe("k2"),
+        call_probe("k3"),
+        vec![ModelEvent::Message(Message::assistant_text("adjusted"))],
+    ]));
+    let mut custom_loop_session = env.start(
+        host_config("host-model", Some("bypass")),
+        "host-model",
+        Some(provider_custom_loop.clone()),
+        env.options(),
+        RuntimeHooks::new()
+            .with_tool(Arc::new(FailingProbeTool))
+            .with_anti_loop(AntiLoopConfig::default().with_error_threshold(3)),
+    );
+    assert_eq!(custom_loop_session.anti_loop().error_threshold, 3);
+    custom_loop_session
+        .run_turn("run custom probe", CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap();
+    let reqs = provider_custom_loop.requests();
+    assert_eq!(reqs.len(), 4);
+    assert!(reqs[2].ephemeral_tail.is_empty(), "silent at 2 errors");
+    assert_eq!(reqs[3].ephemeral_tail.len(), 1, "fires at 3 errors");
+    let nudge = s3_text(&reqs[3].ephemeral_tail[0]);
+    assert!(nudge.contains("3 consecutive times"), "{nudge}");
+    assert!(
+        nudge.starts_with(
+            "[context-item source=\"runtime:anti_loop\" trust=\"trusted\" kind=\"anti_loop\"]\n"
+        ),
+        "{nudge}"
     );
 }

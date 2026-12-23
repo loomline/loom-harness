@@ -17,6 +17,7 @@ use loom_policy::PolicyEngine;
 
 use crate::catalog::ResolvedModel;
 use crate::config::RuntimeConfig;
+use crate::context::anti_loop::RuntimeAntiLoopHook;
 use crate::context::s3_budget::RuntimeRequestHook;
 use crate::context_files::load_context_files;
 #[cfg(feature = "mcp")]
@@ -562,9 +563,13 @@ impl RuntimeSession {
                 Arc::clone(&self.request_projector) as Arc<dyn loom_core::RequestProjector>
             });
         let mut agent_hooks = merged_hooks.clone();
+        agent_hooks.add(Arc::new(RuntimeAntiLoopHook::new(Arc::clone(
+            &self.anti_loop,
+        ))));
         agent_hooks.add(Arc::new(RuntimeRequestHook::new(
             Arc::clone(&self.request_projector),
             Arc::clone(&self.s3_budget),
+            Arc::clone(&self.provenance_formatter),
             Arc::clone(&self.session_id_shared),
             crate::provider::effective_prompt_cache(&self.config, &self.resolved),
         )));

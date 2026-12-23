@@ -30,8 +30,10 @@ use loom_core::{
 };
 use serde::{Deserialize, Serialize};
 
+use super::anti_loop::PRIORITY_ANTI_LOOP;
 use super::epoch::sha256_hex;
 use super::projector::RuntimeRequestProjector;
+use super::provenance::ProvenanceFormatter;
 
 const S3_TRUNCATION_MARKER: &str = "\n...[s3 truncated]";
 
@@ -262,8 +264,9 @@ pub fn priority_for_provenance(provenance: Option<&MessageProvenance>) -> u8 {
         "goal_objective" | "goal_reminder" | "goal" | "next_step" | "blocker"
         | "error_evidence" | "recovery_handle" => ContextItem::PRIORITY_GOAL,
         "plan_context" | "plan" => ContextItem::PRIORITY_PLAN,
+        "anti_loop" => PRIORITY_ANTI_LOOP,
         "retrieval" | "semantic_memory" | "external_reference" => ContextItem::PRIORITY_RETRIEVAL,
-        "reminder" | "anti_loop" | "extension_reminder" | "nudge" => ContextItem::PRIORITY_REMINDER,
+        "reminder" | "extension_reminder" | "nudge" => ContextItem::PRIORITY_REMINDER,
         _ => ContextItem::PRIORITY_DEFAULT,
     }
 }
@@ -752,11 +755,15 @@ fn content_blocks_digest(blocks: &[ContentBlock]) -> String {
 ///
 /// 1. Run [`S3BudgetGate`] on `request.ephemeral_tail` and record S3 metrics on
 ///    [`RuntimeRequestProjector`].
-/// 2. Populate deterministic `request.prompt_cache_key` from `session_id` alone
+/// 2. Apply the configured [`ProvenanceFormatter`] (when enabled) to every
+///    surviving message in `request.ephemeral_tail` so budget truncation never
+///    chops off closing provenance delimiters.
+/// 3. Populate deterministic `request.prompt_cache_key` from `session_id` alone
 ///    when prompt caching is enabled and the key is not already set.
 pub(crate) struct RuntimeRequestHook {
     request_projector: Arc<RuntimeRequestProjector>,
     s3_budget: Arc<Mutex<S3BudgetConfig>>,
+    provenance_formatter: Arc<Mutex<Option<Arc<dyn ProvenanceFormatter>>>>,
     session_id: Arc<Mutex<String>>,
     prompt_cache_enabled: bool,
 }
@@ -765,12 +772,14 @@ impl RuntimeRequestHook {
     pub(crate) fn new(
         request_projector: Arc<RuntimeRequestProjector>,
         s3_budget: Arc<Mutex<S3BudgetConfig>>,
+        provenance_formatter: Arc<Mutex<Option<Arc<dyn ProvenanceFormatter>>>>,
         session_id: Arc<Mutex<String>>,
         prompt_cache_enabled: bool,
     ) -> Self {
         Self {
             request_projector,
             s3_budget,
+            provenance_formatter,
             session_id,
             prompt_cache_enabled,
         }
@@ -785,6 +794,16 @@ impl Hook for RuntimeRequestHook {
     ) -> Result<HookDecision, LoomError> {
         let s3_config = *self.s3_budget.lock().unwrap_or_else(|e| e.into_inner());
         let stats = S3BudgetGate::new(s3_config).apply_messages(&mut request.ephemeral_tail);
+        if let Some(formatter) = self
+            .provenance_formatter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            for message in &mut request.ephemeral_tail {
+                formatter.format_s3_message(message);
+            }
+        }
         self.request_projector.record_s3_stats(stats);
 
         if self.prompt_cache_enabled && request.prompt_cache_key.is_none() {

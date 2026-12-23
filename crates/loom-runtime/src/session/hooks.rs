@@ -23,7 +23,10 @@ use loom_subagent::RolloutBudget;
 
 use crate::catalog::{EnvKeys, ResolvedModel};
 use crate::config::RuntimeConfig;
-use crate::context::{ClockFn, ContextReportObserver, S3BudgetConfig};
+use crate::context::{
+    AntiLoopConfig, ClockFn, ContextReportObserver, DefaultProvenanceFormatter,
+    ProvenanceFormatter, S3BudgetConfig,
+};
 use crate::context_files::ContextFilePolicy;
 use crate::extensions::ResourcePolicyFn;
 #[cfg(feature = "extensions")]
@@ -264,6 +267,15 @@ pub struct RuntimeHooks {
     /// Defaults to [`S3BudgetConfig::default`] (2,000 total tokens, 600
     /// retrieval tokens, enabled).
     pub s3_budget: S3BudgetConfig,
+    /// Optional provenance envelope formatter applied to surviving S3 messages
+    /// after [`crate::S3BudgetGate`]. Defaults to
+    /// `Some(Arc::new(DefaultProvenanceFormatter))`; set to `None` via
+    /// [`Self::without_provenance_formatter`] to disable.
+    pub provenance_formatter: Option<Arc<dyn ProvenanceFormatter>>,
+    /// Tiered error-aware anti-loop S3 contributor configuration. Defaults to
+    /// [`AntiLoopConfig::default`] (`error_threshold = 2`,
+    /// `non_error_threshold = 4`, `window_size = 16`, enabled).
+    pub anti_loop: AntiLoopConfig,
     /// Opt-in configuration for built-in context recovery tools (`context_read`
     /// and deferred `context_search`). Disabled by default in `loom-runtime`.
     pub context_tools: ContextToolsConfig,
@@ -322,6 +334,8 @@ impl Default for RuntimeHooks {
             request_projector: None,
             context_report_observer: None,
             s3_budget: S3BudgetConfig::default(),
+            provenance_formatter: Some(Arc::new(DefaultProvenanceFormatter)),
+            anti_loop: AntiLoopConfig::default(),
             context_tools: ContextToolsConfig::disabled(),
             tool_search_index: None,
             microcompact_config: None,
@@ -616,6 +630,31 @@ impl RuntimeHooks {
     /// Disable runtime S3 budget enforcement on `ModelRequest.ephemeral_tail`.
     pub fn without_s3_budget(mut self) -> Self {
         self.s3_budget = S3BudgetConfig::disabled();
+        self
+    }
+
+    /// Replace the [`ProvenanceFormatter`] applied to surviving S3 messages
+    /// (`ModelRequest.ephemeral_tail`) after [`crate::S3BudgetGate`].
+    pub fn with_provenance_formatter(mut self, formatter: Arc<dyn ProvenanceFormatter>) -> Self {
+        self.provenance_formatter = Some(formatter);
+        self
+    }
+
+    /// Disable provenance envelope formatting on `ModelRequest.ephemeral_tail`.
+    pub fn without_provenance_formatter(mut self) -> Self {
+        self.provenance_formatter = None;
+        self
+    }
+
+    /// Configure the tiered error-aware anti-loop S3 contributor.
+    pub fn with_anti_loop(mut self, config: AntiLoopConfig) -> Self {
+        self.anti_loop = config;
+        self
+    }
+
+    /// Disable the tiered error-aware anti-loop S3 contributor.
+    pub fn without_anti_loop(mut self) -> Self {
+        self.anti_loop = AntiLoopConfig::disabled();
         self
     }
 
