@@ -198,7 +198,7 @@ impl Middleware for CompactionMiddleware {
         let max_retries = self.max_overflow_retries;
         let check_before_call = self.check_before_call;
         let estimator = self.estimator.clone();
-        let cancel = request.cancel.clone();
+        let cancel = request.attempt.cancel.clone();
 
         Box::pin(
             async_stream::stream! {

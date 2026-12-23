@@ -44,7 +44,7 @@ fn request_with_s3_envelopes(s2_messages: Vec<Message>, s3_messages: Vec<Message
             parameters: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
         }],
         params: ModelParams::default(),
-        cancel: CancellationToken::new(),
+        attempt: loom_core::ModelAttemptContext::from_cancel(CancellationToken::new()),
         prompt_cache_key: Some("session-stable".into()),
         ..Default::default()
     }

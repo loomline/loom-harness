@@ -95,7 +95,9 @@ impl Translator {
             let reason = match event {
                 AgentEvent::AgentEnd { reason } => match reason {
                     AgentEndReason::Cancelled | AgentEndReason::Error => Some(reason.clone()),
-                    AgentEndReason::Completed | AgentEndReason::MaxTurns => None,
+                    AgentEndReason::Completed
+                    | AgentEndReason::MaxTurns
+                    | AgentEndReason::Suspended => None,
                 },
                 AgentEvent::Error { .. } => Some(AgentEndReason::Error),
                 _ => None,
@@ -267,7 +269,9 @@ impl Translator {
                     // synthesized turn_end; normal completion leaves reason unset.
                     let reason = match reason {
                         AgentEndReason::Cancelled | AgentEndReason::Error => Some(reason.clone()),
-                        AgentEndReason::Completed | AgentEndReason::MaxTurns => None,
+                        AgentEndReason::Completed
+                        | AgentEndReason::MaxTurns
+                        | AgentEndReason::Suspended => None,
                     };
                     events.push(SessionEvent::TurnEnd {
                         turn_id: self.turn_id.clone(),

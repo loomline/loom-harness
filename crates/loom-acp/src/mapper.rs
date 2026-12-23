@@ -130,7 +130,9 @@ impl EventMapper {
                 let stop = match reason {
                     AgentEndReason::Cancelled => AcpStopReason::Cancelled,
                     AgentEndReason::Error => AcpStopReason::Refusal,
-                    AgentEndReason::Completed | AgentEndReason::MaxTurns => {
+                    AgentEndReason::Completed
+                    | AgentEndReason::MaxTurns
+                    | AgentEndReason::Suspended => {
                         self.turn_end_stop.unwrap_or(AcpStopReason::EndTurn)
                     }
                 };
@@ -370,7 +372,7 @@ fn agent_end_reason_stop(reason: &AgentEndReason) -> Option<AcpStopReason> {
     match reason {
         AgentEndReason::Cancelled => Some(AcpStopReason::Cancelled),
         AgentEndReason::Error => Some(AcpStopReason::Refusal),
-        AgentEndReason::Completed | AgentEndReason::MaxTurns => None,
+        AgentEndReason::Completed | AgentEndReason::MaxTurns | AgentEndReason::Suspended => None,
     }
 }
 

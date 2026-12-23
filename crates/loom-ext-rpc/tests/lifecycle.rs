@@ -36,6 +36,7 @@ async fn cancellation_returns_promptly_sends_cancel_and_stays_usable() {
                 cancel: token,
                 updates: None,
                 nested_depth: 0,
+                ..Default::default()
             },
         )
         .await;

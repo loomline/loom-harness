@@ -43,6 +43,7 @@ pub enum ErrorKind {
     ToolError,
     ToolTimeout,
     Cancelled,
+    Conflict,
     Config,
     Session,
     Internal,
@@ -138,6 +139,42 @@ impl LoomError {
 
     pub fn cancel() -> Self {
         Self::new(ErrorKind::Cancelled, "cancelled").with_retryable(false)
+    }
+
+    pub fn state_conflict(msg: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Conflict, msg)
+            .with_retryable(false)
+            .with_details(serde_json::json!({ "code": "state_conflict" }))
+    }
+
+    pub fn context_lease_expired(msg: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Permission, msg)
+            .with_retryable(false)
+            .with_details(serde_json::json!({ "code": "context_lease_expired" }))
+    }
+
+    pub fn deadline_exceeded(msg: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Timeout, msg)
+            .with_retryable(false)
+            .with_details(serde_json::json!({ "code": "deadline_exceeded" }))
+    }
+
+    pub fn session_active(msg: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Conflict, msg)
+            .with_retryable(false)
+            .with_details(serde_json::json!({ "code": "session_active" }))
+    }
+
+    pub fn writer_fenced(msg: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Conflict, msg)
+            .with_retryable(false)
+            .with_details(serde_json::json!({ "code": "writer_fenced" }))
+    }
+
+    pub fn stale_revision(msg: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Conflict, msg)
+            .with_retryable(false)
+            .with_details(serde_json::json!({ "code": "stale_revision" }))
     }
 
     pub fn with_retryable(mut self, retryable: bool) -> Self {

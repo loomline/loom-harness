@@ -359,7 +359,7 @@ impl JobExecutor for RuntimeJobExecutor {
             messages: parsed.messages,
             tools: Vec::new(),
             params,
-            cancel: cancel.clone(),
+            attempt: loom_core::ModelAttemptContext::from_cancel(cancel.clone()),
             ..Default::default()
         };
         let timeout = self.settings.model_job_timeout();

@@ -65,7 +65,7 @@ fn request(messages: Vec<Message>) -> ModelRequest {
         messages,
         tools: vec![],
         params: Default::default(),
-        cancel: CancellationToken::new(),
+        attempt: loom_core::ModelAttemptContext::from_cancel(CancellationToken::new()),
         ..Default::default()
     }
 }

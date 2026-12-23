@@ -23,7 +23,7 @@ fn request(messages: Vec<Message>, params: ModelParams) -> ModelRequest {
         messages,
         tools: vec![],
         params,
-        cancel: CancellationToken::new(),
+        attempt: loom_core::ModelAttemptContext::from_cancel(CancellationToken::new()),
         ..Default::default()
     }
 }
@@ -35,7 +35,7 @@ fn stream_request(model: &str) -> ModelRequest {
         messages: vec![Message::user("hello")],
         tools: vec![],
         params: ModelParams::default(),
-        cancel: CancellationToken::new(),
+        attempt: loom_core::ModelAttemptContext::from_cancel(CancellationToken::new()),
         ..Default::default()
     }
 }
@@ -545,7 +545,7 @@ async fn cancel_interrupts_oauth_refresh_during_header_resolution() {
         .with_auth(auth)
         .with_base_url(server.uri());
     let request = stream_request("claude-sonnet-4-5");
-    let cancel = request.cancel.clone();
+    let cancel = request.attempt.cancel.clone();
     let task = tokio::spawn(async move { provider.stream(request).collect::<Vec<_>>().await });
     tokio::time::sleep(Duration::from_millis(50)).await;
     cancel.cancel();
@@ -575,7 +575,7 @@ async fn cancel_interrupts_provider_error_body_read() {
     });
     let provider = AnthropicProvider::new("test-key").with_base_url(format!("http://{addr}"));
     let request = stream_request("claude-sonnet-4-5");
-    let cancel = request.cancel.clone();
+    let cancel = request.attempt.cancel.clone();
     let task = tokio::spawn(async move { provider.stream(request).collect::<Vec<_>>().await });
     tokio::time::sleep(Duration::from_millis(100)).await;
     cancel.cancel();
@@ -617,7 +617,7 @@ async fn cancel_interrupts_count_tokens_header_resolution() {
         .with_auth(auth)
         .with_base_url(server.uri());
     let req = stream_request("claude-sonnet-4-5");
-    let cancel = req.cancel.clone();
+    let cancel = req.attempt.cancel.clone();
     let task = tokio::spawn(async move { provider.count_tokens(&req).await });
     tokio::time::sleep(Duration::from_millis(50)).await;
     cancel.cancel();

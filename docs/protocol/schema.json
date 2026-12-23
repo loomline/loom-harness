@@ -23,7 +23,8 @@
         "completed",
         "cancelled",
         "error",
-        "max_turns"
+        "max_turns",
+        "suspended"
       ],
       "type": "string"
     },
@@ -518,6 +519,7 @@
             "tool_error",
             "tool_timeout",
             "cancelled",
+            "conflict",
             "config",
             "session",
             "internal"

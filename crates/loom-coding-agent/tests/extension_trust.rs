@@ -197,6 +197,7 @@ loom.register_tool{
         cancel: CancellationToken::new(),
         updates: None,
         nested_depth: 0,
+        ..Default::default()
     };
     let result = futures::executor::block_on(where_tool.execute(json!({}), ctx));
     assert_eq!(
@@ -236,6 +237,7 @@ loom.register_tool{
         cancel: CancellationToken::new(),
         updates: None,
         nested_depth: 0,
+        ..Default::default()
     };
     let result = futures::executor::block_on(where_tool.execute(json!({}), ctx));
     assert_eq!(

@@ -644,7 +644,7 @@ fn resolve_defaults_anthropic_max_tokens_to_catalog_output_limit() {
         messages: vec![Message::user("hi")],
         tools: vec![],
         params: resolved.params,
-        cancel: CancellationToken::new(),
+        attempt: loom_core::ModelAttemptContext::from_cancel(CancellationToken::new()),
         ..Default::default()
     })
     .unwrap();

@@ -131,7 +131,7 @@ impl AnthropicProvider {
             ];
             object.retain(|key, _| COUNTING_FIELDS.contains(&key.as_str()));
         }
-        let cancel = &request.cancel;
+        let cancel = &request.attempt.cancel;
         let headers = request_headers(
             &self.auth,
             &self.client,

@@ -132,6 +132,7 @@ async fn call_tool(generation: &dyn AdapterGeneration, name: &str) -> loom_core:
             cancel: loom_core::CancellationToken::new(),
             updates: None,
             nested_depth: 0,
+            ..Default::default()
         },
     )
     .await

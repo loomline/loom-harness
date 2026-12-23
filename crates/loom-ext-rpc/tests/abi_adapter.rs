@@ -207,6 +207,7 @@ async fn full_lifecycle_tools_commands_hooks_middleware_bus_and_rpc_method() {
                 cancel: CancellationToken::new(),
                 updates: None,
                 nested_depth: 0,
+                ..Default::default()
             },
         )
         .await;
@@ -234,6 +235,7 @@ async fn full_lifecycle_tools_commands_hooks_middleware_bus_and_rpc_method() {
                 cancel: CancellationToken::new(),
                 updates: Some(ToolUpdateSender::new(tx)),
                 nested_depth: 0,
+                ..Default::default()
             },
         )
         .await;
@@ -261,6 +263,7 @@ async fn full_lifecycle_tools_commands_hooks_middleware_bus_and_rpc_method() {
                 cancel: cancel_token,
                 updates: None,
                 nested_depth: 0,
+                ..Default::default()
             },
         )
         .await;
@@ -323,7 +326,7 @@ async fn full_lifecycle_tools_commands_hooks_middleware_bus_and_rpc_method() {
         messages: Vec::new(),
         tools: Vec::new(),
         params: ModelParams::default(),
-        cancel: CancellationToken::new(),
+        attempt: loom_core::ModelAttemptContext::from_cancel(CancellationToken::new()),
         ..Default::default()
     };
     let mut stream = mw
@@ -500,6 +503,7 @@ async fn bidirectional_service_invoke_enforces_authoritative_identity_and_denial
                 cancel: CancellationToken::new(),
                 updates: None,
                 nested_depth: 0,
+                ..Default::default()
             },
         )
         .await;
@@ -537,6 +541,7 @@ async fn bidirectional_service_invoke_enforces_authoritative_identity_and_denial
                 cancel: CancellationToken::new(),
                 updates: None,
                 nested_depth: 0,
+                ..Default::default()
             },
         )
         .await;
@@ -612,6 +617,7 @@ async fn grandchild_inheriting_stdio_does_not_hang_shutdown() {
                 cancel: CancellationToken::new(),
                 updates: None,
                 nested_depth: 0,
+                ..Default::default()
             },
         )
         .await;
@@ -669,6 +675,7 @@ async fn megabyte_newline_free_stderr_flood_does_not_block_or_fail() {
                 cancel: CancellationToken::new(),
                 updates: None,
                 nested_depth: 0,
+                ..Default::default()
             },
         )
         .await;
@@ -692,6 +699,7 @@ async fn megabyte_newline_free_stderr_flood_does_not_block_or_fail() {
                 cancel: CancellationToken::new(),
                 updates: None,
                 nested_depth: 0,
+                ..Default::default()
             },
         )
         .await;
@@ -802,6 +810,7 @@ async fn rpc_nested_tool_service_invoke_strips_depth_and_overwrites_parent_call_
                 cancel: CancellationToken::new(),
                 updates: None,
                 nested_depth: 2,
+                ..Default::default()
             },
         )
         .await;
@@ -865,6 +874,7 @@ impl HostServiceRouter for ReentrantNestedRouter {
                             cancel: CancellationToken::new(),
                             updates: None,
                             nested_depth: 1,
+                            ..Default::default()
                         },
                     )
                     .await;
@@ -921,6 +931,7 @@ async fn rpc_nested_tool_rejects_ancestor_call_id_spoofing() {
                 cancel: CancellationToken::new(),
                 updates: None,
                 nested_depth: 0,
+                ..Default::default()
             },
         )
         .await;

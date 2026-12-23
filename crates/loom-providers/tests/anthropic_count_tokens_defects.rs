@@ -29,7 +29,7 @@ async fn count_tokens_request_drops_generation_only_fields() {
             ])),
             ..Default::default()
         },
-        cancel: CancellationToken::new(),
+        attempt: loom_core::ModelAttemptContext::from_cancel(CancellationToken::new()),
         ..Default::default()
     };
     let estimate = provider.count_tokens(&request).await.unwrap();

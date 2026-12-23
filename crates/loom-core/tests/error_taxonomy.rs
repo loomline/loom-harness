@@ -18,6 +18,7 @@ fn error_kind_and_phase_serialize_snake_case() {
         (ErrorKind::ToolError, "tool_error"),
         (ErrorKind::ToolTimeout, "tool_timeout"),
         (ErrorKind::Cancelled, "cancelled"),
+        (ErrorKind::Conflict, "conflict"),
         (ErrorKind::Config, "config"),
         (ErrorKind::Session, "session"),
         (ErrorKind::Internal, "internal"),
@@ -71,6 +72,7 @@ fn retryable_defaults_follow_error_kind() {
         ErrorKind::ToolError,
         ErrorKind::ToolTimeout,
         ErrorKind::Cancelled,
+        ErrorKind::Conflict,
         ErrorKind::Config,
         ErrorKind::Session,
         ErrorKind::Internal,
@@ -106,6 +108,43 @@ fn constructors_and_builders_set_fields() {
     assert_eq!(cancel.kind, ErrorKind::Cancelled);
     assert_eq!(cancel.message, "cancelled");
     assert!(!cancel.retryable);
+
+    for (err, kind, code) in [
+        (
+            LoomError::state_conflict("dup"),
+            ErrorKind::Conflict,
+            "state_conflict",
+        ),
+        (
+            LoomError::context_lease_expired("expired"),
+            ErrorKind::Permission,
+            "context_lease_expired",
+        ),
+        (
+            LoomError::deadline_exceeded("late"),
+            ErrorKind::Timeout,
+            "deadline_exceeded",
+        ),
+        (
+            LoomError::session_active("busy"),
+            ErrorKind::Conflict,
+            "session_active",
+        ),
+        (
+            LoomError::writer_fenced("stale epoch"),
+            ErrorKind::Conflict,
+            "writer_fenced",
+        ),
+        (
+            LoomError::stale_revision("old rev"),
+            ErrorKind::Conflict,
+            "stale_revision",
+        ),
+    ] {
+        assert_eq!(err.kind, kind);
+        assert!(!err.retryable);
+        assert_eq!(err.details, Some(json!({ "code": code })));
+    }
 
     let err = LoomError::provider("rate limited")
         .with_retry_after_ms(1500)
@@ -195,6 +234,7 @@ fn context_overflow_heuristic_matches_kinds_and_indicators() {
         ErrorKind::Timeout,
         ErrorKind::ToolError,
         ErrorKind::Cancelled,
+        ErrorKind::Conflict,
         ErrorKind::Config,
         ErrorKind::Session,
     ] {

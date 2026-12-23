@@ -56,6 +56,7 @@ fn describe(event: &AgentEvent) -> String {
                 AgentEndReason::Cancelled => "cancelled",
                 AgentEndReason::Error => "error",
                 AgentEndReason::MaxTurns => "max_turns",
+                AgentEndReason::Suspended => "suspended",
             }
         ),
         other => format!("{other:?}"),

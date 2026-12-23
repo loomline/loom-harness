@@ -21,7 +21,7 @@ fn request_with_system(
         messages,
         tools,
         params,
-        cancel: CancellationToken::new(),
+        attempt: loom_core::ModelAttemptContext::from_cancel(CancellationToken::new()),
         ..Default::default()
     }
 }
@@ -670,7 +670,7 @@ async fn pre_cancelled_responses_request_yields_no_events() {
 
     let provider = OpenAiResponsesProvider::from_api_key("test-key").with_base_url(server.uri());
     let request = stream_request("gpt-4.1");
-    request.cancel.cancel();
+    request.attempt.cancel.cancel();
     let events: Vec<ModelEvent> = provider.stream(request).collect().await;
     assert!(events.is_empty());
     assert!(

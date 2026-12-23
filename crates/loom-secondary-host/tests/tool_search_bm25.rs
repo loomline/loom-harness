@@ -112,6 +112,7 @@ async fn secondary_host_uses_bm25_tool_search_lazy_loader_and_persisted_activati
                 cancel: CancellationToken::new(),
                 updates: None,
                 nested_depth: 0,
+                ..Default::default()
             },
         )
         .await;

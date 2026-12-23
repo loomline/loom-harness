@@ -384,7 +384,7 @@ max_output_tokens = 64000
         messages: vec![loom_core::Message::user("hi")],
         tools: vec![],
         params: resolved.params.clone(),
-        cancel: loom_core::CancellationToken::new(),
+        attempt: loom_core::ModelAttemptContext::from_cancel(loom_core::CancellationToken::new()),
         ..Default::default()
     })
     .unwrap();

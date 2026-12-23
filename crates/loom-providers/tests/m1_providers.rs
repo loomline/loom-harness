@@ -18,7 +18,7 @@ fn request_with_content(content: Vec<ContentBlock>) -> ModelRequest {
         messages: vec![Message::new(Role::User, content)],
         tools: vec![],
         params: ModelParams::default(),
-        cancel: CancellationToken::new(),
+        attempt: loom_core::ModelAttemptContext::from_cancel(CancellationToken::new()),
         ..Default::default()
     }
 }
@@ -333,7 +333,7 @@ fn validate_images_checks_decoded_size_and_nested_tool_results() {
         }])],
         tools: vec![],
         params: ModelParams::default(),
-        cancel: CancellationToken::new(),
+        attempt: loom_core::ModelAttemptContext::from_cancel(CancellationToken::new()),
         ..Default::default()
     };
     let err = validate_request_images(&nested, 1024).unwrap_err();
@@ -348,7 +348,7 @@ async fn providers_reject_invalid_image_without_network() {
         messages: vec![Message::new(Role::User, vec![image("image/bmp", "YWJj")])],
         tools: vec![],
         params: ModelParams::default(),
-        cancel: CancellationToken::new(),
+        attempt: loom_core::ModelAttemptContext::from_cancel(CancellationToken::new()),
         ..Default::default()
     };
     let anthropic = AnthropicProvider::new("test-key").with_base_url("http://127.0.0.1:9");
@@ -379,7 +379,7 @@ fn text_request(model: &str) -> ModelRequest {
         messages: vec![Message::user("hello")],
         tools: vec![],
         params: ModelParams::default(),
-        cancel: CancellationToken::new(),
+        attempt: loom_core::ModelAttemptContext::from_cancel(CancellationToken::new()),
         ..Default::default()
     }
 }

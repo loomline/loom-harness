@@ -14,6 +14,7 @@ fn streaming_ctx() -> (
         cancel: CancellationToken::new(),
         updates: Some(ToolUpdateSender::new(tx)),
         nested_depth: 0,
+        ..Default::default()
     };
     (ctx, rx)
 }
@@ -184,6 +185,7 @@ async fn bash_without_update_channel_still_returns_output() {
         cancel: CancellationToken::new(),
         updates: None,
         nested_depth: 0,
+        ..Default::default()
     };
     let result = tool.execute(json!({"command": "printf hi"}), ctx).await;
     assert!(!result.is_error);

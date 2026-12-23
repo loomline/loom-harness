@@ -20,7 +20,7 @@ fn request() -> ModelRequest {
         messages: vec![Message::user("hi")],
         tools: vec![],
         params: Default::default(),
-        cancel: CancellationToken::new(),
+        attempt: loom_core::ModelAttemptContext::from_cancel(CancellationToken::new()),
         ..Default::default()
     }
 }
@@ -265,7 +265,7 @@ fn cancel_during_backoff_ends_with_cancelled() {
     let (next, calls) = make_next(vec![vec![ModelEvent::Error(LoomError::provider("boom"))]]);
     let cancel = CancellationToken::new();
     let mut req = request();
-    req.cancel = cancel.clone();
+    req.attempt.cancel = cancel.clone();
     let mut stream = block_on(middleware.model_call(req, next));
     let first = block_on(stream.next()).unwrap();
     assert!(matches!(
@@ -367,7 +367,7 @@ fn zero_delay_retry_does_not_retry_after_cancel() {
     ]);
     let cancel = CancellationToken::new();
     let mut req = request();
-    req.cancel = cancel.clone();
+    req.attempt.cancel = cancel.clone();
     let mut stream = block_on(middleware.model_call(req, next));
     let first = block_on(stream.next()).unwrap();
     assert!(matches!(first, ModelEvent::RetryStart { attempt: 1, .. }));
@@ -411,7 +411,7 @@ fn cancel_during_inflight_error_reports_cancelled() {
         })
     });
     let mut req = request();
-    req.cancel = cancel.clone();
+    req.attempt.cancel = cancel.clone();
     let stream = block_on(middleware.model_call(req, next));
     let cancel_now = cancel.clone();
     let events = block_on(async {
@@ -458,7 +458,7 @@ fn cancel_during_retry_attempt_error_emits_retry_end_cancelled() {
         })
     });
     let mut req = request();
-    req.cancel = cancel.clone();
+    req.attempt.cancel = cancel.clone();
     let mut stream = block_on(middleware.model_call(req, next));
     let first = block_on(stream.next()).unwrap();
     assert!(matches!(first, ModelEvent::RetryStart { attempt: 1, .. }));
@@ -510,7 +510,7 @@ fn cancel_during_pending_retry_attempt_emits_retry_end_cancelled() {
         })
     });
     let mut req = request();
-    req.cancel = cancel.clone();
+    req.attempt.cancel = cancel.clone();
     let mut stream = block_on(middleware.model_call(req, next));
     let first = block_on(stream.next()).unwrap();
     assert!(matches!(first, ModelEvent::RetryStart { attempt: 1, .. }));

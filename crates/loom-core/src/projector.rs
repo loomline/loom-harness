@@ -11,6 +11,7 @@ use tracing::Instrument;
 use crate::cancellation::CancellationToken;
 use crate::error::{ErrorKind, ErrorPhase, LoomError};
 use crate::event::ModelEvent;
+use crate::execution::ModelAttemptContext;
 use crate::guard::{guard_hook, guard_sync, guarded, panic_error};
 use crate::hooks::{ContextTransform, HookDecision, HookEvent, HookRegistry, RequestContext};
 use crate::message::{Message, Role};
@@ -64,7 +65,7 @@ pub(crate) struct AssembleRequestArgs<'a> {
     pub rendered_system: &'a str,
     pub tool_definitions: &'a [ToolDefinition],
     pub params: &'a ModelParams,
-    pub cancel: &'a CancellationToken,
+    pub attempt: &'a ModelAttemptContext,
     pub projector: &'a dyn RequestProjector,
     pub hooks: &'a HookRegistry,
     pub reprojection_attempt: usize,
@@ -149,7 +150,7 @@ pub(crate) async fn assemble_model_request(
         prompt_cache_key: None,
         tools: args.tool_definitions.to_vec(),
         params: args.params.clone(),
-        cancel: args.cancel.clone(),
+        attempt: args.attempt.clone(),
         reprojection_attempt: args.reprojection_attempt,
         overflow_compaction_attempt: args.overflow_compaction_attempt,
     };

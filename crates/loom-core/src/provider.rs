@@ -4,6 +4,7 @@ use serde_json::Value;
 use crate::cancellation::CancellationToken;
 use crate::error::LoomError;
 use crate::event::ModelEvent;
+use crate::execution::ModelAttemptContext;
 use crate::message::Message;
 use crate::tool::ToolDefinition;
 
@@ -100,7 +101,8 @@ pub struct ModelRequest {
     pub prompt_cache_key: Option<String>,
     pub tools: Vec<ToolDefinition>,
     pub params: ModelParams,
-    pub cancel: CancellationToken,
+    /// Single cancellation and attempt-identity carrier for this model request.
+    pub attempt: ModelAttemptContext,
     /// Number of compaction-triggered re-projections already performed in this
     /// turn (`0` on the initial model attempt).
     pub reprojection_attempt: usize,
@@ -113,6 +115,17 @@ impl ModelRequest {
     /// by S3 (`ephemeral_tail`).
     pub fn all_messages(&self) -> impl Iterator<Item = &Message> {
         self.messages.iter().chain(self.ephemeral_tail.iter())
+    }
+
+    /// Cancellation token for this model attempt.
+    pub fn cancel(&self) -> &CancellationToken {
+        &self.attempt.cancel
+    }
+
+    /// Replace the cancellation token on this request's attempt context.
+    pub fn with_cancel(mut self, cancel: CancellationToken) -> Self {
+        self.attempt.cancel = cancel;
+        self
     }
 }
 

@@ -37,7 +37,7 @@ fn conversation(
         ],
         tools: vec![],
         params: ModelParams::default(),
-        cancel: CancellationToken::new(),
+        attempt: loom_core::ModelAttemptContext::from_cancel(CancellationToken::new()),
         ..Default::default()
     }
 }
@@ -209,7 +209,7 @@ fn request_with_choice(choice: ToolChoice) -> ModelRequest {
             tool_choice: Some(choice),
             ..Default::default()
         },
-        cancel: CancellationToken::new(),
+        attempt: loom_core::ModelAttemptContext::from_cancel(CancellationToken::new()),
         ..Default::default()
     }
 }

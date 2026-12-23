@@ -77,6 +77,7 @@ impl<W: std::io::Write> Renderer<W> {
                     AgentEndReason::Completed | AgentEndReason::Error => {}
                     AgentEndReason::Cancelled => self.write_str("[cancelled]\n"),
                     AgentEndReason::MaxTurns => self.write_str("[stopped: max turns]\n"),
+                    AgentEndReason::Suspended => self.write_str("[suspended]\n"),
                 }
             }
             AgentEvent::AgentStart

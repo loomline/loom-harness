@@ -40,6 +40,7 @@ fn tags(events: &[AgentEvent]) -> Vec<String> {
                     AgentEndReason::Cancelled => "cancelled",
                     AgentEndReason::Error => "error",
                     AgentEndReason::MaxTurns => "max_turns",
+                    AgentEndReason::Suspended => "suspended",
                 }
             ),
             AgentEvent::Error { .. } => "error".to_string(),
@@ -81,7 +82,7 @@ fn sample_request() -> ModelRequest {
         messages: vec![Message::user("hi")],
         tools: vec![],
         params: Default::default(),
-        cancel: CancellationToken::new(),
+        attempt: loom_core::ModelAttemptContext::from_cancel(CancellationToken::new()),
         ..Default::default()
     }
 }
@@ -661,6 +662,7 @@ fn hook_event_tag(event: &HookEvent) -> String {
                 AgentEndReason::Cancelled => "cancelled",
                 AgentEndReason::Error => "error",
                 AgentEndReason::MaxTurns => "max_turns",
+                AgentEndReason::Suspended => "suspended",
             }
         ),
         HookEvent::ModelCallStart { .. } => "model_call_start".into(),

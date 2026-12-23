@@ -48,7 +48,7 @@ async fn loom_base_url_overrides_provider_settings_base_url() {
         messages: vec![Message::user("hi")],
         tools: vec![],
         params: ModelParams::default(),
-        cancel: CancellationToken::new(),
+        attempt: loom_core::ModelAttemptContext::from_cancel(CancellationToken::new()),
         ..Default::default()
     };
     let events: Vec<ModelEvent> = provider.stream(request).collect().await;

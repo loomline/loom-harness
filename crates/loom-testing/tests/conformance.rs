@@ -395,7 +395,7 @@ async fn fixtures_integrate_session_store_ui_backend_and_provider() {
         messages: vec![Message::user("ping")],
         tools: Vec::new(),
         params: Default::default(),
-        cancel: CancellationToken::new(),
+        attempt: loom_core::ModelAttemptContext::from_cancel(CancellationToken::new()),
         ..Default::default()
     };
     let events: Vec<ModelEvent> = provider.stream(request).collect::<Vec<_>>().await;

@@ -136,6 +136,7 @@ pub fn tool_context(call_id: &str) -> ToolContext {
         cancel: CancellationToken::new(),
         updates: None,
         nested_depth: 0,
+        ..Default::default()
     }
 }
 

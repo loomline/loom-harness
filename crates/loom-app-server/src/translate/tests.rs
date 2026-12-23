@@ -264,7 +264,9 @@ fn turn_end_before_abnormal_agent_end_carries_terminal_reason() {
         assert_eq!(events.len(), 2, "turn_end + agent_end for {reason:?}");
         let expected = match reason {
             AgentEndReason::Cancelled | AgentEndReason::Error => Some(reason.clone()),
-            AgentEndReason::Completed | AgentEndReason::MaxTurns => None,
+            AgentEndReason::Completed | AgentEndReason::MaxTurns | AgentEndReason::Suspended => {
+                None
+            }
         };
         assert!(
             matches!(

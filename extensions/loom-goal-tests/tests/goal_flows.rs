@@ -569,6 +569,7 @@ async fn goal_request_context_emits_s3_priority_and_dedupe_metadata() {
                 cancel: CancellationToken::new(),
                 updates: None,
                 nested_depth: 0,
+                ..Default::default()
             },
         )
         .await;

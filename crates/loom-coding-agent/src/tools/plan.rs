@@ -168,6 +168,7 @@ mod tests {
             cancel: CancellationToken::new(),
             updates: None,
             nested_depth: 0,
+            ..Default::default()
         };
         let result = tool.execute(json!({"plan": "new plan"}), ctx).await;
         assert!(result.is_error, "{result:?}");
@@ -196,6 +197,7 @@ mod tests {
             cancel: CancellationToken::new(),
             updates: None,
             nested_depth: 0,
+            ..Default::default()
         };
         let result = tool.execute(json!({"plan": "new plan"}), ctx).await;
         assert!(result.is_error, "{result:?}");

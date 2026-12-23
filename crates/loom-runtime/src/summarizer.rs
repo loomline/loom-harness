@@ -149,7 +149,7 @@ impl ProviderSummarizer {
             messages: vec![Message::user(render_transcript(messages))],
             tools: Vec::new(),
             params: summarizer_params(&self.params),
-            cancel: cancel.clone(),
+            attempt: loom_core::ModelAttemptContext::from_cancel(cancel.clone()),
             ..Default::default()
         };
         let mut stream = self.provider.stream(request);

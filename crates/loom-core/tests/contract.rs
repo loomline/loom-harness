@@ -384,7 +384,7 @@ fn scripted_provider_contract() {
         messages: vec![Message::user("hello")],
         tools: vec![],
         params: ModelParams::default(),
-        cancel: CancellationToken::new(),
+        attempt: loom_core::ModelAttemptContext::from_cancel(CancellationToken::new()),
         ..Default::default()
     };
     let provider: Arc<dyn ModelProvider> = Arc::new(provider);
@@ -401,7 +401,7 @@ fn scripted_provider_contract() {
         messages: vec![],
         tools: vec![],
         params: ModelParams::default(),
-        cancel: CancellationToken::new(),
+        attempt: loom_core::ModelAttemptContext::from_cancel(CancellationToken::new()),
         ..Default::default()
     };
     let events: Vec<ModelEvent> = block_on(async {

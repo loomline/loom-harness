@@ -9,7 +9,7 @@ fn request(params: ModelParams) -> ModelRequest {
         messages: vec![Message::user("hi")],
         tools: vec![],
         params,
-        cancel: CancellationToken::new(),
+        attempt: loom_core::ModelAttemptContext::from_cancel(CancellationToken::new()),
         ..Default::default()
     }
 }

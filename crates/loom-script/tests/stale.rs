@@ -77,6 +77,7 @@ fn tool_ctx(tool_name: &str) -> ToolContext {
         cancel: CancellationToken::new(),
         updates: None,
         nested_depth: 0,
+        ..Default::default()
     }
 }
 

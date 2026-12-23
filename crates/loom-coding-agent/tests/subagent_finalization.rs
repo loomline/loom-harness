@@ -845,6 +845,7 @@ async fn foreground_store_error_finalizer_cleans_worktree_and_deletes_failed_chi
                 cancel: CancellationToken::new(),
                 updates: None,
                 nested_depth: 0,
+                ..Default::default()
             },
         )
         .await;

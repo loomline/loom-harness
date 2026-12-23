@@ -572,6 +572,7 @@ impl RuntimeSession {
             Some(AgentEndReason::Cancelled) => "tool call cancelled",
             Some(AgentEndReason::Error) => "tool call aborted: agent run ended with error",
             Some(AgentEndReason::MaxTurns) => "tool call not completed: maximum turns reached",
+            Some(AgentEndReason::Suspended) => "tool call suspended awaiting resolution",
             Some(AgentEndReason::Completed) | None => "tool call ended without a result",
         };
         let synthetic: Vec<ContentBlock> = pending_calls

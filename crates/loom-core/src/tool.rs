@@ -6,8 +6,12 @@ use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::artifact::ArtifactRef;
 use crate::cancellation::CancellationToken;
 use crate::error::{ErrorKind, LoomError};
+use crate::execution::{
+    Context, ExecutionEffects, ExecutionRef, StateDelta, StateKey, SuspensionRequest,
+};
 pub use crate::message::ToolResult;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -267,9 +271,45 @@ pub struct ToolContext {
     /// Nesting depth of this call: 0 for model-issued calls, incremented for
     /// each host-invoked nested tool call.
     pub nested_depth: usize,
+    /// Stable execution identity for this tool call operation.
+    pub execution: ExecutionRef,
+    /// Physical execution attempt number (1 on initial attempt, incremented on
+    /// resume).
+    pub attempt: u32,
+    /// Optional capability-scoped execution context backed by this call's
+    /// isolated overlay collector.
+    pub context: Option<Context>,
+}
+
+impl Default for ToolContext {
+    fn default() -> Self {
+        Self {
+            call_id: String::new(),
+            tool_name: String::new(),
+            cancel: CancellationToken::new(),
+            updates: None,
+            nested_depth: 0,
+            execution: ExecutionRef::default(),
+            attempt: 1,
+            context: None,
+        }
+    }
 }
 
 impl ToolContext {
+    pub fn new(
+        call_id: impl Into<String>,
+        tool_name: impl Into<String>,
+        cancel: CancellationToken,
+    ) -> Self {
+        Self {
+            call_id: call_id.into(),
+            tool_name: tool_name.into(),
+            cancel,
+            ..Self::default()
+        }
+    }
+
     pub fn is_cancelled(&self) -> bool {
         self.cancel.is_cancelled()
     }
@@ -280,6 +320,152 @@ impl ToolContext {
         self.updates
             .as_ref()
             .is_some_and(|sender| sender.send(update))
+    }
+
+    /// Read a value from the immutable snapshot overlaid with this call's own
+    /// uncommitted deltas.
+    pub fn get_state(&self, key: &StateKey) -> Option<serde_json::Value> {
+        self.context.as_ref().and_then(|ctx| ctx.get_state(key))
+    }
+
+    /// Record a state delta into this call's isolated overlay.
+    pub fn record_state_delta(&self, delta: StateDelta) -> Result<(), LoomError> {
+        let Some(ctx) = &self.context else {
+            return Err(LoomError::new(
+                ErrorKind::Internal,
+                "tool context has no execution overlay attached",
+            ));
+        };
+        ctx.record_state_delta(delta);
+        Ok(())
+    }
+
+    /// Record an artifact reference emitted by this tool call.
+    pub fn record_artifact(&self, artifact: ArtifactRef) -> Result<(), LoomError> {
+        let Some(ctx) = &self.context else {
+            return Err(LoomError::new(
+                ErrorKind::Internal,
+                "tool context has no execution overlay attached",
+            ));
+        };
+        ctx.record_artifact(artifact);
+        Ok(())
+    }
+
+    /// Cooperatively request completion of the current invocation after this
+    /// tool batch settles with matched tool results.
+    pub fn request_end_invocation(&self) {
+        if let Some(ctx) = &self.context {
+            ctx.request_end_invocation();
+        }
+    }
+
+    /// Record a tool-only suspension request on this call's overlay.
+    pub fn request_suspension(&self, request: SuspensionRequest) -> Result<(), LoomError> {
+        let Some(ctx) = &self.context else {
+            return Err(LoomError::new(
+                ErrorKind::Internal,
+                "tool context has no execution overlay attached",
+            ));
+        };
+        ctx.collector().record_suspension(request);
+        Ok(())
+    }
+
+    /// Record a [`SuspensionRequest::ConfirmationRequired`] for this call.
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_confirmation(
+        &self,
+        interaction_id: impl Into<String>,
+        argument_digest: impl Into<String>,
+        reason: impl Into<String>,
+        suggestions: Vec<String>,
+        scope_options: Vec<String>,
+        remaining_timeout_ms: Option<u64>,
+        extension_id: Option<String>,
+        extension_generation: Option<u64>,
+    ) -> Result<(), LoomError> {
+        let operation_id = self
+            .execution
+            .operation_id
+            .clone()
+            .unwrap_or_else(|| self.call_id.clone());
+        self.request_suspension(SuspensionRequest::ConfirmationRequired {
+            interaction_id: interaction_id.into(),
+            tool_call_id: self.call_id.clone(),
+            operation_id,
+            attempt: self.attempt,
+            tool_name: self.tool_name.clone(),
+            argument_digest: argument_digest.into(),
+            reason: reason.into(),
+            suggestions,
+            scope_options,
+            remaining_timeout_ms,
+            extension_id,
+            extension_generation,
+        })
+    }
+
+    /// Record a [`SuspensionRequest::CredentialRequired`] for this call.
+    pub fn request_credential(
+        &self,
+        interaction_id: impl Into<String>,
+        audience: impl Into<String>,
+        scopes: Vec<String>,
+        reason: impl Into<String>,
+        remaining_timeout_ms: Option<u64>,
+    ) -> Result<(), LoomError> {
+        let operation_id = self
+            .execution
+            .operation_id
+            .clone()
+            .unwrap_or_else(|| self.call_id.clone());
+        self.request_suspension(SuspensionRequest::CredentialRequired {
+            interaction_id: interaction_id.into(),
+            tool_call_id: self.call_id.clone(),
+            operation_id,
+            attempt: self.attempt,
+            audience: audience.into(),
+            scopes,
+            reason: reason.into(),
+            remaining_timeout_ms,
+        })
+    }
+
+    /// Record a [`SuspensionRequest::UserInput`] for this call.
+    pub fn request_user_input(
+        &self,
+        interaction_id: impl Into<String>,
+        prompt: impl Into<String>,
+        options: Vec<String>,
+        remaining_timeout_ms: Option<u64>,
+    ) -> Result<(), LoomError> {
+        let operation_id = self
+            .execution
+            .operation_id
+            .clone()
+            .unwrap_or_else(|| self.call_id.clone());
+        self.request_suspension(SuspensionRequest::UserInput {
+            interaction_id: interaction_id.into(),
+            tool_call_id: self.call_id.clone(),
+            operation_id,
+            attempt: self.attempt,
+            prompt: prompt.into(),
+            options,
+            remaining_timeout_ms,
+        })
+    }
+
+    /// Drain buffered effects from this call's overlay, if attached.
+    pub fn take_effects(&self) -> Option<ExecutionEffects> {
+        self.context.as_ref().map(Context::take_effects)
+    }
+
+    /// Discard buffered effects from this call's overlay, if attached.
+    pub fn discard_effects(&self) {
+        if let Some(ctx) = &self.context {
+            ctx.discard_effects();
+        }
     }
 }
 

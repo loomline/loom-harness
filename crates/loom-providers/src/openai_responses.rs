@@ -118,7 +118,7 @@ impl ModelProvider for OpenAiResponsesProvider {
                     return;
                 }
             };
-            let cancel = request.cancel.clone();
+            let cancel = request.attempt.cancel.clone();
             let mut headers = match request_headers(
                 &auth,
                 &client,

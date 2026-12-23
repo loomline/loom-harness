@@ -294,6 +294,7 @@ fn end_reason_name(reason: &AgentEndReason) -> &'static str {
         AgentEndReason::Cancelled => "cancelled",
         AgentEndReason::Error => "error",
         AgentEndReason::MaxTurns => "max_turns",
+        AgentEndReason::Suspended => "suspended",
     }
 }
 

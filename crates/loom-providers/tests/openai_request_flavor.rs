@@ -36,7 +36,7 @@ fn request_with_tool_turn() -> ModelRequest {
             }),
             ..Default::default()
         },
-        cancel: CancellationToken::new(),
+        attempt: loom_core::ModelAttemptContext::from_cancel(CancellationToken::new()),
         ..Default::default()
     }
 }

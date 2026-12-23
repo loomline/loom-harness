@@ -529,7 +529,7 @@ impl ModelProvider for PendingProvider {
     fn stream(&self, request: ModelRequest) -> ModelStream {
         let _ = self.started.send(());
         let cancelled = self.cancelled.clone();
-        let cancel = request.cancel.clone();
+        let cancel = request.attempt.cancel.clone();
         Box::pin(futures::stream::once(async move {
             cancel.cancelled().await;
             let _ = cancelled.send(());

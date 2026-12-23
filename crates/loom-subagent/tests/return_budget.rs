@@ -322,6 +322,7 @@ async fn respond_to_coordinator_bounds_50k_message_and_spills_to_blob_store() {
         cancel: CancellationToken::new(),
         updates: None,
         nested_depth: 0,
+        ..Default::default()
     };
     let result = tool
         .execute(

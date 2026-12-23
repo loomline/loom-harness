@@ -127,11 +127,14 @@ impl Middleware for RetryMiddleware {
         Box::pin(
             async_stream::stream! {
                 let max_retries = config.max_retries;
-                let cancel = request.cancel.clone();
+                let cancel = request.attempt.cancel.clone();
                 let mut request = request;
                 let mut latest_context_replaced: Option<Vec<crate::message::Message>> = None;
                 let mut attempt: u32 = 0;
                 'retry: loop {
+                    if attempt > 0 {
+                        request.attempt = request.attempt.next_attempt();
+                    }
                     let mut stream = next(request.clone()).await;
                     // Compaction lifecycle notices can precede the provider's
                     // first event when CompactionMiddleware runs inside this

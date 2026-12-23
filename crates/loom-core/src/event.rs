@@ -392,6 +392,7 @@ pub enum AgentEndReason {
     Cancelled,
     Error,
     MaxTurns,
+    Suspended,
 }
 
 #[derive(Debug, Clone, PartialEq)]

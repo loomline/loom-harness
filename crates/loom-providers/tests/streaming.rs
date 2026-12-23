@@ -15,7 +15,7 @@ fn anthropic_request(model: &str) -> ModelRequest {
         messages: vec![Message::user("hello")],
         tools: vec![],
         params: ModelParams::default(),
-        cancel: CancellationToken::new(),
+        attempt: loom_core::ModelAttemptContext::from_cancel(CancellationToken::new()),
         ..Default::default()
     }
 }
@@ -27,7 +27,7 @@ fn openai_request(model: &str) -> ModelRequest {
         messages: vec![Message::user("hello")],
         tools: vec![],
         params: ModelParams::default(),
-        cancel: CancellationToken::new(),
+        attempt: loom_core::ModelAttemptContext::from_cancel(CancellationToken::new()),
         ..Default::default()
     }
 }
@@ -333,7 +333,7 @@ async fn pre_cancelled_anthropic_request_yields_no_events() {
 
     let provider = AnthropicProvider::new("test-key").with_base_url(server.uri());
     let request = anthropic_request("claude-sonnet-4-5");
-    request.cancel.cancel();
+    request.attempt.cancel.cancel();
     let events: Vec<ModelEvent> = provider.stream(request).collect().await;
     assert!(events.is_empty());
     assert!(
@@ -356,7 +356,7 @@ async fn pre_cancelled_openai_request_yields_no_events() {
 
     let provider = OpenAiProvider::new("test-key").with_base_url(format!("{}/v1", server.uri()));
     let request = openai_request("gpt-4o");
-    request.cancel.cancel();
+    request.attempt.cancel.cancel();
     let events: Vec<ModelEvent> = provider.stream(request).collect().await;
     assert!(events.is_empty());
     assert!(

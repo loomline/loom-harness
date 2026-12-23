@@ -45,7 +45,7 @@ fn middleware_forwards_request_cancel_token_to_handler() {
         messages: vec![Message::user("hi")],
         tools: vec![],
         params: Default::default(),
-        cancel: cancel.clone(),
+        attempt: loom_core::ModelAttemptContext::from_cancel(cancel.clone()),
         ..Default::default()
     };
     let next: ModelCallNext = Arc::new(move |_request: ModelRequest| {
@@ -111,7 +111,7 @@ fn proactive_compaction_cancellation_stops_before_provider_call() {
         messages: vec![Message::user("hi")],
         tools: vec![],
         params: Default::default(),
-        cancel: cancel.clone(),
+        attempt: loom_core::ModelAttemptContext::from_cancel(cancel.clone()),
         ..Default::default()
     };
     let calls = Arc::new(AtomicUsize::new(0));
@@ -159,7 +159,7 @@ fn overflow_compaction_cancellation_reports_cancelled_not_overflow() {
         messages: vec![Message::user("hi")],
         tools: vec![],
         params: Default::default(),
-        cancel: cancel.clone(),
+        attempt: loom_core::ModelAttemptContext::from_cancel(cancel.clone()),
         ..Default::default()
     };
     let next: ModelCallNext = Arc::new(move |_request: ModelRequest| {

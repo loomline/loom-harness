@@ -103,6 +103,7 @@ fn error_kinds() -> Value {
         "tool_error",
         "tool_timeout",
         "cancelled",
+        "conflict",
         "config",
         "session",
         "internal",

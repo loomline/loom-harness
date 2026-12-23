@@ -206,6 +206,12 @@ where
                         "agent run ended with an error",
                     ));
                 }
+                Some(AgentEndReason::Suspended) => {
+                    return Err(LoomError::new(
+                        ErrorKind::Internal,
+                        "agent run suspended awaiting resolution",
+                    ));
+                }
                 None => {
                     return Err(LoomError::new(
                         ErrorKind::Internal,

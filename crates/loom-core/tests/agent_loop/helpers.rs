@@ -41,6 +41,7 @@ pub(crate) fn tag(event: &AgentEvent) -> String {
                 AgentEndReason::Cancelled => "cancelled",
                 AgentEndReason::Error => "error",
                 AgentEndReason::MaxTurns => "max_turns",
+                AgentEndReason::Suspended => "suspended",
             }
         ),
         AgentEvent::Error { .. } => "error".to_string(),

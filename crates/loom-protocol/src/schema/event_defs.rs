@@ -90,7 +90,7 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
     );
     add(
         "AgentEndReason",
-        enum_strings(&["completed", "cancelled", "error", "max_turns"]),
+        enum_strings(&["completed", "cancelled", "error", "max_turns", "suspended"]),
     );
     add(
         "RetryOutcome",

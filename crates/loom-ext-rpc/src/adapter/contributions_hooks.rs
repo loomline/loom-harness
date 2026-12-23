@@ -202,7 +202,11 @@ impl Hook for RpcAbiHook {
         }
         let payload = serialize_model_request(request);
         let value = self
-            .call_hook("before_provider_request", payload, Some(&request.cancel))
+            .call_hook(
+                "before_provider_request",
+                payload,
+                Some(&request.attempt.cancel),
+            )
             .await?;
         let response: HookDecisionResponse = serde_json::from_value(value).map_err(|error| {
             LoomError::new(
@@ -445,7 +449,7 @@ impl Middleware for RpcAbiMiddleware {
                 "middleware/model_call",
                 params,
                 self.transport.request_timeout(),
-                Some(&request.cancel),
+                Some(&request.attempt.cancel),
                 None,
             )
             .await
@@ -523,7 +527,7 @@ impl Middleware for RpcAbiMiddleware {
         }
 
         let wrap_response = parsed.wrap_response;
-        let cancel = request.cancel.clone();
+        let cancel = request.attempt.cancel.clone();
         let downstream = next(request).await;
         if !wrap_response {
             return downstream;

@@ -112,7 +112,7 @@ fn make_request(
         ))],
         tools: tools.to_vec(),
         params: ModelParams::default(),
-        cancel: CancellationToken::new(),
+        attempt: loom_core::ModelAttemptContext::from_cancel(CancellationToken::new()),
         prompt_cache_key: Some(cache_key.to_string()),
         ..Default::default()
     }

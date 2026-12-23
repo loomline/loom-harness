@@ -64,7 +64,7 @@ impl ModelProvider for CancelAwareProvider {
             })
             .boxed();
         }
-        let cancel = request.cancel;
+        let cancel = request.attempt.cancel;
         let delta = self.delta;
         let terminal = self.terminal;
         let started = self.started.clone();
@@ -277,7 +277,7 @@ fn request(cancel: CancellationToken) -> ModelRequest {
         messages: vec![Message::user("hi")],
         tools: vec![],
         params: Default::default(),
-        cancel,
+        attempt: loom_core::ModelAttemptContext::from_cancel(cancel),
         ..Default::default()
     }
 }

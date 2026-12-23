@@ -186,6 +186,7 @@ fn tool_ctx(name: &str) -> ToolContext {
         cancel: CancellationToken::new(),
         updates: None,
         nested_depth: 0,
+        ..Default::default()
     }
 }
 
@@ -249,7 +250,7 @@ loom.register_provider{
         messages: vec![Message::user("hi")],
         tools: Vec::new(),
         params: ModelParams::default(),
-        cancel: CancellationToken::new(),
+        attempt: loom_core::ModelAttemptContext::from_cancel(CancellationToken::new()),
         ..Default::default()
     };
     let events: Vec<ModelEvent> = providers[0].provider.stream(req.clone()).collect().await;
@@ -371,7 +372,7 @@ end)
         messages: messages.clone(),
         tools: Vec::new(),
         params: ModelParams::default(),
-        cancel: CancellationToken::new(),
+        attempt: loom_core::ModelAttemptContext::from_cancel(CancellationToken::new()),
         ..Default::default()
     };
     hook.before_provider_request(&mut req).await.unwrap();

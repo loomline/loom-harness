@@ -10,6 +10,7 @@ mod assistant;
 pub mod cancellation;
 pub mod error;
 pub mod event;
+pub mod execution;
 mod guard;
 pub mod hooks;
 pub mod interaction;
@@ -39,6 +40,18 @@ pub use error::{ErrorInfo, ErrorKind, ErrorPhase, LoomError};
 pub use event::{
     AgentEndReason, AgentEvent, CompactionOutcome, CompactionTrigger, MessageDelta, ModelEvent,
     RetryOutcome,
+};
+pub use execution::{
+    AgentEventEnvelope, CommitSeq, Context, Deadline, DrainSignal, EffectCollector,
+    EffectCommitPort, ExecutionBudget, ExecutionBudgetHandle, ExecutionControl, ExecutionEffects,
+    ExecutionEnvelope, ExecutionFrame, ExecutionRef, ExecutionServices, ExecutionTrigger,
+    InvocationContext, InvocationIdentity, MAX_BAGGAGE_ENTRIES, MAX_BAGGAGE_KEY_LEN,
+    MAX_BAGGAGE_VALUE_LEN, MAX_TRACEPARENT_LEN, MemoryStateAccessor, MergedBatchEffects,
+    ModelAttemptContext, NoopExecutionServices, NoopOperationCommitPort, NoopStateAccessor,
+    OperationCommitPort, OperationIntentRecord, OperationKind, OperationOutcomeRecord,
+    OperationOutcomeStatus, ReadonlyContext, ReplaySafety, StateAccessor, StateDelta, StateKey,
+    StateOperation, StateScope, SuspensionRequest, TraceContext, canonical_arguments_digest,
+    canonical_json, merge_batch_effects, sha256_hex,
 };
 pub use hooks::{
     ContextItem, ContextTransform, Hook, HookDecision, HookEvent, HookRegistry,

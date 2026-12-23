@@ -435,7 +435,6 @@ impl RuntimeSession {
                 messages: session.project()?,
                 tools: self.toolkit.active_definitions(),
                 params: self.resolved.params.clone(),
-                cancel: CancellationToken::new(),
                 ..Default::default()
             };
             let local_estimate = loom_compaction::estimate_request_tokens(&request);

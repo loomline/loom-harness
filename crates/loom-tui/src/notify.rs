@@ -419,6 +419,7 @@ impl NotificationTrigger {
                 AgentEndReason::Completed => Some("agent completed".to_string()),
                 AgentEndReason::Error => Some("agent failed: error".to_string()),
                 AgentEndReason::MaxTurns => Some("agent failed: max turns".to_string()),
+                AgentEndReason::Suspended => Some("agent waiting for resolution".to_string()),
                 AgentEndReason::Cancelled => None,
             },
         }

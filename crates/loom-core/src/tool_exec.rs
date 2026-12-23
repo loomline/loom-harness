@@ -8,6 +8,10 @@ use tracing::Instrument;
 use crate::agent::AgentConfig;
 use crate::cancellation::CancellationToken;
 use crate::error::{ErrorKind, ErrorPhase, LoomError};
+use crate::execution::{
+    Deadline, EffectCommitPort, ExecutionEffects, ExecutionFrame, ExecutionRef, InvocationContext,
+    OperationCommitPort, OperationKind,
+};
 use crate::guard::{guard_hook, guard_sync, guarded};
 use crate::hooks::{HookDecision, HookRegistry, ToolCallContext, ToolCallPayload};
 use crate::message::ToolResult;
@@ -29,10 +33,16 @@ pub(crate) struct ToolExec {
     pub(crate) config: AgentConfig,
     pub(crate) cancel: CancellationToken,
     pub(crate) nested_depth: usize,
+    pub(crate) invocation: InvocationContext,
+    pub(crate) operation_commit: Option<Arc<dyn OperationCommitPort>>,
+    pub(crate) effect_commit: Option<Arc<dyn EffectCommitPort>>,
 }
 
 pub(crate) enum ToolOutcome {
-    Done { result: ToolResult },
+    Done {
+        result: ToolResult,
+        effects: Box<ExecutionEffects>,
+    },
     Cancelled,
 }
 
@@ -471,6 +481,8 @@ pub(crate) async fn execute_tool_call(
     tool: Arc<dyn Tool>,
     ctx: ToolCallContext,
     updates: Option<ToolUpdateSender>,
+    operation_execution: ExecutionRef,
+    attempt: u32,
 ) -> ToolOutcome {
     // Debug-level span: the library only emits spans and the host decides
     // filtering, so embedding hosts stay quiet unless they opt in.
@@ -478,12 +490,14 @@ pub(crate) async fn execute_tool_call(
         "tool.call",
         tool = %ctx.tool_name,
         call_id = %ctx.call_id,
+        operation_id = ?operation_execution.operation_id,
+        attempt,
         is_error = tracing::field::Empty,
     );
-    let outcome = execute_tool_call_inner(exec, tool, ctx, updates)
+    let outcome = execute_tool_call_inner(exec, tool, ctx, updates, operation_execution, attempt)
         .instrument(span.clone())
         .await;
-    if let ToolOutcome::Done { result } = &outcome {
+    if let ToolOutcome::Done { result, .. } = &outcome {
         span.record("is_error", result.is_error);
     }
     outcome
@@ -494,6 +508,8 @@ async fn execute_tool_call_inner(
     tool: Arc<dyn Tool>,
     ctx: ToolCallContext,
     updates: Option<ToolUpdateSender>,
+    operation_execution: ExecutionRef,
+    attempt: u32,
 ) -> ToolOutcome {
     let ToolExec {
         origins,
@@ -522,6 +538,7 @@ async fn execute_tool_call_inner(
                     error.clone(),
                     format!("tool metadata error: {error}"),
                 ),
+                effects: Box::default(),
             };
         }
     };
@@ -543,6 +560,22 @@ async fn execute_tool_call_inner(
     let parent_cancel = (*cancel).clone();
     let body_tool = tool.clone();
     let nested_depth = exec.nested_depth;
+    let op_kind = if nested_depth > 0 {
+        OperationKind::NestedTool
+    } else {
+        OperationKind::Tool
+    };
+    let op_ctx = exec.invocation.operation_context(
+        operation_execution.clone(),
+        ExecutionFrame::Operation {
+            kind: op_kind,
+            attempt,
+        },
+        tool_cancel.clone(),
+        deadline.map(Deadline::from_instant),
+    );
+    let op_ctx_for_call = op_ctx.clone();
+    let op_exec_for_call = operation_execution.clone();
     // Shared across the middleware onion so after_tool_call can tell whether
     // the body actually returned and which context it executed with.
     #[derive(Default)]
@@ -576,6 +609,9 @@ async fn execute_tool_call_inner(
                 cancel: call.cancel,
                 updates: updates_for_call,
                 nested_depth,
+                execution: op_exec_for_call,
+                attempt,
+                context: Some(op_ctx_for_call),
             };
             let result = body_tool.execute(call.arguments, tool_ctx).await;
             let mut state = body_state_for_call
@@ -662,26 +698,30 @@ async fn execute_tool_call_inner(
         || cancel.is_cancelled()
         || (!child_cancelled_by_executor && tool_cancel.is_cancelled())
     {
+        op_ctx.discard_effects();
         // Cancellation may race a ready body or be requested by the body
         // itself; cancelled calls end as cancelled and never run after hooks.
         return ToolOutcome::Cancelled;
     }
 
-    if finished && body_ran {
+    let is_suspended = finished && body_ran && op_ctx.collector().has_suspension();
+    if finished && body_ran && !is_suspended {
         // Hooks observe the context the body executed with, including any
-        // middleware rewrite, and never run for short-circuited calls. The
-        // post-hook stays inside the same timeout/cancellation budget as the
-        // body so a hanging hook cannot strand the call.
+        // middleware rewrite, and never run for short-circuited or suspended
+        // calls. The post-hook stays inside the same timeout/cancellation
+        // budget as the body so a hanging hook cannot strand the call.
         let after_call = executed_call.as_ref().unwrap_or(&ctx);
         let after_payload = match build_payload(after_call, &tool, origins) {
             Ok(payload) => payload,
             Err(error) => {
+                op_ctx.discard_effects();
                 cancel_guard.disarm();
                 return ToolOutcome::Done {
                     result: ToolResult::with_error(
                         error.clone(),
                         format!("tool metadata error: {error}"),
                     ),
+                    effects: Box::default(),
                 };
             }
         };
@@ -719,10 +759,12 @@ async fn execute_tool_call_inner(
                 result = ToolResult::with_error(e.clone(), format!("tool hook error: {e}"));
             }
             AfterHookOutcome::Cancelled => {
+                op_ctx.discard_effects();
                 tool_cancel.cancel();
                 return ToolOutcome::Cancelled;
             }
             AfterHookOutcome::TimedOut => {
+                op_ctx.discard_effects();
                 if cancel.is_cancelled() || tool_cancel.is_cancelled() {
                     tool_cancel.cancel();
                     return ToolOutcome::Cancelled;
@@ -735,14 +777,26 @@ async fn execute_tool_call_inner(
                         ErrorKind::ToolTimeout,
                         format!("tool timed out after {}s", d.as_secs_f64()),
                     ),
+                    effects: Box::default(),
                 };
             }
         }
         if cancel.is_cancelled() || tool_cancel.is_cancelled() {
+            op_ctx.discard_effects();
             return ToolOutcome::Cancelled;
         }
     }
 
+    let effects = if finished && body_ran {
+        op_ctx.take_effects()
+    } else {
+        op_ctx.discard_effects();
+        ExecutionEffects::default()
+    };
+
     cancel_guard.disarm();
-    ToolOutcome::Done { result }
+    ToolOutcome::Done {
+        result,
+        effects: Box::new(effects),
+    }
 }

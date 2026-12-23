@@ -92,7 +92,7 @@ impl ModelProvider for BlockingProvider {
     }
 
     fn stream(&self, request: ModelRequest) -> ModelStream {
-        let cancel = request.cancel.clone();
+        let cancel = request.attempt.cancel.clone();
         self.requests.lock().unwrap().push(request);
         Box::pin(futures::stream::once(async move {
             cancel.cancelled().await;
@@ -196,7 +196,7 @@ async fn run_turn_cancels_pretoken_compaction_promptly() {
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
     assert!(
-        requests[0].cancel.is_cancelled(),
+        requests[0].attempt.cancel.is_cancelled(),
         "summarizer request must carry the turn cancellation token"
     );
 }
@@ -231,7 +231,7 @@ async fn compact_with_cancel_aborts_blocking_summarizer() {
     assert_eq!(error.kind, ErrorKind::Cancelled, "{error:?}");
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
-    assert!(requests[0].cancel.is_cancelled());
+    assert!(requests[0].attempt.cancel.is_cancelled());
     assert!(
         !session
             .load_session()
@@ -273,6 +273,6 @@ async fn fork_with_cancel_aborts_blocking_summarizer() {
     assert_eq!(error.kind, ErrorKind::Cancelled, "{error:?}");
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
-    assert!(requests[0].cancel.is_cancelled());
+    assert!(requests[0].attempt.cancel.is_cancelled());
     assert_eq!(session.load_session().unwrap().leaf, leaf_before);
 }

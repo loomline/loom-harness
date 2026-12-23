@@ -25,7 +25,7 @@ fn request_with_system(
         messages,
         tools,
         params,
-        cancel: CancellationToken::new(),
+        attempt: loom_core::ModelAttemptContext::from_cancel(CancellationToken::new()),
         ..Default::default()
     }
 }

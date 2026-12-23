@@ -167,7 +167,7 @@ impl SessionBackend for ScriptedBackend {
                 messages: history.clone(),
                 tools: Vec::new(),
                 params: ModelParams::default(),
-                cancel: cancel.clone(),
+                attempt: loom_core::ModelAttemptContext::from_cancel(cancel.clone()),
                 ..Default::default()
             };
             let stream = self.provider.stream(request);
