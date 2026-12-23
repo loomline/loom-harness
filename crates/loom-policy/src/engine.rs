@@ -3,20 +3,60 @@ use std::path::{Path, PathBuf};
 use loom_core::{PermissionDecision, PermissionMode, PermissionPolicy, PermissionRequest};
 use serde::{Deserialize, Serialize};
 
+use crate::command_rules::{
+    all_subcommands_match, command_matches_for_allow, command_matches_for_restrict,
+    has_compound_syntax,
+};
 use crate::danger::{
     annotated_command, annotated_workdir, dangerous_command_reason_for_with_workdir,
 };
 use crate::glob::{GlobMode, glob_match};
+use crate::path_match::{
+    is_outside_workspace, is_protected_path, is_target_symlink, normalize_workdir_path,
+    normalize_workdir_pattern, path_matches_rule, strip_leading_escaped_dot_slash,
+};
 
-/// Explicit policy rule. Rules are evaluated in order before mode-based
-/// fallback so hosts can carve out exceptions (for example allow a known-safe
-/// shell command without prompting).
+/// Authority source of a [`PermissionRule`].
+///
+/// Ordered from lowest to highest precedence:
+/// `Grant < Session < Project < User < Cli < Managed`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleSource {
+    Grant,
+    Session,
+    Project,
+    #[default]
+    User,
+    Cli,
+    Managed,
+}
+
+impl RuleSource {
+    fn is_default(source: &Self) -> bool {
+        *source == Self::User
+    }
+}
+
+/// Explicit policy rule. All matching rules are evaluated with `deny > ask > allow`
+/// precedence across sources; within one decision, higher [`RuleSource`]
+/// priority wins (first rule on ties).
+///
+/// Unknown fields are rejected on deserialization so typos such as `commandn`
+/// fail load instead of widening a rule to the whole tool.
 ///
 /// A rule matches a request when `tool` is `"*"` or equals the request's tool
 /// name and *every* specified matcher (`argument_contains`, `command`, `path`,
 /// `workdir`) also matches; unspecified matchers do not constrain the rule.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PermissionRule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "RuleSource::is_default")]
+    pub source: RuleSource,
     pub tool: String,
     /// Substring match against the JSON-serialized request arguments. Kept for
     /// backward compatibility with rules written before typed matchers existed.
@@ -25,16 +65,18 @@ pub struct PermissionRule {
     /// Glob over the shell command argument: the key named by
     /// `annotations.shell_command_arg` when present, else `command`. `*`
     /// matches any sequence including `/` because commands are free-form text,
-    /// and `?` matches one character. A request without a string argument at
-    /// that key never matches a rule that specifies this field.
+    /// and `?` matches one character. Compound commands require every
+    /// subcommand to match for `Allow`, and match if any subcommand matches
+    /// for `Deny`/`Ask`. A request without a string argument at that key never
+    /// matches a rule that specifies this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
     /// Glob over the `path` argument of a file tool, after stripping a leading
     /// `./` from both the pattern and the request path. `*` and `?` stay within
     /// one path segment (never crossing `/`); `**` matches across segments, and
     /// `**/` may match zero segments, so `src/**` covers `src/a.rs` and
-    /// `**/*.lock` covers `Cargo.lock`. A request without a string `path`
-    /// argument never matches a rule that specifies this field.
+    /// `**/*.lock` covers `Cargo.lock`. Both requested and symlink-resolved
+    /// paths must match for `Allow`; either matching triggers `Deny`/`Ask`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     /// Glob over the working directory argument named by
@@ -50,6 +92,8 @@ pub struct PermissionRule {
 impl PermissionRule {
     pub fn new(tool: impl Into<String>, decision: PermissionDecision) -> Self {
         Self {
+            id: None,
+            source: RuleSource::default(),
             tool: tool.into(),
             argument_contains: None,
             command: None,
@@ -57,6 +101,16 @@ impl PermissionRule {
             workdir: None,
             decision,
         }
+    }
+
+    pub fn with_id(mut self, id: impl Into<String>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+
+    pub fn with_source(mut self, source: RuleSource) -> Self {
+        self.source = source;
+        self
     }
 
     pub fn with_argument_contains(mut self, pattern: impl Into<String>) -> Self {
@@ -88,6 +142,34 @@ impl PermissionRule {
         request: &PermissionRequest,
         workspace_root: Option<&Path>,
     ) -> bool {
+        let is_allow = matches!(self.decision, PermissionDecision::Allow);
+        if !self.matches_non_command(request, workspace_root, is_allow) {
+            return false;
+        }
+        if let Some(pattern) = &self.command {
+            let Some(command) = annotated_command(
+                &request.arguments,
+                request.annotations.shell_command_arg.as_deref(),
+            ) else {
+                return false;
+            };
+            if is_allow {
+                if !command_matches_for_allow(pattern, command) {
+                    return false;
+                }
+            } else if !command_matches_for_restrict(pattern, command) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn matches_non_command(
+        &self,
+        request: &PermissionRequest,
+        workspace_root: Option<&Path>,
+        match_all_paths: bool,
+    ) -> bool {
         if self.tool != "*" && self.tool != request.tool_name {
             return false;
         }
@@ -97,25 +179,12 @@ impl PermissionRule {
                 return false;
             }
         }
-        if let Some(pattern) = &self.command {
-            let Some(command) = annotated_command(
-                &request.arguments,
-                request.annotations.shell_command_arg.as_deref(),
-            ) else {
-                return false;
-            };
-            if !glob_match(pattern, command, GlobMode::Command) {
-                return false;
-            }
-        }
         if let Some(pattern) = &self.path {
             let path_key = request.annotations.path_arg.as_deref().unwrap_or("path");
             let Some(path) = request.arguments.get(path_key).and_then(|v| v.as_str()) else {
                 return false;
             };
-            let path = normalize_path(path);
-            let pattern = normalize_path(strip_leading_escaped_dot_slash(pattern));
-            if !glob_match(&pattern, &path, GlobMode::Path) {
+            if !path_matches_rule(pattern, path, workspace_root, match_all_paths) {
                 return false;
             }
         }
@@ -137,113 +206,12 @@ impl PermissionRule {
     }
 }
 
-fn is_absolute_normalized_path(raw: &str) -> bool {
-    raw.starts_with('/')
-        || (raw.len() >= 2 && raw.as_bytes()[0].is_ascii_alphabetic() && raw.as_bytes()[1] == b':')
-}
-
-/// Normalize a working directory path lexically, resolving relative paths
-/// against `workspace_root` when supplied.
-fn normalize_workdir_path(raw: &str, workspace_root: Option<&Path>) -> String {
-    let raw = raw.replace('\\', "/");
-    let raw = raw.as_str();
-    if let Some(root) = workspace_root
-        && !is_absolute_normalized_path(raw)
-    {
-        let root_str = root.to_string_lossy().replace('\\', "/");
-        let joined = format!("{}/{}", root_str.trim_end_matches('/'), raw);
-        return normalize_path(&joined);
-    }
-    normalize_path(raw)
-}
-
-/// Normalize a `PermissionRule.workdir` glob pattern without rooting
-/// unanchored wildcards (such as `*` or `**/*`) under `workspace_root`.
-fn normalize_workdir_pattern(raw: &str, workspace_root: Option<&Path>) -> String {
-    let normalized = raw.replace('\\', "/");
-    if normalized == "*" || normalized == "**" || normalized.starts_with("**/") {
-        return normalized;
-    }
-    normalize_workdir_path(&normalized, workspace_root)
-}
-
-/// True when `raw_workdir` resolves outside `workspace_root` lexically or
-/// (when both paths exist on disk) canonically.
-fn is_outside_workspace(raw_workdir: &str, workspace_root: &Path) -> bool {
-    let raw_normalized = raw_workdir.replace('\\', "/");
-    let ws_str = workspace_root.to_string_lossy().replace('\\', "/");
-    let lexical_ws = normalize_path(&ws_str);
-    let lexical_target = normalize_workdir_path(&raw_normalized, Some(workspace_root));
-    if !lexical_within(&lexical_target, &lexical_ws) {
-        return true;
-    }
-    let target_path = Path::new(raw_workdir);
-    let joined = if target_path.is_absolute() {
-        target_path.to_path_buf()
-    } else {
-        workspace_root.join(target_path)
-    };
-    if let (Ok(canon_ws), Ok(canon_target)) = (
-        std::fs::canonicalize(workspace_root),
-        std::fs::canonicalize(&joined),
-    ) && !canon_target.starts_with(&canon_ws)
-    {
-        return true;
-    }
-    false
-}
-
-fn lexical_within(target: &str, root: &str) -> bool {
-    if target == root {
-        return true;
-    }
-    if root == "/" {
-        return target.starts_with('/');
-    }
-    target
-        .strip_prefix(root)
-        .is_some_and(|rest| rest.starts_with('/'))
-}
-
-/// Lexically normalize a path before glob matching so duplicate separators,
-/// `.` segments, and `..` segments cannot dodge deny rules or escape allow
-/// globs (`src/../secrets/key` normalizes to `secrets/key`).
-fn normalize_path(path: &str) -> String {
-    let absolute = path.starts_with('/');
-    let mut segments: Vec<&str> = Vec::new();
-    for segment in path.split('/') {
-        match segment {
-            "" | "." => {}
-            ".." => match segments.last() {
-                Some(last) if *last != ".." => {
-                    segments.pop();
-                }
-                _ if absolute => {}
-                _ => segments.push(".."),
-            },
-            other => segments.push(other),
-        }
-    }
-    if absolute {
-        format!("/{}", segments.join("/"))
-    } else if segments.is_empty() {
-        ".".to_string()
-    } else {
-        segments.join("/")
-    }
-}
-
-/// Hand-written glob patterns may escape the literal dot as `\./`; normalize it
-/// the same way as an unescaped leading `./` so the rule still round-trips.
-fn strip_leading_escaped_dot_slash(pattern: &str) -> &str {
-    pattern.strip_prefix("\\./").unwrap_or(pattern)
-}
-
 #[derive(Debug, Clone)]
 pub struct PolicyEngine {
     mode: PermissionMode,
     rules: Vec<PermissionRule>,
     workspace_root: Option<PathBuf>,
+    protected_paths: Vec<String>,
 }
 
 impl PolicyEngine {
@@ -252,6 +220,7 @@ impl PolicyEngine {
             mode,
             rules: Vec::new(),
             workspace_root: None,
+            protected_paths: Vec::new(),
         }
     }
 
@@ -260,6 +229,7 @@ impl PolicyEngine {
             mode,
             rules,
             workspace_root: None,
+            protected_paths: Vec::new(),
         }
     }
 
@@ -271,6 +241,18 @@ impl PolicyEngine {
     pub fn with_workspace_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.workspace_root = Some(root.into());
         self
+    }
+
+    pub fn with_protected_paths(
+        mut self,
+        paths: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.protected_paths = paths.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn protected_paths(&self) -> &[String] {
+        &self.protected_paths
     }
 
     pub fn workspace_root(&self) -> Option<&Path> {
@@ -289,8 +271,8 @@ impl PolicyEngine {
         &self.rules
     }
 
-    /// True when an explicit ordered rule matches the request, as opposed to
-    /// the mode-based fallback. Hosts that layer extra restrictions (plan mode)
+    /// True when an explicit rule matches the request, as opposed to the
+    /// mode-based fallback. Hosts that layer extra restrictions (plan mode)
     /// use this to keep explicit rules authoritative without re-applying their
     /// mode fallback.
     pub fn has_matching_rule(&self, request: &PermissionRequest) -> bool {
@@ -348,26 +330,107 @@ fn apply_mode(
     }
 }
 
-/// Evaluate a rule list and mode fallback. `widen_ask` is true for live engine
-/// evaluation (bypass turns an explicit `Ask` into `Allow`) and false for
-/// snapshots used as parent policies, where an ask must never widen.
+fn pick_higher<'a>(slot: &mut Option<&'a PermissionRule>, candidate: &'a PermissionRule) {
+    match slot {
+        None => *slot = Some(candidate),
+        Some(current) if candidate.source > current.source => *slot = Some(candidate),
+        Some(_) => {}
+    }
+}
+
+fn request_path_arg(request: &PermissionRequest) -> Option<&str> {
+    let path_key = request.annotations.path_arg.as_deref().unwrap_or("path");
+    request
+        .arguments
+        .get(path_key)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+}
+
+/// Evaluate a rule list and mode fallback using `deny > ask > allow` precedence
+/// across all sources. `widen_ask` is true for live engine evaluation (bypass
+/// turns an explicit `Ask` into `Allow`) and false for snapshots used as parent
+/// policies, where an ask must never widen.
 pub(crate) fn evaluate_policy(
     mode: &PermissionMode,
     rules: &[PermissionRule],
     request: &PermissionRequest,
     widen_ask: bool,
     workspace_root: Option<&Path>,
+    protected_paths: &[String],
 ) -> PermissionDecision {
-    let matched_rule = rules
-        .iter()
-        .find(|rule| rule.matches_in_workspace(request, workspace_root));
+    let mut best_deny: Option<&PermissionRule> = None;
+    let mut best_ask: Option<&PermissionRule> = None;
+    let mut best_allow: Option<&PermissionRule> = None;
+    let mut compound_allow_candidates: Vec<&PermissionRule> = Vec::new();
+    let command = annotated_command(
+        &request.arguments,
+        request.annotations.shell_command_arg.as_deref(),
+    );
+    let is_compound = command.is_some_and(has_compound_syntax);
+
+    for rule in rules {
+        match &rule.decision {
+            PermissionDecision::Deny { .. } => {
+                if rule.matches_in_workspace(request, workspace_root) {
+                    pick_higher(&mut best_deny, rule);
+                }
+            }
+            PermissionDecision::Ask { .. } => {
+                if rule.matches_in_workspace(request, workspace_root) {
+                    pick_higher(&mut best_ask, rule);
+                }
+            }
+            PermissionDecision::Allow => {
+                if rule.matches_in_workspace(request, workspace_root) {
+                    pick_higher(&mut best_allow, rule);
+                } else if is_compound
+                    && rule.command.is_some()
+                    && rule.matches_non_command(request, workspace_root, true)
+                {
+                    compound_allow_candidates.push(rule);
+                }
+            }
+        }
+    }
+
+    // Any matching Deny wins unconditionally, even in bypass mode.
+    if let Some(deny) = best_deny {
+        return deny.decision.clone();
+    }
+
+    // Compound commands may be allowed only if every subcommand matches at
+    // least one applicable Allow rule.
+    if best_allow.is_none()
+        && let Some(cmd) = command
+        && is_compound
+        && !compound_allow_candidates.is_empty()
+    {
+        let patterns: Vec<&str> = compound_allow_candidates
+            .iter()
+            .filter_map(|r| r.command.as_deref())
+            .collect();
+        if all_subcommands_match(cmd, &patterns) {
+            for candidate in compound_allow_candidates {
+                pick_higher(&mut best_allow, candidate);
+            }
+        }
+    }
+
+    let matched_rule = best_ask.or(best_allow);
     let decision = matched_rule
         .map(|rule| rule.decision.clone())
         .unwrap_or_else(|| fallback_for(mode, request, workspace_root));
+
+    let is_bypass = mode.as_str() == PermissionMode::BYPASS;
+    let is_mutating = !request.is_read_only && !request.annotations.read_only_hint;
+    let matched_managed_allow =
+        best_ask.is_none() && best_allow.is_some_and(|rule| rule.source == RuleSource::Managed);
+
     // A broad allow rule must not wave through a dangerous command: the
-    // heuristic escalates any remaining Allow/Ask unless a rule explicitly
-    // denies. Bypass mode deliberately skips the heuristic.
-    let decision = if mode.as_str() != PermissionMode::BYPASS
+    // heuristic escalates any remaining Allow unless a rule explicitly denies.
+    // Bypass mode deliberately skips the heuristic.
+    let decision = if !is_bypass
         && let Some(reason) = dangerous_command_reason_for_with_workdir(
             &request.arguments,
             request.annotations.shell_command_arg.as_deref(),
@@ -383,9 +446,54 @@ pub(crate) fn evaluate_policy(
     } else {
         decision
     };
+
+    // Protected authority-bearing paths and mutating calls targeting symlinks
+    // directly escalate to Ask unless a Managed allow rule or bypass applies.
+    let decision = if !is_bypass
+        && is_mutating
+        && let Some(raw_path) = request_path_arg(request)
+    {
+        if !matched_managed_allow && is_protected_path(raw_path, workspace_root, protected_paths) {
+            match decision {
+                PermissionDecision::Allow => PermissionDecision::ask(format!(
+                    "protected path `{raw_path}` requires approval"
+                )),
+                other => other,
+            }
+        } else if is_target_symlink(raw_path, workspace_root) {
+            match decision {
+                PermissionDecision::Allow => {
+                    PermissionDecision::ask(format!("target path `{raw_path}` is a symlink"))
+                }
+                other => other,
+            }
+        } else {
+            decision
+        }
+    } else {
+        decision
+    };
+
+    // In non-bypass modes, a path escaping `workspace_root` escalates Allow
+    // to Ask unless an Allow rule explicitly matched an outside absolute path.
+    let decision = if !is_bypass
+        && let Some(ws_root) = workspace_root
+        && let Some(raw_path) = request_path_arg(request)
+        && is_outside_workspace(raw_path, ws_root)
+    {
+        match decision {
+            PermissionDecision::Allow => {
+                PermissionDecision::ask(format!("path `{raw_path}` is outside workspace root"))
+            }
+            other => other,
+        }
+    } else {
+        decision
+    };
+
     // In non-bypass modes, a workdir outside `workspace_root` escalates an
     // Allow to Ask unless the matching allow rule explicitly scoped `workdir`.
-    let decision = if mode.as_str() != PermissionMode::BYPASS
+    let decision = if !is_bypass
         && let Some(ws_root) = workspace_root
         && let Some(raw_workdir) = annotated_workdir(
             &request.arguments,
@@ -403,6 +511,7 @@ pub(crate) fn evaluate_policy(
     } else {
         decision
     };
+
     apply_mode(mode, decision, widen_ask)
 }
 
@@ -414,6 +523,7 @@ impl PermissionPolicy for PolicyEngine {
             request,
             true,
             self.workspace_root.as_deref(),
+            &self.protected_paths,
         )
     }
 }

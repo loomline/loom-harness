@@ -28,7 +28,7 @@ use crate::hooks::{HookEvent, ToolCallContext};
 use crate::message::{ContentBlock, StopReason, ToolResult};
 use crate::tool::{Tool, ToolUpdateSender};
 use crate::tool_exec::{
-    PreflightOutcome, ToolExec, ToolOutcome, execute_tool_call, preflight_tool_call,
+    ApprovedCall, PreflightOutcome, ToolExec, ToolOutcome, execute_tool_call, preflight_tool_call,
 };
 
 const TRUNCATED_TOOL_CALL_MESSAGE: &str = "tool call not executed: response was truncated by the token limit; arguments may be incomplete";
@@ -46,6 +46,7 @@ enum PreparedState {
         tool: Arc<dyn Tool>,
         call: ToolCallContext,
         sequential: bool,
+        approved: ApprovedCall,
     },
     Result(ToolResult),
 }
@@ -269,6 +270,7 @@ pub(crate) fn run_tool_batch(
                 call.name.clone(),
                 call.arguments.clone(),
                 call.arguments_error.clone(),
+                &op_execs[index],
             )
             .await
             {
@@ -284,6 +286,7 @@ pub(crate) fn run_tool_batch(
                     tool,
                     call: ctx,
                     sequential,
+                    approved,
                 } => {
                     prepared.push(PreparedCall {
                         index,
@@ -291,6 +294,7 @@ pub(crate) fn run_tool_batch(
                             tool,
                             call: ctx,
                             sequential,
+                            approved,
                         },
                     });
                 }
@@ -394,7 +398,12 @@ pub(crate) fn run_tool_batch(
                                 break 'sequential;
                             }
                         }
-                        PreparedState::Execute { tool, call: ctx, .. } => {
+                        PreparedState::Execute {
+                            tool,
+                            call: ctx,
+                            approved,
+                            ..
+                        } => {
                             let (tx, mut rx) =
                                 futures::channel::mpsc::unbounded::<Value>();
                             let mut call_fut = Box::pin(
@@ -405,6 +414,7 @@ pub(crate) fn run_tool_batch(
                                     Some(ToolUpdateSender::new(tx)),
                                     op_execs[index].clone(),
                                     1,
+                                    approved,
                                 )
                                 .instrument(turn_span.clone()),
                             );
@@ -590,7 +600,12 @@ pub(crate) fn run_tool_batch(
                                 break;
                             }
                         }
-                        PreparedState::Execute { tool, call: ctx, .. } => {
+                        PreparedState::Execute {
+                            tool,
+                            call: ctx,
+                            approved,
+                            ..
+                        } => {
                             pending_count += 1;
                             call_tokens.set(index, ctx.cancel.clone());
                             let exec = exec.clone();
@@ -609,6 +624,7 @@ pub(crate) fn run_tool_batch(
                                         Some(ToolUpdateSender::new(tx)),
                                         op_exec,
                                         1,
+                                        approved,
                                     )
                                     .instrument(call_span),
                                 );

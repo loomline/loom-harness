@@ -350,7 +350,7 @@ fn answer_approval(
 }
 
 enum PendingPrompt {
-    Approval(ApprovalRequest),
+    Approval(Box<ApprovalRequest>),
     UserInput(UserInputRequest),
 }
 
@@ -538,7 +538,7 @@ pub async fn run_repl_with_lines_mode<W: Write>(
                             writeln_out(&out, "(approved)");
                         } else if lines_open {
                             writeln_out(&out, &approval_prompt(&approval));
-                            pending_prompts.push_back(PendingPrompt::Approval(approval));
+                            pending_prompts.push_back(PendingPrompt::Approval(Box::new(approval)));
                         } else {
                             let _ = approval
                                 .respond_to
@@ -563,7 +563,7 @@ pub async fn run_repl_with_lines_mode<W: Write>(
                                 } else {
                                 match pending_prompts.pop_front() {
                                     Some(PendingPrompt::Approval(approval)) => {
-                                        if let Some(rule) = answer_approval(&out, approval, &line) {
+                                        if let Some(rule) = answer_approval(&out, *approval, &line) {
                                             new_rules.push(rule);
                                         }
                                     }

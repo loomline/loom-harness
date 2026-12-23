@@ -517,6 +517,8 @@ fn first_matching_rule_wins_with_glob_matchers() {
                 .with_command("git *"),
         ],
     );
+    // With deny > ask > allow precedence, a later deny still beats an earlier
+    // broad allow.
     assert_eq!(
         reversed.evaluate(&request(
             "default",
@@ -524,7 +526,7 @@ fn first_matching_rule_wins_with_glob_matchers() {
             json!({ "command": "git status" }),
             false
         )),
-        PermissionDecision::allow()
+        PermissionDecision::deny("no direct git")
     );
 }
 

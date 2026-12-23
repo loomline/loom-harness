@@ -3,7 +3,8 @@ use std::fmt;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use crate::tool::ToolAnnotations;
+use crate::execution::{ExecutionFrame, ExecutionRef, canonical_arguments_digest};
+use crate::tool::{ToolAnnotations, ToolOrigin};
 
 /// Permission mode selecting how tool calls are gated. A newtype over `String`
 /// rather than an enum so hosts and config files can carry custom mode names
@@ -57,6 +58,80 @@ impl From<String> for PermissionMode {
     }
 }
 
+/// Structured, host-computed reason explaining why a call requires approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ApprovalReason {
+    PolicyRule { rule_id: String, source: String },
+    DangerousCommand { detail: String },
+    WorkdirOutsideWorkspace { workdir: String },
+    ProtectedPath { path: String },
+    HookAsk { source: String },
+    ToolRequested,
+    HostPolicy,
+}
+
+/// Scope of an approval or denial grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum GrantScope {
+    Once,
+    Session { key: String },
+    RuleAmendment { rule: String },
+    Persistent { rule: String, destination: String },
+    Deny { rule: Option<String> },
+}
+
+/// Authority that produced an approval or denial decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionSource {
+    Policy,
+    Hook,
+    User,
+    Config,
+    Host,
+}
+
+/// Structured outcome of resolving a confirmation suspension.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ConfirmationOutcome {
+    Approved {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant_id: Option<String>,
+        scope: GrantScope,
+    },
+    Denied {
+        reason: String,
+    },
+    Cancelled,
+    TimedOut,
+    Deferred,
+}
+
+/// Metadata-only audit event recording an approval decision and its context.
+/// Raw secrets and full argument payloads are deliberately excluded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalAuditEvent {
+    pub execution: ExecutionRef,
+    pub frame: ExecutionFrame,
+    pub tool_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<ToolOrigin>,
+    pub argument_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ApprovalReason>,
+    pub decision: PermissionDecision,
+    pub decision_source: DecisionSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<GrantScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+}
+
 /// Everything a [`PermissionPolicy`] or [`PermissionBroker`] needs to decide
 /// whether one tool call may proceed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -69,6 +144,22 @@ pub struct PermissionRequest {
     pub is_read_only: bool,
     #[serde(default)]
     pub annotations: ToolAnnotations,
+    #[serde(default)]
+    pub execution: ExecutionRef,
+    #[serde(default)]
+    pub operation_id: String,
+    #[serde(default)]
+    pub argument_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<ToolOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ApprovalReason>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggestions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_fingerprint: Option<String>,
 }
 
 impl PermissionRequest {
@@ -79,6 +170,7 @@ impl PermissionRequest {
         mode: PermissionMode,
         is_read_only: bool,
     ) -> Self {
+        let argument_digest = canonical_arguments_digest(&arguments);
         Self {
             call_id: call_id.into(),
             tool_name: tool_name.into(),
@@ -86,11 +178,52 @@ impl PermissionRequest {
             mode,
             is_read_only,
             annotations: ToolAnnotations::default(),
+            execution: ExecutionRef::default(),
+            operation_id: String::new(),
+            argument_digest,
+            origin: None,
+            extension_generation: None,
+            reason: None,
+            suggestions: Vec::new(),
+            policy_fingerprint: None,
         }
     }
 
     pub fn with_annotations(mut self, annotations: ToolAnnotations) -> Self {
         self.annotations = annotations;
+        self
+    }
+
+    pub fn with_execution(mut self, execution: ExecutionRef) -> Self {
+        if let Some(op_id) = &execution.operation_id {
+            self.operation_id = op_id.clone();
+        }
+        self.execution = execution;
+        self
+    }
+
+    pub fn with_origin(mut self, origin: ToolOrigin) -> Self {
+        self.origin = Some(origin);
+        self
+    }
+
+    pub fn with_extension_generation(mut self, generation: u64) -> Self {
+        self.extension_generation = Some(generation);
+        self
+    }
+
+    pub fn with_reason(mut self, reason: ApprovalReason) -> Self {
+        self.reason = Some(reason);
+        self
+    }
+
+    pub fn with_suggestions(mut self, suggestions: Vec<String>) -> Self {
+        self.suggestions = suggestions;
+        self
+    }
+
+    pub fn with_policy_fingerprint(mut self, fingerprint: impl Into<String>) -> Self {
+        self.policy_fingerprint = Some(fingerprint.into());
         self
     }
 }

@@ -18,6 +18,7 @@ pub struct PolicySnapshot {
     mode: loom_core::PermissionMode,
     rules: Vec<PermissionRule>,
     workspace_root: Option<PathBuf>,
+    protected_paths: Vec<String>,
 }
 
 impl PolicySnapshot {
@@ -26,6 +27,7 @@ impl PolicySnapshot {
             mode,
             rules,
             workspace_root: None,
+            protected_paths: Vec::new(),
         }
     }
 
@@ -34,8 +36,20 @@ impl PolicySnapshot {
         self
     }
 
+    pub fn with_protected_paths(
+        mut self,
+        paths: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.protected_paths = paths.into_iter().map(Into::into).collect();
+        self
+    }
+
     pub fn workspace_root(&self) -> Option<&Path> {
         self.workspace_root.as_deref()
+    }
+
+    pub fn protected_paths(&self) -> &[String] {
+        &self.protected_paths
     }
 
     pub fn mode(&self) -> &loom_core::PermissionMode {
@@ -55,7 +69,11 @@ impl PolicySnapshot {
     /// Derive a child policy from this snapshot. The optional restriction can
     /// only add further restrictions; it can never widen the snapshot.
     pub fn narrowed(&self, restriction: Option<Arc<dyn PermissionPolicy>>) -> NarrowedPolicy {
-        NarrowedPolicy::new(Arc::new(self.clone()), restriction)
+        let narrowed = NarrowedPolicy::new(Arc::new(self.clone()), restriction);
+        match &self.workspace_root {
+            Some(root) => narrowed.with_workspace_root(root.clone()),
+            None => narrowed,
+        }
     }
 }
 
@@ -67,16 +85,21 @@ impl PermissionPolicy for PolicySnapshot {
             request,
             false,
             self.workspace_root.as_deref(),
+            &self.protected_paths,
         )
     }
 }
 
 impl PolicyEngine {
-    /// Capture the current mode and rules as an immutable snapshot.
+    /// Capture the current mode, rules, workspace root, and protected paths as
+    /// an immutable snapshot.
     pub fn snapshot(&self) -> PolicySnapshot {
         let mut snapshot = PolicySnapshot::new(self.mode().clone(), self.rules().to_vec());
         if let Some(root) = self.workspace_root() {
             snapshot = snapshot.with_workspace_root(root.to_path_buf());
+        }
+        if !self.protected_paths().is_empty() {
+            snapshot = snapshot.with_protected_paths(self.protected_paths().iter().cloned());
         }
         snapshot
     }
@@ -96,6 +119,7 @@ impl PolicyEngine {
 pub struct NarrowedPolicy {
     parent: Arc<dyn PermissionPolicy>,
     restriction: Option<Arc<dyn PermissionPolicy>>,
+    workspace_root: Option<PathBuf>,
 }
 
 impl NarrowedPolicy {
@@ -106,12 +130,22 @@ impl NarrowedPolicy {
         Self {
             parent,
             restriction,
+            workspace_root: None,
         }
     }
 
     /// Inherit a parent snapshot without any additional restriction.
     pub fn from_parent(parent: Arc<dyn PermissionPolicy>) -> Self {
         Self::new(parent, None)
+    }
+
+    pub fn with_workspace_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.workspace_root = Some(root.into());
+        self
+    }
+
+    pub fn workspace_root(&self) -> Option<&Path> {
+        self.workspace_root.as_deref()
     }
 }
 

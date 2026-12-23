@@ -84,6 +84,7 @@ pub use nested_tool::{
 };
 pub use normalize::normalize_request_messages;
 pub use permission::{
+    ApprovalAuditEvent, ApprovalReason, ConfirmationOutcome, DecisionSource, GrantScope,
     PermissionBroker, PermissionDecision, PermissionMode, PermissionPolicy, PermissionRequest,
 };
 pub use projector::{

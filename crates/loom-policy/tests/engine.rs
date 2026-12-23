@@ -166,6 +166,8 @@ fn explicit_rules_override_fallback_and_first_match_wins() {
         engine.evaluate(&request("default", "write", json!({ "path": "a" }), false)),
         PermissionDecision::deny("keep read")
     );
+    // With deny > ask > allow precedence, the later deny on `bash` overrides
+    // the earlier allow for `ls -la`.
     assert_eq!(
         engine.evaluate(&request(
             "default",
@@ -173,7 +175,7 @@ fn explicit_rules_override_fallback_and_first_match_wins() {
             json!({ "command": "ls -la" }),
             false
         )),
-        PermissionDecision::allow()
+        PermissionDecision::deny("second rule")
     );
     assert_eq!(
         engine.evaluate(&request(
@@ -184,9 +186,17 @@ fn explicit_rules_override_fallback_and_first_match_wins() {
         )),
         PermissionDecision::deny("second rule")
     );
-    // A broad allow rule must not bypass the dangerous-command heuristic.
+    // An allow rule without a conflicting deny still must not bypass the
+    // dangerous-command heuristic.
+    let allow_only = PolicyEngine::with_rules(
+        PermissionMode::new(PermissionMode::DEFAULT),
+        vec![
+            PermissionRule::new("bash", PermissionDecision::allow())
+                .with_argument_contains("ls -la"),
+        ],
+    );
     assert_eq!(
-        engine.evaluate(&request(
+        allow_only.evaluate(&request(
             "default",
             "bash",
             json!({ "command": "ls -la && rm -rf /" }),

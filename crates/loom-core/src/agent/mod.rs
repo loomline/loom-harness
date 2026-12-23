@@ -415,16 +415,28 @@ impl Agent {
             operation_commit: self.operation_commit.clone(),
             effect_commit: self.effect_commit.clone(),
         };
-        match preflight_tool_call(&exec, call_id, tool_name.to_string(), arguments, None).await {
+        match preflight_tool_call(
+            &exec,
+            call_id,
+            tool_name.to_string(),
+            arguments,
+            None,
+            &op_exec,
+        )
+        .await
+        {
             PreflightOutcome::Cancelled => Err(LoomError::cancel()),
             PreflightOutcome::Abort { error } => Err(error),
             PreflightOutcome::Result { result } => Ok(result),
-            PreflightOutcome::Execute { tool, call, .. } => {
-                match execute_tool_call(exec, tool, call, None, op_exec, 1).await {
-                    ToolOutcome::Cancelled => Err(LoomError::cancel()),
-                    ToolOutcome::Done { result, .. } => Ok(result),
-                }
-            }
+            PreflightOutcome::Execute {
+                tool,
+                call,
+                approved,
+                ..
+            } => match execute_tool_call(exec, tool, call, None, op_exec, 1, approved).await {
+                ToolOutcome::Cancelled => Err(LoomError::cancel()),
+                ToolOutcome::Done { result, .. } => Ok(result),
+            },
         }
     }
 

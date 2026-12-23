@@ -3,8 +3,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use loom_core::{
-    ExecutionMode, PermissionDecision, PermissionMode, PermissionPolicy, PermissionRequest, Tool,
-    ToolAnnotations, ToolContext, ToolExposure, ToolResult, ToolScope,
+    ErrorKind, ExecutionMode, PermissionDecision, PermissionMode, PermissionPolicy,
+    PermissionRequest, ResultCompactability, Tool, ToolAnnotations, ToolContext, ToolExposure,
+    ToolResult, ToolScope,
 };
 
 /// Tool decorator that gates execution through a [`PermissionPolicy`].
@@ -73,6 +74,10 @@ impl Tool for GuardedTool {
         self.inner.default_active()
     }
 
+    fn result_compactability(&self) -> ResultCompactability {
+        self.inner.result_compactability()
+    }
+
     fn is_read_only(&self) -> bool {
         self.inner.is_read_only()
     }
@@ -93,11 +98,12 @@ impl Tool for GuardedTool {
         match self.policy.evaluate(&request) {
             PermissionDecision::Allow => self.inner.execute(args, ctx).await,
             PermissionDecision::Deny { reason } => {
-                ToolResult::error(format!("tool call denied: {reason}"))
+                ToolResult::error_kind(ErrorKind::Permission, format!("tool call denied: {reason}"))
             }
-            PermissionDecision::Ask { reason } => {
-                ToolResult::error(format!("tool call denied: approval required: {reason}"))
-            }
+            PermissionDecision::Ask { reason } => ToolResult::error_kind(
+                ErrorKind::Permission,
+                format!("tool call denied: approval required: {reason}"),
+            ),
         }
     }
 }

@@ -200,7 +200,8 @@ fn narrowed_policy_preserves_parent_rule_combos_and_modes() {
         )),
         PermissionDecision::ask("approve write")
     );
-    // Dangerous commands still escalate to ask.
+    // Deny matches individual subcommands of a compound command and beats
+    // both Allow and the dangerous-command Ask heuristic.
     assert_eq!(
         child.evaluate(&request(
             "default",
@@ -208,7 +209,7 @@ fn narrowed_policy_preserves_parent_rule_combos_and_modes() {
             json!({"command": "git status && rm -rf /"}),
             false
         )),
-        PermissionDecision::ask("dangerous command: recursive removal of root or home")
+        PermissionDecision::deny("no rm")
     );
 
     // accept-edits parent keeps allowing edits while bash stays ask.

@@ -10,7 +10,7 @@ use crate::cancellation::CancellationToken;
 use crate::error::{ErrorKind, ErrorPhase, LoomError};
 use crate::execution::{
     Deadline, EffectCommitPort, ExecutionEffects, ExecutionFrame, ExecutionRef, InvocationContext,
-    OperationCommitPort, OperationKind,
+    OperationCommitPort, OperationKind, canonical_arguments_digest,
 };
 use crate::guard::{guard_hook, guard_sync, guarded};
 use crate::hooks::{HookRegistry, ToolCallContext, ToolCallPayload, ToolGate};
@@ -46,12 +46,22 @@ pub(crate) enum ToolOutcome {
     Cancelled,
 }
 
+/// Canonical tool identity captured after preflight, `before_tool_call`
+/// re-validation, and permission gating. Verified immediately before the tool
+/// body executes so post-approval middleware mutations fail closed.
+#[derive(Debug, Clone)]
+pub(crate) struct ApprovedCall {
+    pub(crate) tool_name: String,
+    pub(crate) digest: String,
+}
+
 /// Result of the sequential preflight phase for one tool call.
 pub(crate) enum PreflightOutcome {
     Execute {
         tool: Arc<dyn Tool>,
         call: ToolCallContext,
         sequential: bool,
+        approved: ApprovedCall,
     },
     Result {
         result: ToolResult,
@@ -81,8 +91,10 @@ fn permission_request(
     config: &AgentConfig,
     is_read_only: bool,
     annotations: ToolAnnotations,
+    operation_execution: &ExecutionRef,
+    origin: Option<ToolOrigin>,
 ) -> PermissionRequest {
-    PermissionRequest::new(
+    let mut request = PermissionRequest::new(
         ctx.call_id.clone(),
         ctx.tool_name.clone(),
         ctx.arguments.clone(),
@@ -90,6 +102,14 @@ fn permission_request(
         is_read_only,
     )
     .with_annotations(annotations)
+    .with_execution(operation_execution.clone());
+    if request.operation_id.is_empty() {
+        request.operation_id = ctx.call_id.clone();
+    }
+    if let Some(origin) = origin {
+        request = request.with_origin(origin);
+    }
+    request
 }
 
 async fn await_broker(
@@ -246,6 +266,7 @@ pub(crate) async fn preflight_tool_call(
     tool_name: String,
     arguments: serde_json::Value,
     arguments_error: Option<String>,
+    operation_execution: &ExecutionRef,
 ) -> PreflightOutcome {
     let ToolExec {
         tools,
@@ -409,7 +430,19 @@ pub(crate) async fn preflight_tool_call(
             };
         }
     };
-    let request = permission_request(&ctx, config, is_read_only, annotations);
+    let origin = origins.get(&ctx.tool_name).cloned();
+    let request = permission_request(
+        &ctx,
+        config,
+        is_read_only,
+        annotations,
+        operation_execution,
+        origin,
+    );
+    let approved = ApprovedCall {
+        tool_name: ctx.tool_name.clone(),
+        digest: request.argument_digest.clone(),
+    };
     // Evaluate the hook ask and policy ask together so a policy deny wins
     // before any broker prompt and a combined ask consults the broker once.
     let policy_decision = match &config.permission_policy {
@@ -485,6 +518,7 @@ pub(crate) async fn preflight_tool_call(
         tool: effective_tool,
         call: ctx,
         sequential,
+        approved,
     }
 }
 
@@ -498,6 +532,7 @@ pub(crate) async fn execute_tool_call(
     updates: Option<ToolUpdateSender>,
     operation_execution: ExecutionRef,
     attempt: u32,
+    approved: ApprovedCall,
 ) -> ToolOutcome {
     // Debug-level span: the library only emits spans and the host decides
     // filtering, so embedding hosts stay quiet unless they opt in.
@@ -509,9 +544,17 @@ pub(crate) async fn execute_tool_call(
         attempt,
         is_error = tracing::field::Empty,
     );
-    let outcome = execute_tool_call_inner(exec, tool, ctx, updates, operation_execution, attempt)
-        .instrument(span.clone())
-        .await;
+    let outcome = execute_tool_call_inner(
+        exec,
+        tool,
+        ctx,
+        updates,
+        operation_execution,
+        attempt,
+        approved,
+    )
+    .instrument(span.clone())
+    .await;
     if let ToolOutcome::Done { result, .. } = &outcome {
         span.record("is_error", result.is_error);
     }
@@ -525,6 +568,7 @@ async fn execute_tool_call_inner(
     updates: Option<ToolUpdateSender>,
     operation_execution: ExecutionRef,
     attempt: u32,
+    approved: ApprovedCall,
 ) -> ToolOutcome {
     let ToolExec {
         origins,
@@ -616,6 +660,16 @@ async fn execute_tool_call_inner(
                     .unwrap_or_else(|e| e.into_inner())
                     .cancelled_before_body = true;
                 return ToolResult::error_kind(ErrorKind::Cancelled, "tool call cancelled");
+            }
+            // Fail closed if any `tool_call` middleware mutated the tool name
+            // or arguments after approval was bound.
+            if call.tool_name != approved.tool_name
+                || canonical_arguments_digest(&call.arguments) != approved.digest
+            {
+                return ToolResult::error_kind(
+                    ErrorKind::Permission,
+                    "post-approval tool argument or name mutation rejected (TOCTOU digest mismatch)",
+                );
             }
             let executed_call = call.clone();
             let tool_ctx = ToolContext {

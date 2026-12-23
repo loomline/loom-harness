@@ -394,15 +394,20 @@ fn policy_allow_executes_tool() {
     assert_completed(&events);
 
     let requests = policy.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].call_id, "call-1");
+    assert_eq!(requests[0].tool_name, "echo");
+    assert_eq!(requests[0].arguments, json!({"x": 1}));
+    assert_eq!(requests[0].mode, PermissionMode::from("accept-edits"));
+    assert!(!requests[0].is_read_only);
+    assert!(!requests[0].operation_id.is_empty());
     assert_eq!(
-        requests,
-        vec![PermissionRequest::new(
-            "call-1",
-            "echo",
-            json!({"x": 1}),
-            PermissionMode::from("accept-edits"),
-            false,
-        )]
+        requests[0].execution.operation_id.as_deref(),
+        Some(requests[0].operation_id.as_str())
+    );
+    assert_eq!(
+        requests[0].argument_digest,
+        loom_core::canonical_arguments_digest(&json!({"x": 1}))
     );
 }
 
@@ -451,15 +456,20 @@ fn policy_ask_with_broker_allow_executes_and_broker_sees_request() {
     assert_eq!(result_text(&result), "executed echo");
     assert_completed(&events);
 
-    let expected = PermissionRequest::new(
-        "call-1",
-        "echo",
-        json!({"x": 2}),
-        PermissionMode::from("default"),
-        true,
+    let policy_reqs = policy.requests();
+    let broker_reqs = broker.requests();
+    assert_eq!(policy_reqs.len(), 1);
+    assert_eq!(policy_reqs, broker_reqs);
+    assert_eq!(policy_reqs[0].call_id, "call-1");
+    assert_eq!(policy_reqs[0].tool_name, "echo");
+    assert_eq!(policy_reqs[0].arguments, json!({"x": 2}));
+    assert_eq!(policy_reqs[0].mode, PermissionMode::from("default"));
+    assert!(policy_reqs[0].is_read_only);
+    assert!(!policy_reqs[0].operation_id.is_empty());
+    assert_eq!(
+        policy_reqs[0].argument_digest,
+        loom_core::canonical_arguments_digest(&json!({"x": 2}))
     );
-    assert_eq!(policy.requests(), vec![expected.clone()]);
-    assert_eq!(broker.requests(), vec![expected]);
 }
 
 #[test]
@@ -592,16 +602,14 @@ fn hook_tool_ask_with_broker_allow_executes() {
     assert!(!result.is_error);
     assert_completed(&events);
 
-    assert_eq!(
-        broker.requests(),
-        vec![PermissionRequest::new(
-            "call-1",
-            "echo",
-            json!({"x": 4}),
-            PermissionMode::from("bypass"),
-            true,
-        )]
-    );
+    let requests = broker.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].call_id, "call-1");
+    assert_eq!(requests[0].tool_name, "echo");
+    assert_eq!(requests[0].arguments, json!({"x": 4}));
+    assert_eq!(requests[0].mode, PermissionMode::from("bypass"));
+    assert!(requests[0].is_read_only);
+    assert!(!requests[0].operation_id.is_empty());
 }
 
 #[test]
@@ -772,16 +780,14 @@ fn hook_tool_ask_broker_observes_validated_rewrite_and_effective_read_only() {
 
     assert!(executed.load(Ordering::SeqCst));
     assert_completed(&events);
-    assert_eq!(
-        broker.requests(),
-        vec![PermissionRequest::new(
-            "call-1",
-            "int_tool",
-            json!({"count": 7}),
-            PermissionMode::default(),
-            true,
-        )]
-    );
+    let requests = broker.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].call_id, "call-1");
+    assert_eq!(requests[0].tool_name, "int_tool");
+    assert_eq!(requests[0].arguments, json!({"count": 7}));
+    assert_eq!(requests[0].mode, PermissionMode::default());
+    assert!(requests[0].is_read_only);
+    assert!(!requests[0].operation_id.is_empty());
 }
 
 #[test]

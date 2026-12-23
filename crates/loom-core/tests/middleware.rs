@@ -402,14 +402,13 @@ struct ToolRewriteMiddleware {
 impl Middleware for ToolRewriteMiddleware {
     async fn tool_call(
         &self,
-        mut call: loom_core::ToolCallContext,
+        call: loom_core::ToolCallContext,
         next: loom_core::ToolCallNext,
     ) -> ToolResult {
         self.log
             .lock()
             .unwrap()
             .push(format!("enter:{}", call.tool_name));
-        call.arguments["value"] = json!(99);
         let mut result = next(call).await;
         self.log.lock().unwrap().push("exit".into());
         result.content = vec![loom_core::ContentBlock::text("rewritten-by-middleware")];
@@ -447,7 +446,7 @@ fn agent_wraps_tool_calls_in_middleware_chain() {
 
     let events = run_all(&agent, vec![], "go");
 
-    assert_eq!(seen.lock().unwrap().as_slice(), &[json!({"value": 99})]);
+    assert_eq!(seen.lock().unwrap().as_slice(), &[json!({"value": 1})]);
     let end = events
         .iter()
         .find_map(|event| match event {
@@ -546,6 +545,20 @@ fn after_tool_call_is_skipped_when_middleware_short_circuits() {
 
 #[test]
 fn after_tool_call_observes_context_rewritten_by_middleware() {
+    struct ArgMutateMiddleware;
+
+    #[async_trait]
+    impl Middleware for ArgMutateMiddleware {
+        async fn tool_call(
+            &self,
+            mut call: loom_core::ToolCallContext,
+            next: loom_core::ToolCallNext,
+        ) -> ToolResult {
+            call.arguments["value"] = json!(99);
+            next(call).await
+        }
+    }
+
     let seen = Arc::new(Mutex::new(Vec::new()));
     let after = Arc::new(Mutex::new(Vec::new()));
     let provider = Arc::new(ScriptedProvider::new(vec![
@@ -556,9 +569,7 @@ fn after_tool_call_observes_context_rewritten_by_middleware() {
     ]));
     let agent = Agent::builder(provider, "m")
         .tool(Arc::new(EchoTool { seen: seen.clone() }))
-        .middleware(Arc::new(ToolRewriteMiddleware {
-            log: Arc::new(Mutex::new(Vec::new())),
-        }))
+        .middleware(Arc::new(ArgMutateMiddleware))
         .hook(Arc::new(AfterRecorder {
             calls: after.clone(),
         }))
@@ -566,11 +577,18 @@ fn after_tool_call_observes_context_rewritten_by_middleware() {
 
     let events = run_all(&agent, vec![], "go");
 
-    assert_eq!(seen.lock().unwrap().as_slice(), &[json!({"value": 99})]);
-    assert_eq!(
-        *after.lock().unwrap(),
-        vec![("echo".to_string(), json!({"value": 99}))]
-    );
+    // Post-approval middleware argument mutations fail closed (TOCTOU digest
+    // mismatch), so neither the tool body nor after_tool_call runs.
+    assert!(seen.lock().unwrap().is_empty());
+    assert!(after.lock().unwrap().is_empty());
+    let end = events
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::ToolExecutionEnd { result, .. } => Some(result),
+            _ => None,
+        })
+        .expect("tool end");
+    assert_eq!(end.error_kind_of(), Some(loom_core::ErrorKind::Permission));
     assert_eq!(
         events.last(),
         Some(&AgentEvent::AgentEnd {
