@@ -558,14 +558,15 @@ async fn disabled_context_and_plan_hooks_skip_prompt_sections() {
     assert!(!system.contains("AFTER_MARKER"), "{system}");
     assert!(!system.contains("PLAN_MARKER"), "{system}");
     assert!(
-        !req.messages.iter().any(|message| {
+        !req.all_messages().any(|message| {
             message.provenance.as_ref().is_some_and(|p| p.source == "coding_agent:plan")
                 || message.content.iter().any(|block| {
                     matches!(block, ContentBlock::Text { text } if text.contains("PLAN_MARKER"))
                 })
         }),
-        "disabled plan hook must not inject plan request_context: {:?}",
-        req.messages
+        "disabled plan hook must not inject plan request_context: {:?} {:?}",
+        req.messages,
+        req.ephemeral_tail
     );
 
     let (_dir, ws) = workspace();
@@ -589,15 +590,15 @@ async fn disabled_context_and_plan_hooks_skip_prompt_sections() {
         "plan contents must live in request_context, not S0: {system}"
     );
     assert!(
-        req.messages.iter().any(|message| {
+        req.ephemeral_tail.iter().any(|message| {
             message.provenance.as_ref().is_some_and(|p| {
                 p.source == "coding_agent:plan" && p.kind == "plan_context"
             }) && message.content.iter().any(|block| {
                 matches!(block, ContentBlock::Text { text } if text.contains("CONTROL_PLAN_MARKER"))
             })
         }),
-        "enabled plan hook must inject plan request_context: {:?}",
-        req.messages
+        "enabled plan hook must inject plan request_context into ephemeral_tail: {:?}",
+        req.ephemeral_tail
     );
 }
 

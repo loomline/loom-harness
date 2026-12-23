@@ -4,6 +4,7 @@
 //! subscriber and any exporter.
 
 pub mod anthropic;
+mod anthropic_request;
 pub mod auth;
 pub mod catalog;
 pub mod hooks;

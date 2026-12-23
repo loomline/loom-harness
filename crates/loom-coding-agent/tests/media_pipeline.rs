@@ -92,12 +92,14 @@ async fn media_middleware_resolves_top_level_and_nested_artifacts() {
             vec![ContentBlock::tool_result(
                 "call-1",
                 Some("read".to_string()),
-                vec![artifact_media(artifact)],
+                vec![artifact_media(artifact.clone())],
                 false,
             )],
         ),
     ];
-    let (events, captured) = run_middleware(&middleware, request(messages)).await;
+    let mut req = request(messages);
+    req.ephemeral_tail = vec![Message::new(Role::User, vec![artifact_media(artifact)])];
+    let (events, captured) = run_middleware(&middleware, req).await;
     assert_eq!(
         events,
         vec![ModelEvent::Message(Message::assistant_text("ok"))]
@@ -120,6 +122,13 @@ async fn media_middleware_resolves_top_level_and_nested_artifacts() {
             other => panic!("expected resolved nested base64, got {other:?}"),
         },
         other => panic!("expected tool result, got {other:?}"),
+    }
+    match &sent.ephemeral_tail[0].content[0] {
+        ContentBlock::Media {
+            source: MediaSource::Base64 { data },
+            ..
+        } => assert_eq!(*data, expected),
+        other => panic!("expected resolved ephemeral_tail base64, got {other:?}"),
     }
 }
 

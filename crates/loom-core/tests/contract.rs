@@ -478,10 +478,34 @@ fn message_provenance_serde_contract() {
         json!("untrusted")
     );
     assert_roundtrip(&provenance);
-    assert_roundtrip(&ContextItem {
-        content: vec![ContentBlock::text("goal objective")],
-        provenance,
+    let default_item = ContextItem::new(
+        vec![ContentBlock::text("goal objective")],
+        provenance.clone(),
+    );
+    assert_eq!(default_item.priority, ContextItem::PRIORITY_DEFAULT);
+    assert_eq!(default_item.dedupe_key, None);
+    assert_eq!(default_item.estimated_tokens, None);
+    assert_roundtrip(&default_item);
+
+    let full_item = ContextItem::new(vec![ContentBlock::text("goal objective")], provenance)
+        .with_priority(ContextItem::PRIORITY_GOAL)
+        .with_dedupe_key("goal:active")
+        .with_estimated_tokens(42);
+    assert_roundtrip(&full_item);
+
+    // Legacy JSON without S3 budget metadata deserializes with defaults.
+    let legacy_json = json!({
+        "content": [{"type": "text", "text": "legacy"}],
+        "provenance": {
+            "source": "extension:goal",
+            "trust": "untrusted",
+            "kind": "goal_objective"
+        }
     });
+    let decoded: ContextItem = serde_json::from_value(legacy_json).unwrap();
+    assert_eq!(decoded.priority, ContextItem::PRIORITY_DEFAULT);
+    assert_eq!(decoded.dedupe_key, None);
+    assert_eq!(decoded.estimated_tokens, None);
 }
 
 #[test]

@@ -75,8 +75,9 @@ pub(crate) struct AssembleRequestArgs<'a> {
 
 /// Assemble a provider-bound [`ModelRequest`] for one model attempt:
 /// `RequestProjector` -> `transform_context` (scratch only) ->
-/// optional `SystemPromptAssembled` -> `request_context` -> `convert_to_llm` ->
-/// `normalize_request_messages` -> `before_provider_request`.
+/// optional `SystemPromptAssembled` -> `request_context` (into S3
+/// `ephemeral_tail`) -> `convert_to_llm` (S1+S2) ->
+/// `normalize_request_messages` (S1+S2) -> `before_provider_request`.
 pub(crate) async fn assemble_model_request(
     args: AssembleRequestArgs<'_>,
 ) -> Result<ModelRequest, LoomError> {
@@ -123,10 +124,13 @@ pub(crate) async fn assemble_model_request(
     let context_items = guard_hook(args.hooks.request_context(&request_context))
         .instrument(args.turn_span.clone())
         .await?;
-    for item in context_items {
-        request_messages
-            .push(Message::new(Role::User, item.content).with_provenance(item.provenance));
-    }
+    // Materialize S3 request_context items into `ephemeral_tail` so they stay
+    // structurally separate from S1+S2 (`request.messages`) and never interfere
+    // with S2 tool-call pairing or provider history cache breakpoints.
+    let ephemeral_tail: Vec<Message> = context_items
+        .into_iter()
+        .map(|item| Message::new(Role::User, item.content).with_provenance(item.provenance))
+        .collect();
 
     guard_hook(args.hooks.convert_to_llm(&mut request_messages))
         .instrument(args.turn_span.clone())
@@ -141,6 +145,8 @@ pub(crate) async fn assemble_model_request(
             Some(args.rendered_system.to_string())
         },
         messages: request_messages,
+        ephemeral_tail,
+        prompt_cache_key: None,
         tools: args.tool_definitions.to_vec(),
         params: args.params.clone(),
         cancel: args.cancel.clone(),

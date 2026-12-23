@@ -189,6 +189,14 @@ fn estimate_request_tokens_includes_tool_definitions() {
         estimate_request_tokens(&request),
         expected_chars.div_ceil(4)
     );
+
+    let mut with_tail = request.clone();
+    with_tail.ephemeral_tail = vec![Message::user("ephemeral tail text!")];
+    let expected_with_tail = expected_chars + "ephemeral tail text!".len();
+    assert_eq!(
+        estimate_request_tokens(&with_tail),
+        expected_with_tail.div_ceil(4)
+    );
 }
 
 #[test]
@@ -984,24 +992,22 @@ fn compaction_reprojection_reruns_projector_hooks_outer_middleware_and_normalize
                 ..
             } if tool_call_id == "unpaired_c1"
         ));
-        // Projected, scratch, request_context, and convert_to_llm messages are
-        // all present on the compacted request.
-        let tail_texts: Vec<String> = final_req.messages[3..]
-            .iter()
-            .map(|m| {
-                m.content
-                    .iter()
-                    .filter_map(|b| match b {
-                        ContentBlock::Text { text } => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect::<String>()
-            })
-            .collect();
-        assert_eq!(
-            tail_texts,
-            vec!["projected:1", "ctx-scratch", "s3-item", "converted"]
-        );
+        // Projected, scratch, and convert_to_llm messages remain in S1+S2
+        // (`final_req.messages`), while `request_context` lands in S3
+        // (`final_req.ephemeral_tail`).
+        let extract_text = |m: &Message| {
+            m.content
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<String>()
+        };
+        let tail_texts: Vec<String> = final_req.messages[3..].iter().map(extract_text).collect();
+        assert_eq!(tail_texts, vec!["projected:1", "ctx-scratch", "converted"]);
+        let s3_texts: Vec<String> = final_req.ephemeral_tail.iter().map(extract_text).collect();
+        assert_eq!(s3_texts, vec!["s3-item"]);
     }
 }
 

@@ -5,6 +5,7 @@ use loom_core::{
 };
 use loom_providers::{
     AnthropicProvider, build_anthropic_request, build_anthropic_request_with_cache,
+    build_openai_request, build_responses_request,
 };
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path};
@@ -225,4 +226,171 @@ data: {"type":"message_stop"}
         json!({"type": "ephemeral"})
     );
     assert_eq!(cache_breakpoint_count(&cached_body), 2);
+}
+
+#[test]
+fn anthropic_prompt_cache_anchors_s2_user_before_merging_s3_ephemeral_tail() {
+    let mut req = request_with_system(
+        Some("stable system"),
+        vec![Message::user("s2 user message")],
+        vec![],
+    );
+    req.ephemeral_tail = vec![Message::user("s3 dynamic goal reminder")];
+
+    let body = build_anthropic_request_with_cache(&req, true).unwrap();
+    let messages = body["messages"].as_array().unwrap();
+    // Consecutive S2 user + S3 user merge into a single Anthropic user message.
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert_eq!(messages[0]["role"], "user");
+    let content = messages[0]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2, "{content:?}");
+    assert_eq!(
+        content[0],
+        json!({
+            "type": "text",
+            "text": "s2 user message",
+            "cache_control": {"type": "ephemeral"}
+        })
+    );
+    assert_eq!(
+        content[1],
+        json!({
+            "type": "text",
+            "text": "s3 dynamic goal reminder"
+        })
+    );
+    assert!(content[1].get("cache_control").is_none());
+    // System + final S2 block = 2 breakpoints total (none on S3).
+    assert_eq!(cache_breakpoint_count(&body), 2);
+}
+
+#[test]
+fn anthropic_prompt_cache_anchors_s2_tool_result_before_merging_s3_ephemeral_tail() {
+    let mut req = request_with_system(
+        Some("stable system"),
+        vec![
+            Message::user("run probe"),
+            Message::assistant(vec![ContentBlock::tool_call("c1", "probe", json!({}))]),
+            Message::tool_results(vec![ContentBlock::tool_result(
+                "c1",
+                Some("probe".into()),
+                vec![ContentBlock::text("probe output")],
+                false,
+            )]),
+        ],
+        vec![],
+    );
+    req.ephemeral_tail = vec![Message::user("s3 reminder after tool result")];
+
+    let body = build_anthropic_request_with_cache(&req, true).unwrap();
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3, "{messages:?}");
+    assert_eq!(messages[2]["role"], "user");
+    let content = messages[2]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2, "{content:?}");
+    assert_eq!(content[0]["type"], "tool_result");
+    assert_eq!(content[0]["tool_use_id"], "c1");
+    assert_eq!(content[0]["cache_control"], json!({"type": "ephemeral"}));
+    assert_eq!(
+        content[1],
+        json!({
+            "type": "text",
+            "text": "s3 reminder after tool result"
+        })
+    );
+    assert!(content[1].get("cache_control").is_none());
+    assert_eq!(cache_breakpoint_count(&body), 2);
+}
+
+#[test]
+fn anthropic_prompt_cache_anchors_earlier_s2_user_when_s2_ends_with_assistant() {
+    let mut req = request_with_system(
+        Some("stable system"),
+        vec![
+            Message::user("earlier s2 user"),
+            Message::assistant_text("s2 assistant reply"),
+        ],
+        vec![],
+    );
+    req.ephemeral_tail = vec![Message::user("trailing s3 reminder")];
+
+    let body = build_anthropic_request_with_cache(&req, true).unwrap();
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3, "{messages:?}");
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(
+        messages[0]["content"][0]["cache_control"],
+        json!({"type": "ephemeral"})
+    );
+    assert_eq!(messages[1]["role"], "assistant");
+    assert!(messages[1]["content"][0].get("cache_control").is_none());
+    assert_eq!(messages[2]["role"], "user");
+    assert_eq!(
+        messages[2]["content"][0],
+        json!({"type": "text", "text": "trailing s3 reminder"})
+    );
+    assert!(messages[2]["content"][0].get("cache_control").is_none());
+    assert_eq!(cache_breakpoint_count(&body), 2);
+}
+
+#[test]
+fn openai_chat_and_responses_encode_ephemeral_tail_and_prompt_cache_key() {
+    let mut req = request_with_system(
+        Some("system prompt"),
+        vec![
+            Message::user("s2 user"),
+            Message::assistant_text("s2 reply"),
+        ],
+        vec![],
+    );
+    req.ephemeral_tail = vec![Message::user("s3 ephemeral reminder")];
+    req.prompt_cache_key = Some("session:abc-123".into());
+
+    let chat = build_openai_request(&req).unwrap();
+    assert_eq!(chat["prompt_cache_key"], "session:abc-123");
+    let chat_msgs = chat["messages"].as_array().unwrap();
+    assert_eq!(chat_msgs.len(), 4, "{chat_msgs:?}");
+    assert_eq!(chat_msgs[0]["role"], "system");
+    assert_eq!(chat_msgs[1]["content"], "s2 user");
+    assert_eq!(chat_msgs[2]["content"], "s2 reply");
+    assert_eq!(chat_msgs[3]["role"], "user");
+    assert_eq!(chat_msgs[3]["content"], "s3 ephemeral reminder");
+
+    let responses = build_responses_request(&req).unwrap();
+    assert_eq!(responses["prompt_cache_key"], "session:abc-123");
+    let input = responses["input"].as_array().unwrap();
+    assert_eq!(input.len(), 3, "{input:?}");
+    assert_eq!(input[0]["content"][0]["text"], "s2 user");
+    assert_eq!(input[1]["content"][0]["text"], "s2 reply");
+    assert_eq!(input[2]["role"], "user");
+    assert_eq!(input[2]["content"][0]["text"], "s3 ephemeral reminder");
+
+    // Empty or None prompt_cache_key must be omitted.
+    req.prompt_cache_key = None;
+    assert!(
+        build_openai_request(&req)
+            .unwrap()
+            .get("prompt_cache_key")
+            .is_none()
+    );
+    assert!(
+        build_responses_request(&req)
+            .unwrap()
+            .get("prompt_cache_key")
+            .is_none()
+    );
+
+    req.prompt_cache_key = Some(String::new());
+    assert!(
+        build_openai_request(&req)
+            .unwrap()
+            .get("prompt_cache_key")
+            .is_none()
+    );
+    assert!(
+        build_responses_request(&req)
+            .unwrap()
+            .get("prompt_cache_key")
+            .is_none()
+    );
 }

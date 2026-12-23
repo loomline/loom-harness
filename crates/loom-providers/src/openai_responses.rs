@@ -294,7 +294,7 @@ pub fn build_responses_request(request: &ModelRequest) -> Result<Value, LoomErro
     }
 
     let mut input = Vec::new();
-    for message in &request.messages {
+    for message in request.all_messages() {
         match message.role {
             // Canonical system prompt travels in `instructions`; legacy
             // Role::System entries are dropped to avoid double-sending it.
@@ -326,6 +326,14 @@ pub fn build_responses_request(request: &ModelRequest) -> Result<Value, LoomErro
             })
             .collect();
         body.insert("tools".into(), Value::Array(tools));
+    }
+
+    if let Some(cache_key) = request
+        .prompt_cache_key
+        .as_deref()
+        .filter(|key| !key.is_empty())
+    {
+        body.insert("prompt_cache_key".into(), json!(cache_key));
     }
 
     merge_extra(&mut body, request.params.extra.as_ref());

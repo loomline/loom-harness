@@ -150,14 +150,18 @@ impl Hook for PlanPromptHook {
             }
         }
 
-        Ok(vec![ContextItem::new(
-            vec![ContentBlock::text(parts.join("\n\n"))],
-            MessageProvenance {
-                source: "coding_agent:plan".to_string(),
-                trust: ContextTrust::Trusted,
-                kind: "plan_context".to_string(),
-            },
-        )])
+        Ok(vec![
+            ContextItem::new(
+                vec![ContentBlock::text(parts.join("\n\n"))],
+                MessageProvenance {
+                    source: "coding_agent:plan".to_string(),
+                    trust: ContextTrust::Trusted,
+                    kind: "plan_context".to_string(),
+                },
+            )
+            .with_priority(ContextItem::PRIORITY_PLAN)
+            .with_dedupe_key("coding_agent:plan"),
+        ])
     }
 }
 

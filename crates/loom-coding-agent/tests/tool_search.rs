@@ -265,8 +265,8 @@ fn agent_tool_search_activates_group_for_next_turn() {
             .collect()
     };
     assert_eq!(tools_for(0), vec!["read_file", "tool_search"]);
-    assert_eq!(tools_for(1), vec!["fetch", "read_file", "tool_search"]);
-    assert_eq!(tools_for(2), vec!["fetch", "read_file", "tool_search"]);
+    assert_eq!(tools_for(1), vec!["read_file", "tool_search", "fetch"]);
+    assert_eq!(tools_for(2), vec!["read_file", "tool_search", "fetch"]);
 
     let search_result = requests[1]
         .messages

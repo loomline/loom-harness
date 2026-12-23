@@ -89,7 +89,15 @@ pub struct ModelRequest {
     /// Rendered request-time system prompt; canonical in v2. Legacy callers
     /// may still carry a `Role::System` message in `messages`.
     pub system: Option<String>,
+    /// Cache-anchored conversation transcript (S1+S2).
     pub messages: Vec<Message>,
+    /// Request-only ephemeral working tail (S3), kept separate from `messages`
+    /// so provider cache breakpoints stay pinned to S1+S2 and S3 reminders
+    /// never interfere with S2 tool-call normalization.
+    pub ephemeral_tail: Vec<Message>,
+    /// Optional deterministic prompt-cache routing key for providers that
+    /// support cache-key routing (for example OpenAI Chat and Responses).
+    pub prompt_cache_key: Option<String>,
     pub tools: Vec<ToolDefinition>,
     pub params: ModelParams,
     pub cancel: CancellationToken,
@@ -98,6 +106,14 @@ pub struct ModelRequest {
     pub reprojection_attempt: usize,
     /// Number of overflow-triggered compactions already performed in this turn.
     pub overflow_compaction_attempt: usize,
+}
+
+impl ModelRequest {
+    /// Iterate across every message in wire order: S1+S2 (`messages`) followed
+    /// by S3 (`ephemeral_tail`).
+    pub fn all_messages(&self) -> impl Iterator<Item = &Message> {
+        self.messages.iter().chain(self.ephemeral_tail.iter())
+    }
 }
 
 pub type ModelStream = futures::stream::BoxStream<'static, ModelEvent>;

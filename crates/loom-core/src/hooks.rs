@@ -133,29 +133,64 @@ pub struct ContextTransform<'a> {
     pub params: &'a ModelParams,
 }
 
+fn default_context_priority() -> u8 {
+    ContextItem::PRIORITY_DEFAULT
+}
+
 /// Model-visible context supplied by a hook for a single provider request.
-/// The host materializes each item as a synthetic user message in the
-/// request-only copy and keeps its provenance for clients and audit.
+/// The host materializes each item as a synthetic user message in
+/// [`ModelRequest::ephemeral_tail`] (S3) and keeps its provenance for clients
+/// and audit.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContextItem {
     pub content: Vec<ContentBlock>,
     pub provenance: MessageProvenance,
+    #[serde(default = "default_context_priority")]
+    pub priority: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedupe_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_tokens: Option<usize>,
 }
 
 impl ContextItem {
+    pub const PRIORITY_GOAL: u8 = 100;
+    pub const PRIORITY_PLAN: u8 = 80;
+    pub const PRIORITY_DEFAULT: u8 = 50;
+    pub const PRIORITY_RETRIEVAL: u8 = 40;
+    pub const PRIORITY_REMINDER: u8 = 20;
+
     pub fn new(content: Vec<ContentBlock>, provenance: MessageProvenance) -> Self {
         Self {
             content,
             provenance,
+            priority: Self::PRIORITY_DEFAULT,
+            dedupe_key: None,
+            estimated_tokens: None,
         }
+    }
+
+    pub fn with_priority(mut self, priority: u8) -> Self {
+        self.priority = priority;
+        self
+    }
+
+    pub fn with_dedupe_key(mut self, dedupe_key: impl Into<String>) -> Self {
+        self.dedupe_key = Some(dedupe_key.into());
+        self
+    }
+
+    pub fn with_estimated_tokens(mut self, estimated_tokens: usize) -> Self {
+        self.estimated_tokens = Some(estimated_tokens);
+        self
     }
 }
 
 /// Read-only request snapshot visible to [`Hook::request_context`].
 ///
-/// `messages` is the request-only scratch copy after projection and
-/// `transform_context`; returned context items are appended only to the
-/// provider-bound copy.
+/// `messages` is the request-only S1+S2 scratch copy after projection and
+/// `transform_context`; returned context items are placed into
+/// [`ModelRequest::ephemeral_tail`] (S3).
 pub struct RequestContext<'a> {
     pub messages: &'a [Message],
     pub system_prompt: &'a SystemPrompt,
@@ -217,9 +252,9 @@ pub trait Hook: Send + Sync {
     }
 
     /// Supply extra request-only context (for example extension-provided goal
-    /// objectives or reminders). Items are appended to the provider-bound copy
-    /// after `transform_context` and before `convert_to_llm`; the working
-    /// transcript is never mutated.
+    /// objectives or reminders). Items are materialized into
+    /// [`ModelRequest::ephemeral_tail`] (S3) after `transform_context`; the
+    /// working transcript and S1+S2 `request.messages` are never mutated.
     async fn request_context(
         &self,
         _context: &RequestContext<'_>,

@@ -83,7 +83,7 @@ impl TokenEstimator for HeuristicTokenEstimator {
 /// enough to decide when to try compaction before a call.
 pub fn estimate_request_tokens(request: &ModelRequest) -> usize {
     let mut chars = request.system.as_deref().map_or(0, |s| s.chars().count());
-    for message in &request.messages {
+    for message in request.all_messages() {
         chars = chars.saturating_add(estimate_blocks_chars(&message.content));
     }
     // Tool schemas are sent with every request and can dominate large

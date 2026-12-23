@@ -296,7 +296,7 @@ end)
     assert!(!system.contains("# Fresh plan"), "{system}");
     assert!(system.contains("saw context without s0 plan"), "{system}");
     assert!(
-        requests[0].messages.iter().any(|message| {
+        requests[0].ephemeral_tail.iter().any(|message| {
             message.provenance.as_ref().is_some_and(|prov| {
                 prov.source == "coding_agent:plan" && prov.kind == "plan_context"
             }) && message.content.iter().any(|block| {
@@ -304,7 +304,7 @@ end)
             })
         }),
         "{:?}",
-        requests[0].messages
+        requests[0].ephemeral_tail
     );
 }
 

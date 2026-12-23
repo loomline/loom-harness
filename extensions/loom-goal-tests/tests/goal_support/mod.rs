@@ -504,8 +504,17 @@ pub fn request_text(request: &ModelRequest) -> String {
 }
 
 pub fn context_messages(request: &ModelRequest) -> Vec<&Message> {
+    assert!(
+        !request.messages.iter().any(|message| {
+            message.provenance.as_ref().is_some_and(|provenance| {
+                provenance.source == "extension:loom-goal"
+                    && matches!(provenance.kind.as_str(), "goal_objective" | "goal_reminder")
+            })
+        }),
+        "goal request_context items must live in ephemeral_tail, not S1+S2 messages"
+    );
     request
-        .messages
+        .ephemeral_tail
         .iter()
         .filter(|message| {
             message.provenance.as_ref().is_some_and(|provenance| {

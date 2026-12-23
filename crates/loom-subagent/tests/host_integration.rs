@@ -392,10 +392,10 @@ fn child_derivation_inherits_context_and_injects_non_removable_responder() {
     assert_eq!(
         active_names,
         vec![
-            "read",
             "write",
             "custom_tool",
-            RESPOND_TO_COORDINATOR_TOOL_NAME
+            RESPOND_TO_COORDINATOR_TOOL_NAME,
+            "read",
         ]
     );
     assert!(child.toolkit.is_tool_active("read"));

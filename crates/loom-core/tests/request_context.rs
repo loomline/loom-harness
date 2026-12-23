@@ -29,6 +29,10 @@ fn request_texts(request: &loom_core::ModelRequest) -> Vec<String> {
     request.messages.iter().map(message_text).collect()
 }
 
+fn ephemeral_texts(request: &loom_core::ModelRequest) -> Vec<String> {
+    request.ephemeral_tail.iter().map(message_text).collect()
+}
+
 fn run_all(agent: &Agent) -> Vec<AgentEvent> {
     let cancel = CancellationToken::new();
     block_on(
@@ -130,14 +134,19 @@ impl Hook for ContextHook {
             tools: context.tools.iter().map(|tool| tool.name.clone()).collect(),
             max_tokens: context.params.max_tokens,
         });
-        Ok(vec![ContextItem {
-            content: vec![ContentBlock::text(self.text)],
-            provenance: MessageProvenance {
-                source: self.source.to_string(),
-                trust: self.trust,
-                kind: self.kind.to_string(),
-            },
-        }])
+        Ok(vec![
+            ContextItem::new(
+                vec![ContentBlock::text(self.text)],
+                MessageProvenance {
+                    source: self.source.to_string(),
+                    trust: self.trust,
+                    kind: self.kind.to_string(),
+                },
+            )
+            .with_priority(ContextItem::PRIORITY_GOAL)
+            .with_dedupe_key(format!("ctx:{}", self.name))
+            .with_estimated_tokens(12),
+        ])
     }
 }
 
@@ -238,35 +247,27 @@ fn request_context_items_are_request_only_and_ordered() {
         assert_eq!(seen.max_tokens, Some(99));
     }
 
+    // convert_to_llm operates on S1+S2 (`request.messages`) only, keeping S3
+    // `ephemeral_tail` structurally separate so reminders cannot disturb S2
+    // tool-call pairing.
     let convert_seen = convert_seen.lock().unwrap().clone();
-    assert_eq!(
-        convert_seen,
-        vec![vec![
-            "hello",
-            "ctx-injected",
-            "extension-first",
-            "extension-second",
-        ]]
-    );
+    assert_eq!(convert_seen, vec![vec!["hello", "ctx-injected"]]);
 
     let requests = provider.requests();
     assert_eq!(requests.len(), 1);
     let request = &requests[0];
     assert_eq!(
         request_texts(request),
-        vec![
-            "hello",
-            "ctx-injected",
-            "extension-first",
-            "extension-second",
-            "llm-only",
-        ]
+        vec!["hello", "ctx-injected", "llm-only"]
     );
-    assert_eq!(request.messages[0].provenance, None);
-    assert_eq!(request.messages[1].provenance, None);
-    assert_eq!(request.messages[2].role, Role::User);
+    assert!(request.messages.iter().all(|m| m.provenance.is_none()));
     assert_eq!(
-        request.messages[2].provenance,
+        ephemeral_texts(request),
+        vec!["extension-first", "extension-second"]
+    );
+    assert_eq!(request.ephemeral_tail[0].role, Role::User);
+    assert_eq!(
+        request.ephemeral_tail[0].provenance,
         Some(MessageProvenance {
             source: "extension:first".into(),
             trust: ContextTrust::Untrusted,
@@ -274,19 +275,29 @@ fn request_context_items_are_request_only_and_ordered() {
         })
     );
     assert_eq!(
-        request.messages[2].provenance_source(),
+        request.ephemeral_tail[0].provenance_source(),
         Some("extension:first")
     );
-    assert_eq!(request.messages[3].role, Role::User);
+    assert_eq!(request.ephemeral_tail[1].role, Role::User);
     assert_eq!(
-        request.messages[3].provenance,
+        request.ephemeral_tail[1].provenance,
         Some(MessageProvenance {
             source: "extension:second".into(),
             trust: ContextTrust::Trusted,
             kind: "reminder".into(),
         })
     );
-    assert_eq!(request.messages[4].provenance, None);
+    let all_texts: Vec<String> = request.all_messages().map(message_text).collect();
+    assert_eq!(
+        all_texts,
+        vec![
+            "hello",
+            "ctx-injected",
+            "llm-only",
+            "extension-first",
+            "extension-second",
+        ]
+    );
 
     // Synthetic request-only context messages are never emitted as transcript events.
     let emitted: Vec<Message> = events
@@ -373,11 +384,10 @@ fn request_context_is_regenerated_per_request_and_does_not_mutate_working_transc
 
     let requests = provider.requests();
     assert_eq!(requests.len(), 2);
-    assert_eq!(request_texts(&requests[0]), vec!["hello", "goal objective"]);
-    assert_eq!(
-        request_texts(&requests[1]),
-        vec!["hello", "", "", "goal objective"]
-    );
+    assert_eq!(request_texts(&requests[0]), vec!["hello"]);
+    assert_eq!(ephemeral_texts(&requests[0]), vec!["goal objective"]);
+    assert_eq!(request_texts(&requests[1]), vec!["hello", "", ""]);
+    assert_eq!(ephemeral_texts(&requests[1]), vec!["goal objective"]);
     let tool_result_text = requests[1]
         .messages
         .iter()
@@ -397,8 +407,13 @@ fn request_context_is_regenerated_per_request_and_does_not_mutate_working_transc
         .expect("tool result block in second request");
     assert_eq!(tool_result_text, "probe done");
     for request in &requests {
+        assert!(
+            request.messages.iter().all(|m| m.provenance.is_none()),
+            "S1+S2 messages must not contain request_context provenance: {:?}",
+            request.messages
+        );
         let tagged: Vec<&Message> = request
-            .messages
+            .ephemeral_tail
             .iter()
             .filter(|message| message.provenance.is_some())
             .collect();

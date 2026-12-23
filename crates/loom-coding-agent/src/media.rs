@@ -88,6 +88,10 @@ impl Middleware for MediaMiddleware {
         if let Err(error) = resolve_messages(&mut request.messages, self.store.as_ref()).await {
             return Self::error_stream(error.with_phase(ErrorPhase::Setup));
         }
+        if let Err(error) = resolve_messages(&mut request.ephemeral_tail, self.store.as_ref()).await
+        {
+            return Self::error_stream(error.with_phase(ErrorPhase::Setup));
+        }
         if let Err(error) = validate_request_capabilities(&request, &self.capabilities) {
             return Self::error_stream(error);
         }

@@ -163,8 +163,18 @@ fn assert_plan_context(request: &loom_core::ModelRequest, contents: &str) {
         !system.contains(contents),
         "plan contents must stay out of S0:\n{system}"
     );
+    assert!(
+        !request.messages.iter().any(|message| {
+            message
+                .provenance
+                .as_ref()
+                .is_some_and(|prov| prov.source == "coding_agent:plan")
+        }),
+        "plan context must live in ephemeral_tail, not S1+S2 messages:\n{:?}",
+        request.messages
+    );
     let plan_messages: Vec<&Message> = request
-        .messages
+        .ephemeral_tail
         .iter()
         .filter(|message| {
             message.provenance.as_ref().is_some_and(|prov| {
@@ -177,8 +187,8 @@ fn assert_plan_context(request: &loom_core::ModelRequest, contents: &str) {
     assert_eq!(
         plan_messages.len(),
         1,
-        "expected one plan request_context item:\n{:?}",
-        request.messages
+        "expected one plan request_context item in ephemeral_tail:\n{:?}",
+        request.ephemeral_tail
     );
     let text = plan_messages[0]
         .content
@@ -660,7 +670,7 @@ async fn enter_plan_mode_restricts_tools_and_adds_plan_prompt() {
     let requests = provider.requests();
     assert_eq!(requests.len(), 6);
     assert_plan_context(&requests[5], "# Planned\n- step one");
-    let plan_msg = requests[5].messages.last().unwrap();
+    let plan_msg = requests[5].ephemeral_tail.last().unwrap();
     let plan_text = plan_msg
         .content
         .iter()

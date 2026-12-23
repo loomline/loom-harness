@@ -136,7 +136,15 @@ async fn mid_run_plan_file_creation_keeps_s0_unchanged_and_delivers_plan_in_requ
     assert!(!second_system.contains("# Plan\n"), "{second_system}");
     assert!(!second_system.contains("# Mid-run plan"), "{second_system}");
 
-    let trailing = requests[1].messages.last().unwrap();
+    assert!(
+        !requests[1].messages.iter().any(|m| {
+            m.provenance
+                .as_ref()
+                .is_some_and(|p| p.source == "coding_agent:plan")
+        }),
+        "plan context must not be appended to S1+S2 messages"
+    );
+    let trailing = requests[1].ephemeral_tail.last().unwrap();
     assert_eq!(trailing.role, Role::User);
     assert_eq!(
         trailing.provenance.as_ref().map(|p| p.source.as_str()),

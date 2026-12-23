@@ -373,3 +373,124 @@ fn with_tool_adds_ungrouped_tool_and_preserves_active_groups() {
     assert!(derived.is_tool_active("late"));
     assert!(derived.is_tool_active("gated"));
 }
+
+struct DeferredTestTool {
+    name: &'static str,
+    description: &'static str,
+}
+
+impl DeferredTestTool {
+    fn new(name: &'static str, description: &'static str) -> Self {
+        Self { name, description }
+    }
+}
+
+#[async_trait]
+impl Tool for DeferredTestTool {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn description(&self) -> &str {
+        self.description
+    }
+
+    fn parameters(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    fn exposure(&self) -> loom_core::ToolExposure {
+        loom_core::ToolExposure::Deferred
+    }
+
+    async fn execute(&self, _args: Value, _ctx: ToolContext) -> ToolResult {
+        ToolResult::text(format!("{} ok", self.name))
+    }
+}
+
+#[test]
+fn sticky_tail_append_activation_order_and_immediate_loadout_removal() {
+    use loom_core::{Hook, ToolLoadout};
+
+    // Register [deferred_a, direct_b, direct_c]: deferred_a is registered FIRST.
+    let toolkit = Toolkit::new(
+        vec![
+            Arc::new(DeferredTestTool::new("deferred_a", "special alpha helper")),
+            Arc::new(TestTool::new("direct_b", "direct beta tool")),
+            Arc::new(TestTool::new("direct_c", "direct gamma tool")),
+        ],
+        vec![],
+    );
+
+    // Initially only direct tools are active in deterministic registration order.
+    assert_eq!(definition_names(&toolkit), vec!["direct_b", "direct_c"]);
+    assert_eq!(names(&toolkit.active_tools()), vec!["direct_b", "direct_c"]);
+
+    // Activating deferred_a via activate_tool appends it at the tail rather
+    // than reinserting it at registration index 0.
+    assert_eq!(toolkit.activate_tool("deferred_a"), Ok(true));
+    assert_eq!(
+        definition_names(&toolkit),
+        vec!["direct_b", "direct_c", "deferred_a"]
+    );
+    assert_eq!(
+        names(&toolkit.active_tools()),
+        vec!["direct_b", "direct_c", "deferred_a"]
+    );
+
+    // Same sticky tail-append behavior when activating via search_and_activate
+    // and with an extra tool attached via with_tool (such as tool_search).
+    let search_toolkit = Toolkit::new(
+        vec![
+            Arc::new(DeferredTestTool::new("deferred_a", "special alpha helper")),
+            Arc::new(TestTool::new("direct_b", "direct beta tool")),
+            Arc::new(TestTool::new("direct_c", "direct gamma tool")),
+        ],
+        vec![],
+    )
+    .with_tool(Arc::new(TestTool::new("tool_search", "search tools")));
+    assert_eq!(
+        definition_names(&search_toolkit),
+        vec!["direct_b", "direct_c", "tool_search"]
+    );
+    let outcome = search_toolkit.search_and_activate("alpha");
+    assert_eq!(outcome.newly_active_tools, vec!["deferred_a"]);
+    assert_eq!(
+        definition_names(&search_toolkit),
+        vec!["direct_b", "direct_c", "tool_search", "deferred_a"]
+    );
+
+    // Hook::tool_loadout removing direct_b immediately omits direct_b while
+    // keeping [direct_c, deferred_a] in sticky order.
+    struct RemoveDirectBHook;
+
+    #[async_trait]
+    impl Hook for RemoveDirectBHook {
+        async fn tool_loadout(&self, loadout: &mut ToolLoadout) -> Result<(), LoomError> {
+            loadout.disable("direct_b");
+            Ok(())
+        }
+    }
+
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
+        Message::assistant_text("done"),
+    )]]));
+    let agent = Agent::builder(provider.clone(), "test-model")
+        .toolkit(toolkit)
+        .hook(Arc::new(RemoveDirectBHook))
+        .build();
+
+    let _ = block_on(
+        agent
+            .start(vec![], "go", CancellationToken::new())
+            .unwrap()
+            .0
+            .collect::<Vec<_>>(),
+    );
+    let exposed: Vec<String> = provider.requests()[0]
+        .tools
+        .iter()
+        .map(|d| d.name.clone())
+        .collect();
+    assert_eq!(exposed, vec!["direct_c", "deferred_a"]);
+}

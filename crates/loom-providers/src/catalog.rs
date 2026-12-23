@@ -49,7 +49,7 @@ pub fn validate_request_capabilities(
     request: &ModelRequest,
     capabilities: &ModelCapabilities,
 ) -> Result<(), LoomError> {
-    for message in &request.messages {
+    for message in request.all_messages() {
         validate_blocks_capabilities(&message.content, capabilities)?;
     }
     Ok(())

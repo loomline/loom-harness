@@ -3,7 +3,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use loom_core::{ContentBlock, LoomError, MediaKind, MediaSource, ModelRequest, Role};
+use loom_core::{ContentBlock, LoomError, MediaKind, MediaSource, Message, ModelRequest, Role};
 use serde_json::{Map, Value, json};
 
 use crate::params::{insert_openai_tool_choice, insert_stop_openai, insert_top_p, merge_extra};
@@ -211,7 +211,60 @@ pub(crate) fn build_openai_request_with(
         };
         messages.push(json!({"role": role, "content": system}));
     }
-    let input = &request.messages;
+    append_openai_messages(
+        &request.messages,
+        &request.model,
+        flavor,
+        thinking_enabled,
+        &mut messages,
+    )?;
+    append_openai_messages(
+        &request.ephemeral_tail,
+        &request.model,
+        flavor,
+        thinking_enabled,
+        &mut messages,
+    )?;
+    body.insert("messages".into(), Value::Array(messages));
+
+    if !request.tools.is_empty() {
+        let tools: Vec<Value> = request
+            .tools
+            .iter()
+            .map(|tool| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": tool.parameters,
+                    }
+                })
+            })
+            .collect();
+        body.insert("tools".into(), Value::Array(tools));
+    }
+
+    if let Some(cache_key) = request
+        .prompt_cache_key
+        .as_deref()
+        .filter(|key| !key.is_empty())
+    {
+        body.insert("prompt_cache_key".into(), json!(cache_key));
+    }
+
+    merge_extra(&mut body, request.params.extra.as_ref());
+
+    Ok(Value::Object(body))
+}
+
+fn append_openai_messages(
+    input: &[Message],
+    model: &str,
+    flavor: OpenAiRequestShape,
+    thinking_enabled: bool,
+    messages: &mut Vec<Value>,
+) -> Result<(), LoomError> {
     let mut index = 0;
     while index < input.len() {
         let message = &input[index];
@@ -233,7 +286,7 @@ pub(crate) fn build_openai_request_with(
             }
             Role::Assistant => {
                 let blocks: Vec<&ContentBlock> =
-                    outbound_blocks(message, "openai", &request.model).collect();
+                    outbound_blocks(message, "openai", model).collect();
                 let content_text = join_text_blocks_iter(blocks.iter().copied(), "\n");
                 let tool_calls: Vec<Value> = blocks
                     .iter()
@@ -314,29 +367,7 @@ pub(crate) fn build_openai_request_with(
             }
         }
     }
-    body.insert("messages".into(), Value::Array(messages));
-
-    if !request.tools.is_empty() {
-        let tools: Vec<Value> = request
-            .tools
-            .iter()
-            .map(|tool| {
-                json!({
-                    "type": "function",
-                    "function": {
-                        "name": tool.name,
-                        "description": tool.description,
-                        "parameters": tool.parameters,
-                    }
-                })
-            })
-            .collect();
-        body.insert("tools".into(), Value::Array(tools));
-    }
-
-    merge_extra(&mut body, request.params.extra.as_ref());
-
-    Ok(Value::Object(body))
+    Ok(())
 }
 
 /// Thinking blocks captured from a stream record the field the provider used

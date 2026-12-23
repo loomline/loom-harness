@@ -58,7 +58,7 @@ impl TokenCounter for HeuristicTokenCounter {
 /// model capabilities; custom [`TokenCounter`] implementations can.
 pub fn estimate_request_tokens(_model: &ModelInfo, request: &ModelRequest) -> usize {
     let mut chars = request.system.as_deref().map_or(0, |s| s.chars().count());
-    for message in &request.messages {
+    for message in request.all_messages() {
         chars = chars.saturating_add(estimate_blocks_chars(&message.content));
     }
     // Tool schemas are sent with every request and can dominate large

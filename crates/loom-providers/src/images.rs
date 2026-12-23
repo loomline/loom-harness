@@ -55,7 +55,7 @@ pub fn validate_request_media(
     request: &ModelRequest,
     limits: MediaLimits,
 ) -> Result<(), LoomError> {
-    for message in &request.messages {
+    for message in request.all_messages() {
         validate_blocks(&message.content, limits)?;
     }
     Ok(())

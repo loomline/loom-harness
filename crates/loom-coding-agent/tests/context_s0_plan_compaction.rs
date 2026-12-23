@@ -214,9 +214,10 @@ async fn editing_plan_file_between_turns_keeps_s0_and_epoch_unchanged_while_upda
     assert!(!system.contains("Plan v1"), "{system}");
     assert!(!system.contains("Plan v2"), "{system}");
 
-    // Turn 1 trailing request_context carries plan v1 and path handle.
-    let plan_msgs_1 = plan_context_messages(&requests[0].messages);
-    assert_eq!(plan_msgs_1.len(), 1, "{:?}", requests[0].messages);
+    // Turn 1 S3 ephemeral_tail carries plan v1 and path handle (S1+S2 stays clean).
+    assert!(plan_context_messages(&requests[0].messages).is_empty());
+    let plan_msgs_1 = plan_context_messages(&requests[0].ephemeral_tail);
+    assert_eq!(plan_msgs_1.len(), 1, "{:?}", requests[0].ephemeral_tail);
     assert_eq!(plan_msgs_1[0].role, Role::User);
     assert_eq!(
         plan_msgs_1[0].provenance.as_ref(),
@@ -226,8 +227,9 @@ async fn editing_plan_file_between_turns_keeps_s0_and_epoch_unchanged_while_upda
     assert!(text1.contains(&plan_path.display().to_string()), "{text1}");
     assert!(text1.contains("# Plan v1\n- initial step"), "{text1}");
 
-    // Turn 2 trailing request_context carries updated plan v2 (not stale v1).
-    let plan_msgs_2 = plan_context_messages(&requests[1].messages);
+    // Turn 2 S3 ephemeral_tail carries updated plan v2 (not stale v1).
+    assert!(plan_context_messages(&requests[1].messages).is_empty());
+    let plan_msgs_2 = plan_context_messages(&requests[1].ephemeral_tail);
     assert_eq!(plan_msgs_2.len(), 1);
     let text2 = message_text(plan_msgs_2[0]);
     assert!(text2.contains(&plan_path.display().to_string()), "{text2}");
@@ -235,7 +237,8 @@ async fn editing_plan_file_between_turns_keeps_s0_and_epoch_unchanged_while_upda
     assert!(!text2.contains("Plan v1"), "{text2}");
 
     // Turn 3 caps inline preview at 2,000 chars and points at the plan path.
-    let plan_msgs_3 = plan_context_messages(&requests[2].messages);
+    assert!(plan_context_messages(&requests[2].messages).is_empty());
+    let plan_msgs_3 = plan_context_messages(&requests[2].ephemeral_tail);
     assert_eq!(plan_msgs_3.len(), 1);
     let text3 = message_text(plan_msgs_3[0]);
     assert!(text3.contains(&plan_path.display().to_string()), "{text3}");
@@ -277,8 +280,9 @@ async fn active_plan_mode_injects_read_only_constraint_into_request_context_befo
     let system = requests[0].system.as_deref().unwrap();
     assert!(!system.contains("Plan mode is active"), "{system}");
 
-    let plan_msgs = plan_context_messages(&requests[0].messages);
-    assert_eq!(plan_msgs.len(), 1, "{:?}", requests[0].messages);
+    assert!(plan_context_messages(&requests[0].messages).is_empty());
+    let plan_msgs = plan_context_messages(&requests[0].ephemeral_tail);
+    assert_eq!(plan_msgs.len(), 1, "{:?}", requests[0].ephemeral_tail);
     assert_eq!(plan_msgs[0].role, Role::User);
     assert_eq!(
         plan_msgs[0].provenance.as_ref(),
