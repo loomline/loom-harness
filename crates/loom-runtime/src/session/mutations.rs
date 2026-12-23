@@ -209,6 +209,23 @@ impl RuntimeSession {
     pub fn reset_to_new_session(&mut self) -> Result<String, LoomError> {
         let new_session = self.store.create()?;
         let new_id = new_session.id;
+        let new_branch_id = if new_session.branch_id.is_empty() {
+            loom_session::DEFAULT_BRANCH_ID.to_string()
+        } else {
+            new_session.branch_id
+        };
+        let new_lease = match super::recovery::acquire_session_lease(
+            self.raw_store.as_ref(),
+            &new_id,
+            self.services.acquire_writer_lease(),
+            false,
+        ) {
+            Ok(lease) => lease,
+            Err(error) => {
+                let _ = self.store.delete(&new_id);
+                return Err(error);
+            }
+        };
         #[cfg(feature = "extensions")]
         if let Some(host) = self.composite_host.clone() {
             let scope = self.main_scope();
@@ -222,11 +239,20 @@ impl RuntimeSession {
                 )
                 .await
             }) {
+                if let Some(lease) = new_lease {
+                    let _ = self.raw_store.release_writer(&lease);
+                }
                 let _ = self.store.delete(&new_id);
                 return Err(error);
             }
         }
         let old_id = self.session_id.clone();
+        let old_branch_id = self.branch_id.clone();
+        let old_lease = self
+            .writer_lease
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let old_groups = self.activated_groups.clone();
         let old_tools = self.activated_tools.clone();
         let old_toolkit = self.toolkit.clone();
@@ -234,6 +260,8 @@ impl RuntimeSession {
             hook.before_switch(&old_id, &new_id);
         }
         self.session_id = new_id.clone();
+        self.branch_id = new_branch_id;
+        *self.writer_lease.lock().unwrap_or_else(|e| e.into_inner()) = new_lease.clone();
         *self
             .session_id_shared
             .lock()
@@ -242,6 +270,11 @@ impl RuntimeSession {
         self.activated_tools.clear();
         self.toolkit = Toolkit::new(Vec::new(), Vec::new());
         if let Err(error) = self.rebuild_agent() {
+            self.branch_id = old_branch_id;
+            *self.writer_lease.lock().unwrap_or_else(|e| e.into_inner()) = old_lease;
+            if let Some(lease) = new_lease {
+                let _ = self.raw_store.release_writer(&lease);
+            }
             self.restore_failed_reset(&old_id, old_groups, old_tools, old_toolkit);
             let _ = self.store.delete(&new_id);
             return Err(error);
@@ -254,11 +287,19 @@ impl RuntimeSession {
             &self.system_prompt,
             &tool_names_from_definitions(&definitions),
         ) {
+            self.branch_id = old_branch_id;
+            *self.writer_lease.lock().unwrap_or_else(|e| e.into_inner()) = old_lease;
+            if let Some(lease) = new_lease {
+                let _ = self.raw_store.release_writer(&lease);
+            }
             self.restore_failed_reset(&old_id, old_groups, old_tools, old_toolkit);
             let _ = self.store.delete(&new_id);
             let _ = self.rebuild_agent();
             self.refresh_extension_scope();
             return Err(error);
+        }
+        if let Some(lease) = old_lease {
+            let _ = self.raw_store.release_writer(&lease);
         }
         self.steer_router.reset();
         self.reset_context_epoch(EpochSwitchReason::ExplicitReset);

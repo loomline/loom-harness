@@ -13,7 +13,7 @@ use loom_runtime::{
     CompactionSettings, ContextReport, ContextReportObserver, EpochSwitchReason, PromptParts,
     RuntimeConfig, RuntimeHooks,
 };
-use loom_session::{EntryKind, SessionStore, Summarizer, count_context_media};
+use loom_session::{EntryKind, Summarizer, count_context_media};
 use loom_testing::ScriptedProvider;
 use serde_json::{Value, json};
 use session_support::{TestEnv, TestTool, bypass_config};
@@ -710,8 +710,9 @@ async fn post_compaction_reprojection_still_applies_limit_context_media() {
     // Seed 3 turns, each with an image. Compaction keeps the last 2 turns plus
     // the new user turn (each with an image), so canonical post-compaction
     // projection has >1 images while max_context_images == 1.
+    let session_store = session.store();
     for (u, a) in [("img-1", "a1"), ("img-2", "a2"), ("img-3", "a3")] {
-        env.store
+        session_store
             .append(
                 session.session_id(),
                 EntryKind::Message {
@@ -719,7 +720,7 @@ async fn post_compaction_reprojection_still_applies_limit_context_media() {
                 },
             )
             .unwrap();
-        env.store
+        session_store
             .append(
                 session.session_id(),
                 EntryKind::Message {

@@ -370,6 +370,10 @@ impl SessionStore for FileSessionStore {
         Ok(summaries)
     }
 
+    fn supports_writer_leases(&self) -> bool {
+        true
+    }
+
     fn acquire_writer(&self, id: &str) -> Result<WriterLease, LoomError> {
         validate_session_id(id)?;
         let path = self.session_path(id);

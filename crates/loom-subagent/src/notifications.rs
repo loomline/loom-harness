@@ -195,7 +195,7 @@ struct WakeQueue {
 /// and delivers them to the live parent session.
 #[derive(Clone)]
 pub struct SubagentNotifications {
-    store: Arc<dyn SessionStore>,
+    store: Arc<StdMutex<Arc<dyn SessionStore>>>,
     wake: Arc<StdMutex<WakeQueue>>,
     waker: WakerSlot,
     /// Session id of the live runtime that owns this wake channel. Only
@@ -212,7 +212,7 @@ pub struct SubagentNotifications {
 impl SubagentNotifications {
     pub fn new(store: Arc<dyn SessionStore>) -> Self {
         Self {
-            store,
+            store: Arc::new(StdMutex::new(store)),
             wake: Arc::new(StdMutex::new(WakeQueue::default())),
             waker: Arc::new(StdMutex::new(None)),
             owner: Arc::new(StdMutex::new(None)),
@@ -222,6 +222,16 @@ impl SubagentNotifications {
             events: ChildEventForwarder::new(),
             return_budget: Arc::new(StdMutex::new(ReturnBudget::default())),
         }
+    }
+
+    /// Replace the backing session store shared by all clones of this handle
+    /// (for example to swap in a lease-scoped store once the runtime opens).
+    pub fn set_store(&self, store: Arc<dyn SessionStore>) {
+        *self.store.lock().unwrap_or_else(|error| error.into_inner()) = store;
+    }
+
+    fn store(&self) -> Arc<dyn SessionStore> {
+        Arc::clone(&self.store.lock().unwrap_or_else(|error| error.into_inner()))
     }
 
     pub fn with_return_budget(self, budget: ReturnBudget) -> Self {
@@ -436,7 +446,7 @@ impl SubagentNotifications {
             definition.as_deref(),
             &bounded_text,
         );
-        self.store.append(
+        self.store().append(
             parent_session_id,
             EntryKind::SubagentNotification {
                 child_session_id: child_session_id.to_string(),

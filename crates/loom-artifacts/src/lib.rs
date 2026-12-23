@@ -410,9 +410,11 @@ impl Middleware for OutputBudgetMiddleware {
 
 pub mod file;
 pub mod handle;
+pub mod scoped;
 pub use file::{FileBlobStore, sha256_hex};
 pub use handle::{
     ArtifactPage, ContextHandle, ContextHandleRef, DEFAULT_CONTEXT_READ_PAGE_BYTES,
     MAX_ARTIFACT_READ_BYTES, extract_context_handle_refs, floor_char_boundary, normalize_blob_id,
     paginate_utf8, parse_context_handle_ref, read_artifact_page,
 };
+pub use scoped::{DEFAULT_ARTIFACT_PAGE_BYTES, ScopedArtifactFacade};

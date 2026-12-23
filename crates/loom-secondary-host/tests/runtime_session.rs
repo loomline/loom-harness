@@ -82,9 +82,17 @@ async fn scripted_turn_uses_injected_services_and_persists_entries() {
     let entries = env.store.entries(session.session_id()).unwrap();
     assert!(matches!(entries[0].kind, EntryKind::ModelChange { .. }));
     assert!(matches!(entries[1].kind, EntryKind::PromptSnapshot { .. }));
-    assert!(matches!(entries[2].kind, EntryKind::Message { .. }));
+    assert!(matches!(
+        entries[2].kind,
+        EntryKind::InvocationStarted { .. }
+    ));
     assert!(matches!(entries[3].kind, EntryKind::Message { .. }));
-    assert!(matches!(entries[4].kind, EntryKind::Usage { .. }));
+    assert!(matches!(entries[4].kind, EntryKind::Message { .. }));
+    assert!(matches!(entries[5].kind, EntryKind::Usage { .. }));
+    assert!(matches!(
+        entries.last().unwrap().kind,
+        EntryKind::InvocationEnded { .. }
+    ));
     assert_eq!(env.store.sessions().len(), 1);
 
     let usage = session.latest_usage().unwrap().unwrap();
@@ -613,7 +621,7 @@ async fn compaction_middleware_runs_on_manual_threshold_and_overflow_compaction(
             options,
             hooks,
         );
-        seed_two_turns(env.store.as_ref(), session.session_id());
+        seed_two_turns(session.store().as_ref(), session.session_id());
 
         let reason = session
             .run_turn("u3", CancellationToken::new(), &mut |_| {})
@@ -662,7 +670,7 @@ async fn compaction_middleware_runs_on_manual_threshold_and_overflow_compaction(
             options,
             hooks,
         );
-        seed_two_turns(env.store.as_ref(), session.session_id());
+        seed_two_turns(session.store().as_ref(), session.session_id());
 
         let reason = session
             .run_turn("u3", CancellationToken::new(), &mut |_| {})
@@ -704,7 +712,7 @@ async fn compaction_middleware_runs_on_manual_threshold_and_overflow_compaction(
             options,
             hooks,
         );
-        seed_two_turns(env.store.as_ref(), session.session_id());
+        seed_two_turns(session.store().as_ref(), session.session_id());
 
         let entry = session
             .compact_with_options_and_cancel(
@@ -788,7 +796,7 @@ async fn disabled_compaction_middleware_disables_threshold_compaction_in_runtime
         .options()
         .with_summarizer(Arc::new(StubCompactionSummarizer));
     let mut session = env.start(config, "host-model", Some(provider), options, hooks);
-    seed_two_turns(env.store.as_ref(), session.session_id());
+    seed_two_turns(session.store().as_ref(), session.session_id());
 
     let mut events = Vec::new();
     let reason = session
@@ -837,7 +845,7 @@ async fn dropping_runtime_session_releases_compaction_middlewares_without_arc_cy
         options,
         hooks,
     );
-    seed_two_turns(env.store.as_ref(), session.session_id());
+    seed_two_turns(session.store().as_ref(), session.session_id());
 
     let entry = session
         .compact_with_options_and_cancel(true, None, CancellationToken::new())

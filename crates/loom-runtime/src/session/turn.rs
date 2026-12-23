@@ -5,12 +5,21 @@ use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
 use loom_core::{
-    AgentEndReason, AgentEvent, AgentInput, CancellationToken, ContentBlock, LoomError, Message,
-    Role,
+    AgentEndReason, AgentEvent, AgentInput, CancellationToken, ContentBlock, EffectCommitPort,
+    ExecutionControl, ExecutionTrigger, InvocationContext, InvocationIdentity, LoomError, Message,
+    OperationCommitPort, Role,
 };
 #[cfg(feature = "extensions")]
 use loom_ext::abi::LifecycleEvent;
-use loom_session::{EntryKind, record_prompt_snapshot, record_usage};
+use loom_session::{
+    DurabilityLevel, EntryKind, InvocationEndStatus, Session, record_prompt_snapshot, record_usage,
+    replay_branch_state,
+};
+
+use crate::execution::{
+    InvocationStateStore, RuntimeEffectCommitPort, RuntimeExecutionServices,
+    RuntimeOperationCommitPort, RuntimeStateAccessor,
+};
 
 use super::RuntimeSession;
 use super::build::{select_provider, tool_names_from_definitions};
@@ -108,6 +117,58 @@ impl Drop for ActiveTurnGuard {
     }
 }
 
+fn end_status_for_reason(reason: &AgentEndReason) -> InvocationEndStatus {
+    match reason {
+        AgentEndReason::Completed | AgentEndReason::MaxTurns => InvocationEndStatus::Completed,
+        AgentEndReason::Suspended => InvocationEndStatus::Suspended,
+        AgentEndReason::Cancelled => InvocationEndStatus::Cancelled,
+        AgentEndReason::Error => InvocationEndStatus::Error,
+    }
+}
+
+fn find_admitted_request_outcome(
+    session: &Session,
+    client_request_id: &str,
+) -> Result<Option<AgentEndReason>, LoomError> {
+    let path = session.current_path()?;
+    let mut matched_invocation_id: Option<String> = None;
+    let mut ended_status: Option<InvocationEndStatus> = None;
+    for entry in path {
+        match &entry.kind {
+            EntryKind::InvocationStarted {
+                execution,
+                client_request_id: Some(req_id),
+                ..
+            } if req_id == client_request_id => {
+                matched_invocation_id = Some(execution.invocation_id.clone());
+                ended_status = None;
+            }
+            EntryKind::InvocationEnded { execution, status }
+                if matched_invocation_id.as_deref() == Some(execution.invocation_id.as_str()) =>
+            {
+                ended_status = Some(*status);
+            }
+            _ => {}
+        }
+    }
+    Ok(matched_invocation_id.map(|_| match ended_status {
+        Some(InvocationEndStatus::Suspended) => AgentEndReason::Suspended,
+        Some(InvocationEndStatus::Cancelled) => AgentEndReason::Cancelled,
+        Some(InvocationEndStatus::Error) | Some(InvocationEndStatus::Interrupted) => {
+            AgentEndReason::Error
+        }
+        Some(InvocationEndStatus::Completed) | None => AgentEndReason::Completed,
+    }))
+}
+
+struct InvocationStateCleanup(InvocationStateStore);
+
+impl Drop for InvocationStateCleanup {
+    fn drop(&mut self) {
+        self.0.clear();
+    }
+}
+
 impl RuntimeSession {
     async fn apply_runtime_model_selection(&mut self) -> Result<(), LoomError> {
         let mut candidate_config = self.config.clone();
@@ -180,6 +241,47 @@ impl RuntimeSession {
         cancel: CancellationToken,
         on_event: &mut F,
     ) -> Result<AgentEndReason, LoomError> {
+        self.run_turn_with_request_id(input, None, cancel, on_event)
+            .await
+    }
+
+    /// Drive one user turn with an optional idempotent `client_request_id`.
+    ///
+    /// Repeating a `client_request_id` already committed on the active branch
+    /// returns cleanly without duplicating the user message or calling the
+    /// model again.
+    pub async fn run_turn_with_request_id<F: FnMut(&AgentEvent) + ?Sized>(
+        &mut self,
+        input: impl Into<AgentInput>,
+        client_request_id: Option<String>,
+        cancel: CancellationToken,
+        on_event: &mut F,
+    ) -> Result<AgentEndReason, LoomError> {
+        if let Some(ref req_id) = client_request_id {
+            let loaded = self.load_session()?;
+            if let Some(existing_reason) = find_admitted_request_outcome(&loaded, req_id)? {
+                return Ok(existing_reason);
+            }
+        }
+        let identity = InvocationIdentity::root(
+            self.session_id.clone(),
+            "runtime",
+            format!("inv-{}", uuid::Uuid::new_v4().simple()),
+            ExecutionTrigger::UserInput,
+        )
+        .with_branch(Some(self.branch_id.clone()));
+        self.run_turn_with_identity(input, identity, client_request_id, cancel, on_event)
+            .await
+    }
+
+    pub(crate) async fn run_turn_with_identity<F: FnMut(&AgentEvent) + ?Sized>(
+        &mut self,
+        input: impl Into<AgentInput>,
+        identity: InvocationIdentity,
+        client_request_id: Option<String>,
+        cancel: CancellationToken,
+        on_event: &mut F,
+    ) -> Result<AgentEndReason, LoomError> {
         let input: AgentInput = input.into();
         if let Some(hook) = &self.hook_config.background_input_hook {
             hook.before_user_turn();
@@ -199,7 +301,14 @@ impl RuntimeSession {
             }
         };
         let result = self
-            .run_turn_inner(input, TurnMode::Prompt, cancel, &mut forward)
+            .run_turn_inner(
+                input,
+                TurnMode::Prompt,
+                identity,
+                client_request_id,
+                cancel,
+                &mut forward,
+            )
             .await;
         self.process_controls_keep_result(result).await
     }
@@ -253,8 +362,22 @@ impl RuntimeSession {
                 sink.on_event(event);
             }
         };
+        let identity = InvocationIdentity::root(
+            self.session_id.clone(),
+            "runtime",
+            format!("inv-{}", uuid::Uuid::new_v4().simple()),
+            ExecutionTrigger::BackgroundWake,
+        )
+        .with_branch(Some(self.branch_id.clone()));
         let result = self
-            .run_turn_inner(AgentInput::default(), TurnMode::Wake, cancel, &mut forward)
+            .run_turn_inner(
+                AgentInput::default(),
+                TurnMode::Wake,
+                identity,
+                None,
+                cancel,
+                &mut forward,
+            )
             .await;
         self.process_controls_keep_result(result).await
     }
@@ -263,6 +386,8 @@ impl RuntimeSession {
         &mut self,
         input: AgentInput,
         mode: TurnMode,
+        identity: InvocationIdentity,
+        client_request_id: Option<String>,
         cancel: CancellationToken,
         on_event: &mut F,
     ) -> Result<AgentEndReason, LoomError> {
@@ -306,24 +431,85 @@ impl RuntimeSession {
                 self.rebuild_agent()?;
             }
         }
-        // Pass canonical projected messages to `Agent`; `RuntimeRequestProjector`
-        // applies epoch-consistent microcompaction and `limit_context_media`
-        // uniformly on every attempt (including post-compaction re-projections).
-        let context = self.project()?;
+        let loaded_session = self.load_session()?;
+        let context = loaded_session.project()?;
+        let (replayed_state, replayed_rev) = replay_branch_state(&loaded_session)?;
+        let invocation_state = InvocationStateStore::new();
+        let _invocation_state_cleanup = InvocationStateCleanup(invocation_state.clone());
+        let state_accessor = Arc::new(RuntimeStateAccessor::new(
+            replayed_state,
+            replayed_rev,
+            self.services.host_state_backend(),
+            invocation_state,
+        ));
+        let exec_services = Arc::new(
+            RuntimeExecutionServices::new("runtime", self.services.clock())
+                .with_artifacts(self.services.artifact_facade()),
+        );
+        let invocation_ref = identity.to_execution_ref();
+        let invocation_ctx = InvocationContext::new(
+            identity.clone(),
+            ExecutionControl::new(cancel.clone()),
+            exec_services,
+            state_accessor.clone(),
+            input.clone(),
+        );
+        let lease = self.writer_lease();
+        let op_port: Arc<dyn OperationCommitPort> = Arc::new(RuntimeOperationCommitPort::new(
+            Arc::clone(&self.raw_store),
+            self.session_id.clone(),
+            self.branch_id.clone(),
+            lease.clone(),
+        ));
+        let effect_port: Arc<dyn EffectCommitPort> = Arc::new(RuntimeEffectCommitPort::new(
+            Arc::clone(&self.raw_store),
+            self.session_id.clone(),
+            self.branch_id.clone(),
+            lease.clone(),
+            state_accessor,
+            self.services.host_state_backend(),
+            self.services.clock(),
+        ));
 
         let store = Arc::clone(&self.store);
+        let raw_store = Arc::clone(&self.raw_store);
         let session_id = self.session_id.clone();
+        let branch_id = self.branch_id.clone();
         // Do not persist raw `TurnMode::Prompt` input before `agent.start()`:
         // wait for turn 1's echoed `MessageEnd` after `Hook::transform_input`
-        // succeeds (and before `start_model_stream` / compaction). Clear the
-        // flag on the first assistant `MessageStart` or `TurnEnd` so an empty
-        // or emptied initial prompt can never swallow a later steered message.
+        // succeeds (and before `start_model_stream` / compaction), then commit
+        // `InvocationStarted` + user message atomically with PowerLoss
+        // durability. Clear the flag on the first assistant `MessageStart` or
+        // `TurnEnd` so an empty or emptied initial prompt can never swallow a
+        // later steered message.
         let (agent_input, mut turn1_initial_pending) = match mode {
             TurnMode::Prompt => (input, true),
             TurnMode::Wake => (AgentInput::default(), false),
         };
+        let mut invocation_started_committed = false;
+        let inv_started_entry = EntryKind::InvocationStarted {
+            execution: invocation_ref.clone(),
+            parent_invocation_id: identity.parent_invocation_id.clone(),
+            root_invocation_id: identity.root_invocation_id.clone(),
+            trigger: identity.trigger.clone(),
+            client_request_id: client_request_id.clone(),
+        };
+        if matches!(mode, TurnMode::Wake) || agent_input.is_empty() {
+            raw_store.commit_batch(
+                &session_id,
+                lease.as_ref(),
+                &branch_id,
+                vec![inv_started_entry.clone()],
+                None,
+                None,
+                DurabilityLevel::PowerLoss,
+            )?;
+            invocation_started_committed = true;
+        }
 
-        let agent = self.agent.clone();
+        let agent =
+            self.agent
+                .with_execution_context(invocation_ctx, Some(op_port), Some(effect_port));
         let steer_router = self.steer_router.clone();
         self.prompt_capture.reset();
         #[cfg(feature = "extensions")]
@@ -412,12 +598,30 @@ impl RuntimeSession {
                             // delivered steered inputs on later turns.
                             if turn1_initial_pending {
                                 turn1_initial_pending = false;
-                                store.append(
-                                    &session_id,
-                                    EntryKind::Message {
-                                        message: message.clone(),
-                                    },
-                                )?;
+                                if !invocation_started_committed {
+                                    raw_store.commit_batch(
+                                        &session_id,
+                                        lease.as_ref(),
+                                        &branch_id,
+                                        vec![
+                                            inv_started_entry.clone(),
+                                            EntryKind::Message {
+                                                message: message.clone(),
+                                            },
+                                        ],
+                                        None,
+                                        None,
+                                        DurabilityLevel::PowerLoss,
+                                    )?;
+                                    invocation_started_committed = true;
+                                } else {
+                                    store.append(
+                                        &session_id,
+                                        EntryKind::Message {
+                                            message: message.clone(),
+                                        },
+                                    )?;
+                                }
                             } else if let Some(delivered) =
                                 steer_router.consume_delivered_entry(message)
                             {
@@ -613,6 +817,22 @@ impl RuntimeSession {
             }
         };
         record_prompt_snapshot(store.as_ref(), &session_id, &prompt, &sections, &tools)?;
+        let final_reason =
+            end_reason.ok_or_else(|| LoomError::session("agent stream ended without agent_end"))?;
+        if invocation_started_committed {
+            raw_store.commit_batch(
+                &session_id,
+                lease.as_ref(),
+                &branch_id,
+                vec![EntryKind::InvocationEnded {
+                    execution: invocation_ref,
+                    status: end_status_for_reason(&final_reason),
+                }],
+                None,
+                None,
+                DurabilityLevel::PowerLoss,
+            )?;
+        }
         self.request_projector.sync_session_leaf();
         #[cfg(feature = "extensions")]
         if let Some(composite) = &self.composite_host {
@@ -624,7 +844,7 @@ impl RuntimeSession {
                 .await;
         }
 
-        end_reason.ok_or_else(|| LoomError::session("agent stream ended without agent_end"))
+        Ok(final_reason)
     }
 
     pub fn steering_handle(&self) -> SteerHandle {

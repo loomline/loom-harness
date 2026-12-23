@@ -422,6 +422,7 @@ impl RuntimeSession {
                 resources: &self.resources,
                 config: &self.config,
                 resolved: &self.resolved,
+                store: &self.store,
                 #[cfg(feature = "extensions")]
                 extension_controller: self.extension_controller.as_ref(),
                 #[cfg(feature = "extensions")]
@@ -605,6 +606,7 @@ impl RuntimeSession {
             resolved: &self.resolved,
             catalog: &self.catalog,
             provider: &self.provider,
+            store: &self.store,
             permission_mode: &self.permission_mode,
             permission_rules: &self.permission_rules,
             resources: &self.resources,
@@ -688,6 +690,7 @@ impl RuntimeSession {
             resolved: &self.resolved,
             catalog: &self.catalog,
             provider: &self.provider,
+            store: &self.store,
             permission_mode: &self.permission_mode,
             permission_rules: &self.permission_rules,
             resources: &self.resources,

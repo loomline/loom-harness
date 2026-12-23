@@ -13,8 +13,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "extensions")]
 use crate::extensions::{ExtensionHostSpec, RuntimeExtensionController};
-use loom_artifacts::BlobStore;
 use loom_artifacts::file::FileBlobStore;
+use loom_artifacts::{BlobStore, ScopedArtifactFacade};
 use loom_core::{AgentEvent, CancellationToken, HookRegistry, ModelProvider};
 use loom_layout::WorkspaceLayout;
 #[cfg(feature = "mcp")]
@@ -29,6 +29,7 @@ use loom_subagent::RolloutBudget;
 use crate::catalog::{ResolvedModel, build_catalog_with_base};
 use crate::config::RuntimeConfig;
 use crate::context::ContextReportObserver;
+use crate::execution::HostStateBackend;
 #[cfg(feature = "mcp")]
 use crate::mcp::{McpConfig, McpConnectPolicy, McpSettings};
 use crate::paths::SessionPaths;
@@ -80,7 +81,7 @@ pub type UserInputSlot = Arc<Mutex<Option<Arc<dyn loom_core::UserInputBroker>>>>
 /// [`ExtensionHostFactory`] or preloaded host/provider. `without_extensions` or
 /// `with_extension_host(None)` disables them outright, including preloaded
 /// hosts; `with_extension_host(Some(..))` clears that disable.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct SessionOptions {
     pub session_store: Option<Arc<dyn SessionStore>>,
     pub blob_store: Option<Arc<dyn BlobStore>>,
@@ -129,6 +130,48 @@ pub struct SessionOptions {
     /// Shared user-input slot; when supplied, `set_user_input_broker` writes
     /// this slot so host tools that captured it observe the broker.
     pub user_input_slot: Option<UserInputSlot>,
+    /// Optional host-injected durable state backend for `App`/`User` scopes.
+    /// Disabled (`None`) by default, rejecting App/User writes fail-closed.
+    pub host_state_backend: Option<Arc<dyn HostStateBackend>>,
+    /// Optional scoped artifact facade attached to invocation execution services.
+    pub artifact_facade: Option<Arc<ScopedArtifactFacade>>,
+    /// Whether `RuntimeSession::new` / `resume` acquires an exclusive writer
+    /// lease when the backing store supports leases. Defaults to `true`.
+    pub acquire_writer_lease: bool,
+}
+
+impl Default for SessionOptions {
+    fn default() -> Self {
+        Self {
+            session_store: None,
+            blob_store: None,
+            summarizer: None,
+            api_key_store: None,
+            #[cfg(feature = "mcp")]
+            mcp_oauth_store: None,
+            #[cfg(feature = "mcp")]
+            mcp_config: None,
+            #[cfg(feature = "mcp")]
+            mcp_connect_policy: McpConnectPolicy::default(),
+            config_dir: None,
+            clock: None,
+            model_catalog: None,
+            resource_loader: None,
+            event_sink: None,
+            context_report_observer: None,
+            #[cfg(feature = "extensions")]
+            extension_host: None,
+            extensions_disabled: false,
+            extension_features: Vec::new(),
+            custom_permission_modes: Vec::new(),
+            #[cfg(feature = "packages")]
+            package_validator: None,
+            user_input_slot: None,
+            host_state_backend: None,
+            artifact_facade: None,
+            acquire_writer_lease: true,
+        }
+    }
 }
 
 impl SessionOptions {
@@ -316,6 +359,25 @@ impl SessionOptions {
         self.user_input_slot = Some(slot);
         self
     }
+
+    /// Inject an optional durable `App`/`User` state backend.
+    pub fn with_host_state_backend(mut self, backend: Arc<dyn HostStateBackend>) -> Self {
+        self.host_state_backend = Some(backend);
+        self
+    }
+
+    /// Inject a [`ScopedArtifactFacade`] exposed through execution services.
+    pub fn with_artifact_facade(mut self, facade: Arc<ScopedArtifactFacade>) -> Self {
+        self.artifact_facade = Some(facade);
+        self
+    }
+
+    /// Configure whether `RuntimeSession` acquires an exclusive writer lease
+    /// on stores that support writer leases (defaults to `true`).
+    pub fn with_acquire_writer_lease(mut self, acquire: bool) -> Self {
+        self.acquire_writer_lease = acquire;
+        self
+    }
 }
 
 /// Resolve the API key store from options, defaulting to the provider crate's
@@ -360,6 +422,9 @@ pub struct SessionServices {
     #[cfg(feature = "packages")]
     package_validator: Option<Arc<dyn PackageValidator>>,
     user_input_slot: Option<UserInputSlot>,
+    host_state_backend: Option<Arc<dyn HostStateBackend>>,
+    artifact_facade: Option<Arc<ScopedArtifactFacade>>,
+    acquire_writer_lease: bool,
 }
 
 impl SessionServices {
@@ -422,7 +487,25 @@ impl SessionServices {
             #[cfg(feature = "packages")]
             package_validator: options.package_validator,
             user_input_slot: options.user_input_slot,
+            host_state_backend: options.host_state_backend,
+            artifact_facade: options.artifact_facade,
+            acquire_writer_lease: options.acquire_writer_lease,
         }
+    }
+
+    /// Optional host-injected durable `App`/`User` state backend.
+    pub fn host_state_backend(&self) -> Option<Arc<dyn HostStateBackend>> {
+        self.host_state_backend.clone()
+    }
+
+    /// Optional scoped artifact facade attached to execution services.
+    pub fn artifact_facade(&self) -> Option<Arc<ScopedArtifactFacade>> {
+        self.artifact_facade.clone()
+    }
+
+    /// Whether `RuntimeSession` should acquire a writer lease when supported.
+    pub fn acquire_writer_lease(&self) -> bool {
+        self.acquire_writer_lease
     }
 
     /// Host-supplied shared user-input slot, when one was injected.

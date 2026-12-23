@@ -110,6 +110,11 @@ pub trait SessionStore: Send + Sync {
             None => Ok(None),
         }
     }
+    /// Whether this store supports exclusive single-writer leases and epoch
+    /// fencing via `acquire_writer`/`takeover_writer`/`release_writer`.
+    fn supports_writer_leases(&self) -> bool {
+        false
+    }
     /// Acquire an exclusive single-writer lease for `id`.
     /// Fails closed with `LoomError::session_active` when another active lease exists.
     fn acquire_writer(&self, id: &str) -> Result<WriterLease, LoomError> {

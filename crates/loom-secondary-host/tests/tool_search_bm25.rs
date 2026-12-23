@@ -196,6 +196,7 @@ async fn secondary_host_uses_bm25_tool_search_lazy_loader_and_persisted_activati
         AgentEndReason::Completed
     );
     assert_eq!(session.activated_tools(), vec!["create_event"]);
+    drop(session);
 
     let resumed = RuntimeSession::resume(
         paths,

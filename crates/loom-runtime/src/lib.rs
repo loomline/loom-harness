@@ -15,6 +15,7 @@ pub mod catalog;
 pub mod config;
 pub mod context;
 pub mod context_files;
+pub mod execution;
 #[cfg(feature = "app-server")]
 pub mod extension_ui;
 pub mod extensions;
@@ -59,6 +60,10 @@ pub use context::{
 pub use context_files::{
     ContextFileEntry, ContextFilePolicy, ContextFileStrategy, DEFAULT_CONTEXT_MAX_BYTES,
     LoadedContext, LoadedContextSection, load_context_files, load_context_sections,
+};
+pub use execution::{
+    HostStateBackend, InvocationStateStore, LeasedSessionStore, RuntimeEffectCommitPort,
+    RuntimeExecutionServices, RuntimeOperationCommitPort, RuntimeStateAccessor, SharedWriterLease,
 };
 #[cfg(feature = "app-server")]
 pub use extension_ui::{ExtensionUiSlot, extension_ui_slot};
@@ -110,9 +115,10 @@ pub use services::{
     UserInputSlot, options_api_key_store, session_services,
 };
 pub use session::{
-    CommandHandler, CommandHandlerFn, ContextUsage, HostUiDescriptorsProvider, PromptAssembler,
-    PromptContext, RuntimeCompactionHandler, RuntimeHooks, RuntimeSession, ScopeMetadataProvider,
-    SessionHooks, SessionPlanState, SessionStatus, SimplePlanState, SteerHandle,
+    CommandHandler, CommandHandlerFn, ContextUsage, ContinuationPolicy, HostUiDescriptorsProvider,
+    PromptAssembler, PromptContext, ReadSnapshot, RecoveryMode, ResumeReport,
+    RuntimeCompactionHandler, RuntimeHooks, RuntimeSession, ScopeMetadataProvider, SessionHooks,
+    SessionPlanState, SessionStatus, SimplePlanState, SteerHandle, SuspensionResumePlan,
     TOOLKIT_ACTIVATION_KEY, TOOLKIT_METADATA_NAMESPACE, latest_relevant_usage,
     latest_relevant_usage_and_delta, should_compact_for_threshold,
 };

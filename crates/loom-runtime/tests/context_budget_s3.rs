@@ -13,7 +13,7 @@ use loom_runtime::{
     CompactionSettings, ContextReport, ContextReportObserver, EpochSwitchReason, RuntimeHooks,
     S3BudgetConfig, deterministic_session_cache_key,
 };
-use loom_session::{EntryKind, SessionStore, Summarizer, record_usage};
+use loom_session::{EntryKind, Summarizer, record_usage};
 use loom_testing::ScriptedProvider;
 use serde_json::{Value, json};
 use session_support::{TestEnv, TestTool, bypass_config};
@@ -151,7 +151,8 @@ async fn oversized_tool_output_triggers_proactive_compaction_despite_small_prior
     .unwrap();
 
     // Seed an earlier turn so compaction has history before keep_turns=1 to summarize.
-    env.store
+    let session_store = session.store();
+    session_store
         .append(
             session.session_id(),
             EntryKind::Message {
@@ -159,7 +160,7 @@ async fn oversized_tool_output_triggers_proactive_compaction_despite_small_prior
             },
         )
         .unwrap();
-    env.store
+    session_store
         .append(
             session.session_id(),
             EntryKind::Message {
@@ -168,7 +169,7 @@ async fn oversized_tool_output_triggers_proactive_compaction_despite_small_prior
         )
         .unwrap();
     record_usage(
-        env.store.as_ref(),
+        session_store.as_ref(),
         session.session_id(),
         &Usage {
             input_tokens: 40,
@@ -265,8 +266,9 @@ async fn oversized_tool_schema_triggers_proactive_compaction_despite_small_usage
     .unwrap();
 
     // Seed two tiny turns and tiny prior usage (30 tokens).
+    let session_store = session.store();
     for (u, a) in [("u1", "a1"), ("u2", "a2")] {
-        env.store
+        session_store
             .append(
                 session.session_id(),
                 EntryKind::Message {
@@ -274,7 +276,7 @@ async fn oversized_tool_schema_triggers_proactive_compaction_despite_small_usage
                 },
             )
             .unwrap();
-        env.store
+        session_store
             .append(
                 session.session_id(),
                 EntryKind::Message {
@@ -284,7 +286,7 @@ async fn oversized_tool_schema_triggers_proactive_compaction_despite_small_usage
             .unwrap();
     }
     record_usage(
-        env.store.as_ref(),
+        session_store.as_ref(),
         session.session_id(),
         &Usage {
             input_tokens: 30,
@@ -355,8 +357,9 @@ async fn unattempted_compaction_guard_prevents_double_compaction_loop() {
 
     // Seed two turns and manually compact so `has_unattempted_compaction` is
     // true and `usage.is_none()`.
+    let session_store = session.store();
     for (u, a) in [("u1", "a1"), ("u2", "a2")] {
-        env.store
+        session_store
             .append(
                 session.session_id(),
                 EntryKind::Message {
@@ -364,7 +367,7 @@ async fn unattempted_compaction_guard_prevents_double_compaction_loop() {
                 },
             )
             .unwrap();
-        env.store
+        session_store
             .append(
                 session.session_id(),
                 EntryKind::Message {

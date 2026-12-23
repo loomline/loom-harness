@@ -18,6 +18,7 @@ use loom_ext::abi::{AdapterPreview, BackgroundWorkSummary, ExtensionContribution
 use loom_policy::PermissionRule;
 use loom_providers::ModelCatalog;
 use loom_resources::{ResourceError, ResourceSet};
+use loom_session::SessionStore;
 
 use crate::catalog::ResolvedModel;
 use crate::config::RuntimeConfig;
@@ -108,6 +109,7 @@ pub struct RebuildView<'a> {
     pub resolved: &'a ResolvedModel,
     pub catalog: &'a ModelCatalog,
     pub provider: &'a Arc<dyn ModelProvider>,
+    pub store: &'a Arc<dyn SessionStore>,
     pub permission_mode: &'a loom_core::PermissionMode,
     pub permission_rules: &'a [PermissionRule],
     pub resources: &'a ResourceSet,

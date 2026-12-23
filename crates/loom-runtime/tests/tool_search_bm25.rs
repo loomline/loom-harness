@@ -470,6 +470,7 @@ async fn activation_persists_across_rebuild_resume_switch_leaf_and_fork() {
         .iter()
         .filter(|e| matches!(e.kind, EntryKind::SessionMetadata { .. }))
         .count();
+    drop(session);
     let noop_provider = Arc::new(ScriptedProvider::new(vec![assistant_text("noop")]));
     let resumed = RuntimeSession::resume(
         env.paths(),

@@ -18,7 +18,7 @@ use loom_core::{
     ToolGroup,
 };
 use loom_resources::{ResourceFilterSet, ResourceSet};
-use loom_session::MicroCompactionConfig;
+use loom_session::{MicroCompactionConfig, SessionStore};
 use loom_subagent::RolloutBudget;
 
 use crate::catalog::{EnvKeys, ResolvedModel};
@@ -60,6 +60,7 @@ pub struct ToolBuildContext<'a> {
     pub resources: &'a ResourceSet,
     pub config: &'a RuntimeConfig,
     pub resolved: &'a ResolvedModel,
+    pub store: &'a Arc<dyn SessionStore>,
     #[cfg(feature = "extensions")]
     pub extension_controller: Option<&'a Arc<RuntimeExtensionController>>,
     #[cfg(feature = "extensions")]

@@ -15,6 +15,7 @@ pub(crate) mod extensions_load;
 pub mod hooks;
 pub mod mutations;
 pub mod ops;
+pub mod recovery;
 pub mod reload;
 pub mod seams;
 mod selection;
@@ -35,8 +36,9 @@ use loom_policy::PermissionRule;
 use loom_providers::{ModelCatalog, ModelInfo};
 use loom_resources::ResourceSet;
 use loom_session::{
-    EntryKind, ModelUsageTotals, PromptSnapshotRecord, Session, SessionStore,
-    latest_prompt_snapshot, latest_usage, record_prompt_snapshot, usage_totals,
+    BranchId, DEFAULT_BRANCH_ID, DurabilityLevel, EntryKind, ModelUsageTotals,
+    PromptSnapshotRecord, Session, SessionStore, WriterLease, latest_prompt_snapshot, latest_usage,
+    record_prompt_snapshot, usage_totals,
 };
 
 use crate::catalog::{ResolvedModel, resolved_thinking, try_build_catalog_with_base};
@@ -45,6 +47,7 @@ use crate::context::{
     AntiLoopConfig, ContextReport, ContextReportObserver, EpochSwitchReason, ProvenanceFormatter,
     RuntimeRequestProjector, S3BudgetConfig,
 };
+use crate::execution::{LeasedSessionStore, SharedWriterLease};
 #[cfg(feature = "app-server")]
 use crate::extension_ui::ExtensionUiSlot;
 #[cfg(feature = "extensions")]
@@ -66,6 +69,9 @@ pub use hooks::{
     BaseToolsProvider, CommandHandler, CommandHandlerFn, HostUiDescriptorsProvider,
     PlanState as SessionPlanState, PromptAssembler, PromptContext, ProviderPolicy, RuntimeHooks,
     RuntimeHooks as SessionHooks, ScopeMetadataProvider, SimplePlanState, ToolBuildContext,
+};
+pub use recovery::{
+    ContinuationPolicy, ReadSnapshot, RecoveryMode, ResumeReport, SuspensionResumePlan,
 };
 pub use seams::{
     BackgroundInputHook, ExtensionLoadPolicy, ModelConfigValidator, RebuildHook, RebuildView,
@@ -103,7 +109,10 @@ pub struct RuntimeSession {
     pub(crate) provider: Arc<dyn ModelProvider>,
     pub(crate) provider_override: Option<Arc<dyn ModelProvider>>,
     pub(crate) services: SessionServices,
+    pub(crate) raw_store: Arc<dyn SessionStore>,
     pub(crate) store: Arc<dyn SessionStore>,
+    pub(crate) writer_lease: SharedWriterLease,
+    pub(crate) branch_id: BranchId,
     pub(crate) session_id: String,
     pub(crate) resources: Arc<ResourceSet>,
     pub(crate) toolkit: Toolkit,
@@ -169,9 +178,27 @@ impl RuntimeSession {
         let (config, resolved, permission_mode, permission_rules, catalog) =
             prepare_construction(&config, resolved_model, &services, &hooks)?;
         let resources = Arc::new(services.load_base_resources(config.trust_project));
-        let store = services.session_store();
-        let session = store.create()?;
+        let raw_store = services.session_store();
+        let session = raw_store.create()?;
         let session_id = session.id;
+        let branch_id = if session.branch_id.is_empty() {
+            DEFAULT_BRANCH_ID.to_string()
+        } else {
+            session.branch_id
+        };
+        let lease = match recovery::acquire_session_lease(
+            raw_store.as_ref(),
+            &session_id,
+            services.acquire_writer_lease(),
+            false,
+        ) {
+            Ok(lease) => lease,
+            Err(error) => {
+                let _ = raw_store.delete(&session_id);
+                return Err(error);
+            }
+        };
+        let lease_for_cleanup = lease.clone();
         let workspace = services.workspace().to_path_buf();
         let result = Self::assemble(
             workspace,
@@ -181,7 +208,9 @@ impl RuntimeSession {
             permission_mode,
             permission_rules,
             resources,
-            store.clone(),
+            raw_store.clone(),
+            lease,
+            branch_id,
             services,
             session_id.clone(),
             provider,
@@ -191,7 +220,10 @@ impl RuntimeSession {
         match result {
             Ok(session) => Ok(session),
             Err(error) => {
-                let _ = store.delete(&session_id);
+                if let Some(lease) = lease_for_cleanup {
+                    let _ = raw_store.release_writer(&lease);
+                }
+                let _ = raw_store.delete(&session_id);
                 Err(error)
             }
         }
@@ -209,35 +241,21 @@ impl RuntimeSession {
         options: SessionOptions,
         hooks: RuntimeHooks,
     ) -> Result<Self, LoomError> {
-        let services = SessionServices::new(paths, options);
-        let (config, resolved, permission_mode, permission_rules, catalog) =
-            prepare_construction(&config, resolved_model, &services, &hooks)?;
-        let store = services.session_store();
-        let session_id = session_id.into();
-        let existing = store.load(&session_id)?;
-        // Validate the persisted projection before accepting the session.
-        existing.project()?;
-        let resources = Arc::new(services.load_base_resources(config.trust_project));
-        let workspace = services.workspace().to_path_buf();
-        Self::assemble(
-            workspace,
+        Self::open_existing(
+            paths,
             config,
-            catalog,
-            resolved,
-            permission_mode,
-            permission_rules,
-            resources,
-            store,
-            services,
-            session_id,
+            resolved_model,
+            session_id.into(),
             provider,
+            options,
             hooks,
             false,
         )
+        .map(|(session, _)| session)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn assemble(
+    pub(crate) fn assemble(
         workspace: PathBuf,
         mut config: RuntimeConfig,
         catalog: ModelCatalog,
@@ -245,13 +263,20 @@ impl RuntimeSession {
         permission_mode: PermissionMode,
         permission_rules: Vec<PermissionRule>,
         resources: Arc<ResourceSet>,
-        store: Arc<dyn SessionStore>,
+        raw_store: Arc<dyn SessionStore>,
+        initial_lease: Option<WriterLease>,
+        branch_id: BranchId,
         services: SessionServices,
         session_id: String,
         provider: Option<Arc<dyn ModelProvider>>,
         hooks: RuntimeHooks,
         initial_entries: bool,
     ) -> Result<Self, LoomError> {
+        let writer_lease: SharedWriterLease = Arc::new(Mutex::new(initial_lease));
+        let store: Arc<dyn SessionStore> = Arc::new(LeasedSessionStore::new(
+            Arc::clone(&raw_store),
+            Arc::clone(&writer_lease),
+        ));
         let session_id_shared = Arc::new(Mutex::new(session_id.clone()));
         #[cfg(feature = "app-server")]
         let extension_ui_slot = crate::extension_ui::extension_ui_slot();
@@ -421,7 +446,10 @@ impl RuntimeSession {
             provider,
             provider_override,
             services,
+            raw_store,
             store,
+            writer_lease,
+            branch_id,
             session_id,
             resources,
             toolkit: Toolkit::new(Vec::new(), Vec::new()),
@@ -828,6 +856,7 @@ impl RuntimeSession {
         if let Some(hook) = &self.hook_config.shutdown_hook {
             hook.shutdown();
         }
+        self.release_writer_lease();
     }
 }
 
@@ -869,7 +898,7 @@ pub(crate) fn is_allowed_permission_mode(mode: &str, custom_modes: &[String]) ->
         || custom_modes.iter().any(|custom| custom.trim() == trimmed)
 }
 
-fn prepare_construction(
+pub(crate) fn prepare_construction(
     config: &RuntimeConfig,
     mut resolved: ResolvedModel,
     services: &SessionServices,
@@ -909,13 +938,33 @@ pub(crate) fn append_initial_entries(
     system_prompt: &SystemPrompt,
     tools: &[String],
 ) -> Result<(), LoomError> {
-    store.append(
-        session_id,
+    let prompt = system_prompt.render();
+    let entries = vec![
         EntryKind::ModelChange {
             model: resolved.model.clone(),
             provider: Some(resolved.provider.clone()),
         },
-    )?;
+        EntryKind::PromptSnapshot {
+            prompt,
+            sections: system_prompt.sections.clone(),
+            tools: tools.to_vec(),
+            changed_sections: None,
+            tools_changed: false,
+        },
+    ];
+    if store.supports_writer_leases() {
+        store.commit_batch(
+            session_id,
+            None,
+            DEFAULT_BRANCH_ID,
+            entries,
+            None,
+            None,
+            DurabilityLevel::Process,
+        )?;
+        return Ok(());
+    }
+    store.append(session_id, entries[0].clone())?;
     record_prompt_snapshot(
         store,
         session_id,

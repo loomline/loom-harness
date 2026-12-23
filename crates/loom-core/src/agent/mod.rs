@@ -284,6 +284,23 @@ impl Agent {
         derived
     }
 
+    /// Clone this agent wired to a per-invocation [`InvocationContext`] and
+    /// optional write-ahead operation / effect commit ports.
+    pub fn with_execution_context(
+        &self,
+        invocation: InvocationContext,
+        operation_commit: Option<Arc<dyn OperationCommitPort>>,
+        effect_commit: Option<Arc<dyn EffectCommitPort>>,
+    ) -> Agent {
+        let mut derived = self.clone();
+        derived.invocation_context = Some(invocation);
+        derived.operation_commit = operation_commit;
+        derived.effect_commit = effect_commit;
+        derived.in_flight = Arc::new(AtomicBool::new(false));
+        derived.active_turn_toolkit = Arc::new(RwLock::new(None));
+        derived
+    }
+
     /// Clone this agent with one additional tool registered either in its
     /// toolkit (preserving group activation state) or its plain tool list.
     pub fn with_additional_tool(&self, tool: Arc<dyn Tool>) -> Agent {

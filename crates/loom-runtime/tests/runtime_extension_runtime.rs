@@ -331,8 +331,8 @@ async fn session_mutations_await_handlers_and_fail_closed_on_veto() {
         optioned(&env).with_extension_host_spec(spec_for_ext(ext)),
     );
     let session_id = session.session_id().to_string();
-    let first = env
-        .store
+    let session_store = session.store();
+    let first = session_store
         .append(
             &session_id,
             EntryKind::Message {
@@ -340,8 +340,7 @@ async fn session_mutations_await_handlers_and_fail_closed_on_veto() {
             },
         )
         .unwrap();
-    let _second = env
-        .store
+    let _second = session_store
         .append(
             &session_id,
             EntryKind::Message {
@@ -364,8 +363,8 @@ async fn session_mutations_await_handlers_and_fail_closed_on_veto() {
         optioned(&env).with_extension_host_spec(spec_for_ext(ext)),
     );
     let session_id = session.session_id().to_string();
-    let first = env
-        .store
+    let session_store = session.store();
+    let first = session_store
         .append(
             &session_id,
             EntryKind::Message {
@@ -373,8 +372,7 @@ async fn session_mutations_await_handlers_and_fail_closed_on_veto() {
             },
         )
         .unwrap();
-    let second = env
-        .store
+    let second = session_store
         .append(
             &session_id,
             EntryKind::Message {

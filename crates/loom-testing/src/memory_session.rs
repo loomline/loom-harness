@@ -292,6 +292,10 @@ impl SessionStore for MemorySessionStore {
         Ok(self.sessions())
     }
 
+    fn supports_writer_leases(&self) -> bool {
+        true
+    }
+
     fn acquire_writer(&self, id: &str) -> Result<WriterLease, LoomError> {
         validate_session_id(id)?;
         let mut state = self.lock();

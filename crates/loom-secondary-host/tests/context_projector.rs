@@ -15,7 +15,7 @@ use loom_runtime::{
     AntiLoopConfig, ContextHandleRef, HandleAccessPolicy, ProvenanceFormatter, RuntimeHooks,
     S3BudgetConfig, ToolSearchIndex,
 };
-use loom_session::{EntryKind, SessionStore, count_context_media};
+use loom_session::{EntryKind, count_context_media};
 use loom_testing::ScriptedProvider;
 use support::{HostEnv, host_config};
 
@@ -106,8 +106,9 @@ async fn secondary_host_can_disable_runtime_projection_with_identity_projector()
     // Seed two image messages plus send a third; with IdentityRequestProjector
     // installed, runtime media capping is completely disabled so all 3 images
     // pass through unchanged.
+    let session_store = session.store();
     for label in ["img-1", "img-2"] {
-        env.store
+        session_store
             .append(
                 session.session_id(),
                 EntryKind::Message {
@@ -355,8 +356,8 @@ async fn secondary_host_can_enable_replace_and_disable_context_tools_and_search_
     assert!(!session.toolkit().is_tool_active("context_search"));
     assert!(session.toolkit().is_tool_active("tool_search"));
 
-    let seeded = env
-        .store
+    let seeded = session
+        .store()
         .append(
             session.session_id(),
             EntryKind::Message {

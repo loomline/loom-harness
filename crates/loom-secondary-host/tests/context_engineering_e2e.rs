@@ -17,7 +17,7 @@ use loom_runtime::{
     HandleAccessPolicy, ProvenanceFormatter, RuntimeHooks, S3BudgetConfig, ToolSearchIndex,
     deterministic_session_cache_key,
 };
-use loom_session::{EntryKind, SessionStore};
+use loom_session::EntryKind;
 use loom_testing::ScriptedProvider;
 use serde_json::{Value, json};
 use support::{HostEnv, host_config};
@@ -391,8 +391,8 @@ async fn secondary_host_replaces_every_optional_context_policy_without_coding_ag
         env.options(),
         hooks,
     );
-    let _seeded = env
-        .store
+    let _seeded = session
+        .store()
         .append(
             session.session_id(),
             EntryKind::Message {
