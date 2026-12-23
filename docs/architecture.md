@@ -6,6 +6,23 @@ break are summarized in [AGENTS.md](../AGENTS.md); design rationale and
 rejected alternatives live in the [Agent Notes](../.agents/notes/README.md).
 Keep this file current with what actually shipped.
 
+## Architecture roadmap and subsystem specifications
+
+Cross-cutting target architecture, conflict resolutions (C1–C14), and the phased roadmap live in [system-optimization-plan.md](system-optimization-plan.md). Status reflects calibration against `main`:
+
+- [System Optimization Plan](system-optimization-plan.md) — authoritative reconciliation layer and Phase 0–6 roadmap.
+- [Execution Context](execution-context.md) — Proposed (foundational control- and service-plane substrate).
+- [Session Persistence & Recovery](session-persistence.md) — Proposed (atomic `Commit` envelope and recovery substrate).
+- [Context Engineering](context-engineering.md) — Mostly Implemented (`S0`–`S3` projection, caching, compression; Phases 1–3B on `main`).
+- [Hooks](hooks.md) — Proposed (five dispatch semantics and closed catalog over shipped `Hook` trait).
+- [Middleware](middleware.md) — Proposed (unified slots and `MiddlewareContext` over shipped onion chain).
+- [Extension System](extension-system.md) — Partially Implemented (ABI/host/adapters/packages landed; leases, parity, catalog-epoch proposed).
+- [Approval & Permission](approval.md) — Proposed (suspensions, canonical digest binding, scoped grants).
+- [Model & Provider Layer](model-provider.md) — Proposed (three-axis decoupling over shipped 3 adapters).
+- [Tools, Skills & MCP](tools-skills-mcp.md) — Partially Implemented (catalog/loadout/search/skills/MCP client landed; generation-epoch and trust hardening proposed).
+- [Subagent Architecture](subagent.md) — Partially Implemented (`ChildContextManifest`/`ScopedBlobStore`/6K budget landed; `ChildExecutionSpec`/tool cleanup/reusable tools proposed).
+- [Background Tasks](background-tasks.md) — Proposed (new optional `loom-tasks` crate).
+
 ## Repository layout
 
 ```

@@ -54,6 +54,8 @@ This note supersedes the extension-host ABI, orchestration, and adapter architec
 
 The extension system is rebuilt as a **microkernel architecture** with a pure, zero-I/O ABI (`loom-ext`), a standalone pure UI contract crate (`loom-ui-contract`), an optional composable orchestration host (`loom-ext-host`), three first-class async `RuntimeAdapter` implementations (native Rust, per-extension isolated Lua, and bidirectional out-of-process JSON-RPC), decoupled language-agnostic package tooling (`loom-packages`), and feature-gated `loom-runtime` + `loom-embed` host surfaces. The legacy `host_runtime`, `extension_session`, `ExtensionRuntimeHost`, `ExtensionHostFactory`, `LoomScriptHostFactory`, and `loom_ext::ExtensionUiBroker` transition layers are removed.
 
+Invocation-scoped identity, state, services, and replacement of ambient active-scope recovery are specified by [Execution Context](../../proposed/architecture/2026-12-23-execution-context.md). This note remains authoritative for extension composition, adapter boundaries, and generation lifecycles.
+
 Core design principles:
 
 1. **Zero-extension hosts pay zero cost.** Optional subsystems (`extensions`, `packages`, `mcp`, `app-server`) are Cargo features on `loom-runtime` and `loom-embed` (`default = ["extensions", "packages", "mcp", "app-server"]`, strippable via `--no-default-features`). Hosts running without extensions allocate no `CompositeExtensionHost`, spawn no background OS threads or wake tasks, perform no abandoned-job scans, and advertise `extensions: false`, `plan: false`, and `ui_descriptors: false`.
