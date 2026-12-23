@@ -587,6 +587,8 @@ async fn injected_mcp_oauth_store_authenticates_http_server_from_config_dir() {
     let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("done")]));
     let mut session =
         CodingSession::new_with_options(&workspace, test_config(), provider, options).unwrap();
+    let connected = session.mcp_command("connect remote").await.unwrap();
+    assert!(connected.contains("remote: connected"), "{connected}");
     assert_eq!(
         run_turn(&mut session, "use mcp").await,
         AgentEndReason::Completed

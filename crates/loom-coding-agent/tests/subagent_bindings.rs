@@ -31,7 +31,13 @@ use subagent_support::{
     load_entries, run, test_config, tool_result_text, workspace,
 };
 
-const PNG_HEADER: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+fn encode_tiny_png() -> Vec<u8> {
+    let mut out = Vec::new();
+    image::DynamicImage::new_rgba8(1, 1)
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .expect("encode 1x1 test png");
+    out
+}
 
 fn git(workspace: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
@@ -348,10 +354,15 @@ async fn child_output_budget_stores_artifacts_in_child_workspace() {
 
 #[tokio::test]
 async fn child_media_capabilities_come_from_child_model() {
-    let (_dir, ws) = git_repo_with(&[("pixel.png", &[PNG_HEADER, &[1, 2, 3, 4]].concat())]);
+    let png = encode_tiny_png();
+    let (_dir, ws) = git_repo_with(&[("pixel.png", png.as_slice())]);
     let mut config = Config {
         model: Some("parent-vision".to_string()),
         provider: Some("openai".to_string()),
+        resources: loom_coding_agent::config::ResourcesSettings {
+            include_agents_skills: Some(false),
+            ..Default::default()
+        },
         ..Config::default()
     };
     config.providers.insert(
