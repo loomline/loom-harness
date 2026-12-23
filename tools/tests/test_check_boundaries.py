@@ -78,6 +78,7 @@ class Fixture:
 class RepoTests(unittest.TestCase):
     def test_repository_passes_boundaries(self):
         self.assertEqual(boundaries.check(ROOT), [])
+        self.assertEqual(boundaries.SOURCE_ALLOWLIST, ())
 
     def test_allowlist_entries_have_reasons_and_are_live(self):
         for entry in boundaries.SOURCE_ALLOWLIST:

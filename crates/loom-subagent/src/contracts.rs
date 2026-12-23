@@ -223,6 +223,7 @@ pub enum ChildState {
     Completed,
     Failed,
     Stopped,
+    Interrupted,
 }
 
 /// Status snapshot for a background child session.
@@ -231,6 +232,21 @@ pub enum ChildState {
 pub struct ChildStatus {
     pub child_session_id: String,
     pub state: ChildState,
+}
+
+/// Summary of a tracked child session returned by listing tools and runtime
+/// inspection helpers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ChildSummary {
+    pub child_session_id: String,
+    pub parent_session_id: String,
+    pub state: ChildState,
+    pub depth: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// Host-provided detached task execution.

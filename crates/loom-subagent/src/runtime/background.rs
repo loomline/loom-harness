@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use futures::FutureExt;
 
+use loom_core::HookEvent;
 use loom_core::cancellation::CancellationToken;
 use loom_core::error::{ErrorKind, LoomError};
 
@@ -160,6 +161,9 @@ impl Drop for FinishCleanup {
             &setup.events,
             SubAgentEvent::started(self.child_session_id.clone(), setup.spec.mode),
         );
+        self.inner.emit_hook_sync(HookEvent::SubagentSpawned {
+            child_session_id: self.child_session_id.clone(),
+        });
         let run = BackgroundRun::new(
             self.inner.clone(),
             self.child_session_id.clone(),
@@ -311,6 +315,17 @@ impl BackgroundRun {
             let name = self.setup.spec.definition.name.trim();
             (!name.is_empty()).then(|| self.setup.spec.definition.name.clone())
         };
+        let hook_status = if stopped {
+            "stopped"
+        } else {
+            match kind {
+                ChildRunEndKind::Completed => "completed",
+                ChildRunEndKind::Failed => "failed",
+                ChildRunEndKind::TimedOut => "timed_out",
+                ChildRunEndKind::Cancelled => "cancelled",
+                ChildRunEndKind::Abandoned => "interrupted",
+            }
+        };
         let events = self.setup.events.clone();
         let sink = self.setup.sink.clone();
         match result {
@@ -318,11 +333,23 @@ impl BackgroundRun {
                 if run_result.diff_summary.is_none() {
                     run_result.diff_summary = finalizer_diff;
                 }
+                let body_text = match run_result.envelope.take() {
+                    Some(mut envelope) => {
+                        if envelope.child_session_id.trim().is_empty() {
+                            envelope.child_session_id = child_session_id.clone();
+                        }
+                        if envelope.definition.is_none() {
+                            envelope.definition = definition.clone();
+                        }
+                        envelope.render_untrusted_markdown()
+                    }
+                    None => run_result.final_text,
+                };
                 let notification = bound_child_notification(
                     ChildNotification {
                         child_session_id: child_session_id.clone(),
                         kind: ChildNotificationKind::Completed,
-                        text: run_result.final_text,
+                        text: body_text,
                         definition,
                         diff_summary: run_result.diff_summary,
                     },
@@ -335,6 +362,10 @@ impl BackgroundRun {
                         Some(notification.text.clone()),
                     ),
                 );
+                inner.emit_hook_sync(HookEvent::SubagentEnded {
+                    child_session_id: child_session_id.clone(),
+                    status: hook_status.to_string(),
+                });
                 drop(self.permit.take());
                 if !stopped {
                     notify_guarded(&sink, notification);
@@ -355,6 +386,10 @@ impl BackgroundRun {
                     &events,
                     SubAgentEvent::failed(child_session_id.clone(), notification.text.clone()),
                 );
+                inner.emit_hook_sync(HookEvent::SubagentEnded {
+                    child_session_id: child_session_id.clone(),
+                    status: hook_status.to_string(),
+                });
                 drop(self.permit.take());
                 if !stopped {
                     notify_guarded(&sink, notification);
@@ -404,7 +439,9 @@ pub(super) async fn run_background_attempt(
             context_manifest: run.setup.spec.context_manifest.clone(),
         };
         let runner = run.setup.runner.clone();
-        let progress = run.setup.progress.clone();
+        let progress = run
+            .inner
+            .wrap_progress(run.child_session_id.clone(), run.setup.progress.clone());
         let run_cancel = cancel.clone();
         let run_fut = async move {
             match attempt {

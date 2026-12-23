@@ -15,9 +15,9 @@ use loom_session::{
     record_prompt_snapshot, record_usage,
 };
 use loom_subagent::{
-    ChildAgentRunner, ChildFinalizeContext, ChildRunEndKind, ChildRunResult, ChildRunSpec,
-    ChildSessionHandle, ChildSessionLauncher, ChildSessionSpec, ScopedHandlePolicy,
-    SubagentProgress,
+    ChildAgentRunner, ChildBrokerGatedPolicy, ChildFinalizeContext, ChildRunEndKind,
+    ChildRunResult, ChildRunSpec, ChildServiceGrants, ChildSessionHandle, ChildSessionLauncher,
+    ChildSessionSpec, ScopedHandlePolicy, SubagentProgress,
 };
 use serde_json::json;
 
@@ -499,8 +499,12 @@ impl SubagentHost {
                 definition_prompt,
             ));
         }
-        let policy: Arc<dyn loom_core::PermissionPolicy> =
-            Arc::new(context.permission_snapshot.clone());
+        let service_grants = ChildServiceGrants::deny_all();
+        let policy: Arc<dyn loom_core::PermissionPolicy> = Arc::new(ChildBrokerGatedPolicy::new(
+            child_session_id,
+            Arc::new(context.permission_snapshot.clone()),
+            service_grants.allow_approval_broker,
+        ));
         let permission_mode = context.permission_snapshot.mode().clone();
         let child_provider = context.provider.clone();
         let child_provider_name = context.provider_name.clone();
@@ -843,6 +847,7 @@ fn child_run_result(
             diff_summary.map(|diff_summary| ChildRunResult {
                 final_text: last_assistant_text,
                 diff_summary,
+                envelope: None,
             })
         }
         Some(AgentEndReason::Cancelled) => Err(LoomError::cancel()),

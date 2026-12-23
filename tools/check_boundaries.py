@@ -272,26 +272,7 @@ class AllowlistEntry:
 
 
 # Known in-progress violations tracked for future remediation phases.
-SOURCE_ALLOWLIST: tuple[AllowlistEntry, ...] = (
-    AllowlistEntry(
-        path="crates/loom-subagent/src/host.rs",
-        rule="coding-tool-name",
-        substring="ask_user",
-        reason="Tracked for Phase 5 C10 removal",
-    ),
-    AllowlistEntry(
-        path="crates/loom-subagent/src/host.rs",
-        rule="coding-tool-name",
-        substring="enter_plan_mode",
-        reason="Tracked for Phase 5 C10 removal",
-    ),
-    AllowlistEntry(
-        path="crates/loom-subagent/src/host.rs",
-        rule="coding-tool-name",
-        substring="exit_plan_mode",
-        reason="Tracked for Phase 5 C10 removal",
-    ),
-)
+SOURCE_ALLOWLIST: tuple[AllowlistEntry, ...] = ()
 
 
 def _extract_section_header(stripped: str) -> str | None:

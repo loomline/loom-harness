@@ -20,9 +20,9 @@ use loom_runtime::{ContextReadTool, ContextSearchTool};
 use loom_session::{EntryKind, Summarizer};
 use loom_subagent::{
     ChildContextManifest, ChildDerivationOptions, CoordinatorHandler, DELEGATE_TOOL_NAME,
-    ParentContext, RESPOND_TO_COORDINATOR_TOOL_NAME, RespondToCoordinatorTool,
-    SUBAGENT_EXCLUDED_TOOLS, ScopedBlobStore, ScopedHandlePolicy, SubagentDefinition,
-    SubagentPermissionSnapshot, derive_child_context as host_derive_child,
+    ParentContext, RESPOND_TO_COORDINATOR_TOOL_NAME, RespondToCoordinatorTool, ScopedBlobStore,
+    ScopedHandlePolicy, SubagentDefinition, SubagentPermissionSnapshot,
+    derive_child_context as host_derive_child,
 };
 
 use crate::artifacts::FileBlobStore;
@@ -37,6 +37,9 @@ use crate::tools::{
 
 use super::{SubagentContext, SubagentHost};
 use crate::session_build::BUILTIN_ORIGINS_TRACKED;
+
+/// Coding-agent-specific interactive or workflow tools excluded from subagents.
+const CODING_SUBAGENT_EXCLUDED_TOOLS: [&str; 3] = ["ask_user", "enter_plan_mode", "exit_plan_mode"];
 
 const HOST_DELEGATION_TOOL_NAMES: [&str; 3] = [
     DELEGATE_TOOL_NAME,
@@ -281,12 +284,10 @@ pub(crate) fn derive_child_context_with_scope(
         .snapshot()
         .map(|root| root.session_id)
         .unwrap_or_else(|| parent.session_id.clone());
-    let mut child_event_scope = child_scope.clone();
-    // Root-extension hooks/middlewares inherited by children read/write the
-    // root session's state while staying tagged as `AgentKind::Subagent` with
-    // `agent_id = child_session_id`; child tools still use `child_scope`.
-    child_event_scope.session_id = root_session_id;
-    child_event_scope.agent_id = Some(child_session_id.to_string());
+    let child_scope = child_scope.with_host_metadata(
+        "root_session_id",
+        serde_json::Value::String(root_session_id),
+    );
     let child_scoped = parent
         .extension_set
         .as_ref()
@@ -294,7 +295,7 @@ pub(crate) fn derive_child_context_with_scope(
     let child_hook_scoped = parent
         .extension_set
         .as_ref()
-        .map(|extension_host| extension_host.scoped_contributions(child_event_scope));
+        .map(|extension_host| extension_host.scoped_contributions(child_scope.clone()));
     let parent_extension_tool_names: HashSet<String> = parent
         .extension_set
         .as_ref()
@@ -414,7 +415,7 @@ pub(crate) fn derive_child_context_with_scope(
     let derivation_options = ChildDerivationOptions::default()
         .with_depth(depth)
         .with_max_depth(max_depth)
-        .with_framework_excluded(&SUBAGENT_EXCLUDED_TOOLS)
+        .with_framework_excluded(&CODING_SUBAGENT_EXCLUDED_TOOLS)
         .with_delegation_tool_names(&HOST_DELEGATION_TOOL_NAMES);
     // The generic snapshot mirrors coding-agent's mode and live plan flag for
     // structural derivation only; the returned policy is discarded because
@@ -423,6 +424,10 @@ pub(crate) fn derive_child_context_with_scope(
         parent.permission_snapshot.mode().clone(),
         Vec::new(),
         parent.permission_snapshot.is_plan_mode(),
+    )
+    .with_plan_ask_predicate(
+        |request| request.tool_name == "exit_plan_mode",
+        "approve plan before leaving plan mode",
     )
     .with_workspace_root(parent.workspace.clone())
     .with_protected_paths(parent.permission_snapshot.protected_paths().iter().cloned());
@@ -644,20 +649,20 @@ pub(crate) fn child_lifecycle_target(
         .snapshot()
         .map(|root| root.session_id)
         .unwrap_or_else(|| parent_context.session_id.clone());
-    let mut scope = AbiExecutionScope::child(
+    let scope = AbiExecutionScope::child(
         &AbiExecutionScope::root(&parent_context.session_id)
             .with_workspace(parent_context.workspace.clone())
             .with_model(parent_context.model.clone()),
         child_session_id,
     )
+    .with_agent_id(child_session_id)
     .with_workspace(child_workspace.to_path_buf())
     .with_model(child_model.to_string())
-    .with_trigger("subagent");
-    // Route root lifecycle listeners against the root session's state while
-    // preserving child identity and `AgentKind::Subagent` so extensions can
-    // attribute child usage without treating child events as main-turn work.
-    scope.session_id = root_session_id;
-    scope.agent_id = Some(child_session_id.to_string());
+    .with_trigger("subagent")
+    .with_host_metadata(
+        "root_session_id",
+        serde_json::Value::String(root_session_id),
+    );
     Some((extension_host, scope))
 }
 

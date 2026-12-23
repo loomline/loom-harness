@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use loom_artifacts::BlobStore;
 use loom_core::cancellation::CancellationToken;
 use loom_core::error::{ErrorKind, LoomError};
+use loom_core::{HookEvent, HookRegistry};
 
 use crate::budget::{ReturnBudget, RolloutBudget};
 use crate::contracts::{
@@ -62,10 +63,11 @@ impl SubagentLimits {
 /// Sink receiving lifecycle events for background child runs.
 pub type SubAgentEventSink = Arc<dyn Fn(SubAgentEvent) + Send + Sync>;
 
-/// Whether [`SubagentRuntime::send_input_with_outcome`] steered input into a
-/// running child or started a resume run for a finished child.
+/// Whether a message sent to a child was queued for the next boundary,
+/// steered into a running child, or started a resume run for a finished child.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendInputOutcome {
+    Queued,
     Steered,
     Resumed,
 }
@@ -98,6 +100,7 @@ struct RuntimeInner {
     spawner: Option<Arc<dyn TaskSpawner>>,
     budget: Option<Arc<RolloutBudget>>,
     extension_jobs: OnceLock<Arc<ScopedJobService>>,
+    hooks: Mutex<Option<HookRegistry>>,
     return_budget: Mutex<ReturnBudget>,
     children: Mutex<HashMap<String, BackgroundChild>>,
     max_background_children: AtomicUsize,
@@ -119,6 +122,10 @@ struct BackgroundChildRun {
 
 struct BackgroundChild {
     state: ChildState,
+    parent_session_id: String,
+    definition_name: Option<String>,
+    depth: usize,
+    name: Option<String>,
     run_id: u64,
     run_seq: u64,
     stop_requested: bool,
@@ -179,6 +186,7 @@ impl SubagentRuntime {
                 spawner,
                 budget,
                 extension_jobs: OnceLock::new(),
+                hooks: Mutex::new(None),
                 return_budget: Mutex::new(ReturnBudget::default()),
                 children: Mutex::new(HashMap::new()),
                 max_background_children: AtomicUsize::new(DEFAULT_MAX_BACKGROUND_CHILDREN),
@@ -234,6 +242,22 @@ impl SubagentRuntime {
         self.inner.extension_jobs()
     }
 
+    /// Attach a [`HookRegistry`] so the runtime emits `subagent.spawned`,
+    /// `subagent.progress`, and `subagent.ended` lifecycle notifications with
+    /// error isolation.
+    pub fn with_hooks(self, hooks: HookRegistry) -> Self {
+        self.set_hooks(Some(hooks));
+        self
+    }
+
+    pub fn set_hooks(&self, hooks: Option<HookRegistry>) {
+        *self.inner.hooks.lock().unwrap_or_else(|e| e.into_inner()) = hooks;
+    }
+
+    pub fn hooks(&self) -> Option<HookRegistry> {
+        self.inner.hooks()
+    }
+
     /// Configure the unified return/notification character cap and optional
     /// blob store for spilling oversized subagent payloads.
     pub fn with_return_budget(self, budget: ReturnBudget) -> Self {
@@ -285,6 +309,51 @@ impl Drop for SubagentRuntime {
 impl RuntimeInner {
     fn extension_jobs(&self) -> Option<Arc<ScopedJobService>> {
         self.extension_jobs.get().cloned()
+    }
+
+    pub(super) fn hooks(&self) -> Option<HookRegistry> {
+        self.hooks.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub(super) async fn emit_hook_async(&self, event: HookEvent) {
+        let Some(hooks) = self.hooks() else {
+            return;
+        };
+        // Notify hook errors/timeouts are recorded and swallowed by HookRegistry;
+        // discarding any panic/cancel return guarantees observers never break runs.
+        let _ = hooks.emit(&event).await;
+    }
+
+    pub(super) fn emit_hook_sync(&self, event: HookEvent) {
+        let Some(hooks) = self.hooks() else {
+            return;
+        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = futures::executor::block_on(hooks.emit(&event));
+        }));
+    }
+
+    pub(super) fn wrap_progress(
+        self: &Arc<Self>,
+        child_session_id: String,
+        progress: Option<SubagentProgress>,
+    ) -> Option<SubagentProgress> {
+        if self.hooks().is_none() {
+            return progress;
+        }
+        let inner = Arc::clone(self);
+        Some(Arc::new(move |detail: serde_json::Value| {
+            inner.emit_hook_sync(HookEvent::SubagentProgress {
+                child_session_id: child_session_id.clone(),
+                detail: detail.clone(),
+            });
+            if let Some(sink) = &progress {
+                let sink = Arc::clone(sink);
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    sink(detail);
+                }));
+            }
+        }))
     }
 
     pub(super) fn return_budget(&self) -> ReturnBudget {
@@ -365,7 +434,10 @@ fn is_prunable(child: &BackgroundChild) -> bool {
     !child.resumable
         && matches!(
             child.state,
-            ChildState::Completed | ChildState::Failed | ChildState::Stopped
+            ChildState::Completed
+                | ChildState::Failed
+                | ChildState::Stopped
+                | ChildState::Interrupted
         )
         && child.cancel.is_none()
         && !child.finishing

@@ -11,7 +11,7 @@ pub const DELEGATE_TOOL_NAME: &str = "delegate";
 /// Apply a definition's tool policy to a host toolset.
 ///
 /// Exclusions are layered: host `framework_excluded` names (interactive or
-/// recursive tools such as `ask_user`) are always removed; `delegate` is
+/// host-restricted tools) are always removed; `delegate` is
 /// removed once the child being assembled is at `depth >= max_depth`; the
 /// definition's `disallowed_tools` always wins over its `tools` allowlist.
 /// Unknown names in either definition list are simply absent. Original order

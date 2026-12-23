@@ -12,8 +12,7 @@ use serde_json::{Value, json};
 
 use loom_subagent::{
     ChildDerivationOptions, CoordinatorHandler, ParentContext, RESPOND_TO_COORDINATOR_TOOL_NAME,
-    RespondToCoordinatorTool, SUBAGENT_EXCLUDED_TOOLS, SubagentDefinition,
-    SubagentPermissionSnapshot, derive_child_context,
+    RespondToCoordinatorTool, SubagentDefinition, SubagentPermissionSnapshot, derive_child_context,
 };
 
 struct NamedTool {
@@ -219,7 +218,11 @@ fn permission_narrowing_keeps_ask_and_never_widens() {
 
 #[test]
 fn plan_mode_propagates_to_children_and_restricts_tools() {
-    let parent = SubagentPermissionSnapshot::new(PermissionMode::new("bypass"), Vec::new(), true);
+    let parent = SubagentPermissionSnapshot::new(PermissionMode::new("bypass"), Vec::new(), true)
+        .with_plan_ask_predicate(
+            |request| request.tool_name == "exit_plan_mode",
+            "approve plan before leaving plan mode",
+        );
     assert!(parent.is_plan_mode());
     let child = parent.narrowed_by_mode(Some(&PermissionMode::new("default")));
     assert!(child.is_plan_mode());
@@ -368,7 +371,8 @@ fn child_derivation_inherits_context_and_injects_non_removable_responder() {
         .with_permission_mode(PermissionMode::new("bypass"));
     let options = ChildDerivationOptions::default()
         .with_depth(1)
-        .with_max_depth(1);
+        .with_max_depth(1)
+        .with_framework_excluded(&["ask_user", "enter_plan_mode", "exit_plan_mode"]);
     let child = derive_child_context(&parent, "child-1", &definition, &options, responder)
         .expect("derivation succeeds");
 
@@ -554,15 +558,15 @@ fn host_supplied_delegation_tools_are_removed_at_max_depth() {
     );
 
     assert_eq!(
-        SUBAGENT_EXCLUDED_TOOLS,
-        ["ask_user", "enter_plan_mode", "exit_plan_mode"]
+        ChildDerivationOptions::default().framework_excluded,
+        &[] as &[&str]
     );
 }
 
 #[test]
-fn default_options_exclude_interactive_tools() {
+fn default_options_do_not_hardcode_host_tool_exclusions() {
     let mut toolkit = Toolkit::new(Vec::new(), Vec::new());
-    for name in ["read", "ask_user", "enter_plan_mode", "exit_plan_mode"] {
+    for name in ["read", "host_interactive", "host_plan_enter"] {
         toolkit = toolkit.with_tool(Arc::new(NamedTool::new(name)));
     }
     let parent = ParentContext {
@@ -576,16 +580,40 @@ fn default_options_exclude_interactive_tools() {
         "child-1",
         Arc::new(|_: String| Ok(())),
     ));
-    let child = derive_child_context(
+    let child_default = derive_child_context(
         &parent,
         "child-1",
         &SubagentDefinition::default(),
         &ChildDerivationOptions::default(),
+        responder.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        child_default
+            .toolkit
+            .active_tools()
+            .iter()
+            .map(|tool| tool.name().to_string())
+            .collect::<Vec<_>>(),
+        vec![
+            "read",
+            "host_interactive",
+            "host_plan_enter",
+            RESPOND_TO_COORDINATOR_TOOL_NAME
+        ]
+    );
+
+    let host_excluded = ["host_interactive", "host_plan_enter"];
+    let child_excluded = derive_child_context(
+        &parent,
+        "child-1",
+        &SubagentDefinition::default(),
+        &ChildDerivationOptions::default().with_framework_excluded(&host_excluded),
         responder,
     )
     .unwrap();
     assert_eq!(
-        child
+        child_excluded
             .toolkit
             .active_tools()
             .iter()

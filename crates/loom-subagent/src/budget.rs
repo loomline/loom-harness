@@ -519,6 +519,49 @@ pub fn bound_child_notification(
     notification
 }
 
+/// Bound a failure payload (plus optional diff summary) within `budget_chars`
+/// preserving trailing root-cause lines ahead of the diff, spilling the full
+/// payload to `blob_store` when oversized, and wrapping the result in explicit
+/// untrusted provenance framing.
+pub async fn bound_untrusted_failure_with_diff(
+    error_text: &str,
+    diff_summary: Option<&str>,
+    child_session_id: &str,
+    definition: Option<&str>,
+    source: &str,
+    budget_chars: usize,
+    blob_store: Option<&dyn BlobStore>,
+) -> BoundedSubagentPayload {
+    let mut envelope = crate::manifest::ChildReturnEnvelope::from_plain_text(child_session_id, "x");
+    if let Some(def) = definition {
+        envelope = envelope.with_definition(def);
+    }
+    // Measure overhead with a non-empty 1-char summary so the `## Summary\n`
+    // heading inserted for real error text is accounted for accurately.
+    let frame_overhead = envelope
+        .render_untrusted_markdown()
+        .chars()
+        .count()
+        .saturating_sub(1);
+    let inner_budget = if budget_chars == 0 {
+        0
+    } else {
+        budget_chars.saturating_sub(frame_overhead).max(1)
+    };
+    let mut bounded = bound_failure_with_diff(
+        error_text,
+        diff_summary,
+        child_session_id,
+        source,
+        inner_budget,
+        blob_store,
+    )
+    .await;
+    envelope.summary = bounded.text;
+    bounded.text = envelope.render_untrusted_markdown();
+    bounded
+}
+
 /// Default reminder thresholds never fire; pass explicit thresholds to enable
 /// `<rollout_budget>` reminders.
 const DEFAULT_WEIGHT: f64 = 1.0;

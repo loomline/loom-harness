@@ -219,6 +219,7 @@ impl SubagentHost {
         }
         let outcome = runtime.send_input_with_outcome(child_session_id, text)?;
         Ok(match outcome {
+            SendInputOutcome::Queued => SendMessageOutcome::Sent,
             SendInputOutcome::Steered => SendMessageOutcome::Sent,
             SendInputOutcome::Resumed => SendMessageOutcome::Resumed,
         })

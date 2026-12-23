@@ -570,9 +570,8 @@ async fn definition_permission_mode_only_narrows_parent_policy() {
     assert!(!exists);
     assert!(
         results.iter().any(|result| result.is_error
-            && result
-                .text
-                .contains("tool call denied: approval required: confirm write")),
+            && result.text.contains("has no granted approval broker")
+            && result.text.contains("confirm write")),
         "{:?}",
         results
             .iter()

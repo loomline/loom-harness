@@ -138,10 +138,7 @@ pub(crate) fn fresh_spec() -> ChildSessionSpec {
 }
 
 pub(crate) fn completed(text: &str) -> ChildRunResult {
-    ChildRunResult {
-        final_text: text.to_string(),
-        diff_summary: None,
-    }
+    ChildRunResult::new(text)
 }
 
 pub(crate) fn notification_channel() -> (UnboundedReceiver<ChildNotification>, ChildNotificationSink)

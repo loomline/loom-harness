@@ -55,10 +55,7 @@ fn fresh_spec() -> ChildSessionSpec {
 }
 
 fn completed(text: &str) -> ChildRunResult {
-    ChildRunResult {
-        final_text: text.to_string(),
-        diff_summary: None,
-    }
+    ChildRunResult::new(text)
 }
 
 fn notification_channel() -> (UnboundedReceiver<ChildNotification>, ChildNotificationSink) {

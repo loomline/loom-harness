@@ -98,10 +98,7 @@ fn unknown_completion_is_silent_but_finalizes_once() {
     });
     let setup = setup(log.clone(), counters.clone());
     let run = BackgroundRun::new(runtime.inner.clone(), "ghost".to_string(), 1, setup, None);
-    run.finish(Ok(ChildRunResult {
-        final_text: "late".to_string(),
-        diff_summary: None,
-    }));
+    run.finish(Ok(ChildRunResult::new("late")));
 
     assert_eq!(counters.events.load(Ordering::SeqCst), 0);
     assert_eq!(counters.notifications.load(Ordering::SeqCst), 0);
@@ -125,6 +122,10 @@ fn stale_run_id_completion_is_silent_and_leaves_tracked_child_untouched() {
         "child-1".to_string(),
         BackgroundChild {
             state: ChildState::Running,
+            parent_session_id: "parent".to_string(),
+            definition_name: None,
+            depth: 1,
+            name: None,
             run_id: 2,
             run_seq: 2,
             stop_requested: false,
@@ -197,10 +198,7 @@ fn stale_completion_runs_finalizer_outside_children_lock() {
         timeout_ms: None,
     };
     let run = BackgroundRun::new(runtime.inner.clone(), "ghost".to_string(), 1, setup, None);
-    run.finish(Ok(ChildRunResult {
-        final_text: "late".to_string(),
-        diff_summary: None,
-    }));
+    run.finish(Ok(ChildRunResult::new("late")));
     assert!(
         lock_free.load(Ordering::SeqCst),
         "finalizer must run outside the children lock"

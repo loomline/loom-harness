@@ -5,12 +5,13 @@ use std::sync::atomic::Ordering;
 
 use futures::FutureExt;
 
+use loom_core::HookEvent;
 use loom_core::cancellation::CancellationToken;
 use loom_core::error::{ErrorKind, LoomError};
 
 use crate::contracts::{
     ChildNotificationSink, ChildSessionLauncher, ChildSessionSpec, ChildState, ChildStatus,
-    SubAgentEvent,
+    ChildSummary, SubAgentEvent,
 };
 use crate::definition::SubagentDefinition;
 use crate::isolation::ChildJobGuard;
@@ -119,10 +120,18 @@ impl SubagentRuntime {
                 match RuntimeInner::reserve_child_slot(&mut children, cap) {
                     Err(error) => Some(error),
                     Ok(()) => {
+                        let definition_name = {
+                            let name = setup.spec.definition.name.trim();
+                            (!name.is_empty()).then(|| name.to_string())
+                        };
                         children.insert(
                             child_session_id.clone(),
                             BackgroundChild {
                                 state: ChildState::Running,
+                                parent_session_id: setup.spec.parent_session_id.clone(),
+                                definition_name,
+                                depth: setup.spec.depth,
+                                name: setup.spec.name.clone(),
                                 run_id: 1,
                                 run_seq: 1,
                                 stop_requested: false,
@@ -153,6 +162,11 @@ impl SubagentRuntime {
             &setup.events,
             SubAgentEvent::started(child_session_id.clone(), handle.mode),
         );
+        self.inner
+            .emit_hook_async(HookEvent::SubagentSpawned {
+                child_session_id: child_session_id.clone(),
+            })
+            .await;
         let run = BackgroundRun::new(
             self.inner.clone(),
             child_session_id.clone(),
@@ -247,10 +261,21 @@ impl SubagentRuntime {
         }
         let cap = self.inner.max_background_children.load(Ordering::SeqCst);
         RuntimeInner::reserve_child_slot(&mut children, cap)?;
+        let definition_name = {
+            let name = setup.spec.definition.name.trim();
+            (!name.is_empty()).then(|| name.to_string())
+        };
+        let parent_session_id = setup.spec.parent_session_id.clone();
+        let depth = setup.spec.depth;
+        let name = setup.spec.name.clone();
         children.insert(
             child_session_id.to_string(),
             BackgroundChild {
                 state: ChildState::Stopped,
+                parent_session_id,
+                definition_name,
+                depth,
+                name,
                 run_id: 0,
                 run_seq: 0,
                 stop_requested: false,
@@ -339,6 +364,9 @@ impl SubagentRuntime {
             &setup.events,
             SubAgentEvent::started(child_session_id.to_string(), setup.spec.mode),
         );
+        self.inner.emit_hook_sync(HookEvent::SubagentSpawned {
+            child_session_id: child_session_id.to_string(),
+        });
         let run = BackgroundRun::new(
             self.inner.clone(),
             child_session_id.to_string(),
@@ -480,6 +508,170 @@ impl SubagentRuntime {
             child_session_id: child_session_id.to_string(),
             state: child.state,
         })
+    }
+
+    /// Queue input for delivery at the next safe boundary when a child is
+    /// running, or resume it immediately when finished.
+    pub fn queue_input_with_outcome(
+        &self,
+        child_session_id: &str,
+        text: &str,
+    ) -> Result<SendInputOutcome, LoomError> {
+        validate_limits(&self.inner.limits)?;
+        if text.trim().is_empty() {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                "child input must not be empty",
+            ));
+        }
+        let action = self.prepare_resend_action(child_session_id, text)?;
+        let (setup, run_id, cancel) = match action {
+            SendAction::QueuedPending => return Ok(SendInputOutcome::Queued),
+            SendAction::Resume {
+                setup,
+                run_id,
+                cancel,
+            } => (setup, run_id, cancel),
+            SendAction::Steer(_) => unreachable!("queue_input never steers"),
+        };
+        let spawner = self
+            .inner
+            .spawner
+            .clone()
+            .ok_or_else(spawner_missing_error)?;
+        emit_background(
+            &setup.events,
+            SubAgentEvent::started(child_session_id.to_string(), setup.spec.mode),
+        );
+        self.inner.emit_hook_sync(HookEvent::SubagentSpawned {
+            child_session_id: child_session_id.to_string(),
+        });
+        let run = BackgroundRun::new(
+            self.inner.clone(),
+            child_session_id.to_string(),
+            run_id,
+            *setup,
+            None,
+        );
+        let task_text = text.to_string();
+        let spawned = std::panic::catch_unwind(AssertUnwindSafe(move || {
+            spawner.spawn(Box::pin(async move {
+                run_background_attempt(run, task_text, cancel, BackgroundAttempt::Resume).await;
+            }));
+        }));
+        if spawned.is_err() {
+            return Err(LoomError::new(
+                ErrorKind::Internal,
+                "subagent task spawner panicked",
+            ));
+        }
+        Ok(SendInputOutcome::Resumed)
+    }
+
+    /// Stop `child_session_id` and every running tracked descendant in its
+    /// subtree. Returns the stopped child session ids in breadth-first order.
+    pub fn stop_subtree(&self, child_session_id: &str) -> Result<Vec<String>, LoomError> {
+        let (tokens, stopped_ids) = {
+            let mut children = self.inner.lock_children();
+            if !children.contains_key(child_session_id) {
+                return Err(LoomError::new(
+                    ErrorKind::InvalidRequest,
+                    format!("unknown child session `{child_session_id}`"),
+                ));
+            }
+            let mut subtree = Vec::new();
+            let mut frontier = VecDeque::new();
+            let mut seen = std::collections::HashSet::new();
+            seen.insert(child_session_id.to_string());
+            frontier.push_back(child_session_id.to_string());
+            while let Some(parent_id) = frontier.pop_front() {
+                subtree.push(parent_id.clone());
+                let mut descendants: Vec<String> = children
+                    .iter()
+                    .filter(|(_, child)| child.parent_session_id == parent_id)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                descendants.sort();
+                for desc_id in descendants {
+                    if seen.insert(desc_id.clone()) {
+                        frontier.push_back(desc_id);
+                    }
+                }
+            }
+            let mut tokens = Vec::new();
+            let mut stopped_ids = Vec::new();
+            for id in subtree {
+                if let Some(child) = children.get_mut(&id)
+                    && child.state == ChildState::Running
+                {
+                    child.stop_requested = true;
+                    child.state = ChildState::Stopped;
+                    child.pending_resumes.clear();
+                    if let Some(token) = child.cancel.clone() {
+                        tokens.push(token);
+                    }
+                    stopped_ids.push(id);
+                }
+            }
+            if stopped_ids.is_empty() {
+                return Err(LoomError::new(
+                    ErrorKind::InvalidRequest,
+                    format!("child session `{child_session_id}` is not running"),
+                ));
+            }
+            (tokens, stopped_ids)
+        };
+        for token in tokens {
+            token.cancel();
+        }
+        if let Some(jobs) = self.inner.extension_jobs() {
+            for id in &stopped_ids {
+                let guard = ChildJobGuard::new(id, Some(jobs.clone()));
+                let _ = guard.cancel_child_jobs_sync();
+            }
+        }
+        Ok(stopped_ids)
+    }
+
+    /// Returns `true` when `child_session_id` is tracked by this runtime and
+    /// `ancestor_session_id` appears in its `parent_session_id` chain.
+    pub fn is_descendant_of(&self, ancestor_session_id: &str, child_session_id: &str) -> bool {
+        let children = self.inner.lock_children();
+        let mut cursor = child_session_id;
+        let mut visited = std::collections::HashSet::new();
+        while visited.insert(cursor) {
+            let Some(child) = children.get(cursor) else {
+                return false;
+            };
+            if child.parent_session_id == ancestor_session_id {
+                return true;
+            }
+            cursor = child.parent_session_id.as_str();
+        }
+        false
+    }
+
+    /// List tracked background children sorted by child session id. When
+    /// `parent_session_id` is `Some`, filters to children belonging to that
+    /// immediate parent.
+    pub fn list_children(&self, parent_session_id: Option<&str>) -> Vec<ChildSummary> {
+        let children = self.inner.lock_children();
+        let mut summaries: Vec<ChildSummary> = children
+            .iter()
+            .filter(|(_, child)| {
+                parent_session_id.is_none_or(|parent| child.parent_session_id == parent)
+            })
+            .map(|(id, child)| ChildSummary {
+                child_session_id: id.clone(),
+                parent_session_id: child.parent_session_id.clone(),
+                state: child.state,
+                depth: child.depth,
+                definition: child.definition_name.clone(),
+                name: child.name.clone(),
+            })
+            .collect();
+        summaries.sort_by(|a, b| a.child_session_id.cmp(&b.child_session_id));
+        summaries
     }
 
     /// Cancel every running background child silently and refuse future

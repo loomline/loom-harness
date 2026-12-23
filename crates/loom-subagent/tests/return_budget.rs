@@ -67,10 +67,9 @@ struct FixedRunner {
 impl FixedRunner {
     fn ok(final_text: String, diff_summary: Option<String>) -> Self {
         Self {
-            outcome: Mutex::new(Some(Ok(ChildRunResult {
-                final_text,
-                diff_summary,
-            }))),
+            outcome: Mutex::new(Some(Ok(
+                ChildRunResult::new(final_text).with_diff_summary(diff_summary)
+            ))),
             finalizer_diff: None,
         }
     }

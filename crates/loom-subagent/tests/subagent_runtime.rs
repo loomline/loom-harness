@@ -125,10 +125,7 @@ impl ChildAgentRunner for MockRunner {
 }
 
 fn ok_result(final_text: &str, diff_summary: Option<&str>) -> ChildRunResult {
-    ChildRunResult {
-        final_text: final_text.to_string(),
-        diff_summary: diff_summary.map(str::to_string),
-    }
+    ChildRunResult::new(final_text).with_diff_summary(diff_summary.map(str::to_string))
 }
 
 fn event_sink(events: &Arc<Mutex<Vec<SubAgentEvent>>>) -> impl Fn(SubAgentEvent) + Send + Sync {
@@ -175,7 +172,12 @@ fn single_delegation_succeeds_with_events_and_forwarded_inputs() {
     .unwrap();
 
     assert_eq!(outcome.child_session_id, "child-1");
-    assert_eq!(outcome.result, ok_result("done", Some("changed x")));
+    assert_eq!(outcome.result.final_text, "done");
+    assert_eq!(outcome.result.diff_summary.as_deref(), Some("changed x"));
+    assert_eq!(
+        outcome.result.envelope.as_ref().map(|e| e.summary.as_str()),
+        Some("done")
+    );
 
     assert_eq!(launcher.spawns(), 1);
     let specs = launcher.specs.lock().unwrap();
@@ -297,7 +299,12 @@ fn runner_failure_emits_failed_and_releases_permit() {
         Some(&sink),
     ))
     .unwrap();
-    assert_eq!(outcome.result, ok_result("recovered", None));
+    assert_eq!(outcome.result.final_text, "recovered");
+    assert_eq!(outcome.result.diff_summary, None);
+    assert_eq!(
+        outcome.result.envelope.as_ref().map(|e| e.summary.as_str()),
+        Some("recovered")
+    );
     assert_eq!(
         *events.lock().unwrap(),
         vec![

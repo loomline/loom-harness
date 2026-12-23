@@ -216,10 +216,7 @@ async fn scoped_tools_hooks_and_middlewares_receive_main_and_child_scopes() {
     let child_id = child_session_id(&delegate_text);
     assert_ne!(child_id, parent_id);
     assert_eq!(seen_fields[0], format!("{parent_id}:{parent_id}"));
-    assert_eq!(
-        seen_fields[1],
-        format!("{child_id}:{parent_id}:{parent_id}")
-    );
+    assert_eq!(seen_fields[1], format!("{child_id}:{parent_id}:{child_id}"));
     assert_eq!(seen_fields[2], parent_id);
     assert_eq!(seen_fields[3], child_id);
 

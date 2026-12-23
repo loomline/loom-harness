@@ -30,9 +30,6 @@ use crate::tools::{
 /// Name of the child-only tool that reports messages to its coordinator.
 pub const RESPOND_TO_COORDINATOR_TOOL_NAME: &str = "respond_to_coordinator";
 
-/// Interactive or recursive tools removed from child toolsets by default.
-pub const SUBAGENT_EXCLUDED_TOOLS: [&str; 3] = ["ask_user", "enter_plan_mode", "exit_plan_mode"];
-
 const DEFAULT_DELEGATION_TOOL_NAMES: [&str; 1] = [DELEGATE_TOOL_NAME];
 
 /// Generic sink invoked when a child reports to its coordinator.
@@ -48,6 +45,8 @@ struct RespondArgs {
 /// Child-only tool that forwards a report through the host-supplied handler.
 pub struct RespondToCoordinatorTool {
     child_session_id: String,
+    definition: Option<String>,
+    untrusted_framing: bool,
     handler: CoordinatorHandler,
     return_budget: ReturnBudget,
 }
@@ -56,9 +55,26 @@ impl RespondToCoordinatorTool {
     pub fn new(child_session_id: impl Into<String>, handler: CoordinatorHandler) -> Self {
         Self {
             child_session_id: child_session_id.into(),
+            definition: None,
+            untrusted_framing: false,
             handler,
             return_budget: ReturnBudget::default(),
         }
+    }
+
+    pub fn with_definition(mut self, definition: impl Into<String>) -> Self {
+        let name = definition.into();
+        if !name.trim().is_empty() {
+            self.definition = Some(name);
+        }
+        self
+    }
+
+    /// Wrap delivered coordinator messages with untrusted subagent provenance
+    /// framing via [`crate::manifest::ChildReturnEnvelope::render_untrusted_markdown`].
+    pub fn with_untrusted_framing(mut self, enabled: bool) -> Self {
+        self.untrusted_framing = enabled;
+        self
     }
 
     pub fn with_return_budget(mut self, budget: ReturnBudget) -> Self {
@@ -130,15 +146,35 @@ impl Tool for RespondToCoordinatorTool {
         } else {
             format!("{}\n{}", args.summary, args.message)
         };
-        let bounded = bound_subagent_payload(
-            &text,
-            &self.child_session_id,
-            RESPOND_TO_COORDINATOR_TOOL_NAME,
-            false,
-            self.return_budget.max_chars,
-            self.return_budget.blob_store.as_deref(),
-        )
-        .await;
+        let bounded = if self.untrusted_framing {
+            let mut envelope = crate::manifest::ChildReturnEnvelope::from_plain_text(
+                &self.child_session_id,
+                &text,
+            );
+            if let Some(def) = &self.definition {
+                envelope = envelope.with_definition(def.clone());
+            }
+            let rendered = envelope.render_untrusted_markdown();
+            bound_subagent_payload(
+                &rendered,
+                &self.child_session_id,
+                RESPOND_TO_COORDINATOR_TOOL_NAME,
+                false,
+                self.return_budget.max_chars,
+                self.return_budget.blob_store.as_deref(),
+            )
+            .await
+        } else {
+            bound_subagent_payload(
+                &text,
+                &self.child_session_id,
+                RESPOND_TO_COORDINATOR_TOOL_NAME,
+                false,
+                self.return_budget.max_chars,
+                self.return_budget.blob_store.as_deref(),
+            )
+            .await
+        };
         match (self.handler)(bounded.text) {
             Ok(()) => ToolResult::text("reported to parent"),
             Err(error) => ToolResult::with_error(error.clone(), error.to_string()),
@@ -157,10 +193,15 @@ fn mode_restrictiveness(mode: &PermissionMode) -> u8 {
     }
 }
 
+/// Host-supplied predicate marking specific requests as requiring approval
+/// while plan mode is active. Cannot widen any decision to `Allow`.
+pub type PlanAskPredicate = Arc<dyn Fn(&PermissionRequest) -> bool + Send + Sync>;
+
 fn apply_plan_overlay(
     base: PermissionDecision,
     base_has_matching_rule: bool,
     plan_mode: bool,
+    plan_ask: Option<&(PlanAskPredicate, String)>,
     request: &PermissionRequest,
 ) -> PermissionDecision {
     if !plan_mode {
@@ -171,8 +212,10 @@ fn apply_plan_overlay(
     if base_has_matching_rule && !matches!(base, PermissionDecision::Allow) {
         return base;
     }
-    if request.tool_name == "exit_plan_mode" {
-        return PermissionDecision::ask("approve plan before leaving plan mode");
+    if let Some((predicate, reason)) = plan_ask
+        && predicate(request)
+    {
+        return PermissionDecision::ask(reason.clone());
     }
     if request.is_read_only || request.annotations.read_only_hint {
         return PermissionDecision::allow();
@@ -192,6 +235,7 @@ pub struct SubagentPermissionSnapshot {
     base: PolicySnapshot,
     mode: PermissionMode,
     plan_mode: bool,
+    plan_ask: Option<(PlanAskPredicate, String)>,
     restrictions: Vec<Arc<dyn PermissionPolicy>>,
 }
 
@@ -203,8 +247,22 @@ impl SubagentPermissionSnapshot {
             base,
             mode,
             plan_mode,
+            plan_ask: None,
             restrictions: Vec::new(),
         }
+    }
+
+    /// Install a host-supplied predicate that converts matching requests to
+    /// `Ask(reason)` while plan mode is active. This hook can never widen a
+    /// decision to `Allow`, keeping host-specific tool names out of
+    /// `loom-subagent`.
+    pub fn with_plan_ask_predicate(
+        mut self,
+        predicate: impl Fn(&PermissionRequest) -> bool + Send + Sync + 'static,
+        reason: impl Into<String>,
+    ) -> Self {
+        self.plan_ask = Some((Arc::new(predicate), reason.into()));
+        self
     }
 
     pub fn with_workspace_root(mut self, root: impl Into<std::path::PathBuf>) -> Self {
@@ -290,6 +348,7 @@ impl PermissionPolicy for SubagentPermissionSnapshot {
             base,
             self.base.has_matching_rule(request),
             self.plan_mode,
+            self.plan_ask.as_ref(),
             request,
         );
         for restriction in &self.restrictions {
@@ -336,7 +395,7 @@ impl Default for ChildDerivationOptions<'_> {
         Self {
             depth: 1,
             max_depth: 1,
-            framework_excluded: SUBAGENT_EXCLUDED_TOOLS.as_slice(),
+            framework_excluded: &[],
             delegation_tool_names: DEFAULT_DELEGATION_TOOL_NAMES.as_slice(),
         }
     }

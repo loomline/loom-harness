@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use futures::FutureExt;
 
+use loom_core::HookEvent;
 use loom_core::cancellation::CancellationToken;
 use loom_core::error::{ErrorKind, LoomError};
 
@@ -10,7 +11,7 @@ use crate::budget::{bound_failure_with_diff, bound_subagent_payload};
 use crate::contracts::{ChildSessionLauncher, ChildSessionSpec, SubAgentEvent};
 use crate::definition::SubagentDefinition;
 use crate::isolation::ChildJobGuard;
-use crate::runner::{ChildAgentRunner, ChildRunSpec, SubagentProgress};
+use crate::runner::{ChildAgentRunner, ChildRunEndKind, ChildRunSpec, SubagentProgress};
 use crate::semaphore::acquire_cancellable;
 
 use super::background::{ForegroundFinalizer, emit_foreground, end_kind_for_result};
@@ -139,7 +140,13 @@ impl SubagentRuntime {
             events,
             SubAgentEvent::started(child_session_id.clone(), handle.mode),
         );
+        self.inner
+            .emit_hook_async(HookEvent::SubagentSpawned {
+                child_session_id: child_session_id.clone(),
+            })
+            .await;
         let child_cancel = cancel.child_token();
+        let wrapped_progress = self.inner.wrap_progress(child_session_id.clone(), progress);
         let run_spec = ChildRunSpec {
             child_session_id: child_session_id.clone(),
             definition: definition.clone(),
@@ -150,8 +157,12 @@ impl SubagentRuntime {
             context_manifest: context_manifest.clone(),
         };
         let run_result = {
-            let run = AssertUnwindSafe(runner.run_child(run_spec, child_cancel.clone(), progress))
-                .catch_unwind();
+            let run = AssertUnwindSafe(runner.run_child(
+                run_spec,
+                child_cancel.clone(),
+                wrapped_progress,
+            ))
+            .catch_unwind();
             futures::pin_mut!(run);
             match timeout_ms {
                 Some(timeout_ms) => {
@@ -185,11 +196,23 @@ impl SubagentRuntime {
         }
         let manifest_cap = context_manifest.as_ref().and_then(|m| m.return_budget);
         let return_budget = self.return_budget().narrowed_by(manifest_cap);
+        let def_name = {
+            let name = definition.name.trim();
+            (!name.is_empty()).then(|| name.to_string())
+        };
+        let hook_status = match kind {
+            ChildRunEndKind::Completed => "completed",
+            ChildRunEndKind::Failed => "failed",
+            ChildRunEndKind::TimedOut => "timed_out",
+            ChildRunEndKind::Cancelled => "cancelled",
+            ChildRunEndKind::Abandoned => "interrupted",
+        };
         let outcome = match result {
             Ok(mut result) => {
                 if result.diff_summary.is_none() {
                     result.diff_summary = finalizer_diff;
                 }
+                let mut envelope = result.resolved_envelope(&child_session_id, def_name.as_deref());
                 if return_budget.max_chars > 0 {
                     let diff = result.diff_summary.as_deref().filter(|d| !d.is_empty());
                     let combined_chars = result.final_text.chars().count()
@@ -212,10 +235,12 @@ impl SubagentRuntime {
                             return_budget.blob_store.as_deref(),
                         )
                         .await;
-                        result.final_text = bounded.text;
+                        result.final_text = bounded.text.clone();
+                        envelope.summary = bounded.text;
                         result.diff_summary = None;
                     }
                 }
+                result.envelope = Some(envelope);
                 emit_foreground(
                     events,
                     SubAgentEvent::completed(
@@ -223,6 +248,12 @@ impl SubagentRuntime {
                         Some(result.final_text.clone()),
                     ),
                 );
+                self.inner
+                    .emit_hook_async(HookEvent::SubagentEnded {
+                        child_session_id: child_session_id.clone(),
+                        status: hook_status.to_string(),
+                    })
+                    .await;
                 Ok(SubagentOutcome {
                     child_session_id,
                     result,
@@ -243,7 +274,16 @@ impl SubagentRuntime {
                 } else {
                     error.to_string()
                 };
-                emit_foreground(events, SubAgentEvent::failed(child_session_id, event_error));
+                emit_foreground(
+                    events,
+                    SubAgentEvent::failed(child_session_id.clone(), event_error),
+                );
+                self.inner
+                    .emit_hook_async(HookEvent::SubagentEnded {
+                        child_session_id,
+                        status: hook_status.to_string(),
+                    })
+                    .await;
                 if bounded.truncated {
                     error.message = bounded.text;
                 }

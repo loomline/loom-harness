@@ -445,10 +445,7 @@ impl ChildAgentRunner for JobSpawningRunner {
             let _ = tx.send(());
         }
         match self.mode {
-            RunnerMode::Complete => Ok(ChildRunResult {
-                final_text: "done".to_string(),
-                diff_summary: None,
-            }),
+            RunnerMode::Complete => Ok(ChildRunResult::new("done")),
             RunnerMode::Fail => Err(LoomError::new(ErrorKind::Internal, "boom")),
             RunnerMode::WaitUntilCancelled => {
                 cancel.cancelled().await;

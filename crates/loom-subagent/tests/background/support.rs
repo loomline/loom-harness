@@ -220,10 +220,7 @@ impl ChildAgentRunner for ControlledRunner {
 }
 
 pub(crate) fn completed(text: &str, diff: Option<&str>) -> ChildRunResult {
-    ChildRunResult {
-        final_text: text.to_string(),
-        diff_summary: diff.map(str::to_string),
-    }
+    ChildRunResult::new(text).with_diff_summary(diff.map(str::to_string))
 }
 
 pub(crate) fn notification_channel() -> (UnboundedReceiver<ChildNotification>, ChildNotificationSink)

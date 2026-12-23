@@ -46,10 +46,7 @@ impl ChildAgentRunner for CapturingRunner {
         _progress: Option<SubagentProgress>,
     ) -> Result<ChildRunResult, LoomError> {
         self.seen_specs.lock().unwrap().push(spec);
-        Ok(ChildRunResult {
-            final_text: self.response.clone(),
-            diff_summary: None,
-        })
+        Ok(ChildRunResult::new(self.response.clone()))
     }
 }
 

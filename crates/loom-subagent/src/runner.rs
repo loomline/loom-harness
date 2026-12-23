@@ -8,7 +8,7 @@ use loom_core::error::{ErrorKind, LoomError};
 use serde::{Deserialize, Serialize};
 
 use crate::definition::SubagentDefinition;
-use crate::manifest::ChildContextManifest;
+use crate::manifest::{ChildContextManifest, ChildReturnEnvelope};
 
 /// Sink forwarded to a child runner for structured progress updates.
 pub type SubagentProgress = Arc<dyn Fn(serde_json::Value) + Send + Sync>;
@@ -18,6 +18,51 @@ pub type SubagentProgress = Arc<dyn Fn(serde_json::Value) + Send + Sync>;
 pub struct ChildRunResult {
     pub final_text: String,
     pub diff_summary: Option<String>,
+    /// Structured return envelope produced by the runner or synthesized by the
+    /// runtime from `final_text`.
+    pub envelope: Option<ChildReturnEnvelope>,
+}
+
+impl ChildRunResult {
+    pub fn new(final_text: impl Into<String>) -> Self {
+        Self {
+            final_text: final_text.into(),
+            diff_summary: None,
+            envelope: None,
+        }
+    }
+
+    pub fn with_diff_summary(mut self, diff_summary: Option<String>) -> Self {
+        self.diff_summary = diff_summary;
+        self
+    }
+
+    pub fn with_envelope(mut self, envelope: ChildReturnEnvelope) -> Self {
+        self.envelope = Some(envelope);
+        self
+    }
+
+    /// Return the structured envelope if present, filling missing identity
+    /// metadata, or synthesize one from `final_text`.
+    pub fn resolved_envelope(
+        &self,
+        child_session_id: &str,
+        definition: Option<&str>,
+    ) -> ChildReturnEnvelope {
+        let mut envelope = match &self.envelope {
+            Some(existing) => existing.clone(),
+            None => ChildReturnEnvelope::from_plain_text(child_session_id, &self.final_text),
+        };
+        if envelope.child_session_id.trim().is_empty() {
+            envelope.child_session_id = child_session_id.to_string();
+        }
+        if envelope.definition.is_none()
+            && let Some(def) = definition.map(str::trim).filter(|name| !name.is_empty())
+        {
+            envelope.definition = Some(def.to_string());
+        }
+        envelope
+    }
 }
 
 /// Resolved inputs for one child run, assembled by the runtime from the
