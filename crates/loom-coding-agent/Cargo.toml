@@ -130,7 +130,7 @@ required-features = ["scripting"]
 
 [[test]]
 name = "extension_ecosystem_jobs"
-path = "tests/extension_ecosystem_jobs.rs"
+path = "tests/extension_ecosystem_jobs/main.rs"
 required-features = ["scripting"]
 
 [[test]]
