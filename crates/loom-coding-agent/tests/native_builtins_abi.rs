@@ -108,6 +108,7 @@ async fn coding_plan_service_and_predicate_defer_input_without_caching_transient
             service: CODING_PLAN_SERVICE.to_string(),
             method: "status".to_string(),
             params: json!({}),
+            lease: None,
         })
         .await
         .unwrap_err();
@@ -128,6 +129,7 @@ async fn coding_plan_service_and_predicate_defer_input_without_caching_transient
             service: CODING_PLAN_SERVICE.to_string(),
             method: "status".to_string(),
             params: json!({}),
+            lease: None,
         })
         .await
         .unwrap();
@@ -143,6 +145,7 @@ async fn coding_plan_service_and_predicate_defer_input_without_caching_transient
             service: CODING_PLAN_SERVICE.to_string(),
             method: "set_active".to_string(),
             params: json!({ "active": true }),
+            lease: None,
         })
         .await
         .unwrap();
@@ -165,6 +168,7 @@ async fn coding_plan_service_and_predicate_defer_input_without_caching_transient
             service: loom_ext::abi::SERVICE_INPUT_ADMISSION.to_string(),
             method: "request_input".to_string(),
             params: json!({ "request": request }),
+            lease: None,
         })
         .await
         .unwrap();
@@ -186,6 +190,7 @@ async fn coding_plan_service_and_predicate_defer_input_without_caching_transient
             service: loom_ext::abi::SERVICE_INPUT_ADMISSION.to_string(),
             method: "receipt".to_string(),
             params: json!({ "idempotency_key": "idem-plan-1" }),
+            lease: None,
         })
         .await
         .unwrap();
@@ -201,6 +206,7 @@ async fn coding_plan_service_and_predicate_defer_input_without_caching_transient
             service: CODING_PLAN_SERVICE.to_string(),
             method: "set_active".to_string(),
             params: json!({ "active": false }),
+            lease: None,
         })
         .await
         .unwrap();
@@ -215,6 +221,7 @@ async fn coding_plan_service_and_predicate_defer_input_without_caching_transient
             service: loom_ext::abi::SERVICE_INPUT_ADMISSION.to_string(),
             method: "request_input".to_string(),
             params: json!({ "request": request }),
+            lease: None,
         })
         .await
         .unwrap();
@@ -235,6 +242,7 @@ async fn coding_plan_service_and_predicate_defer_input_without_caching_transient
             service: loom_ext::abi::SERVICE_INPUT_ADMISSION.to_string(),
             method: "receipt".to_string(),
             params: json!({ "idempotency_key": "idem-plan-1" }),
+            lease: None,
         })
         .await
         .unwrap();

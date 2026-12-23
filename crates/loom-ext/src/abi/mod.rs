@@ -25,6 +25,7 @@ pub mod policy;
 pub mod runtime_types;
 pub mod scope;
 pub mod service;
+pub mod wire;
 
 #[cfg(test)]
 mod tests;
@@ -35,11 +36,12 @@ pub use adapter::{
     SessionStartReason,
 };
 pub use capability::{
-    CACHE_READ, CACHE_WRITE, COMMAND_REGISTER, CapabilityGrant, CapabilitySet, EVENT_PUBLISH,
-    EVENT_SUBSCRIBE, HOOK_REGISTER, HostCapabilities, MIDDLEWARE_REGISTER, MODEL_CALL,
-    PROVIDER_REGISTER, RESOURCE_REGISTER, SESSION_CONTROL, SESSION_READ, SESSION_WRITE,
-    SKILL_REGISTER, STANDARD_CAPABILITIES, STATE_WRITE, SUBAGENT_REGISTER, TEMPLATE_REGISTER,
-    TOOL_EXECUTE, TOOL_REGISTER, TURN_REQUEST, UI_REQUEST, UI_RESOURCE,
+    CACHE_READ, CACHE_WRITE, COMMAND_REGISTER, CONTEXT_READ, CapabilityGrant, CapabilitySet,
+    EVENT_PUBLISH, EVENT_SUBSCRIBE, HOOK_REGISTER, HostCapabilities, MIDDLEWARE_REGISTER,
+    MODEL_CALL, MODEL_REQUEST, PROMPT_MODIFY, PROVIDER_REGISTER, RESOURCE_REGISTER,
+    SESSION_CONTROL, SESSION_READ, SESSION_WRITE, SKILL_REGISTER, STANDARD_CAPABILITIES,
+    STATE_WRITE, SUBAGENT_REGISTER, TEMPLATE_REGISTER, TOOL_EXECUTE, TOOL_INTERCEPT, TOOL_REGISTER,
+    TURN_REQUEST, UI_REQUEST, UI_RESOURCE,
 };
 pub use contribution::{
     AbiCommand, AbiResourceDiscoveryHook, AbiSessionMutationHandler, CommandContext,
@@ -62,7 +64,8 @@ pub use runtime_types::{
     ExtensionRuntimeSettings, ExtensionWakeInput, SessionControlRequest,
 };
 pub use scope::{
-    AbiExecutionScope, AgentKind, BackgroundWorkSummary, ScopePolicy, validate_capability_token,
+    AbiExecutionScope, AbiExecutionView, AgentKind, BackgroundWorkSummary, CallLease,
+    CallLeaseClaims, ScopePolicy, validate_capability_token,
 };
 pub use service::{
     BusService, CacheService, HostServiceRouter, InputAdmissionPredicate, InputAdmissionService,
@@ -71,4 +74,9 @@ pub use service::{
     SERVICE_JOBS, SERVICE_NESTED_TOOL, SERVICE_SESSION_CONTROL, SERVICE_SESSION_LOG, SERVICE_UI,
     ServiceCall, ServiceError, ServiceHandler, SessionControlService, SessionLogService,
     TerminalRefusal, TransientRefusal, UiBrokerBackend, UiService,
+};
+pub use wire::{
+    InputClaimOutcome, ModelCallDecision, ModelRequestPatch, StreamMode, ToolCallDecision,
+    ToolGate, ToolResultAction, TurnControl, TurnEndAction, Verdict, WireError,
+    WireToolCallPayload, WireToolResult, WireToolSpec,
 };

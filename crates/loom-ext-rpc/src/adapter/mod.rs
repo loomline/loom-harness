@@ -4,6 +4,7 @@
 pub mod config;
 mod contributions;
 mod contributions_hooks;
+mod contributions_middleware;
 pub mod protocol;
 mod transport;
 mod transport_io;
@@ -17,7 +18,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use loom_core::{ErrorKind, ErrorPhase, LoomError};
 use loom_ext::abi::{
-    ABI_API_VERSION, AbiExecutionScope, AdapterGeneration, AdapterPreview, BusEnvelope,
+    ABI_API_VERSION, AbiExecutionScope, AdapterGeneration, AdapterPreview, BusEnvelope, CallLease,
     ExtensionContribution, ExtensionContributionSet, ExtensionLoadError, ExtensionLoadSpec,
     HostServiceRouter, LifecycleEvent, NamedMiddleware, RpcMethodContribution, RuntimeAdapter,
     ServiceCall, ServiceError, ToolContribution,
@@ -31,8 +32,8 @@ pub use config::{
 pub use protocol::{
     AbiCommandCallParams, AbiCommandDescriptor, AbiInitializeParams, AbiInitializeResult,
     AbiToolCallParams, HookCallParams, HookDecisionResponse, MiddlewareDescriptor,
-    MiddlewareModelCallParams, MiddlewareModelCallResponse, RpcMethodDescriptor,
-    SUPPORTED_RPC_HOOKS, ServiceInvokeParams,
+    MiddlewareModelCallParams, MiddlewareModelCallResponse, MiddlewareToolCallParams,
+    RpcMethodDescriptor, SUPPORTED_RPC_HOOKS, SUPPORTED_RPC_MIDDLEWARE_POINTS, ServiceInvokeParams,
 };
 
 use config::validate_and_negotiate;
@@ -105,39 +106,15 @@ impl AdapterGeneration for RpcAdapterGeneration {
     }
 
     fn scoped_contributions(&self, scope: AbiExecutionScope) -> ExtensionContributionSet {
-        let mut set = ExtensionContributionSet::new();
-        for ext in &self.extensions {
-            let mut contribution =
-                ExtensionContribution::new(ext.extension_id.clone(), ext.origin.clone());
-            for tool in &ext.tools {
-                contribution.tools.push(ToolContribution::new(
-                    ext.origin.clone(),
-                    Arc::new(tool.with_scope(scope.clone())),
-                ));
-            }
-            if let Some(hook) = &ext.hook {
-                contribution
-                    .hooks
-                    .push(Arc::new(hook.with_scope(scope.clone())));
-            }
-            for (id, mw) in &ext.middlewares {
-                contribution.middlewares.push(NamedMiddleware::new(
-                    id.clone(),
-                    Arc::new(mw.with_scope(scope.clone())),
-                ));
-            }
-            contribution.commands = ext.base_contribution.commands.clone();
-            contribution.providers = ext.base_contribution.providers.clone();
-            contribution.resources = ext.base_contribution.resources.clone();
-            contribution.subagents = ext.base_contribution.subagents.clone();
-            contribution.rpc_methods = ext.base_contribution.rpc_methods.clone();
-            contribution.session_mutations = ext.base_contribution.session_mutations.clone();
-            contribution.resource_discovery_hooks =
-                ext.base_contribution.resource_discovery_hooks.clone();
-            contribution.custom_slots = ext.base_contribution.custom_slots.clone();
-            set.push(contribution);
-        }
-        set
+        self.build_scoped_contributions(scope, None)
+    }
+
+    fn with_call_lease(
+        &self,
+        scope: AbiExecutionScope,
+        lease: CallLease,
+    ) -> ExtensionContributionSet {
+        self.build_scoped_contributions(scope, Some(lease))
     }
 
     async fn dispatch_lifecycle(
@@ -217,6 +194,48 @@ impl AdapterGeneration for RpcAdapterGeneration {
             result?;
         }
         Ok(())
+    }
+}
+
+impl RpcAdapterGeneration {
+    fn build_scoped_contributions(
+        &self,
+        scope: AbiExecutionScope,
+        lease: Option<CallLease>,
+    ) -> ExtensionContributionSet {
+        let mut set = ExtensionContributionSet::new();
+        for ext in &self.extensions {
+            let mut contribution =
+                ExtensionContribution::new(ext.extension_id.clone(), ext.origin.clone());
+            for tool in &ext.tools {
+                contribution.tools.push(ToolContribution::new(
+                    ext.origin.clone(),
+                    Arc::new(tool.with_scope_and_lease(scope.clone(), lease.clone())),
+                ));
+            }
+            if let Some(hook) = &ext.hook {
+                contribution.hooks.push(Arc::new(
+                    hook.with_scope_and_lease(scope.clone(), lease.clone()),
+                ));
+            }
+            for (id, mw) in &ext.middlewares {
+                contribution.middlewares.push(NamedMiddleware::new(
+                    id.clone(),
+                    Arc::new(mw.with_scope_and_lease(scope.clone(), lease.clone())),
+                ));
+            }
+            contribution.commands = ext.base_contribution.commands.clone();
+            contribution.providers = ext.base_contribution.providers.clone();
+            contribution.resources = ext.base_contribution.resources.clone();
+            contribution.subagents = ext.base_contribution.subagents.clone();
+            contribution.rpc_methods = ext.base_contribution.rpc_methods.clone();
+            contribution.session_mutations = ext.base_contribution.session_mutations.clone();
+            contribution.resource_discovery_hooks =
+                ext.base_contribution.resource_discovery_hooks.clone();
+            contribution.custom_slots = ext.base_contribution.custom_slots.clone();
+            set.push(contribution);
+        }
+        set
     }
 }
 

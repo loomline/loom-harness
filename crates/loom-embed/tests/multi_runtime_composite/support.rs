@@ -166,6 +166,7 @@ impl Tool for NativeSpeakTool {
             service: VOICE_TTS_SERVICE.to_string(),
             method: "speak".to_string(),
             params: args,
+            lease: None,
         };
         match self.router.invoke(call).await {
             Ok(val) => ToolResult::text(val.to_string()),

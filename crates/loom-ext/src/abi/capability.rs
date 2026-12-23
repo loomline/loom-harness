@@ -56,9 +56,23 @@ pub const CACHE_READ: &str = "cache:read";
 pub const CACHE_WRITE: &str = "cache:write";
 /// Capability required to publish inter-extension bus events.
 pub const EVENT_PUBLISH: &str = "event:publish";
+/// Data-plane capability covering hooks/middleware that receive session content.
+pub const CONTEXT_READ: &str = "context:read";
+/// Data-plane capability covering prompt assembly and context injection hooks.
+pub const PROMPT_MODIFY: &str = "prompt:modify";
+/// Data-plane capability covering `model.request` interception.
+///
+/// Intentionally excluded from [`STANDARD_CAPABILITIES`] so hosts must grant
+/// it explicitly (including for bundled extensions).
+pub const MODEL_REQUEST: &str = "model:request";
+/// Data-plane capability covering `tool.before` / `tool.after` interception.
+pub const TOOL_INTERCEPT: &str = "tool:intercept";
 
 /// Operation tokens the host supports out of the box. They still must be
 /// listed in a manifest's `requires` to enter that extension's grant.
+///
+/// Note: [`MODEL_REQUEST`] is intentionally omitted so it is never granted by
+/// default.
 pub const STANDARD_CAPABILITIES: &[&str] = &[
     SESSION_WRITE,
     SESSION_READ,
@@ -82,6 +96,9 @@ pub const STANDARD_CAPABILITIES: &[&str] = &[
     SUBAGENT_REGISTER,
     UI_REQUEST,
     UI_RESOURCE,
+    CONTEXT_READ,
+    PROMPT_MODIFY,
+    TOOL_INTERCEPT,
 ];
 
 /// Ordered, deduplicated set of validated capability tokens.

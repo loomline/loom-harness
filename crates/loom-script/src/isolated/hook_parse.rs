@@ -3,7 +3,7 @@
 use loom_core::{
     AgentInput, ContentBlock, ContextItem, ContextTrust, ErrorKind, ErrorPhase, LoomError, Message,
     MessageProvenance, ModelParams, ModelSelectionContext, ThinkingConfig, ToolAnnotations,
-    ToolCallPayload, ToolExposure, ToolGate, ToolLoadout, ToolResult, ToolSpec,
+    ToolCallPayload, ToolExposure, ToolGate, ToolLoadout, ToolResult, ToolResultAction, ToolSpec,
 };
 use serde_json::{Map, Value as JsonValue, json};
 
@@ -148,6 +148,18 @@ pub(crate) fn apply_before_tool_reply(
     let JsonValue::Object(map) = &json else {
         return Err(hook.fail(entry, "expected object table"));
     };
+    if map.contains_key("action") {
+        let gate: ToolGate = serde_json::from_value(json)
+            .map_err(|e| hook.fail(entry, format!("invalid ToolGate: {e}")))?;
+        return match gate {
+            ToolGate::Allow => Ok(None),
+            ToolGate::Rewrite { arguments: next } => {
+                *arguments = next.clone();
+                Ok(Some(ToolGate::Rewrite { arguments: next }))
+            }
+            other => Ok(Some(other)),
+        };
+    }
     if let Some(decision) =
         parse_decision(map, &entry.event_name).map_err(|e| hook.fail(entry, e))?
     {
@@ -233,6 +245,15 @@ pub(crate) fn parse_after_tool_reply(
     let LuaReply::Table(JsonValue::Object(map)) = reply else {
         return Err(hook.invalid_return(entry, "table, nil, or false", &reply));
     };
+    if map.contains_key("action") {
+        let action: ToolResultAction = serde_json::from_value(JsonValue::Object(map))
+            .map_err(|e| hook.fail(entry, format!("invalid ToolResultAction: {e}")))?;
+        return match action {
+            ToolResultAction::Continue => Ok(AfterToolOutcome::Continue),
+            ToolResultAction::Replace(replacement) => Ok(AfterToolOutcome::Replace(replacement)),
+            ToolResultAction::Block { reason } => Ok(AfterToolOutcome::Block(reason)),
+        };
+    }
     if let Some(decision) =
         parse_decision(&map, &entry.event_name).map_err(|e| hook.fail(entry, e))?
     {
@@ -373,6 +394,28 @@ pub(crate) fn parse_request_context_reply(
                 ));
             }
         };
+        let estimated_tokens = match map.get("estimated_tokens") {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::Number(num)) => {
+                let raw = num.as_u64().ok_or_else(|| {
+                    format!(
+                        "invalid request_context item `estimated_tokens`: expected non-negative integer, got {num}"
+                    )
+                })?;
+                let tokens = usize::try_from(raw).map_err(|_| {
+                    format!(
+                        "invalid request_context item `estimated_tokens`: value {raw} exceeds usize::MAX"
+                    )
+                })?;
+                Some(tokens)
+            }
+            Some(other) => {
+                return Err(format!(
+                    "invalid request_context item `estimated_tokens`: expected non-negative integer, got {}",
+                    json_type_name(other)
+                ));
+            }
+        };
         let mut context_item = ContextItem::new(
             content,
             MessageProvenance {
@@ -386,6 +429,9 @@ pub(crate) fn parse_request_context_reply(
         }
         if let Some(dedupe_key) = dedupe_key {
             context_item = context_item.with_dedupe_key(dedupe_key);
+        }
+        if let Some(estimated_tokens) = estimated_tokens {
+            context_item = context_item.with_estimated_tokens(estimated_tokens);
         }
         Ok(context_item)
     };
@@ -759,6 +805,7 @@ mod tests {
                 "content": "boundary priority max",
                 "priority": 255,
                 "dedupe_key": null,
+                "estimated_tokens": 42,
             },
         ]));
 
@@ -770,6 +817,7 @@ mod tests {
         assert_eq!(items[0].provenance.trust, ContextTrust::Untrusted);
         assert_eq!(items[0].priority, 100);
         assert_eq!(items[0].dedupe_key.as_deref(), Some("loom-goal:objective"));
+        assert_eq!(items[0].estimated_tokens, None);
 
         assert_eq!(items[1].provenance.kind, "goal_reminder");
         assert_eq!(items[1].priority, 95);
@@ -785,6 +833,7 @@ mod tests {
 
         assert_eq!(items[4].priority, 255);
         assert_eq!(items[4].dedupe_key, None);
+        assert_eq!(items[4].estimated_tokens, Some(42));
     }
 
     #[test]
@@ -808,6 +857,22 @@ mod tests {
             assert!(
                 err.contains("priority"),
                 "expected priority error for {invalid_priority}, got: {err}"
+            );
+        }
+
+        for invalid_tokens in [json!(-1), json!(12.5), json!("42"), json!(false)] {
+            let reply = LuaReply::Table(json!([
+                {
+                    "kind": "note",
+                    "content": "body",
+                    "estimated_tokens": invalid_tokens,
+                }
+            ]));
+            let err = parse_request_context_reply(reply, "ext")
+                .expect_err("invalid estimated_tokens must fail closed");
+            assert!(
+                err.contains("estimated_tokens"),
+                "expected estimated_tokens error for {invalid_tokens}, got: {err}"
             );
         }
 

@@ -9,12 +9,13 @@ use loom_core::{
     ToolExposure, ToolResult, ToolScope,
 };
 use loom_ext::abi::{
-    AbiCommand, AbiExecutionScope, CommandContext, CommandOutcome, RichCommandSpec, ServiceCall,
-    ServiceError, ServiceHandler,
+    AbiCommand, AbiExecutionScope, CallLease, CommandContext, CommandOutcome, RichCommandSpec,
+    ServiceCall, ServiceError, ServiceHandler,
 };
 use serde_json::{Value, json};
 
-pub(crate) use super::contributions_hooks::{RpcAbiHook, RpcAbiMiddleware};
+pub(crate) use super::contributions_hooks::RpcAbiHook;
+pub(crate) use super::contributions_middleware::RpcAbiMiddleware;
 use crate::adapter::protocol::{AbiCommandCallParams, AbiToolCallParams};
 use crate::adapter::transport::RpcAsyncTransport;
 use crate::protocol::{CommandCallResult, ToolCallResult, ToolDescriptor};
@@ -23,6 +24,7 @@ use crate::protocol::{CommandCallResult, ToolCallResult, ToolDescriptor};
 pub(crate) struct RpcAbiTool {
     transport: RpcAsyncTransport,
     bound_scope: Option<AbiExecutionScope>,
+    bound_lease: Option<CallLease>,
     name: String,
     description: String,
     parameters: Value,
@@ -54,6 +56,7 @@ impl RpcAbiTool {
         Ok(Self {
             transport,
             bound_scope,
+            bound_lease: None,
             name: descriptor.name,
             description: descriptor.description,
             parameters: descriptor.parameters,
@@ -70,10 +73,15 @@ impl RpcAbiTool {
         })
     }
 
-    pub(crate) fn with_scope(&self, scope: AbiExecutionScope) -> Self {
+    pub(crate) fn with_scope_and_lease(
+        &self,
+        scope: AbiExecutionScope,
+        lease: Option<CallLease>,
+    ) -> Self {
         Self {
             transport: self.transport.clone(),
             bound_scope: Some(scope),
+            bound_lease: lease,
             name: self.name.clone(),
             description: self.description.clone(),
             parameters: self.parameters.clone(),
@@ -176,6 +184,8 @@ impl Tool for RpcAbiTool {
             deadline_ms: self
                 .timeout
                 .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+            call_lease: self.bound_lease.clone(),
+            execution: None,
             scope,
         };
         let params = match serde_json::to_value(params) {
@@ -278,6 +288,8 @@ impl AbiCommand for RpcAbiCommand {
             call_id: call_id.clone(),
             command: self.spec.name.clone(),
             args: args.to_string(),
+            call_lease: None,
+            execution: None,
             scope: ctx.scope,
         };
         let params = serde_json::to_value(params).map_err(|error| {

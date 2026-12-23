@@ -118,6 +118,7 @@ fn call(scope: &AbiExecutionScope, service: &str, method: &str, params: Value) -
         service: service.to_string(),
         method: method.to_string(),
         params,
+        lease: None,
     }
 }
 

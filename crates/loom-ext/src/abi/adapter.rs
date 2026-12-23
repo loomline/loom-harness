@@ -17,7 +17,7 @@ use serde_json::Value;
 use crate::abi::contribution::ExtensionContributionSet;
 use crate::abi::manifest::AbiManifest;
 use crate::abi::origin::ExtensionOrigin;
-use crate::abi::scope::AbiExecutionScope;
+use crate::abi::scope::{AbiExecutionScope, AbiExecutionView, CallLease};
 use crate::abi::service::{HostServiceRouter, InputOutcome};
 
 /// Input descriptor handed to a [`RuntimeAdapter`] to preview or load one extension.
@@ -210,8 +210,20 @@ pub trait AdapterGeneration: Send + Sync {
 
     fn set_active_scope(&self, _scope: AbiExecutionScope) {}
 
+    fn set_active_view(&self, view: AbiExecutionView) {
+        self.set_active_scope(view.scope);
+    }
+
     fn scoped_contributions(&self, _scope: AbiExecutionScope) -> ExtensionContributionSet {
         self.contributions().clone()
+    }
+
+    fn with_call_lease(
+        &self,
+        scope: AbiExecutionScope,
+        _lease: CallLease,
+    ) -> ExtensionContributionSet {
+        self.scoped_contributions(scope)
     }
 
     fn take_runtime_errors(&self) -> Vec<ExtensionLoadError> {

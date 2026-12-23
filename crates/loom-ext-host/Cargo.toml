@@ -9,6 +9,7 @@ loom-ext = { path = "../loom-ext" }
 loom-ui-contract = { path = "../loom-ui-contract" }
 async-trait.workspace = true
 futures.workspace = true
+ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

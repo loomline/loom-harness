@@ -1718,6 +1718,7 @@ dependencies = [
  "loom-ext",
  "loom-testing",
  "loom-ui-contract",
+ "ring",
  "serde",
  "serde_json",
  "tempfile",

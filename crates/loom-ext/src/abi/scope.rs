@@ -4,11 +4,81 @@
 //! hosts carry them in `host_metadata` under host-chosen keys.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::PathBuf;
 
-use loom_core::{ErrorKind, LoomError};
+use loom_core::{ErrorKind, ExecutionRef, LoomError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// Opaque per-call lease token binding an extension callback back to the host's
+/// authoritative execution identity and generation.
+///
+/// `Debug` intentionally redacts the inner token so leases never leak into logs
+/// or tracing spans.
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CallLease(String);
+
+impl CallLease {
+    pub fn new(token: impl Into<String>) -> Self {
+        Self(token.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for CallLease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CallLease(\"<redacted>\")")
+    }
+}
+
+/// Authoritative identity claims associated with a [`CallLease`] inside the host.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CallLeaseClaims {
+    pub extension_id: String,
+    pub generation: u64,
+    pub session_id: String,
+    pub invocation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    pub scope: AbiExecutionScope,
+}
+
+/// Explicit per-call execution view handed across adapter boundaries.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AbiExecutionView {
+    pub execution: ExecutionRef,
+    pub scope: AbiExecutionScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_lease: Option<CallLease>,
+}
+
+impl AbiExecutionView {
+    pub fn new(execution: ExecutionRef, scope: AbiExecutionScope) -> Self {
+        Self {
+            execution,
+            scope,
+            remaining_timeout_ms: None,
+            call_lease: None,
+        }
+    }
+
+    pub fn with_remaining_timeout_ms(mut self, timeout_ms: Option<u64>) -> Self {
+        self.remaining_timeout_ms = timeout_ms;
+        self
+    }
+
+    pub fn with_call_lease(mut self, lease: Option<CallLease>) -> Self {
+        self.call_lease = lease;
+        self
+    }
+}
 
 /// Capabilities denied by default for subagent scopes.
 const SUBAGENT_DEFAULT_DENY: &[&str] = &[

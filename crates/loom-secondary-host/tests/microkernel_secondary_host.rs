@@ -340,6 +340,7 @@ impl Tool for NativeSpeakTool {
             service: VOICE_TTS_SERVICE.to_string(),
             method: "speak".to_string(),
             params: args,
+            lease: None,
         };
         match self.router.invoke(call).await {
             Ok(value) => ToolResult::text(value.to_string()),
@@ -871,6 +872,7 @@ async fn multi_runtime_native_and_rpc_composite_with_reload_and_subagent_isolati
                 "topic": "voice/state",
                 "payload": { "phase": "pre-reload" }
             }),
+            lease: None,
         })
         .await
         .expect("publish bus event on gen 1");
@@ -903,6 +905,7 @@ async fn multi_runtime_native_and_rpc_composite_with_reload_and_subagent_isolati
             service: VOICE_TTS_SERVICE.to_string(),
             method: "speak".to_string(),
             params: json!({ "text": "stale" }),
+            lease: None,
         })
         .await
         .expect_err("stale gen-1 call must fail");
@@ -946,6 +949,7 @@ async fn multi_runtime_native_and_rpc_composite_with_reload_and_subagent_isolati
                 service: service.to_string(),
                 method: method.to_string(),
                 params: json!({}),
+                lease: None,
             })
             .await
             .expect_err("child scope must be denied");
@@ -967,6 +971,7 @@ async fn multi_runtime_native_and_rpc_composite_with_reload_and_subagent_isolati
             service: VOICE_TTS_SERVICE.to_string(),
             method: "speak".to_string(),
             params: json!({ "text": "from-child" }),
+            lease: None,
         })
         .await
         .expect("allowed custom service succeeds for child");

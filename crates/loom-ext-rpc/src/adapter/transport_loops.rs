@@ -145,6 +145,7 @@ impl TransportInner {
             service: parsed.service,
             method: parsed.method,
             params: service_params,
+            lease: parsed.call_lease,
         };
         self.router
             .invoke(call)

@@ -13,14 +13,14 @@ use loom_core::{
     ToolExposure, ToolResult, ToolScope,
 };
 use loom_ext::abi::{
-    AbiCommand, AbiExecutionScope, AbiResourceDiscoveryHook, AbiSessionMutationHandler,
-    CommandContext, CommandOutcome, RichCommandSpec, SessionMutation, SessionMutationDecision,
+    AbiCommand, AbiExecutionScope, AbiResourceDiscoveryHook, AbiSessionMutationHandler, CallLease,
+    CommandContext, CommandOutcome, ModelCallDecision, ModelRequestPatch, RichCommandSpec,
+    SessionMutation, SessionMutationDecision, ToolCallDecision,
 };
 use serde_json::{Map, Value as JsonValue, json};
 
 use crate::convert::{LuaReply, json_type_name};
 use crate::decision::{parse_messages_json, parse_model_params, parse_sections_json};
-use crate::isolated::hooks::apply_tool_rewrite;
 use crate::isolated::lua_api::{
     IsolatedMiddlewarePoint, IsolatedSessionMutationKind, IsolatedToolSpec,
 };
@@ -31,6 +31,7 @@ pub(crate) struct IsolatedTool {
     vm: IsolatedVm,
     spec: IsolatedToolSpec,
     bound_scope: Option<AbiExecutionScope>,
+    bound_lease: Option<CallLease>,
 }
 
 impl IsolatedTool {
@@ -38,11 +39,13 @@ impl IsolatedTool {
         vm: IsolatedVm,
         spec: IsolatedToolSpec,
         bound_scope: Option<AbiExecutionScope>,
+        bound_lease: Option<CallLease>,
     ) -> Self {
         Self {
             vm,
             spec,
             bound_scope,
+            bound_lease,
         }
     }
 
@@ -118,6 +121,7 @@ impl Tool for IsolatedTool {
                 ctx.call_id,
                 ctx.tool_name,
                 self.resolve_scope(),
+                self.bound_lease.clone(),
                 ctx.cancel,
                 ctx.updates,
             )
@@ -137,6 +141,7 @@ pub(crate) struct IsolatedMiddleware {
     id: String,
     callbacks: Vec<(IsolatedMiddlewarePoint, String)>,
     bound_scope: Option<AbiExecutionScope>,
+    bound_lease: Option<CallLease>,
 }
 
 impl IsolatedMiddleware {
@@ -145,12 +150,14 @@ impl IsolatedMiddleware {
         id: String,
         callbacks: Vec<(IsolatedMiddlewarePoint, String)>,
         bound_scope: Option<AbiExecutionScope>,
+        bound_lease: Option<CallLease>,
     ) -> Self {
         Self {
             vm,
             id,
             callbacks,
             bound_scope,
+            bound_lease,
         }
     }
 
@@ -191,7 +198,13 @@ impl IsolatedMiddleware {
             return Ok(LuaReply::Nil);
         };
         self.vm
-            .invoke(key.to_string(), payload, self.resolve_scope(), cancel)
+            .invoke_with_lease(
+                key.to_string(),
+                payload,
+                self.resolve_scope(),
+                self.bound_lease.clone(),
+                cancel,
+            )
             .await
             .map_err(|msg| self.fail(point, msg))
     }
@@ -226,7 +239,11 @@ impl Middleware for IsolatedMiddleware {
         payload.insert("tools".into(), tools);
         payload.insert("params".into(), params);
         let reply = match self
-            .call(point, JsonValue::Object(payload), CancellationToken::new())
+            .call(
+                point,
+                JsonValue::Object(payload),
+                request.attempt.cancel.clone(),
+            )
             .await
         {
             Ok(reply) => reply,
@@ -235,6 +252,35 @@ impl Middleware for IsolatedMiddleware {
         match reply {
             LuaReply::Nil | LuaReply::Bool(false) => next(request).await,
             LuaReply::Table(JsonValue::Object(map)) => {
+                if map.contains_key("action") {
+                    let decision: ModelCallDecision =
+                        match serde_json::from_value(JsonValue::Object(map)) {
+                            Ok(decision) => decision,
+                            Err(e) => return error_stream(self.fail(point, e.to_string())),
+                        };
+                    return match decision {
+                        ModelCallDecision::Proceed { request: patch } => {
+                            let mut updated = request;
+                            if let Some(patch) = patch {
+                                apply_model_request_patch(&mut updated, patch);
+                            }
+                            next(updated).await
+                        }
+                        ModelCallDecision::ShortCircuit { message } => {
+                            futures::stream::once(async move { ModelEvent::Message(message) })
+                                .boxed()
+                        }
+                        ModelCallDecision::Error { error } => {
+                            error_stream(error.to_loom_error(ErrorPhase::Middleware))
+                        }
+                        ModelCallDecision::Accept | ModelCallDecision::Replace { .. } => {
+                            error_stream(self.fail(
+                                point,
+                                "accept/replace decisions are only valid in response phase",
+                            ))
+                        }
+                    };
+                }
                 let mut updated = request;
                 if let Some(JsonValue::String(model)) = map.get("model") {
                     updated.model = model.clone();
@@ -280,14 +326,46 @@ impl Middleware for IsolatedMiddleware {
         match reply {
             LuaReply::Nil | LuaReply::Bool(false) => next(call).await,
             LuaReply::Table(JsonValue::Object(map)) => {
-                let mut updated = call;
-                if let Err(e) =
-                    apply_tool_rewrite(&map, &mut updated.tool_name, &mut updated.arguments)
-                {
-                    let error = self.fail(point, e);
+                if map.contains_key("action") {
+                    let decision: ToolCallDecision =
+                        match serde_json::from_value(JsonValue::Object(map)) {
+                            Ok(decision) => decision,
+                            Err(e) => {
+                                let error = self.fail(point, e.to_string());
+                                return ToolResult::with_error(error.clone(), error.message);
+                            }
+                        };
+                    return match decision {
+                        ToolCallDecision::Proceed => next(call).await,
+                        ToolCallDecision::ShortCircuit { result } => result.into_tool_result(),
+                        ToolCallDecision::Error { error } => {
+                            let loom_err = error.to_loom_error(ErrorPhase::Middleware);
+                            ToolResult::with_error(loom_err.clone(), loom_err.message)
+                        }
+                    };
+                }
+                // Per contract: wire `tool_call` middleware cannot rewrite
+                // approved tool arguments or tool names (use `tool.before`).
+                if map.contains_key("arguments") || map.contains_key("tool_name") {
+                    let error = self
+                        .fail(
+                            point,
+                            "tool_call middleware cannot rewrite approved tool arguments; use tool.before hook",
+                        );
+                    return ToolResult::with_error(
+                        LoomError::new(ErrorKind::InvalidRequest, error.message.clone())
+                            .with_phase(ErrorPhase::Middleware),
+                        error.message,
+                    );
+                }
+                if !map.is_empty() {
+                    let error = self.fail(
+                        point,
+                        "expected ToolCallDecision (`action`: proceed|short_circuit|error), nil, or empty table",
+                    );
                     return ToolResult::with_error(error.clone(), error.message);
                 }
-                next(updated).await
+                next(call).await
             }
             other => {
                 let error = self.fail(
@@ -376,11 +454,30 @@ impl Middleware for IsolatedMiddleware {
     }
 }
 
+fn apply_model_request_patch(request: &mut ModelRequest, patch: ModelRequestPatch) {
+    if let Some(model) = patch.model {
+        request.model = model;
+    }
+    if let Some(system) = patch.system {
+        request.system = Some(system);
+    }
+    if let Some(messages) = patch.messages {
+        request.messages = messages;
+    }
+    if let Some(tools) = patch.tools {
+        request.tools = tools;
+    }
+    if let Some(params) = patch.params {
+        request.params = params;
+    }
+}
+
 pub(crate) struct IsolatedProvider {
     vm: IsolatedVm,
     name: String,
     callback_key: String,
     bound_scope: Option<AbiExecutionScope>,
+    bound_lease: Option<CallLease>,
 }
 
 impl IsolatedProvider {
@@ -389,12 +486,14 @@ impl IsolatedProvider {
         name: String,
         callback_key: String,
         bound_scope: Option<AbiExecutionScope>,
+        bound_lease: Option<CallLease>,
     ) -> Self {
         Self {
             vm,
             name,
             callback_key,
             bound_scope,
+            bound_lease,
         }
     }
 
@@ -445,7 +544,8 @@ impl ModelProvider for IsolatedProvider {
             self.name.clone(),
             JsonValue::Object(payload),
             self.resolve_scope(),
-            CancellationToken::new(),
+            self.bound_lease.clone(),
+            request.attempt.cancel.clone(),
             events,
         ) {
             return self.provider_error_stream(message);
@@ -483,6 +583,7 @@ impl AbiCommand for IsolatedCommand {
                 self.callback_key.clone(),
                 args.to_string(),
                 ctx.scope,
+                None,
                 ctx.cancel,
             )
             .await
@@ -519,6 +620,7 @@ pub(crate) struct IsolatedSessionMutationHandler {
     event_name: String,
     callback_key: String,
     bound_scope: Option<AbiExecutionScope>,
+    bound_lease: Option<CallLease>,
 }
 
 impl IsolatedSessionMutationHandler {
@@ -528,6 +630,7 @@ impl IsolatedSessionMutationHandler {
         event_name: String,
         callback_key: String,
         bound_scope: Option<AbiExecutionScope>,
+        bound_lease: Option<CallLease>,
     ) -> Self {
         Self {
             vm,
@@ -535,6 +638,7 @@ impl IsolatedSessionMutationHandler {
             event_name,
             callback_key,
             bound_scope,
+            bound_lease,
         }
     }
 
@@ -568,10 +672,11 @@ impl AbiSessionMutationHandler for IsolatedSessionMutationHandler {
         let active_scope = self.bound_scope.clone().unwrap_or_else(|| scope.clone());
         let reply = self
             .vm
-            .invoke(
+            .invoke_with_lease(
                 self.callback_key.clone(),
                 payload,
                 active_scope,
+                self.bound_lease.clone(),
                 CancellationToken::new(),
             )
             .await
@@ -645,6 +750,7 @@ pub(crate) struct IsolatedResourceDiscoveryHook {
     event_name: String,
     callback_key: String,
     bound_scope: Option<AbiExecutionScope>,
+    bound_lease: Option<CallLease>,
 }
 
 impl IsolatedResourceDiscoveryHook {
@@ -653,12 +759,14 @@ impl IsolatedResourceDiscoveryHook {
         event_name: String,
         callback_key: String,
         bound_scope: Option<AbiExecutionScope>,
+        bound_lease: Option<CallLease>,
     ) -> Self {
         Self {
             vm,
             event_name,
             callback_key,
             bound_scope,
+            bound_lease,
         }
     }
 
@@ -690,10 +798,11 @@ impl AbiResourceDiscoveryHook for IsolatedResourceDiscoveryHook {
         let active_scope = self.bound_scope.clone().unwrap_or_else(|| scope.clone());
         let reply = self
             .vm
-            .invoke(
+            .invoke_with_lease(
                 self.callback_key.clone(),
                 JsonValue::Object(payload),
                 active_scope,
+                self.bound_lease.clone(),
                 CancellationToken::new(),
             )
             .await

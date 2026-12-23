@@ -3,7 +3,7 @@
 //! `ui://` resource authority ownership in one place across all runtimes.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
@@ -14,12 +14,15 @@ use loom_ext::abi::{
 use loom_ui_contract::parse_ui_resource_uri;
 use serde_json::{Map, Value};
 
+use crate::lease::CallLeaseRegistry;
+
 /// Resolver mapping an execution scope to its fail-closed [`ScopePolicy`].
 pub type ScopePolicyResolver = Arc<dyn Fn(&AbiExecutionScope) -> ScopePolicy + Send + Sync>;
 
 struct RouterGenerationState {
     generation: u64,
     extension_grants: HashMap<String, BTreeSet<String>>,
+    staged: Option<(u64, HashMap<String, BTreeSet<String>>)>,
 }
 
 /// Default scope policy: root is unrestricted; subagent and unknown custom
@@ -37,6 +40,8 @@ pub struct ScopedServiceRouter {
     state: RwLock<RouterGenerationState>,
     services: RwLock<HashMap<String, Arc<dyn ServiceHandler>>>,
     scope_policy_resolver: RwLock<ScopePolicyResolver>,
+    leases: Arc<CallLeaseRegistry>,
+    require_call_leases: AtomicBool,
 }
 
 impl ScopedServiceRouter {
@@ -46,10 +51,25 @@ impl ScopedServiceRouter {
             state: RwLock::new(RouterGenerationState {
                 generation: 0,
                 extension_grants: HashMap::new(),
+                staged: None,
             }),
             services: RwLock::new(HashMap::new()),
             scope_policy_resolver: RwLock::new(Arc::new(default_scope_policy)),
+            leases: Arc::new(CallLeaseRegistry::new()),
+            require_call_leases: AtomicBool::new(false),
         }
+    }
+
+    pub fn leases(&self) -> &Arc<CallLeaseRegistry> {
+        &self.leases
+    }
+
+    pub fn set_require_call_leases(&self, required: bool) {
+        self.require_call_leases.store(required, Ordering::Release);
+    }
+
+    pub fn requires_call_leases(&self) -> bool {
+        self.require_call_leases.load(Ordering::Acquire)
     }
 
     pub fn current_generation(&self) -> u64 {
@@ -57,7 +77,7 @@ impl ScopedServiceRouter {
     }
 
     /// Atomically commits `generation` and its effective per-extension
-    /// capability grants.
+    /// capability grants, clearing any staged candidate generation.
     pub fn sync_generation(
         &self,
         generation: u64,
@@ -66,7 +86,25 @@ impl ScopedServiceRouter {
         let mut state = self.state.write().expect("router state lock poisoned");
         state.generation = generation;
         state.extension_grants = extension_grants;
+        state.staged = None;
         self.generation.store(generation, Ordering::Release);
+    }
+
+    /// Stages candidate generation grants while keeping the active generation
+    /// live and callable until commit or rollback.
+    pub fn stage_generation(
+        &self,
+        generation: u64,
+        extension_grants: HashMap<String, BTreeSet<String>>,
+    ) {
+        let mut state = self.state.write().expect("router state lock poisoned");
+        state.staged = Some((generation, extension_grants));
+    }
+
+    /// Drops any staged candidate generation without modifying the active one.
+    pub fn rollback_staged_generation(&self) -> Option<u64> {
+        let mut state = self.state.write().expect("router state lock poisoned");
+        state.staged.take().map(|(staged_gen, _)| staged_gen)
     }
 
     /// Registers a standard or host-defined custom named service handler.
@@ -205,14 +243,31 @@ impl HostServiceRouter for ScopedServiceRouter {
     async fn invoke(&self, mut call: ServiceCall) -> Result<Value, ServiceError> {
         let handler = {
             let state = self.state.read().expect("router state lock poisoned");
-            if call.generation != state.generation {
+            let active_grants = if call.generation == state.generation {
+                &state.extension_grants
+            } else if let Some((staged_gen, staged_grants)) = &state.staged
+                && call.generation == *staged_gen
+            {
+                staged_grants
+            } else {
                 return Err(ServiceError::StaleGeneration {
                     expected: state.generation,
                     actual: call.generation,
                 });
-            }
+            };
             if call.cancel.is_cancelled() {
                 return Err(ServiceError::Cancelled);
+            }
+            if let Some(lease) = &call.lease {
+                let claims = self
+                    .leases
+                    .validate(lease, &call.extension_id, call.generation)?;
+                // Authoritative scope always comes from the host-minted lease.
+                call.scope = claims.scope;
+            } else if self.require_call_leases.load(Ordering::Acquire) {
+                return Err(ServiceError::LeaseInvalid {
+                    reason: "missing required call lease".to_string(),
+                });
             }
             let handler = self
                 .services
@@ -225,7 +280,7 @@ impl HostServiceRouter for ScopedServiceRouter {
                 })?;
 
             let required = handler.required_capability(&call.method);
-            let Some(grants) = state.extension_grants.get(&call.extension_id) else {
+            let Some(grants) = active_grants.get(&call.extension_id) else {
                 let capability = required
                     .map(ToOwned::to_owned)
                     .unwrap_or_else(|| format!("{}:{}", call.service, call.method));

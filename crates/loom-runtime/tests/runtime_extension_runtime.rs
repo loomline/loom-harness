@@ -104,6 +104,7 @@ async fn settled_dispatch_admits_continuation_and_wake_turn_uses_saved_trigger()
                             service: SERVICE_INPUT_ADMISSION.to_string(),
                             method: "request_input".to_string(),
                             params: serde_json::to_value(&req).unwrap(),
+                            lease: None,
                         })
                         .await
                         .map_err(|err| err.to_loom_error())?;

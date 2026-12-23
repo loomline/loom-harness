@@ -254,6 +254,7 @@ async fn three_runtime_composite_native_lua_hello_and_rpc_with_services_reload_a
                 "topic": "voice/state",
                 "payload": { "phase": "drain-check" }
             }),
+            lease: None,
         })
         .await
         .expect("publish bus event on gen 1");
@@ -339,6 +340,7 @@ async fn three_runtime_composite_native_lua_hello_and_rpc_with_services_reload_a
                 service: service.to_string(),
                 method: method.to_string(),
                 params: json!({}),
+                lease: None,
             })
             .await
             .expect_err("child scope must fail closed");
@@ -359,6 +361,7 @@ async fn three_runtime_composite_native_lua_hello_and_rpc_with_services_reload_a
             service: VOICE_TTS_SERVICE.to_string(),
             method: "speak".to_string(),
             params: json!({ "text": "child-ok" }),
+            lease: None,
         })
         .await
         .expect("allowed custom service succeeds for child scope");

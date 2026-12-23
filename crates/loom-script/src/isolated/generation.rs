@@ -5,7 +5,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use loom_core::{CancellationToken, LoomError};
 use loom_ext::abi::{
-    AbiExecutionScope, AdapterGeneration, BusEnvelope, ExtensionContributionSet,
+    AbiExecutionScope, AdapterGeneration, BusEnvelope, CallLease, ExtensionContributionSet,
     ExtensionLoadError, LifecycleEvent, SERVICE_INPUT_ADMISSION, ServiceCall, ServiceError,
 };
 use serde_json::{Map, Value as JsonValue, json};
@@ -64,6 +64,18 @@ impl AdapterGeneration for LuaAdapterGeneration {
         let mut set = ExtensionContributionSet::new();
         for entry in &self.vms {
             set.push(entry.build_contribution(Some(scope.clone())));
+        }
+        set
+    }
+
+    fn with_call_lease(
+        &self,
+        scope: AbiExecutionScope,
+        lease: CallLease,
+    ) -> ExtensionContributionSet {
+        let mut set = ExtensionContributionSet::new();
+        for entry in &self.vms {
+            set.push(entry.build_contribution_with_lease(Some(scope.clone()), Some(lease.clone())));
         }
         set
     }
@@ -258,6 +270,7 @@ async fn forward_settled_continue(
         service: SERVICE_INPUT_ADMISSION.to_string(),
         method: "request_input".to_string(),
         params: params_value,
+        lease: None,
     };
     match router.invoke(call).await {
         Ok(_) => Ok(()),

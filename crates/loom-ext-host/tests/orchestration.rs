@@ -181,6 +181,7 @@ impl NativeExtension for StartupCallingExtension {
                             AgentInput::text("hello from startup")
                         )
                     }),
+                    lease: None,
                 })
                 .await;
             self.results
@@ -197,6 +198,7 @@ impl NativeExtension for StartupCallingExtension {
                     service: "jobs".to_string(),
                     method: "submit_model_job".to_string(),
                     params: json!({ "request": { "prompt": "bg" } }),
+                    lease: None,
                 })
                 .await;
             self.results
@@ -213,6 +215,7 @@ impl NativeExtension for StartupCallingExtension {
                     service: "voice.tts".to_string(),
                     method: "speak".to_string(),
                     params: json!({ "text": format!("started gen {generation}") }),
+                    lease: None,
                 })
                 .await;
             self.results
@@ -320,6 +323,7 @@ impl NativeExtension for ShutdownPublisher {
                     service: "bus".to_string(),
                     method: "publish".to_string(),
                     params: json!({ "topic": "bye", "payload": { "gen": generation } }),
+                    lease: None,
                 })
                 .await
                 .map_err(|err| err.to_loom_error())?;
@@ -429,6 +433,7 @@ async fn subagent_scope_denies_control_turn_ui_and_routes_allowed_services_to_ch
                 service: service.to_string(),
                 method: method.to_string(),
                 params: json!({}),
+                lease: None,
             })
             .await
             .unwrap_err();
@@ -450,6 +455,7 @@ async fn subagent_scope_denies_control_turn_ui_and_routes_allowed_services_to_ch
             service: "cache".to_string(),
             method: "set".to_string(),
             params: json!({ "key": "k1", "value": "child-only" }),
+            lease: None,
         })
         .await
         .unwrap();
@@ -468,6 +474,7 @@ async fn subagent_scope_denies_control_turn_ui_and_routes_allowed_services_to_ch
             service: "session_log".to_string(),
             method: "append_content".to_string(),
             params: json!({ "text": "hello" }),
+            lease: None,
         })
         .await
         .unwrap();
@@ -516,6 +523,7 @@ async fn cross_extension_ui_resource_withdraw_rejected() {
                     permissions: Vec::new(),
                 }
             }),
+            lease: None,
         })
         .await
         .unwrap();
@@ -529,6 +537,7 @@ async fn cross_extension_ui_resource_withdraw_rejected() {
             service: "ui".to_string(),
             method: "withdraw_resource".to_string(),
             params: json!({ "uri": "ui://owner/panel" }),
+            lease: None,
         })
         .await
         .unwrap_err();
@@ -565,6 +574,7 @@ async fn append_content_overwrites_spoofed_provenance() {
                     "provenance": { "source": "system", "trust": "trusted" }
                 }
             }),
+            lease: None,
         })
         .await
         .unwrap();

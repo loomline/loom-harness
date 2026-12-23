@@ -150,6 +150,7 @@ async fn session_loads_injected_extension_host_with_standard_abi_services() {
                 service: service.to_string(),
                 method: "__probe__".to_string(),
                 params: serde_json::json!({}),
+                lease: None,
             })
             .await
             .unwrap_err();

@@ -24,10 +24,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use loom_core::{CancellationToken, LoomError};
 use loom_ext::abi::{
-    ABI_API_VERSION, AbiExecutionScope, AdapterGeneration, AdapterPreview, CapabilityGrant,
-    ExtensionContribution, ExtensionContributionSet, ExtensionLoadError, ExtensionLoadSpec,
-    ExtensionOrigin, HostCapabilities, HostServiceRouter, NamedMiddleware, ProviderContribution,
-    ResourceContribution, RuntimeAdapter, ServiceCall, ServiceError, ToolContribution,
+    ABI_API_VERSION, AbiExecutionScope, AdapterGeneration, AdapterPreview, CallLease,
+    CapabilityGrant, ExtensionContribution, ExtensionContributionSet, ExtensionLoadError,
+    ExtensionLoadSpec, ExtensionOrigin, HostCapabilities, HostServiceRouter, NamedMiddleware,
+    ProviderContribution, ResourceContribution, RuntimeAdapter, ServiceCall, ServiceError,
+    ToolContribution,
 };
 use serde_json::Value as JsonValue;
 
@@ -113,6 +114,14 @@ impl LoadedVmHandlers {
         &self,
         bound_scope: Option<AbiExecutionScope>,
     ) -> ExtensionContribution {
+        self.build_contribution_with_lease(bound_scope, None)
+    }
+
+    pub(super) fn build_contribution_with_lease(
+        &self,
+        bound_scope: Option<AbiExecutionScope>,
+        bound_lease: Option<CallLease>,
+    ) -> ExtensionContribution {
         let mut contribution = ExtensionContribution::new(&self.extension_id, self.origin.clone());
         let mut hooks = Vec::new();
         for item in &self.retained {
@@ -124,6 +133,7 @@ impl LoadedVmHandlers {
                             self.vm.clone(),
                             spec.clone(),
                             bound_scope.clone(),
+                            bound_lease.clone(),
                         )),
                     ));
                 }
@@ -141,6 +151,7 @@ impl LoadedVmHandlers {
                             event_name.clone(),
                             callback_key.clone(),
                             bound_scope.clone(),
+                            bound_lease.clone(),
                         )),
                     ));
                 }
@@ -154,6 +165,7 @@ impl LoadedVmHandlers {
                             event_name.clone(),
                             callback_key.clone(),
                             bound_scope.clone(),
+                            bound_lease.clone(),
                         ),
                     ));
                 }
@@ -165,6 +177,7 @@ impl LoadedVmHandlers {
                             id.clone(),
                             callbacks.clone(),
                             bound_scope.clone(),
+                            bound_lease.clone(),
                         )),
                     ));
                 }
@@ -181,6 +194,7 @@ impl LoadedVmHandlers {
                                 name.clone(),
                                 callback_key.clone(),
                                 bound_scope.clone(),
+                                bound_lease.clone(),
                             )),
                         )
                         .with_catalog_models(catalog_models.clone()),
@@ -193,6 +207,7 @@ impl LoadedVmHandlers {
                 self.vm.clone(),
                 hooks,
                 bound_scope,
+                bound_lease,
             )));
         }
         contribution.commands = self.static_commands.clone();

@@ -52,6 +52,7 @@ pub(crate) fn invoke_router(
         service: service.to_string(),
         method: method.to_string(),
         params,
+        lease: active.call_lease,
     };
     block_on_context(what, async move {
         router.invoke(call).await.map_err(|e| e.to_loom_error())
@@ -95,6 +96,7 @@ pub(crate) fn invoke_router_with_deadline(
         service: service.to_string(),
         method: method.to_string(),
         params,
+        lease: active.call_lease,
     };
     if let Some(pump) = router_pump {
         return pump(

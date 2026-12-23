@@ -206,6 +206,7 @@ async fn call_service(
             service: service.to_string(),
             method: method.to_string(),
             params,
+            lease: None,
         })
         .await
 }

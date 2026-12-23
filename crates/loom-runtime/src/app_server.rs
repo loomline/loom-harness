@@ -499,6 +499,7 @@ impl SessionBackend for RuntimeSessionBackend {
                     service: rpc.handler.service_name().to_string(),
                     method: rpc.method.clone(),
                     params,
+                    lease: None,
                 };
                 return rpc
                     .handler

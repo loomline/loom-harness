@@ -497,22 +497,14 @@ impl CompositeExtensionHost {
             .clone();
         let next_generation = outgoing.generation + 1;
 
-        // Phase 2: Quiesce outgoing generation while it is still active.
-        let cancelled_jobs = if outgoing.generation > 0 {
-            self.quiesce_generation(&outgoing, &scope, SessionShutdownReason::Reload)
-                .await
-        } else {
-            Vec::new()
-        };
-
-        // Stage candidate grants on the router before loading so top-level setup
-        // calls inside `execute_script` (append_entry, ui.descriptor) target the
-        // new generation. Committed grants replace them immediately afterward.
+        // Stage candidate grants alongside the still-active outgoing generation
+        // so top-level setup calls inside `load_generation_with_scope` target
+        // `next_generation` without taking down `outgoing` if loading fails.
         self.router
-            .sync_generation(next_generation, partitioned.candidate_grants.clone());
+            .stage_generation(next_generation, partitioned.candidate_grants.clone());
 
-        // Phase 3: Build, commit, and only then dispatch session_start.
-        let mut new_adapters = Vec::new();
+        // Phase 3a: Load all candidate adapters before quiescing outgoing.
+        let mut new_adapters: Vec<Box<dyn AdapterGeneration>> = Vec::new();
         let mut new_contributions = ExtensionContributionSet::new();
         let mut new_errors = partitioned.errors;
         for (runtime_kind, specs) in &partitioned.partitions {
@@ -529,9 +521,11 @@ impl CompositeExtensionHost {
             {
                 Ok(loaded) => loaded,
                 Err(err) => {
-                    self.router.sync_generation(next_generation, HashMap::new());
-                    *self.active.write().expect("composite active lock poisoned") =
-                        Arc::new(ActiveGeneration::empty(next_generation));
+                    for candidate in &new_adapters {
+                        let _ = candidate.shutdown(self.shutdown_grace).await;
+                    }
+                    self.router.rollback_staged_generation();
+                    self.router.leases().revoke_generation(next_generation);
                     return Err(err);
                 }
             };
@@ -539,6 +533,32 @@ impl CompositeExtensionHost {
             new_errors.extend(loaded.load_errors().iter().cloned());
             new_adapters.push(loaded);
         }
+
+        let candidate_preview = AdapterPreview {
+            contributions: new_contributions.clone(),
+            load_errors: new_errors.clone(),
+        };
+        if let Err(err) = self.reload_policy.validate_preview(&candidate_preview) {
+            for candidate in &new_adapters {
+                let _ = candidate.shutdown(self.shutdown_grace).await;
+            }
+            self.router.rollback_staged_generation();
+            self.router.leases().revoke_generation(next_generation);
+            return Err(err);
+        }
+
+        // Phase 2: Candidate load succeeded; quiesce outgoing generation.
+        let cancelled_jobs = if outgoing.generation > 0 {
+            self.quiesce_generation(&outgoing, &scope, SessionShutdownReason::Reload)
+                .await
+        } else {
+            Vec::new()
+        };
+        if outgoing.generation > 0 {
+            self.router.leases().revoke_generation(outgoing.generation);
+        }
+
+        // Phase 3b: Commit grants and snapshot, then dispatch session_start.
 
         let mut committed_grants = HashMap::new();
         let mut loaded_extension_ids = Vec::new();
@@ -693,6 +713,7 @@ impl CompositeExtensionHost {
         if outgoing.generation > 0 {
             self.quiesce_generation(&outgoing, &scope, SessionShutdownReason::Shutdown)
                 .await;
+            self.router.leases().revoke_generation(outgoing.generation);
         }
         let next_gen = outgoing.generation + 1;
         self.router.sync_generation(next_gen, HashMap::new());

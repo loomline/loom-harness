@@ -407,6 +407,7 @@ impl NativeExtension for WakeOnceExt {
                     service: SERVICE_INPUT_ADMISSION.to_string(),
                     method: "request_input".to_string(),
                     params: serde_json::to_value(&req).unwrap(),
+                    lease: None,
                 })
                 .await
                 .map_err(|err| err.to_loom_error())?;

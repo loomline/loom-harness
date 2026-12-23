@@ -93,6 +93,7 @@ impl NativeExtension for ControlSettledExt {
                     service: SERVICE_SESSION_CONTROL.to_string(),
                     method: "shutdown".to_string(),
                     params: json!({}),
+                    lease: None,
                 })
                 .await;
             if let Err(err) = result {

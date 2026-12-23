@@ -485,6 +485,7 @@ async fn full_lifecycle_tools_commands_hooks_middleware_bus_and_rpc_method() {
             service: "v2-full".to_string(),
             method: "ping".to_string(),
             params: json!({ "n": 42 }),
+            lease: None,
         })
         .await
         .unwrap();

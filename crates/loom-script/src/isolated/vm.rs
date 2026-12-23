@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::UnboundedSender;
 use loom_core::{CancellationToken, ModelEvent, ToolUpdateSender};
-use loom_ext::abi::{AbiExecutionScope, CapabilityGrant, HostServiceRouter};
+use loom_ext::abi::{AbiExecutionScope, CallLease, CapabilityGrant, HostServiceRouter};
 use mlua::{HookTriggers, Lua, Value, VmState};
 use serde_json::Value as JsonValue;
 use tokio::sync::{mpsc, oneshot};
@@ -42,6 +42,7 @@ pub(crate) struct ActiveVmCall {
     pub(crate) updates: Option<ToolUpdateSender>,
     pub(crate) deadline: Option<Instant>,
     pub(crate) call_id: Option<String>,
+    pub(crate) call_lease: Option<CallLease>,
 }
 
 enum VmCommand {
@@ -57,6 +58,7 @@ enum VmCommand {
         callback_key: String,
         payload: JsonValue,
         scope: AbiExecutionScope,
+        call_lease: Option<CallLease>,
         cancel: CancellationToken,
         cancel_flag: Arc<AtomicBool>,
         reply: oneshot::Sender<Result<LuaReply, String>>,
@@ -67,6 +69,7 @@ enum VmCommand {
         call_id: String,
         tool_name: String,
         scope: AbiExecutionScope,
+        call_lease: Option<CallLease>,
         cancel: CancellationToken,
         cancel_flag: Arc<AtomicBool>,
         updates: Option<ToolUpdateSender>,
@@ -76,6 +79,7 @@ enum VmCommand {
         callback_key: String,
         args: String,
         scope: AbiExecutionScope,
+        call_lease: Option<CallLease>,
         cancel: CancellationToken,
         cancel_flag: Arc<AtomicBool>,
         reply: oneshot::Sender<Result<LuaReply, String>>,
@@ -85,6 +89,7 @@ enum VmCommand {
         name: String,
         request: JsonValue,
         scope: AbiExecutionScope,
+        call_lease: Option<CallLease>,
         cancel: CancellationToken,
         events: UnboundedSender<ModelEvent>,
     },
@@ -308,6 +313,18 @@ impl IsolatedVm {
         scope: AbiExecutionScope,
         cancel: CancellationToken,
     ) -> Result<LuaReply, String> {
+        self.invoke_with_lease(callback_key, payload, scope, None, cancel)
+            .await
+    }
+
+    pub(crate) async fn invoke_with_lease(
+        &self,
+        callback_key: String,
+        payload: JsonValue,
+        scope: AbiExecutionScope,
+        call_lease: Option<CallLease>,
+        cancel: CancellationToken,
+    ) -> Result<LuaReply, String> {
         if cancel.is_cancelled() {
             return Err("extension callback cancelled".to_string());
         }
@@ -318,6 +335,7 @@ impl IsolatedVm {
             callback_key,
             payload,
             scope,
+            call_lease,
             cancel: cancel.clone(),
             cancel_flag: Arc::clone(&cancel_flag),
             reply: tx,
@@ -346,6 +364,7 @@ impl IsolatedVm {
             callback_key,
             payload,
             scope,
+            call_lease: None,
             cancel: CancellationToken::new(),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             reply: tx,
@@ -360,6 +379,7 @@ impl IsolatedVm {
         call_id: String,
         tool_name: String,
         scope: AbiExecutionScope,
+        call_lease: Option<CallLease>,
         cancel: CancellationToken,
         updates: Option<ToolUpdateSender>,
     ) -> Result<LuaReply, String> {
@@ -375,6 +395,7 @@ impl IsolatedVm {
             call_id,
             tool_name,
             scope,
+            call_lease,
             cancel: cancel.clone(),
             cancel_flag: Arc::clone(&cancel_flag),
             updates,
@@ -394,6 +415,7 @@ impl IsolatedVm {
         callback_key: String,
         args: String,
         scope: AbiExecutionScope,
+        call_lease: Option<CallLease>,
         cancel: CancellationToken,
     ) -> Result<LuaReply, String> {
         if cancel.is_cancelled() {
@@ -406,6 +428,7 @@ impl IsolatedVm {
             callback_key,
             args,
             scope,
+            call_lease,
             cancel: cancel.clone(),
             cancel_flag: Arc::clone(&cancel_flag),
             reply: tx,
@@ -419,12 +442,14 @@ impl IsolatedVm {
         outcome
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn send_stream(
         &self,
         callback_key: String,
         name: String,
         request: JsonValue,
         scope: AbiExecutionScope,
+        call_lease: Option<CallLease>,
         cancel: CancellationToken,
         events: UnboundedSender<ModelEvent>,
     ) -> Result<(), String> {
@@ -433,6 +458,7 @@ impl IsolatedVm {
             name,
             request,
             scope,
+            call_lease,
             cancel,
             events,
         })
@@ -526,6 +552,7 @@ fn dispatch_vm_command(
             callback_key,
             payload,
             scope,
+            call_lease,
             cancel,
             cancel_flag,
             reply,
@@ -538,6 +565,7 @@ fn dispatch_vm_command(
                 callback_timeout,
                 callback_key,
                 scope,
+                call_lease,
                 cancel,
                 cancel_flag,
                 None,
@@ -558,6 +586,7 @@ fn dispatch_vm_command(
             call_id,
             tool_name,
             scope,
+            call_lease,
             cancel,
             cancel_flag,
             updates,
@@ -571,6 +600,7 @@ fn dispatch_vm_command(
                 callback_timeout,
                 callback_key,
                 scope,
+                call_lease,
                 cancel,
                 cancel_flag,
                 updates,
@@ -589,6 +619,7 @@ fn dispatch_vm_command(
             callback_key,
             args,
             scope,
+            call_lease,
             cancel,
             cancel_flag,
             reply,
@@ -601,6 +632,7 @@ fn dispatch_vm_command(
                 callback_timeout,
                 callback_key,
                 scope,
+                call_lease,
                 cancel,
                 cancel_flag,
                 None,
@@ -620,6 +652,7 @@ fn dispatch_vm_command(
             name,
             request,
             scope,
+            call_lease,
             cancel,
             events,
         } => {
@@ -634,6 +667,7 @@ fn dispatch_vm_command(
                 name,
                 request,
                 scope,
+                call_lease,
                 cancel,
                 events,
             );
@@ -866,6 +900,7 @@ fn execute_script_on_vm(
             updates: None,
             deadline: Some(at),
             call_id: None,
+            call_lease: None,
         });
     }
     *active_cancel.borrow_mut() = Some(cancel_flag);
@@ -900,6 +935,7 @@ fn invoke_on_vm<F>(
     callback_timeout: Duration,
     callback_key: String,
     scope: AbiExecutionScope,
+    call_lease: Option<CallLease>,
     cancel: CancellationToken,
     cancel_flag: Arc<AtomicBool>,
     updates: Option<ToolUpdateSender>,
@@ -919,6 +955,7 @@ where
         updates,
         deadline: Some(at),
         call_id,
+        call_lease,
     });
     let result = (|| {
         let callbacks: mlua::Table = lua

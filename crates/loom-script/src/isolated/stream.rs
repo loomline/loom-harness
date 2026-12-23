@@ -57,6 +57,7 @@ pub(crate) fn handle_stream_provider(
     name: String,
     request: JsonValue,
     scope: AbiExecutionScope,
+    call_lease: Option<loom_ext::abi::CallLease>,
     cancel: CancellationToken,
     events: UnboundedSender<ModelEvent>,
 ) {
@@ -141,6 +142,7 @@ pub(crate) fn handle_stream_provider(
         updates: None,
         deadline: Some(at),
         call_id: None,
+        call_lease,
     });
     *active_cancel.borrow_mut() = Some(cancel_flag);
     deadline.set(Some(at));

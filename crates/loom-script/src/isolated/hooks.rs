@@ -7,7 +7,7 @@ use loom_core::{
     ModelSelectionContext, PromptSection, ProviderHeaderContext, RequestContext, ToolCallPayload,
     ToolGate, ToolLoadout, ToolResult, ToolResultAction, Verdict,
 };
-use loom_ext::abi::AbiExecutionScope;
+use loom_ext::abi::{AbiExecutionScope, CallLease};
 use serde::Serialize;
 use serde_json::{Map, Value as JsonValue, json};
 
@@ -24,8 +24,6 @@ use crate::isolated::hook_parse::{
 use crate::isolated::lua_api::IsolatedHookKind;
 use crate::isolated::vm::IsolatedVm;
 
-pub(crate) use crate::isolated::hook_parse::apply_tool_rewrite;
-
 #[derive(Clone)]
 pub(crate) struct IsolatedHookEntry {
     pub(crate) kind: IsolatedHookKind,
@@ -37,6 +35,7 @@ pub(crate) struct IsolatedHook {
     vm: IsolatedVm,
     hooks: Vec<IsolatedHookEntry>,
     bound_scope: Option<AbiExecutionScope>,
+    bound_lease: Option<CallLease>,
 }
 
 impl IsolatedHook {
@@ -44,11 +43,13 @@ impl IsolatedHook {
         vm: IsolatedVm,
         hooks: Vec<IsolatedHookEntry>,
         bound_scope: Option<AbiExecutionScope>,
+        bound_lease: Option<CallLease>,
     ) -> Self {
         Self {
             vm,
             hooks,
             bound_scope,
+            bound_lease,
         }
     }
 
@@ -106,10 +107,11 @@ impl IsolatedHook {
         cancel: CancellationToken,
     ) -> Result<LuaReply, LoomError> {
         self.vm
-            .invoke(
+            .invoke_with_lease(
                 entry.callback_key.clone(),
                 payload,
                 self.resolve_scope(),
+                self.bound_lease.clone(),
                 cancel,
             )
             .await
@@ -229,7 +231,11 @@ impl Hook for IsolatedHook {
                 self.serialize(entry, "params", &request.params)?,
             );
             let reply = self
-                .call(entry, JsonValue::Object(payload), CancellationToken::new())
+                .call(
+                    entry,
+                    JsonValue::Object(payload),
+                    request.attempt.cancel.clone(),
+                )
                 .await?;
             if reply.is_pass() {
                 continue;
@@ -237,6 +243,14 @@ impl Hook for IsolatedHook {
             let LuaReply::Table(JsonValue::Object(map)) = reply else {
                 return Err(self.invalid_return(entry, "object table, nil, or false", &reply));
             };
+            if map.contains_key("action") {
+                let verdict: Verdict = serde_json::from_value(JsonValue::Object(map))
+                    .map_err(|e| self.fail(entry, format!("invalid Verdict: {e}")))?;
+                match verdict {
+                    Verdict::Continue => continue,
+                    other => return Ok(other),
+                }
+            }
             if let Some(decision) =
                 parse_decision(&map, &entry.event_name).map_err(|e| self.fail(entry, e))?
             {
@@ -325,6 +339,7 @@ impl Hook for IsolatedHook {
     }
 
     async fn before_tool_call(&self, call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
+        let mut rewritten = false;
         for entry in self.hooks_for(IsolatedHookKind::BeforeToolCall) {
             let payload = typed_tool_event(entry, call, None);
             let reply = self.call(entry, payload, call.cancel.clone()).await?;
@@ -333,12 +348,30 @@ impl Hook for IsolatedHook {
             if let Some(decision) =
                 apply_before_tool_reply(self, entry, reply, &mut tool_name, &mut arguments)?
             {
-                return Ok(decision);
+                match decision {
+                    ToolGate::Allow => {}
+                    ToolGate::Rewrite { arguments: next } => {
+                        call.tool_name = tool_name;
+                        call.arguments = next;
+                        rewritten = true;
+                        continue;
+                    }
+                    terminal => return Ok(terminal),
+                }
+            }
+            if arguments != call.arguments || tool_name != call.tool_name {
+                rewritten = true;
             }
             call.tool_name = tool_name;
             call.arguments = arguments;
         }
-        Ok(ToolGate::Allow)
+        if rewritten {
+            Ok(ToolGate::Rewrite {
+                arguments: call.arguments.clone(),
+            })
+        } else {
+            Ok(ToolGate::Allow)
+        }
     }
 
     async fn after_tool_call(

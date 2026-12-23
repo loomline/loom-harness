@@ -144,6 +144,7 @@ impl GoalTool {
                         "level": level,
                     }
                 }),
+                lease: None,
             })
             .await
             .map(|_| ())
@@ -386,6 +387,7 @@ impl NativeExtension for GoalExtension {
                 service: SERVICE_INPUT_ADMISSION.to_string(),
                 method: "request_input".to_string(),
                 params: json!({ "request": req }),
+                lease: None,
             })
             .await
             .map_err(|error| LoomError::new(loom_core::ErrorKind::Internal, error.to_string()))?;

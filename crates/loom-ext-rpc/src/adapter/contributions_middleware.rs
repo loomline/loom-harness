@@ -1,0 +1,447 @@
+//! ABI middleware adapter (`model_call` and pre-call `tool_call`) backed by
+//! [`RpcAsyncTransport`].
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use async_trait::async_trait;
+use futures::StreamExt;
+use loom_core::{
+    ErrorKind, ErrorPhase, LoomError, Message, Middleware, ModelCallNext, ModelEvent, ModelRequest,
+    ModelStream, ToolCallContext, ToolCallNext, ToolResult,
+};
+use loom_ext::abi::{
+    AbiExecutionScope, CallLease, ModelCallDecision, ModelRequestPatch, ToolCallDecision,
+};
+use serde_json::Value;
+
+use crate::adapter::contributions_hooks::serialize_model_request;
+use crate::adapter::protocol::{
+    MiddlewareModelCallParams, MiddlewareModelCallResponse, MiddlewareToolCallParams,
+};
+use crate::adapter::transport::RpcAsyncTransport;
+
+/// `loom_core::Middleware` wrapper delegating `model_call` and pre-call
+/// `tool_call` over JSON-RPC.
+pub(crate) struct RpcAbiMiddleware {
+    id: String,
+    transport: RpcAsyncTransport,
+    bound_scope: Option<AbiExecutionScope>,
+    bound_lease: Option<CallLease>,
+    next_call_id: AtomicU64,
+}
+
+impl RpcAbiMiddleware {
+    pub(crate) fn new(
+        id: String,
+        transport: RpcAsyncTransport,
+        bound_scope: Option<AbiExecutionScope>,
+    ) -> Self {
+        Self {
+            id,
+            transport,
+            bound_scope,
+            bound_lease: None,
+            next_call_id: AtomicU64::new(1),
+        }
+    }
+
+    pub(crate) fn with_scope_and_lease(
+        &self,
+        scope: AbiExecutionScope,
+        lease: Option<CallLease>,
+    ) -> Self {
+        Self {
+            id: self.id.clone(),
+            transport: self.transport.clone(),
+            bound_scope: Some(scope),
+            bound_lease: lease,
+            next_call_id: AtomicU64::new(1),
+        }
+    }
+
+    fn next_call_id(&self, point: &str) -> String {
+        format!(
+            "rpc-abi-mw-{}-{point}-{}",
+            self.id,
+            self.next_call_id.fetch_add(1, Ordering::SeqCst)
+        )
+    }
+
+    fn timeout_ms(&self) -> u64 {
+        u64::try_from(self.transport.request_timeout().as_millis()).unwrap_or(u64::MAX)
+    }
+}
+
+#[async_trait]
+impl Middleware for RpcAbiMiddleware {
+    async fn model_call(&self, mut request: ModelRequest, next: ModelCallNext) -> ModelStream {
+        let scope = self
+            .bound_scope
+            .clone()
+            .unwrap_or_else(|| self.transport.current_scope());
+        let call_id = self.next_call_id("model_call");
+        let _scope_guard = self.transport.enter_call_scope(&call_id, &scope);
+        let timeout = self.transport.request_timeout();
+        let params = MiddlewareModelCallParams {
+            call_id: call_id.clone(),
+            middleware_id: self.id.clone(),
+            phase: "request".to_string(),
+            request: Some(serialize_model_request(&request)),
+            message: None,
+            timeout_ms: Some(self.timeout_ms()),
+            call_lease: self.bound_lease.clone(),
+            execution: None,
+            scope: scope.clone(),
+        };
+        let params = match serde_json::to_value(params) {
+            Ok(value) => value,
+            Err(error) => {
+                return single_error_stream(LoomError::new(
+                    ErrorKind::Internal,
+                    format!(
+                        "failed to serialize middleware `{}` request: {error}",
+                        self.id
+                    ),
+                ));
+            }
+        };
+        let response = match self
+            .transport
+            .request(
+                "middleware/model_call",
+                params,
+                timeout,
+                Some(&request.attempt.cancel),
+                Some(&call_id),
+            )
+            .await
+        {
+            Ok(value) => value,
+            Err(error) => return single_error_stream(error),
+        };
+
+        // Shared serde `ModelCallDecision` wire format.
+        if let Some(action) = response.get("action").and_then(Value::as_str)
+            && matches!(action, "proceed" | "accept" | "replace" | "short_circuit")
+        {
+            return handle_shared_model_decision(&self.id, response, request, next).await;
+        }
+        if response.get("action").and_then(Value::as_str) == Some("error")
+            && response.get("error").is_some()
+        {
+            return handle_shared_model_decision(&self.id, response, request, next).await;
+        }
+
+        let parsed: MiddlewareModelCallResponse = match serde_json::from_value(response) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                return single_error_stream(
+                    LoomError::new(
+                        ErrorKind::Upstream,
+                        format!("invalid middleware `{}` response: {error}", self.id),
+                    )
+                    .with_phase(ErrorPhase::Protocol),
+                );
+            }
+        };
+        match parsed.action.as_str() {
+            "" | "continue" => {}
+            "rewrite" => {
+                if let Some(patch) = parsed.request
+                    && let Err(error) = apply_legacy_request_patch(&mut request, &patch)
+                {
+                    return single_error_stream(error);
+                }
+            }
+            "error" => {
+                let reason = parsed
+                    .reason
+                    .unwrap_or_else(|| format!("middleware `{}` rejected request", self.id));
+                return single_error_stream(
+                    LoomError::new(ErrorKind::Permission, reason).with_phase(ErrorPhase::Hook),
+                );
+            }
+            other => {
+                return single_error_stream(
+                    LoomError::new(
+                        ErrorKind::Upstream,
+                        format!("middleware `{}` returned unknown action `{other}`", self.id),
+                    )
+                    .with_phase(ErrorPhase::Protocol),
+                );
+            }
+        }
+
+        let wrap_response = parsed.wrap_response;
+        let cancel = request.attempt.cancel.clone();
+        let downstream = next(request).await;
+        if !wrap_response {
+            return downstream;
+        }
+        let transport = self.transport.clone();
+        let id = self.id.clone();
+        let bound_lease = self.bound_lease.clone();
+        let resp_call_id = format!("{call_id}-resp");
+        let mapped = downstream.then(move |event| {
+            let transport = transport.clone();
+            let id = id.clone();
+            let scope = scope.clone();
+            let bound_lease = bound_lease.clone();
+            let cancel = cancel.clone();
+            let resp_call_id = resp_call_id.clone();
+            async move {
+                let ModelEvent::Message(message) = event else {
+                    return event;
+                };
+                let _scope_guard = transport.enter_call_scope(&resp_call_id, &scope);
+                let timeout = transport.request_timeout();
+                let params = MiddlewareModelCallParams {
+                    call_id: resp_call_id.clone(),
+                    middleware_id: id.clone(),
+                    phase: "response".to_string(),
+                    request: None,
+                    message: serde_json::to_value(&message).ok(),
+                    timeout_ms: Some(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)),
+                    call_lease: bound_lease,
+                    execution: None,
+                    scope,
+                };
+                let Ok(params) = serde_json::to_value(params) else {
+                    return ModelEvent::Message(message);
+                };
+                match transport
+                    .request(
+                        "middleware/model_call",
+                        params,
+                        timeout,
+                        Some(&cancel),
+                        Some(&resp_call_id),
+                    )
+                    .await
+                {
+                    Ok(value) => {
+                        if let Some(raw) = value.get("message").filter(|v| !v.is_null()) {
+                            match serde_json::from_value::<Message>(raw.clone()) {
+                                Ok(updated) => ModelEvent::Message(updated),
+                                Err(error) => ModelEvent::Error(
+                                    LoomError::new(
+                                        ErrorKind::Upstream,
+                                        format!(
+                                            "invalid middleware `{id}` response message: {error}"
+                                        ),
+                                    )
+                                    .with_phase(ErrorPhase::Protocol),
+                                ),
+                            }
+                        } else {
+                            ModelEvent::Message(message)
+                        }
+                    }
+                    Err(error) => ModelEvent::Error(error),
+                }
+            }
+        });
+        Box::pin(mapped)
+    }
+
+    async fn tool_call(&self, call: ToolCallContext, next: ToolCallNext) -> ToolResult {
+        let scope = self
+            .bound_scope
+            .clone()
+            .unwrap_or_else(|| self.transport.current_scope());
+        let call_id = self.next_call_id("tool_call");
+        let _scope_guard = self.transport.enter_call_scope(&call_id, &scope);
+        let timeout = self.transport.request_timeout();
+        let params = MiddlewareToolCallParams {
+            call_id: call_id.clone(),
+            middleware_id: self.id.clone(),
+            tool_call_id: call.call_id.clone(),
+            tool_name: call.tool_name.clone(),
+            arguments: call.arguments.clone(),
+            timeout_ms: Some(self.timeout_ms()),
+            call_lease: self.bound_lease.clone(),
+            execution: None,
+            scope,
+        };
+        let params = match serde_json::to_value(params) {
+            Ok(value) => value,
+            Err(error) => {
+                let err = LoomError::new(
+                    ErrorKind::Internal,
+                    format!(
+                        "failed to serialize tool_call middleware `{}` request: {error}",
+                        self.id
+                    ),
+                )
+                .with_phase(ErrorPhase::Middleware);
+                return ToolResult::with_error(err.clone(), err.message);
+            }
+        };
+        let response = match self
+            .transport
+            .request(
+                "middleware/tool_call",
+                params,
+                timeout,
+                Some(&call.cancel),
+                Some(&call_id),
+            )
+            .await
+        {
+            Ok(value) => value,
+            Err(error) => {
+                let error = if error.phase.is_none() {
+                    error.with_phase(ErrorPhase::Middleware)
+                } else {
+                    error
+                };
+                return ToolResult::with_error(error.clone(), error.message);
+            }
+        };
+        if let Some(obj) = response.as_object()
+            && (obj.contains_key("arguments") || obj.contains_key("tool_name"))
+        {
+            let err = LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!(
+                    "middleware `{}` cannot rewrite approved tool arguments; use tool.before hook",
+                    self.id
+                ),
+            )
+            .with_phase(ErrorPhase::Protocol);
+            return ToolResult::with_error(err.clone(), err.message);
+        }
+        let decision: ToolCallDecision = match serde_json::from_value(response) {
+            Ok(decision) => decision,
+            Err(error) => {
+                let err = LoomError::new(
+                    ErrorKind::Upstream,
+                    format!(
+                        "invalid tool_call middleware `{}` decision: {error}",
+                        self.id
+                    ),
+                )
+                .with_phase(ErrorPhase::Protocol);
+                return ToolResult::with_error(err.clone(), err.message);
+            }
+        };
+        match decision {
+            ToolCallDecision::Proceed => next(call).await,
+            ToolCallDecision::ShortCircuit { result } => result.into_tool_result(),
+            ToolCallDecision::Error { error } => {
+                let err = error.to_loom_error(ErrorPhase::Middleware);
+                ToolResult::with_error(err.clone(), err.message)
+            }
+        }
+    }
+}
+
+async fn handle_shared_model_decision(
+    id: &str,
+    response: Value,
+    mut request: ModelRequest,
+    next: ModelCallNext,
+) -> ModelStream {
+    let decision: ModelCallDecision = match serde_json::from_value(response) {
+        Ok(decision) => decision,
+        Err(error) => {
+            return single_error_stream(
+                LoomError::new(
+                    ErrorKind::Upstream,
+                    format!("invalid middleware `{id}` ModelCallDecision: {error}"),
+                )
+                .with_phase(ErrorPhase::Protocol),
+            );
+        }
+    };
+    match decision {
+        ModelCallDecision::Proceed { request: patch } => {
+            if let Some(patch) = patch {
+                apply_model_request_patch(&mut request, patch);
+            }
+            next(request).await
+        }
+        ModelCallDecision::ShortCircuit { message } => {
+            Box::pin(futures::stream::once(async move {
+                ModelEvent::Message(message)
+            }))
+        }
+        ModelCallDecision::Error { error } => {
+            single_error_stream(error.to_loom_error(ErrorPhase::Middleware))
+        }
+        ModelCallDecision::Accept | ModelCallDecision::Replace { .. } => single_error_stream(
+            LoomError::new(
+                ErrorKind::Upstream,
+                format!("middleware `{id}` returned response-phase decision in request phase"),
+            )
+            .with_phase(ErrorPhase::Protocol),
+        ),
+    }
+}
+
+fn apply_model_request_patch(request: &mut ModelRequest, patch: ModelRequestPatch) {
+    if let Some(model) = patch.model {
+        request.model = model;
+    }
+    if let Some(system) = patch.system {
+        request.system = Some(system);
+    }
+    if let Some(messages) = patch.messages {
+        request.messages = messages;
+    }
+    if let Some(tools) = patch.tools {
+        request.tools = tools;
+    }
+    if let Some(params) = patch.params {
+        request.params = params;
+    }
+}
+
+fn apply_legacy_request_patch(request: &mut ModelRequest, patch: &Value) -> Result<(), LoomError> {
+    if let Some(model) = patch.get("model").and_then(Value::as_str) {
+        request.model = model.to_string();
+    }
+    if let Some(system) = patch.get("system") {
+        request.system = if system.is_null() {
+            None
+        } else {
+            Some(
+                system
+                    .as_str()
+                    .ok_or_else(|| {
+                        LoomError::new(
+                            ErrorKind::Upstream,
+                            "middleware `system` must be string or null",
+                        )
+                        .with_phase(ErrorPhase::Protocol)
+                    })?
+                    .to_string(),
+            )
+        };
+    }
+    if let Some(params) = patch.get("params").filter(|v| !v.is_null()) {
+        request.params = serde_json::from_value(params.clone()).map_err(|error| {
+            LoomError::new(
+                ErrorKind::Upstream,
+                format!("invalid middleware params: {error}"),
+            )
+            .with_phase(ErrorPhase::Protocol)
+        })?;
+    }
+    if let Some(messages) = patch.get("messages").filter(|v| !v.is_null()) {
+        request.messages = serde_json::from_value(messages.clone()).map_err(|error| {
+            LoomError::new(
+                ErrorKind::Upstream,
+                format!("invalid middleware messages: {error}"),
+            )
+            .with_phase(ErrorPhase::Protocol)
+        })?;
+    }
+    Ok(())
+}
+
+fn single_error_stream(error: LoomError) -> ModelStream {
+    Box::pin(futures::stream::once(
+        async move { ModelEvent::Error(error) },
+    ))
+}

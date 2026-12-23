@@ -6,6 +6,7 @@
 //! zero-OS-thread implementations of the standard optional host services.
 
 pub mod composite;
+pub mod lease;
 pub mod router;
 pub mod services;
 pub mod static_adapter;
@@ -14,6 +15,7 @@ pub use composite::{
     AllowAllReloadPolicy, CompositeExtensionHost, CompositeHostBuilder, ExtensionSource,
     FailOnAnyErrorPolicy, InMemoryExtensionSource, ReloadPolicy, ReloadReport,
 };
+pub use lease::{CallLeaseGuard, CallLeaseRegistry};
 pub use router::{ScopePolicyResolver, ScopedServiceRouter};
 pub use services::{
     BusDispatcher, DEFAULT_JOB_LOG_NAMESPACE, DEFAULT_MAX_CONSECUTIVE_TURNS,

@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+mod parity;
+
 const CANCELLED_CODE: i64 = -32800;
 
 struct V2Config {
@@ -37,6 +39,7 @@ struct V2Shared {
     lifecycle: Mutex<Vec<Value>>,
     bus: Mutex<Vec<Value>>,
     init_params: Mutex<Option<Value>>,
+    last_hook: Mutex<Option<Value>>,
     shutdown_seen: AtomicBool,
 }
 
@@ -152,6 +155,9 @@ fn spawn_grandchild_inheriting_stdio(pid_file: Option<&PathBuf>) -> Option<u32> 
 }
 
 fn v2_init_result(init_mode: &str) -> Value {
+    if let Some(result) = parity::parity_init_result(init_mode) {
+        return result;
+    }
     match init_mode {
         "contradictory-read-only" => {
             return json!({
@@ -350,6 +356,7 @@ pub(crate) fn run(args: &[String]) {
         lifecycle: Mutex::new(Vec::new()),
         bus: Mutex::new(Vec::new()),
         init_params: Mutex::new(None),
+        last_hook: Mutex::new(None),
         shutdown_seen: AtomicBool::new(false),
     });
 
@@ -430,8 +437,17 @@ fn handle_request(
             thread::spawn(move || handle_tool_call(shared, &tool_mode, id, params));
         }
         "command/call" => handle_command_call(shared, id, params),
-        "hook/call" => handle_hook_call(&shared, &id, params),
-        "middleware/model_call" => handle_middleware(&shared, &id, params),
+        "hook/call" => {
+            if !parity::handle_parity_hook(&shared, id.clone(), params.clone()) {
+                handle_hook_call(&shared, &id, params);
+            }
+        }
+        "middleware/model_call" => {
+            if !parity::handle_model_middleware_parity(&shared, id.clone(), &params) {
+                handle_middleware(&shared, &id, params);
+            }
+        }
+        "middleware/tool_call" => parity::handle_tool_middleware(&shared, id, params),
         "rpc/call" => {
             let rpc_method = params.get("method").and_then(Value::as_str).unwrap_or("");
             if rpc_method == "ping" {
@@ -504,6 +520,7 @@ fn handle_tool_call(shared: Arc<V2Shared>, tool_mode: &str, id: Value, params: V
             );
         }
         "crash" => std::process::exit(7),
+        "echo_lease" => parity::handle_echo_lease(&shared, &id, &params),
         "sleep" => {
             let ms = args.get("ms").and_then(Value::as_u64).unwrap_or(5_000);
             let signal = Arc::new(CancelSignal {
@@ -677,6 +694,13 @@ fn handle_command_call(shared: Arc<V2Shared>, id: Value, params: Value) {
                 .clone();
             serde_json::to_string(&items).unwrap_or_else(|_| "[]".into())
         }
+        "last_hook" => shared
+            .last_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "null".into()),
         "sleep" => {
             let call_id = params
                 .get("call_id")

@@ -1,21 +1,18 @@
-//! ABI hook and middleware adapters backed by [`RpcAsyncTransport`].
+//! ABI hook adapter backed by [`RpcAsyncTransport`].
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
-use futures::StreamExt;
 use loom_core::{
-    ContextTransform, ErrorKind, ErrorPhase, Hook, LoomError, Message, Middleware, ModelCallNext,
-    ModelEvent, ModelParams, ModelRequest, ModelSelectionAction, ModelSelectionContext,
-    ModelStream, PromptSection, ProviderHeaderContext, ToolCallPayload, ToolGate, ToolLoadout,
-    ToolResult, ToolResultAction, Verdict,
+    ContextTransform, ErrorKind, ErrorPhase, Hook, LoomError, Message, ModelParams, ModelRequest,
+    ModelSelectionAction, ModelSelectionContext, PromptSection, ProviderHeaderContext,
+    ToolCallPayload, ToolGate, ToolLoadout, ToolResult, ToolResultAction, TurnEndAction, Verdict,
 };
-use loom_ext::abi::AbiExecutionScope;
+use loom_ext::abi::{AbiExecutionScope, CallLease, WireToolCallPayload};
 use serde_json::{Value, json};
 
-use crate::adapter::protocol::{
-    HookCallParams, HookDecisionResponse, MiddlewareModelCallParams, MiddlewareModelCallResponse,
-};
+use crate::adapter::protocol::{HookCallParams, HookDecisionResponse};
 use crate::adapter::transport::RpcAsyncTransport;
 
 /// `loom_core::Hook` adapter bridging declared hooks over `hook/call`.
@@ -23,6 +20,8 @@ pub(crate) struct RpcAbiHook {
     transport: RpcAsyncTransport,
     supported_hooks: BTreeSet<String>,
     bound_scope: Option<AbiExecutionScope>,
+    bound_lease: Option<CallLease>,
+    next_call_id: AtomicU64,
 }
 
 impl RpcAbiHook {
@@ -35,14 +34,22 @@ impl RpcAbiHook {
             transport,
             supported_hooks,
             bound_scope,
+            bound_lease: None,
+            next_call_id: AtomicU64::new(1),
         }
     }
 
-    pub(crate) fn with_scope(&self, scope: AbiExecutionScope) -> Self {
+    pub(crate) fn with_scope_and_lease(
+        &self,
+        scope: AbiExecutionScope,
+        lease: Option<CallLease>,
+    ) -> Self {
         Self {
             transport: self.transport.clone(),
             supported_hooks: self.supported_hooks.clone(),
             bound_scope: Some(scope),
+            bound_lease: lease,
+            next_call_id: AtomicU64::new(1),
         }
     }
 
@@ -50,20 +57,37 @@ impl RpcAbiHook {
         self.supported_hooks.contains(hook)
     }
 
+    fn next_call_id(&self, hook: &str) -> String {
+        format!(
+            "rpc-abi-hook-{hook}-{}",
+            self.next_call_id.fetch_add(1, Ordering::SeqCst)
+        )
+    }
+
     async fn call_hook(
         &self,
         hook: &str,
         payload: Value,
         cancel: Option<&loom_core::CancellationToken>,
+        call_id_hint: Option<&str>,
     ) -> Result<Value, LoomError> {
         let scope = self
             .bound_scope
             .clone()
             .unwrap_or_else(|| self.transport.current_scope());
-        self.transport.set_active_scope(scope.clone());
+        let call_id = call_id_hint
+            .filter(|id| !id.trim().is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| self.next_call_id(hook));
+        let _scope_guard = self.transport.enter_call_scope(&call_id, &scope);
+        let timeout = self.transport.request_timeout();
         let params = HookCallParams {
+            call_id: call_id.clone(),
             hook: hook.to_string(),
             payload,
+            timeout_ms: Some(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)),
+            call_lease: self.bound_lease.clone(),
+            execution: None,
             scope,
         };
         let params = serde_json::to_value(params).map_err(|error| {
@@ -73,13 +97,7 @@ impl RpcAbiHook {
             )
         })?;
         self.transport
-            .request(
-                "hook/call",
-                params,
-                self.transport.request_timeout(),
-                cancel,
-                None,
-            )
+            .request("hook/call", params, timeout, cancel, Some(&call_id))
             .await
     }
 }
@@ -90,18 +108,36 @@ impl Hook for RpcAbiHook {
         if !self.supports("before_tool_call") {
             return Ok(ToolGate::Allow);
         }
-        let payload = json!({
-            "call_id": call.call_id,
-            "tool_name": call.tool_name,
-            "arguments": call.arguments,
-            "origin": call.origin.as_ref().map(ToString::to_string),
-            "namespace": call.namespace,
-            "exposure": call.exposure,
-            "annotations": call.annotations,
-        });
+        let wire = WireToolCallPayload::from_payload(call, None);
+        let payload = serde_json::to_value(&wire).map_err(|error| {
+            LoomError::new(
+                ErrorKind::Internal,
+                format!("failed to serialize before_tool_call payload: {error}"),
+            )
+            .with_phase(ErrorPhase::Hook)
+        })?;
+        let hook_call_id = format!("{}-before-tool", call.call_id);
         let value = self
-            .call_hook("before_tool_call", payload, Some(&call.cancel))
+            .call_hook(
+                "before_tool_call",
+                payload,
+                Some(&call.cancel),
+                Some(&hook_call_id),
+            )
             .await?;
+        if value.get("action").is_some() {
+            let gate: ToolGate = serde_json::from_value(value).map_err(|error| {
+                LoomError::new(
+                    ErrorKind::Upstream,
+                    format!("invalid before_tool_call ToolGate response: {error}"),
+                )
+                .with_phase(ErrorPhase::Hook)
+            })?;
+            if let ToolGate::Rewrite { ref arguments } = gate {
+                call.arguments = arguments.clone();
+            }
+            return Ok(gate);
+        }
         let response: HookDecisionResponse = serde_json::from_value(value).map_err(|error| {
             LoomError::new(
                 ErrorKind::Upstream,
@@ -115,6 +151,13 @@ impl Hook for RpcAbiHook {
         let rewritten_args = response.arguments.clone();
         if let Some(arguments) = response.arguments {
             call.arguments = arguments;
+        }
+        if response.decision == "abort_run" {
+            return Ok(ToolGate::AbortRun {
+                reason: response
+                    .reason
+                    .unwrap_or_else(|| "aborted by RPC hook".to_string()),
+            });
         }
         match parse_hook_decision(&response.decision, response.reason)? {
             Verdict::Continue => match rewritten_args {
@@ -134,19 +177,36 @@ impl Hook for RpcAbiHook {
         if !self.supports("after_tool_call") {
             return Ok(ToolResultAction::Continue);
         }
-        let payload = json!({
-            "call_id": call.call_id,
-            "tool_name": call.tool_name,
-            "arguments": call.arguments,
-            "result": serde_json::to_value(&*result).unwrap_or(Value::Null),
-            "origin": call.origin.as_ref().map(ToString::to_string),
-            "namespace": call.namespace,
-            "exposure": call.exposure,
-            "annotations": call.annotations,
-        });
+        let wire = WireToolCallPayload::from_payload(call, Some(result.clone()));
+        let payload = serde_json::to_value(&wire).map_err(|error| {
+            LoomError::new(
+                ErrorKind::Internal,
+                format!("failed to serialize after_tool_call payload: {error}"),
+            )
+            .with_phase(ErrorPhase::Hook)
+        })?;
+        let hook_call_id = format!("{}-after-tool", call.call_id);
         let value = self
-            .call_hook("after_tool_call", payload, Some(&call.cancel))
+            .call_hook(
+                "after_tool_call",
+                payload,
+                Some(&call.cancel),
+                Some(&hook_call_id),
+            )
             .await?;
+        if value.get("action").is_some() {
+            let action: ToolResultAction = serde_json::from_value(value).map_err(|error| {
+                LoomError::new(
+                    ErrorKind::Upstream,
+                    format!("invalid after_tool_call ToolResultAction response: {error}"),
+                )
+                .with_phase(ErrorPhase::Hook)
+            })?;
+            if let ToolResultAction::Replace(ref replacement) = action {
+                *result = replacement.clone();
+            }
+            return Ok(action);
+        }
         if let Some(reason) = value.get("block").and_then(Value::as_str) {
             return Ok(ToolResultAction::Block {
                 reason: reason.to_string(),
@@ -161,9 +221,35 @@ impl Hook for RpcAbiHook {
                     )
                     .with_phase(ErrorPhase::Hook)
                 })?;
+            *result = parsed.clone();
             return Ok(ToolResultAction::Replace(parsed));
         }
         Ok(ToolResultAction::Continue)
+    }
+
+    async fn on_turn_end(
+        &self,
+        turn: usize,
+        continuation_active: bool,
+    ) -> Result<TurnEndAction, LoomError> {
+        if !self.supports("on_turn_end") {
+            return Ok(TurnEndAction::default());
+        }
+        let payload = json!({
+            "turn": turn,
+            "continuation_active": continuation_active,
+        });
+        let value = self.call_hook("on_turn_end", payload, None, None).await?;
+        if value.is_null() {
+            return Ok(TurnEndAction::default());
+        }
+        serde_json::from_value(value).map_err(|error| {
+            LoomError::new(
+                ErrorKind::Upstream,
+                format!("invalid on_turn_end TurnEndAction response: {error}"),
+            )
+            .with_phase(ErrorPhase::Hook)
+        })
     }
 
     async fn on_system_prompt(&self, sections: &mut Vec<PromptSection>) -> Result<(), LoomError> {
@@ -171,7 +257,9 @@ impl Hook for RpcAbiHook {
             return Ok(());
         }
         let payload = json!({ "sections": &*sections });
-        let value = self.call_hook("on_system_prompt", payload, None).await?;
+        let value = self
+            .call_hook("on_system_prompt", payload, None, None)
+            .await?;
         if let Some(raw_sections) = value.get("sections") {
             let updated: Vec<PromptSection> = serde_json::from_value(raw_sections.clone())
                 .map_err(|error| {
@@ -196,7 +284,9 @@ impl Hook for RpcAbiHook {
             "tools": context.tools,
             "params": context.params,
         });
-        let value = self.call_hook("transform_context", payload, None).await?;
+        let value = self
+            .call_hook("transform_context", payload, None, None)
+            .await?;
         if let Some(raw_messages) = value.get("messages") {
             let updated: Vec<Message> =
                 serde_json::from_value(raw_messages.clone()).map_err(|error| {
@@ -224,8 +314,18 @@ impl Hook for RpcAbiHook {
                 "before_provider_request",
                 payload,
                 Some(&request.attempt.cancel),
+                None,
             )
             .await?;
+        if value.get("action").is_some() {
+            return serde_json::from_value::<Verdict>(value).map_err(|error| {
+                LoomError::new(
+                    ErrorKind::Upstream,
+                    format!("invalid before_provider_request Verdict response: {error}"),
+                )
+                .with_phase(ErrorPhase::Hook)
+            });
+        }
         let response: HookDecisionResponse = serde_json::from_value(value).map_err(|error| {
             LoomError::new(
                 ErrorKind::Upstream,
@@ -278,7 +378,7 @@ impl Hook for RpcAbiHook {
             "params": selection.params,
             "trigger": selection.trigger,
         });
-        let value = self.call_hook("model_select", payload, None).await?;
+        let value = self.call_hook("model_select", payload, None, None).await?;
         let action = value
             .get("action")
             .and_then(Value::as_str)
@@ -347,32 +447,56 @@ impl Hook for RpcAbiHook {
             .collect();
         let payload = json!({
             "descriptors": descriptors,
+            "active": loadout.active_tools(),
             "active_tools": loadout.active_tools(),
             "ceiling": loadout.ceiling(),
             "denied": loadout.denied(),
             "enabled": loadout.enabled(),
         });
-        let value = self.call_hook("tool_loadout", payload, None).await?;
-        if let Some(names) = value.get("allow_only").and_then(Value::as_array) {
+        let value = self.call_hook("tool_loadout", payload, None, None).await?;
+        let Some(map) = value.as_object() else {
+            return if value.is_null() {
+                Ok(())
+            } else {
+                Err(LoomError::new(
+                    ErrorKind::Upstream,
+                    "invalid tool_loadout response: expected JSON object",
+                )
+                .with_phase(ErrorPhase::Hook))
+            };
+        };
+        for key in map.keys() {
+            if !matches!(
+                key.as_str(),
+                "allow_only" | "disable" | "enable" | "deny_namespaces" | "activate_namespaces"
+            ) {
+                return Err(LoomError::new(
+                    ErrorKind::Upstream,
+                    format!("unknown tool_loadout action `{key}`"),
+                )
+                .with_phase(ErrorPhase::Hook));
+            }
+        }
+        if let Some(names) = map.get("allow_only").and_then(Value::as_array) {
             let allowed: Vec<&str> = names.iter().filter_map(Value::as_str).collect();
             loadout.allow_only(allowed);
         }
-        if let Some(names) = value.get("disable").and_then(Value::as_array) {
+        if let Some(names) = map.get("disable").and_then(Value::as_array) {
             for name in names.iter().filter_map(Value::as_str) {
                 loadout.disable(name);
             }
         }
-        if let Some(names) = value.get("enable").and_then(Value::as_array) {
+        if let Some(names) = map.get("enable").and_then(Value::as_array) {
             for name in names.iter().filter_map(Value::as_str) {
                 loadout.enable(name);
             }
         }
-        if let Some(namespaces) = value.get("deny_namespace").and_then(Value::as_array) {
+        if let Some(namespaces) = map.get("deny_namespaces").and_then(Value::as_array) {
             for ns in namespaces.iter().filter_map(Value::as_str) {
                 loadout.deny_namespace(ns);
             }
         }
-        if let Some(namespaces) = value.get("activate_namespace").and_then(Value::as_array) {
+        if let Some(namespaces) = map.get("activate_namespaces").and_then(Value::as_array) {
             for ns in namespaces.iter().filter_map(Value::as_str) {
                 loadout.activate_namespace(ns);
             }
@@ -391,7 +515,9 @@ impl Hook for RpcAbiHook {
             "provider": context.provider,
             "model": context.model,
         });
-        let value = self.call_hook("provider_headers", payload, None).await?;
+        let value = self
+            .call_hook("provider_headers", payload, None, None)
+            .await?;
         let Some(raw) = value.get("headers") else {
             return Ok(Vec::new());
         };
@@ -402,208 +528,6 @@ impl Hook for RpcAbiHook {
             )
             .with_phase(ErrorPhase::Hook)
         })
-    }
-}
-
-/// `loom_core::Middleware` wrapper delegating `model_call` over JSON-RPC.
-pub(crate) struct RpcAbiMiddleware {
-    id: String,
-    transport: RpcAsyncTransport,
-    bound_scope: Option<AbiExecutionScope>,
-}
-
-impl RpcAbiMiddleware {
-    pub(crate) fn new(
-        id: String,
-        transport: RpcAsyncTransport,
-        bound_scope: Option<AbiExecutionScope>,
-    ) -> Self {
-        Self {
-            id,
-            transport,
-            bound_scope,
-        }
-    }
-
-    pub(crate) fn with_scope(&self, scope: AbiExecutionScope) -> Self {
-        Self {
-            id: self.id.clone(),
-            transport: self.transport.clone(),
-            bound_scope: Some(scope),
-        }
-    }
-}
-
-#[async_trait]
-impl Middleware for RpcAbiMiddleware {
-    async fn model_call(&self, mut request: ModelRequest, next: ModelCallNext) -> ModelStream {
-        let scope = self
-            .bound_scope
-            .clone()
-            .unwrap_or_else(|| self.transport.current_scope());
-        self.transport.set_active_scope(scope.clone());
-        let params = MiddlewareModelCallParams {
-            middleware_id: self.id.clone(),
-            phase: "request".to_string(),
-            request: Some(serialize_model_request(&request)),
-            message: None,
-            scope: scope.clone(),
-        };
-        let params = match serde_json::to_value(params) {
-            Ok(value) => value,
-            Err(error) => {
-                return single_error_stream(LoomError::new(
-                    ErrorKind::Internal,
-                    format!(
-                        "failed to serialize middleware `{}` request: {error}",
-                        self.id
-                    ),
-                ));
-            }
-        };
-        let response = match self
-            .transport
-            .request(
-                "middleware/model_call",
-                params,
-                self.transport.request_timeout(),
-                Some(&request.attempt.cancel),
-                None,
-            )
-            .await
-        {
-            Ok(value) => value,
-            Err(error) => return single_error_stream(error),
-        };
-        let parsed: MiddlewareModelCallResponse = match serde_json::from_value(response) {
-            Ok(parsed) => parsed,
-            Err(error) => {
-                return single_error_stream(
-                    LoomError::new(
-                        ErrorKind::Upstream,
-                        format!("invalid middleware `{}` response: {error}", self.id),
-                    )
-                    .with_phase(ErrorPhase::Protocol),
-                );
-            }
-        };
-        match parsed.action.as_str() {
-            "" | "continue" => {}
-            "rewrite" => {
-                if let Some(patch) = parsed.request
-                    && let Err(error) = apply_request_patch(&mut request, &patch)
-                {
-                    return single_error_stream(error);
-                }
-            }
-            "short_circuit" => {
-                let Some(raw_message) = parsed.message else {
-                    return single_error_stream(
-                        LoomError::new(
-                            ErrorKind::Upstream,
-                            format!("middleware `{}` short_circuit missing `message`", self.id),
-                        )
-                        .with_phase(ErrorPhase::Protocol),
-                    );
-                };
-                let message: Message = match serde_json::from_value(raw_message) {
-                    Ok(msg) => msg,
-                    Err(error) => {
-                        return single_error_stream(
-                            LoomError::new(
-                                ErrorKind::Upstream,
-                                format!(
-                                    "middleware `{}` short_circuit invalid message: {error}",
-                                    self.id
-                                ),
-                            )
-                            .with_phase(ErrorPhase::Protocol),
-                        );
-                    }
-                };
-                return Box::pin(futures::stream::once(async move {
-                    ModelEvent::Message(message)
-                }));
-            }
-            "error" => {
-                let reason = parsed
-                    .reason
-                    .unwrap_or_else(|| format!("middleware `{}` rejected request", self.id));
-                return single_error_stream(
-                    LoomError::new(ErrorKind::Permission, reason).with_phase(ErrorPhase::Hook),
-                );
-            }
-            other => {
-                return single_error_stream(
-                    LoomError::new(
-                        ErrorKind::Upstream,
-                        format!("middleware `{}` returned unknown action `{other}`", self.id),
-                    )
-                    .with_phase(ErrorPhase::Protocol),
-                );
-            }
-        }
-
-        let wrap_response = parsed.wrap_response;
-        let cancel = request.attempt.cancel.clone();
-        let downstream = next(request).await;
-        if !wrap_response {
-            return downstream;
-        }
-        let transport = self.transport.clone();
-        let id = self.id.clone();
-        let mapped = downstream.then(move |event| {
-            let transport = transport.clone();
-            let id = id.clone();
-            let scope = scope.clone();
-            let cancel = cancel.clone();
-            async move {
-                let ModelEvent::Message(message) = event else {
-                    return event;
-                };
-                let params = MiddlewareModelCallParams {
-                    middleware_id: id.clone(),
-                    phase: "response".to_string(),
-                    request: None,
-                    message: serde_json::to_value(&message).ok(),
-                    scope,
-                };
-                let Ok(params) = serde_json::to_value(params) else {
-                    return ModelEvent::Message(message);
-                };
-                match transport
-                    .request(
-                        "middleware/model_call",
-                        params,
-                        transport.request_timeout(),
-                        Some(&cancel),
-                        None,
-                    )
-                    .await
-                {
-                    Ok(value) => {
-                        if let Some(raw) = value.get("message").filter(|v| !v.is_null()) {
-                            match serde_json::from_value::<Message>(raw.clone()) {
-                                Ok(updated) => ModelEvent::Message(updated),
-                                Err(error) => ModelEvent::Error(
-                                    LoomError::new(
-                                        ErrorKind::Upstream,
-                                        format!(
-                                            "invalid middleware `{id}` response message: {error}"
-                                        ),
-                                    )
-                                    .with_phase(ErrorPhase::Protocol),
-                                ),
-                            }
-                        } else {
-                            ModelEvent::Message(message)
-                        }
-                    }
-                    Err(error) => ModelEvent::Error(error),
-                }
-            }
-        });
-        Box::pin(mapped)
     }
 }
 
@@ -624,7 +548,7 @@ fn parse_hook_decision(decision: &str, reason: Option<String>) -> Result<Verdict
     }
 }
 
-fn serialize_model_request(request: &ModelRequest) -> Value {
+pub(super) fn serialize_model_request(request: &ModelRequest) -> Value {
     json!({
         "model": request.model,
         "system": request.system,
@@ -632,53 +556,4 @@ fn serialize_model_request(request: &ModelRequest) -> Value {
         "tools": request.tools,
         "params": request.params,
     })
-}
-
-fn apply_request_patch(request: &mut ModelRequest, patch: &Value) -> Result<(), LoomError> {
-    if let Some(model) = patch.get("model").and_then(Value::as_str) {
-        request.model = model.to_string();
-    }
-    if let Some(system) = patch.get("system") {
-        request.system = if system.is_null() {
-            None
-        } else {
-            Some(
-                system
-                    .as_str()
-                    .ok_or_else(|| {
-                        LoomError::new(
-                            ErrorKind::Upstream,
-                            "middleware `system` must be string or null",
-                        )
-                        .with_phase(ErrorPhase::Protocol)
-                    })?
-                    .to_string(),
-            )
-        };
-    }
-    if let Some(params) = patch.get("params").filter(|v| !v.is_null()) {
-        request.params = serde_json::from_value(params.clone()).map_err(|error| {
-            LoomError::new(
-                ErrorKind::Upstream,
-                format!("invalid middleware params: {error}"),
-            )
-            .with_phase(ErrorPhase::Protocol)
-        })?;
-    }
-    if let Some(messages) = patch.get("messages").filter(|v| !v.is_null()) {
-        request.messages = serde_json::from_value(messages.clone()).map_err(|error| {
-            LoomError::new(
-                ErrorKind::Upstream,
-                format!("invalid middleware messages: {error}"),
-            )
-            .with_phase(ErrorPhase::Protocol)
-        })?;
-    }
-    Ok(())
-}
-
-fn single_error_stream(error: LoomError) -> ModelStream {
-    Box::pin(futures::stream::once(
-        async move { ModelEvent::Error(error) },
-    ))
 }

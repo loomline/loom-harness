@@ -1,0 +1,518 @@
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use futures::StreamExt;
+use loom_core::{
+    CancellationToken, ContentBlock, ErrorKind, ErrorPhase, ExecutionMode, Message,
+    ModelAttemptContext, ModelEvent, ModelParams, ModelRequest, ToolAnnotations, ToolCallContext,
+    ToolCallPayload, ToolContext, ToolDescriptor, ToolExposure, ToolGate, ToolLoadout, ToolOrigin,
+    ToolResult, ToolResultAction, ToolSpec, TurnControl, Verdict,
+};
+use loom_ext::abi::{
+    ABI_API_VERSION, AbiExecutionScope, AbiManifest, COMMAND_REGISTER, CallLease, CommandContext,
+    ExtensionLoadSpec, ExtensionOrigin, HOOK_REGISTER, HostServiceRouter, MIDDLEWARE_REGISTER,
+    RuntimeAdapter, ServiceCall, ServiceError, TOOL_REGISTER,
+};
+use loom_ext_rpc::{RPC_RUNTIME_KIND, RpcRuntimeAdapter};
+use serde_json::{Value, json};
+
+const CAPS: &[&str] = &[
+    TOOL_REGISTER,
+    COMMAND_REGISTER,
+    HOOK_REGISTER,
+    MIDDLEWARE_REGISTER,
+    "echo:use",
+];
+
+fn caps(tokens: &[&str]) -> BTreeSet<String> {
+    tokens.iter().map(|s| (*s).to_string()).collect()
+}
+
+fn parity_spec(id: &str, init_mode: &str) -> ExtensionLoadSpec {
+    ExtensionLoadSpec {
+        id: id.to_string(),
+        origin: ExtensionOrigin::extension(id),
+        manifest: AbiManifest {
+            id: id.to_string(),
+            name: id.to_string(),
+            version: "0.1.0".to_string(),
+            api_version: ABI_API_VERSION,
+            runtime: Some(RPC_RUNTIME_KIND.to_string()),
+            runtime_config: json!({
+                "command": [env!("CARGO_BIN_EXE_loom-rpc-fixture")],
+                "args": ["--v2", "--v2-init-mode", init_mode],
+                "limits": {
+                    "max_message_bytes": 1024 * 1024,
+                    "request_timeout_ms": 5000,
+                    "startup_timeout_ms": 5000,
+                    "shutdown_grace_ms": 300,
+                    "max_stderr_line_bytes": 4096
+                }
+            }),
+            requires: CAPS.iter().map(|s| (*s).to_string()).collect(),
+            ..AbiManifest::default()
+        },
+        root_dir: None,
+        config: Value::Null,
+        consented_capabilities: None,
+    }
+}
+
+struct LeaseCheckingRouter {
+    expected_lease: CallLease,
+    authoritative_scope: AbiExecutionScope,
+}
+
+#[async_trait]
+impl HostServiceRouter for LeaseCheckingRouter {
+    async fn invoke(&self, call: ServiceCall) -> Result<Value, ServiceError> {
+        let Some(lease) = call.lease else {
+            return Err(ServiceError::LeaseInvalid {
+                reason: "missing call lease".to_string(),
+            });
+        };
+        if lease != self.expected_lease {
+            return Err(ServiceError::LeaseInvalid {
+                reason: "unknown call lease".to_string(),
+            });
+        }
+        Ok(json!({ "session_id": self.authoritative_scope.session_id }))
+    }
+
+    fn supports_service(&self, service: &str) -> bool {
+        service == "echo_session"
+    }
+
+    fn service_names(&self) -> Vec<String> {
+        vec!["echo_session".to_string()]
+    }
+}
+
+fn make_tool_payload(name: &str) -> ToolCallPayload {
+    ToolCallPayload {
+        call_id: format!("c-{name}"),
+        tool_name: name.to_string(),
+        arguments: json!({ "a": 1 }),
+        cancel: CancellationToken::new(),
+        spec: ToolSpec {
+            name: name.to_string(),
+            description: "test".to_string(),
+            parameters: json!({ "type": "object" }),
+            timeout: Some(Duration::from_millis(200)),
+            execution_mode: ExecutionMode::Parallel,
+            exposure: ToolExposure::Direct,
+            namespace: Some("ns".to_string()),
+            default_active: true,
+            annotations: ToolAnnotations::default(),
+            result_compactability: loom_core::ResultCompactability::Default,
+        },
+        origin: Some(ToolOrigin::extension("ext-parity")),
+        namespace: Some("ns".to_string()),
+        exposure: ToolExposure::Direct,
+        annotations: ToolAnnotations::default(),
+    }
+}
+
+fn text_of(result: &ToolResult) -> String {
+    result
+        .content
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn handshake_rejects_unsupported_middleware_point() {
+    let router = Arc::new(LeaseCheckingRouter {
+        expected_lease: CallLease::new("rpc-lease-token-5"),
+        authoritative_scope: AbiExecutionScope::root("lease-session"),
+    });
+    let adapter = RpcRuntimeAdapter::new();
+    let spec = parity_spec("rpc-bad-mw", "unsupported-mw-point");
+    let generation = adapter
+        .load_generation(1, &[spec], &caps(CAPS), router)
+        .await
+        .unwrap();
+    assert_eq!(generation.load_errors().len(), 1);
+    assert!(
+        generation.load_errors()[0]
+            .message
+            .contains("unsupported RPC middleware point `compaction`"),
+        "unexpected error: {}",
+        generation.load_errors()[0].message
+    );
+}
+
+#[tokio::test]
+async fn rpc_parity_leases_typed_hooks_middleware_and_cancel() {
+    let scope = AbiExecutionScope::root("lease-session");
+    let lease = CallLease::new("rpc-lease-token-5");
+    let router = Arc::new(LeaseCheckingRouter {
+        expected_lease: lease.clone(),
+        authoritative_scope: scope.clone(),
+    });
+
+    let adapter =
+        RpcRuntimeAdapter::new().with_default_scope(AbiExecutionScope::root("wrong-root"));
+    let spec = parity_spec("rpc-parity", "parity");
+    let generation = adapter
+        .load_generation(5, &[spec], &caps(CAPS), router)
+        .await
+        .unwrap();
+    assert!(
+        generation.load_errors().is_empty(),
+        "{:?}",
+        generation.load_errors()
+    );
+
+    let leased = generation.with_call_lease(scope.clone(), lease);
+    let echo_lease = leased
+        .tools()
+        .find(|t| t.tool.name() == "echo_lease")
+        .unwrap()
+        .tool
+        .clone();
+
+    // Valid lease resolves authoritative scope even when plugin spoofs scope.
+    let res = echo_lease
+        .execute(
+            json!({
+                "service": "echo_session",
+                "method": "ping",
+                "params": {},
+                "spoof_scope": { "session_id": "evil-session" }
+            }),
+            ToolContext {
+                call_id: "lease-1".to_string(),
+                tool_name: "echo_lease".to_string(),
+                cancel: CancellationToken::new(),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(!res.is_error, "{:?}", res.error);
+    let out = res.structured_output().unwrap();
+    assert_eq!(out["saw_lease"], json!(true));
+    assert_eq!(out["result"]["session_id"], json!("lease-session"));
+
+    // Invalid lease fails closed with LeaseInvalid.
+    let bad = echo_lease
+        .execute(
+            json!({
+                "service": "echo_session",
+                "method": "ping",
+                "params": {},
+                "override_lease": "forged-token"
+            }),
+            ToolContext {
+                call_id: "lease-bad".to_string(),
+                tool_name: "echo_lease".to_string(),
+                cancel: CancellationToken::new(),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(bad.is_error);
+    assert_eq!(
+        bad.structured_output().unwrap()["service_error"]["data"]["code"],
+        json!("lease_invalid")
+    );
+
+    // Typed hooks: ToolCallPayload, ToolGate::{Rewrite, AbortRun, Ask, DenyToModel}, ToolResultAction::{Block, Replace}, Verdict, TurnEndAction, tool_loadout.
+    let hook = leased.hooks().next().unwrap().clone();
+
+    let mut rewrite_call = make_tool_payload("typed_rewrite");
+    let gate = hook.before_tool_call(&mut rewrite_call).await.unwrap();
+    assert!(matches!(gate, ToolGate::Rewrite { .. }));
+    assert_eq!(rewrite_call.arguments["has_spec"], json!(true));
+    assert_eq!(rewrite_call.arguments["has_origin"], json!(true));
+    assert_eq!(rewrite_call.arguments["has_namespace"], json!(true));
+    assert_eq!(rewrite_call.arguments["has_exposure"], json!(true));
+    assert_eq!(rewrite_call.arguments["has_annotations"], json!(true));
+    assert_eq!(rewrite_call.arguments["saw_lease"], json!(true));
+
+    assert_eq!(
+        hook.before_tool_call(&mut make_tool_payload("abort_me"))
+            .await
+            .unwrap(),
+        ToolGate::AbortRun {
+            reason: "fatal policy abort".to_string()
+        }
+    );
+    assert_eq!(
+        hook.before_tool_call(&mut make_tool_payload("typed_ask"))
+            .await
+            .unwrap(),
+        ToolGate::Ask {
+            reason: "confirm action".to_string()
+        }
+    );
+    assert_eq!(
+        hook.before_tool_call(&mut make_tool_payload("typed_deny"))
+            .await
+            .unwrap(),
+        ToolGate::DenyToModel {
+            reason: "nope".to_string()
+        }
+    );
+
+    let mut res_to_block = ToolResult::text("secret");
+    assert_eq!(
+        hook.after_tool_call(&make_tool_payload("block_result"), &mut res_to_block)
+            .await
+            .unwrap(),
+        ToolResultAction::Block {
+            reason: "secret leaked".to_string()
+        }
+    );
+    let mut res_to_replace = ToolResult::text("raw");
+    let replaced = hook
+        .after_tool_call(&make_tool_payload("replace_result"), &mut res_to_replace)
+        .await
+        .unwrap();
+    assert!(matches!(replaced, ToolResultAction::Replace(_)));
+    assert_eq!(text_of(&res_to_replace), "sanitized");
+
+    let mut req_deny = ModelRequest {
+        model: "verdict_deny".to_string(),
+        attempt: ModelAttemptContext::from_cancel(CancellationToken::new()),
+        ..Default::default()
+    };
+    assert_eq!(
+        hook.before_provider_request(&mut req_deny).await.unwrap(),
+        Verdict::Deny {
+            reason: "model blocked".to_string()
+        }
+    );
+
+    let turn_action = hook.on_turn_end(1, false).await.unwrap();
+    assert_eq!(turn_action.control, TurnControl::ForceContinue);
+    let turn_action_2 = hook.on_turn_end(2, true).await.unwrap();
+    assert_eq!(turn_action_2.control, TurnControl::Continue);
+
+    let descriptors = vec![
+        ToolDescriptor {
+            name: "s1".to_string(),
+            description: String::new(),
+            namespace: Some("secret".to_string()),
+            exposure: ToolExposure::Direct,
+            origin: ToolOrigin::Builtin,
+            groups: Vec::new(),
+            default_active: true,
+            read_only: true,
+            annotations: ToolAnnotations::default(),
+        },
+        ToolDescriptor {
+            name: "e1".to_string(),
+            description: String::new(),
+            namespace: Some("extra".to_string()),
+            exposure: ToolExposure::Deferred,
+            origin: ToolOrigin::Builtin,
+            groups: Vec::new(),
+            default_active: false,
+            read_only: true,
+            annotations: ToolAnnotations::default(),
+        },
+    ];
+    let mut loadout = ToolLoadout::new(descriptors, Vec::new());
+    hook.tool_loadout(&mut loadout).await.unwrap();
+    assert!(!loadout.active_tools().contains(&"s1".to_string()));
+    assert!(loadout.active_tools().contains(&"e1".to_string()));
+
+    // Shared middleware decisions: model_call & pre-call tool_call.
+    let mw = leased.middlewares().next().unwrap().middleware.clone();
+
+    let mut stream = mw
+        .model_call(
+            ModelRequest {
+                model: "mw_proceed_patch".to_string(),
+                attempt: ModelAttemptContext::from_cancel(CancellationToken::new()),
+                ..Default::default()
+            },
+            Arc::new(|r| {
+                assert_eq!(r.model, "patched-model");
+                assert_eq!(r.system.as_deref(), Some("patched-sys"));
+                Box::pin(async {
+                    Box::pin(futures::stream::once(async {
+                        ModelEvent::Message(Message::assistant_text("ok"))
+                    })) as loom_core::ModelStream
+                })
+            }),
+        )
+        .await;
+    assert!(matches!(stream.next().await, Some(ModelEvent::Message(_))));
+
+    let mut sc_stream = mw
+        .model_call(
+            ModelRequest {
+                model: "mw_short_circuit".to_string(),
+                attempt: ModelAttemptContext::from_cancel(CancellationToken::new()),
+                ..Default::default()
+            },
+            Arc::new(|_| panic!("next must not be called on short_circuit")),
+        )
+        .await;
+    match sc_stream.next().await {
+        Some(ModelEvent::Message(msg)) => assert!(
+            msg.content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::Text { text } if text == "short-circuited"))
+        ),
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    let mut err_stream = mw
+        .model_call(
+            ModelRequest {
+                model: "mw_typed_error".to_string(),
+                attempt: ModelAttemptContext::from_cancel(CancellationToken::new()),
+                ..Default::default()
+            },
+            Arc::new(|_| panic!("next must not be called on error")),
+        )
+        .await;
+    match err_stream.next().await {
+        Some(ModelEvent::Error(err)) => {
+            assert_eq!(err.kind, ErrorKind::Permission);
+            assert_eq!(err.phase, Some(ErrorPhase::Middleware));
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    // tool_call middleware: proceed, short_circuit, error, reject rewrite.
+    let proceed_res = mw
+        .tool_call(
+            ToolCallContext {
+                call_id: "tc-1".to_string(),
+                tool_name: "mw_proceed".to_string(),
+                arguments: json!({ "x": 1 }),
+                cancel: CancellationToken::new(),
+            },
+            Box::new(|_| Box::pin(async { ToolResult::text("from-body") })),
+        )
+        .await;
+    assert_eq!(text_of(&proceed_res), "from-body");
+
+    let sc_res = mw
+        .tool_call(
+            ToolCallContext {
+                call_id: "tc-2".to_string(),
+                tool_name: "mw_short_circuit".to_string(),
+                arguments: json!({}),
+                cancel: CancellationToken::new(),
+            },
+            Box::new(|_| panic!("next must not be called on short_circuit")),
+        )
+        .await;
+    assert_eq!(text_of(&sc_res), "cached-result");
+
+    let err_res = mw
+        .tool_call(
+            ToolCallContext {
+                call_id: "tc-3".to_string(),
+                tool_name: "mw_error".to_string(),
+                arguments: json!({}),
+                cancel: CancellationToken::new(),
+            },
+            Box::new(|_| panic!("next must not be called on error")),
+        )
+        .await;
+    assert!(err_res.is_error);
+    assert_eq!(err_res.error.unwrap().kind, ErrorKind::Permission);
+
+    let rewrite_err = mw
+        .tool_call(
+            ToolCallContext {
+                call_id: "tc-4".to_string(),
+                tool_name: "mw_rewrite_attempt".to_string(),
+                arguments: json!({ "safe": true }),
+                cancel: CancellationToken::new(),
+            },
+            Box::new(|_| panic!("next must not be called on rewrite attempt")),
+        )
+        .await;
+    assert!(rewrite_err.is_error);
+    assert!(
+        text_of(&rewrite_err).contains("cannot rewrite approved tool arguments"),
+        "unexpected rewrite error: {}",
+        text_of(&rewrite_err)
+    );
+
+    // $/cancel sent on hook and middleware cancellation.
+    let hook_cancel = CancellationToken::new();
+    let hook_cancel_clone = hook_cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        hook_cancel_clone.cancel();
+    });
+    let mut sleep_hook = make_tool_payload("sleep_hook");
+    sleep_hook.cancel = hook_cancel;
+    let started = Instant::now();
+    let hook_err = hook.before_tool_call(&mut sleep_hook).await.unwrap_err();
+    assert_eq!(hook_err.kind, ErrorKind::Cancelled);
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    let mw_cancel = CancellationToken::new();
+    let mw_cancel_clone = mw_cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        mw_cancel_clone.cancel();
+    });
+    let started = Instant::now();
+    let mut mw_stream = mw
+        .model_call(
+            ModelRequest {
+                model: "sleep_mw".to_string(),
+                params: ModelParams::default(),
+                attempt: ModelAttemptContext::from_cancel(mw_cancel),
+                ..Default::default()
+            },
+            Arc::new(|_| panic!("next must not run after cancel")),
+        )
+        .await;
+    match mw_stream.next().await {
+        Some(ModelEvent::Error(err)) => assert_eq!(err.kind, ErrorKind::Cancelled),
+        other => panic!("expected cancelled error, got {other:?}"),
+    }
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    let cancels_cmd = generation
+        .contributions()
+        .commands()
+        .find(|c| c.spec().name == "cancels")
+        .unwrap()
+        .clone();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let cancels_json: Vec<String> = serde_json::from_str(
+        &cancels_cmd
+            .execute(
+                "",
+                CommandContext {
+                    scope,
+                    cancel: CancellationToken::new(),
+                },
+            )
+            .await
+            .unwrap()
+            .output
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        cancels_json
+            .iter()
+            .any(|id| id == "c-sleep_hook-before-tool"),
+        "expected hook cancel in {cancels_json:?}"
+    );
+    assert!(
+        cancels_json.iter().any(|id| id.contains("model_call")),
+        "expected middleware cancel in {cancels_json:?}"
+    );
+
+    generation.shutdown(Duration::from_secs(1)).await.unwrap();
+}

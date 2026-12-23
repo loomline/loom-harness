@@ -4,8 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use loom_core::{ErrorKind, ErrorPhase, LoomError};
 use loom_ext::abi::{
-    ABI_API_VERSION, AbiExecutionScope, COMMAND_REGISTER, CommandOutputMode, EVENT_SUBSCRIBE,
-    HOOK_REGISTER, MIDDLEWARE_REGISTER, RichCommandSpec, ServiceError, TOOL_REGISTER,
+    ABI_API_VERSION, AbiExecutionScope, AbiExecutionView, COMMAND_REGISTER, CallLease,
+    CommandOutputMode, EVENT_SUBSCRIBE, HOOK_REGISTER, MIDDLEWARE_REGISTER, RichCommandSpec,
+    ServiceError, TOOL_REGISTER,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -24,7 +25,13 @@ pub const SUPPORTED_RPC_HOOKS: &[&str] = &[
     "model_select",
     "tool_loadout",
     "provider_headers",
+    "on_turn_end",
 ];
+
+/// Middleware around-points supported over the bidirectional RPC bridge.
+///
+/// `compaction` and `system_prompt` remain in-process Rust host middleware.
+pub const SUPPORTED_RPC_MIDDLEWARE_POINTS: &[&str] = &["model_call", "tool_call"];
 
 /// Parameters sent in the host -> plugin `initialize` request for ABI adapters.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -86,19 +93,37 @@ impl AbiCommandDescriptor {
 #[serde(untagged)]
 pub enum MiddlewareDescriptor {
     Name(String),
-    Object { id: String },
+    Object {
+        id: String,
+        #[serde(default)]
+        points: Vec<String>,
+    },
 }
 
 impl MiddlewareDescriptor {
     pub fn id(&self) -> &str {
         match self {
-            Self::Name(id) | Self::Object { id } => id.as_str(),
+            Self::Name(id) | Self::Object { id, .. } => id.as_str(),
+        }
+    }
+
+    pub fn points(&self) -> &[String] {
+        match self {
+            Self::Name(_) => &[],
+            Self::Object { points, .. } => points.as_slice(),
         }
     }
 
     pub(crate) fn validate(&self) -> Result<(), String> {
         if self.id().trim().is_empty() {
             return Err("middleware descriptor `id` must not be empty".to_string());
+        }
+        for point in self.points() {
+            if !SUPPORTED_RPC_MIDDLEWARE_POINTS.contains(&point.as_str()) {
+                return Err(format!(
+                    "unsupported RPC middleware point `{point}` (supported: model_call, tool_call)"
+                ));
+            }
         }
         Ok(())
     }
@@ -239,12 +264,15 @@ pub struct ServiceInvokeParams {
     pub method: String,
     #[serde(default)]
     pub params: Value,
+    /// Optional opaque call lease token issued by the host for this callback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_lease: Option<CallLease>,
     /// Optional call id used to correlate this callback with an in-flight
     /// host -> plugin call's authoritative scope.
     #[serde(default)]
     pub call_id: Option<String>,
     /// Ignored by the host for authorization; authoritative scope always comes
-    /// from the host's active scope tracker.
+    /// from the host's active scope tracker or validated call lease.
     #[serde(default)]
     pub scope: Option<Value>,
 }
@@ -253,6 +281,7 @@ pub struct ServiceInvokeParams {
 pub(crate) fn service_error_to_rpc(error: &ServiceError) -> RpcErrorObject {
     let code = match error {
         ServiceError::StaleGeneration { .. }
+        | ServiceError::LeaseInvalid { .. }
         | ServiceError::CapabilityDenied { .. }
         | ServiceError::ScopeDenied { .. }
         | ServiceError::OwnershipViolation(_) => -32001,
@@ -279,6 +308,10 @@ pub struct AbiToolCallParams {
     pub args: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_lease: Option<CallLease>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<AbiExecutionView>,
     pub scope: AbiExecutionScope,
 }
 
@@ -289,14 +322,26 @@ pub struct AbiCommandCallParams {
     pub command: String,
     #[serde(default)]
     pub args: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_lease: Option<CallLease>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<AbiExecutionView>,
     pub scope: AbiExecutionScope,
 }
 
 /// Host -> plugin `hook/call` parameters.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HookCallParams {
+    #[serde(default)]
+    pub call_id: String,
     pub hook: String,
     pub payload: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_lease: Option<CallLease>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<AbiExecutionView>,
     pub scope: AbiExecutionScope,
 }
 
@@ -317,12 +362,38 @@ pub struct HookDecisionResponse {
 /// Host -> plugin `middleware/model_call` request payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MiddlewareModelCallParams {
+    #[serde(default)]
+    pub call_id: String,
     pub middleware_id: String,
     pub phase: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_lease: Option<CallLease>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<AbiExecutionView>,
+    pub scope: AbiExecutionScope,
+}
+
+/// Host -> plugin `middleware/tool_call` request payload (pre-call only).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MiddlewareToolCallParams {
+    pub call_id: String,
+    pub middleware_id: String,
+    pub tool_call_id: String,
+    pub tool_name: String,
+    #[serde(default)]
+    pub arguments: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_lease: Option<CallLease>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<AbiExecutionView>,
     pub scope: AbiExecutionScope,
 }
 

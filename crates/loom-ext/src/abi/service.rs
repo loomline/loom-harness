@@ -16,7 +16,7 @@ use loom_ui_contract::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::abi::scope::AbiExecutionScope;
+use crate::abi::scope::{AbiExecutionScope, CallLease};
 
 /// Canonical standard host service names shared across all runtimes and routers.
 pub const SERVICE_SESSION_LOG: &str = "session_log";
@@ -38,6 +38,35 @@ pub struct ServiceCall {
     pub service: String,
     pub method: String,
     pub params: Value,
+    pub lease: Option<CallLease>,
+}
+
+impl ServiceCall {
+    pub fn new(
+        extension_id: impl Into<String>,
+        generation: u64,
+        scope: AbiExecutionScope,
+        cancel: CancellationToken,
+        service: impl Into<String>,
+        method: impl Into<String>,
+        params: Value,
+    ) -> Self {
+        Self {
+            extension_id: extension_id.into(),
+            generation,
+            scope,
+            cancel,
+            service: service.into(),
+            method: method.into(),
+            params,
+            lease: None,
+        }
+    }
+
+    pub fn with_lease(mut self, lease: CallLease) -> Self {
+        self.lease = Some(lease);
+        self
+    }
 }
 
 /// Structured error returned by [`ServiceHandler`] and [`HostServiceRouter`].
@@ -45,6 +74,7 @@ pub struct ServiceCall {
 #[serde(tag = "code", content = "detail", rename_all = "snake_case")]
 pub enum ServiceError {
     StaleGeneration { expected: u64, actual: u64 },
+    LeaseInvalid { reason: String },
     CapabilityDenied { capability: String },
     ScopeDenied { capability: String, reason: String },
     ServiceUnavailable { service: String },
@@ -62,6 +92,7 @@ impl ServiceError {
                 ErrorKind::Permission,
                 format!("stale extension generation: expected {expected}, got {actual}"),
             ),
+            Self::LeaseInvalid { reason } => LoomError::context_lease_expired(reason.clone()),
             Self::CapabilityDenied { capability } => LoomError::new(
                 ErrorKind::Permission,
                 format!("missing capability: {capability}"),
