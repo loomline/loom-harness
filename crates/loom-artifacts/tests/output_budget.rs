@@ -207,7 +207,7 @@ fn over_budget_stores_original_content_and_reports_artifact() {
     assert_eq!(
         out.content[1],
         ContentBlock::text(format!(
-            "\n[output truncated: showing 4 of 10 chars; full output stored as artifact art-1 at memory://art-1 ({} bytes)]",
+            "\n[output truncated: showing 4 of 10 chars; handle blob:art-1; full output stored as artifact art-1 at memory://art-1 ({} bytes)]",
             reference.bytes
         ))
     );
@@ -279,11 +279,11 @@ fn nested_tool_result_truncates_recursively() {
 }
 
 #[test]
-fn is_error_is_preserved() {
+fn is_error_is_preserved_and_keeps_tail() {
     let original = ToolResult::error("0123456789");
     let out = block_on(apply_output_budget(original, "c1", "failing", 4, None));
     assert!(out.is_error);
-    assert_eq!(out.content[0], ContentBlock::text("0123"));
+    assert_eq!(out.content[0], ContentBlock::text("6789"));
 }
 
 #[test]
@@ -337,7 +337,7 @@ fn single_custom_over_budget_is_dropped_with_accurate_note() {
     assert_eq!(
         note,
         format!(
-            "\n[output truncated: showing 0 of 15 chars; full output stored as artifact art-1 at memory://art-1 ({} bytes)]",
+            "\n[output truncated: showing 0 of 15 chars; handle blob:art-1; full output stored as artifact art-1 at memory://art-1 ({} bytes)]",
             reference.bytes
         )
     );
@@ -515,7 +515,7 @@ fn agent_truncates_tool_output_and_records_artifact() {
     assert_eq!(
         tool_result.0[1],
         ContentBlock::text(format!(
-            "\n[output truncated: showing 20 of 100 chars; full output stored as artifact art-1 at memory://art-1 ({} bytes)]",
+            "\n[output truncated: showing 20 of 100 chars; handle blob:art-1; full output stored as artifact art-1 at memory://art-1 ({} bytes)]",
             reference.bytes
         ))
     );
@@ -577,8 +577,9 @@ fn blob_store_roundtrip_preserves_media_error_and_sha256() {
         Some(&store),
     ));
 
-    // Media costs 0 chars, so it is retained untouched and not split.
-    assert_eq!(out.content[0], ContentBlock::text("0123"));
+    // Media costs 0 chars, so it is retained untouched and not split; error
+    // truncation prioritizes trailing characters.
+    assert_eq!(out.content[0], ContentBlock::text("6789"));
     assert_eq!(out.content[1], media);
     assert_eq!(out.content.len(), 3);
     // Error and is_error survive truncation.

@@ -2,6 +2,7 @@ pub mod branch;
 pub mod compaction;
 pub mod entry;
 pub mod extension;
+pub mod history;
 pub mod interaction;
 pub mod media;
 pub mod metadata;
@@ -33,6 +34,10 @@ pub use extension::{
     ExtensionReadEntry, ExtensionStateSnapshot, append_extension_content, extension_namespace,
     extension_states, find_extension_input, parse_extension_namespace, read_extension_entries,
 };
+pub use history::{
+    DEFAULT_HISTORY_SEARCH_MAX_RESULTS, DEFAULT_HISTORY_SEARCH_MAX_TOKENS, HistorySearchHit,
+    HistorySearchOptions, SessionEntryPage, read_session_entry_page, search_session_history,
+};
 pub use interaction::{pending_interactions, resolve_interaction};
 pub use media::{count_context_media, limit_context_media};
 pub use metadata::{
@@ -42,7 +47,12 @@ pub use metadata::{
     session_metadata_value, session_name, set_session_bookmark, set_session_metadata,
     set_session_name,
 };
-pub use microcompact::{MicroCompactionConfig, microcompact_messages};
+pub use microcompact::{
+    DEFAULT_MICROCOMPACT_KEEP_BATCHES, DEFAULT_MICROCOMPACT_KEEP_TURNS,
+    DEFAULT_MICROCOMPACT_MAX_TOOL_RESULT_CHARS, DEFAULT_MICROCOMPACT_MIN_SAVINGS_TOKENS,
+    MicroCompactionConfig, MicroCompactionOutcome, microcompact_messages,
+    microcompact_tool_batches,
+};
 pub use prompt::{PromptSnapshotRecord, latest_prompt_snapshot, record_prompt_snapshot};
 pub use session::{
     Session, is_client_visible_entry, is_subagent_notification_message, project_messages,

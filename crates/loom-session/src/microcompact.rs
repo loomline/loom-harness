@@ -1,20 +1,46 @@
+use std::collections::HashSet;
+
+use loom_artifacts::{ContextHandleRef, extract_context_handle_refs};
+use loom_compaction::estimate_messages_tokens;
 use loom_core::{ContentBlock, Message, Role};
 
 use crate::session::{is_subagent_notification_message, is_synthetic_summary_message};
 
+pub const DEFAULT_MICROCOMPACT_KEEP_TURNS: usize = 2;
+pub const DEFAULT_MICROCOMPACT_KEEP_BATCHES: usize = 5;
+pub const DEFAULT_MICROCOMPACT_MAX_TOOL_RESULT_CHARS: usize = 2_000;
+pub const DEFAULT_MICROCOMPACT_MIN_SAVINGS_TOKENS: usize = 256;
+
+const MIDDLE_OMITTED_MARKER: &str = "\n... [middle omitted] ...\n";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MicroCompactionConfig {
     pub keep_turns: usize,
+    pub keep_batches: usize,
     pub max_tool_result_chars: usize,
+    pub min_savings_tokens: usize,
+    pub protect_errors: bool,
 }
 
 impl Default for MicroCompactionConfig {
     fn default() -> Self {
         Self {
-            keep_turns: 2,
-            max_tool_result_chars: 2000,
+            keep_turns: DEFAULT_MICROCOMPACT_KEEP_TURNS,
+            keep_batches: DEFAULT_MICROCOMPACT_KEEP_BATCHES,
+            max_tool_result_chars: DEFAULT_MICROCOMPACT_MAX_TOOL_RESULT_CHARS,
+            min_savings_tokens: DEFAULT_MICROCOMPACT_MIN_SAVINGS_TOKENS,
+            protect_errors: true,
         }
     }
+}
+
+/// Result of running [`microcompact_tool_batches`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct MicroCompactionOutcome {
+    pub messages: Vec<Message>,
+    pub compacted_count: usize,
+    pub saved_tokens: usize,
+    pub applied: bool,
 }
 
 fn count_text_chars(blocks: &[ContentBlock]) -> usize {
@@ -48,6 +74,81 @@ fn collect_media(blocks: &[ContentBlock], out: &mut Vec<ContentBlock>) {
     }
 }
 
+fn contains_media(blocks: &[ContentBlock]) -> bool {
+    blocks.iter().any(|block| match block {
+        ContentBlock::Media { .. } => true,
+        ContentBlock::ToolResult { content, .. } => contains_media(content),
+        _ => false,
+    })
+}
+
+fn take_head_chars(text: &str, max_chars: usize) -> &str {
+    if max_chars == 0 {
+        return "";
+    }
+    match text.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => &text[..byte_idx],
+        None => text,
+    }
+}
+
+fn take_tail_chars(text: &str, max_chars: usize) -> &str {
+    if max_chars == 0 {
+        return "";
+    }
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text;
+    }
+    let skip = total - max_chars;
+    match text.char_indices().nth(skip) {
+        Some((byte_idx, _)) => &text[byte_idx..],
+        None => "",
+    }
+}
+
+fn format_head_tail(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let marker_chars = MIDDLE_OMITTED_MARKER.chars().count();
+    if max_chars <= marker_chars + 8 {
+        return take_head_chars(text, max_chars).to_string();
+    }
+    let content_budget = max_chars - marker_chars;
+    let head_budget = ((content_budget * 3) / 5).max(1);
+    let tail_budget = content_budget - head_budget;
+    let head = take_head_chars(text, head_budget);
+    let tail = take_tail_chars(text, tail_budget);
+    format!("{head}{MIDDLE_OMITTED_MARKER}{tail}")
+}
+
+fn blob_handles_in(text: &str) -> Vec<String> {
+    extract_context_handle_refs(text)
+        .into_iter()
+        .filter_map(|handle| match handle {
+            ContextHandleRef::Blob(_) => Some(handle.canonical()),
+            ContextHandleRef::SessionEntry(_) => None,
+        })
+        .collect()
+}
+
+/// Strip a trailing output-budget receipt line when we are already preserving
+/// its `blob:<sha256>` handle in the microcompact footer so the tail preview
+/// shows real output tail instead of duplicating the receipt.
+fn strip_trailing_output_receipt(text: &str) -> &str {
+    if let Some(pos) = text.rfind("\n[output truncated:") {
+        let tail = &text[pos..];
+        if !blob_handles_in(tail).is_empty() {
+            return &text[..pos];
+        }
+    }
+    text
+}
+
 fn truncate_blocks(blocks: &[ContentBlock], max_chars: usize) -> Vec<ContentBlock> {
     blocks
         .iter()
@@ -62,10 +163,23 @@ fn truncate_blocks(blocks: &[ContentBlock], max_chars: usize) -> Vec<ContentBloc
                 let content = if count_text_chars(content) > max_chars {
                     let mut text = String::new();
                     collect_text(content, &mut text);
+                    let existing_blobs = blob_handles_in(&text);
                     let truncated: String = text.chars().take(max_chars).collect();
-                    let mut kept = vec![ContentBlock::Text {
-                        text: format!("{truncated}\n[truncated]"),
-                    }];
+                    let kept_blobs: HashSet<String> =
+                        blob_handles_in(&truncated).into_iter().collect();
+                    let missing_blobs: Vec<String> = existing_blobs
+                        .into_iter()
+                        .filter(|handle| !kept_blobs.contains(handle))
+                        .collect();
+                    let note = if missing_blobs.is_empty() {
+                        format!("{truncated}\n[truncated]")
+                    } else {
+                        format!(
+                            "{truncated}\n[truncated; full output recoverable via {}]",
+                            missing_blobs.join(", ")
+                        )
+                    };
+                    let mut kept = vec![ContentBlock::Text { text: note }];
                     // Media are attachments rather than verbose text: truncation
                     // shortens the textual part and keeps the media payloads.
                     collect_media(content, &mut kept);
@@ -96,6 +210,8 @@ fn truncate_message(message: &Message, max_chars: usize) -> Message {
 /// Purely in-memory micro compaction: keep the last `keep_turns` user-initiated
 /// turns intact and truncate oversized tool results in older messages. No
 /// session entry is written; the result is deterministic for identical input.
+/// Any `blob:<sha256>` artifact receipts in truncated tool outputs are
+/// preserved so externalized outputs remain recoverable.
 pub fn microcompact_messages(messages: &[Message], config: &MicroCompactionConfig) -> Vec<Message> {
     let user_indices: Vec<usize> = messages
         .iter()
@@ -129,4 +245,264 @@ pub fn microcompact_messages(messages: &[Message], config: &MicroCompactionConfi
             }
         })
         .collect()
+}
+
+fn message_tool_result_ids(message: &Message) -> Vec<&str> {
+    message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult { tool_call_id, .. } => Some(tool_call_id.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn message_tool_call_ids(message: &Message) -> HashSet<&str> {
+    message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolCall { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Group transcript messages containing tool results into chronological tool
+/// batches. Consecutive tool-result messages answering the same immediately
+/// preceding `Assistant` tool-call turn belong to one batch; `Role::User` and
+/// `SubagentNotification` messages never count as tool batches.
+fn collect_tool_batches(messages: &[Message]) -> Vec<Vec<usize>> {
+    let mut batches: Vec<Vec<usize>> = Vec::new();
+    let mut active_assistant_calls: Option<HashSet<&str>> = None;
+    let mut active_batch_open = false;
+
+    for (idx, message) in messages.iter().enumerate() {
+        let result_ids = message_tool_result_ids(message);
+        if !result_ids.is_empty() {
+            let same_batch = active_batch_open
+                && active_assistant_calls.as_ref().is_some_and(|calls| {
+                    !calls.is_empty() && result_ids.iter().all(|id| calls.contains(id))
+                });
+            if same_batch && let Some(last) = batches.last_mut() {
+                last.push(idx);
+            } else {
+                batches.push(vec![idx]);
+                active_batch_open = active_assistant_calls
+                    .as_ref()
+                    .is_some_and(|calls| !calls.is_empty());
+            }
+            continue;
+        }
+
+        if message.role == Role::Assistant {
+            let calls = message_tool_call_ids(message);
+            active_assistant_calls = (!calls.is_empty()).then_some(calls);
+            active_batch_open = false;
+        } else {
+            active_batch_open = false;
+        }
+    }
+
+    batches
+}
+
+fn compact_tool_result_text(
+    full_text: &str,
+    original_chars: usize,
+    max_chars: usize,
+    entry_id: Option<String>,
+) -> Option<String> {
+    let existing_blobs = blob_handles_in(full_text);
+    let recovery = if !existing_blobs.is_empty() {
+        Some(existing_blobs.join(", "))
+    } else {
+        entry_id
+            .filter(|id| !id.trim().is_empty())
+            .map(|id| format!("entry:{}", id.trim()))
+    };
+
+    let footer = match recovery {
+        Some(handles) => format!(
+            "\n[microcompacted: showing preview of {original_chars} chars; full output recoverable via {handles}]"
+        ),
+        None => format!("\n[microcompacted: showing preview of {original_chars} chars]"),
+    };
+    let footer_chars = footer.chars().count();
+
+    let preview_source = if existing_blobs.is_empty() {
+        full_text
+    } else {
+        strip_trailing_output_receipt(full_text)
+    };
+
+    let compacted = if max_chars > footer_chars + 16 {
+        let preview_budget = max_chars - footer_chars;
+        let preview = format_head_tail(preview_source, preview_budget);
+        format!("{preview}{footer}")
+    } else if footer_chars < original_chars {
+        let remaining = max_chars.saturating_sub(footer_chars);
+        if remaining > 0 {
+            let preview = format_head_tail(preview_source, remaining);
+            format!("{preview}{footer}")
+        } else {
+            footer.trim_start_matches('\n').to_string()
+        }
+    } else {
+        return None;
+    };
+
+    if compacted.chars().count() < original_chars {
+        Some(compacted)
+    } else {
+        None
+    }
+}
+
+fn compact_message_tool_results<F>(
+    message: &Message,
+    config: &MicroCompactionConfig,
+    is_compactable: &F,
+    entry_id_for_call: &impl Fn(&str) -> Option<String>,
+    compacted_count: &mut usize,
+) -> Message
+where
+    F: Fn(&str) -> bool,
+{
+    let mut cloned = message.clone();
+    cloned.content = message
+        .content
+        .iter()
+        .map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_call_id,
+                tool_name,
+                content,
+                is_error,
+                synthetic,
+            } => {
+                if (config.protect_errors && *is_error)
+                    || contains_media(content)
+                    || !is_compactable(tool_name.as_deref().unwrap_or(""))
+                {
+                    return block.clone();
+                }
+
+                let original_chars = count_text_chars(content);
+                if original_chars <= config.max_tool_result_chars {
+                    return block.clone();
+                }
+
+                let mut full_text = String::new();
+                collect_text(content, &mut full_text);
+                let Some(compacted_text) = compact_tool_result_text(
+                    &full_text,
+                    original_chars,
+                    config.max_tool_result_chars,
+                    entry_id_for_call(tool_call_id),
+                ) else {
+                    return block.clone();
+                };
+
+                *compacted_count += 1;
+                ContentBlock::ToolResult {
+                    tool_call_id: tool_call_id.clone(),
+                    tool_name: tool_name.clone(),
+                    content: vec![ContentBlock::Text {
+                        text: compacted_text,
+                    }],
+                    is_error: *is_error,
+                    synthetic: *synthetic,
+                }
+            }
+            other => other.clone(),
+        })
+        .collect();
+    cloned
+}
+
+/// Batch-based, request-only microcompaction:
+///
+/// - Protects the most recent `config.keep_batches` tool batches (default 5);
+///   `Role::User` and `SubagentNotification` messages never evict tool batches.
+/// - Protects error tool results (`config.protect_errors`), any tool result
+///   containing `ContentBlock::Media`, and any tool where `is_compactable`
+///   returns `false`.
+/// - Keeps a head+tail preview while preserving existing `blob:<sha256>`
+///   receipts or attaching `entry:<entry_id>` recovery handles.
+/// - Applies changes only when estimated savings reach
+///   `config.min_savings_tokens` (default 256), avoiding pointless epoch churn.
+pub fn microcompact_tool_batches<F>(
+    messages: &[Message],
+    config: &MicroCompactionConfig,
+    is_compactable: F,
+    entry_id_for_call: impl Fn(&str) -> Option<String>,
+) -> MicroCompactionOutcome
+where
+    F: Fn(&str) -> bool,
+{
+    let batches = collect_tool_batches(messages);
+    if batches.len() <= config.keep_batches {
+        return MicroCompactionOutcome {
+            messages: messages.to_vec(),
+            compacted_count: 0,
+            saved_tokens: 0,
+            applied: false,
+        };
+    }
+
+    let cutoff = batches.len() - config.keep_batches;
+    let eligible_indices: HashSet<usize> = batches[..cutoff]
+        .iter()
+        .flat_map(|batch| batch.iter().copied())
+        .collect();
+
+    let mut compacted_count = 0usize;
+    let candidate: Vec<Message> = messages
+        .iter()
+        .enumerate()
+        .map(|(idx, message)| {
+            if eligible_indices.contains(&idx) {
+                compact_message_tool_results(
+                    message,
+                    config,
+                    &is_compactable,
+                    &entry_id_for_call,
+                    &mut compacted_count,
+                )
+            } else {
+                message.clone()
+            }
+        })
+        .collect();
+
+    if compacted_count == 0 {
+        return MicroCompactionOutcome {
+            messages: messages.to_vec(),
+            compacted_count: 0,
+            saved_tokens: 0,
+            applied: false,
+        };
+    }
+
+    let before_tokens = estimate_messages_tokens(messages);
+    let after_tokens = estimate_messages_tokens(&candidate);
+    let saved_tokens = before_tokens.saturating_sub(after_tokens);
+
+    if saved_tokens < config.min_savings_tokens {
+        return MicroCompactionOutcome {
+            messages: messages.to_vec(),
+            compacted_count: 0,
+            saved_tokens: 0,
+            applied: false,
+        };
+    }
+
+    MicroCompactionOutcome {
+        messages: candidate,
+        compacted_count,
+        saved_tokens,
+        applied: true,
+    }
 }

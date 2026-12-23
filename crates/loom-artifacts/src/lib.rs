@@ -10,6 +10,9 @@ use loom_core::message::{ContentBlock, ToolResult};
 use loom_core::middleware::{Middleware, ToolCallNext};
 use serde::{Deserialize, Serialize};
 
+const MIDDLE_OMITTED_MARKER: &str = "\n... [middle omitted] ...\n";
+const EARLIER_OMITTED_MARKER: &str = "... [earlier output omitted]\n";
+
 /// Complete tool output captured for off-transcript storage.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Artifact {
@@ -75,6 +78,177 @@ fn take_chars(text: &str, max: usize) -> String {
         text.to_string()
     } else {
         text.chars().take(max).collect()
+    }
+}
+
+fn take_head_chars(text: &str, max_chars: usize) -> &str {
+    if max_chars == 0 {
+        return "";
+    }
+    match text.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => &text[..byte_idx],
+        None => text,
+    }
+}
+
+fn take_tail_chars(text: &str, max_chars: usize) -> &str {
+    if max_chars == 0 {
+        return "";
+    }
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text;
+    }
+    let skip = total - max_chars;
+    match text.char_indices().nth(skip) {
+        Some((byte_idx, _)) => &text[byte_idx..],
+        None => "",
+    }
+}
+
+/// Prefer starting on a clean line boundary when retaining trailing error
+/// context, provided snapping forward preserves at least 75% of the tail window.
+fn take_tail_lines(text: &str, max_chars: usize) -> &str {
+    let tail = take_tail_chars(text, max_chars);
+    if tail.len() == text.len() {
+        return tail;
+    }
+    if let Some(newline) = tail.find('\n')
+        && newline < tail.len() / 4
+    {
+        return &tail[newline + 1..];
+    }
+    tail
+}
+
+fn truncate_text_head_tail(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let marker_chars = MIDDLE_OMITTED_MARKER.chars().count();
+    if max_chars <= marker_chars + 16 {
+        return take_head_chars(text, max_chars).to_string();
+    }
+    let content_budget = max_chars - marker_chars;
+    let head_budget = (content_budget * 3) / 5;
+    let tail_budget = content_budget - head_budget;
+    let head = take_head_chars(text, head_budget);
+    let tail = take_tail_chars(text, tail_budget);
+    format!("{head}{MIDDLE_OMITTED_MARKER}{tail}")
+}
+
+fn truncate_text_error_tail(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let marker_chars = EARLIER_OMITTED_MARKER.chars().count();
+    if max_chars <= marker_chars + 16 {
+        return take_tail_chars(text, max_chars).to_string();
+    }
+    let tail_budget = max_chars - marker_chars;
+    let tail = take_tail_lines(text, tail_budget);
+    format!("{EARLIER_OMITTED_MARKER}{tail}")
+}
+
+fn has_nested_tool_result(blocks: &[ContentBlock]) -> bool {
+    blocks
+        .iter()
+        .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
+}
+
+/// Truncate blocks using a text-level strategy (`head_tail` for normal output,
+/// `error_tail` for errors) while keeping zero-cost media blocks and fitting
+/// `Custom` blocks intact.
+fn truncate_blocks_with_strategy(
+    blocks: &[ContentBlock],
+    max_chars: usize,
+    is_error: bool,
+) -> Vec<ContentBlock> {
+    if !is_error && max_chars <= MIDDLE_OMITTED_MARKER.chars().count() + 16 {
+        let mut budget = max_chars;
+        return truncate_blocks(blocks, &mut budget);
+    }
+    if has_nested_tool_result(blocks) && !is_error {
+        let mut budget = max_chars;
+        return truncate_blocks(blocks, &mut budget);
+    }
+
+    let mut remaining = max_chars;
+    let mut text_indices = Vec::new();
+    let mut combined_text = String::new();
+    let mut kept_non_text: Vec<(usize, ContentBlock)> = Vec::new();
+
+    for (idx, block) in blocks.iter().enumerate() {
+        match block {
+            ContentBlock::Text { text } => {
+                if !combined_text.is_empty() && !text.is_empty() {
+                    combined_text.push('\n');
+                }
+                combined_text.push_str(text);
+                text_indices.push(idx);
+            }
+            ContentBlock::Hint { hint } => {
+                if !combined_text.is_empty() && !hint.is_empty() {
+                    combined_text.push('\n');
+                }
+                combined_text.push_str(hint);
+                text_indices.push(idx);
+            }
+            ContentBlock::Custom { .. } => {
+                let cost = block_chars(block);
+                if cost <= remaining {
+                    remaining -= cost;
+                    kept_non_text.push((idx, block.clone()));
+                }
+            }
+            ContentBlock::ToolResult { content, .. } => {
+                let mut inner_text = Vec::new();
+                collect_tool_result_text(content, &mut inner_text);
+                let joined = inner_text.join("\n");
+                if !combined_text.is_empty() && !joined.is_empty() {
+                    combined_text.push('\n');
+                }
+                combined_text.push_str(&joined);
+                text_indices.push(idx);
+            }
+            other => kept_non_text.push((idx, other.clone())),
+        }
+    }
+
+    let formatted_text = if text_indices.is_empty() || remaining == 0 {
+        None
+    } else if is_error {
+        Some(truncate_text_error_tail(&combined_text, remaining))
+    } else {
+        Some(truncate_text_head_tail(&combined_text, remaining))
+    };
+
+    let first_text_idx = text_indices.first().copied();
+    let mut out = Vec::with_capacity(kept_non_text.len() + usize::from(formatted_text.is_some()));
+    let mut inserted_text = false;
+    for (idx, block) in kept_non_text {
+        if !inserted_text && first_text_idx.is_some_and(|text_idx| text_idx < idx) {
+            if let Some(text) = formatted_text.as_ref() {
+                out.push(ContentBlock::Text { text: text.clone() });
+            }
+            inserted_text = true;
+        }
+        out.push(block);
+    }
+    if !inserted_text && let Some(text) = formatted_text {
+        out.push(ContentBlock::Text { text });
+    }
+    out
+}
+
+fn collect_tool_result_text(blocks: &[ContentBlock], out: &mut Vec<String>) {
+    for block in blocks {
+        match block {
+            ContentBlock::Text { text } => out.push(text.clone()),
+            ContentBlock::Hint { hint } => out.push(hint.clone()),
+            ContentBlock::ToolResult { content, .. } => collect_tool_result_text(content, out),
+            _ => {}
+        }
     }
 }
 
@@ -164,8 +338,7 @@ pub async fn apply_output_budget(
         };
     }
 
-    let mut budget = max_chars;
-    let mut truncated = truncate_blocks(&original_content, &mut budget);
+    let mut truncated = truncate_blocks_with_strategy(&original_content, max_chars, is_error);
     let shown = content_chars(&truncated);
 
     let note = match store {
@@ -178,8 +351,8 @@ pub async fn apply_output_budget(
             match serde_json::to_vec(&artifact) {
                 Ok(bytes) => match store.put(bytes).await {
                     Ok(stored) => format!(
-                        "\n[output truncated: showing {shown} of {total} chars; full output stored as artifact {} at {} ({} bytes)]",
-                        stored.id, stored.location, stored.bytes
+                        "\n[output truncated: showing {shown} of {total} chars; handle blob:{}; full output stored as artifact {} at {} ({} bytes)]",
+                        stored.id, stored.id, stored.location, stored.bytes
                     ),
                     Err(e) => format!(
                         "\n[output truncated: showing {shown} of {total} chars; artifact store error: {e}]"
@@ -236,4 +409,10 @@ impl Middleware for OutputBudgetMiddleware {
 }
 
 pub mod file;
+pub mod handle;
 pub use file::{FileBlobStore, sha256_hex};
+pub use handle::{
+    ArtifactPage, ContextHandle, ContextHandleRef, DEFAULT_CONTEXT_READ_PAGE_BYTES,
+    MAX_ARTIFACT_READ_BYTES, extract_context_handle_refs, floor_char_boundary, normalize_blob_id,
+    paginate_utf8, parse_context_handle_ref, read_artifact_page,
+};

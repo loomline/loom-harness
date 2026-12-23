@@ -1,5 +1,5 @@
 use loom_core::{ContentBlock, Message};
-use loom_session::{MicroCompactionConfig, microcompact_messages};
+use loom_session::{MicroCompactionConfig, microcompact_messages, microcompact_tool_batches};
 
 fn tool_result(call_id: &str, text: &str) -> ContentBlock {
     ContentBlock::tool_result(
@@ -18,7 +18,10 @@ fn tool_message(block: ContentBlock) -> Message {
 fn default_config_is_two_turns_and_two_thousand_chars() {
     let config = MicroCompactionConfig::default();
     assert_eq!(config.keep_turns, 2);
+    assert_eq!(config.keep_batches, 5);
     assert_eq!(config.max_tool_result_chars, 2000);
+    assert_eq!(config.min_savings_tokens, 256);
+    assert!(config.protect_errors);
 }
 
 #[test]
@@ -38,6 +41,7 @@ fn recent_turns_are_intact_and_old_large_tool_results_are_truncated() {
     let config = MicroCompactionConfig {
         keep_turns: 2,
         max_tool_result_chars: 100,
+        ..MicroCompactionConfig::default()
     };
     let out = microcompact_messages(&messages, &config);
 
@@ -81,6 +85,7 @@ fn small_tool_results_and_other_blocks_are_unchanged() {
     let config = MicroCompactionConfig {
         keep_turns: 1,
         max_tool_result_chars: 100,
+        ..MicroCompactionConfig::default()
     };
     let out = microcompact_messages(&messages, &config);
     // Exactly at the limit is not greater than the limit: unchanged.
@@ -98,6 +103,7 @@ fn fewer_turns_than_keep_turns_changes_nothing() {
     let config = MicroCompactionConfig {
         keep_turns: 3,
         max_tool_result_chars: 10,
+        ..MicroCompactionConfig::default()
     };
     assert_eq!(microcompact_messages(&messages, &config), messages);
 }
@@ -119,6 +125,7 @@ fn truncation_counts_chars_not_bytes_and_preserves_error_fields() {
     let config = MicroCompactionConfig {
         keep_turns: 1,
         max_tool_result_chars: 5,
+        ..MicroCompactionConfig::default()
     };
     let out = microcompact_messages(&messages, &config);
     let expected = ContentBlock::tool_result(
@@ -161,6 +168,7 @@ fn oversized_tool_result_truncates_text_but_keeps_media_blocks() {
     let config = MicroCompactionConfig {
         keep_turns: 1,
         max_tool_result_chars: 4,
+        ..MicroCompactionConfig::default()
     };
     let out = microcompact_messages(&messages, &config);
     assert_eq!(
@@ -195,6 +203,7 @@ fn nested_tool_result_content_counts_and_truncates() {
     let config = MicroCompactionConfig {
         keep_turns: 1,
         max_tool_result_chars: 4,
+        ..MicroCompactionConfig::default()
     };
     let out = microcompact_messages(&messages, &config);
     // Nested text is walked: "abc" + "defgh" = 8 chars > 4 -> first 4 chars.
@@ -224,6 +233,7 @@ fn branch_summary_does_not_protect_or_break_recent_turns() {
     let config = MicroCompactionConfig {
         keep_turns: 2,
         max_tool_result_chars: 100,
+        ..MicroCompactionConfig::default()
     };
     let out = microcompact_messages(&messages, &config);
     assert_eq!(
@@ -273,6 +283,7 @@ fn subagent_notification_burst_does_not_evict_real_user_turns() {
     let config = MicroCompactionConfig {
         keep_turns: 2,
         max_tool_result_chars: 100,
+        ..MicroCompactionConfig::default()
     };
     let out = microcompact_messages(&messages, &config);
     assert_eq!(
@@ -303,5 +314,244 @@ fn subagent_notification_burst_does_not_evict_real_user_turns() {
         &out3[3..],
         &with_turn3[3..],
         "turn 2 and turn 3 remain fully protected despite subagent notifications"
+    );
+}
+
+#[test]
+fn legacy_microcompact_messages_never_drops_blob_handle_receipt() {
+    let sha = "ab".repeat(32);
+    let body = format!(
+        "{}\n[output truncated: showing 500 of 9000 chars; handle blob:{sha}; full output stored as artifact {sha} at /tmp/blobs/{sha} (9000 bytes)]",
+        "x".repeat(500)
+    );
+    let messages = vec![
+        Message::user("turn 1"),
+        tool_message(tool_result("call-blob", &body)),
+        Message::user("turn 2"),
+    ];
+    let config = MicroCompactionConfig {
+        keep_turns: 1,
+        max_tool_result_chars: 40,
+        ..MicroCompactionConfig::default()
+    };
+    let out = microcompact_messages(&messages, &config);
+    let text = match &out[1].content[0] {
+        ContentBlock::ToolResult { content, .. } => match &content[0] {
+            ContentBlock::Text { text } => text,
+            other => panic!("expected text, got {other:?}"),
+        },
+        other => panic!("expected tool result, got {other:?}"),
+    };
+    assert!(
+        text.contains(&format!("blob:{sha}")),
+        "legacy microcompact must retain blob receipt: {text}"
+    );
+}
+
+#[test]
+fn microcompact_tool_batches_keeps_last_five_batches_and_ignores_notifications() {
+    use loom_session::{SubagentNotificationKind, subagent_notification_message};
+
+    let mut messages = vec![Message::user("start")];
+    for batch_idx in 0..6 {
+        let call_id = format!("call-{batch_idx}");
+        let payload = format!("HEAD_{batch_idx}_{}_TAIL_{batch_idx}", "a".repeat(3_000));
+        messages.push(Message::assistant(vec![ContentBlock::tool_call(
+            &call_id,
+            "inspect",
+            serde_json::json!({}),
+        )]));
+        messages.push(Message::tool_results(vec![ContentBlock::tool_result(
+            &call_id,
+            Some("inspect".to_string()),
+            vec![ContentBlock::text(payload)],
+            false,
+        )]));
+    }
+    // Appending a burst of subagent notifications and user messages must not
+    // advance the tool-batch window or evict batch 1..5.
+    for i in 0..8 {
+        messages.push(Message::user(subagent_notification_message(
+            SubagentNotificationKind::Completed,
+            &format!("child-{i}"),
+            Some("worker"),
+            "done",
+        )));
+    }
+    messages.push(Message::user("follow up question"));
+
+    let config = MicroCompactionConfig {
+        max_tool_result_chars: 250,
+        ..MicroCompactionConfig::default()
+    };
+    let outcome = microcompact_tool_batches(
+        &messages,
+        &config,
+        |tool| tool == "inspect",
+        |call_id| Some(format!("entry-for-{call_id}")),
+    );
+    assert!(outcome.applied);
+    assert_eq!(outcome.compacted_count, 1);
+    assert!(outcome.saved_tokens >= config.min_savings_tokens);
+
+    // Batch 0 (message index 2) was compacted with head+tail and entry handle.
+    let batch0_text = match &outcome.messages[2].content[0] {
+        ContentBlock::ToolResult { content, .. } => match &content[0] {
+            ContentBlock::Text { text } => text,
+            other => panic!("expected text, got {other:?}"),
+        },
+        other => panic!("expected tool result, got {other:?}"),
+    };
+    assert!(batch0_text.starts_with("HEAD_0_"), "{batch0_text}");
+    assert!(
+        batch0_text.contains("\n... [middle omitted] ...\n"),
+        "{batch0_text}"
+    );
+    assert!(batch0_text.contains("_TAIL_0"), "{batch0_text}");
+    assert!(
+        batch0_text.contains("entry:entry-for-call-0"),
+        "{batch0_text}"
+    );
+
+    // Batches 1..5 remain completely untouched.
+    for batch_idx in 1..6 {
+        let msg_idx = 1 + batch_idx * 2 + 1;
+        assert_eq!(
+            outcome.messages[msg_idx], messages[msg_idx],
+            "batch {batch_idx} must stay intact within keep_batches=5"
+        );
+    }
+}
+
+#[test]
+fn microcompact_tool_batches_respects_min_savings_threshold() {
+    let mut messages = vec![Message::user("start")];
+    for batch_idx in 0..6 {
+        let call_id = format!("call-{batch_idx}");
+        // Only slightly above max_tool_result_chars (saved < 256 tokens = 1024 chars).
+        let payload = "x".repeat(400);
+        messages.push(Message::assistant(vec![ContentBlock::tool_call(
+            &call_id,
+            "inspect",
+            serde_json::json!({}),
+        )]));
+        messages.push(Message::tool_results(vec![ContentBlock::tool_result(
+            &call_id,
+            Some("inspect".to_string()),
+            vec![ContentBlock::text(payload)],
+            false,
+        )]));
+    }
+
+    let config = MicroCompactionConfig {
+        max_tool_result_chars: 250,
+        min_savings_tokens: 256,
+        ..MicroCompactionConfig::default()
+    };
+    let outcome = microcompact_tool_batches(&messages, &config, |_| true, |_| None);
+    assert!(!outcome.applied);
+    assert_eq!(outcome.compacted_count, 0);
+    assert_eq!(outcome.saved_tokens, 0);
+    assert_eq!(outcome.messages, messages);
+}
+
+#[test]
+fn microcompact_tool_batches_protects_errors_media_non_compactable_and_preserves_blob_handle() {
+    let sha = "cd".repeat(32);
+    let large_body = format!(
+        "BEGIN_DATA_{}_END_DATA\n[output truncated: showing 3000 of 9000 chars; handle blob:{sha}; full output stored as artifact {sha} at mem://{sha} (9000 bytes)]",
+        "z".repeat(3_000)
+    );
+    let mut messages = vec![
+        Message::user("start"),
+        Message::assistant(vec![
+            ContentBlock::tool_call("c-err", "inspect", serde_json::json!({})),
+            ContentBlock::tool_call("c-media", "inspect", serde_json::json!({})),
+            ContentBlock::tool_call("c-protected", "mutate", serde_json::json!({})),
+            ContentBlock::tool_call("c-blob", "inspect", serde_json::json!({})),
+        ]),
+        Message::tool_results(vec![
+            ContentBlock::tool_result(
+                "c-err",
+                Some("inspect".to_string()),
+                vec![ContentBlock::text("E".repeat(4_000))],
+                true,
+            ),
+            ContentBlock::tool_result(
+                "c-media",
+                Some("inspect".to_string()),
+                vec![
+                    ContentBlock::text("M".repeat(4_000)),
+                    ContentBlock::image("image/png", "AAAA"),
+                ],
+                false,
+            ),
+            ContentBlock::tool_result(
+                "c-protected",
+                Some("mutate".to_string()),
+                vec![ContentBlock::text("P".repeat(4_000))],
+                false,
+            ),
+            ContentBlock::tool_result(
+                "c-blob",
+                Some("inspect".to_string()),
+                vec![ContentBlock::text(large_body)],
+                false,
+            ),
+        ]),
+    ];
+
+    // Add 5 newer batches so batch 0 becomes eligible.
+    for i in 1..=5 {
+        let id = format!("recent-{i}");
+        messages.push(Message::assistant(vec![ContentBlock::tool_call(
+            &id,
+            "inspect",
+            serde_json::json!({}),
+        )]));
+        messages.push(Message::tool_results(vec![ContentBlock::tool_result(
+            &id,
+            Some("inspect".to_string()),
+            vec![ContentBlock::text("ok")],
+            false,
+        )]));
+    }
+
+    let config = MicroCompactionConfig {
+        keep_batches: 5,
+        max_tool_result_chars: 300,
+        min_savings_tokens: 256,
+        protect_errors: true,
+        ..MicroCompactionConfig::default()
+    };
+    let outcome = microcompact_tool_batches(
+        &messages,
+        &config,
+        |tool| tool == "inspect",
+        |call_id| Some(format!("entry-{call_id}")),
+    );
+    assert!(outcome.applied);
+    assert_eq!(outcome.compacted_count, 1);
+
+    // Error, media, and non-compactable tool results stay untouched.
+    assert_eq!(outcome.messages[2].content[0], messages[2].content[0]);
+    assert_eq!(outcome.messages[2].content[1], messages[2].content[1]);
+    assert_eq!(outcome.messages[2].content[2], messages[2].content[2]);
+
+    // Eligible tool result with existing blob handle preserves blob:<sha> and
+    // keeps head + tail of the payload.
+    let blob_text = match &outcome.messages[2].content[3] {
+        ContentBlock::ToolResult { content, .. } => match &content[0] {
+            ContentBlock::Text { text } => text,
+            other => panic!("expected text, got {other:?}"),
+        },
+        other => panic!("expected tool result, got {other:?}"),
+    };
+    assert!(blob_text.starts_with("BEGIN_DATA_"), "{blob_text}");
+    assert!(blob_text.contains("_END_DATA"), "{blob_text}");
+    assert!(blob_text.contains(&format!("blob:{sha}")), "{blob_text}");
+    assert!(
+        !blob_text.contains("entry:entry-c-blob"),
+        "existing blob handle takes precedence over entry handle: {blob_text}"
     );
 }

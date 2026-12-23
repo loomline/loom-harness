@@ -78,8 +78,8 @@ pub use retry::{RetryConfig, RetryMiddleware, backoff_delay};
 pub use run::{RunHandle, SteerHandle};
 pub use streaming_json::{StreamingJsonParser, parse_partial_json};
 pub use tool::{
-    ExecutionMode, Tool, ToolAnnotations, ToolContext, ToolDefinition, ToolExposure, ToolOrigin,
-    ToolScope, ToolSpec, ToolUpdateSender, parse_tool_args, schema_for,
+    ExecutionMode, ResultCompactability, Tool, ToolAnnotations, ToolContext, ToolDefinition,
+    ToolExposure, ToolOrigin, ToolScope, ToolSpec, ToolUpdateSender, parse_tool_args, schema_for,
 };
 pub use tool_validate::{coerce_tool_arguments, validate_tool_arguments};
 pub use toolkit::{SearchOutcome, ToolGroup, Toolkit};

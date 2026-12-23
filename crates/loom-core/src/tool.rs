@@ -195,6 +195,20 @@ impl<'de> Deserialize<'de> for ToolOrigin {
     }
 }
 
+/// Policy hint for whether older non-error, non-media results from a tool may
+/// be microcompacted in request projections. Never sent to providers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResultCompactability {
+    /// Compactable when `annotations.read_only_hint` is true; protected otherwise.
+    #[default]
+    Default,
+    /// Explicitly safe to microcompact older non-error, non-media results.
+    Compactable,
+    /// Never microcompacted; preserved until durable compaction.
+    Protected,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolSpec {
     pub name: String,
@@ -207,6 +221,22 @@ pub struct ToolSpec {
     pub namespace: Option<String>,
     pub default_active: bool,
     pub annotations: ToolAnnotations,
+    pub result_compactability: ResultCompactability,
+}
+
+impl ToolSpec {
+    pub fn with_result_compactability(mut self, mode: ResultCompactability) -> Self {
+        self.result_compactability = mode;
+        self
+    }
+
+    pub fn is_result_compactable(&self) -> bool {
+        match self.result_compactability {
+            ResultCompactability::Default => self.annotations.read_only_hint,
+            ResultCompactability::Compactable => true,
+            ResultCompactability::Protected => false,
+        }
+    }
 }
 
 /// Handle a tool uses to stream progress updates while it runs. Updates are
@@ -317,6 +347,12 @@ pub trait Tool: Send + Sync {
         ToolAnnotations::default()
     }
 
+    /// Policy hint for whether older non-error, non-media results from this
+    /// tool may be microcompacted. Never sent to providers.
+    fn result_compactability(&self) -> ResultCompactability {
+        ResultCompactability::Default
+    }
+
     /// Whether the tool only observes state. Permission policies use this to
     /// distinguish read-only calls from mutating ones.
     fn is_read_only(&self) -> bool {
@@ -340,6 +376,7 @@ pub trait Tool: Send + Sync {
             namespace: self.namespace().map(str::to_string),
             default_active: self.default_active(),
             annotations: self.annotations(),
+            result_compactability: self.result_compactability(),
         }
     }
 
@@ -416,5 +453,64 @@ mod tests {
         assert_eq!(encoded["workdir_arg"], serde_json::json!("workdir"));
         let decoded: ToolAnnotations = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded, with_workdir);
+    }
+
+    #[test]
+    fn result_compactability_serde_roundtrip() {
+        for (variant, wire) in [
+            (ResultCompactability::Default, "default"),
+            (ResultCompactability::Compactable, "compactable"),
+            (ResultCompactability::Protected, "protected"),
+        ] {
+            let encoded = serde_json::to_value(variant).unwrap();
+            assert_eq!(encoded, serde_json::json!(wire));
+            let decoded: ResultCompactability = serde_json::from_value(encoded).unwrap();
+            assert_eq!(decoded, variant);
+        }
+        assert_eq!(
+            ResultCompactability::default(),
+            ResultCompactability::Default
+        );
+    }
+
+    #[test]
+    fn tool_spec_result_compactability_resolves_annotations_and_overrides() {
+        let base = ToolSpec {
+            name: "sample".to_string(),
+            description: "sample tool".to_string(),
+            parameters: serde_json::json!({"type": "object"}),
+            timeout: None,
+            execution_mode: ExecutionMode::Parallel,
+            exposure: ToolExposure::Direct,
+            namespace: None,
+            default_active: true,
+            annotations: ToolAnnotations::default(),
+            result_compactability: ResultCompactability::Default,
+        };
+        assert!(!base.is_result_compactable());
+
+        let read_only = ToolSpec {
+            annotations: ToolAnnotations {
+                read_only_hint: true,
+                ..ToolAnnotations::default()
+            },
+            ..base.clone()
+        };
+        assert!(read_only.is_result_compactable());
+
+        let explicit_compactable = base
+            .clone()
+            .with_result_compactability(ResultCompactability::Compactable);
+        assert!(explicit_compactable.is_result_compactable());
+
+        let explicit_protected = read_only
+            .clone()
+            .with_result_compactability(ResultCompactability::Protected);
+        assert!(!explicit_protected.is_result_compactable());
+
+        let def = ToolDefinition::from(&explicit_compactable);
+        let def_json = serde_json::to_value(&def).unwrap();
+        assert!(def_json.get("result_compactability").is_none());
+        assert!(def_json.get("annotations").is_none());
     }
 }

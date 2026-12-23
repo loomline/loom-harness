@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 
 use loom_core::{
     Agent, AgentEndReason, AgentEvent, CancellationToken, ContentBlock, Message, ModelEvent,
-    PermissionDecision, PermissionMode, PermissionPolicy, PermissionRequest, Tool, ToolAnnotations,
-    ToolContext, ToolResult,
+    PermissionDecision, PermissionMode, PermissionPolicy, PermissionRequest, ResultCompactability,
+    Tool, ToolAnnotations, ToolContext, ToolDefinition, ToolResult,
 };
 use loom_testing::ScriptedProvider;
 
@@ -179,4 +179,85 @@ fn permission_request_new_defaults_annotations_and_with_annotations_round_trips(
     }))
     .unwrap();
     assert_eq!(minimal.annotations, ToolAnnotations::default());
+}
+
+struct CompactabilityTool {
+    read_only: bool,
+    mode: ResultCompactability,
+}
+
+#[async_trait]
+impl Tool for CompactabilityTool {
+    fn name(&self) -> &str {
+        "custom_probe"
+    }
+
+    fn description(&self) -> &str {
+        "probes compactability"
+    }
+
+    fn parameters(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    fn annotations(&self) -> ToolAnnotations {
+        ToolAnnotations {
+            read_only_hint: self.read_only,
+            ..ToolAnnotations::default()
+        }
+    }
+
+    fn result_compactability(&self) -> ResultCompactability {
+        self.mode
+    }
+
+    async fn execute(&self, _args: Value, _ctx: ToolContext) -> ToolResult {
+        ToolResult::text("ok")
+    }
+}
+
+#[test]
+fn tool_result_compactability_populates_spec_and_never_leaks_to_definition() {
+    let default_mutating = CompactabilityTool {
+        read_only: false,
+        mode: ResultCompactability::Default,
+    }
+    .spec();
+    assert_eq!(
+        default_mutating.result_compactability,
+        ResultCompactability::Default
+    );
+    assert!(!default_mutating.is_result_compactable());
+
+    let default_read_only = CompactabilityTool {
+        read_only: true,
+        mode: ResultCompactability::Default,
+    }
+    .spec();
+    assert!(default_read_only.is_result_compactable());
+
+    let forced_compactable = CompactabilityTool {
+        read_only: false,
+        mode: ResultCompactability::Compactable,
+    }
+    .spec();
+    assert!(forced_compactable.is_result_compactable());
+
+    let forced_protected = CompactabilityTool {
+        read_only: true,
+        mode: ResultCompactability::Protected,
+    }
+    .spec();
+    assert!(!forced_protected.is_result_compactable());
+
+    let definition = ToolDefinition::from(&forced_compactable);
+    let wire = serde_json::to_value(&definition).unwrap();
+    assert_eq!(
+        wire,
+        json!({
+            "name": "custom_probe",
+            "description": "probes compactability",
+            "parameters": {"type": "object"}
+        })
+    );
 }

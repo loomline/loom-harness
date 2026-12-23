@@ -602,6 +602,7 @@ mod tests {
             MicroCompactionConfig {
                 keep_turns: 1,
                 max_tool_result_chars: 32,
+                ..MicroCompactionConfig::default()
             },
         );
         let prompt = SystemPrompt::default();

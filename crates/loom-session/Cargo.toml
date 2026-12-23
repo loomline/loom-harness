@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 async-trait = "0.1"
+loom-artifacts = { path = "../loom-artifacts" }
 loom-compaction = { path = "../loom-compaction" }
 loom-core = { path = "../loom-core" }
 serde = { version = "1", features = ["derive"] }
