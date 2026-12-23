@@ -147,16 +147,33 @@ fn policy_preserves_entry_order_and_converts_prompt_sections() {
 #[test]
 fn size_cap_truncates_on_character_boundary_and_sets_flag() {
     let dir = tempdir().unwrap();
-    write(&dir.path().join("LIMIT.md"), "abcdefghij");
+    write(
+        &dir.path().join("LIMIT.md"),
+        "abcdefghijklmnopqrstuvwxyz0123456789",
+    );
+    // Strict byte cap including the 20-byte `\n[context truncated]` marker:
+    // 24 bytes = 4 content bytes + 20 marker bytes.
     let policy = ContextFilePolicy::new([
-        ContextFileEntry::nearest("limit", "Limit", "LIMIT.md").with_max_bytes(4)
+        ContextFileEntry::nearest("limit", "Limit", "LIMIT.md").with_max_bytes(24)
     ]);
     let section = load_context_files(dir.path(), None, true, &policy)
         .sections
         .remove(0);
     assert!(section.truncated);
     assert_eq!(section.body, "abcd\n[context truncated]");
+    assert!(section.body.len() <= 24);
 
+    // Even a cap smaller than the marker itself never exceeds `max_bytes`.
+    let tiny = ContextFilePolicy::new([
+        ContextFileEntry::nearest("limit", "Limit", "LIMIT.md").with_max_bytes(4)
+    ]);
+    let section = load_context_files(dir.path(), None, true, &tiny)
+        .sections
+        .remove(0);
+    assert!(section.truncated);
+    assert!(section.body.len() <= 4);
+
+    write(&dir.path().join("LIMIT.md"), "abcdefghij");
     let exact = ContextFilePolicy::new([
         ContextFileEntry::nearest("limit", "Limit", "LIMIT.md").with_max_bytes(10)
     ]);
@@ -166,15 +183,18 @@ fn size_cap_truncates_on_character_boundary_and_sets_flag() {
     assert!(!section.truncated);
     assert_eq!(section.body, "abcdefghij");
 
-    write(&dir.path().join("LIMIT.md"), "ééé");
+    // 12 * 2 = 24 bytes of 2-byte UTF-8 chars; cap 23 leaves 3 content bytes,
+    // which must floor to a char boundary (2 bytes = "é") + 20-byte marker.
+    write(&dir.path().join("LIMIT.md"), &"é".repeat(12));
     let multi = ContextFilePolicy::new([
-        ContextFileEntry::nearest("limit", "Limit", "LIMIT.md").with_max_bytes(3)
+        ContextFileEntry::nearest("limit", "Limit", "LIMIT.md").with_max_bytes(23)
     ]);
     let section = load_context_files(dir.path(), None, true, &multi)
         .sections
         .remove(0);
     assert!(section.truncated);
     assert_eq!(section.body, "é\n[context truncated]");
+    assert!(section.body.len() <= 23);
 
     let unlimited =
         ContextFilePolicy::new([
@@ -184,7 +204,7 @@ fn size_cap_truncates_on_character_boundary_and_sets_flag() {
         .sections
         .remove(0);
     assert!(!section.truncated);
-    assert_eq!(section.body, "ééé");
+    assert_eq!(section.body, "é".repeat(12));
 
     let defaults = ContextFileEntry::nearest("limit", "Limit", "LIMIT.md");
     assert_eq!(defaults.max_bytes, Some(DEFAULT_CONTEXT_MAX_BYTES));

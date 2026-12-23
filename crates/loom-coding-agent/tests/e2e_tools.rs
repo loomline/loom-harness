@@ -151,6 +151,8 @@ async fn six_builtin_tools_end_to_end() {
         "delegate",
         "send_message",
         "stop_subagent",
+        "context_read",
+        "context_search",
     ];
     // The bundled loom-goal package is enabled by default when scripting is
     // compiled in and appends its main-scope goal tools after built-ins.
