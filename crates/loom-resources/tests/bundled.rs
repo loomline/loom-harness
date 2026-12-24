@@ -60,7 +60,7 @@ fn loads_directory_and_file_skills_and_prompt_templates() {
     assert_eq!(set.skill("guide").unwrap().source, ResourceSource::Project);
     assert_eq!(
         set.skill("guide").unwrap().path,
-        pkg.join("skills/guide/SKILL.md")
+        fs::canonicalize(pkg.join("skills/guide/SKILL.md")).unwrap()
     );
     let review = set.template("review").unwrap();
     assert_eq!(review.description.as_deref(), Some("Review the diff"));

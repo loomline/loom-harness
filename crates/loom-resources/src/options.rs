@@ -80,11 +80,12 @@ impl ResourceLoadOptions {
     }
 }
 
-/// Rendered skill metadata block plus truncation accounting.
+/// Rendered skill metadata block plus degradation and truncation accounting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillsMetadataRender {
     pub body: Option<String>,
     pub included_count: usize,
+    pub degraded_count: usize,
     pub omitted_count: usize,
     pub total_bytes: usize,
 }

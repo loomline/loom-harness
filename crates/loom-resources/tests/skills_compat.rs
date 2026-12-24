@@ -118,7 +118,7 @@ fn agents_skills_precedence_trust_gating_dedup_and_helper_dirs() {
     // Helper dirs starting with `.` or `_` must be ignored without errors.
     write_file(&project_agents.join(".git/config"), "ignored");
     write_file(&project_agents.join("_shared/README.md"), "ignored");
-    // Ordinary subdir without SKILL.md emits MissingSkillFile diagnostic.
+    // Ordinary subdir without SKILL.md is silently skipped (no error or diagnostic).
     fs::create_dir_all(project_agents.join("empty-helper")).unwrap();
 
     let layout = WorkspaceLayout::new(&workspace, ".state").with_config_dir(&config);
@@ -169,8 +169,11 @@ fn agents_skills_precedence_trust_gating_dedup_and_helper_dirs() {
     // Trusted: full precedence chain + 5 collisions for `shared`.
     let trusted = DefaultResourceLoader::with_options(options).load(&layout, true);
     let shared = trusted.skill("shared").unwrap();
+    let canonical_project_extra_skill = fs::canonicalize(project_extra.join("s/SKILL.md")).unwrap();
+    let canonical_project_agents_skill =
+        fs::canonicalize(project_agents.join("s/SKILL.md")).unwrap();
     assert_eq!(shared.description, "project-extra");
-    assert_eq!(shared.path, project_extra.join("s/SKILL.md"));
+    assert_eq!(shared.path, canonical_project_extra_skill);
 
     let collisions: Vec<&ResourceDiagnostic> = trusted
         .diagnostics
@@ -181,16 +184,19 @@ fn agents_skills_precedence_trust_gating_dedup_and_helper_dirs() {
         .collect();
     assert_eq!(collisions.len(), 5, "{collisions:?}");
     assert!(collisions.iter().any(|d| {
-        d.path == project_extra.join("s/SKILL.md")
-            && d.replaced_path.as_deref() == Some(project_agents.join("s/SKILL.md").as_path())
+        d.path == canonical_project_extra_skill
+            && d.replaced_path.as_deref() == Some(canonical_project_agents_skill.as_path())
     }));
     assert!(
-        trusted
+        !trusted
             .diagnostics
             .iter()
             .any(|d| d.code == ResourceDiagnosticCode::MissingSkillFile
-                && d.path.ends_with("empty-helper/SKILL.md"))
+                && d.path.ends_with("empty-helper/SKILL.md")),
+        "ordinary empty subdir must be silently skipped: {:?}",
+        trusted.diagnostics
     );
+    assert!(trusted.errors.is_empty(), "{:?}", trusted.errors);
     assert!(
         !trusted
             .diagnostics
@@ -232,30 +238,53 @@ fn metadata_budget_truncates_on_whole_entry_boundaries_and_handles_utf8() {
     }
     let full = set.render_skills_metadata(None);
     assert_eq!(full.included_count, 9);
+    assert_eq!(full.degraded_count, 0);
     assert_eq!(full.omitted_count, 0);
     let body = full.body.unwrap();
     assert!(!body.contains("skill-0"));
     assert!(body.contains("skill-1"));
     assert!(body.contains("skill-9"));
 
-    let budget = 450;
-    let truncated = set.render_skills_metadata(Some(budget));
+    // Mid budget triggers fair degradation to name-only before omitting entries.
+    let mid_budget = 450;
+    let degraded = set.render_skills_metadata(Some(mid_budget));
+    assert_eq!(degraded.included_count, 9);
+    assert!(degraded.degraded_count > 0 && degraded.degraded_count <= 9);
+    assert_eq!(degraded.omitted_count, 0);
+    let d_body = degraded.body.unwrap();
+    assert!(
+        d_body.len() <= mid_budget,
+        "len {} > {mid_budget}: {d_body}",
+        d_body.len()
+    );
+    assert!(
+        d_body.contains("shown as name-only due to metadata budget; use /skill:<name> to invoke")
+    );
+    assert_eq!(degraded.total_bytes, d_body.len());
+    assert_eq!(DEFAULT_SKILLS_METADATA_MAX_BYTES, 16 * 1024);
+
+    // Every included line is either an intact full entry or an intact name-only entry.
+    for line in d_body.lines().filter(|l| l.starts_with("- skill-")) {
+        assert!(
+            line.ends_with(')') || !line.contains(':'),
+            "truncated line: {line}"
+        );
+    }
+
+    // Tighter budget forces omission after degrading all entries to name-only.
+    let tight_budget = 140;
+    let truncated = set.render_skills_metadata(Some(tight_budget));
     assert!(truncated.included_count > 0 && truncated.included_count < 9);
     assert_eq!(truncated.included_count + truncated.omitted_count, 9);
+    assert_eq!(truncated.degraded_count, truncated.included_count);
     let t_body = truncated.body.unwrap();
     assert!(
-        t_body.len() <= budget,
-        "len {} > {budget}: {t_body}",
+        t_body.len() <= tight_budget,
+        "len {} > {tight_budget}: {t_body}",
         t_body.len()
     );
     assert!(t_body.contains("omitted due to metadata budget; use /skill:<name> to invoke"));
     assert_eq!(truncated.total_bytes, t_body.len());
-    assert_eq!(DEFAULT_SKILLS_METADATA_MAX_BYTES, 16 * 1024);
-
-    // Every included line is intact (no mid-line truncation).
-    for line in t_body.lines().filter(|l| l.starts_with("- skill-")) {
-        assert!(line.ends_with(')'), "truncated line: {line}");
-    }
 }
 
 #[test]

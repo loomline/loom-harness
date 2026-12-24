@@ -330,7 +330,7 @@ impl RuntimeSession {
     pub fn skills_metadata_budget(&self) -> Option<usize> {
         self.hook_config
             .skills_metadata_max_bytes
-            .unwrap_or(Some(loom_resources::DEFAULT_SKILLS_METADATA_MAX_BYTES))
+            .unwrap_or(self.resources.metadata_budget_bytes)
     }
 
     /// Combined, deduplicated, deterministically sorted resource diagnostics
@@ -360,10 +360,11 @@ impl RuntimeSession {
         }
         let budget = self.skills_metadata_budget();
         let render = self.resources.render_skills_metadata(budget);
-        if render.omitted_count > 0
+        if (render.omitted_count > 0 || render.degraded_count > 0)
             && let Some(max_bytes) = budget
         {
-            diagnostics.push(ResourceDiagnostic::metadata_truncated(
+            diagnostics.push(ResourceDiagnostic::metadata_budget_exceeded(
+                render.degraded_count,
                 render.omitted_count,
                 max_bytes,
             ));

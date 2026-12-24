@@ -279,9 +279,10 @@ async fn run_command_expands_skill_with_directory_and_args() {
         Some(provider),
         RuntimeHooks::new(),
     );
+    let expected_dir = std::fs::canonicalize(&skill_dir).unwrap();
     let expanded = session.run_command("review", "src/main.rs").await.unwrap();
     assert!(
-        expanded.contains(&format!("Skill directory: {}", skill_dir.display())),
+        expanded.contains(&format!("Skill directory: {}", expected_dir.display())),
         "{expanded}"
     );
     assert!(expanded.contains("Check scripts/check.sh."), "{expanded}");

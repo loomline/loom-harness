@@ -140,3 +140,69 @@ async fn secondary_host_configures_agents_skills_diagnostics_and_skill_prefix() 
         .expect("resource_diagnostics in session_info.metadata");
     assert_eq!(meta_diags.len(), diags.len());
 }
+
+#[tokio::test]
+async fn secondary_host_emits_metadata_truncated_diagnostic_when_entries_degrade_to_name_only() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    let config_dir = dir.path().join("config");
+    fs::create_dir_all(&workspace).unwrap();
+
+    write_file(
+        &config_dir.join("skills/alpha/SKILL.md"),
+        &format!(
+            "---\nname: alpha\ndescription: Alpha skill {}\n---\nALPHA BODY\n",
+            "x".repeat(120)
+        ),
+    );
+    write_file(
+        &config_dir.join("skills/beta/SKILL.md"),
+        &format!(
+            "---\nname: beta\ndescription: Beta skill {}\n---\nBETA BODY\n",
+            "y".repeat(120)
+        ),
+    );
+
+    // Configure budget via `ResourceLoadOptions` (without setting
+    // `RuntimeHooks::with_skills_metadata_max_bytes`) so both skills degrade to
+    // name-only (`degraded_count == 2, omitted_count == 0`).
+    let loader = Arc::new(DefaultResourceLoader::with_options(
+        ResourceLoadOptions::new().with_metadata_budget_bytes(Some(140)),
+    ));
+    let config = RuntimeConfig {
+        model: Some("test-model".to_string()),
+        provider: Some("openai".to_string()),
+        ..RuntimeConfig::default()
+    };
+    let session = EmbeddingBuilder::new(&workspace)
+        .with_config(config)
+        .with_state_dir_name(".host")
+        .with_config_dir(&config_dir)
+        .with_model_catalog(loom_providers::ModelCatalog::builtin())
+        .with_provider(Arc::new(ScriptedProvider::new(vec![])))
+        .with_resource_loader(loader)
+        .without_extensions()
+        .build_session()
+        .unwrap();
+
+    let render = session
+        .session()
+        .resources()
+        .render_skills_metadata_default();
+    assert_eq!(render.included_count, 2);
+    assert_eq!(render.degraded_count, 2);
+    assert_eq!(render.omitted_count, 0);
+    assert!(render.total_bytes <= 140);
+
+    let backend = RuntimeSessionBackend::new(session.into_session());
+    let diags = backend.resource_diagnostics();
+    let truncated = diags
+        .iter()
+        .find(|d| d.code == ResourceDiagnosticCode::MetadataTruncated.as_str())
+        .expect("degraded-only S0 render must emit MetadataTruncated diagnostic");
+    assert!(
+        truncated.message.contains("degraded to name-only"),
+        "{}",
+        truncated.message
+    );
+}

@@ -106,6 +106,23 @@ impl ResourceDiagnostic {
         }
     }
 
+    pub fn error(
+        kind: Option<ResourceKind>,
+        name: Option<String>,
+        path: impl Into<PathBuf>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            code: ResourceDiagnosticCode::Other,
+            severity: ResourceDiagnosticSeverity::Error,
+            kind,
+            name,
+            path: path.into(),
+            replaced_path: None,
+            message: message.into(),
+        }
+    }
+
     pub fn missing_skill_file(path: impl Into<PathBuf>, message: impl Into<String>) -> Self {
         Self {
             code: ResourceDiagnosticCode::MissingSkillFile,
@@ -119,6 +136,28 @@ impl ResourceDiagnostic {
     }
 
     pub fn metadata_truncated(omitted_count: usize, max_bytes: usize) -> Self {
+        Self::metadata_budget_exceeded(0, omitted_count, max_bytes)
+    }
+
+    pub fn metadata_budget_exceeded(
+        degraded_count: usize,
+        omitted_count: usize,
+        max_bytes: usize,
+    ) -> Self {
+        let message = match (degraded_count, omitted_count) {
+            (0, omitted) => format!(
+                "{omitted} skill metadata entr{} omitted to fit {max_bytes}-byte budget; invoke via /skill:<name>",
+                if omitted == 1 { "y" } else { "ies" }
+            ),
+            (degraded, 0) => format!(
+                "{degraded} skill metadata entr{} degraded to name-only to fit {max_bytes}-byte budget; invoke via /skill:<name>",
+                if degraded == 1 { "y" } else { "ies" }
+            ),
+            (degraded, omitted) => format!(
+                "{degraded} skill metadata entr{} degraded to name-only and {omitted} omitted to fit {max_bytes}-byte budget; invoke via /skill:<name>",
+                if degraded == 1 { "y" } else { "ies" }
+            ),
+        };
         Self {
             code: ResourceDiagnosticCode::MetadataTruncated,
             severity: ResourceDiagnosticSeverity::Warning,
@@ -126,10 +165,7 @@ impl ResourceDiagnostic {
             name: None,
             path: PathBuf::from("<skills-metadata>"),
             replaced_path: None,
-            message: format!(
-                "{omitted_count} skill metadata entr{} omitted to fit {max_bytes}-byte budget; invoke via /skill:<name>",
-                if omitted_count == 1 { "y" } else { "ies" }
-            ),
+            message,
         }
     }
 

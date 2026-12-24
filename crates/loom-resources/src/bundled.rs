@@ -9,9 +9,9 @@ use crate::diagnostics::{ResourceDiagnostic, sort_diagnostics};
 use crate::filter::ResourceKind;
 use crate::frontmatter::parse_markdown;
 use crate::resources::{
-    PromptTemplate, ResourceError, ResourceSet, ResourceSource, Skill, Theme,
-    is_ignored_skill_subdir, parse_allowed_tools, parse_theme_content, required_field,
-    validate_skill_description, validate_skill_name,
+    DEFAULT_SKILLS_METADATA_MAX_BYTES, PromptTemplate, ResourceError, ResourceSet, ResourceSource,
+    Skill, Theme, is_ignored_skill_subdir, parse_skill_markdown, parse_theme_content,
+    push_diagnostic_error, push_parse_error,
 };
 
 /// Loads a package's manifest-declared skills and prompt templates relative to
@@ -79,28 +79,39 @@ pub fn load_package_resources_with_themes(
         themes: theme_map.into_values().collect(),
         errors,
         diagnostics,
+        metadata_budget_bytes: Some(DEFAULT_SKILLS_METADATA_MAX_BYTES),
     }
 }
 
 fn resolve_relative(
     package_dir: &Path,
     relative: &str,
+    kind: ResourceKind,
     errors: &mut Vec<ResourceError>,
+    diagnostics: &mut Vec<ResourceDiagnostic>,
 ) -> Option<PathBuf> {
     let reported = package_dir.join(relative);
     if relative.is_empty() || relative.contains('\0') {
-        errors.push(ResourceError::new(
+        push_diagnostic_error(
+            errors,
+            diagnostics,
+            Some(kind),
+            None,
             package_dir,
             format!("invalid bundled resource path `{relative}`"),
-        ));
+        );
         return None;
     }
     let path = Path::new(relative);
     if path.is_absolute() {
-        errors.push(ResourceError::new(
+        push_diagnostic_error(
+            errors,
+            diagnostics,
+            Some(kind),
+            None,
             &reported,
             format!("invalid bundled resource path `{relative}`: must be relative"),
-        ));
+        );
         return None;
     }
     let components: Vec<Component<'_>> = path
@@ -108,73 +119,104 @@ fn resolve_relative(
         .filter(|component| !matches!(component, Component::CurDir))
         .collect();
     if components.is_empty() {
-        errors.push(ResourceError::new(
+        push_diagnostic_error(
+            errors,
+            diagnostics,
+            Some(kind),
+            None,
             &reported,
             format!("invalid bundled resource path `{relative}`: does not name a file"),
-        ));
+        );
         return None;
     }
     let mut current = package_dir.to_path_buf();
     for (index, component) in components.iter().enumerate() {
         let Component::Normal(part) = component else {
-            errors.push(ResourceError::new(
+            push_diagnostic_error(
+                errors,
+                diagnostics,
+                Some(kind),
+                None,
                 &reported,
                 format!("invalid bundled resource path `{relative}`: escapes package directory"),
-            ));
+            );
             return None;
         };
         current.push(part);
         let meta = match fs::symlink_metadata(&current) {
             Ok(meta) => meta,
             Err(err) => {
-                errors.push(ResourceError::new(
-                    &current,
-                    format!("failed to read bundled resource: {err}"),
-                ));
+                let message = format!("failed to read bundled resource: {err}");
+                if kind == ResourceKind::Skill && err.kind() == std::io::ErrorKind::NotFound {
+                    errors.push(ResourceError::new(&current, message.clone()));
+                    diagnostics.push(ResourceDiagnostic::missing_skill_file(&current, message));
+                } else {
+                    push_diagnostic_error(errors, diagnostics, Some(kind), None, &current, message);
+                }
                 return None;
             }
         };
         if meta.file_type().is_symlink() {
-            errors.push(ResourceError::new(
+            push_diagnostic_error(
+                errors,
+                diagnostics,
+                Some(kind),
+                None,
                 &current,
                 "symbolic links are not allowed in bundled resources",
-            ));
+            );
             return None;
         }
         let last = index + 1 == components.len();
         if !last && !meta.is_dir() {
-            errors.push(ResourceError::new(
+            push_diagnostic_error(
+                errors,
+                diagnostics,
+                Some(kind),
+                None,
                 &current,
                 "bundled resource path component is not a directory",
-            ));
+            );
             return None;
         }
     }
     let canonical_root = match fs::canonicalize(package_dir) {
         Ok(root) => root,
         Err(err) => {
-            errors.push(ResourceError::new(
+            push_diagnostic_error(
+                errors,
+                diagnostics,
+                Some(kind),
+                None,
                 package_dir,
                 format!("failed to resolve package directory: {err}"),
-            ));
+            );
             return None;
         }
     };
     let canonical = match fs::canonicalize(&current) {
         Ok(path) => path,
         Err(err) => {
-            errors.push(ResourceError::new(
+            push_diagnostic_error(
+                errors,
+                diagnostics,
+                Some(kind),
+                None,
                 &current,
                 format!("failed to resolve bundled resource: {err}"),
-            ));
+            );
             return None;
         }
     };
     if !canonical.starts_with(&canonical_root) {
-        errors.push(ResourceError::new(
+        push_diagnostic_error(
+            errors,
+            diagnostics,
+            Some(kind),
+            None,
             &current,
             format!("bundled resource `{relative}` escapes the package directory"),
-        ));
+        );
         return None;
     }
     Some(current)
@@ -183,60 +225,86 @@ fn resolve_relative(
 fn require_regular_file(
     path: &Path,
     package_dir: &Path,
+    kind: ResourceKind,
     errors: &mut Vec<ResourceError>,
-) -> Option<()> {
+    diagnostics: &mut Vec<ResourceDiagnostic>,
+) -> Option<PathBuf> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(err) => {
-            errors.push(ResourceError::new(
+            push_diagnostic_error(
+                errors,
+                diagnostics,
+                Some(kind),
+                None,
                 path,
                 format!("failed to read bundled resource: {err}"),
-            ));
+            );
             return None;
         }
     };
     if meta.file_type().is_symlink() {
-        errors.push(ResourceError::new(
+        push_diagnostic_error(
+            errors,
+            diagnostics,
+            Some(kind),
+            None,
             path,
             "symbolic links are not allowed in bundled resources",
-        ));
+        );
         return None;
     }
     if !meta.is_file() {
-        errors.push(ResourceError::new(
+        push_diagnostic_error(
+            errors,
+            diagnostics,
+            Some(kind),
+            None,
             path,
             "bundled resource is not a regular file",
-        ));
+        );
         return None;
     }
     let canonical_root = match fs::canonicalize(package_dir) {
         Ok(root) => root,
         Err(err) => {
-            errors.push(ResourceError::new(
+            push_diagnostic_error(
+                errors,
+                diagnostics,
+                Some(kind),
+                None,
                 package_dir,
                 format!("failed to resolve package directory: {err}"),
-            ));
+            );
             return None;
         }
     };
     let canonical = match fs::canonicalize(path) {
         Ok(path) => path,
         Err(err) => {
-            errors.push(ResourceError::new(
+            push_diagnostic_error(
+                errors,
+                diagnostics,
+                Some(kind),
+                None,
                 path,
                 format!("failed to resolve bundled resource: {err}"),
-            ));
+            );
             return None;
         }
     };
     if !canonical.starts_with(&canonical_root) {
-        errors.push(ResourceError::new(
+        push_diagnostic_error(
+            errors,
+            diagnostics,
+            Some(kind),
+            None,
             path,
             "bundled resource escapes the package directory",
-        ));
+        );
         return None;
     }
-    Some(())
+    Some(canonical)
 }
 
 fn markdown_extension(path: &Path) -> bool {
@@ -251,124 +319,46 @@ fn load_bundled_skill_file(
     errors: &mut Vec<ResourceError>,
     diagnostics: &mut Vec<ResourceDiagnostic>,
 ) -> bool {
-    if require_regular_file(&skill_path, package_dir, errors).is_none() {
+    let Some(canonical_path) = require_regular_file(
+        &skill_path,
+        package_dir,
+        ResourceKind::Skill,
+        errors,
+        diagnostics,
+    ) else {
         return false;
-    }
-    let content = match fs::read_to_string(&skill_path) {
+    };
+    let content = match fs::read_to_string(&canonical_path) {
         Ok(content) => content,
         Err(err) => {
-            let message = format!("failed to read file: {err}");
-            errors.push(ResourceError::new(&skill_path, message.clone()));
-            diagnostics.push(ResourceDiagnostic::parse_error(
-                ResourceKind::Skill,
+            push_diagnostic_error(
+                errors,
+                diagnostics,
+                Some(ResourceKind::Skill),
                 None,
-                &skill_path,
-                message,
-            ));
+                &canonical_path,
+                format!("failed to read file: {err}"),
+            );
             return false;
         }
     };
-    let parsed = match parse_markdown(&content) {
-        Ok(parsed) => parsed,
-        Err(message) => {
-            errors.push(ResourceError::new(&skill_path, message.clone()));
-            diagnostics.push(ResourceDiagnostic::parse_error(
+    let skill = match parse_skill_markdown(&content, source, canonical_path.clone()) {
+        Ok(skill) => skill,
+        Err((name, message)) => {
+            push_parse_error(
+                errors,
+                diagnostics,
                 ResourceKind::Skill,
-                None,
-                &skill_path,
+                name,
+                &canonical_path,
                 message,
-            ));
+            );
             return false;
         }
     };
-    let Some(fields) = parsed.frontmatter else {
-        let message = "missing frontmatter";
-        errors.push(ResourceError::new(&skill_path, message));
-        diagnostics.push(ResourceDiagnostic::parse_error(
-            ResourceKind::Skill,
-            None,
-            &skill_path,
-            message,
-        ));
-        return false;
-    };
-    let name = match required_field(&fields, "name") {
-        Ok(value) => value,
-        Err(message) => {
-            errors.push(ResourceError::new(&skill_path, message.clone()));
-            diagnostics.push(ResourceDiagnostic::parse_error(
-                ResourceKind::Skill,
-                None,
-                &skill_path,
-                message,
-            ));
-            return false;
-        }
-    };
-    if let Err(message) = validate_skill_name(&name) {
-        errors.push(ResourceError::new(&skill_path, message.clone()));
-        diagnostics.push(ResourceDiagnostic::parse_error(
-            ResourceKind::Skill,
-            Some(name),
-            &skill_path,
-            message,
-        ));
-        return false;
-    }
-    let description = match required_field(&fields, "description")
-        .and_then(|value| validate_skill_description(&value).map(|()| value))
-    {
-        Ok(value) => value,
-        Err(message) => {
-            errors.push(ResourceError::new(&skill_path, message.clone()));
-            diagnostics.push(ResourceDiagnostic::parse_error(
-                ResourceKind::Skill,
-                Some(name),
-                &skill_path,
-                message,
-            ));
-            return false;
-        }
-    };
-    let disable_model_invocation = match fields.get_bool("disable-model-invocation") {
-        Ok(value) => value.unwrap_or(false),
-        Err(message) => {
-            errors.push(ResourceError::new(&skill_path, message.clone()));
-            diagnostics.push(ResourceDiagnostic::parse_error(
-                ResourceKind::Skill,
-                Some(name),
-                &skill_path,
-                message,
-            ));
-            return false;
-        }
-    };
-    let allowed_tools = match parse_allowed_tools(&fields) {
-        Ok(value) => value,
-        Err(message) => {
-            errors.push(ResourceError::new(&skill_path, message.clone()));
-            diagnostics.push(ResourceDiagnostic::parse_error(
-                ResourceKind::Skill,
-                Some(name),
-                &skill_path,
-                message,
-            ));
-            return false;
-        }
-    };
-    let winner_path = skill_path.clone();
-    if let Some(previous) = skills.insert(
-        name.clone(),
-        Skill {
-            name: name.clone(),
-            description,
-            body: parsed.body,
-            source,
-            path: skill_path,
-            disable_model_invocation,
-            allowed_tools,
-        },
-    ) {
+    let name = skill.name.clone();
+    let winner_path = skill.path.clone();
+    if let Some(previous) = skills.insert(name.clone(), skill) {
         diagnostics.push(ResourceDiagnostic::collision(
             ResourceKind::Skill,
             name,
@@ -390,10 +380,14 @@ fn load_bundled_skill_root(
     let read_dir = match fs::read_dir(root) {
         Ok(iter) => iter,
         Err(err) => {
-            errors.push(ResourceError::new(
+            push_diagnostic_error(
+                errors,
+                diagnostics,
+                Some(ResourceKind::Skill),
+                None,
                 root,
                 format!("failed to read bundled skill root: {err}"),
-            ));
+            );
             return;
         }
     };
@@ -401,10 +395,14 @@ fn load_bundled_skill_root(
     for entry in read_dir {
         match entry {
             Ok(entry) => entries.push((entry.file_name(), entry.path())),
-            Err(err) => errors.push(ResourceError::new(
+            Err(err) => push_diagnostic_error(
+                errors,
+                diagnostics,
+                Some(ResourceKind::Skill),
+                None,
                 root,
                 format!("failed to read bundled skill root entry: {err}"),
-            )),
+            ),
         }
     }
     entries.sort_by(|left, right| left.0.cmp(&right.0));
@@ -416,18 +414,26 @@ fn load_bundled_skill_root(
         let meta = match fs::symlink_metadata(&entry_path) {
             Ok(meta) => meta,
             Err(err) => {
-                errors.push(ResourceError::new(
+                push_diagnostic_error(
+                    errors,
+                    diagnostics,
+                    Some(ResourceKind::Skill),
+                    None,
                     &entry_path,
                     format!("failed to read bundled resource: {err}"),
-                ));
+                );
                 continue;
             }
         };
         if meta.file_type().is_symlink() {
-            errors.push(ResourceError::new(
+            push_diagnostic_error(
+                errors,
+                diagnostics,
+                Some(ResourceKind::Skill),
+                None,
                 &entry_path,
                 "symbolic links are not allowed in bundled resources",
-            ));
+            );
             continue;
         }
         if !meta.is_dir() {
@@ -455,10 +461,14 @@ fn load_bundled_skill_root(
                 ));
             }
             Err(err) => {
-                errors.push(ResourceError::new(
+                push_diagnostic_error(
+                    errors,
+                    diagnostics,
+                    Some(ResourceKind::Skill),
+                    None,
                     &skill_file,
                     format!("failed to read bundled resource: {err}"),
-                ));
+                );
             }
         }
     }
@@ -477,16 +487,26 @@ fn load_bundled_skill(
     errors: &mut Vec<ResourceError>,
     diagnostics: &mut Vec<ResourceDiagnostic>,
 ) {
-    let Some(path) = resolve_relative(package_dir, relative, errors) else {
+    let Some(path) = resolve_relative(
+        package_dir,
+        relative,
+        ResourceKind::Skill,
+        errors,
+        diagnostics,
+    ) else {
         return;
     };
     let meta = match fs::symlink_metadata(&path) {
         Ok(meta) => meta,
         Err(err) => {
-            errors.push(ResourceError::new(
+            push_diagnostic_error(
+                errors,
+                diagnostics,
+                Some(ResourceKind::Skill),
+                None,
                 &path,
                 format!("failed to read bundled resource: {err}"),
-            ));
+            );
             return;
         }
     };
@@ -507,19 +527,27 @@ fn load_bundled_skill(
                 load_bundled_skill_root(package_dir, &path, source, skills, errors, diagnostics);
             }
             Err(err) => {
-                errors.push(ResourceError::new(
+                push_diagnostic_error(
+                    errors,
+                    diagnostics,
+                    Some(ResourceKind::Skill),
+                    None,
                     &single_skill,
                     format!("failed to read bundled resource: {err}"),
-                ));
+                );
             }
         }
     } else if markdown_extension(&path) {
         let _ = load_bundled_skill_file(package_dir, path, source, skills, errors, diagnostics);
     } else {
-        errors.push(ResourceError::new(
+        push_diagnostic_error(
+            errors,
+            diagnostics,
+            Some(ResourceKind::Skill),
+            None,
             &path,
             "bundled skill must be a directory or markdown file",
-        ));
+        );
     }
 }
 
@@ -531,17 +559,35 @@ fn load_bundled_prompt(
     errors: &mut Vec<ResourceError>,
     diagnostics: &mut Vec<ResourceDiagnostic>,
 ) {
-    let Some(path) = resolve_relative(package_dir, relative, errors) else {
+    let Some(path) = resolve_relative(
+        package_dir,
+        relative,
+        ResourceKind::Prompt,
+        errors,
+        diagnostics,
+    ) else {
         return;
     };
-    if require_regular_file(&path, package_dir, errors).is_none() {
+    if require_regular_file(
+        &path,
+        package_dir,
+        ResourceKind::Prompt,
+        errors,
+        diagnostics,
+    )
+    .is_none()
+    {
         return;
     }
     if !markdown_extension(&path) {
-        errors.push(ResourceError::new(
+        push_diagnostic_error(
+            errors,
+            diagnostics,
+            Some(ResourceKind::Prompt),
+            None,
             &path,
             "bundled prompt must be a markdown file",
-        ));
+        );
         return;
     }
     let Some(name) = path
@@ -549,32 +595,41 @@ fn load_bundled_prompt(
         .and_then(|stem| stem.to_str())
         .map(str::to_string)
     else {
-        errors.push(ResourceError::new(
+        push_diagnostic_error(
+            errors,
+            diagnostics,
+            Some(ResourceKind::Prompt),
+            None,
             &path,
             "bundled prompt file name is not valid UTF-8",
-        ));
+        );
         return;
     };
     let content = match fs::read_to_string(&path) {
         Ok(content) => content,
         Err(err) => {
-            errors.push(ResourceError::new(
+            push_diagnostic_error(
+                errors,
+                diagnostics,
+                Some(ResourceKind::Prompt),
+                Some(name),
                 &path,
                 format!("failed to read file: {err}"),
-            ));
+            );
             return;
         }
     };
     let parsed = match parse_markdown(&content) {
         Ok(parsed) => parsed,
         Err(message) => {
-            errors.push(ResourceError::new(&path, message.clone()));
-            diagnostics.push(ResourceDiagnostic::parse_error(
+            push_parse_error(
+                errors,
+                diagnostics,
                 ResourceKind::Prompt,
                 Some(name),
                 &path,
                 message,
-            ));
+            );
             return;
         }
     };
@@ -586,13 +641,14 @@ fn load_bundled_prompt(
     {
         Ok(value) => value.flatten(),
         Err(message) => {
-            errors.push(ResourceError::new(&path, message.clone()));
-            diagnostics.push(ResourceDiagnostic::parse_error(
+            push_parse_error(
+                errors,
+                diagnostics,
                 ResourceKind::Prompt,
                 Some(name),
                 &path,
                 message,
-            ));
+            );
             return;
         }
     };
@@ -624,30 +680,45 @@ fn load_bundled_theme(
     errors: &mut Vec<ResourceError>,
     diagnostics: &mut Vec<ResourceDiagnostic>,
 ) {
-    let Some(path) = resolve_relative(package_dir, relative, errors) else {
+    let Some(path) = resolve_relative(
+        package_dir,
+        relative,
+        ResourceKind::Theme,
+        errors,
+        diagnostics,
+    ) else {
         return;
     };
-    if require_regular_file(&path, package_dir, errors).is_none() {
+    if require_regular_file(&path, package_dir, ResourceKind::Theme, errors, diagnostics).is_none()
+    {
         return;
     }
     let is_toml = match path.extension().and_then(|ext| ext.to_str()) {
         Some("json") => false,
         Some("toml") => true,
         _ => {
-            errors.push(ResourceError::new(
+            push_diagnostic_error(
+                errors,
+                diagnostics,
+                Some(ResourceKind::Theme),
+                None,
                 &path,
                 "bundled theme must be a json or toml file",
-            ));
+            );
             return;
         }
     };
     let content = match fs::read_to_string(&path) {
         Ok(content) => content,
         Err(err) => {
-            errors.push(ResourceError::new(
+            push_diagnostic_error(
+                errors,
+                diagnostics,
+                Some(ResourceKind::Theme),
+                None,
                 &path,
                 format!("failed to read file: {err}"),
-            ));
+            );
             return;
         }
     };
@@ -665,13 +736,14 @@ fn load_bundled_theme(
             }
         }
         Err(message) => {
-            errors.push(ResourceError::new(&path, message.clone()));
-            diagnostics.push(ResourceDiagnostic::parse_error(
+            push_parse_error(
+                errors,
+                diagnostics,
                 ResourceKind::Theme,
                 None,
                 &path,
                 message,
-            ));
+            );
         }
     }
 }
@@ -687,13 +759,26 @@ mod tests {
         fs::write(&path, "content").unwrap();
         let missing_root = dir.path().join("missing");
         let mut errors = Vec::new();
-        let result = require_regular_file(&path, &missing_root, &mut errors);
+        let mut diagnostics = Vec::new();
+        let result = require_regular_file(
+            &path,
+            &missing_root,
+            ResourceKind::Prompt,
+            &mut errors,
+            &mut diagnostics,
+        );
         assert!(result.is_none());
         assert!(
             errors.iter().any(|error| error
                 .message
                 .contains("failed to resolve package directory")),
             "{errors:?}"
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diag| diag.message.contains("failed to resolve package directory")),
+            "{diagnostics:?}"
         );
     }
 }

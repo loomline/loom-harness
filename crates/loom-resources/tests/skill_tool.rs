@@ -35,6 +35,7 @@ fn sample_set() -> Arc<ResourceSet> {
         themes: Vec::new(),
         errors: Vec::new(),
         diagnostics: Vec::new(),
+        ..ResourceSet::default()
     })
 }
 
@@ -141,7 +142,10 @@ fn skill_directory_appears_in_metadata_and_tool_result_with_body() {
         false,
     ));
     assert!(set.errors.is_empty(), "{:?}", set.errors);
-    let expected_dir = skill_dir.display().to_string();
+    let expected_dir = std::fs::canonicalize(&skill_dir)
+        .unwrap()
+        .display()
+        .to_string();
     let metadata = set.skills_metadata_body().expect("skills metadata");
     assert!(metadata.contains(&expected_dir), "{metadata}");
     assert!(metadata.contains("Resolve relative paths"), "{metadata}");

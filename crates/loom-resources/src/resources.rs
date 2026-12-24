@@ -50,6 +50,23 @@ impl Skill {
             .unwrap_or(&self.path)
     }
 
+    /// Real filesystem directory for disk-backed skills, or `None` for
+    /// inline/content-only virtual skills (empty path, `<extension>`, or
+    /// `extension:<name>`).
+    pub fn filesystem_directory(&self) -> Option<&Path> {
+        if self.path.as_os_str().is_empty() {
+            return None;
+        }
+        if let Some(raw) = self.path.to_str()
+            && (raw == crate::discovery::EXTENSION_VIRTUAL_PATH || raw.starts_with("extension:"))
+        {
+            return None;
+        }
+        self.path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+    }
+
     /// Expand this skill for model or user invocation, including its directory
     /// and path-resolution guidance plus optional verbatim arguments.
     pub fn expand(&self, args: &str) -> String {
@@ -208,13 +225,27 @@ impl fmt::Display for ResourceError {
 
 impl std::error::Error for ResourceError {}
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceSet {
     pub skills: Vec<Skill>,
     pub templates: Vec<PromptTemplate>,
     pub themes: Vec<Theme>,
     pub errors: Vec<ResourceError>,
     pub diagnostics: Vec<ResourceDiagnostic>,
+    pub metadata_budget_bytes: Option<usize>,
+}
+
+impl Default for ResourceSet {
+    fn default() -> Self {
+        Self {
+            skills: Vec::new(),
+            templates: Vec::new(),
+            themes: Vec::new(),
+            errors: Vec::new(),
+            diagnostics: Vec::new(),
+            metadata_budget_bytes: Some(DEFAULT_SKILLS_METADATA_MAX_BYTES),
+        }
+    }
 }
 
 impl ResourceSet {
@@ -237,90 +268,23 @@ impl ResourceSet {
             .any(|skill| !skill.disable_model_invocation)
     }
 
-    /// Render model-invocable skill metadata entries within an optional byte
-    /// budget, truncating strictly on whole-entry boundaries.
+    /// Render model-invocable skill metadata entries within an optional hard
+    /// byte budget using fair two-phase degradation (`full -> name-only -> omitted`).
     pub fn render_skills_metadata(&self, max_bytes: Option<usize>) -> SkillsMetadataRender {
-        let lines: Vec<String> = self
-            .skills
-            .iter()
-            .filter(|skill| !skill.disable_model_invocation)
-            .map(|skill| {
-                format!(
-                    "- {}: {} (directory: {})",
-                    skill.name,
-                    skill.description,
-                    skill.directory().display()
-                )
-            })
-            .collect();
-        if lines.is_empty() {
-            return SkillsMetadataRender {
-                body: None,
-                included_count: 0,
-                omitted_count: 0,
-                total_bytes: 0,
-            };
-        }
-        let prefix = format!("{SKILL_PATH_GUIDANCE}\n\n");
-        let full_body = format!("{prefix}{}", lines.join("\n"));
-        let Some(budget) = max_bytes else {
-            let total_bytes = full_body.len();
-            return SkillsMetadataRender {
-                body: Some(full_body),
-                included_count: lines.len(),
-                omitted_count: 0,
-                total_bytes,
-            };
-        };
-        if full_body.len() <= budget {
-            let total_bytes = full_body.len();
-            return SkillsMetadataRender {
-                body: Some(full_body),
-                included_count: lines.len(),
-                omitted_count: 0,
-                total_bytes,
-            };
-        }
-        for included in (0..lines.len()).rev() {
-            let omitted = lines.len() - included;
-            let footer = format!(
-                "... (+{omitted} more skill{} omitted due to metadata budget; use /skill:<name> to invoke)",
-                if omitted == 1 { "" } else { "s" }
-            );
-            let candidate = if included == 0 {
-                footer
-            } else {
-                format!("{prefix}{}\n{footer}", lines[..included].join("\n"))
-            };
-            if candidate.len() <= budget {
-                let total_bytes = candidate.len();
-                return SkillsMetadataRender {
-                    body: Some(candidate),
-                    included_count: included,
-                    omitted_count: omitted,
-                    total_bytes,
-                };
-            }
-        }
-        let omitted = lines.len();
-        let footer = format!(
-            "... (+{omitted} more skill{} omitted due to metadata budget; use /skill:<name> to invoke)",
-            if omitted == 1 { "" } else { "s" }
-        );
-        let total_bytes = footer.len();
-        SkillsMetadataRender {
-            body: Some(footer),
-            included_count: 0,
-            omitted_count: omitted,
-            total_bytes,
-        }
+        crate::index::render_skills_metadata(&self.skills, max_bytes)
+    }
+
+    /// Render model-invocable skill metadata entries using this set's
+    /// configured [`Self::metadata_budget_bytes`].
+    pub fn render_skills_metadata_default(&self) -> SkillsMetadataRender {
+        self.render_skills_metadata(self.metadata_budget_bytes)
     }
 
     /// Deterministic skill metadata lines for prompt injection, including each
     /// skill directory and guidance for resolving relative paths, capped at
-    /// [`DEFAULT_SKILLS_METADATA_MAX_BYTES`].
+    /// [`Self::metadata_budget_bytes`].
     pub fn skills_metadata_body(&self) -> Option<String> {
-        self.skills_metadata_body_with_budget(Some(DEFAULT_SKILLS_METADATA_MAX_BYTES))
+        self.render_skills_metadata_default().body
     }
 
     /// Like [`Self::skills_metadata_body`], with an explicit byte budget
@@ -334,6 +298,34 @@ impl ResourceSet {
     pub fn is_empty(&self) -> bool {
         self.skills.is_empty() && self.templates.is_empty() && self.themes.is_empty()
     }
+}
+
+pub(crate) fn push_parse_error(
+    errors: &mut Vec<ResourceError>,
+    diagnostics: &mut Vec<ResourceDiagnostic>,
+    kind: ResourceKind,
+    name: Option<String>,
+    path: impl Into<PathBuf>,
+    message: impl Into<String>,
+) {
+    let path = path.into();
+    let message = message.into();
+    errors.push(ResourceError::new(path.clone(), message.clone()));
+    diagnostics.push(ResourceDiagnostic::parse_error(kind, name, path, message));
+}
+
+pub(crate) fn push_diagnostic_error(
+    errors: &mut Vec<ResourceError>,
+    diagnostics: &mut Vec<ResourceDiagnostic>,
+    kind: Option<ResourceKind>,
+    name: Option<String>,
+    path: impl Into<PathBuf>,
+    message: impl Into<String>,
+) {
+    let path = path.into();
+    let message = message.into();
+    errors.push(ResourceError::new(path.clone(), message.clone()));
+    diagnostics.push(ResourceDiagnostic::error(kind, name, path, message));
 }
 
 /// Injectable source of base resources for embedded hosts.
@@ -444,7 +436,9 @@ pub fn load_resources_with_options(
         }
     }
 
-    let mut seen_canonical_roots: HashSet<PathBuf> = HashSet::new();
+    // 1. Trust-gate BEFORE canonicalization and dedup so an untrusted project
+    // root sharing a path with a user root never suppresses the user root.
+    let mut trusted_roots = Vec::with_capacity(skill_roots.len());
     for spec in skill_roots {
         if spec.requires_trust && !project_trusted {
             if fs::symlink_metadata(&spec.path).is_ok() {
@@ -455,38 +449,96 @@ pub fn load_resources_with_options(
             }
             continue;
         }
+        trusted_roots.push(spec);
+    }
+
+    // 2. Reject symlinked roots before loading and deduplicate canonical roots
+    // keeping the highest-precedence spec (iterate highest -> lowest, then
+    // reverse back to ascending load order).
+    enum ResolvedRoot {
+        Directory {
+            canonical_path: PathBuf,
+            source: ResourceSource,
+        },
+        Symlink {
+            path: PathBuf,
+        },
+        Error {
+            path: PathBuf,
+            message: String,
+        },
+    }
+
+    let mut seen_canonical_roots: HashSet<PathBuf> = HashSet::new();
+    let mut seen_rejected_paths: HashSet<PathBuf> = HashSet::new();
+    let mut resolved_roots: Vec<ResolvedRoot> = Vec::with_capacity(trusted_roots.len());
+    for spec in trusted_roots.into_iter().rev() {
         match fs::symlink_metadata(&spec.path) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                // Let `load_skills` record the symlink rejection once per path.
-                let path = spec.path.clone();
-                if seen_canonical_roots.insert(path.clone()) {
-                    load_skills(
-                        &path,
-                        spec.source,
-                        &mut skills,
-                        &mut errors,
-                        &mut diagnostics,
-                    );
-                }
-                continue;
-            }
-            Ok(_) => {
-                if let Ok(canonical) = fs::canonicalize(&spec.path)
-                    && !seen_canonical_roots.insert(canonical)
-                {
-                    continue;
+                if seen_rejected_paths.insert(spec.path.clone()) {
+                    resolved_roots.push(ResolvedRoot::Symlink { path: spec.path });
                 }
             }
+            Ok(_) => match fs::canonicalize(&spec.path) {
+                Ok(canonical) => {
+                    if seen_canonical_roots.insert(canonical.clone()) {
+                        resolved_roots.push(ResolvedRoot::Directory {
+                            canonical_path: canonical,
+                            source: spec.source,
+                        });
+                    }
+                }
+                Err(err) => {
+                    if seen_rejected_paths.insert(spec.path.clone()) {
+                        resolved_roots.push(ResolvedRoot::Error {
+                            path: spec.path,
+                            message: format!("failed to resolve directory: {err}"),
+                        });
+                    }
+                }
+            },
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => {}
+            Err(err) => {
+                if seen_rejected_paths.insert(spec.path.clone()) {
+                    resolved_roots.push(ResolvedRoot::Error {
+                        path: spec.path,
+                        message: format!("failed to read metadata: {err}"),
+                    });
+                }
+            }
         }
-        load_skills(
-            &spec.path,
-            spec.source,
-            &mut skills,
-            &mut errors,
-            &mut diagnostics,
-        );
+    }
+    resolved_roots.reverse();
+
+    for root in resolved_roots {
+        match root {
+            ResolvedRoot::Directory {
+                canonical_path,
+                source,
+            } => load_skills(
+                &canonical_path,
+                source,
+                &mut skills,
+                &mut errors,
+                &mut diagnostics,
+            ),
+            ResolvedRoot::Symlink { path } => push_diagnostic_error(
+                &mut errors,
+                &mut diagnostics,
+                Some(ResourceKind::Skill),
+                None,
+                path,
+                "symbolic links are not allowed in resource directories",
+            ),
+            ResolvedRoot::Error { path, message } => push_diagnostic_error(
+                &mut errors,
+                &mut diagnostics,
+                Some(ResourceKind::Skill),
+                None,
+                path,
+                message,
+            ),
+        }
     }
 
     if let Some(dir) = layout.user_prompts_dir() {
@@ -531,30 +583,41 @@ pub fn load_resources_with_options(
         themes: themes.into_values().collect(),
         errors,
         diagnostics,
+        metadata_budget_bytes: options.metadata_budget_bytes,
     }
 }
 
 fn sorted_entries(
     dir: &Path,
+    kind: ResourceKind,
     errors: &mut Vec<ResourceError>,
+    diagnostics: &mut Vec<ResourceDiagnostic>,
 ) -> Vec<(std::ffi::OsString, PathBuf)> {
     // Check the directory itself before `read_dir` follows it: a symlinked
-    // `skills`/`prompts` root would otherwise let outside files load.
+    // `skills`/`prompts`/`themes` root would otherwise let outside files load.
     match fs::symlink_metadata(dir) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
-            errors.push(ResourceError::new(
+            push_diagnostic_error(
+                errors,
+                diagnostics,
+                Some(kind),
+                None,
                 dir,
                 "symbolic links are not allowed in resource directories",
-            ));
+            );
             return Vec::new();
         }
         Ok(_) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
         Err(err) => {
-            errors.push(ResourceError::new(
+            push_diagnostic_error(
+                errors,
+                diagnostics,
+                Some(kind),
+                None,
                 dir,
                 format!("failed to read metadata: {err}"),
-            ));
+            );
             return Vec::new();
         }
     }
@@ -562,10 +625,14 @@ fn sorted_entries(
         Ok(iter) => iter,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
         Err(err) => {
-            errors.push(ResourceError::new(
+            push_diagnostic_error(
+                errors,
+                diagnostics,
+                Some(kind),
+                None,
                 dir,
                 format!("failed to read directory: {err}"),
-            ));
+            );
             return Vec::new();
         }
     };
@@ -573,10 +640,14 @@ fn sorted_entries(
     for entry in read_dir {
         match entry {
             Ok(entry) => entries.push((entry.file_name(), entry.path())),
-            Err(err) => errors.push(ResourceError::new(
+            Err(err) => push_diagnostic_error(
+                errors,
+                diagnostics,
+                Some(kind),
+                None,
                 dir,
                 format!("failed to read directory entry: {err}"),
-            )),
+            ),
         }
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -588,6 +659,37 @@ pub(crate) fn is_ignored_skill_subdir(name: &std::ffi::OsStr) -> bool {
         .is_some_and(|text| text.starts_with('.') || text.starts_with('_'))
 }
 
+pub(crate) fn parse_skill_markdown(
+    content: &str,
+    source: ResourceSource,
+    path: PathBuf,
+) -> Result<Skill, (Option<String>, String)> {
+    let parsed = parse_markdown(content).map_err(|message| (None, message))?;
+    let Some(fields) = parsed.frontmatter else {
+        return Err((None, "missing frontmatter".to_string()));
+    };
+    let name = required_field(&fields, "name").map_err(|message| (None, message))?;
+    validate_skill_name(&name).map_err(|message| (Some(name.clone()), message))?;
+    let description = required_field(&fields, "description")
+        .and_then(|value| validate_skill_description(&value).map(|()| value))
+        .map_err(|message| (Some(name.clone()), message))?;
+    let disable_model_invocation = fields
+        .get_bool("disable-model-invocation")
+        .map_err(|message| (Some(name.clone()), message))?
+        .unwrap_or(false);
+    let allowed_tools =
+        parse_allowed_tools(&fields).map_err(|message| (Some(name.clone()), message))?;
+    Ok(Skill {
+        name,
+        description,
+        body: parsed.body,
+        source,
+        path,
+        disable_model_invocation,
+        allowed_tools,
+    })
+}
+
 fn load_skills(
     dir: &Path,
     source: ResourceSource,
@@ -595,33 +697,33 @@ fn load_skills(
     errors: &mut Vec<ResourceError>,
     diagnostics: &mut Vec<ResourceDiagnostic>,
 ) {
-    for (entry_name, entry_path) in sorted_entries(dir, errors) {
+    for (entry_name, entry_path) in sorted_entries(dir, ResourceKind::Skill, errors, diagnostics) {
         if is_ignored_skill_subdir(&entry_name) {
             continue;
         }
         let metadata = match fs::symlink_metadata(&entry_path) {
             Ok(metadata) => metadata,
             Err(err) => {
-                let message = format!("failed to read metadata: {err}");
-                errors.push(ResourceError::new(&entry_path, message.clone()));
-                diagnostics.push(ResourceDiagnostic::parse_error(
-                    ResourceKind::Skill,
+                push_diagnostic_error(
+                    errors,
+                    diagnostics,
+                    Some(ResourceKind::Skill),
                     None,
                     &entry_path,
-                    message,
-                ));
+                    format!("failed to read metadata: {err}"),
+                );
                 continue;
             }
         };
         if metadata.file_type().is_symlink() {
-            let message = "symbolic links are not allowed in resource directories";
-            errors.push(ResourceError::new(&entry_path, message));
-            diagnostics.push(ResourceDiagnostic::parse_error(
-                ResourceKind::Skill,
+            push_diagnostic_error(
+                errors,
+                diagnostics,
+                Some(ResourceKind::Skill),
                 None,
                 &entry_path,
-                message,
-            ));
+                "symbolic links are not allowed in resource directories",
+            );
             continue;
         }
         if !metadata.is_dir() {
@@ -631,162 +733,89 @@ fn load_skills(
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                errors.push(ResourceError::new(&path, "missing SKILL.md"));
-                diagnostics.push(ResourceDiagnostic::missing_skill_file(
-                    &path,
-                    "missing SKILL.md",
-                ));
+                // Ordinary directory scans silently skip subdirectories
+                // without `SKILL.md` (helper/empty directories).
                 continue;
             }
             Err(err) => {
-                let message = format!("failed to read metadata: {err}");
-                errors.push(ResourceError::new(&path, message.clone()));
-                diagnostics.push(ResourceDiagnostic::parse_error(
-                    ResourceKind::Skill,
+                push_diagnostic_error(
+                    errors,
+                    diagnostics,
+                    Some(ResourceKind::Skill),
                     None,
                     &path,
-                    message,
-                ));
+                    format!("failed to read metadata: {err}"),
+                );
                 continue;
             }
         };
         if metadata.file_type().is_symlink() {
-            let message = "SKILL.md must not be a symbolic link";
-            errors.push(ResourceError::new(&path, message));
-            diagnostics.push(ResourceDiagnostic::parse_error(
-                ResourceKind::Skill,
+            push_diagnostic_error(
+                errors,
+                diagnostics,
+                Some(ResourceKind::Skill),
                 None,
                 &path,
-                message,
-            ));
+                "SKILL.md must not be a symbolic link",
+            );
             continue;
         }
         if !metadata.is_file() {
-            let message = "SKILL.md is not a regular file";
-            errors.push(ResourceError::new(&path, message));
-            diagnostics.push(ResourceDiagnostic::parse_error(
-                ResourceKind::Skill,
+            push_diagnostic_error(
+                errors,
+                diagnostics,
+                Some(ResourceKind::Skill),
                 None,
                 &path,
-                message,
-            ));
+                "SKILL.md is not a regular file",
+            );
             continue;
         }
-        let content = match fs::read_to_string(&path) {
+        let canonical_path = match fs::canonicalize(&path) {
+            Ok(canonical) => canonical,
+            Err(err) => {
+                push_diagnostic_error(
+                    errors,
+                    diagnostics,
+                    Some(ResourceKind::Skill),
+                    None,
+                    &path,
+                    format!("failed to resolve file path: {err}"),
+                );
+                continue;
+            }
+        };
+        let content = match fs::read_to_string(&canonical_path) {
             Ok(content) => content,
             Err(err) => {
-                let message = format!("failed to read file: {err}");
-                errors.push(ResourceError::new(&path, message.clone()));
-                diagnostics.push(ResourceDiagnostic::parse_error(
-                    ResourceKind::Skill,
+                push_diagnostic_error(
+                    errors,
+                    diagnostics,
+                    Some(ResourceKind::Skill),
                     None,
-                    &path,
-                    message,
-                ));
+                    &canonical_path,
+                    format!("failed to read file: {err}"),
+                );
                 continue;
             }
         };
-        let parsed = match parse_markdown(&content) {
-            Ok(parsed) => parsed,
-            Err(message) => {
-                errors.push(ResourceError::new(&path, message.clone()));
-                diagnostics.push(ResourceDiagnostic::parse_error(
+        let skill = match parse_skill_markdown(&content, source, canonical_path.clone()) {
+            Ok(skill) => skill,
+            Err((name, message)) => {
+                push_parse_error(
+                    errors,
+                    diagnostics,
                     ResourceKind::Skill,
-                    None,
-                    &path,
+                    name,
+                    &canonical_path,
                     message,
-                ));
+                );
                 continue;
             }
         };
-        let Some(fields) = parsed.frontmatter else {
-            let message = "missing frontmatter";
-            errors.push(ResourceError::new(&path, message));
-            diagnostics.push(ResourceDiagnostic::parse_error(
-                ResourceKind::Skill,
-                None,
-                &path,
-                message,
-            ));
-            continue;
-        };
-        let name = match required_field(&fields, "name") {
-            Ok(value) => value,
-            Err(message) => {
-                errors.push(ResourceError::new(&path, message.clone()));
-                diagnostics.push(ResourceDiagnostic::parse_error(
-                    ResourceKind::Skill,
-                    None,
-                    &path,
-                    message,
-                ));
-                continue;
-            }
-        };
-        if let Err(message) = validate_skill_name(&name) {
-            errors.push(ResourceError::new(&path, message.clone()));
-            diagnostics.push(ResourceDiagnostic::parse_error(
-                ResourceKind::Skill,
-                Some(name),
-                &path,
-                message,
-            ));
-            continue;
-        }
-        let description = match required_field(&fields, "description")
-            .and_then(|value| validate_skill_description(&value).map(|()| value))
-        {
-            Ok(value) => value,
-            Err(message) => {
-                errors.push(ResourceError::new(&path, message.clone()));
-                diagnostics.push(ResourceDiagnostic::parse_error(
-                    ResourceKind::Skill,
-                    Some(name),
-                    &path,
-                    message,
-                ));
-                continue;
-            }
-        };
-        let disable_model_invocation = match fields.get_bool("disable-model-invocation") {
-            Ok(value) => value.unwrap_or(false),
-            Err(message) => {
-                errors.push(ResourceError::new(&path, message.clone()));
-                diagnostics.push(ResourceDiagnostic::parse_error(
-                    ResourceKind::Skill,
-                    Some(name),
-                    &path,
-                    message,
-                ));
-                continue;
-            }
-        };
-        let allowed_tools = match parse_allowed_tools(&fields) {
-            Ok(value) => value,
-            Err(message) => {
-                errors.push(ResourceError::new(&path, message.clone()));
-                diagnostics.push(ResourceDiagnostic::parse_error(
-                    ResourceKind::Skill,
-                    Some(name),
-                    &path,
-                    message,
-                ));
-                continue;
-            }
-        };
-        let winner_path = path.clone();
-        if let Some(previous) = skills.insert(
-            name.clone(),
-            Skill {
-                name: name.clone(),
-                description,
-                body: parsed.body,
-                source,
-                path,
-                disable_model_invocation,
-                allowed_tools,
-            },
-        ) {
+        let name = skill.name.clone();
+        let winner_path = skill.path.clone();
+        if let Some(previous) = skills.insert(name.clone(), skill) {
             diagnostics.push(ResourceDiagnostic::collision(
                 ResourceKind::Skill,
                 name,
@@ -804,25 +833,33 @@ fn load_templates(
     errors: &mut Vec<ResourceError>,
     diagnostics: &mut Vec<ResourceDiagnostic>,
 ) {
-    for (_, path) in sorted_entries(dir, errors) {
+    for (_, path) in sorted_entries(dir, ResourceKind::Prompt, errors, diagnostics) {
         if path.extension().and_then(|ext| ext.to_str()) != Some("md") {
             continue;
         }
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(err) => {
-                errors.push(ResourceError::new(
+                push_diagnostic_error(
+                    errors,
+                    diagnostics,
+                    Some(ResourceKind::Prompt),
+                    None,
                     &path,
                     format!("failed to read metadata: {err}"),
-                ));
+                );
                 continue;
             }
         };
         if metadata.file_type().is_symlink() {
-            errors.push(ResourceError::new(
+            push_diagnostic_error(
+                errors,
+                diagnostics,
+                Some(ResourceKind::Prompt),
+                None,
                 &path,
                 "symbolic links are not allowed in resource directories",
-            ));
+            );
             continue;
         }
         if !metadata.is_file() {
@@ -833,32 +870,41 @@ fn load_templates(
             .and_then(|stem| stem.to_str())
             .map(str::to_string)
         else {
-            errors.push(ResourceError::new(
+            push_diagnostic_error(
+                errors,
+                diagnostics,
+                Some(ResourceKind::Prompt),
+                None,
                 &path,
                 "template file name is not valid UTF-8",
-            ));
+            );
             continue;
         };
         let content = match fs::read_to_string(&path) {
             Ok(content) => content,
             Err(err) => {
-                errors.push(ResourceError::new(
+                push_diagnostic_error(
+                    errors,
+                    diagnostics,
+                    Some(ResourceKind::Prompt),
+                    Some(name),
                     &path,
                     format!("failed to read file: {err}"),
-                ));
+                );
                 continue;
             }
         };
         let parsed = match parse_markdown(&content) {
             Ok(parsed) => parsed,
             Err(message) => {
-                errors.push(ResourceError::new(&path, message.clone()));
-                diagnostics.push(ResourceDiagnostic::parse_error(
+                push_parse_error(
+                    errors,
+                    diagnostics,
                     ResourceKind::Prompt,
                     Some(name),
                     &path,
                     message,
-                ));
+                );
                 continue;
             }
         };
@@ -870,13 +916,14 @@ fn load_templates(
         {
             Ok(value) => value.flatten(),
             Err(message) => {
-                errors.push(ResourceError::new(&path, message.clone()));
-                diagnostics.push(ResourceDiagnostic::parse_error(
+                push_parse_error(
+                    errors,
+                    diagnostics,
                     ResourceKind::Prompt,
                     Some(name),
                     &path,
                     message,
-                ));
+                );
                 continue;
             }
         };
@@ -908,7 +955,7 @@ fn load_themes(
     errors: &mut Vec<ResourceError>,
     diagnostics: &mut Vec<ResourceDiagnostic>,
 ) {
-    for (_, path) in sorted_entries(dir, errors) {
+    for (_, path) in sorted_entries(dir, ResourceKind::Theme, errors, diagnostics) {
         let extension = path.extension().and_then(|ext| ext.to_str());
         let is_toml = match extension {
             Some("json") => false,
@@ -918,18 +965,26 @@ fn load_themes(
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(err) => {
-                errors.push(ResourceError::new(
+                push_diagnostic_error(
+                    errors,
+                    diagnostics,
+                    Some(ResourceKind::Theme),
+                    None,
                     &path,
                     format!("failed to read metadata: {err}"),
-                ));
+                );
                 continue;
             }
         };
         if metadata.file_type().is_symlink() {
-            errors.push(ResourceError::new(
+            push_diagnostic_error(
+                errors,
+                diagnostics,
+                Some(ResourceKind::Theme),
+                None,
                 &path,
                 "symbolic links are not allowed in resource directories",
-            ));
+            );
             continue;
         }
         if !metadata.is_file() {
@@ -938,10 +993,14 @@ fn load_themes(
         let content = match fs::read_to_string(&path) {
             Ok(content) => content,
             Err(err) => {
-                errors.push(ResourceError::new(
+                push_diagnostic_error(
+                    errors,
+                    diagnostics,
+                    Some(ResourceKind::Theme),
+                    None,
                     &path,
                     format!("failed to read file: {err}"),
-                ));
+                );
                 continue;
             }
         };
@@ -959,13 +1018,14 @@ fn load_themes(
                 }
             }
             Err(message) => {
-                errors.push(ResourceError::new(&path, message.clone()));
-                diagnostics.push(ResourceDiagnostic::parse_error(
+                push_parse_error(
+                    errors,
+                    diagnostics,
                     ResourceKind::Theme,
                     None,
                     &path,
                     message,
-                ));
+                );
             }
         }
     }

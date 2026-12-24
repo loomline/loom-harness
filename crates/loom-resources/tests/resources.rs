@@ -81,7 +81,7 @@ fn loads_skill_with_quoted_frontmatter_and_trimmed_body() {
     assert_eq!(skill.source, ResourceSource::User);
     assert_eq!(
         skill.path,
-        temp.path().join("config/skills/alpha-dir/SKILL.md")
+        fs::canonicalize(temp.path().join("config/skills/alpha-dir/SKILL.md")).unwrap()
     );
     assert_eq!(set.skill("alpha"), Some(skill));
     assert_eq!(set.skill("missing"), None);
@@ -137,7 +137,15 @@ fn malformed_skills_are_collected_while_valid_ones_load() {
     let set = load_resources(&layout(&temp), false);
     let names: Vec<&str> = set.skills.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, vec!["good"]);
-    assert_eq!(set.errors.len(), 11, "errors: {:?}", set.errors);
+    // `missing-file` without `SKILL.md` is silently skipped in ordinary directory scans.
+    assert_eq!(set.errors.len(), 10, "errors: {:?}", set.errors);
+    assert!(
+        !set.errors
+            .iter()
+            .any(|err| err.path.ends_with("missing-file/SKILL.md")),
+        "ordinary subdir without SKILL.md must be silently skipped: {:?}",
+        set.errors
+    );
 
     let error_for = |suffix: &str| -> &ResourceError {
         set.errors
@@ -156,11 +164,6 @@ fn malformed_skills_are_collected_while_valid_ones_load() {
         error_for("empty-description/SKILL.md")
             .message
             .contains("empty")
-    );
-    assert!(
-        error_for("missing-file/SKILL.md")
-            .message
-            .contains("missing")
     );
     for dir in ["bad-name-space", "bad-name-slash", "bad-name-backslash"] {
         let err = error_for(&format!("{dir}/SKILL.md"));
@@ -227,7 +230,7 @@ fn user_and_project_resources_merge_with_project_precedence_and_sorting() {
     assert_eq!(shared.source, ResourceSource::Project);
     assert_eq!(
         shared.path,
-        temp.path().join("ws/.loom/skills/shared/SKILL.md")
+        fs::canonicalize(temp.path().join("ws/.loom/skills/shared/SKILL.md")).unwrap()
     );
 
     let zeta = set.skill("zeta").unwrap();
@@ -471,11 +474,12 @@ fn skills_metadata_body_is_deterministic() {
         themes: Vec::new(),
         errors: Vec::new(),
         diagnostics: Vec::new(),
+        ..ResourceSet::default()
     };
     assert_eq!(
         set.skills_metadata_body(),
         Some(
-            "Resolve relative paths in a skill against that skill's directory (the parent of SKILL.md); use absolute paths in tool calls.\n\n- beta: Beta desc (directory: beta)\n- alpha: Alpha desc (directory: alpha)"
+            "Resolve relative paths in a skill against that skill's directory (the parent of SKILL.md); use absolute paths in tool calls.\n\n- alpha: Alpha desc (directory: alpha)\n- beta: Beta desc (directory: beta)"
                 .to_string()
         )
     );
@@ -494,8 +498,12 @@ fn skills_metadata_body_is_deterministic() {
         loaded.skills_metadata_body(),
         Some(format!(
             "Resolve relative paths in a skill against that skill's directory (the parent of SKILL.md); use absolute paths in tool calls.\n\n- alpha: Alpha desc (directory: {})\n- beta: Beta desc (directory: {})",
-            temp.path().join("config/skills/a").display(),
-            temp.path().join("config/skills/b").display()
+            fs::canonicalize(temp.path().join("config/skills/a"))
+                .unwrap()
+                .display(),
+            fs::canonicalize(temp.path().join("config/skills/b"))
+                .unwrap()
+                .display()
         ))
     );
 }
@@ -667,7 +675,7 @@ fn custom_state_dir_name_is_used_for_project_resources() {
     assert_eq!(set.skills[0].source, ResourceSource::Project);
     assert_eq!(
         set.skills[0].path,
-        temp.path().join("ws/.custom/skills/project-skill/SKILL.md")
+        fs::canonicalize(temp.path().join("ws/.custom/skills/project-skill/SKILL.md")).unwrap()
     );
     assert!(set.template("project-prompt").is_some());
     assert!(set.theme("project").is_some());

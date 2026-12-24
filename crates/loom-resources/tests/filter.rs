@@ -182,16 +182,16 @@ fn positive_includes_are_allowlists_for_applicable_scopes() {
     assert!(set.allows(ResourceKind::Theme, "dark", ResourceScope::User));
     assert!(!set.allows(ResourceKind::Theme, "light", ResourceScope::User));
     assert!(set.allows(ResourceKind::Theme, "light", ResourceScope::Project));
-    // Once a scope has include rules, every resource in that scope must match
-    // one of them, including other kinds.
-    assert!(!set.allows(ResourceKind::Prompt, "anything", ResourceScope::User));
+    // Include rules scope to `(scope, kind)`: prompts in `User` have no
+    // applicable include rule so they remain allowed.
+    assert!(set.allows(ResourceKind::Prompt, "anything", ResourceScope::User));
 
     let all_scope = parse(&["+all:prompts/shared*"]);
     assert!(all_scope.allows(ResourceKind::Prompt, "shared", ResourceScope::Project));
     assert!(all_scope.allows(ResourceKind::Prompt, "shared-one", ResourceScope::Extension));
     assert!(!all_scope.allows(ResourceKind::Prompt, "private", ResourceScope::Project));
-    // All-scoped includes apply to every scope and kind.
-    assert!(!all_scope.allows(ResourceKind::Skill, "other", ResourceScope::User));
+    // Kind-prefixed `all` include applies only to that kind across all scopes.
+    assert!(all_scope.allows(ResourceKind::Skill, "other", ResourceScope::User));
 
     // Negative rules still win over a matching include.
     let with_deny = parse(&["+user:skills/*", "!skills/secret", "-user:skills/private*"]);
@@ -199,10 +199,17 @@ fn positive_includes_are_allowlists_for_applicable_scopes() {
     assert!(!with_deny.allows(ResourceKind::Skill, "secret", ResourceScope::User));
     assert!(!with_deny.allows(ResourceKind::Skill, "private-1", ResourceScope::User));
     assert!(with_deny.allows(ResourceKind::Skill, "other", ResourceScope::Project));
-    assert!(!with_deny.allows(ResourceKind::Prompt, "any", ResourceScope::User));
+    assert!(with_deny.allows(ResourceKind::Prompt, "any", ResourceScope::User));
     let theme_only = parse(&["+user:themes/*"]);
     assert!(theme_only.allows(ResourceKind::Theme, "any", ResourceScope::User));
-    assert!(!theme_only.allows(ResourceKind::Skill, "any", ResourceScope::User));
+    assert!(theme_only.allows(ResourceKind::Skill, "any", ResourceScope::User));
+
+    // Bare and wildcard-kind include patterns apply to every kind in that scope.
+    let wildcard_kind = parse(&["+user:*/good*"]);
+    assert!(wildcard_kind.allows(ResourceKind::Skill, "good-1", ResourceScope::User));
+    assert!(!wildcard_kind.allows(ResourceKind::Skill, "other", ResourceScope::User));
+    assert!(!wildcard_kind.allows(ResourceKind::Prompt, "other", ResourceScope::User));
+    assert!(wildcard_kind.allows(ResourceKind::Theme, "good-dark", ResourceScope::User));
 }
 
 #[test]
@@ -244,6 +251,7 @@ fn scope_mapping_and_apply_filter_all_resource_kinds() {
         ],
         errors: vec![ResourceError::new("/tmp/x", "boom")],
         diagnostics: Vec::new(),
+        ..ResourceSet::default()
     };
 
     filter.apply(&mut set, ResourceScope::All);
@@ -273,6 +281,7 @@ fn scope_mapping_and_apply_filter_all_resource_kinds() {
         themes: vec![theme("pkg-theme", ResourceSource::Extension)],
         errors: Vec::new(),
         diagnostics: Vec::new(),
+        ..ResourceSet::default()
     };
     package_filter.apply(&mut package_set, ResourceScope::Package);
     assert_eq!(

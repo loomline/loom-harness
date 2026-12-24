@@ -72,12 +72,39 @@ pub(crate) fn validate_skill_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Validate a skill description: non-empty and at most 1024 characters.
+/// Trim leading/trailing whitespace and collapse consecutive whitespace
+/// (including `\n`, `\r`, `\t`, and Unicode whitespace) into a single ASCII
+/// space so skill metadata renders strictly on a single line.
+pub fn normalize_skill_description(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for part in raw.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(part);
+    }
+    out
+}
+
+/// Validate a skill description: free of control characters (other than `\n`,
+/// `\r`, `\t`) and Unicode line/paragraph separators (`U+2028`, `U+2029`),
+/// non-empty after trimming, and at most 1024 characters after trimming.
 pub(crate) fn validate_skill_description(description: &str) -> Result<(), String> {
-    if description.trim().is_empty() {
+    for ch in description.chars() {
+        if matches!(ch, '\u{2028}' | '\u{2029}')
+            || (ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+        {
+            return Err(format!(
+                "frontmatter field `description` must not contain control character U+{:04X}",
+                u32::from(ch)
+            ));
+        }
+    }
+    let trimmed = description.trim();
+    if trimmed.is_empty() {
         return Err("frontmatter field `description` must not be empty".to_string());
     }
-    if description.chars().count() > MAX_SKILL_DESCRIPTION_LEN {
+    if trimmed.chars().count() > MAX_SKILL_DESCRIPTION_LEN {
         return Err(format!(
             "frontmatter field `description` must be at most {MAX_SKILL_DESCRIPTION_LEN} characters"
         ));

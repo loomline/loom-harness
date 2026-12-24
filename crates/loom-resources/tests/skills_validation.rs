@@ -180,8 +180,12 @@ fn skill_tool_enforces_utf8_safe_body_cap_and_deduplicates() {
     assert!(!first.is_error);
     let output = content_text(&first.content);
     assert!(output.contains("truncated:"), "{output}");
+    let expected_dir = fs::canonicalize(skills.join("big-utf8"))
+        .unwrap()
+        .display()
+        .to_string();
     assert!(
-        output.contains(&skills.join("big-utf8").display().to_string()),
+        output.contains(&expected_dir),
         "tail notice must point to skill directory: {output}"
     );
     let head = output.split("\n\n[truncated:").next().unwrap();

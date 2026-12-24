@@ -105,6 +105,7 @@ fn hooks_run_in_order_and_later_contributions_override() {
         }],
         errors: Vec::new(),
         diagnostics: Vec::new(),
+        ..ResourceSet::default()
     };
     let hook1 = Arc::new(TestHook::new(Ok(DiscoveredResources {
         skills: vec![
@@ -394,6 +395,7 @@ fn filter_applies_to_base_and_extension_contributions_by_source_scope() {
         }],
         errors: vec![ResourceError::new("/base", "kept")],
         diagnostics: Vec::new(),
+        ..ResourceSet::default()
     };
     let hook = Arc::new(TestHook::new(Ok(DiscoveredResources {
         skills: skills(&["ext-keep", "ext-drop"]),

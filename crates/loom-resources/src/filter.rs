@@ -196,8 +196,9 @@ impl ResourceFilterSet {
     /// Decides whether a resource is visible in `scope`.
     ///
     /// Negative rules always win. If any include rule applies to the
-    /// resource's scope (or is scoped `all`), the resource must match at least
-    /// one applicable include; otherwise it is included by default.
+    /// resource's `(scope, kind)` (including `all` scope or bare/wildcard-kind
+    /// patterns), the resource must match at least one applicable include;
+    /// otherwise it is included by default.
     pub fn allows(&self, kind: ResourceKind, name: &str, scope: ResourceScope) -> bool {
         let mut has_include = false;
         let mut include_matched = false;
@@ -222,7 +223,7 @@ impl ResourceFilterSet {
                     scope: rule_scope,
                     pattern,
                 } => {
-                    if applies(*rule_scope) {
+                    if applies(*rule_scope) && pattern_applies_to_kind(pattern, kind) {
                         has_include = true;
                         if pattern_matches(pattern, kind, name) {
                             include_matched = true;
@@ -308,6 +309,14 @@ fn known_kind_prefix(prefix: &str) -> bool {
         prefix,
         "skills" | "prompts" | "themes" | "skill" | "prompt" | "theme" | "*" | "**"
     )
+}
+
+fn pattern_applies_to_kind(pattern: &str, kind: ResourceKind) -> bool {
+    if let Some((prefix, _)) = pattern.split_once('/') {
+        prefix == "*" || prefix == "**" || prefix == kind.plural() || prefix == kind.as_str()
+    } else {
+        true
+    }
 }
 
 fn pattern_matches(pattern: &str, kind: ResourceKind, name: &str) -> bool {

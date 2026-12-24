@@ -17,8 +17,8 @@ use crate::diagnostics::{ResourceDiagnostic, sort_diagnostics};
 use crate::filter::{ResourceFilterSet, ResourceKind, ResourceScope};
 use crate::resources::{
     PromptTemplate, ResourceError, ResourceSet, ResourceSource, Skill, Theme,
-    validate_resource_token_name, validate_skill_description, validate_skill_name,
-    validate_theme_name,
+    push_diagnostic_error, push_parse_error, validate_resource_token_name,
+    validate_skill_description, validate_skill_name, validate_theme_name,
 };
 
 /// Virtual path assigned to resources contributed by discovery hooks.
@@ -103,6 +103,7 @@ pub async fn apply_discovery_hooks(
         .collect();
     let mut errors = base.errors;
     let mut diagnostics = base.diagnostics;
+    let metadata_budget_bytes = base.metadata_budget_bytes;
 
     for hook in hooks {
         match hook.discover(context, filter).await {
@@ -126,10 +127,14 @@ pub async fn apply_discovery_hooks(
                     &mut diagnostics,
                 );
             }
-            Err(err) => errors.push(ResourceError::new(
+            Err(err) => push_diagnostic_error(
+                &mut errors,
+                &mut diagnostics,
+                None,
+                None,
                 context.workspace.clone(),
                 format!("resource discovery hook failed: {err}"),
-            )),
+            ),
         }
     }
 
@@ -140,6 +145,7 @@ pub async fn apply_discovery_hooks(
         themes: themes.into_values().collect(),
         errors,
         diagnostics,
+        metadata_budget_bytes,
     };
     filter.apply(&mut result, ResourceScope::All);
     result
@@ -149,11 +155,22 @@ fn extension_path() -> PathBuf {
     PathBuf::from(EXTENSION_VIRTUAL_PATH)
 }
 
-fn contribution_error(kind: &str, name: &str, message: impl AsRef<str>) -> ResourceError {
-    ResourceError::new(
+fn push_contribution_error(
+    errors: &mut Vec<ResourceError>,
+    diagnostics: &mut Vec<ResourceDiagnostic>,
+    kind: ResourceKind,
+    name: &str,
+    message: impl AsRef<str>,
+) {
+    let formatted = format!("invalid {kind} contribution `{name}`: {}", message.as_ref());
+    push_parse_error(
+        errors,
+        diagnostics,
+        kind,
+        Some(name.to_string()),
         EXTENSION_VIRTUAL_PATH,
-        format!("invalid {kind} contribution `{name}`: {}", message.as_ref()),
-    )
+        formatted,
+    );
 }
 
 fn merge_skills(
@@ -164,11 +181,23 @@ fn merge_skills(
 ) {
     for contribution in contributions {
         if let Err(message) = validate_skill_name(&contribution.name) {
-            errors.push(contribution_error("skill", &contribution.name, message));
+            push_contribution_error(
+                errors,
+                diagnostics,
+                ResourceKind::Skill,
+                &contribution.name,
+                message,
+            );
             continue;
         }
         if let Err(message) = validate_skill_description(&contribution.description) {
-            errors.push(contribution_error("skill", &contribution.name, message));
+            push_contribution_error(
+                errors,
+                diagnostics,
+                ResourceKind::Skill,
+                &contribution.name,
+                message,
+            );
             continue;
         }
         let name = contribution.name;
@@ -203,7 +232,13 @@ fn merge_templates(
 ) {
     for contribution in contributions {
         if let Err(message) = validate_resource_token_name("prompt", &contribution.name) {
-            errors.push(contribution_error("prompt", &contribution.name, message));
+            push_contribution_error(
+                errors,
+                diagnostics,
+                ResourceKind::Prompt,
+                &contribution.name,
+                message,
+            );
             continue;
         }
         let name = contribution.name;
@@ -236,25 +271,35 @@ fn merge_themes(
 ) {
     for contribution in contributions {
         if let Err(message) = validate_theme_name(&contribution.name) {
-            errors.push(contribution_error("theme", &contribution.name, message));
+            push_contribution_error(
+                errors,
+                diagnostics,
+                ResourceKind::Theme,
+                &contribution.name,
+                message,
+            );
             continue;
         }
         match &contribution.data {
             serde_json::Value::Object(map) if !map.is_empty() => {}
             serde_json::Value::Object(_) => {
-                errors.push(contribution_error(
-                    "theme",
+                push_contribution_error(
+                    errors,
+                    diagnostics,
+                    ResourceKind::Theme,
                     &contribution.name,
                     "theme data object must not be empty",
-                ));
+                );
                 continue;
             }
             _ => {
-                errors.push(contribution_error(
-                    "theme",
+                push_contribution_error(
+                    errors,
+                    diagnostics,
+                    ResourceKind::Theme,
                     &contribution.name,
                     "theme data must be an object",
-                ));
+                );
                 continue;
             }
         }

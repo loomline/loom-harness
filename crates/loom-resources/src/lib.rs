@@ -3,6 +3,7 @@ pub mod diagnostics;
 pub mod discovery;
 pub mod filter;
 mod frontmatter;
+mod index;
 mod options;
 mod resources;
 mod tool;
@@ -26,4 +27,4 @@ pub use resources::{
     SkillsMetadataRender, Theme, load_resources, load_resources_with_options,
 };
 pub use tool::{DEFAULT_SKILL_BODY_MAX_BYTES, SkillTool};
-pub use validate::{MAX_SKILL_DESCRIPTION_LEN, MAX_SKILL_NAME_LEN};
+pub use validate::{MAX_SKILL_DESCRIPTION_LEN, MAX_SKILL_NAME_LEN, normalize_skill_description};

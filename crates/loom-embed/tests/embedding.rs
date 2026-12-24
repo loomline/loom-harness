@@ -159,6 +159,7 @@ impl ResourceLoader for StaticLoader {
             }],
             errors: Vec::new(),
             diagnostics: Vec::new(),
+            ..ResourceSet::default()
         }
     }
 }
