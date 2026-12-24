@@ -7,12 +7,21 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::future::BoxFuture;
 use loom_core::CancellationToken;
 use loom_ext::abi::{
-    SERVICE_SESSION_CONTROL, SESSION_CONTROL, ServiceCall, ServiceError, ServiceHandler,
+    AbiExecutionScope, SERVICE_SESSION_CONTROL, SESSION_CONTROL, SESSION_HANDOFF, ServiceCall,
+    ServiceError, ServiceHandler,
 };
 use loom_ext_host::{DefaultInputAdmissionService, SessionControlRequest};
 use serde_json::{Value, json};
+
+/// Injectable callback handling `session_control.handoff`.
+pub type SessionHandoffCallback = Arc<
+    dyn Fn(AbiExecutionScope, Value) -> BoxFuture<'static, Result<Value, ServiceError>>
+        + Send
+        + Sync,
+>;
 
 const DEFAULT_WAIT_FOR_IDLE_MS: u64 = 5_000;
 
@@ -51,6 +60,7 @@ pub struct RuntimeSessionControlService {
     admission: Arc<DefaultInputAdmissionService>,
     active_cancels: RwLock<HashMap<String, CancellationToken>>,
     queue: Mutex<VecDeque<QueuedControlRequest>>,
+    handoff_callback: RwLock<Option<SessionHandoffCallback>>,
 }
 
 impl RuntimeSessionControlService {
@@ -59,7 +69,21 @@ impl RuntimeSessionControlService {
             admission,
             active_cancels: RwLock::new(HashMap::new()),
             queue: Mutex::new(VecDeque::new()),
+            handoff_callback: RwLock::new(None),
         }
+    }
+
+    /// Installs or clears the callback invoked by `session_control.handoff`.
+    pub fn set_handoff_callback(&self, callback: Option<SessionHandoffCallback>) {
+        *self
+            .handoff_callback
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = callback;
+    }
+
+    pub fn with_handoff_callback(self, callback: SessionHandoffCallback) -> Self {
+        self.set_handoff_callback(Some(callback));
+        self
     }
 
     pub fn set_active_cancel(&self, session_id: impl Into<String>, cancel: CancellationToken) {
@@ -137,8 +161,11 @@ impl ServiceHandler for RuntimeSessionControlService {
         SERVICE_SESSION_CONTROL
     }
 
-    fn required_capability(&self, _method: &str) -> Option<&str> {
-        Some(SESSION_CONTROL)
+    fn required_capability(&self, method: &str) -> Option<&str> {
+        match method {
+            "handoff" => Some(SESSION_HANDOFF),
+            _ => Some(SESSION_CONTROL),
+        }
     }
 
     async fn invoke(&self, call: ServiceCall) -> Result<Value, ServiceError> {
@@ -222,6 +249,17 @@ impl ServiceHandler for RuntimeSessionControlService {
             "shutdown" => {
                 self.enqueue(&call, SessionControlRequest::Shutdown);
                 Ok(json!({ "ok": true }))
+            }
+            "handoff" => {
+                let callback = self
+                    .handoff_callback
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                    .ok_or_else(|| ServiceError::ServiceUnavailable {
+                        service: format!("{SERVICE_SESSION_CONTROL}.handoff"),
+                    })?;
+                callback(call.scope, call.params).await
             }
             other => Err(ServiceError::NotFound(format!(
                 "unknown session_control method `{other}`"

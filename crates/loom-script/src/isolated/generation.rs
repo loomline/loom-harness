@@ -454,6 +454,72 @@ fn lifecycle_to_payload(event: &LifecycleEvent) -> (IsolatedLifecycleKind, JsonV
                 "error": error,
             }),
         ),
+        LifecycleEvent::SubagentSpawned {
+            child_session_id,
+            parent_session_id,
+            definition,
+            depth,
+        } => (
+            IsolatedLifecycleKind::SubagentSpawned,
+            json!({
+                "child_session_id": child_session_id,
+                "parent_session_id": parent_session_id,
+                "definition": definition,
+                "depth": depth,
+            }),
+        ),
+        LifecycleEvent::SubagentProgress {
+            child_session_id,
+            phase,
+            detail,
+        } => (
+            IsolatedLifecycleKind::SubagentProgress,
+            json!({
+                "child_session_id": child_session_id,
+                "phase": phase,
+                "detail": detail,
+            }),
+        ),
+        LifecycleEvent::SubagentEnded {
+            child_session_id,
+            parent_session_id,
+            state,
+            pause_reason,
+        } => (
+            IsolatedLifecycleKind::SubagentEnded,
+            json!({
+                "child_session_id": child_session_id,
+                "parent_session_id": parent_session_id,
+                "state": state,
+                "pause_reason": pause_reason,
+            }),
+        ),
+        LifecycleEvent::BoardPosted {
+            board_id,
+            seq,
+            sender,
+            mentions,
+        } => (
+            IsolatedLifecycleKind::BoardPosted,
+            json!({
+                "board_id": board_id,
+                "seq": seq,
+                "sender": sender,
+                "mentions": mentions,
+            }),
+        ),
+        LifecycleEvent::TimerFired {
+            timer_id,
+            tag,
+            payload,
+        } => (
+            IsolatedLifecycleKind::TimerFired,
+            json!({
+                "timer_id": timer_id,
+                "tag": tag,
+                "payload": payload,
+            }),
+        ),
         LifecycleEvent::Custom { name, payload } => (
             IsolatedLifecycleKind::Custom,
             json!({ "name": name, "payload": payload }),

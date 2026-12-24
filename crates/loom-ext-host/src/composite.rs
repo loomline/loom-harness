@@ -23,6 +23,7 @@ use crate::router::ScopedServiceRouter;
 use crate::services::admission::DefaultInputAdmissionService;
 use crate::services::bus::LazyBusService;
 use crate::services::jobs::ScopedJobService;
+use crate::services::timer::LazyTimerService;
 use crate::services::ui::ScopedUiService;
 
 // Local alias avoids unused import churn if loom-ext does not export ReloadTarget.
@@ -129,6 +130,7 @@ pub struct CompositeHostBuilder {
     bus: Option<Arc<dyn BusService>>,
     lazy_bus: Option<Arc<LazyBusService>>,
     jobs: Option<Arc<ScopedJobService>>,
+    timer: Option<Arc<LazyTimerService>>,
     ui: Option<Arc<ScopedUiService>>,
     admission: Option<Arc<DefaultInputAdmissionService>>,
     drain_timeout: Duration,
@@ -146,6 +148,7 @@ impl CompositeHostBuilder {
             bus: None,
             lazy_bus: None,
             jobs: None,
+            timer: None,
             ui: None,
             admission: None,
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
@@ -213,6 +216,15 @@ impl CompositeHostBuilder {
     pub fn with_jobs(mut self, jobs: Arc<ScopedJobService>) -> Self {
         self.router.register_service(jobs.clone());
         self.jobs = Some(jobs);
+        self
+    }
+
+    /// Attaches a [`LazyTimerService`] and registers `"timer"` on the router.
+    /// Active timers for the outgoing generation are cancelled automatically
+    /// during generation quiesce.
+    pub fn with_timer(mut self, timer: Arc<LazyTimerService>) -> Self {
+        self.router.register_service(timer.clone());
+        self.timer = Some(timer);
         self
     }
 
@@ -298,6 +310,7 @@ impl CompositeHostBuilder {
             reload_policy: self.reload_policy,
             bus: self.bus,
             jobs: self.jobs,
+            timer: self.timer,
             ui: self.ui,
             admission: self.admission,
             drain_timeout: self.drain_timeout,
@@ -323,6 +336,7 @@ pub struct CompositeExtensionHost {
     reload_policy: Arc<dyn ReloadPolicy>,
     bus: Option<Arc<dyn BusService>>,
     jobs: Option<Arc<ScopedJobService>>,
+    timer: Option<Arc<LazyTimerService>>,
     ui: Option<Arc<ScopedUiService>>,
     admission: Option<Arc<DefaultInputAdmissionService>>,
     drain_timeout: Duration,
@@ -437,6 +451,10 @@ impl CompositeExtensionHost {
 
     pub fn jobs(&self) -> Option<Arc<ScopedJobService>> {
         self.jobs.clone()
+    }
+
+    pub fn timer(&self) -> Option<Arc<LazyTimerService>> {
+        self.timer.clone()
     }
 
     pub fn ui(&self) -> Option<Arc<ScopedUiService>> {
@@ -754,6 +772,9 @@ impl CompositeExtensionHost {
         } else {
             Vec::new()
         };
+        if let Some(timer) = &self.timer {
+            timer.cancel_generation(outgoing.generation);
+        }
         if let Some(ui) = &self.ui {
             ui.clear_ephemeral_for_generation(outgoing.generation).await;
         }

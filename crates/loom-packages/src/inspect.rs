@@ -34,6 +34,7 @@ pub struct PackageInspection {
     pub prompts: Vec<String>,
     pub themes: Vec<String>,
     pub subagents: Vec<String>,
+    pub workflows: Vec<String>,
     pub resource_filters: Vec<String>,
     pub depends_on: Vec<String>,
     pub metadata: PackageMetadata,
@@ -103,6 +104,7 @@ pub fn inspect_package_with_validator(
         prompts: manifest.prompts.clone(),
         themes: manifest.themes.clone(),
         subagents: manifest.subagents.clone(),
+        workflows: manifest.workflows.clone(),
         resource_filters: manifest.resource_filters.clone(),
         depends_on: manifest
             .depends_on

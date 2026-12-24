@@ -8,8 +8,10 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use loom_ext::abi::{
-    AbiExecutionScope, AgentKind, HostServiceRouter, ScopePolicy, ServiceCall, ServiceError,
-    ServiceHandler,
+    ARTIFACTS_READ, ARTIFACTS_WRITE, AbiExecutionScope, AgentKind, BOARD_READ, BOARD_WRITE,
+    HostServiceRouter, SERVICE_ARTIFACTS, SERVICE_BOARD, SERVICE_SESSION_CONTROL, SERVICE_SUBAGENT,
+    SERVICE_TIMER, SESSION_HANDOFF, SUBAGENT_CONTROL, ScopePolicy, ServiceCall, ServiceError,
+    ServiceHandler, TIMER_SCHEDULE,
 };
 use loom_ui_contract::parse_ui_resource_uri;
 use serde_json::{Map, Value};
@@ -225,6 +227,28 @@ impl Default for ScopedServiceRouter {
     }
 }
 
+/// Central capability requirements for collaboration, subagent, timer,
+/// artifact, and session handoff calls.
+///
+/// Enforced at the router so custom/fake handlers cannot accidentally bypass
+/// capability checks or subagent scope denials.
+fn canonical_required_capability(service: &str, method: &str) -> Option<&'static str> {
+    match (service, method) {
+        (SERVICE_SUBAGENT, _) => Some(SUBAGENT_CONTROL),
+        (SERVICE_BOARD, "read" | "list" | "posts_for_member" | "get_cursor" | "adjacency") => {
+            Some(BOARD_READ)
+        }
+        (SERVICE_BOARD, "post" | "set_cursor" | "register_group" | "register_member") => {
+            Some(BOARD_WRITE)
+        }
+        (SERVICE_TIMER, _) => Some(TIMER_SCHEDULE),
+        (SERVICE_ARTIFACTS, "put") => Some(ARTIFACTS_WRITE),
+        (SERVICE_ARTIFACTS, "get" | "list" | "read" | "history") => Some(ARTIFACTS_READ),
+        (SERVICE_SESSION_CONTROL, "handoff") => Some(SESSION_HANDOFF),
+        _ => None,
+    }
+}
+
 fn overwrite_provenance_field(target: &mut Map<String, Value>, source: &str) {
     let entry = target
         .entry("provenance".to_string())
@@ -279,7 +303,8 @@ impl HostServiceRouter for ScopedServiceRouter {
                     service: call.service.clone(),
                 })?;
 
-            let required = handler.required_capability(&call.method);
+            let required = canonical_required_capability(&call.service, &call.method)
+                .or_else(|| handler.required_capability(&call.method));
             let Some(grants) = active_grants.get(&call.extension_id) else {
                 let capability = required
                     .map(ToOwned::to_owned)

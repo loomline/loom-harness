@@ -1614,6 +1614,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "loom-collab"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "loom-artifacts",
+ "loom-core",
+ "loom-session",
+ "loom-subagent",
+ "loom-testing",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "loom-compaction"
 version = "0.1.0"
 dependencies = [
@@ -1651,6 +1670,7 @@ dependencies = [
  "loom-app-client",
  "loom-app-server",
  "loom-artifacts",
+ "loom-collab",
  "loom-core",
  "loom-ext",
  "loom-ext-host",
@@ -1888,6 +1908,7 @@ dependencies = [
  "futures",
  "loom-app-server",
  "loom-artifacts",
+ "loom-collab",
  "loom-compaction",
  "loom-core",
  "loom-ext",
@@ -1942,6 +1963,7 @@ dependencies = [
  "futures",
  "loom-app-server",
  "loom-artifacts",
+ "loom-collab",
  "loom-compaction",
  "loom-core",
  "loom-embed",

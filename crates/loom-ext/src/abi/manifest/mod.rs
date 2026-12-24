@@ -122,6 +122,8 @@ pub struct AbiManifest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subagents: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workflows: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resource_filters: Vec<String>,
     #[serde(default, skip_serializing_if = "PackageMetadata::is_empty")]
     pub metadata: PackageMetadata,
@@ -161,6 +163,7 @@ impl Default for AbiManifest {
             prompts: Vec::new(),
             themes: Vec::new(),
             subagents: Vec::new(),
+            workflows: Vec::new(),
             resource_filters: Vec::new(),
             metadata: PackageMetadata::default(),
             host_compat: None,
@@ -196,6 +199,8 @@ struct RawAbiManifest {
     themes: Vec<String>,
     #[serde(default)]
     subagents: Vec<String>,
+    #[serde(default)]
+    workflows: Vec<String>,
     #[serde(default)]
     resource_filters: Vec<String>,
     #[serde(default)]
@@ -255,6 +260,7 @@ pub fn parse_abi_manifest_toml(raw: &str) -> Result<AbiManifest, LoomError> {
         prompts: parsed.prompts,
         themes: parsed.themes,
         subagents: parsed.subagents,
+        workflows: parsed.workflows,
         resource_filters: parsed.resource_filters,
         metadata: parsed.metadata,
         host_compat: parsed.host_compat,
@@ -451,6 +457,11 @@ impl AbiManifest {
             "subagents",
             &self.subagents,
             Some(("`.json` or `.toml`", &["json", "toml"])),
+        )?;
+        validate_relative_path_entries(
+            "workflows",
+            &self.workflows,
+            Some(("`.lua` or `.json`", &["lua", "json"])),
         )?;
         let mut seen_filters = HashSet::new();
         for filter in &self.resource_filters {

@@ -166,6 +166,37 @@ pub enum LifecycleEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<LoomError>,
     },
+    SubagentSpawned {
+        child_session_id: String,
+        parent_session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        definition: Option<String>,
+        depth: usize,
+    },
+    SubagentProgress {
+        child_session_id: String,
+        phase: String,
+        detail: Value,
+    },
+    SubagentEnded {
+        child_session_id: String,
+        parent_session_id: String,
+        state: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pause_reason: Option<String>,
+    },
+    BoardPosted {
+        board_id: String,
+        seq: u64,
+        sender: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        mentions: Vec<String>,
+    },
+    TimerFired {
+        timer_id: String,
+        tag: String,
+        payload: Value,
+    },
     Custom {
         name: String,
         payload: Value,

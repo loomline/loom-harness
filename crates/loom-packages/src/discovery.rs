@@ -42,6 +42,7 @@ pub struct DiscoveredPackage {
     pub prompts: Vec<PathBuf>,
     pub themes: Vec<PathBuf>,
     pub subagents: Vec<PathBuf>,
+    pub workflows: Vec<PathBuf>,
 }
 
 /// Output of [`PackageExtensionSource::discover_report`].
@@ -81,6 +82,14 @@ impl PackageDiscoveryReport {
         self.packages
             .iter()
             .flat_map(|pkg| pkg.subagents.iter().cloned())
+            .collect()
+    }
+
+    /// Workflow files exposed by all verified discovered packages.
+    pub fn workflows(&self) -> Vec<PathBuf> {
+        self.packages
+            .iter()
+            .flat_map(|pkg| pkg.workflows.iter().cloned())
             .collect()
     }
 }
@@ -260,6 +269,7 @@ impl PackageExtensionSource {
         let prompts = resolve_paths(&validated.manifest.prompts);
         let themes = resolve_paths(&validated.manifest.themes);
         let subagents = resolve_paths(&validated.manifest.subagents);
+        let workflows = resolve_paths(&validated.manifest.workflows);
 
         Ok(DiscoveredPackage {
             scope,
@@ -271,6 +281,7 @@ impl PackageExtensionSource {
             prompts,
             themes,
             subagents,
+            workflows,
         })
     }
 }

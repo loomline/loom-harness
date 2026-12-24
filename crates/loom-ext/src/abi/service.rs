@@ -27,6 +27,10 @@ pub const SERVICE_BUS: &str = "bus";
 pub const SERVICE_CACHE: &str = "cache";
 pub const SERVICE_NESTED_TOOL: &str = "nested_tool";
 pub const SERVICE_UI: &str = "ui";
+pub const SERVICE_SUBAGENT: &str = "subagent";
+pub const SERVICE_BOARD: &str = "board";
+pub const SERVICE_TIMER: &str = "timer";
+pub const SERVICE_ARTIFACTS: &str = "artifacts";
 
 /// Structured invocation routed from an extension to a host service.
 #[derive(Debug, Clone)]

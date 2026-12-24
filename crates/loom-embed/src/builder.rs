@@ -6,12 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(feature = "app-server")]
-use loom_app_server::{
-    BackendCapabilities, BackendFactory, ExtensionUiBroker as HostUiBroker, ServerConfig, serve,
-};
+use loom_app_server::{BackendCapabilities, ExtensionUiBroker as HostUiBroker, ServerConfig};
 use loom_artifacts::BlobStore;
-#[cfg(feature = "app-server")]
-use loom_artifacts::file::FileBlobStore;
 use loom_core::{ErrorKind, LoomError, ModelProvider};
 #[cfg(feature = "app-server")]
 use loom_ext::abi::UiBrokerBackend;
@@ -23,22 +19,16 @@ use loom_providers::{ApiKeyStore, ModelCatalog, ProviderFactory};
 use loom_resources::{ResourceLoader, ResourceSet};
 #[cfg(feature = "packages")]
 use loom_runtime::PackageValidator;
-use loom_runtime::catalog::{EnvKeys, resolve_model};
 #[cfg(feature = "app-server")]
-use loom_runtime::services::DEFAULT_SESSIONS_SUBDIR;
+use loom_runtime::apply_persisted_model;
+use loom_runtime::catalog::{EnvKeys, resolve_model};
 #[cfg(feature = "mcp")]
 use loom_runtime::{McpConfig, McpConnectPolicy, McpSettings};
 use loom_runtime::{
     ResolvedModel, RuntimeConfig, RuntimeHooks, RuntimeSession, SessionEventSink, SessionOptions,
     SessionPaths, SessionServices, options_api_key_store, try_build_catalog_with_base,
 };
-#[cfg(feature = "app-server")]
-use loom_runtime::{app_server_factory, apply_persisted_model, model_list_summaries};
-#[cfg(feature = "app-server")]
-use loom_session::FileSessionStore;
 use loom_session::{SessionStore, Summarizer};
-#[cfg(feature = "app-server")]
-use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::session::EmbeddedSession;
 #[cfg(feature = "app-server")]
@@ -149,17 +139,17 @@ fn default_package_validator() -> Option<Arc<dyn PackageValidator>> {
 /// `MemoryApiKeyStore` for process-environment isolation.
 #[derive(Clone)]
 pub struct EmbeddingBuilder {
-    workspace: PathBuf,
-    state_dir_name: Option<String>,
-    in_memory: bool,
+    pub(crate) workspace: PathBuf,
+    pub(crate) state_dir_name: Option<String>,
+    pub(crate) in_memory: bool,
     config: Option<RuntimeConfig>,
     config_dir: Option<PathBuf>,
-    provider: Option<Arc<dyn ModelProvider>>,
-    provider_factory: Option<Arc<ProviderFactory>>,
-    model_catalog: Option<ModelCatalog>,
+    pub(crate) provider: Option<Arc<dyn ModelProvider>>,
+    pub(crate) provider_factory: Option<Arc<ProviderFactory>>,
+    pub(crate) model_catalog: Option<ModelCatalog>,
     resource_loader: Option<Arc<dyn ResourceLoader>>,
-    session_store: Option<Arc<dyn SessionStore>>,
-    blob_store: Option<Arc<dyn BlobStore>>,
+    pub(crate) session_store: Option<Arc<dyn SessionStore>>,
+    pub(crate) blob_store: Option<Arc<dyn BlobStore>>,
     summarizer: Option<Arc<dyn Summarizer>>,
     api_key_store: Option<Arc<dyn ApiKeyStore>>,
     #[cfg(feature = "mcp")]
@@ -174,32 +164,38 @@ pub struct EmbeddingBuilder {
     extension_host: Option<ExtensionHostOption>,
     #[cfg(feature = "extensions")]
     composite_host: Option<Arc<loom_ext_host::CompositeExtensionHost>>,
+    #[cfg(feature = "extensions")]
+    subagent_port: Option<Arc<dyn loom_runtime::SubagentControlPort>>,
+    #[cfg(all(feature = "extensions", feature = "collab"))]
+    collab_board: Option<Arc<loom_collab::SharedBoardService>>,
+    #[cfg(all(feature = "extensions", feature = "collab"))]
+    collab_milestones: Option<Arc<loom_collab::MilestoneArtifactStore>>,
     extension_features: Vec<String>,
-    custom_permission_modes: Vec<String>,
+    pub(crate) custom_permission_modes: Vec<String>,
     #[cfg(feature = "packages")]
     package_validator: Option<Arc<dyn PackageValidator>>,
     #[cfg(feature = "tasks")]
     task_registry: Option<Arc<loom_tasks::TaskRegistry>>,
-    hooks: RuntimeHooks,
+    pub(crate) hooks: RuntimeHooks,
     #[cfg(feature = "app-server")]
     ui_broker: Option<Arc<dyn UiBrokerBackend>>,
     #[cfg(feature = "app-server")]
     host_ui_broker: Option<Arc<dyn HostUiBroker>>,
     #[cfg(feature = "app-server")]
-    journal_dir: Option<PathBuf>,
+    pub(crate) journal_dir: Option<PathBuf>,
     #[cfg(feature = "app-server")]
-    server_name: Option<String>,
+    pub(crate) server_name: Option<String>,
     #[cfg(feature = "app-server")]
-    server_version: Option<String>,
-    workspace_info: Option<WorkspaceInfo>,
+    pub(crate) server_version: Option<String>,
+    pub(crate) workspace_info: Option<WorkspaceInfo>,
     #[cfg(feature = "app-server")]
-    extension_ui_timeout: Option<Duration>,
+    pub(crate) extension_ui_timeout: Option<Duration>,
     #[cfg(feature = "app-server")]
-    server_capabilities: Option<BackendCapabilities>,
+    pub(crate) server_capabilities: Option<BackendCapabilities>,
     #[cfg(feature = "app-server")]
-    server_config_hook: Option<ServerConfigHook>,
+    pub(crate) server_config_hook: Option<ServerConfigHook>,
     #[cfg(feature = "app-server")]
-    ownership: Option<Arc<loom_app_server::SessionOwnershipRegistry>>,
+    pub(crate) ownership: Option<Arc<loom_app_server::SessionOwnershipRegistry>>,
 }
 
 impl EmbeddingBuilder {
@@ -230,6 +226,12 @@ impl EmbeddingBuilder {
             extension_host: None,
             #[cfg(feature = "extensions")]
             composite_host: None,
+            #[cfg(feature = "extensions")]
+            subagent_port: None,
+            #[cfg(all(feature = "extensions", feature = "collab"))]
+            collab_board: None,
+            #[cfg(all(feature = "extensions", feature = "collab"))]
+            collab_milestones: None,
             extension_features: Vec::new(),
             custom_permission_modes: Vec::new(),
             #[cfg(feature = "packages")]
@@ -537,6 +539,31 @@ impl EmbeddingBuilder {
         self
     }
 
+    /// Attaches a [`loom_runtime::SubagentControlPort`] wired into the
+    /// `subagent` ABI host service when extensions are enabled.
+    #[cfg(feature = "extensions")]
+    pub fn with_subagent_runtime(
+        mut self,
+        port: Arc<dyn loom_runtime::SubagentControlPort>,
+    ) -> Self {
+        self.subagent_port = Some(port);
+        self
+    }
+
+    /// Attaches collaboration board and optional milestone artifact stores
+    /// wired into the `board` and `artifacts` ABI host services when
+    /// extensions are enabled.
+    #[cfg(all(feature = "extensions", feature = "collab"))]
+    pub fn with_collab(
+        mut self,
+        board: Arc<loom_collab::SharedBoardService>,
+        milestones: Option<Arc<loom_collab::MilestoneArtifactStore>>,
+    ) -> Self {
+        self.collab_board = Some(board);
+        self.collab_milestones = milestones;
+        self
+    }
+
     /// Effective extension host option (defaulting to [`ExtensionHostOption::Default`]).
     pub fn extension_host_option(&self) -> ExtensionHostOption {
         self.extension_host
@@ -653,7 +680,7 @@ impl EmbeddingBuilder {
         })
     }
 
-    fn effective_config(&self) -> RuntimeConfig {
+    pub(crate) fn effective_config(&self) -> RuntimeConfig {
         self.config.clone().unwrap_or_default()
     }
 
@@ -714,12 +741,17 @@ impl EmbeddingBuilder {
             ExtensionHostOption::Default => {
                 #[cfg(feature = "extensions")]
                 {
-                    match default_extension_host_spec() {
-                        Some(spec) => {
-                            #[cfg(feature = "scripting")]
-                            if !features.iter().any(|feature| feature == "scripting") {
-                                features.push("scripting".to_string());
-                            }
+                    let mut spec = default_extension_host_spec();
+                    #[cfg(feature = "scripting")]
+                    if spec.is_some() && !features.iter().any(|feature| feature == "scripting") {
+                        features.push("scripting".to_string());
+                    }
+                    if self.has_attached_abi_services() && spec.is_none() {
+                        spec = Some(loom_runtime::ExtensionHostSpec::new());
+                    }
+                    match spec {
+                        Some(mut spec) => {
+                            self.apply_abi_services(&mut spec);
                             options.with_extension_host_spec(spec)
                         }
                         None => options,
@@ -732,7 +764,11 @@ impl EmbeddingBuilder {
             }
             ExtensionHostOption::Disabled => options.without_extensions(),
             #[cfg(feature = "extensions")]
-            ExtensionHostOption::Custom(spec) => options.with_extension_host_spec((**spec).clone()),
+            ExtensionHostOption::Custom(spec) => {
+                let mut spec = (**spec).clone();
+                self.apply_abi_services(&mut spec);
+                options.with_extension_host_spec(spec)
+            }
         };
         #[cfg(feature = "extensions")]
         if !matches!(ext_option, ExtensionHostOption::Disabled)
@@ -761,6 +797,33 @@ impl EmbeddingBuilder {
             options = options.with_task_registry(registry.clone());
         }
         options
+    }
+
+    #[cfg(feature = "extensions")]
+    fn has_attached_abi_services(&self) -> bool {
+        if self.subagent_port.is_some() {
+            return true;
+        }
+        #[cfg(feature = "collab")]
+        if self.collab_board.is_some() || self.collab_milestones.is_some() {
+            return true;
+        }
+        false
+    }
+
+    #[cfg(feature = "extensions")]
+    fn apply_abi_services(&self, spec: &mut loom_runtime::ExtensionHostSpec) {
+        if let Some(port) = &self.subagent_port {
+            spec.subagent_port = Some(Arc::clone(port));
+        }
+        #[cfg(feature = "collab")]
+        if let Some(board) = &self.collab_board {
+            spec.board = Some(Arc::clone(board));
+        }
+        #[cfg(feature = "collab")]
+        if let Some(milestones) = &self.collab_milestones {
+            spec.milestones = Some(Arc::clone(milestones));
+        }
     }
 
     fn base_catalog(&self, options: &SessionOptions) -> ModelCatalog {
@@ -872,177 +935,6 @@ impl EmbeddingBuilder {
         )?;
         self.install_broker(&mut session);
         Ok(EmbeddedSession::new(session))
-    }
-
-    /// Backend factory for the app-server protocol using the builder's
-    /// explicit paths, config, session options, hooks, and provider override.
-    /// Fails closed when no state dir name was supplied on workspace-backed
-    /// builders.
-    #[cfg(feature = "app-server")]
-    pub fn session_factory(&self) -> Result<BackendFactory, LoomError> {
-        let paths = self.session_paths()?;
-        let config = self.effective_config();
-        let options = self.session_options();
-        let hooks = self.hooks.clone();
-        let provider = self.provider.clone();
-        Ok(Arc::new(move |request| {
-            app_server_factory(
-                paths.clone(),
-                config.clone(),
-                options.clone(),
-                hooks.clone(),
-                provider.clone(),
-            )(request)
-        }))
-    }
-
-    #[cfg(feature = "app-server")]
-    fn workspace_info(&self) -> WorkspaceInfo {
-        if let Some(info) = &self.workspace_info {
-            return info.clone();
-        }
-        WorkspaceInfo {
-            root: self.workspace.display().to_string(),
-            name: self
-                .workspace
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned()),
-        }
-    }
-
-    #[cfg(feature = "app-server")]
-    fn derived_capabilities(&self, runtime_config: &RuntimeConfig) -> BackendCapabilities {
-        let mut capabilities = BackendCapabilities::default();
-        let extensions_disabled =
-            matches!(self.extension_host_option(), ExtensionHostOption::Disabled)
-                || !runtime_config.extensions_host_enabled()
-                || !cfg!(feature = "extensions");
-        if extensions_disabled {
-            capabilities.extensions = false;
-            capabilities.ui_descriptors = false;
-            capabilities.ui_rich_documents = false;
-            capabilities.ui_resources = false;
-        }
-        capabilities.plan = self.hooks.plan_state.is_some();
-        for mode in &self.custom_permission_modes {
-            capabilities = capabilities.with_permission_mode(mode.clone());
-        }
-        for mode in &self.hooks.custom_permission_modes {
-            capabilities = capabilities.with_permission_mode(mode.clone());
-        }
-        capabilities
-    }
-
-    #[cfg(feature = "app-server")]
-    fn build_server_config(
-        &self,
-        models: loom_app_server::server::ModelListSource,
-    ) -> Result<ServerConfig, LoomError> {
-        let paths = self.session_paths()?;
-        let layout = paths.layout();
-        let blob_store = self
-            .blob_store
-            .clone()
-            .unwrap_or_else(|| Arc::new(FileBlobStore::for_layout(&layout)));
-        let mut config = ServerConfig::new(blob_store);
-        let store = self.session_store.clone().unwrap_or_else(|| {
-            Arc::new(FileSessionStore::new(
-                paths.sessions_dir(DEFAULT_SESSIONS_SUBDIR),
-            ))
-        });
-        let runtime_config = self.effective_config();
-        let capabilities = match &self.server_capabilities {
-            Some(caps) => caps.clone(),
-            None => self.derived_capabilities(&runtime_config),
-        };
-        config = config
-            .with_store(store)
-            .with_models(models)
-            .with_capabilities(capabilities);
-        if self.workspace_info.is_some()
-            || !self.in_memory
-            || !self.workspace.as_os_str().is_empty()
-        {
-            config = config.with_workspace(self.workspace_info());
-        }
-        if !paths.state_dir_name.trim().is_empty() {
-            config = config.with_ignored_search_names([paths.state_dir_name.clone()]);
-        }
-        if let Some(dir) = &self.journal_dir {
-            config = config.with_journal_dir(dir.clone());
-        }
-        if let Some(timeout) = self.extension_ui_timeout {
-            config = config.with_extension_ui_timeout(timeout);
-        }
-        if let Some(name) = &self.server_name {
-            config.server_name = name.clone();
-        }
-        if let Some(version) = &self.server_version {
-            config.server_version = version.clone();
-        }
-        if let Some(ownership) = &self.ownership {
-            config = config.with_ownership(ownership.clone());
-        }
-        if let Some(hook) = &self.server_config_hook {
-            config = hook(config);
-        }
-        Ok(config)
-    }
-
-    #[cfg(feature = "app-server")]
-    fn default_base_catalog(&self) -> ModelCatalog {
-        self.model_catalog.clone().unwrap_or_else(|| {
-            self.provider_factory
-                .as_ref()
-                .map_or_else(ModelCatalog::builtin, |factory| factory.builtin_catalog())
-        })
-    }
-
-    #[cfg(feature = "app-server")]
-    fn effective_catalog(&self, config: &RuntimeConfig) -> Result<ModelCatalog, LoomError> {
-        let base = self.default_base_catalog();
-        try_build_catalog_with_base(config, base)
-    }
-
-    /// Server configuration for the app-server protocol using configured
-    /// stores, model catalog, workspace metadata, and journal directory. Fails
-    /// closed when no state dir name was supplied on workspace-backed builders;
-    /// catalog errors yield an empty model list (use [`Self::try_server_config`]
-    /// to surface them).
-    #[cfg(feature = "app-server")]
-    pub fn server_config(&self) -> Result<ServerConfig, LoomError> {
-        let config = self.effective_config();
-        let base = self.default_base_catalog();
-        let summaries = if let Ok(catalog) = try_build_catalog_with_base(&config, base) {
-            model_list_summaries(&catalog)
-        } else {
-            Vec::new()
-        };
-        let models: loom_app_server::server::ModelListSource = Arc::new(move || summaries.clone());
-        self.build_server_config(models)
-    }
-
-    /// Like [`Self::server_config`] but surfaces catalog build errors eagerly.
-    #[cfg(feature = "app-server")]
-    pub fn try_server_config(&self) -> Result<ServerConfig, LoomError> {
-        let config = self.effective_config();
-        let catalog = self.effective_catalog(&config)?;
-        let summaries = model_list_summaries(&catalog);
-        let models: loom_app_server::server::ModelListSource = Arc::new(move || summaries.clone());
-        self.build_server_config(models)
-    }
-
-    /// Serves the app-server protocol over any async byte stream using this
-    /// builder's session factory and server config.
-    #[cfg(feature = "app-server")]
-    pub async fn serve_app_server<R, W>(&self, reader: R, writer: W) -> Result<(), LoomError>
-    where
-        R: AsyncRead + Unpin + Send,
-        W: AsyncWrite + Unpin + Send + 'static,
-    {
-        let config = self.try_server_config()?;
-        let factory = self.session_factory()?;
-        serve(reader, writer, config, factory).await
     }
 }
 

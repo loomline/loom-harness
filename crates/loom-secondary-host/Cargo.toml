@@ -4,8 +4,13 @@ version.workspace = true
 edition.workspace = true
 publish = false
 
+[features]
+default = []
+collab = ["dep:loom-collab", "loom-embed/collab", "loom-runtime/collab"]
+
 [dependencies]
 loom-core = { path = "../loom-core" }
+loom-collab = { path = "../loom-collab", optional = true }
 loom-embed = { path = "../loom-embed" }
 loom-ext = { path = "../loom-ext" }
 loom-ext-host = { path = "../loom-ext-host" }
@@ -31,3 +36,8 @@ loom-tasks = { path = "../loom-tasks" }
 loom-tools = { path = "../loom-tools" }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+
+[[test]]
+name = "collab_and_services"
+path = "tests/collab_and_services.rs"
+required-features = ["collab"]

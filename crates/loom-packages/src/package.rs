@@ -231,6 +231,30 @@ fn validate_declared_resources(root: &Path, manifest: &AbiManifest) -> PackageRe
         require_regular_file(root, &path, "subagent definition", &manifest.name, relative)?;
         validate_subagent_definition(&path, &manifest.name, relative)?;
     }
+    for relative in &manifest.workflows {
+        let path = root.join(relative);
+        require_regular_file(root, &path, "workflow", &manifest.name, relative)?;
+        require_extension(
+            &path,
+            "workflow",
+            &manifest.name,
+            relative,
+            &["lua", "json"],
+        )?;
+        if path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        {
+            let source = read_regular_file_to_string(&path, "workflow")?;
+            serde_json::from_str::<serde_json::Value>(&source).map_err(|error| {
+                config_error(format!(
+                    "package `{}` workflow `{relative}` is invalid JSON: {error}",
+                    manifest.name
+                ))
+            })?;
+        }
+    }
     Ok(())
 }
 

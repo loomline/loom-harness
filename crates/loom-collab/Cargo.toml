@@ -1,0 +1,21 @@
+[package]
+name = "loom-collab"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+loom-artifacts = { path = "../loom-artifacts" }
+loom-core = { path = "../loom-core" }
+loom-session = { path = "../loom-session" }
+loom-subagent = { path = "../loom-subagent" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+loom-testing = { path = "../loom-testing" }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }

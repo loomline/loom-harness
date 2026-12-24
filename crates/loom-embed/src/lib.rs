@@ -26,6 +26,8 @@
 //! ```
 
 pub mod builder;
+#[cfg(feature = "app-server")]
+mod builder_server;
 pub mod session;
 #[cfg(feature = "app-server")]
 pub mod ui_bridge;
@@ -43,6 +45,8 @@ pub use loom_app_server::{
     ExtensionUiBroker as HostExtensionUiBroker, ServerConfig, SessionOwnershipRegistry, WakeInput,
 };
 pub use loom_artifacts::BlobStore;
+#[cfg(feature = "collab")]
+pub use loom_collab;
 pub use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, LoomError, ModelProvider,
     ObservabilityRecord, ObservabilitySink,
@@ -74,9 +78,14 @@ pub use loom_runtime::{
     validate_providers_with_factory,
 };
 #[cfg(feature = "extensions")]
-pub use loom_runtime::{ExtensionHostSpec, RuntimeExtensionController};
+pub use loom_runtime::{
+    ExtensionHostSpec, RuntimeExtensionController, RuntimeSubagentService, SessionHandoffCallback,
+    SubagentControlPort,
+};
 #[cfg(feature = "mcp")]
 pub use loom_runtime::{McpConfig, McpConnectPolicy, McpSettings};
+#[cfg(all(feature = "extensions", feature = "collab"))]
+pub use loom_runtime::{RuntimeBoardService, RuntimeMilestoneArtifactsService};
 #[cfg(feature = "app-server")]
 pub use loom_runtime::{RuntimeSessionBackend, app_server_factory, model_list_summaries};
 pub use loom_session::{SessionStore, Summarizer};

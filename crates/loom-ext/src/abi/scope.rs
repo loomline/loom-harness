@@ -83,6 +83,8 @@ impl AbiExecutionView {
 /// Capabilities denied by default for subagent scopes.
 const SUBAGENT_DEFAULT_DENY: &[&str] = &[
     "session:control",
+    "session:handoff",
+    "timer:schedule",
     "turn:request",
     "ui:request",
     "ui:descriptor",

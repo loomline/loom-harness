@@ -118,6 +118,11 @@ pub(crate) enum IsolatedLifecycleKind {
     AgentSettled,
     ExtensionInputResult,
     ModelComplete,
+    SubagentSpawned,
+    SubagentProgress,
+    SubagentEnded,
+    BoardPosted,
+    TimerFired,
     Custom,
 }
 
@@ -140,6 +145,11 @@ impl IsolatedLifecycleKind {
             "agent_settled" => Some(Self::AgentSettled),
             "extension_input_result" => Some(Self::ExtensionInputResult),
             "model_complete" => Some(Self::ModelComplete),
+            "subagent_spawned" => Some(Self::SubagentSpawned),
+            "subagent_progress" => Some(Self::SubagentProgress),
+            "subagent_ended" => Some(Self::SubagentEnded),
+            "board_posted" => Some(Self::BoardPosted),
+            "timer_fired" => Some(Self::TimerFired),
             "custom" => Some(Self::Custom),
             _ => None,
         }

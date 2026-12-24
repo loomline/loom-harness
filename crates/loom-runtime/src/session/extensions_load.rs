@@ -392,6 +392,20 @@ pub(crate) fn load_session_extensions(
             if let Some(limits) = spec.nested_tool_limits {
                 builder = builder.with_nested_tool_limits(limits);
             }
+            if let Some(port) = &spec.subagent_port {
+                builder = builder.with_subagent_port(Arc::clone(port));
+            }
+            if let Some(callback) = &spec.handoff_callback {
+                builder = builder.with_handoff_callback(Arc::clone(callback));
+            }
+            #[cfg(feature = "collab")]
+            if let Some(board) = &spec.board {
+                builder = builder.with_board(Arc::clone(board));
+            }
+            #[cfg(feature = "collab")]
+            if let Some(milestones) = &spec.milestones {
+                builder = builder.with_milestones(Arc::clone(milestones));
+            }
             for predicate in &spec.predicates {
                 builder = builder.with_admission_predicate(Arc::clone(predicate));
             }

@@ -11,11 +11,13 @@ mcp = ["loom-runtime/mcp", "dep:loom-mcp"]
 app-server = ["loom-runtime/app-server", "dep:loom-app-server"]
 tools = ["dep:loom-tools"]
 tasks = ["loom-runtime/tasks", "dep:loom-tasks"]
+collab = ["loom-runtime/collab", "dep:loom-collab"]
 scripting = ["extensions", "packages", "dep:loom-script"]
 
 [dependencies]
 loom-app-server = { path = "../loom-app-server", optional = true }
 loom-artifacts = { path = "../loom-artifacts" }
+loom-collab = { path = "../loom-collab", optional = true }
 loom-core = { path = "../loom-core" }
 loom-ext = { path = "../loom-ext" }
 loom-ext-host = { path = "../loom-ext-host", optional = true }

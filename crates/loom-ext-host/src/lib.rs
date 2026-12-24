@@ -21,8 +21,8 @@ pub use services::{
     BusDispatcher, DEFAULT_JOB_LOG_NAMESPACE, DEFAULT_MAX_CONSECUTIVE_TURNS,
     DEFAULT_MAX_PENDING_INPUTS, DEFAULT_MODEL_JOB_TIMEOUT_MS, DefaultInputAdmissionService,
     ExtensionRuntimeSettings, ExtensionWakeInput, FsCacheService, InputAdmitter, JobCompletionSink,
-    JobExecutor, JobRecord, JobStatus, LazyBusService, MemoryCacheService, ScopedJobService,
-    ScopedUiService, SessionActivity, SessionControlRequest, UiBrokerBackend, decode_cache_segment,
-    encode_cache_segment,
+    JobExecutor, JobRecord, JobStatus, LazyBusService, LazyTimerService, MemoryCacheService,
+    ScopedJobService, ScopedUiService, SessionActivity, SessionControlRequest, TimerFiredSink,
+    TimerInfo, UiBrokerBackend, decode_cache_segment, encode_cache_segment,
 };
 pub use static_adapter::{NativeExtension, StaticAdapterGeneration, StaticRustAdapter};

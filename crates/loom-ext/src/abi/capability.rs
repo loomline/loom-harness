@@ -67,6 +67,20 @@ pub const PROMPT_MODIFY: &str = "prompt:modify";
 pub const MODEL_REQUEST: &str = "model:request";
 /// Data-plane capability covering `tool.before` / `tool.after` interception.
 pub const TOOL_INTERCEPT: &str = "tool:intercept";
+/// Capability required to control subagent lifecycle (`spawn`, `stop`, `list`, etc.).
+pub const SUBAGENT_CONTROL: &str = "subagent:control";
+/// Capability required to read shared collaboration boards.
+pub const BOARD_READ: &str = "board:read";
+/// Capability required to post or mutate shared collaboration boards.
+pub const BOARD_WRITE: &str = "board:write";
+/// Capability required to schedule, reset, list, or cancel host timers.
+pub const TIMER_SCHEDULE: &str = "timer:schedule";
+/// Capability required to read named milestone artifacts.
+pub const ARTIFACTS_READ: &str = "artifacts:read";
+/// Capability required to publish named milestone artifacts.
+pub const ARTIFACTS_WRITE: &str = "artifacts:write";
+/// Capability required to initiate orchestrator successor session handoff.
+pub const SESSION_HANDOFF: &str = "session:handoff";
 
 /// Operation tokens the host supports out of the box. They still must be
 /// listed in a manifest's `requires` to enter that extension's grant.
@@ -99,6 +113,13 @@ pub const STANDARD_CAPABILITIES: &[&str] = &[
     CONTEXT_READ,
     PROMPT_MODIFY,
     TOOL_INTERCEPT,
+    SUBAGENT_CONTROL,
+    BOARD_READ,
+    BOARD_WRITE,
+    TIMER_SCHEDULE,
+    ARTIFACTS_READ,
+    ARTIFACTS_WRITE,
+    SESSION_HANDOFF,
 ];
 
 /// Ordered, deduplicated set of validated capability tokens.

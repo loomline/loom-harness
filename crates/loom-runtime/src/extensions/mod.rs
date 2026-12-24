@@ -21,9 +21,12 @@ pub use abi_services::{
     JOB_RECORD_KIND, ModelRuntimeContext, QueuedControlRequest, RuntimeExtensionController,
     RuntimeExtensionControllerBuilder, RuntimeInputAdmitter, RuntimeJobExecutor,
     RuntimeNestedToolService, RuntimeSessionControlService, RuntimeSessionLogService,
-    UsageObserver, build_model_complete_sink, default_host_capabilities, recover_abandoned_jobs,
+    RuntimeSubagentService, SessionHandoffCallback, SubagentControlPort, UsageObserver,
+    build_model_complete_sink, default_host_capabilities, recover_abandoned_jobs,
     scope_turn_callback,
 };
+#[cfg(all(feature = "extensions", feature = "collab"))]
+pub use abi_services::{RuntimeBoardService, RuntimeMilestoneArtifactsService};
 #[cfg(feature = "packages")]
 pub use packages::{
     InstalledPackage, PackageDiagnostic, PackageLayer, PackageLayerOptions, build_package_manager,

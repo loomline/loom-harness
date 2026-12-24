@@ -109,7 +109,8 @@ Notifications (`event:subscribe`): `session_start`, `session_shutdown`,
 continuation replies), `turn_start`, `turn_end`, `model_call_start`,
 `model_call_end`, `tool_call_start`, `tool_call_end`, `system_prompt` /
 `system_prompt_assembled`, `custom`, `extension_input_result`,
-`model_complete`.
+`model_complete`, `subagent_spawned`, `subagent_progress`, `subagent_ended`,
+`board_posted`, `timer_fired`.
 
 Callbacks receive `(event, ctx)`, run in registration order on the current
 context, and returning `nil`/`false` passes through. `ctx.log(...)` writes to

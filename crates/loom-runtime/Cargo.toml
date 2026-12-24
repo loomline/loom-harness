@@ -10,10 +10,12 @@ packages = ["dep:loom-packages"]
 mcp = ["dep:loom-mcp"]
 app-server = ["dep:loom-app-server"]
 tasks = ["dep:loom-tasks"]
+collab = ["dep:loom-collab"]
 
 [dependencies]
 loom-app-server = { path = "../loom-app-server", optional = true }
 loom-artifacts = { path = "../loom-artifacts" }
+loom-collab = { path = "../loom-collab", optional = true }
 loom-compaction = { path = "../loom-compaction" }
 loom-core = { path = "../loom-core" }
 loom-ext = { path = "../loom-ext" }

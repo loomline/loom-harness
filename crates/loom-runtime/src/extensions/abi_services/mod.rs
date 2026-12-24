@@ -1,10 +1,15 @@
 //! ABI host services and [`RuntimeExtensionController`] backed by `loom-ext-host`.
 
 pub mod admission;
+#[cfg(feature = "collab")]
+pub mod artifacts;
+#[cfg(feature = "collab")]
+pub mod board;
 pub mod jobs;
 pub mod nested_tool;
 pub mod session_control;
 pub mod session_log;
+pub mod subagent;
 #[cfg(feature = "app-server")]
 pub mod ui_bridge;
 
@@ -18,20 +23,26 @@ use loom_ext::abi::{
 };
 use loom_ext_host::{
     CompositeExtensionHost, DefaultInputAdmissionService, ExtensionRuntimeSettings, FsCacheService,
-    LazyBusService, MemoryCacheService, ReloadPolicy, ScopedJobService, ScopedUiService,
+    LazyBusService, LazyTimerService, MemoryCacheService, ReloadPolicy, ScopedJobService,
+    ScopedUiService, TimerFiredSink,
 };
 use loom_session::SessionStore;
 
 pub use admission::RuntimeInputAdmitter;
+#[cfg(feature = "collab")]
+pub use artifacts::RuntimeMilestoneArtifactsService;
+#[cfg(feature = "collab")]
+pub use board::RuntimeBoardService;
 pub use jobs::{
     JOB_RECORD_KIND, ModelRuntimeContext, RuntimeJobExecutor, UsageObserver,
     build_model_complete_sink, recover_abandoned_jobs,
 };
 pub use nested_tool::RuntimeNestedToolService;
 pub use session_control::{
-    QueuedControlRequest, RuntimeSessionControlService, scope_turn_callback,
+    QueuedControlRequest, RuntimeSessionControlService, SessionHandoffCallback, scope_turn_callback,
 };
 pub use session_log::RuntimeSessionLogService;
+pub use subagent::{RuntimeSubagentService, SubagentControlPort};
 #[cfg(feature = "app-server")]
 pub use ui_bridge::RuntimeUiBrokerBridge;
 
@@ -58,6 +69,12 @@ pub struct RuntimeExtensionController {
     pub session_log: Arc<RuntimeSessionLogService>,
     pub session_control: Arc<RuntimeSessionControlService>,
     pub nested_tool: Arc<RuntimeNestedToolService>,
+    pub subagent: Arc<RuntimeSubagentService>,
+    pub timer: Arc<LazyTimerService>,
+    #[cfg(feature = "collab")]
+    pub board: Option<Arc<RuntimeBoardService>>,
+    #[cfg(feature = "collab")]
+    pub artifacts: Option<Arc<RuntimeMilestoneArtifactsService>>,
     pub bus: Arc<LazyBusService>,
     pub cache: Arc<dyn ServiceHandler>,
 }
@@ -86,6 +103,7 @@ impl RuntimeExtensionController {
         self.session_control
             .clear_control_requests_for_session(session_id);
         self.session_log.clear_state_updates_for_session(session_id);
+        self.timer.cancel_session(session_id);
         self.ui.clear_session(session_id);
     }
 }
@@ -106,6 +124,12 @@ pub struct RuntimeExtensionControllerBuilder {
     model_context: Option<ModelRuntimeContext>,
     usage_observer: Option<UsageObserver>,
     nested_tool_limits: NestedToolLimits,
+    subagent_port: Option<Arc<dyn SubagentControlPort>>,
+    handoff_callback: Option<SessionHandoffCallback>,
+    #[cfg(feature = "collab")]
+    board: Option<Arc<loom_collab::SharedBoardService>>,
+    #[cfg(feature = "collab")]
+    milestones: Option<Arc<loom_collab::MilestoneArtifactStore>>,
 }
 
 impl RuntimeExtensionControllerBuilder {
@@ -125,6 +149,12 @@ impl RuntimeExtensionControllerBuilder {
             model_context: None,
             usage_observer: None,
             nested_tool_limits: NestedToolLimits::default(),
+            subagent_port: None,
+            handoff_callback: None,
+            #[cfg(feature = "collab")]
+            board: None,
+            #[cfg(feature = "collab")]
+            milestones: None,
         }
     }
 
@@ -200,6 +230,28 @@ impl RuntimeExtensionControllerBuilder {
         self
     }
 
+    pub fn with_subagent_port(mut self, port: Arc<dyn SubagentControlPort>) -> Self {
+        self.subagent_port = Some(port);
+        self
+    }
+
+    pub fn with_handoff_callback(mut self, callback: SessionHandoffCallback) -> Self {
+        self.handoff_callback = Some(callback);
+        self
+    }
+
+    #[cfg(feature = "collab")]
+    pub fn with_board(mut self, board: Arc<loom_collab::SharedBoardService>) -> Self {
+        self.board = Some(board);
+        self
+    }
+
+    #[cfg(feature = "collab")]
+    pub fn with_milestones(mut self, milestones: Arc<loom_collab::MilestoneArtifactStore>) -> Self {
+        self.milestones = Some(milestones);
+        self
+    }
+
     pub fn build(self) -> RuntimeExtensionController {
         let admission = Arc::new(DefaultInputAdmissionService::new());
         for predicate in self.predicates {
@@ -237,9 +289,29 @@ impl RuntimeExtensionControllerBuilder {
 
         let session_log = Arc::new(RuntimeSessionLogService::new(Arc::clone(&self.store)));
         let session_control = Arc::new(RuntimeSessionControlService::new(Arc::clone(&admission)));
+        if let Some(callback) = self.handoff_callback {
+            session_control.set_handoff_callback(Some(callback));
+        }
         let nested_tool = Arc::new(RuntimeNestedToolService::with_limits(
             self.nested_tool_limits,
         ));
+        let subagent = Arc::new(RuntimeSubagentService::new());
+        if let Some(port) = self.subagent_port {
+            subagent.set_port(Some(port));
+        }
+        let mut timer = LazyTimerService::new();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            timer = timer.with_runtime_handle(handle);
+        }
+        let timer = Arc::new(timer);
+        #[cfg(feature = "collab")]
+        let board = self
+            .board
+            .map(|service| Arc::new(RuntimeBoardService::new(service)));
+        #[cfg(feature = "collab")]
+        let artifacts = self
+            .milestones
+            .map(|store| Arc::new(RuntimeMilestoneArtifactsService::new(store)));
         let mut bus = LazyBusService::new();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             bus = bus.with_runtime_handle(handle);
@@ -254,12 +326,24 @@ impl RuntimeExtensionControllerBuilder {
             .with_capabilities(self.capabilities.tokens().iter().map(str::to_string))
             .with_lazy_bus(Arc::clone(&bus))
             .with_jobs(Arc::clone(&jobs))
+            .with_timer(Arc::clone(&timer))
             .with_ui(Arc::clone(&ui))
             .with_admission(Arc::clone(&admission))
             .with_service(Arc::clone(&session_log) as Arc<dyn ServiceHandler>)
             .with_service(Arc::clone(&session_control) as Arc<dyn ServiceHandler>)
             .with_service(Arc::clone(&nested_tool) as Arc<dyn ServiceHandler>)
+            .with_service(Arc::clone(&subagent) as Arc<dyn ServiceHandler>)
             .with_service(Arc::clone(&cache));
+
+        #[cfg(feature = "collab")]
+        if let Some(board) = &board {
+            host_builder = host_builder.with_service(Arc::clone(board) as Arc<dyn ServiceHandler>);
+        }
+        #[cfg(feature = "collab")]
+        if let Some(artifacts) = &artifacts {
+            host_builder =
+                host_builder.with_service(Arc::clone(artifacts) as Arc<dyn ServiceHandler>);
+        }
 
         if let Some(default_runtime) = self.default_runtime {
             host_builder = host_builder.with_default_runtime(default_runtime);
@@ -277,6 +361,7 @@ impl RuntimeExtensionControllerBuilder {
         let host = Arc::new(host_builder.build());
         admitter.set_host(Arc::downgrade(&host));
         jobs.set_completion_sink(build_model_complete_sink(Arc::downgrade(&host)));
+        timer.set_sink(Some(build_timer_fired_sink(Arc::downgrade(&host))));
 
         RuntimeExtensionController {
             host,
@@ -288,8 +373,26 @@ impl RuntimeExtensionControllerBuilder {
             session_log,
             session_control,
             nested_tool,
+            subagent,
+            timer,
+            #[cfg(feature = "collab")]
+            board,
+            #[cfg(feature = "collab")]
+            artifacts,
             bus,
             cache,
         }
     }
+}
+
+fn build_timer_fired_sink(host: std::sync::Weak<CompositeExtensionHost>) -> TimerFiredSink {
+    Arc::new(move |event, scope| {
+        let host = host.clone();
+        Box::pin(async move {
+            let Some(host) = host.upgrade() else {
+                return;
+            };
+            let _ = host.dispatch_lifecycle(event, scope).await;
+        })
+    })
 }

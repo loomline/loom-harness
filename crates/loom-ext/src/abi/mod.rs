@@ -36,12 +36,13 @@ pub use adapter::{
     SessionStartReason,
 };
 pub use capability::{
-    CACHE_READ, CACHE_WRITE, COMMAND_REGISTER, CONTEXT_READ, CapabilityGrant, CapabilitySet,
-    EVENT_PUBLISH, EVENT_SUBSCRIBE, HOOK_REGISTER, HostCapabilities, MIDDLEWARE_REGISTER,
-    MODEL_CALL, MODEL_REQUEST, PROMPT_MODIFY, PROVIDER_REGISTER, RESOURCE_REGISTER,
-    SESSION_CONTROL, SESSION_READ, SESSION_WRITE, SKILL_REGISTER, STANDARD_CAPABILITIES,
-    STATE_WRITE, SUBAGENT_REGISTER, TEMPLATE_REGISTER, TOOL_EXECUTE, TOOL_INTERCEPT, TOOL_REGISTER,
-    TURN_REQUEST, UI_REQUEST, UI_RESOURCE,
+    ARTIFACTS_READ, ARTIFACTS_WRITE, BOARD_READ, BOARD_WRITE, CACHE_READ, CACHE_WRITE,
+    COMMAND_REGISTER, CONTEXT_READ, CapabilityGrant, CapabilitySet, EVENT_PUBLISH, EVENT_SUBSCRIBE,
+    HOOK_REGISTER, HostCapabilities, MIDDLEWARE_REGISTER, MODEL_CALL, MODEL_REQUEST, PROMPT_MODIFY,
+    PROVIDER_REGISTER, RESOURCE_REGISTER, SESSION_CONTROL, SESSION_HANDOFF, SESSION_READ,
+    SESSION_WRITE, SKILL_REGISTER, STANDARD_CAPABILITIES, STATE_WRITE, SUBAGENT_CONTROL,
+    SUBAGENT_REGISTER, TEMPLATE_REGISTER, TIMER_SCHEDULE, TOOL_EXECUTE, TOOL_INTERCEPT,
+    TOOL_REGISTER, TURN_REQUEST, UI_REQUEST, UI_RESOURCE,
 };
 pub use contribution::{
     AbiCommand, AbiResourceDiscoveryHook, AbiSessionMutationHandler, CommandContext,
@@ -70,10 +71,11 @@ pub use scope::{
 pub use service::{
     BusService, CacheService, HostServiceRouter, InputAdmissionPredicate, InputAdmissionService,
     InputDelivery, InputOutcome, InputReceipt, InputRefusal, InputRequest, InputVisibility,
-    JobService, NestedToolService, SERVICE_BUS, SERVICE_CACHE, SERVICE_INPUT_ADMISSION,
-    SERVICE_JOBS, SERVICE_NESTED_TOOL, SERVICE_SESSION_CONTROL, SERVICE_SESSION_LOG, SERVICE_UI,
-    ServiceCall, ServiceError, ServiceHandler, SessionControlService, SessionLogService,
-    TerminalRefusal, TransientRefusal, UiBrokerBackend, UiService,
+    JobService, NestedToolService, SERVICE_ARTIFACTS, SERVICE_BOARD, SERVICE_BUS, SERVICE_CACHE,
+    SERVICE_INPUT_ADMISSION, SERVICE_JOBS, SERVICE_NESTED_TOOL, SERVICE_SESSION_CONTROL,
+    SERVICE_SESSION_LOG, SERVICE_SUBAGENT, SERVICE_TIMER, SERVICE_UI, ServiceCall, ServiceError,
+    ServiceHandler, SessionControlService, SessionLogService, TerminalRefusal, TransientRefusal,
+    UiBrokerBackend, UiService,
 };
 pub use wire::{
     InputClaimOutcome, ModelCallDecision, ModelRequestPatch, StreamMode, ToolCallDecision,

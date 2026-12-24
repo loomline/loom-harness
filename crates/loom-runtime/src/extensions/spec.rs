@@ -21,7 +21,9 @@ use loom_ext_host::{CompositeExtensionHost, ExtensionSource, ReloadPolicy};
 use loom_layout::WorkspaceLayout;
 use serde_json::Value;
 
-use super::abi_services::RuntimeExtensionController;
+use super::abi_services::{
+    RuntimeExtensionController, SessionHandoffCallback, SubagentControlPort,
+};
 
 /// Live session context handed to [`RuntimeExtensionSource`] and adapter
 /// factories during initial load and reload.
@@ -158,6 +160,12 @@ pub struct ExtensionHostSpec {
     pub reload_policy: Option<Arc<dyn ReloadPolicy>>,
     pub extra_capabilities: Vec<String>,
     pub nested_tool_limits: Option<NestedToolLimits>,
+    pub subagent_port: Option<Arc<dyn SubagentControlPort>>,
+    pub handoff_callback: Option<SessionHandoffCallback>,
+    #[cfg(feature = "collab")]
+    pub board: Option<Arc<loom_collab::SharedBoardService>>,
+    #[cfg(feature = "collab")]
+    pub milestones: Option<Arc<loom_collab::MilestoneArtifactStore>>,
     pub preloaded_controller: Option<Arc<RuntimeExtensionController>>,
     pub preloaded_host: Option<Arc<CompositeExtensionHost>>,
 }
@@ -241,6 +249,28 @@ impl ExtensionHostSpec {
 
     pub fn with_nested_tool_limits(mut self, limits: NestedToolLimits) -> Self {
         self.nested_tool_limits = Some(limits);
+        self
+    }
+
+    pub fn with_subagent_port(mut self, port: Arc<dyn SubagentControlPort>) -> Self {
+        self.subagent_port = Some(port);
+        self
+    }
+
+    pub fn with_handoff_callback(mut self, callback: SessionHandoffCallback) -> Self {
+        self.handoff_callback = Some(callback);
+        self
+    }
+
+    #[cfg(feature = "collab")]
+    pub fn with_board(mut self, board: Arc<loom_collab::SharedBoardService>) -> Self {
+        self.board = Some(board);
+        self
+    }
+
+    #[cfg(feature = "collab")]
+    pub fn with_milestones(mut self, milestones: Arc<loom_collab::MilestoneArtifactStore>) -> Self {
+        self.milestones = Some(milestones);
         self
     }
 

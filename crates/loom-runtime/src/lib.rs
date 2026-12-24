@@ -80,7 +80,8 @@ pub use extensions::{
     ExtensionSourceOutput, InMemoryRuntimeSource, JOB_RECORD_KIND, ModelRuntimeContext,
     QueuedControlRequest, RuntimeExtensionController, RuntimeExtensionControllerBuilder,
     RuntimeExtensionSource, RuntimeInputAdmitter, RuntimeJobExecutor, RuntimeNestedToolService,
-    RuntimeSessionControlService, RuntimeSessionLogService, UsageObserver, abi_services,
+    RuntimeSessionControlService, RuntimeSessionLogService, RuntimeSubagentService,
+    SessionHandoffCallback, SubagentControlPort, UsageObserver, abi_services,
     build_model_complete_sink, default_host_capabilities, recover_abandoned_jobs,
     scope_turn_callback,
 };
@@ -93,6 +94,8 @@ pub use extensions::{
     ResourceMergeOptions, ResourcePolicyFn, merge_resource_sets, merge_resources,
     merge_resources_blocking,
 };
+#[cfg(all(feature = "extensions", feature = "collab"))]
+pub use extensions::{RuntimeBoardService, RuntimeMilestoneArtifactsService};
 #[cfg(feature = "packages")]
 pub use loom_packages::PackageValidator;
 pub use loom_providers::ProviderFactory;
