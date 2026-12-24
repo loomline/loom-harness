@@ -923,7 +923,7 @@ local function event_scope(ev)
   return {}
 end
 
-local function event_agent_kind(ev)
+local function event_agent_kind(ev, ctx)
   if type(ev) == "table" and type(ev.agent_kind) == "string" then
     return ev.agent_kind
   end
@@ -931,11 +931,19 @@ local function event_agent_kind(ev)
   if type(scope.agent_kind) == "string" then
     return scope.agent_kind
   end
+  if type(ctx) == "table" then
+    if type(ctx.agent_kind) == "string" then
+      return ctx.agent_kind
+    end
+    if type(ctx.scope) == "table" and type(ctx.scope.agent_kind) == "string" then
+      return ctx.scope.agent_kind
+    end
+  end
   return "main"
 end
 
-local function is_main_event(ev)
-  return event_agent_kind(ev) ~= "subagent"
+local function is_main_event(ev, ctx)
+  return event_agent_kind(ev, ctx) ~= "subagent"
 end
 
 local function event_trigger(ev)
@@ -1695,6 +1703,9 @@ end
 -- Event handlers -------------------------------------------------------------
 
 loom.on("session_start", function(ev, ctx)
+  if not is_main_event(ev, ctx) then
+    return
+  end
   goal = nil
   pending_tokens = 0
   pending_time_ms = 0
@@ -1711,13 +1722,13 @@ loom.on("agent_start", function(ev, ctx)
   -- Core `turn_start` is emitted per model iteration within one agent run;
   -- empty-response, tool-error, and blocker accounting belong to the whole
   -- run reported at settlement, so reset once when a main run starts.
-  if is_main_event(ev) then
+  if is_main_event(ev, ctx) then
     reset_turn_state()
   end
 end)
 
 loom.on("turn_start", function(ev, ctx)
-  if not is_main_event(ev) then
+  if not is_main_event(ev, ctx) then
     return
   end
   refresh_goal(ctx)
@@ -1733,7 +1744,12 @@ loom.on("turn_start", function(ev, ctx)
 end)
 
 loom.on("model_call_end", function(ev, ctx)
-  refresh_goal(ctx)
+  -- Subagent callbacks carry the real child session id (which has no root goal
+  -- entries). Only refresh from session storage on main-session events so
+  -- subagent usage still charges the active root goal without wiping it.
+  if is_main_event(ev, ctx) then
+    refresh_goal(ctx)
+  end
   if not goal then
     return
   end
@@ -1748,7 +1764,7 @@ loom.on("model_call_end", function(ev, ctx)
     if type(usage) == "table" then
       pending_tokens = pending_tokens + usage_tokens(usage)
     end
-    if is_main_event(ev) and type(message.content) == "table" then
+    if is_main_event(ev, ctx) and type(message.content) == "table" then
       for _, block in ipairs(message.content) do
         if type(block) == "table" then
           local kind = block.type
@@ -1766,19 +1782,19 @@ loom.on("model_call_end", function(ev, ctx)
 end)
 
 loom.on("tool_call_start", function(ev, ctx)
-  if is_main_event(ev) then
+  if is_main_event(ev, ctx) then
     turn_state.had_tool_call = true
   end
 end)
 
 loom.on("tool_call_end", function(ev, ctx)
-  if is_main_event(ev) and ev.is_error == true then
+  if is_main_event(ev, ctx) and ev.is_error == true then
     turn_state.tool_errors = (turn_state.tool_errors or 0) + 1
   end
 end)
 
 loom.on("agent_end", function(ev, ctx)
-  if not is_main_event(ev) then
+  if not is_main_event(ev, ctx) then
     return
   end
   refresh_goal(ctx)
@@ -1811,7 +1827,7 @@ loom.on("extension_input_result", function(ev, ctx)
 end)
 
 loom.on("agent_settled", function(ev, ctx)
-  if not is_main_event(ev) then
+  if not is_main_event(ev, ctx) then
     return nil
   end
   local g = refresh_goal(ctx)
@@ -2181,6 +2197,9 @@ loom.on("model_complete", function(ev, ctx)
 end)
 
 loom.on("request_context", function(ev, ctx)
+  if not is_main_event(ev, ctx) then
+    return nil
+  end
   local g = refresh_goal(ctx)
   if not g then
     return nil

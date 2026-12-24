@@ -133,8 +133,17 @@ async fn shared_components_drive_in_process_server_with_stdio_configuration() {
         for expected in &first_models {
             let found = listed_models
                 .iter()
-                .find(|model| model["id"] == expected.id.as_str())
-                .unwrap_or_else(|| panic!("missing model {}", expected.id));
+                .find(|model| {
+                    model["id"] == expected.id.as_str()
+                        && model["provider"] == expected.provider.as_str()
+                        && model.get("api").and_then(|v| v.as_str()) == expected.api.as_deref()
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing model {} (provider={}, api={:?})",
+                        expected.id, expected.provider, expected.api
+                    )
+                });
             assert_eq!(found["provider"], expected.provider.as_str());
             assert_eq!(found["context_window"], expected.context_window);
             assert_eq!(found["max_output_tokens"], expected.max_output_tokens);
