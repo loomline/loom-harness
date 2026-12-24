@@ -1,0 +1,200 @@
+//! Wire-agnostic provider configuration and construction specs.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use loom_core::LoomError;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::auth::{AuthProvider, ProviderAuth};
+use crate::catalog::{ModelCapabilities, ModelCatalog, WireApi};
+use crate::compat::OpenAiCompat;
+use crate::hooks::RequestHeaderHook;
+
+/// Option key controlling Anthropic-style ephemeral prompt caching breakpoints.
+pub const OPTION_PROMPT_CACHE: &str = "prompt_cache";
+/// Option key carrying serialized [`OpenAiCompat`] gateway compatibility switches.
+pub const OPTION_COMPAT: &str = "compat";
+
+/// Wire-agnostic configuration for a single provider endpoint.
+///
+/// Protocol-specific settings live in `options` so this struct carries no
+/// vendor `kind` or wire-specific top-level fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderConfig {
+    pub provider: String,
+    pub api: WireApi,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub options: BTreeMap<String, Value>,
+}
+
+impl ProviderConfig {
+    /// Create a provider configuration, canonicalizing `api` so built-in wire
+    /// identifiers match their enum variants.
+    pub fn new(provider: impl Into<String>, api: WireApi) -> Self {
+        Self {
+            provider: provider.into(),
+            api: WireApi::parse(api.as_str()),
+            base_url: None,
+            options: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = Some(base_url.into());
+        self
+    }
+
+    pub fn with_option(mut self, key: impl Into<String>, value: Value) -> Self {
+        self.options.insert(key.into(), value);
+        self
+    }
+
+    pub fn option(&self, key: &str) -> Option<&Value> {
+        self.options.get(key)
+    }
+
+    pub fn with_prompt_cache(self, enabled: bool) -> Self {
+        self.with_option(OPTION_PROMPT_CACHE, Value::Bool(enabled))
+    }
+
+    pub fn prompt_cache(&self) -> Result<Option<bool>, LoomError> {
+        let Some(value) = self.option(OPTION_PROMPT_CACHE) else {
+            return Ok(None);
+        };
+        value.as_bool().map(Some).ok_or_else(|| {
+            LoomError::config(format!(
+                "provider `{}` option `{OPTION_PROMPT_CACHE}` must be a boolean",
+                self.provider
+            ))
+        })
+    }
+
+    pub fn with_openai_compat(self, compat: &OpenAiCompat) -> Self {
+        let value = serde_json::to_value(compat).expect("OpenAiCompat serializes to JSON");
+        self.with_option(OPTION_COMPAT, value)
+    }
+
+    pub fn openai_compat(&self) -> Result<Option<OpenAiCompat>, LoomError> {
+        let Some(value) = self.option(OPTION_COMPAT) else {
+            return Ok(None);
+        };
+        serde_json::from_value(value.clone())
+            .map(Some)
+            .map_err(|error| {
+                LoomError::config(format!(
+                    "provider `{}` option `{OPTION_COMPAT}` is invalid: {error}",
+                    self.provider
+                ))
+            })
+    }
+}
+
+/// Authentication strategy supplied when constructing a provider instance.
+#[derive(Clone)]
+pub enum ProviderAuthSpec {
+    Standard(ProviderAuth),
+    Custom(Arc<dyn AuthProvider>),
+}
+
+impl ProviderAuthSpec {
+    pub fn api_key(api_key: impl Into<String>) -> Self {
+        Self::Standard(ProviderAuth::api_key(api_key))
+    }
+
+    pub fn standard(auth: ProviderAuth) -> Self {
+        Self::Standard(auth)
+    }
+
+    pub fn custom(provider: Arc<dyn AuthProvider>) -> Self {
+        Self::Custom(provider)
+    }
+}
+
+/// Complete specification passed to [`crate::factory::WireAdapter::build`].
+#[derive(Clone)]
+pub struct ProviderSpec {
+    pub config: ProviderConfig,
+    pub auth: Option<ProviderAuthSpec>,
+    pub headers: Vec<(String, String)>,
+    pub client: Option<reqwest::Client>,
+    pub capabilities: Option<ModelCapabilities>,
+    pub catalog: Option<ModelCatalog>,
+    pub stream_idle_timeout: Option<Duration>,
+    pub header_hooks: Vec<Arc<dyn RequestHeaderHook>>,
+}
+
+impl ProviderSpec {
+    pub fn new(config: ProviderConfig) -> Self {
+        Self {
+            config,
+            auth: None,
+            headers: Vec::new(),
+            client: None,
+            capabilities: None,
+            catalog: None,
+            stream_idle_timeout: None,
+            header_hooks: Vec::new(),
+        }
+    }
+
+    pub fn with_auth(mut self, auth: ProviderAuthSpec) -> Self {
+        self.auth = Some(auth);
+        self
+    }
+
+    pub fn with_api_key(self, api_key: impl Into<String>) -> Self {
+        self.with_auth(ProviderAuthSpec::api_key(api_key))
+    }
+
+    pub fn with_auth_provider(self, provider: Arc<dyn AuthProvider>) -> Self {
+        self.with_auth(ProviderAuthSpec::custom(provider))
+    }
+
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    pub fn with_headers(mut self, headers: impl IntoIterator<Item = (String, String)>) -> Self {
+        self.headers.extend(headers);
+        self
+    }
+
+    pub fn with_client(mut self, client: reqwest::Client) -> Self {
+        self.client = Some(client);
+        self
+    }
+
+    pub fn with_capabilities(mut self, capabilities: ModelCapabilities) -> Self {
+        self.capabilities = Some(capabilities);
+        self
+    }
+
+    pub fn with_catalog(mut self, catalog: ModelCatalog) -> Self {
+        self.catalog = Some(catalog);
+        self
+    }
+
+    pub fn with_stream_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.stream_idle_timeout = Some(timeout);
+        self
+    }
+
+    pub fn with_header_hook(mut self, hook: Arc<dyn RequestHeaderHook>) -> Self {
+        self.header_hooks.push(hook);
+        self
+    }
+
+    pub fn with_header_hooks(
+        mut self,
+        hooks: impl IntoIterator<Item = Arc<dyn RequestHeaderHook>>,
+    ) -> Self {
+        self.header_hooks.extend(hooks);
+        self
+    }
+}

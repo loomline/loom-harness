@@ -8,6 +8,7 @@ mod anthropic_request;
 pub mod auth;
 pub mod catalog;
 pub mod compat;
+pub mod factory;
 pub mod hooks;
 pub mod images;
 pub mod openai;
@@ -16,6 +17,7 @@ pub mod openai_responses;
 mod openai_responses_stream;
 pub mod retry_after;
 pub mod selection;
+pub mod spec;
 pub mod sse;
 pub mod tokens;
 
@@ -24,6 +26,9 @@ mod defaults;
 mod errors;
 mod params;
 mod shared;
+// Wired to built-in providers in the follow-up transport migration slice.
+#[allow(dead_code)]
+pub(crate) mod transport;
 
 pub use anthropic::{
     AnthropicProvider, build_anthropic_request, build_anthropic_request_with_cache,
@@ -42,6 +47,7 @@ pub use catalog::{
 };
 pub use compat::{MaxTokensField, OpenAiCompat};
 pub use errors::{HTTP_STATUS_DETAIL_KEY, attach_http_status, http_status_of};
+pub use factory::{ProviderFactory, WireAdapter};
 pub use hooks::{ProviderRequestContext, RequestHeaderHook, StaticHeaderHook};
 pub use images::{
     ANTHROPIC_MAX_IMAGE_BYTES, ANTHROPIC_MEDIA_LIMITS, MediaLimits, OPENAI_MAX_IMAGE_BYTES,
@@ -58,6 +64,9 @@ pub use retry_after::{parse_http_date, parse_retry_after};
 pub use selection::{
     ModelSelection, ModelSelectionDecision, ModelSelectionHook, ModelSelectionHookChain,
     run_model_selection_hooks, validate_model_selection,
+};
+pub use spec::{
+    OPTION_COMPAT, OPTION_PROMPT_CACHE, ProviderAuthSpec, ProviderConfig, ProviderSpec,
 };
 pub use sse::SseDecoder;
 pub use tokens::{
