@@ -16,6 +16,7 @@ use crate::guard::{guard_hook, guard_sync, guarded};
 use crate::hooks::{HookRegistry, ToolCallContext, ToolCallPayload, ToolGate};
 use crate::message::ToolResult;
 use crate::middleware::MiddlewareRegistry;
+use crate::observability::SPAN_TOOL_CALL;
 use crate::permission::{PermissionBroker, PermissionDecision, PermissionRequest};
 use crate::tool::{
     ExecutionMode, Tool, ToolAnnotations, ToolContext, ToolOrigin, ToolUpdateSender,
@@ -534,13 +535,16 @@ pub(crate) async fn execute_tool_call(
     attempt: u32,
     approved: ApprovedCall,
 ) -> ToolOutcome {
-    // Debug-level span: the library only emits spans and the host decides
-    // filtering, so embedding hosts stay quiet unless they opt in.
-    let span = tracing::debug_span!(
-        "tool.call",
+    // Info-level canonical span: the library only emits spans and the host
+    // decides filtering and export.
+    let span = tracing::info_span!(
+        SPAN_TOOL_CALL,
         tool = %ctx.tool_name,
         call_id = %ctx.call_id,
-        operation_id = ?operation_execution.operation_id,
+        session_id = %operation_execution.session_id,
+        agent_id = %operation_execution.agent_id,
+        invocation_id = %operation_execution.invocation_id,
+        operation_id = operation_execution.operation_id.as_deref().unwrap_or(""),
         attempt,
         is_error = tracing::field::Empty,
     );

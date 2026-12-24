@@ -363,6 +363,16 @@ impl Agent {
             .then_some(ToolOrigin::Builtin)
     }
 
+    /// Borrow the hook registry attached to this agent.
+    pub fn hook_registry(&self) -> &HookRegistry {
+        &self.hooks
+    }
+
+    /// Borrow the middleware registry attached to this agent.
+    pub fn middleware_registry(&self) -> &MiddlewareRegistry {
+        &self.middlewares
+    }
+
     /// Execute one tool through the normal pipeline (coercion/validation,
     /// typed hooks, permission policy/broker, middleware, timeout, cancel and
     /// panic isolation, after hooks) against all registered tools including

@@ -169,6 +169,7 @@ pub struct EmbeddingBuilder {
     mcp_connect_policy: McpConnectPolicy,
     clock: Option<Arc<dyn loom_runtime::Clock>>,
     event_sink: Option<Arc<dyn SessionEventSink>>,
+    observability_sink: Option<Arc<dyn loom_core::ObservabilitySink>>,
     extension_host: Option<ExtensionHostOption>,
     #[cfg(feature = "extensions")]
     composite_host: Option<Arc<loom_ext_host::CompositeExtensionHost>>,
@@ -223,6 +224,7 @@ impl EmbeddingBuilder {
             mcp_connect_policy: McpConnectPolicy::default(),
             clock: None,
             event_sink: None,
+            observability_sink: None,
             extension_host: None,
             #[cfg(feature = "extensions")]
             composite_host: None,
@@ -385,6 +387,16 @@ impl EmbeddingBuilder {
 
     pub fn with_event_sink(mut self, sink: Arc<dyn SessionEventSink>) -> Self {
         self.event_sink = Some(sink);
+        self
+    }
+
+    pub fn with_observability_sink(mut self, sink: Arc<dyn loom_core::ObservabilitySink>) -> Self {
+        self.observability_sink = Some(sink);
+        self
+    }
+
+    pub fn without_observability_sink(mut self) -> Self {
+        self.observability_sink = None;
         self
     }
 
@@ -678,6 +690,9 @@ impl EmbeddingBuilder {
         }
         if let Some(sink) = &self.event_sink {
             options = options.with_event_sink(sink.clone());
+        }
+        if let Some(sink) = &self.observability_sink {
+            options = options.with_observability_sink(sink.clone());
         }
         let ext_option = self.extension_host_option();
         #[cfg_attr(not(feature = "scripting"), allow(unused_mut))]

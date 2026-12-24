@@ -45,6 +45,7 @@ pub use loom_app_server::{
 pub use loom_artifacts::BlobStore;
 pub use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, LoomError, ModelProvider,
+    ObservabilityRecord, ObservabilitySink,
 };
 pub use loom_ext::abi::*;
 #[cfg(feature = "extensions")]
@@ -65,9 +66,10 @@ pub use loom_resources::{
 pub use loom_runtime::PackageValidator;
 pub use loom_runtime::SessionEventSink;
 pub use loom_runtime::{
-    Clock, CommandHandler, RuntimeConfig, RuntimeHooks, RuntimeSession,
-    SessionEventSink as EventSink, SessionOptions, SessionPaths, SessionPlanState, SessionServices,
-    SimplePlanState, SystemClock, build_catalog_with_base, options_api_key_store,
+    Clock, CommandHandler, DiagnosticSnapshot, InMemoryObservabilitySink, JsonlObservabilitySink,
+    RuntimeConfig, RuntimeHooks, RuntimeSession, SessionEventSink as EventSink, SessionOptions,
+    SessionPaths, SessionPlanState, SessionServices, SimplePlanState, SystemClock,
+    build_catalog_with_base, options_api_key_store,
 };
 #[cfg(feature = "extensions")]
 pub use loom_runtime::{ExtensionHostSpec, RuntimeExtensionController};

@@ -565,7 +565,15 @@ impl RuntimeSession {
         let system_prompt = build_prompt(&parts);
 
         let middlewares = self.build_middlewares(&extension_middlewares);
-        let policy = self.current_permission_policy();
+        let base_policy = self.current_permission_policy();
+        let policy: Arc<dyn PermissionPolicy> = if self.services.observability_sink().is_some() {
+            Arc::new(crate::observability::ObservabilityPermissionPolicy::new(
+                base_policy,
+                self.services.observability_sink_slot(),
+            ))
+        } else {
+            Arc::new(base_policy)
+        };
         let projector: Arc<dyn loom_core::RequestProjector> = self
             .hook_config
             .request_projector
@@ -605,7 +613,7 @@ impl RuntimeSession {
             .system_prompt(system_prompt.clone())
             .projector(projector)
             .permission_mode(self.permission_mode.clone())
-            .permission_policy(Arc::new(policy))
+            .permission_policy(policy)
             .middlewares(mw_registry);
         if let Some(broker) = &self.permission_broker {
             builder = builder.permission_broker(Arc::clone(broker));

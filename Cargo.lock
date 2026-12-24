@@ -1681,9 +1681,12 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "futures",
+ "loom-app-client",
  "loom-artifacts",
  "loom-compaction",
  "loom-core",
+ "loom-embed",
+ "loom-providers",
  "loom-runtime",
  "loom-session",
  "loom-subagent",

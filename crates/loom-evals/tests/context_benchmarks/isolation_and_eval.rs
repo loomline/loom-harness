@@ -154,6 +154,7 @@ async fn bench_07_post_compaction_history_search_and_read() {
     let initial_provider = Arc::new(ScriptedProvider::new(vec![]));
     let session = env.start(bench_config(), initial_provider, hooks.clone());
     let session_id = session.session_id().to_string();
+    drop(session);
 
     let historical_fact =
         "LEGACY_DECISION_ALPHA_7731: selected WAL mode with synchronous=NORMAL for durability";

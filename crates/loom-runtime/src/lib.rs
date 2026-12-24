@@ -24,6 +24,7 @@ pub mod extensions;
 pub mod mcp;
 pub mod media;
 pub mod middleware;
+pub mod observability;
 pub mod paths;
 pub mod permission;
 pub mod permission_grants;
@@ -121,6 +122,7 @@ pub use middleware::{
     MiddlewareLayer, MiddlewareSlot, MiddlewareStack, order_middlewares,
     order_middlewares_for_point,
 };
+pub use observability::{DiagnosticSnapshot, InMemoryObservabilitySink, JsonlObservabilitySink};
 pub use paths::SessionPaths;
 pub use permission::{
     OverlayPermissionPolicy, PermissionOverlay, PermissionOverlayFn, PermissionPolicySnapshot,

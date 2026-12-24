@@ -267,7 +267,7 @@ impl RuntimeRequestProjector {
             .unwrap_or_else(|e| e.into_inner()) = Some(report);
     }
 
-    fn current_hook_summary(&self) -> Option<HookDispatchSummary> {
+    pub(crate) fn current_hook_summary(&self) -> Option<HookDispatchSummary> {
         let reader = self
             .hook_summary_reader
             .lock()
@@ -276,7 +276,7 @@ impl RuntimeRequestProjector {
         reader.and_then(|read| read())
     }
 
-    fn current_middleware_report(&self) -> Option<MiddlewareReport> {
+    pub(crate) fn current_middleware_report(&self) -> Option<MiddlewareReport> {
         let reader = self
             .middleware_report_reader
             .lock()

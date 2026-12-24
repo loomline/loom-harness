@@ -19,6 +19,7 @@ pub mod message;
 pub mod middleware;
 pub mod nested_tool;
 pub mod normalize;
+pub mod observability;
 pub mod permission;
 pub mod projector;
 pub mod prompt;
@@ -83,6 +84,12 @@ pub use nested_tool::{
     NestedToolStatus, NestedToolTracker, ensure_not_cancelled,
 };
 pub use normalize::normalize_request_messages;
+pub use observability::{
+    ObservabilityRecord, ObservabilitySink, REDACTED_VALUE, SPAN_AGENT_INVOCATION, SPAN_AGENT_STEP,
+    SPAN_EXTENSION_CALLBACK, SPAN_HOOK_DISPATCH, SPAN_MIDDLEWARE_CALL, SPAN_MODEL_ATTEMPT,
+    SPAN_MODEL_CALL, SPAN_SESSION_COMMIT, SPAN_SUBAGENT_INVOCATION, SPAN_TASK_RUN, SPAN_TOOL_CALL,
+    is_sensitive_key, redact_json, redact_text,
+};
 pub use permission::{
     ApprovalAuditEvent, ApprovalReason, ConfirmationOutcome, DecisionSource, GrantScope,
     PermissionBroker, PermissionDecision, PermissionMode, PermissionPolicy, PermissionRequest,

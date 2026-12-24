@@ -22,7 +22,10 @@ serde_json.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
+loom-app-client = { path = "../loom-app-client" }
 loom-artifacts = { path = "../loom-artifacts" }
+loom-embed = { path = "../loom-embed" }
+loom-providers = { path = "../loom-providers" }
 loom-runtime = { path = "../loom-runtime" }
 loom-session = { path = "../loom-session" }
 loom-subagent = { path = "../loom-subagent" }

@@ -15,7 +15,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::extensions::{ExtensionHostSpec, RuntimeExtensionController};
 use loom_artifacts::file::FileBlobStore;
 use loom_artifacts::{BlobStore, ScopedArtifactFacade};
-use loom_core::{AgentEvent, ApprovalAuditEvent, CancellationToken, HookRegistry, ModelProvider};
+use loom_core::{
+    AgentEvent, ApprovalAuditEvent, CancellationToken, HookRegistry, ModelProvider,
+    ObservabilityRecord, ObservabilitySink,
+};
 use loom_layout::WorkspaceLayout;
 #[cfg(feature = "mcp")]
 use loom_mcp::OAuthTokenStore;
@@ -32,6 +35,7 @@ use crate::context::ContextReportObserver;
 use crate::execution::HostStateBackend;
 #[cfg(feature = "mcp")]
 use crate::mcp::{McpConfig, McpConnectPolicy, McpSettings};
+use crate::observability::ObservabilitySinkSlot;
 use crate::paths::SessionPaths;
 use crate::permission_grants::{ApprovalAuditObserver, GrantStore};
 use crate::provider::RequestHeaderBridge;
@@ -116,6 +120,8 @@ pub struct SessionOptions {
     pub context_report_observer: Option<Arc<dyn ContextReportObserver>>,
     /// Optional metadata-only observer notified with [`ApprovalAuditEvent`]s.
     pub approval_audit_observer: Option<Arc<dyn ApprovalAuditObserver>>,
+    /// Optional unified metadata-only [`ObservabilitySink`].
+    pub observability_sink: Option<Arc<dyn ObservabilitySink>>,
     /// Optional persistent monotonic grant store.
     pub grant_store: Option<Arc<dyn GrantStore>>,
     /// Injected extension host specification.
@@ -168,6 +174,7 @@ impl Default for SessionOptions {
             event_sink: None,
             context_report_observer: None,
             approval_audit_observer: None,
+            observability_sink: None,
             grant_store: None,
             #[cfg(feature = "extensions")]
             extension_host: None,
@@ -300,6 +307,18 @@ impl SessionOptions {
     /// Disable approval audit observation for this session.
     pub fn without_approval_audit_observer(mut self) -> Self {
         self.approval_audit_observer = None;
+        self
+    }
+
+    /// Install or replace the unified metadata-only [`ObservabilitySink`].
+    pub fn with_observability_sink(mut self, sink: Arc<dyn ObservabilitySink>) -> Self {
+        self.observability_sink = Some(sink);
+        self
+    }
+
+    /// Disable unified observability export for this session.
+    pub fn without_observability_sink(mut self) -> Self {
+        self.observability_sink = None;
         self
     }
 
@@ -461,6 +480,7 @@ pub struct SessionServices {
     event_sink: Option<Arc<dyn SessionEventSink>>,
     context_report_observer: Option<Arc<dyn ContextReportObserver>>,
     approval_audit_observer: Option<Arc<dyn ApprovalAuditObserver>>,
+    observability_sink: ObservabilitySinkSlot,
     grant_store: Option<Arc<dyn GrantStore>>,
     #[cfg(feature = "extensions")]
     extension_host: Option<ExtensionHostSpec>,
@@ -530,6 +550,7 @@ impl SessionServices {
             event_sink: options.event_sink,
             context_report_observer: options.context_report_observer,
             approval_audit_observer: options.approval_audit_observer,
+            observability_sink: Arc::new(Mutex::new(options.observability_sink)),
             grant_store: options.grant_store,
             #[cfg(feature = "extensions")]
             extension_host,
@@ -721,6 +742,33 @@ impl SessionServices {
     pub fn emit_approval_audit(&self, event: &ApprovalAuditEvent) {
         if let Some(observer) = &self.approval_audit_observer {
             observer.on_approval_audit(event);
+        }
+        if let Some(sink) = self.observability_sink() {
+            sink.record(ObservabilityRecord::ApprovalAudit(event.clone()).redacted());
+        }
+    }
+
+    pub fn observability_sink(&self) -> Option<Arc<dyn ObservabilitySink>> {
+        self.observability_sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn observability_sink_slot(&self) -> ObservabilitySinkSlot {
+        Arc::clone(&self.observability_sink)
+    }
+
+    pub fn set_observability_sink(&self, sink: Option<Arc<dyn ObservabilitySink>>) {
+        *self
+            .observability_sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = sink;
+    }
+
+    pub fn emit_observability(&self, record: ObservabilityRecord) {
+        if let Some(sink) = self.observability_sink() {
+            sink.record(record.redacted());
         }
     }
 

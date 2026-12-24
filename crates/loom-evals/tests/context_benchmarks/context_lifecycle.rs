@@ -171,6 +171,7 @@ async fn bench_02_large_output_compression_and_recovery_10_steps_later() {
 
     // Turn 2 (10 steps later, same session): recover full content through paginated `context_read`.
     let session_id = session.session_id().to_string();
+    drop(session);
     let provider2 = Arc::new(ScriptedProvider::new(vec![
         tool_call_event(
             "recover_1",

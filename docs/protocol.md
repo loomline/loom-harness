@@ -70,6 +70,7 @@ Responses are `{"jsonrpc":"2.0","id":1,"result":{...}}` or
 | `-32006` | unsupported media | Media type not supported |
 | `-32007` | attachment error | Invalid upload, chunk, digest, or missing blob for a prompt attachment |
 | `-32008` | storage error | Session store, journal, or blob-store failure |
+| `-32009` | conflict | Optimistic-concurrency `expected_revision` mismatch or writer fencing conflict |
 
 When an error originates from a `LoomError`, `error.data` carries the full
 structured error object `{kind, message, retryable, retry_after_ms?,
@@ -149,9 +150,10 @@ Result:
   accepted `streaming_behavior` values.
 - `methods` enumerates the methods registered on this connection and enabled by
   host capabilities: built-in protocol methods in the
-  `loom_protocol::methods::ALL` order (34 methods, including
-  `session/set_thinking`, `session/unsubscribe`, `command/list`, `command/run`,
-  `extension/list`, `extension/reload`, and `extension/ui/resolve`; the
+  `loom_protocol::methods::ALL` order (36 methods, including `session/read`,
+  `session/continue`, `session/set_thinking`, `session/unsubscribe`,
+  `command/list`, `command/run`, `extension/list`, `extension/reload`, and
+  `extension/ui/resolve`; the
   optional `files/search` and `files/search/cancel` methods appear only when a
   workspace is configured) followed by sorted custom methods registered with
   `ServerConfig::with_method`. Custom methods can carry host capability gates
@@ -201,6 +203,28 @@ directory `{"cwd": "/path/to/workspace"}` (`model` and `cwd` optional; `cwd` is
 passed to the backend factory in `BackendRequest`).
 
 Result: `{"session_id": "<id>"}`.
+
+### `session/read`
+
+Params: `{"session_id": "<id>"}`.
+
+Result: `{"snapshot": Snapshot}`.
+
+Pure cold read against the canonical session log: acquires no writer lease,
+starts no live runtime owner, and performs no recovery mutations or side
+effects.
+
+### `session/continue`
+
+Params: `{"session_id": "<id>", "recovery_note": "...", "client_request_id": "...", "expected_revision": 42}`
+(`recovery_note`, `client_request_id`, and `expected_revision` optional).
+
+Result: `{"session_id": "<id>", "invocation_id": "<new id>", "started": true|false}`.
+
+Explicit host-triggered crash continuation (C13/C14). Closes any abandoned
+invocation as `Interrupted` and starts a new linked invocation carrying
+`parent_invocation_id` / `root_invocation_id` without automatically re-running
+side effects from cold `session/load`.
 
 ### `session/load`
 
@@ -279,9 +303,16 @@ Params:
      "name": "diagram.png", "media_type": "image/png", "bytes": 123,
      "sha256": "...", "kind": "image"}
   ],
-  "streaming_behavior": "steer"
+  "streaming_behavior": "steer",
+  "client_request_id": "req-1",
+  "expected_revision": 42
 }
 ```
+
+- `client_request_id` (optional) enables idempotent admission on
+  `session/prompt`, `session/compact`, and `session/continue`.
+- `expected_revision` (optional `CommitSeq`) enforces optimistic concurrency;
+  stale revisions fail with `-32009` (`CONFLICT`).
 
 - `content` must be non-empty. Text items become `ContentBlock::Text`;
   `attachment` items carry a committed `AttachmentRef` flattened alongside the
@@ -522,7 +553,10 @@ missing session returns `-32002`.
 
 Params: `{}` or `{"session_id": "<id>"}` (`session_id` optional).
 
-Result: `{"models": [{"id": "...", "provider": "...", "context_window": 200000, "max_output_tokens": 64000}]}`.
+Result:
+`{"models": [{"id": "...", "provider": "...", "api": "openai_responses", "context_window": 200000, "max_output_tokens": 64000, "capabilities": {"input_modalities": ["text"], "output_modalities": ["text"], "tool_call": true, "reasoning": true, "reasoning_levels": ["low","medium","high"], "prompt_caching": true, "structured_output": "native"}, "pricing": {"input_per_million": 3.0, "output_per_million": 15.0}}]}`.
+
+`api`, `capabilities`, and `pricing` are optional fields omitted when unknown.
 
 With `session_id`, lists the models of that session's backend. Without it, uses
 the host's configured model source (`ServerConfig::with_models`), then the
@@ -719,8 +753,22 @@ options into the prompt text as `- choice` lines.
 Params:
 
 ```json
-{"interaction_id": "<id>", "resolution": {"type": "approved"}}
+{
+  "session_id": "<id>",
+  "interaction_id": "<id>",
+  "resolution": {"type": "approved"},
+  "invocation_id": "<inv-id>",
+  "operation_id": "<op-id>",
+  "attempt": 1,
+  "argument_digest": "sha256:..."
+}
 ```
+
+`session_id`, `interaction_id`, and `resolution` are required. Optional
+authoritative correlation fields (`invocation_id`, `operation_id`, `attempt`,
+`argument_digest`) are verified against the pending interaction when supplied;
+mismatches fail closed without resolving. Cross-runtime broadcast scanning is
+not performed.
 
 `resolution` is one of:
 
@@ -1010,12 +1058,16 @@ Every session event is one notification:
     "seq": 42,
     "event_id": "<uuid>",
     "timestamp": 1760000000000,
+    "execution": {"session_id": "<id>", "agent_id": "runtime", "invocation_id": "<inv-id>"},
+    "frame": {"type": "step", "index": 1},
     "event": {"type": "message_delta", "message_id": "...", "delta": {"type": "text_delta", "index": 0, "delta": "Hi"}}
   }
 }
 ```
 
-- Every `session/event` params object carries `log_epoch`; `seq` counts only
+- Every `session/event` params object carries `log_epoch`, optional
+  `execution: ExecutionRef`, and optional `frame: ExecutionFrame` stamped by
+  the server; `seq` counts only
   persisted durable events per session within that epoch. Transient
   `tool_update` events carry the current durable `seq` (not a new number), do
   not advance it, and are never persisted or counted in replay coverage.
@@ -1088,8 +1140,13 @@ not leak into the next turn.
   "session_id": "<id>",
   "log_epoch": 12345,
   "seq": 42,
+  "commit_seq": 42,
+  "writer_epoch": 1,
+  "branch_id": "main",
+  "head": "<entry id>",
   "status": "idle",
   "active_turn": {"turn_id": "...", "index": 2},
+  "active_work": {"background_tasks": 0, "subagents": 0},
   "info": {
     "name": "optional",
     "model": "claude-sonnet-4-5",
@@ -1135,6 +1192,10 @@ not leak into the next turn.
   omitted when `messages` already reaches the start of the projected persisted
   transcript.
 - `active_turn` is present only while a turn is running.
+- `commit_seq`, `writer_epoch`, `branch_id`, and `head` reflect the canonical
+  session log commit represented by this snapshot.
+- `active_work` (optional) reports detached `background_tasks` and `subagents`
+  counts keeping the session busy while no turn is active.
 - `pending_interactions` lists persisted unresolved interactions, which must be
   resolved with `interaction/resolve`.
 - `context` (`ContextUsage`: `prompt_tokens`, `context_window`) reports the

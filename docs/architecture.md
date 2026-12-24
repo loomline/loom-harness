@@ -10,47 +10,47 @@ Keep this file current with what actually shipped.
 
 Cross-cutting target architecture, conflict resolutions (C1–C14), and the phased roadmap live in [system-optimization-plan.md](system-optimization-plan.md). Status reflects calibration against `main`:
 
-- [System Optimization Plan](system-optimization-plan.md) — authoritative reconciliation layer and Phase 0–6 roadmap.
-- [Execution Context](execution-context.md) — Proposed (foundational control- and service-plane substrate).
-- [Session Persistence & Recovery](session-persistence.md) — Proposed (atomic `Commit` envelope and recovery substrate).
-- [Context Engineering](context-engineering.md) — Mostly Implemented (`S0`–`S3` projection, caching, compression; Phases 1–3B on `main`).
-- [Hooks](hooks.md) — Proposed (five dispatch semantics and closed catalog over shipped `Hook` trait).
-- [Middleware](middleware.md) — Proposed (unified slots and `MiddlewareContext` over shipped onion chain).
-- [Extension System](extension-system.md) — Partially Implemented (ABI/host/adapters/packages landed; leases, parity, catalog-epoch proposed).
-- [Approval & Permission](approval.md) — Proposed (suspensions, canonical digest binding, scoped grants).
-- [Model & Provider Layer](model-provider.md) — Proposed (three-axis decoupling over shipped 3 adapters).
-- [Tools, Skills & MCP](tools-skills-mcp.md) — Partially Implemented (catalog/loadout/search/skills/MCP client landed; generation-epoch and trust hardening proposed).
-- [Subagent Architecture](subagent.md) — Partially Implemented (`ChildContextManifest`/`ScopedBlobStore`/6K budget landed; `ChildExecutionSpec`/tool cleanup/reusable tools proposed).
-- [Background Tasks](background-tasks.md) — Proposed (new optional `loom-tasks` crate).
+- [System Optimization Plan](system-optimization-plan.md) — authoritative reconciliation layer and Phase 0–6 roadmap (Phases 0–6 implemented on this branch; 5 items remain Deferred).
+- [Execution Context](execution-context.md) — Implemented (`ExecutionRef`, `ExecutionFrame`, `ExecutionControl`, `OperationCommitPort`, `EffectCommitPort`, `SuspensionRequest`).
+- [Session Persistence & Recovery](session-persistence.md) — Implemented (atomic `Commit` envelope, `CommitSeq`, `writer_epoch` fencing, `Model`/`Client`/`Audit` projections, `Read`/`Attach`/`Resume`/`Continue`).
+- [Context Engineering](context-engineering.md) — Implemented (`S0`–`S3` projection, caching, compression, C9 `catalog_generation`).
+- [Hooks](hooks.md) — Implemented (five dispatch semantics, closed catalog, explicit `FailOpen` exceptions, quarantine, `HookAuditRecord`).
+- [Middleware](middleware.md) — Implemented (unified slots, `MiddlewareContext`, bounded `Next`, `model_call` rewrite validation, `MiddlewareReport`).
+- [Extension System](extension-system.md) — Implemented (`CallLease`, shared decision schema, atomic reload rollback, catalog-epoch integration; advanced package ecosystem deferred).
+- [Approval & Permission](approval.md) — Implemented (confirmation suspensions, canonical `argument_digest` binding, scoped monotonic grants, `ApprovalAuditEvent`; `AutoReviewer` deferred).
+- [Model & Provider Layer](model-provider.md) — Implemented (three-axis `WireApi`/`ProviderId`/`(api, provider, model_id)` catalog, composable compat, `MediaMiddleware` separation; routing fallback deferred).
+- [Tools, Skills & MCP](tools-skills-mcp.md) — Implemented (`ToolCatalog` `catalog_generation` linked to `ContextEpoch` under C9, credential isolation, refresh retention; MCP 2026-07-28 deferred).
+- [Subagent Architecture](subagent.md) — Implemented (`ChildExecutionSpec`, `ScopedHandleReader`, reusable delegation tools, `subagent.*` hooks, restart reconciliation).
+- [Background Tasks](background-tasks.md) — Implemented (optional `loom-tasks` crate with five-clock state machine, bounded output buffers, `S2` notifications, restart recovery).
 
 ## Repository layout
 
 ```
-crates/                Cargo workspace members (crates/*, edition 2024, resolver 3; version 0.1.0)
+crates/                Cargo workspace members (30 crates; edition 2024, resolver 3; version 0.1.0)
   loom-core/           Minimal loop and contracts library; no I/O, light deps only
     src/
-      agent.rs         pi-style loop, steering queue, AgentConfig/AgentBuilder, tool/permission gating, debug spans
+      agent/           pi-style loop (mod.rs, loop_runner.rs), steering queue, AgentConfig/AgentBuilder, tool/permission gating, canonical info spans
+      execution/       ExecutionRef, ExecutionFrame, ExecutionControl, ReadonlyContext/Context/ModelAttemptContext, StateDelta/ExecutionEffects, OperationCommitPort/EffectCommitPort, SuspensionRequest, canonical_arguments_digest
+      observability.rs Canonical span name constants (SPAN_*), ObservabilityRecord, ObservabilitySink, secret/lease redaction helpers
       tool.rs          Object-safe Tool trait, ToolSpec, ToolContext (+ updates/ToolUpdateSender), ToolDefinition, ToolExposure/ToolAnnotations/ToolOrigin, schema_for
       loadout.rs       ToolDescriptor, ToolLoadout ceiling/narrowing/search/activation
       nested_tool.rs   NestedToolTracker, bounded records/depth, unique call ids, origin attribution
       tool_validate.rs Tool argument coercion and jsonschema validation (returns structured InvalidRequest errors)
-      tool_batch.rs    Private sequential preflight + parallel/sequential execution ordering
-      tool_exec.rs     Private single tool execution: timeout/cancel, update stream, panic isolation, debug span
+      tool_batch.rs    Private sequential preflight + parallel/sequential execution ordering + OperationCommitPort batch intents
+      tool_exec.rs     Private single tool execution: timeout/cancel, TOCTOU digest re-check, update stream, panic isolation, canonical info span
       streaming_json.rs Streaming tool-argument JSON parser (StreamingJsonParser, parse_partial_json)
-      hooks.rs         Hook trait (transform_input, on_system_prompt, transform_context, convert_to_llm,
-                       before_provider_request, after_provider_response, typed before/after_tool_call, tool_loadout,
-                       model/thinking selection, provider headers, on_event), HookEvent, HookDecision, HookRegistry
-      middleware.rs    Middleware trait + MiddlewareRegistry (model_call/tool_call/compaction/system_prompt; system_prompt returns Result)
+      hooks/           Hook trait, closed HookPoint catalog, 5 dispatch semantics, FailOpen exceptions, quarantine, HookAuditRecord/HookDispatchSummary, HookRegistry
+      middleware/      Middleware trait + MiddlewareRegistry (model_call/tool_call/compaction/system_prompt), MiddlewareContext, bounded Next, rewrite validator, MiddlewareReport
       retry.rs         RetryConfig, RetryMiddleware, backoff delay (sole retry owner)
       guard.rs         Private panic isolation helpers (catch_unwind wrappers, panic -> Internal LoomError)
       event.rs         AgentEvent, AgentEndReason, ModelEvent + indexed MessageDelta, RetryStart/End, CompactionStart/End
       message.rs       Role, ContentBlock (Text/Thinking/ToolCall/ToolResult/Media/Hint/Custom), MediaKind, MediaSource, AgentInput, Message, Usage, StopReason, ToolResult (with error + structured_output)
       prompt.rs        PromptSection, SystemPrompt, PromptDiff
       provider.rs      ModelProvider trait, ModelRequest, ModelParams (top_p/stop/tool_choice/extra), ToolChoice, ThinkingConfig
-      permission.rs    PermissionMode, PermissionRequest/Decision/Policy/Broker
+      permission.rs    PermissionMode, PermissionRequest/Decision/Policy/Broker, ApprovalReason, GrantScope, DecisionSource, ConfirmationOutcome, ApprovalAuditEvent
       interaction.rs   PendingInteraction, InteractionKind, InteractionResolution, UserInputBroker
       artifact.rs      ArtifactRef (opaque artifact/blob reference)
-      toolkit.rs       ToolGroup, Toolkit
+      toolkit.rs       ToolGroup, Toolkit (with monotonic catalog_generation under C9)
       cancellation.rs  CancellationToken (parent/child tree, wakers)
       error.rs         Structured LoomError + ErrorKind + ErrorPhase, is_context_overflow
     tests/             agent_loop, context_pipeline, contract, v2_contract, middleware, toolkit, permission,
@@ -62,11 +62,14 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
                        file::FileBlobStore (`<state_dir>/blobs/<sha256>` via `for_layout`/`for_dir`)
   loom-compaction/     CompactionHandler trait, CompactionMiddleware, token estimators, media token constants
   loom-structured/     run_structured<T> schema loop (final_answer tool + text fallback, 3 attempts)
-  loom-subagent/       SubagentRuntime bounded delegation, ChildSessionLauncher/ChildAgentRunner, contract types,
-                       extension-value definition adapter (extension.rs), host child-context/permission
-                       derivation helpers (host.rs), notification delivery and child-event forwarding
-                       (notifications.rs), `[subagent]`/`[subagents.<name>]` settings (settings.rs)
-  loom-testing/        ScriptedProvider, MemorySessionStore, MemoryBlobStore, MockUiBroker fixtures + conformance tests
+  loom-subagent/       SubagentRuntime bounded delegation, ChildSessionLauncher/ChildAgentRunner, ChildExecutionSpec,
+                       ScopedHandleReader (`blob:` + `entry:`), ChildReturnEnvelope (6K budget), reusable delegation
+                       tools, `subagent.*` hooks, restart reconciliation, host derivation (host.rs), notifications, settings
+  loom-tasks/          Optional generic detached background task registry: five-clock state machine, independent
+                       cancellation, bounded head/tail buffers + artifact spill, S2 TaskNotifications, restart recovery,
+                       zero shell/coding assumptions
+  loom-testing/        ScriptedProvider, MemorySessionStore, MemoryBlobStore, MockUiBroker fixtures, wire cache simulator,
+                       and shared SessionStore + extension conformance suites
   loom-ui-contract/    Pure zero-I/O UI contracts shared across extensions, wire protocol, and frontends
                        (descriptors, documents, resources, state status, validation)
   loom-ext/            Pure zero-I/O microkernel extension ABI (abi/: origin, manifest, capability, scope, service,
@@ -89,15 +92,15 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
                        in_memory mode, EmbeddedSession, app-server composition; feature-gated extensions,
                        packages, mcp, app-server, scripting; explicit state dir required on workspace
                        builders; no loom-coding-agent dependency)
-  loom-protocol/       Wire-only JSON-RPC 2.0 app-server protocol (envelope, LF codec, 34 built-in methods plus custom
-                       method registry/capability filtering, command descriptors, generic session relationship,
-                       durable seq/log_epoch events, error codes, params/results, SessionEvent, optional SessionInfo
-                       plan/metadata, extension UI/descriptors/session-scoped resources, schema module,
-                       initialize protocol_version/api_version)
-  loom-app-server/     App-server host library (MethodHandler registry and capability negotiation/filtering including
-                       host method gates/permission modes/approval recorder, dispatch, runtime snapshots, durable journal,
-                       event translation, broker bridge, extension UI broker, attachments, commands/extensions,
-                       bounded workspace file search, tracked request/background task shutdown, handlers/control.rs, search.rs)
+  loom-protocol/       Wire-only JSON-RPC 2.0 app-server protocol (envelope, LF codec, 36 built-in methods incl.
+                       `session/read` and `session/continue` plus custom method registry/capability filtering,
+                       `CONFLICT = -32009`, `execution`/`frame` on `session/event`, `Snapshot` canonical commit fields +
+                       `active_work`, `client_request_id`/`expected_revision`, authoritative `interaction/resolve`,
+                       `model/list` `api`/`capabilities`/`pricing`, schema module, `PROTOCOL_VERSION = 1`)
+  loom-app-server/     App-server host library (SessionOwnershipRegistry for single-writer multi-client fan-out,
+                       MethodHandler registry and capability negotiation/filtering, dispatch, runtime snapshots,
+                       durable journal, event translation, broker bridge, extension UI broker, attachments,
+                       commands/extensions, bounded workspace file search, tracked request/background task shutdown)
   loom-app-client/     App-server protocol client: typed methods, event stream, extension UI events/resolve, durable session cursor,
                        pending interactions, attachment upload (client.rs, events.rs, cursor.rs, interactions.rs, error.rs)
   loom-tui/            Generic terminal frontend over the app-server protocol: terminal engine/drawing, input and keymap,
@@ -120,16 +123,12 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
                        (read/write/edit/bash/glob/grep), built-in extension metadata, packages/`loom ext`, MCP config
                        paths, subagent worktrees, media/approval, TUI frontend (in-process app server), line REPL,
                        headless --print, --app-server
-  loom-runtime/        Generic host foundations (feature-gated `extensions`, `packages`, `mcp`, `app-server`):
-                       explicit session paths, injectable services, layered TOML config loader,
-                       model catalog/provider assembly, context file loading, prompt assembly, tool overlay,
-                       middleware ordering, permission policy seams, provider-backed summarizer, extension package-layer
-                       discovery (lockfile-driven) and session extension orchestration (host loading, bus/cache sinks,
-                       turn/steer/abort/control/settled dispatch), MCP lifecycle with host-parameterized paths,
-                       `tool_search`, host seam traits (background input, model/config validation, extension load
-                       policy/preview, rebuild, session switch, shutdown), and RuntimeSession (turn persistence/events,
-                       model switching, compaction, branching, metadata, selection hooks, user-input slot, child-event
-                       slots, approval recorder factory), RuntimeSessionBackend and app_server_factory over SessionBackend
+  loom-runtime/        Generic host foundations (feature-gated `extensions`, `packages`, `mcp`, `app-server`, `tasks`):
+                       explicit session paths, injectable services, layered TOML config loader, three-axis model
+                       catalog/provider assembly, MediaMiddleware (`Artifact -> Base64`), context engineering (`S0`-`S3`,
+                       C9 `catalog_generation`), atomic commit execution ports, observability sinks & `DiagnosticSnapshot`
+                       (`observability.rs`), permission grants & audit observer, provider-backed summarizer, extension
+                       orchestration, MCP lifecycle, `tool_search`, host seams, RuntimeSession, and RuntimeSessionBackend
   loom-secondary-host/ Offline secondary-host fixture crate: runtime sessions, host seams, fake extension host,
                        goal extension load smoke, manifest boundary assertions (no loom-coding-agent or
                        loom-script dependency; harness-only without scripting feature)
@@ -165,9 +164,38 @@ frontends.
 ## Architecture invariants
 
 - `loom-core` stays pure and minimal: no filesystem, network, storage, or UI.
-  It owns the loop, provider/tool/message/event contracts, hooks, middleware,
-  permissions, interactions, retry, toolkit, streaming JSON parsing, and error
-  taxonomy. Every capability crate depends on it, never the reverse.
+  It owns the loop, execution context contracts, canonical observability
+  constants/redaction (`observability.rs`), provider/tool/message/event
+  contracts, hooks, middleware, permissions, interactions, retry, toolkit,
+  streaming JSON parsing, and error taxonomy. Every capability crate depends on
+  it, never the reverse.
+- **Unified observability (`loom-core` + `loom-runtime`)**: `loom-core` emits
+  canonical `tracing::info_span!` hierarchy spans (`agent.invocation`,
+  `agent.step`, `model.call`, `tool.call`) tagged with `ExecutionRef` fields
+  (`session_id`, `agent_id`, `invocation_id`, `operation_id`) and defines
+  metadata-only `ObservabilityRecord`, `ObservabilitySink`, and deterministic
+  secret/lease redaction helpers. `loom-runtime::observability` adds
+  `InMemoryObservabilitySink`, append-only `JsonlObservabilitySink`,
+  `DiagnosticSnapshot`, and `SessionOptions::with_observability_sink` (zero
+  overhead when disabled). Raw secrets, credentials, call leases, and full
+  sensitive payloads are never exported.
+- **Atomic session commits & server ownership**: `loom-session` wraps v2
+  entries in atomic `Commit` envelopes carrying monotonic `CommitSeq`,
+  `writer_epoch` fencing, and `DurabilityLevel`. `loom-app-server` coordinates
+  live writers through `SessionOwnershipRegistry` so multi-client connections
+  subscribe and fan out through a single writer owner.
+- **Three-axis provider catalog & C9 tool epochs**: `loom-providers` separates
+  `WireApi`, `ProviderId`, and composite `(api, provider, model_id)` catalog
+  entries with media capability validation at the request boundary.
+  `Toolkit::catalog_generation` drives C9 epoch transitions: first-time
+  deferred/MCP activation tail-appends without switching epochs, while active
+  tool removal, schema change, or revocation bumps `catalog_generation` and
+  opens a new `ContextEpoch`.
+- **Subagent & background task isolation**: `loom-subagent` uses
+  `ChildExecutionSpec` and `ScopedHandleReader` (`blob:` + `entry:`) with
+  default-deny non-transitive child grants. Optional `loom-tasks` manages
+  detached background tasks with five clocks, bounded head/tail buffers,
+  `S2` `TaskNotification` delivery, and zero shell/coding assumptions.
 - Workspace path derivation lives in `loom-layout::WorkspaceLayout`, which is
   pure data with no filesystem or environment access: `new(workspace_root,
   state_dir_name)` takes the explicit project state directory name,

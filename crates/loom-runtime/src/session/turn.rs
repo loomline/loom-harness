@@ -834,6 +834,7 @@ impl RuntimeSession {
             )?;
         }
         self.request_projector.sync_session_leaf();
+        self.flush_turn_observability();
         #[cfg(feature = "extensions")]
         if let Some(composite) = &self.composite_host {
             let _ = composite

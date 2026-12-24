@@ -14,6 +14,7 @@ use crate::execution::InvocationContext;
 use crate::guard::{guard_hook, guard_sync, guarded};
 use crate::hooks::{DEFAULT_MAX_CONTINUATIONS, HookEvent, TurnControl};
 use crate::message::{AgentInput, ContentBlock, Message, Role, StopReason};
+use crate::observability::{SPAN_AGENT_INVOCATION, SPAN_AGENT_STEP, SPAN_MODEL_CALL};
 use crate::projector::{
     AssembleRequestArgs, NextEvent, StartStreamOutcome, assemble_model_request, next_or_cancel,
     record_model_error, start_model_stream,
@@ -52,6 +53,14 @@ pub(super) fn run_agent_loop(
         let invocation = invocation_context
             .map(|ctx| ctx.with_cancel(cancel.clone()))
             .unwrap_or_else(|| InvocationContext::minimal(cancel.clone()));
+        let inv_ref = invocation.execution_ref();
+        let invocation_span = tracing::info_span!(
+            SPAN_AGENT_INVOCATION,
+            session_id = %inv_ref.session_id,
+            agent_id = %inv_ref.agent_id,
+            invocation_id = %inv_ref.invocation_id,
+            operation_id = inv_ref.operation_id.as_deref().unwrap_or(""),
+        );
         let stream_owner = if middlewares.is_empty() {
             "model provider"
         } else {
@@ -159,7 +168,15 @@ pub(super) fn run_agent_loop(
                 break 'run AgentEndReason::MaxTurns;
             }
             turn += 1;
-            let turn_span = tracing::debug_span!("agent.turn", turn);
+            let turn_span = tracing::info_span!(
+                parent: &invocation_span,
+                SPAN_AGENT_STEP,
+                turn,
+                session_id = %inv_ref.session_id,
+                agent_id = %inv_ref.agent_id,
+                invocation_id = %inv_ref.invocation_id,
+                operation_id = inv_ref.operation_id.as_deref().unwrap_or(""),
+            );
             if turn > 1 {
                 let drained = steering.drain_all();
                 undelivered_steers.extend(drained.iter().cloned());
@@ -378,10 +395,14 @@ pub(super) fn run_agent_loop(
                     }
                 }
 
-                let model_span = tracing::debug_span!(
+                let model_span = tracing::info_span!(
                     parent: &turn_span,
-                    "model.call",
+                    SPAN_MODEL_CALL,
                     model = %request.model,
+                    session_id = %inv_ref.session_id,
+                    agent_id = %inv_ref.agent_id,
+                    invocation_id = %inv_ref.invocation_id,
+                    operation_id = inv_ref.operation_id.as_deref().unwrap_or(""),
                     model_call_id = %request.attempt.model_call_id,
                     attempt = request.attempt.attempt,
                     error = tracing::field::Empty,

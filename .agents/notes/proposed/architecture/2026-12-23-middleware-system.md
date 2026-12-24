@@ -10,7 +10,7 @@ side lacks the shared contract the hooks architecture defines for flat chains,
 and several concrete defects follow from that gap:
 
 1. **No explicit call context.** `Middleware` methods receive only their
-   request ([middleware.rs](../../../../crates/loom-core/src/middleware.rs));
+   request ([middleware.rs](../../../../crates/loom-core/src/middleware/mod.rs));
    cancellation, deadlines, attempt identity, execution scope, and budget are
    ambient or absent. `IsolatedMiddleware` creates fresh
    `CancellationToken::new()` values for `model_call` and `compaction`

@@ -1,0 +1,28 @@
+name = "multi turn tool recovery"
+prompt = "First inspect item-1 with echo, handle a failing call, then confirm recovery."
+system_prompt = "You are a deterministic evaluation assistant."
+max_turns = 6
+
+[[responses]]
+text = "Checking item-1."
+
+[[responses.tool_calls]]
+name = "echo"
+arguments = { text = "item-1" }
+
+[[responses]]
+text = "Attempting guarded check."
+
+[[responses.tool_calls]]
+name = "fail"
+arguments = { message = "transient check failure" }
+
+[[responses]]
+text = "Recovered after failure and verified item-1."
+
+[expect]
+end_reason = "completed"
+final_text_contains = ["Recovered", "item-1"]
+tool_calls = ["echo", "fail"]
+tool_error_count = 1
+request_count = 3

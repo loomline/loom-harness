@@ -18,7 +18,7 @@ families are missing entirely. Concretely:
    authors cannot predict composition without reading dispatcher source.
 2. **Notification errors are fail-closed in core.** `HookRegistry::emit`
    stops on the first `Err` and aborts the run
-   ([hooks.rs](../../../../crates/loom-core/src/hooks.rs)), contradicting the
+   ([hooks.rs](../../../../crates/loom-core/src/hooks/mod.rs)), contradicting the
    architectural rule that notification/lifecycle errors are recorded and
    swallowed. Lua and RPC happen not to override `on_event`, so today only
    built-in Rust hooks are affected, but the contract is wrong for any

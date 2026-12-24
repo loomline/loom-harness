@@ -162,6 +162,8 @@ pub struct RuntimeSession {
     pub(crate) task_registry: Option<Arc<loom_tasks::TaskRegistry>>,
     #[cfg_attr(not(feature = "extensions"), allow(dead_code))]
     pub(crate) last_extension_fingerprint: Option<u64>,
+    pub(crate) last_hook_audit_seq: Arc<Mutex<u64>>,
+    pub(crate) obs_context_observer_installed: bool,
     pub(crate) shutdown_called: bool,
 }
 
@@ -445,6 +447,14 @@ impl RuntimeSession {
         if let Some(observer) = &hooks.context_report_observer {
             request_projector.add_observer(Arc::clone(observer));
         }
+        let obs_context_observer_installed = services.observability_sink().is_some();
+        if obs_context_observer_installed {
+            request_projector.add_observer(Arc::new(
+                crate::observability::ObservabilityContextObserver::new(
+                    services.observability_sink_slot(),
+                ),
+            ));
+        }
         let s3_budget = Arc::new(Mutex::new(hooks.s3_budget));
         let provenance_formatter = Arc::new(Mutex::new(hooks.provenance_formatter.clone()));
         let anti_loop = Arc::new(Mutex::new(hooks.anti_loop));
@@ -518,6 +528,8 @@ impl RuntimeSession {
             #[cfg(feature = "tasks")]
             task_registry,
             last_extension_fingerprint,
+            last_hook_audit_seq: Arc::new(Mutex::new(0)),
+            obs_context_observer_installed,
             shutdown_called: false,
         };
         if !initial_entries {
