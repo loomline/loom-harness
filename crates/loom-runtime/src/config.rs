@@ -366,14 +366,14 @@ impl ProviderSettings {
         WireApi::from_provider_kind(provider_name)
     }
 
-    /// Resolve effective [`OpenAiChatCompat`] switches: explicit `compat` wins
-    /// over `request_flavor` preset, which wins over `base_url` inference.
-    /// Unknown `request_flavor` names fail config validation.
-    pub fn resolve_compat(
+    /// Resolve explicitly configured [`OpenAiChatCompat`] switches without
+    /// falling back to `base_url` inference. Unknown `request_flavor` names
+    /// fail config validation even when `base_url` is absent.
+    pub fn resolve_explicit_compat(
         &self,
         provider_name: &str,
         base_url: &str,
-    ) -> Result<OpenAiChatCompat, LoomError> {
+    ) -> Result<Option<OpenAiChatCompat>, LoomError> {
         let preset = match self.request_flavor.as_deref() {
             None => None,
             Some(raw) => Some(
@@ -382,10 +382,19 @@ impl ProviderSettings {
                 })?,
             ),
         };
+        Ok(self.compat.clone().or(preset))
+    }
+
+    /// Resolve effective [`OpenAiChatCompat`] switches: explicit `compat` wins
+    /// over `request_flavor` preset, which wins over `base_url` inference.
+    /// Unknown `request_flavor` names fail config validation.
+    pub fn resolve_compat(
+        &self,
+        provider_name: &str,
+        base_url: &str,
+    ) -> Result<OpenAiChatCompat, LoomError> {
         Ok(self
-            .compat
-            .clone()
-            .or(preset)
+            .resolve_explicit_compat(provider_name, base_url)?
             .unwrap_or_else(|| OpenAiChatCompat::from_base_url(base_url)))
     }
 }

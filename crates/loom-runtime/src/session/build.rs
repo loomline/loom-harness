@@ -25,7 +25,7 @@ use crate::mcp::McpManager;
 use crate::middleware::{MiddlewareLayer, MiddlewareSlot, order_middlewares};
 use crate::permission::PermissionOverlay;
 use crate::prompt::{PromptParts, build_prompt};
-use crate::provider::ProviderBuildOptions;
+use crate::provider::ProviderBuildRequest;
 use crate::services::SessionServices;
 use crate::tools::{ContextReadTool, ContextSearchTool, ToolOverlayPolicy, overlay_tools};
 
@@ -249,12 +249,12 @@ pub(crate) fn select_provider(
         policy(resolved)?;
     }
     let keys = services.api_key_store();
-    let env = |key: &str| keys.get(key);
     let header_hook = services.header_hook();
-    let options = ProviderBuildOptions::new(keys.as_ref(), &env)
+    let request = ProviderBuildRequest::from_keys(keys.as_ref())
         .with_header_hook(Some(header_hook))
-        .with_base_url_env_key_opt(hooks.env_keys.as_ref().map(|keys| keys.base_url.as_str()));
-    crate::provider::build_provider(config, resolved, options)
+        .with_base_url_env_key_opt(hooks.env_keys.as_ref().map(|keys| keys.base_url.as_str()))
+        .with_factory(services.provider_factory());
+    crate::provider::build_provider(config, resolved, request)
 }
 
 pub(crate) fn weak_middlewares_from(

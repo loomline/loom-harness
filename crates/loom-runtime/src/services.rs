@@ -24,7 +24,9 @@ use loom_layout::WorkspaceLayout;
 use loom_mcp::OAuthTokenStore;
 #[cfg(feature = "packages")]
 use loom_packages::PackageValidator;
-use loom_providers::{ApiKeyStore, EnvApiKeyStore, ModelCatalog, RequestHeaderHook};
+use loom_providers::{
+    ApiKeyStore, EnvApiKeyStore, ModelCatalog, ProviderFactory, RequestHeaderHook,
+};
 use loom_resources::{DefaultResourceLoader, ResourceLoader, ResourceSet};
 use loom_session::{FileSessionStore, SessionStore, Summarizer};
 use loom_subagent::RolloutBudget;
@@ -106,9 +108,12 @@ pub struct SessionOptions {
     /// Explicit user config directory; overrides `SessionPaths::config_dir`.
     pub config_dir: Option<PathBuf>,
     pub clock: Option<Arc<dyn Clock>>,
+    /// Optional provider factory overriding [`ProviderFactory::builtin`]. Also
+    /// supplies the default model catalog when `model_catalog` is `None`.
+    pub provider_factory: Option<Arc<ProviderFactory>>,
     /// Base model catalog before config provider models, overrides, and
-    /// virtual models are layered on top. Defaults to the provider builtin
-    /// catalog.
+    /// virtual models are layered on top. Defaults to the resolved provider
+    /// factory's `builtin_catalog()`.
     pub model_catalog: Option<ModelCatalog>,
     /// Base resource source. Defaults to filesystem discovery over the
     /// explicit workspace layout.
@@ -169,6 +174,7 @@ impl Default for SessionOptions {
             mcp_connect_policy: McpConnectPolicy::default(),
             config_dir: None,
             clock: None,
+            provider_factory: None,
             model_catalog: None,
             resource_loader: None,
             event_sink: None,
@@ -269,6 +275,11 @@ impl SessionOptions {
 
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = Some(clock);
+        self
+    }
+
+    pub fn with_provider_factory(mut self, factory: Arc<ProviderFactory>) -> Self {
+        self.provider_factory = Some(factory);
         self
     }
 
@@ -475,6 +486,7 @@ pub struct SessionServices {
     mcp_connect_policy: McpConnectPolicy,
     clock: Arc<dyn Clock>,
     header_hooks: Arc<Mutex<HookRegistry>>,
+    provider_factory: Arc<ProviderFactory>,
     base_catalog: ModelCatalog,
     resource_loader: Arc<dyn ResourceLoader>,
     event_sink: Option<Arc<dyn SessionEventSink>>,
@@ -524,6 +536,12 @@ impl SessionServices {
         } else {
             options.extension_host
         };
+        let provider_factory = options
+            .provider_factory
+            .unwrap_or_else(|| Arc::new(ProviderFactory::builtin()));
+        let base_catalog = options
+            .model_catalog
+            .unwrap_or_else(|| provider_factory.builtin_catalog());
         Self {
             paths,
             config_dir,
@@ -543,7 +561,8 @@ impl SessionServices {
                 .clock
                 .unwrap_or_else(|| Arc::new(SystemClock::new())),
             header_hooks: Arc::new(Mutex::new(HookRegistry::new())),
-            base_catalog: options.model_catalog.unwrap_or_else(ModelCatalog::builtin),
+            provider_factory,
+            base_catalog,
             resource_loader: options
                 .resource_loader
                 .unwrap_or_else(|| Arc::new(DefaultResourceLoader::new())),
@@ -709,6 +728,10 @@ impl SessionServices {
 
     pub fn clock(&self) -> Arc<dyn Clock> {
         self.clock.clone()
+    }
+
+    pub fn provider_factory(&self) -> Arc<ProviderFactory> {
+        Arc::clone(&self.provider_factory)
     }
 
     pub fn base_model_catalog(&self) -> &ModelCatalog {

@@ -9,7 +9,8 @@
 use loom_core::{ErrorKind, ErrorPhase, LoomError, ModelParams, ThinkingConfig};
 use loom_providers::{
     Modality, ModelCapabilities, ModelCatalog, ModelCatalogOverlay, ModelInfo,
-    ModelOverride as CatalogModelOverride, StructuredOutputSupport, VirtualModelDefinition,
+    ModelOverride as CatalogModelOverride, ProviderConfig, ProviderFactory,
+    StructuredOutputSupport, VirtualModelDefinition, WireApi,
 };
 
 pub use crate::catalog_ext::{
@@ -361,38 +362,75 @@ fn existing_override(
     })
 }
 
-/// Validate configured provider kinds before a session starts: unknown kinds
-/// and `openai-compatible` providers without a `base_url` fail closed.
-pub fn validate_providers(config: &RuntimeConfig) -> Result<(), LoomError> {
+/// Validate configured provider kinds against `factory` before a session
+/// starts: unknown wire APIs and `openai-compatible` providers without a
+/// `base_url` fail closed.
+pub fn validate_providers_with_factory(
+    config: &RuntimeConfig,
+    factory: &ProviderFactory,
+) -> Result<(), LoomError> {
     for (name, settings) in &config.providers {
-        settings.resolve_compat(name, settings.base_url.as_deref().unwrap_or(""))?;
         let api_raw = settings
             .api
             .as_deref()
             .map(str::trim)
             .filter(|api| !api.is_empty());
-        let target = api_raw.unwrap_or(settings.kind.trim());
-        match target {
-            "anthropic" | "anthropic-messages" | "openai" | "openai-chat" | "openai-responses" => {}
-            "openai-compatible" => {
-                if settings
-                    .base_url
-                    .as_deref()
-                    .is_none_or(|url| url.trim().is_empty())
-                {
-                    return Err(LoomError::config(format!(
-                        "provider `{name}` with kind `openai-compatible` requires `base_url`"
-                    )));
-                }
-            }
-            other => {
-                return Err(LoomError::config(format!(
-                    "unknown provider kind `{other}` for provider `{name}`"
-                )));
-            }
+        let kind = settings.kind.trim();
+        let target = api_raw.unwrap_or(kind);
+        if target.is_empty() {
+            return Err(LoomError::config(format!(
+                "unknown provider kind `` for provider `{name}`"
+            )));
         }
+        let base_url = settings
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty());
+        if (target == "openai-compatible" || kind == "openai-compatible") && base_url.is_none() {
+            return Err(LoomError::config(format!(
+                "provider `{name}` with kind `openai-compatible` requires `base_url`"
+            )));
+        }
+        let api = WireApi::from_provider_kind(target);
+        let adapter = factory.adapter(&api).ok_or_else(|| {
+            LoomError::config(format!(
+                "unknown provider kind `{target}` for provider `{name}`"
+            ))
+        })?;
+        let compat_base = base_url
+            .or_else(|| adapter.default_base_url())
+            .unwrap_or("");
+        let explicit_compat = settings.resolve_explicit_compat(name, compat_base)?;
+        let mut cfg = ProviderConfig::new(name, api);
+        if let Some(base_url) = base_url {
+            cfg = cfg.with_base_url(base_url);
+        }
+        if let Some(prompt_cache) = settings.prompt_cache {
+            cfg = cfg.with_prompt_cache(prompt_cache);
+        }
+        if let Some(compat) = &explicit_compat {
+            cfg = cfg.with_openai_chat_compat(compat);
+        }
+        factory.validate(&cfg)?;
     }
     Ok(())
+}
+
+/// Validate configured provider kinds against [`ProviderFactory::builtin`]
+/// before a session starts.
+pub fn validate_providers(config: &RuntimeConfig) -> Result<(), LoomError> {
+    validate_providers_with_factory(config, &ProviderFactory::builtin())
+}
+
+/// Whether `provider` resolves to the Anthropic Messages wire protocol under
+/// `config` (checking `[providers.<name>]` `api`/`kind` before falling back to
+/// the provider name).
+pub(crate) fn is_anthropic_messages_provider(config: &RuntimeConfig, provider: &str) -> bool {
+    config.providers.get(provider).map_or_else(
+        || WireApi::from_provider_kind(provider),
+        |settings| settings.effective_api(provider),
+    ) == WireApi::AnthropicMessages
 }
 
 /// Prefix heuristic only.
@@ -468,16 +506,10 @@ fn resolve_for_model(
 
     let mut params = config.params.clone();
     // Anthropic requires an explicit max_tokens; without configuration use
-    // the catalog output budget instead of the adapter's small constant. Use
-    // the configured provider kind so custom anthropic-kind providers get the
+    // the catalog output budget instead of the adapter's small constant. Check
+    // the effective wire API so custom `anthropic-messages` providers get the
     // same defaulting as the builtin provider name.
-    let provider_kind = config
-        .providers
-        .get(&provider)
-        .map(|settings| settings.kind.trim())
-        .filter(|kind| !kind.is_empty())
-        .unwrap_or(provider.as_str());
-    if params.max_tokens.is_none() && provider_kind == "anthropic" {
+    if params.max_tokens.is_none() && is_anthropic_messages_provider(config, &provider) {
         let max_output = info.effective_capabilities().max_output_tokens;
         if max_output > 0 {
             params.max_tokens = Some(u32::try_from(max_output).unwrap_or(u32::MAX));
@@ -645,13 +677,7 @@ pub fn resolve_definition_model_with_providers(
         )));
     }
     let mut params = config.params.clone();
-    let provider_kind = config
-        .providers
-        .get(&provider)
-        .map(|settings| settings.kind.trim())
-        .filter(|kind| !kind.is_empty())
-        .unwrap_or(provider.as_str());
-    if params.max_tokens.is_none() && provider_kind == "anthropic" {
+    if params.max_tokens.is_none() && is_anthropic_messages_provider(config, &provider) {
         let max_output = info.effective_capabilities().max_output_tokens;
         if max_output > 0 {
             params.max_tokens = Some(u32::try_from(max_output).unwrap_or(u32::MAX));

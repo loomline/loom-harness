@@ -1,20 +1,23 @@
-//! Provider construction from resolved config with injected auth and env.
+//! Provider construction from resolved config via [`ProviderFactory`].
 //!
-//! API keys come from an explicit [`ApiKeyStore`] and base-url overrides come
-//! from an injected env lookup under a host-chosen key (usually
-//! [`EnvKeys::base_url`](crate::EnvKeys::base_url)). No process environment is
-//! read here.
+//! API keys come from an explicit [`ApiKeyStore`] or env lookup closure and
+//! base-url overrides come from an injected env lookup under a host-chosen key
+//! (usually [`EnvKeys::base_url`](crate::EnvKeys::base_url)). No process
+//! environment is read unless a caller opts in with
+//! [`ProviderBuildRequest::from_env`].
 
 use std::sync::Arc;
 
 use loom_core::{LoomError, ModelProvider, ProviderHeaderContext};
 use loom_providers::{
-    AnthropicMessagesProvider, ApiKeyStore, OpenAiChatCompat, OpenAiChatProvider,
-    OpenAiResponsesProvider, ProviderRequestContext, RequestHeaderHook, WireApi,
+    ApiKeyStore, EnvApiKeyStore, OpenAiChatCompat, ProviderAuthSpec, ProviderConfig,
+    ProviderFactory, ProviderRequestContext, ProviderSpec, RequestHeaderHook, WireApi,
 };
 
 use crate::catalog::ResolvedModel;
 use crate::config::RuntimeConfig;
+
+static ENV_KEYS: EnvApiKeyStore = EnvApiKeyStore;
 
 /// Applies a shared core hook registry as provider request headers. The
 /// registry is refreshed in place when session hooks are rebuilt, so reloads
@@ -53,27 +56,87 @@ impl RequestHeaderHook for RequestHeaderBridge {
     }
 }
 
-/// Injected dependencies for [`build_provider`].
-pub struct ProviderBuildOptions<'a> {
-    pub keys: &'a dyn ApiKeyStore,
-    pub env: &'a dyn Fn(&str) -> Option<String>,
-    pub header_hook: Option<Arc<dyn RequestHeaderHook>>,
-    /// Host-chosen env key whose non-empty value overrides a configured
-    /// provider `base_url`.
-    pub base_url_env_key: Option<&'a str>,
-    /// Explicit OpenAI Chat compatibility override; wins over configured
-    /// `compat` / `request_flavor`.
-    pub compat: Option<OpenAiChatCompat>,
+enum KeySource<'a> {
+    Store(&'a dyn ApiKeyStore),
+    EnvFn(&'a (dyn Fn(&str) -> Option<String> + Sync)),
 }
 
-impl<'a> ProviderBuildOptions<'a> {
-    pub fn new(keys: &'a dyn ApiKeyStore, env: &'a dyn Fn(&str) -> Option<String>) -> Self {
-        Self {
-            keys,
-            env,
+impl KeySource<'_> {
+    fn get(&self, key: &str) -> Option<String> {
+        match self {
+            Self::Store(store) => store.get(key),
+            Self::EnvFn(env) => env(key),
+        }
+    }
+}
+
+type EnvLookup<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+/// Injected dependencies and overrides for [`build_provider`].
+pub struct ProviderBuildRequest<'a> {
+    keys: KeySource<'a>,
+    env: Option<EnvLookup<'a>>,
+    header_hook: Option<Arc<dyn RequestHeaderHook>>,
+    /// Host-chosen env key whose non-empty value overrides a provider
+    /// `base_url`.
+    base_url_env_key: Option<&'a str>,
+    /// Explicit OpenAI Chat compatibility override; wins over configured
+    /// `compat` / `request_flavor`.
+    compat: Option<OpenAiChatCompat>,
+    /// Optional provider factory overriding [`ProviderFactory::builtin`].
+    factory: Option<Arc<ProviderFactory>>,
+}
+
+impl<'a> ProviderBuildRequest<'a> {
+    /// Build a request reading API keys and `base_url_env_key` from the
+    /// process environment via [`EnvApiKeyStore`].
+    pub fn from_env() -> ProviderBuildRequest<'static> {
+        ProviderBuildRequest {
+            keys: KeySource::Store(&ENV_KEYS),
+            env: None,
             header_hook: None,
             base_url_env_key: None,
             compat: None,
+            factory: None,
+        }
+    }
+
+    /// Build a request reading API keys and `base_url_env_key` solely from
+    /// `keys`, preserving strict process-env isolation for in-memory stores.
+    pub fn from_keys(keys: &'a dyn ApiKeyStore) -> Self {
+        Self {
+            keys: KeySource::Store(keys),
+            env: None,
+            header_hook: None,
+            base_url_env_key: None,
+            compat: None,
+            factory: None,
+        }
+    }
+
+    /// Build a request reading API keys and `base_url_env_key` solely from
+    /// `env`.
+    pub fn from_env_fn(env: &'a (dyn Fn(&str) -> Option<String> + Sync)) -> Self {
+        Self {
+            keys: KeySource::EnvFn(env),
+            env: None,
+            header_hook: None,
+            base_url_env_key: None,
+            compat: None,
+            factory: None,
+        }
+    }
+
+    /// Build a request reading API keys from `keys` and `base_url_env_key`
+    /// overrides from `env`.
+    pub fn new(keys: &'a dyn ApiKeyStore, env: &'a dyn Fn(&str) -> Option<String>) -> Self {
+        Self {
+            keys: KeySource::Store(keys),
+            env: Some(env),
+            header_hook: None,
+            base_url_env_key: None,
+            compat: None,
+            factory: None,
         }
     }
 
@@ -101,20 +164,57 @@ impl<'a> ProviderBuildOptions<'a> {
         self.compat = compat;
         self
     }
+
+    pub fn with_factory(mut self, factory: Arc<ProviderFactory>) -> Self {
+        self.factory = Some(factory);
+        self
+    }
+
+    pub fn with_factory_opt(mut self, factory: Option<Arc<ProviderFactory>>) -> Self {
+        self.factory = factory;
+        self
+    }
+
+    pub fn base_url_env_key(&self) -> Option<&'a str> {
+        self.base_url_env_key
+    }
+
+    pub fn header_hook(&self) -> Option<&Arc<dyn RequestHeaderHook>> {
+        self.header_hook.as_ref()
+    }
+
+    pub fn compat(&self) -> Option<&OpenAiChatCompat> {
+        self.compat.as_ref()
+    }
+
+    pub fn factory(&self) -> Option<&Arc<ProviderFactory>> {
+        self.factory.as_ref()
+    }
 }
 
-fn key_value(keys: &dyn ApiKeyStore, key: &str) -> Result<String, LoomError> {
+fn trimmed_non_empty(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn key_value(keys: &KeySource<'_>, key: &str) -> Result<String, LoomError> {
     keys.get(key)
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| LoomError::config(format!("{key} is not set or is empty")))
 }
 
-fn base_url_override(options: &ProviderBuildOptions<'_>) -> Option<String> {
-    let key = options.base_url_env_key?.trim();
+fn base_url_override(request: &ProviderBuildRequest<'_>) -> Option<String> {
+    let key = request.base_url_env_key?.trim();
     if key.is_empty() {
         return None;
     }
-    (options.env)(key).filter(|value| !value.trim().is_empty())
+    let value = match request.env {
+        Some(env) => env(key),
+        None => request.keys.get(key),
+    };
+    trimmed_non_empty(value.as_deref())
 }
 
 /// Resolve whether prompt caching is enabled for `resolved` under `config`:
@@ -129,136 +229,114 @@ pub fn effective_prompt_cache(config: &RuntimeConfig, resolved: &ResolvedModel) 
         .unwrap_or(resolved.info.effective_capabilities().prompt_caching)
 }
 
-/// Build a provider using config-defined provider settings (base URL, API key
-/// reference, prompt caching) when one matches the resolved provider. Without
-/// a matching provider entry, the resolved provider name selects the adapter.
+/// Build a provider through [`ProviderFactory`] using config-defined provider
+/// settings (base URL, API key reference, prompt caching, compat) when one
+/// matches the resolved provider. Without a matching provider entry, the
+/// resolved model's wire API or provider name selects the registered adapter.
 pub fn build_provider(
     config: &RuntimeConfig,
     resolved: &ResolvedModel,
-    options: ProviderBuildOptions<'_>,
+    request: ProviderBuildRequest<'_>,
 ) -> Result<Arc<dyn ModelProvider>, LoomError> {
-    let header_hook = options.header_hook.clone();
+    let factory = request
+        .factory
+        .clone()
+        .unwrap_or_else(|| Arc::new(ProviderFactory::builtin()));
+    let env_base_url = base_url_override(&request);
+    let header_hook = request.header_hook.clone();
     let effective_prompt_cache = effective_prompt_cache(config, resolved);
     let model_caps = resolved.info.effective_capabilities().clone();
-    if let Some(settings) = config.providers.get(&resolved.provider) {
-        let base_url = base_url_override(&options)
-            .or_else(|| settings.base_url.clone())
-            .or_else(|| resolved.base_url.clone());
-        let configured_compat =
-            settings.resolve_compat(&resolved.provider, base_url.as_deref().unwrap_or(""))?;
-        let kind = settings.kind.trim();
-        let api = settings.effective_api(&resolved.provider);
-        match api {
-            WireApi::AnthropicMessages => {
-                let key_env = settings
-                    .api_key_env
-                    .as_deref()
-                    .unwrap_or("ANTHROPIC_API_KEY");
-                let key = key_value(options.keys, key_env)?;
-                let mut provider = AnthropicMessagesProvider::from_api_key(key)
-                    .with_prompt_cache(effective_prompt_cache)
-                    .with_model_capabilities(model_caps);
-                if let Some(base_url) = base_url {
-                    provider = provider.with_base_url(base_url);
-                }
-                if let Some(hook) = header_hook {
-                    provider = provider.with_header_hook(hook);
-                }
-                Ok(Arc::new(provider))
-            }
-            WireApi::OpenAiChat => {
-                if kind == "openai-compatible" && base_url.is_none() {
-                    return Err(LoomError::config(format!(
-                        "provider `{}` with kind `openai-compatible` requires `base_url`",
-                        resolved.provider
-                    )));
-                }
-                let key_env = settings.api_key_env.as_deref().unwrap_or("OPENAI_API_KEY");
-                let key = key_value(options.keys, key_env)?;
-                let compat = options.compat.unwrap_or(configured_compat);
-                let mut provider = OpenAiChatProvider::from_api_key(key)
-                    .with_compat(compat)
-                    .with_model_capabilities(model_caps);
-                if let Some(base_url) = base_url {
-                    provider = provider.with_base_url(base_url);
-                }
-                if let Some(hook) = header_hook {
-                    provider = provider.with_header_hook(hook);
-                }
-                Ok(Arc::new(provider))
-            }
-            WireApi::OpenAiResponses => {
-                let key_env = settings.api_key_env.as_deref().unwrap_or("OPENAI_API_KEY");
-                let key = key_value(options.keys, key_env)?;
-                let mut provider =
-                    OpenAiResponsesProvider::from_api_key(key).with_model_capabilities(model_caps);
-                if let Some(base_url) = base_url {
-                    provider = provider.with_base_url(base_url);
-                }
-                if let Some(hook) = header_hook {
-                    provider = provider.with_header_hook(hook);
-                }
-                Ok(Arc::new(provider))
-            }
-            WireApi::Custom(other) => Err(LoomError::config(format!(
-                "unknown provider kind `{other}` for provider `{}`",
-                resolved.provider
-            ))),
-        }
-    } else {
-        match resolved.provider.as_str() {
-            "anthropic" => {
-                let key = key_value(options.keys, "ANTHROPIC_API_KEY")?;
-                let mut provider = AnthropicMessagesProvider::from_api_key(key)
-                    .with_prompt_cache(effective_prompt_cache)
-                    .with_model_capabilities(model_caps);
-                if let Some(base_url) = &resolved.base_url {
-                    provider = provider.with_base_url(base_url.clone());
-                }
-                if let Some(hook) = header_hook {
-                    provider = provider.with_header_hook(hook);
-                }
-                Ok(Arc::new(provider))
-            }
-            "openai" => {
-                let key = key_value(options.keys, "OPENAI_API_KEY")?;
-                let mut provider =
-                    OpenAiChatProvider::from_api_key(key).with_model_capabilities(model_caps);
-                if let Some(compat) = options.compat {
-                    provider = provider.with_compat(compat);
-                }
-                if let Some(base_url) = &resolved.base_url {
-                    provider = provider.with_base_url(base_url.clone());
-                }
-                if let Some(hook) = header_hook {
-                    provider = provider.with_header_hook(hook);
-                }
-                Ok(Arc::new(provider))
-            }
-            "openai-responses" => {
-                let key = key_value(options.keys, "OPENAI_API_KEY")?;
-                let mut provider =
-                    OpenAiResponsesProvider::from_api_key(key).with_model_capabilities(model_caps);
-                if let Some(base_url) = &resolved.base_url {
-                    provider = provider.with_base_url(base_url.clone());
-                }
-                if let Some(hook) = header_hook {
-                    provider = provider.with_header_hook(hook);
-                }
-                Ok(Arc::new(provider))
-            }
-            other => Err(LoomError::config(format!("unknown provider: {other}"))),
-        }
-    }
-}
 
-/// Convenience wrapper for hosts that resolve overrides from an env-key
-/// mapping and pass no base-url override key explicitly.
-pub fn build_provider_with_env(
-    config: &RuntimeConfig,
-    resolved: &ResolvedModel,
-    keys: &dyn ApiKeyStore,
-    env: &dyn Fn(&str) -> Option<String>,
-) -> Result<Arc<dyn ModelProvider>, LoomError> {
-    build_provider(config, resolved, ProviderBuildOptions::new(keys, env))
+    let (api, base_url, auth, compat_override) = if let Some(settings) =
+        config.providers.get(&resolved.provider)
+    {
+        let base_url = env_base_url
+            .or_else(|| trimmed_non_empty(settings.base_url.as_deref()))
+            .or_else(|| trimmed_non_empty(resolved.base_url.as_deref()));
+        let api_raw = settings
+            .api
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let kind = settings.kind.trim();
+        let target = api_raw.unwrap_or(kind);
+        let api = settings.effective_api(&resolved.provider);
+        if (kind == "openai-compatible" || target == "openai-compatible") && base_url.is_none() {
+            return Err(LoomError::config(format!(
+                "provider `{}` with kind `openai-compatible` requires `base_url`",
+                resolved.provider
+            )));
+        }
+        let adapter = factory.adapter(&api).ok_or_else(|| {
+            let display = if target.is_empty() {
+                api.as_str()
+            } else {
+                target
+            };
+            LoomError::config(format!(
+                "unknown provider kind `{display}` for provider `{}`",
+                resolved.provider
+            ))
+        })?;
+        // Validate request_flavor against the effective or adapter-default
+        // base URL while leaving compat None when nothing explicitly sets
+        // it, so OpenAiChatProvider infers lazily from its default URL.
+        let flavor_base = base_url
+            .as_deref()
+            .or_else(|| adapter.default_base_url())
+            .unwrap_or("");
+        let explicit_compat = settings.resolve_explicit_compat(&resolved.provider, flavor_base)?;
+        let compat_override = request.compat.or(explicit_compat);
+        let key_env = settings
+            .api_key_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .or_else(|| adapter.default_api_key_env());
+        let auth = match key_env {
+            Some(key_env) => Some(ProviderAuthSpec::api_key(key_value(
+                &request.keys,
+                key_env,
+            )?)),
+            None => None,
+        };
+        (api, base_url, auth, compat_override)
+    } else {
+        let base_url = env_base_url.or_else(|| trimmed_non_empty(resolved.base_url.as_deref()));
+        let api = resolved
+            .info
+            .api
+            .clone()
+            .unwrap_or_else(|| WireApi::from_provider_kind(&resolved.provider));
+        let adapter = factory
+            .adapter(&api)
+            .ok_or_else(|| LoomError::config(format!("unknown provider: {}", resolved.provider)))?;
+        let auth = match adapter.default_api_key_env() {
+            Some(key_env) => Some(ProviderAuthSpec::api_key(key_value(
+                &request.keys,
+                key_env,
+            )?)),
+            None => None,
+        };
+        (api, base_url, auth, request.compat)
+    };
+
+    let mut provider_config = ProviderConfig::new(&resolved.provider, api.clone());
+    if let Some(base_url) = base_url {
+        provider_config = provider_config.with_base_url(base_url);
+    }
+    if api == WireApi::AnthropicMessages {
+        provider_config = provider_config.with_prompt_cache(effective_prompt_cache);
+    }
+    if let Some(compat) = compat_override {
+        provider_config = provider_config.with_openai_chat_compat(&compat);
+    }
+    let mut spec = ProviderSpec::new(provider_config).with_capabilities(model_caps);
+    if let Some(auth) = auth {
+        spec = spec.with_auth(auth);
+    }
+    if let Some(hook) = header_hook {
+        spec = spec.with_header_hook(hook);
+    }
+    factory.build(&spec)
 }

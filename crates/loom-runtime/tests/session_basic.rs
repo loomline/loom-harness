@@ -210,7 +210,7 @@ async fn provider_built_from_config_when_not_injected() {
     )
     .unwrap();
     assert_eq!(session.provider_name(), "custom");
-    assert_eq!(session.provider().name(), "anthropic");
+    assert_eq!(session.provider().name(), "custom");
     assert_eq!(session.model(), "model-a");
     assert_eq!(session.config().model.as_deref(), Some("model-a"));
 }

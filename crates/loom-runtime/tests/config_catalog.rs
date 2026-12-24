@@ -1,11 +1,13 @@
 use std::collections::BTreeMap;
 
 use loom_core::{ErrorKind, ErrorPhase, ModelParams};
+use loom_providers::{ProviderConfig, ProviderFactory, ProviderSpec, WireAdapter, WireApi};
 use loom_runtime::{
     EnvKeys, ModelOverride, PermissionRuleConfig, ProviderModelConfig, ProviderSettings,
     RuntimeConfig, build_catalog, infer_provider_from_id, no_env, resolve_definition_model,
-    resolve_explicit_model, resolve_model, resolve_requested_model, resolved_thinking,
-    try_build_catalog, validate_providers,
+    resolve_definition_model_with_providers, resolve_explicit_model, resolve_model,
+    resolve_requested_model, resolved_thinking, try_build_catalog, validate_providers,
+    validate_providers_with_factory,
 };
 use serde_json::json;
 
@@ -730,4 +732,76 @@ request_flavor = "openai"
     let error = validate_providers(&config).unwrap_err();
     assert!(error.message.contains("gateway"), "{}", error.message);
     assert!(error.message.contains("bogus"), "{}", error.message);
+}
+
+#[test]
+fn validate_providers_with_factory_accepts_custom_api_and_rejects_on_builtin() {
+    struct CustomAdapter(WireApi);
+    impl WireAdapter for CustomAdapter {
+        fn api(&self) -> WireApi {
+            self.0.clone()
+        }
+        fn validate(&self, config: &ProviderConfig) -> Result<(), loom_core::LoomError> {
+            if config.option("bad").is_some() {
+                return Err(loom_core::LoomError::config("bad option"));
+            }
+            Ok(())
+        }
+        fn build(
+            &self,
+            _spec: &ProviderSpec,
+        ) -> Result<std::sync::Arc<dyn loom_core::ModelProvider>, loom_core::LoomError> {
+            Err(loom_core::LoomError::config("unused"))
+        }
+    }
+
+    let mut config = RuntimeConfig::default();
+    config.providers.insert(
+        "acme".into(),
+        ProviderSettings {
+            kind: String::new(),
+            api: Some("acme-proto".into()),
+            ..Default::default()
+        },
+    );
+
+    let err = validate_providers(&config).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Config);
+    assert!(err.message.contains("acme-proto"), "{}", err.message);
+
+    let mut factory = ProviderFactory::builtin();
+    factory.register(std::sync::Arc::new(CustomAdapter(WireApi::Custom(
+        "acme-proto".into(),
+    ))));
+    validate_providers_with_factory(&config, &factory).unwrap();
+}
+
+#[test]
+fn anthropic_messages_api_without_kind_defaults_max_tokens() {
+    let mut config = RuntimeConfig::default();
+    config.providers.insert(
+        "anth".into(),
+        ProviderSettings {
+            kind: String::new(),
+            api: Some("anthropic-messages".into()),
+            models: vec![ProviderModelConfig {
+                id: "anth-model".into(),
+                max_output_tokens: Some(9_001),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    let catalog = build_catalog(&config);
+    let keys = EnvKeys::new("HOST_MODEL", "HOST_PROVIDER", "HOST_BASE_URL");
+
+    let resolved = resolve_model(&config, &catalog, &keys, "anth-model", &no_env).unwrap();
+    assert_eq!(resolved.provider, "anth");
+    assert_eq!(resolved.params.max_tokens, Some(9_001));
+
+    let def_resolved =
+        resolve_definition_model_with_providers(&config, &catalog, "anth", "anth/anth-model", &[])
+            .unwrap();
+    assert_eq!(def_resolved.provider, "anth");
+    assert_eq!(def_resolved.params.max_tokens, Some(9_001));
 }

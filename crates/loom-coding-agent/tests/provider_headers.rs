@@ -105,7 +105,7 @@ async fn lua_provider_headers_reach_all_three_provider_wire_requests() {
             "openai",
             "gpt-4.1",
             "openai-responses",
-            "openai-responses",
+            "openai",
             "/responses",
             RESPONSES_SSE,
         ),

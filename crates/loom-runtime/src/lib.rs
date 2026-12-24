@@ -46,7 +46,7 @@ pub use catalog::{
     no_env, parse_extension_catalog_model, resolve_definition_model,
     resolve_definition_model_with_providers, resolve_explicit_model, resolve_model,
     resolve_requested_model, resolved_thinking, try_build_catalog, try_build_catalog_with_base,
-    try_build_catalog_with_extensions, validate_providers,
+    try_build_catalog_with_extensions, validate_providers, validate_providers_with_factory,
 };
 pub use config::{
     CompactionSettings, DEFAULT_MAX_CONTEXT_IMAGES, DEFAULT_READ_MAX_IMAGE_BASE64_BYTES,
@@ -95,6 +95,7 @@ pub use extensions::{
 };
 #[cfg(feature = "packages")]
 pub use loom_packages::PackageValidator;
+pub use loom_providers::ProviderFactory;
 #[cfg(feature = "tasks")]
 pub use loom_tasks::{
     LaunchAuthorityDescriptor, RunningTask, TASK_INPUT_TOOL_NAME, TASK_LIST_TOOL_NAME,
@@ -134,8 +135,7 @@ pub use permission_grants::{
 };
 pub use prompt::{PromptParts, build_prompt};
 pub use provider::{
-    ProviderBuildOptions, RequestHeaderBridge, build_provider, build_provider_with_env,
-    effective_prompt_cache,
+    ProviderBuildRequest, RequestHeaderBridge, build_provider, effective_prompt_cache,
 };
 pub use services::{
     Clock, DEFAULT_SESSIONS_SUBDIR, SessionEventSink, SessionOptions, SessionServices, SystemClock,

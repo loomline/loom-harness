@@ -142,14 +142,10 @@ pub(crate) fn apply_selection(
     } else {
         resolved.base_url.clone()
     };
-    let provider_kind = config
-        .providers
-        .get(&selection.provider)
-        .map(|settings| settings.kind.trim())
-        .filter(|kind| !kind.is_empty())
-        .unwrap_or(selection.provider.as_str());
     let mut params = selection.params;
-    if params.max_tokens.is_none() && provider_kind == "anthropic" {
+    if params.max_tokens.is_none()
+        && crate::catalog::is_anthropic_messages_provider(config, &selection.provider)
+    {
         let max_output = info.effective_capabilities().max_output_tokens;
         if max_output > 0 {
             params.max_tokens = Some(u32::try_from(max_output).unwrap_or(u32::MAX));

@@ -353,7 +353,7 @@ fn selection_provider_change_reselects_configured_provider_and_switch_reselects(
     assert_eq!(session.model(), "model-b");
     assert_eq!(session.provider_name(), "beta");
     assert_eq!(session.config().provider.as_deref(), Some("beta"));
-    assert_eq!(session.provider().name(), "anthropic");
+    assert_eq!(session.provider().name(), "beta");
 
     controls.lock().unwrap().model = None;
     controls.lock().unwrap().provider = None;
@@ -361,7 +361,7 @@ fn selection_provider_change_reselects_configured_provider_and_switch_reselects(
     session.switch_model("model-a").unwrap();
     assert_eq!(session.model(), "model-a");
     assert_eq!(session.provider_name(), "alpha");
-    assert_eq!(session.provider().name(), "openai");
+    assert_eq!(session.provider().name(), "alpha");
     assert_eq!(
         log.lock().unwrap().clone(),
         vec!["select:model:alpha:model-a:Some(\"switch_model\")".to_string()]
@@ -373,7 +373,7 @@ fn selection_provider_change_reselects_configured_provider_and_switch_reselects(
     session.switch_model("model-a").unwrap();
     assert_eq!(session.model(), "model-b");
     assert_eq!(session.provider_name(), "beta");
-    assert_eq!(session.provider().name(), "anthropic");
+    assert_eq!(session.provider().name(), "beta");
     assert_eq!(session.config().provider.as_deref(), Some("beta"));
 }
 

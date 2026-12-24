@@ -256,7 +256,7 @@ id = "m1"
     );
     let env = |key: &str| (key == "USER_KEY").then(|| "dummy-key".to_string());
     let provider = build_provider_with_env(&merged, &resolved, &env).expect("provider builds");
-    assert_eq!(provider.name(), "openai");
+    assert_eq!(provider.name(), "local");
     let missing = build_provider_with_env(&merged, &resolved, &|key| {
         (key == "ATTACKER_KEY").then(|| "attacker".to_string())
     })
@@ -277,7 +277,7 @@ fn build_provider_with_env_dispatches_on_kind_and_reads_custom_key_env() {
     let resolved = resolved_for(&config);
     let env = |key: &str| (key == "LOCAL_KEY").then(|| "dummy-key".to_string());
     let provider = build_provider_with_env(&config, &resolved, &env).expect("provider builds");
-    assert_eq!(provider.name(), "openai");
+    assert_eq!(provider.name(), "local");
 
     let missing = build_provider_with_env(&config, &resolved, &|_| None)
         .err()
@@ -315,7 +315,7 @@ id = "resp-model"
     let resolved = resolved_for(&responses_config);
     let env = |key: &str| (key == "OPENAI_API_KEY").then(|| "dummy".to_string());
     let provider = build_provider_with_env(&responses_config, &resolved, &env).unwrap();
-    assert_eq!(provider.name(), "openai-responses");
+    assert_eq!(provider.name(), "responses");
 }
 
 #[test]
@@ -377,7 +377,7 @@ max_output_tokens = 64000
     assert_eq!(resolved.params.max_tokens, Some(64_000));
     let env = |key: &str| (key == "ANTHROPIC_API_KEY").then(|| "dummy".to_string());
     let provider = build_provider_with_env(&config, &resolved, &env).expect("provider builds");
-    assert_eq!(provider.name(), "anthropic");
+    assert_eq!(provider.name(), "anthropic-proxy");
     let body = loom_providers::build_anthropic_messages_request(&loom_core::ModelRequest {
         model: resolved.model.clone(),
         system: None,

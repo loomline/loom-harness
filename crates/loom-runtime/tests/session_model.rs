@@ -89,11 +89,11 @@ async fn switch_model_rebuilds_provider_built_from_config() {
     config.model = Some("model-a".into());
     config.permission_mode = Some("bypass".into());
     let mut session = env.start(config, "model-a", None, RuntimeHooks::new());
-    assert_eq!(session.provider().name(), "openai");
+    assert_eq!(session.provider().name(), "custom");
     session.switch_model("model-b").unwrap();
     assert_eq!(session.model(), "model-b");
     assert_eq!(session.provider_name(), "custom");
-    assert_eq!(session.provider().name(), "openai");
+    assert_eq!(session.provider().name(), "custom");
 }
 
 #[tokio::test]

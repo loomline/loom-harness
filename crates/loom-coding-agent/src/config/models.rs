@@ -10,7 +10,7 @@ use std::sync::Arc;
 use loom_core::{LoomError, ModelProvider, ThinkingConfig};
 use loom_providers::{ApiKeyStore, ModelCatalog, RequestHeaderHook};
 use loom_resources::ResourceFilterSet;
-use loom_runtime::{EnvKeys, ProviderBuildOptions};
+use loom_runtime::{EnvKeys, ProviderBuildRequest};
 
 pub(crate) use loom_runtime::fallback_model_info;
 pub use loom_runtime::{RequestHeaderBridge, ResolvedModel, infer_provider_from_id};
@@ -144,8 +144,8 @@ fn build_runtime_provider(
     header_hook: Option<Arc<dyn RequestHeaderHook>>,
 ) -> Result<Arc<dyn ModelProvider>, LoomError> {
     let runtime = config.runtime_config();
-    let options = ProviderBuildOptions::new(keys, env)
+    let request = ProviderBuildRequest::new(keys, env)
         .with_header_hook(header_hook)
         .with_base_url_env_key("LOOM_BASE_URL");
-    loom_runtime::build_provider(&runtime, resolved, options)
+    loom_runtime::build_provider(&runtime, resolved, request)
 }
