@@ -429,6 +429,67 @@
 ---@field ephemeral {set: fun(key: string, value: any): boolean, get: fun(key: string): any, delete: fun(key: string): boolean, clear: fun(): boolean} Generation-scoped, cleared on reload
 ---@field cache {set: fun(key: string, value: any): boolean, get: fun(key: string): any, delete: fun(key: string): boolean, list: fun(): string[]} Requires `cache:write` / `cache:read`
 ---@field ui {descriptor: fun(spec: LoomUiDescriptorSpec): boolean, remove_descriptor: fun(id: string): boolean, render_descriptor: fun(spec: LoomUiRenderDescriptorSpec): boolean, remove_render_descriptor: fun(kind: string, custom_type: string): boolean, clear_descriptors: fun(): boolean, declare_resource: fun(spec: LoomUiResourceSpec): boolean, withdraw_resource: fun(uri: string): boolean} Requires `ui:request` (or `ui:resource` for resources)
+---@field parallel? fun(specs: LoomWorkflowTaskSpec[], opts?: LoomParallelOptions): LoomParallelResult Ephemeral workflow VM only (`LuaWorkflowRunner`)
+---@field pipeline? fun(stages: (LoomWorkflowTaskSpec|LoomParallelStageSpec|fun(prev: any, ctx: LoomPipelineStageContext): any)[], opts?: LoomPipelineOptions): LoomPipelineResult Ephemeral workflow VM only (`LuaWorkflowRunner`)
+
+---@class LoomWorkflowTaskSpec
+---@field id? string
+---@field subagent string
+---@field prompt string
+---@field context_refs? string[]
+---@field constraints? string[]
+---@field completion_criteria? string[]
+---@field return_contract? string
+---@field return_budget? integer
+---@field timeout_ms? integer
+---@field metadata? table<string, any>
+
+---@class LoomParallelOptions
+---@field fail_fast? boolean Defaults to false
+---@field timeout_ms? integer
+
+---@class LoomParallelStageSpec
+---@field parallel LoomWorkflowTaskSpec[]
+---@field fail_fast? boolean Defaults to false
+---@field timeout_ms? integer
+
+---@class LoomWorkflowItemOutcome
+---@field id? string
+---@field index integer 1-based input index
+---@field subagent string
+---@field ok boolean
+---@field child_session_id? string
+---@field output? string
+---@field envelope? table
+---@field error? table
+
+---@class LoomParallelResult
+---@field all_succeeded boolean
+---@field cancelled boolean
+---@field items LoomWorkflowItemOutcome[]
+
+---@class LoomPipelineStageContext
+---@field input any
+---@field stage_index integer 1-based stage index
+---@field stages LoomParallelResult[]
+
+---@class LoomPipelineOptions
+---@field fail_fast? boolean Defaults to true
+---@field timeout_ms? integer
+
+---@class LoomPipelineResult
+---@field completed boolean
+---@field cancelled boolean
+---@field stages LoomParallelResult[]
+---@field output any
+
+---@class LoomWorkflow
+---@field name string
+---@field description string
+---@field input any
+---@field json {encode: fun(value: any): string, decode: fun(text: string): any}
+---@field parallel fun(specs: LoomWorkflowTaskSpec[], opts?: LoomParallelOptions): LoomParallelResult
+---@field pipeline fun(stages: (LoomWorkflowTaskSpec|LoomParallelStageSpec|fun(prev: any, ctx: LoomPipelineStageContext): any)[], opts?: LoomPipelineOptions): LoomPipelineResult
 
 ---@type Loom
 loom = {}
@@ -487,6 +548,11 @@ function loom.ui.remove_render_descriptor(kind, custom_type) end
 function loom.ui.clear_descriptors() end
 function loom.ui.declare_resource(spec) end
 function loom.ui.withdraw_resource(uri) end
+
+---@type LoomWorkflow
+workflow = {}
+function workflow.parallel(specs, opts) end
+function workflow.pipeline(stages, opts) end
 
 -- Context methods and fields documented on LoomContext above. Callback contexts
 -- are host tables passed to tools, commands, hooks, middleware, and lifecycle

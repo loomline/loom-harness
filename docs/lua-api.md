@@ -303,6 +303,45 @@ through `loom_ext::abi::HostServiceRouter`), the surface adds:
   consistency: specifying conflicting values fails at registration time in both
   the legacy and isolated Lua runtimes.
 
+## Workflows (ephemeral `LuaWorkflowRunner`)
+
+Workflows run outside `LuaRuntimeAdapter`'s long-lived extension VM via
+`loom_script::LuaWorkflowRunner`. Each invocation compiles its script inside a
+fresh sandboxed Lua 5.4 VM (safe stdlib only: `coroutine`, `table`, `string`,
+`utf8`, `math`; `io`, `os`, `package`, `debug`, `loadfile`, and `dofile` are
+removed), dispatches concurrent subagent fan-outs onto the host Tokio runtime
+through `loom_subagent::WorkflowExecutor`, enforces cancellation and an optional
+workflow-scoped timeout (no 30-second extension callback cap), and drops the VM
+immediately when finished.
+
+- **Lazy discovery (`discover_workflows`)**: scans host-supplied
+  `package_entries`, `global_dirs`, and `workspace_dirs` without executing any
+  Lua code. Reads `workflows.json` manifests (array or `{ workflows = [...] }`,
+  rejecting `*`/`?` wildcards and escaping symlinks) and leading `-- @name`,
+  `-- @description`, and `-- @timeout_ms` header comments on loose `*.lua`
+  files. Precedence is `Workspace` > `Global` > `Package`; workspace workflows
+  require `trust_project = true` (untrusted entries emit `Ignored` diagnostics).
+- **`workflow` global**: exposes `workflow.name`, `workflow.description`,
+  `workflow.input` (the request's JSON input converted to Lua), `workflow.json`,
+  `workflow.parallel`, and `workflow.pipeline`. `loom.json.encode`,
+  `loom.json.decode`, `loom.parallel`, and `loom.pipeline` are installed on the
+  global `loom` table inside workflow VMs.
+- **`loom.parallel(specs, opts?)`**: runs an array of task tables
+  (`{ id?, subagent, prompt, context_refs?, constraints?, completion_criteria?,
+  return_contract?, return_budget?, timeout_ms?, metadata? }`) concurrently.
+  `opts` supports `fail_fast` (default `false`) and `timeout_ms`. Returns
+  `{ all_succeeded, cancelled, items }`, preserving input order with 1-based
+  `index`, `subagent`, `ok`, optional `id`, `child_session_id`, `output`,
+  `envelope`, and `error`.
+- **`loom.pipeline(stages, opts?)`**: runs an array of stages sequentially. Each
+  stage may be a task table (`{ subagent, prompt, ... }`), a parallel stage
+  table (`{ parallel = { ... }, fail_fast?, timeout_ms? }`), or a synchronous
+  Lua function `function(prev, ctx)` receiving the previous stage result and
+  `ctx = { input, stage_index, stages }`. A stage function may return a task
+  table, a parallel table, a plain transformed value, or `nil` to skip the stage
+  and keep `prev`. `opts` supports `fail_fast` (default `true`) and
+  `timeout_ms`. Returns `{ completed, cancelled, stages, output }`.
+
 ## Errors and capabilities
 
 - Script errors never panic the host. Load and registration errors are stored

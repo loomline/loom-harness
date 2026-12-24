@@ -47,6 +47,7 @@ mod syntax;
 mod thread_bridge;
 mod tool;
 mod tool_meta;
+pub mod workflow;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -59,6 +60,11 @@ pub use isolated::{
 };
 pub use loom_subagent::SubagentDefinition;
 pub use syntax::{LuaPackageValidator, validate_lua_file, validate_lua_syntax};
+pub use workflow::{
+    DEFAULT_WORKFLOWS_MANIFEST_FILENAME, LuaWorkflowRunner, WorkflowDescriptor, WorkflowDiagnostic,
+    WorkflowDiagnosticSeverity, WorkflowDiscoveryConfig, WorkflowDiscoveryReport,
+    WorkflowRunRequest, WorkflowRunResult, WorkflowSource, discover_workflows,
+};
 
 /// Default upper bound for one Lua callback invocation.
 pub const DEFAULT_CALLBACK_TIMEOUT: Duration = Duration::from_secs(30);

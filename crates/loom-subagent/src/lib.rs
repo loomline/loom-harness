@@ -24,6 +24,7 @@ mod runtime;
 mod semaphore;
 mod settings;
 mod tools;
+mod workflow;
 
 pub use approval::{
     ChildApprovalCleanupHook, ChildKillCleanupHook, ChildWakeCallback, NarrowedChildApprovalGuard,
@@ -109,4 +110,8 @@ pub use tools::{
     DELEGATE_TOOL_NAME, McpToolMetadata, McpToolMetadataResolver, apply_tool_filter,
     apply_tool_filter_with_delegation_names, apply_tool_filter_with_options,
     ensure_toolset_non_empty,
+};
+pub use workflow::{
+    ParallelOptions, ParallelResult, PipelineOptions, PipelineResult, PipelineStage,
+    SubagentWorkflowExecutor, WorkflowExecutor, WorkflowItemOutcome, WorkflowTaskSpec,
 };
