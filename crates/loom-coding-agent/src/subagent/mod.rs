@@ -55,6 +55,7 @@ pub use background::SendMessageOutcome;
 pub use child_lifecycle::ChildApprovalBrokerFactory;
 pub use notifications::{ADVISORY_WAKE_TURN_LIMIT, SubagentNotifications};
 pub(crate) use worktree::worktree_path_for;
+pub use worktree::{WorktreeLandingOutcome, land_and_remove_worktree, land_worktree_changes};
 
 pub type ProviderResolver =
     Arc<dyn Fn(&ResolvedModel) -> Result<Arc<dyn ModelProvider>, LoomError> + Send + Sync>;

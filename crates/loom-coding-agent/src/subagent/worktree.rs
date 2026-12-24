@@ -1,11 +1,28 @@
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use loom_core::{ErrorKind, LoomError};
 
 pub(crate) const WORKTREE_DIFF_LIMIT: usize = 4000;
 
-fn git_output(workspace: &Path, args: &[&str]) -> Result<String, LoomError> {
+/// Outcome of attempting to land changes from a child git worktree back into
+/// its parent workspace without overwriting conflicting edits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorktreeLandingOutcome {
+    CleanNoChanges,
+    Landed {
+        files_changed: Vec<String>,
+        diff_summary: String,
+    },
+    Conflict {
+        conflicted_files: Vec<String>,
+        detail: String,
+    },
+}
+
+fn git_raw_output(workspace: &Path, args: &[&str]) -> Result<Vec<u8>, LoomError> {
     let output = Command::new("git")
         .arg("-C")
         .arg(workspace)
@@ -24,7 +41,234 @@ fn git_output(workspace: &Path, args: &[&str]) -> Result<String, LoomError> {
             format!("git {} failed: {stderr}", args.join(" ")),
         ));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(output.stdout)
+}
+
+fn git_output(workspace: &Path, args: &[&str]) -> Result<String, LoomError> {
+    Ok(String::from_utf8_lossy(&git_raw_output(workspace, args)?).into_owned())
+}
+
+fn git_apply_stdin(workspace: &Path, args: &[&str], patch: &[u8]) -> Result<(), String> {
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("failed to spawn git {}: {error}", args.join(" ")))?;
+    if let Some(mut stdin) = child.stdin.take()
+        && let Err(error) = stdin.write_all(patch)
+    {
+        let _ = child.wait();
+        return Err(format!(
+            "failed to write patch to git {}: {error}",
+            args.join(" ")
+        ));
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|error| format!("failed to wait on git {}: {error}", args.join(" ")))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if stderr.is_empty() {
+            Err(format!("git {} failed", args.join(" ")))
+        } else {
+            Err(stderr)
+        }
+    }
+}
+
+fn parse_nul_paths(bytes: &[u8]) -> Vec<String> {
+    bytes
+        .split(|byte| *byte == 0)
+        .filter(|slice| !slice.is_empty())
+        .map(|slice| String::from_utf8_lossy(slice).into_owned())
+        .collect()
+}
+
+fn is_safe_relative_path(rel: &str) -> bool {
+    let path = Path::new(rel);
+    let mut saw_normal = false;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => saw_normal = true,
+            _ => return false,
+        }
+    }
+    saw_normal
+}
+
+fn extract_apply_conflict_files(stderr: &str, tracked_files: &[String]) -> Vec<String> {
+    let mut found = BTreeSet::new();
+    for raw_line in stderr.lines() {
+        let line = raw_line.trim();
+        let Some(rest) = line.strip_prefix("error: ") else {
+            continue;
+        };
+        if let Some(after) = rest.strip_prefix("patch failed: ") {
+            let candidate = after
+                .rsplit_once(':')
+                .map(|(path, _line)| path)
+                .unwrap_or(after)
+                .trim();
+            if !candidate.is_empty() {
+                found.insert(candidate.to_string());
+            }
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("cannot read the current contents of '")
+            && let Some(candidate) = after.strip_suffix('\'')
+            && !candidate.is_empty()
+        {
+            found.insert(candidate.to_string());
+            continue;
+        }
+        for suffix in [
+            ": patch does not apply",
+            ": No such file or directory",
+            ": already exists in working directory",
+            ": does not exist in index",
+        ] {
+            if let Some(candidate) = rest.strip_suffix(suffix) {
+                let candidate = candidate.trim();
+                if !candidate.is_empty() {
+                    found.insert(candidate.to_string());
+                }
+                break;
+            }
+        }
+    }
+    if found.is_empty() {
+        found.extend(tracked_files.iter().cloned());
+    }
+    found.into_iter().collect()
+}
+
+fn has_blocking_ancestor(root: &Path, rel: &Path) -> Result<bool, LoomError> {
+    let mut current = root.to_path_buf();
+    let components: Vec<_> = rel.components().collect();
+    if components.len() <= 1 {
+        return Ok(false);
+    }
+    for component in &components[..components.len() - 1] {
+        current.push(component);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => {
+                return Err(LoomError::new(
+                    ErrorKind::ToolError,
+                    format!(
+                        "failed to inspect parent directory {}: {error}",
+                        current.display()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn files_identical(src: &Path, dst: &Path) -> Result<bool, LoomError> {
+    let src_meta = std::fs::symlink_metadata(src).map_err(|error| {
+        LoomError::new(
+            ErrorKind::ToolError,
+            format!("failed to stat worktree file {}: {error}", src.display()),
+        )
+    })?;
+    let dst_meta = std::fs::symlink_metadata(dst).map_err(|error| {
+        LoomError::new(
+            ErrorKind::ToolError,
+            format!("failed to stat parent file {}: {error}", dst.display()),
+        )
+    })?;
+    if src_meta.file_type().is_symlink() && dst_meta.file_type().is_symlink() {
+        let src_target = std::fs::read_link(src).map_err(|error| {
+            LoomError::new(
+                ErrorKind::ToolError,
+                format!("failed to read symlink {}: {error}", src.display()),
+            )
+        })?;
+        let dst_target = std::fs::read_link(dst).map_err(|error| {
+            LoomError::new(
+                ErrorKind::ToolError,
+                format!("failed to read symlink {}: {error}", dst.display()),
+            )
+        })?;
+        return Ok(src_target == dst_target);
+    }
+    if !src_meta.is_file() || !dst_meta.is_file() {
+        return Ok(false);
+    }
+    if src_meta.len() != dst_meta.len() {
+        return Ok(false);
+    }
+    let src_bytes = std::fs::read(src).map_err(|error| {
+        LoomError::new(
+            ErrorKind::ToolError,
+            format!("failed to read worktree file {}: {error}", src.display()),
+        )
+    })?;
+    let dst_bytes = std::fs::read(dst).map_err(|error| {
+        LoomError::new(
+            ErrorKind::ToolError,
+            format!("failed to read parent file {}: {error}", dst.display()),
+        )
+    })?;
+    Ok(src_bytes == dst_bytes)
+}
+
+fn copy_untracked_file(src: &Path, dst: &Path) -> Result<(), LoomError> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            LoomError::new(
+                ErrorKind::ToolError,
+                format!(
+                    "failed to create parent directory {}: {error}",
+                    parent.display()
+                ),
+            )
+        })?;
+    }
+    let src_meta = std::fs::symlink_metadata(src).map_err(|error| {
+        LoomError::new(
+            ErrorKind::ToolError,
+            format!("failed to stat worktree file {}: {error}", src.display()),
+        )
+    })?;
+    #[cfg(unix)]
+    if src_meta.file_type().is_symlink() {
+        let target = std::fs::read_link(src).map_err(|error| {
+            LoomError::new(
+                ErrorKind::ToolError,
+                format!("failed to read symlink {}: {error}", src.display()),
+            )
+        })?;
+        std::os::unix::fs::symlink(&target, dst).map_err(|error| {
+            LoomError::new(
+                ErrorKind::ToolError,
+                format!("failed to create symlink {}: {error}", dst.display()),
+            )
+        })?;
+        return Ok(());
+    }
+    let _ = src_meta;
+    std::fs::copy(src, dst).map_err(|error| {
+        LoomError::new(
+            ErrorKind::ToolError,
+            format!(
+                "failed to copy untracked file {} to {}: {error}",
+                src.display(),
+                dst.display()
+            ),
+        )
+    })?;
+    Ok(())
 }
 
 fn git_output_with_index(
@@ -160,6 +404,175 @@ pub(crate) fn remove_worktree(workspace: &Path, worktree: &Path) -> Result<(), L
         &["worktree", "remove", "--force", &worktree.to_string_lossy()],
     )?;
     Ok(())
+}
+
+/// Attempts to apply tracked and untracked changes from `worktree_path` into
+/// `parent_workspace` without overwriting conflicting edits.
+///
+/// If any conflict is detected, `parent_workspace` and `worktree_path` are left
+/// untouched and [`WorktreeLandingOutcome::Conflict`] is returned.
+pub fn land_worktree_changes(
+    parent_workspace: &Path,
+    worktree_path: &Path,
+) -> Result<WorktreeLandingOutcome, LoomError> {
+    let parent_workspace = std::path::absolute(parent_workspace).map_err(|error| {
+        LoomError::new(
+            ErrorKind::ToolError,
+            format!(
+                "failed to resolve parent workspace {}: {error}",
+                parent_workspace.display()
+            ),
+        )
+    })?;
+    let worktree_path = std::path::absolute(worktree_path).map_err(|error| {
+        LoomError::new(
+            ErrorKind::ToolError,
+            format!(
+                "failed to resolve worktree path {}: {error}",
+                worktree_path.display()
+            ),
+        )
+    })?;
+    if !parent_workspace.is_dir() {
+        return Err(LoomError::new(
+            ErrorKind::ToolError,
+            format!(
+                "parent workspace is not a directory: {}",
+                parent_workspace.display()
+            ),
+        ));
+    }
+    if !worktree_path.is_dir() {
+        return Err(LoomError::new(
+            ErrorKind::ToolError,
+            format!("worktree is not a directory: {}", worktree_path.display()),
+        ));
+    }
+
+    let tracked_patch = git_raw_output(&worktree_path, &["diff", "--binary", "HEAD"])?;
+    let tracked_files = parse_nul_paths(&git_raw_output(
+        &worktree_path,
+        &["diff", "--name-only", "-z", "HEAD"],
+    )?);
+    let untracked_files = parse_nul_paths(&git_raw_output(
+        &worktree_path,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    )?);
+
+    for rel in &untracked_files {
+        if !is_safe_relative_path(rel) {
+            return Err(LoomError::new(
+                ErrorKind::ToolError,
+                format!("refusing unsafe untracked path from worktree: `{rel}`"),
+            ));
+        }
+    }
+
+    if tracked_patch.is_empty() && untracked_files.is_empty() {
+        return Ok(WorktreeLandingOutcome::CleanNoChanges);
+    }
+
+    let mut conflicted = BTreeSet::new();
+    let mut details = Vec::new();
+
+    if !tracked_patch.is_empty()
+        && let Err(stderr) = git_apply_stdin(
+            &parent_workspace,
+            &["apply", "--check", "--whitespace=nowarn", "-"],
+            &tracked_patch,
+        )
+    {
+        for file in extract_apply_conflict_files(&stderr, &tracked_files) {
+            conflicted.insert(file);
+        }
+        details.push(stderr);
+    }
+
+    let mut untracked_to_copy = Vec::new();
+    for rel in &untracked_files {
+        let rel_path = Path::new(rel);
+        let src = worktree_path.join(rel_path);
+        let dst = parent_workspace.join(rel_path);
+        match std::fs::symlink_metadata(&dst) {
+            Ok(_) => {
+                if !files_identical(&src, &dst)? {
+                    conflicted.insert(rel.clone());
+                    details.push(format!(
+                        "untracked file `{rel}` conflicts with an existing differing entry in parent workspace"
+                    ));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if has_blocking_ancestor(&parent_workspace, rel_path)? {
+                    conflicted.insert(rel.clone());
+                    details.push(format!(
+                        "untracked file `{rel}` conflicts with a non-directory parent path in parent workspace"
+                    ));
+                } else {
+                    untracked_to_copy.push((rel.clone(), src, dst));
+                }
+            }
+            Err(error) => {
+                return Err(LoomError::new(
+                    ErrorKind::ToolError,
+                    format!("failed to inspect parent path {}: {error}", dst.display()),
+                ));
+            }
+        }
+    }
+
+    if !conflicted.is_empty() || !details.is_empty() {
+        return Ok(WorktreeLandingOutcome::Conflict {
+            conflicted_files: conflicted.into_iter().collect(),
+            detail: details.join("\n"),
+        });
+    }
+
+    let diff_summary = worktree_diff_summary(&worktree_path).unwrap_or_default();
+    if !tracked_patch.is_empty()
+        && let Err(stderr) = git_apply_stdin(
+            &parent_workspace,
+            &["apply", "--whitespace=nowarn", "-"],
+            &tracked_patch,
+        )
+    {
+        return Err(LoomError::new(
+            ErrorKind::ToolError,
+            format!("failed to apply worktree patch to parent workspace: {stderr}"),
+        ));
+    }
+
+    for (_rel, src, dst) in untracked_to_copy {
+        copy_untracked_file(&src, &dst)?;
+    }
+
+    let mut changed = BTreeSet::new();
+    changed.extend(tracked_files);
+    changed.extend(untracked_files);
+    Ok(WorktreeLandingOutcome::Landed {
+        files_changed: changed.into_iter().collect(),
+        diff_summary,
+    })
+}
+
+/// Lands worktree changes into `parent_workspace` and removes `worktree_path`
+/// only when the outcome is [`WorktreeLandingOutcome::CleanNoChanges`] or
+/// [`WorktreeLandingOutcome::Landed`].
+///
+/// On [`WorktreeLandingOutcome::Conflict`], `worktree_path` is preserved so no
+/// work is lost.
+pub fn land_and_remove_worktree(
+    parent_workspace: &Path,
+    worktree_path: &Path,
+) -> Result<WorktreeLandingOutcome, LoomError> {
+    let outcome = land_worktree_changes(parent_workspace, worktree_path)?;
+    match &outcome {
+        WorktreeLandingOutcome::CleanNoChanges | WorktreeLandingOutcome::Landed { .. } => {
+            remove_worktree(parent_workspace, worktree_path)?;
+        }
+        WorktreeLandingOutcome::Conflict { .. } => {}
+    }
+    Ok(outcome)
 }
 
 fn write_warning(error: &LoomError) -> String {

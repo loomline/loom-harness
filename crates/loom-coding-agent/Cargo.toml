@@ -185,3 +185,8 @@ name = "bundled_boost"
 path = "tests/bundled_boost.rs"
 required-features = ["scripting"]
 
+[[test]]
+name = "bundled_swarm"
+path = "tests/bundled_swarm.rs"
+required-features = ["scripting"]
+

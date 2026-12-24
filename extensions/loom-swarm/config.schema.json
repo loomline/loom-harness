@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "verifier_ratio": { "type": "integer", "minimum": 2, "maximum": 4, "default": 3 },
+    "monitor_silence_ms": { "type": "integer", "minimum": 1000, "default": 120000 },
+    "default_workspace": { "type": "string", "enum": ["inherit", "branch"], "default": "inherit" },
+    "worker_model": { "type": "string", "minLength": 1 },
+    "monitor_enabled": { "type": "boolean", "default": true }
+  },
+  "additionalProperties": false
+}
