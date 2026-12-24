@@ -47,6 +47,7 @@ enum PromptEvent {
 struct RouterShared {
     subscriptions: Mutex<HashMap<String, mpsc::UnboundedSender<PromptEvent>>>,
     ui_sessions: Mutex<HashMap<String, String>>,
+    interaction_sessions: Mutex<HashMap<String, String>>,
     cursors: Mutex<HashMap<String, SessionCursor>>,
     sessions: Mutex<HashSet<String>>,
     disconnected: AtomicBool,
@@ -57,6 +58,7 @@ impl RouterShared {
         Self {
             subscriptions: Mutex::new(HashMap::new()),
             ui_sessions: Mutex::new(HashMap::new()),
+            interaction_sessions: Mutex::new(HashMap::new()),
             cursors: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashSet::new()),
             disconnected: AtomicBool::new(false),
@@ -101,6 +103,10 @@ impl RouterShared {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
         self.ui_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.interaction_sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
@@ -294,6 +300,29 @@ async fn route_events(mut events: EventStream, shared: Arc<RouterShared>, client
         match event {
             ClientEvent::Session(params) => {
                 let session_id = params.session_id.clone();
+                match &params.event {
+                    loom_app_client::SessionEvent::InteractionPending { interaction } => {
+                        let target_session = interaction
+                            .session_id
+                            .clone()
+                            .unwrap_or_else(|| session_id.clone());
+                        shared
+                            .interaction_sessions
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .insert(interaction.id.clone(), target_session);
+                    }
+                    loom_app_client::SessionEvent::InteractionResolved {
+                        interaction_id, ..
+                    } => {
+                        shared
+                            .interaction_sessions
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .remove(interaction_id);
+                    }
+                    _ => {}
+                }
                 let _ =
                     send_to_session(&shared, &session_id, PromptEvent::Session(Box::new(params)));
             }
@@ -615,8 +644,20 @@ impl AcpBackend for AppClientBackend {
                 Some("permission request cancelled".to_string()),
             ),
         };
+        let session_id = self
+            .shared
+            .interaction_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(interaction_id)
+            .cloned()
+            .ok_or_else(|| {
+                AcpError::invalid_params(format!(
+                    "unknown session for pending interaction: {interaction_id}"
+                ))
+            })?;
         self.client
-            .interaction_resolve(interaction_id, resolution)
+            .interaction_resolve(&session_id, interaction_id, resolution)
             .await
             .map_err(map_client_error)?;
         Ok(())

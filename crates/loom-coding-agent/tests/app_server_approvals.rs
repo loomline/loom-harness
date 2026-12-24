@@ -208,6 +208,7 @@ async fn approved_always_persists_rule_auto_allows_next_write_and_reports_state(
         .call(
             "interaction/resolve",
             json!({
+                "session_id": session_id,
                 "interaction_id": interaction_id,
                 "resolution": {"type": "approved_always"}
             }),

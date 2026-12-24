@@ -226,8 +226,11 @@ impl SessionBackend for MiniBackend {
         vec![ModelSummary {
             id: "mini-model".to_string(),
             provider: "mini".to_string(),
+            api: None,
             context_window: 8192,
             max_output_tokens: 1024,
+            capabilities: None,
+            pricing: None,
         }]
     }
 
@@ -579,7 +582,11 @@ async fn client_flow_against_real_server() {
     };
 
     let resolved = client
-        .interaction_resolve(&interaction_id, InteractionResolution::Approved)
+        .interaction_resolve(
+            &session_id,
+            &interaction_id,
+            InteractionResolution::Approved,
+        )
         .await
         .expect("resolve interaction");
     assert_eq!(resolved.interaction_id, interaction_id);

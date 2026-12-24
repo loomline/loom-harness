@@ -19,6 +19,7 @@ pub mod extension_ui;
 pub mod facets;
 pub mod handlers;
 pub mod journal;
+pub mod ownership;
 pub mod runtime;
 pub mod search;
 pub mod server;
@@ -39,4 +40,5 @@ pub use facets::{
     method_not_found_error,
 };
 pub use handlers::{MethodHandler, MethodOutcome};
+pub use ownership::SessionOwnershipRegistry;
 pub use server::{ServerConfig, SessionListDecorator, serve};

@@ -32,6 +32,8 @@ async fn extension_state_event_and_snapshot_round_trip() {
         seq: 1,
         event_id: "e1".to_string(),
         timestamp: 42,
+        execution: None,
+        frame: None,
         event: expected.clone(),
     };
     let frame = serde_json::to_string(&json!({

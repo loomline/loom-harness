@@ -9,6 +9,8 @@ fn event_params(event: SessionEvent) -> SessionEventParams {
         seq: 7,
         event_id: "e7".into(),
         timestamp: 1_700_000_000_000,
+        execution: None,
+        frame: None,
         event,
     }
 }

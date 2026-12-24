@@ -6,7 +6,7 @@ fn files_search_methods_are_advertised_and_protocol_version_stays_one() {
     assert_eq!(PROTOCOL_VERSION, 1);
     assert_eq!(methods::FILES_SEARCH, "files/search");
     assert_eq!(methods::FILES_SEARCH_CANCEL, "files/search/cancel");
-    assert_eq!(methods::ALL.len(), 34);
+    assert_eq!(methods::ALL.len(), 36);
     assert!(methods::ALL.contains(&methods::FILES_SEARCH));
     assert!(methods::ALL.contains(&methods::FILES_SEARCH_CANCEL));
     assert_eq!(

@@ -35,6 +35,8 @@ fn event_for(session_id: &str, seq: u64, event: SessionEvent) -> SessionEventPar
         seq,
         event_id: format!("evt-{seq}"),
         timestamp: 1_700_000_000_000 + seq,
+        execution: None,
+        frame: None,
         event,
     }
 }

@@ -155,6 +155,8 @@ fn session_params_roundtrip() {
                 },
             ],
             streaming_behavior: StreamingBehavior::Steer,
+            client_request_id: None,
+            expected_revision: None,
         })
         .unwrap(),
         serde_json::to_value(SessionCancelParams {
@@ -163,11 +165,18 @@ fn session_params_roundtrip() {
         .unwrap(),
         serde_json::to_value(SessionCompactParams {
             session_id: "s1".into(),
+            client_request_id: None,
+            expected_revision: None,
         })
         .unwrap(),
         serde_json::to_value(InteractionResolveParams {
+            session_id: "s1".into(),
             interaction_id: "i1".into(),
             resolution: InteractionResolution::approved(),
+            invocation_id: None,
+            operation_id: None,
+            attempt: None,
+            argument_digest: None,
         })
         .unwrap(),
         serde_json::to_value(AttachmentBeginParams {
@@ -224,6 +233,8 @@ fn session_params_roundtrip() {
         serde_json::to_value(SessionForkParams {
             session_id: "s1".into(),
             from_entry_id: Some("e1".into()),
+            client_request_id: None,
+            expected_revision: None,
         })
         .unwrap(),
         serde_json::to_value(SessionPlanParams {
@@ -239,10 +250,14 @@ fn session_params_roundtrip() {
         serde_json::to_value(SessionSetNameParams {
             session_id: "s1".into(),
             name: "notes".into(),
+            client_request_id: None,
+            expected_revision: None,
         })
         .unwrap(),
         serde_json::to_value(SessionDeleteParams {
             session_id: "s1".into(),
+            client_request_id: None,
+            expected_revision: None,
         })
         .unwrap(),
     ];
@@ -391,11 +406,16 @@ fn results_roundtrip_and_wire_names() {
         session_id: "s1".into(),
         log_epoch: 3,
         seq: 9,
+        commit_seq: Default::default(),
+        writer_epoch: 0,
+        branch_id: None,
+        head: None,
         status: SessionStatus::Running,
         active_turn: Some(ActiveTurn {
             turn_id: "t1".into(),
             index: 1,
         }),
+        active_work: None,
         info,
         messages: vec![SnapshotMessage {
             entry_id: Some("e1".into()),
@@ -439,8 +459,13 @@ fn results_roundtrip_and_wire_names() {
         session_id: "s1".into(),
         log_epoch: 0,
         seq: 0,
+        commit_seq: Default::default(),
+        writer_epoch: 0,
+        branch_id: None,
+        head: None,
         status: SessionStatus::Idle,
         active_turn: None,
+        active_work: None,
         info: SessionInfo::default(),
         messages: vec![],
         history_cursor: None,
@@ -525,8 +550,11 @@ fn results_roundtrip_and_wire_names() {
             models: vec![ModelSummary {
                 id: "claude-sonnet".into(),
                 provider: "anthropic".into(),
+                api: None,
                 context_window: 200_000,
                 max_output_tokens: 8192,
+                capabilities: None,
+                pricing: None,
             }],
         })
         .unwrap(),

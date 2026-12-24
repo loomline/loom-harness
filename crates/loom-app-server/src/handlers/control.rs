@@ -72,11 +72,13 @@ async fn emit_control_updates(
 
 /// Store resolution for catalog-wide operations: the configured store wins,
 /// then any registered runtime's store (sessions share one archive per host).
-async fn resolve_store(state: &Arc<ConnectionState>) -> Result<Arc<dyn SessionStore>, RpcError> {
+pub(super) async fn resolve_store(
+    state: &Arc<ConnectionState>,
+) -> Result<Arc<dyn SessionStore>, RpcError> {
     if let Some(store) = &state.config.store {
         return Ok(store.clone());
     }
-    let sessions = state.sessions.lock().await;
+    let sessions = state.ownership.lock_owners().await;
     if let Some(runtime) = sessions.values().next() {
         return Ok(runtime.shared.store.clone());
     }
@@ -86,7 +88,7 @@ async fn resolve_store(state: &Arc<ConnectionState>) -> Result<Arc<dyn SessionSt
 /// Store resolution for single-session operations: prefer the store owned by
 /// that session's registered runtime before falling back to the configured
 /// store or another registered runtime's store.
-async fn resolve_store_for(
+pub(super) async fn resolve_store_for(
     state: &Arc<ConnectionState>,
     session_id: &str,
 ) -> Result<Arc<dyn SessionStore>, RpcError> {
@@ -128,7 +130,7 @@ pub(super) async fn model_list(
         source()
     } else {
         let runtime = {
-            let sessions = state.sessions.lock().await;
+            let sessions = state.ownership.lock_owners().await;
             sessions.values().next().cloned()
         };
         match runtime {
@@ -474,6 +476,17 @@ pub(super) async fn session_switch_leaf(
         return Err(RpcError::invalid_params("entry_id must not be empty"));
     }
     let runtime = load_or_get(state, &params.session_id).await?;
+    if let Some(key) = params.client_request_id.as_deref() {
+        let runtime_state = runtime.shared.state.lock().await;
+        if let Some(cached) = runtime_state.idempotency.get(key) {
+            return Ok(cached);
+        }
+    }
+    crate::ownership::check_expected_revision(
+        runtime.shared.store.as_ref(),
+        &runtime.shared.session_id,
+        params.expected_revision,
+    )?;
     let busy = "cannot switch leaf while a turn or compaction is running";
     ensure_idle(&runtime, busy).await?;
     let mut backend = runtime.backend.lock().await;
@@ -497,11 +510,21 @@ pub(super) async fn session_switch_leaf(
         ui_updates,
     )
     .await?;
-    to_value(SessionSwitchLeafResult {
+    let value = to_value(SessionSwitchLeafResult {
         session_id: runtime.shared.session_id.clone(),
         leaf: session.leaf,
         summary,
-    })
+    })?;
+    if let Some(key) = params.client_request_id {
+        runtime
+            .shared
+            .state
+            .lock()
+            .await
+            .idempotency
+            .insert(key, value.clone());
+    }
+    Ok(value)
 }
 
 pub(super) async fn session_fork(
@@ -510,6 +533,17 @@ pub(super) async fn session_fork(
 ) -> Result<Value, RpcError> {
     let params: SessionForkParams = parse_params(request)?;
     let runtime = load_or_get(state, &params.session_id).await?;
+    if let Some(key) = params.client_request_id.as_deref() {
+        let runtime_state = runtime.shared.state.lock().await;
+        if let Some(cached) = runtime_state.idempotency.get(key) {
+            return Ok(cached);
+        }
+    }
+    crate::ownership::check_expected_revision(
+        runtime.shared.store.as_ref(),
+        &runtime.shared.session_id,
+        params.expected_revision,
+    )?;
     ensure_idle(&runtime, "cannot fork while a turn is running").await?;
     let mut backend = runtime.backend.lock().await;
     ensure_idle(&runtime, "cannot fork while a turn is running").await?;
@@ -532,10 +566,20 @@ pub(super) async fn session_fork(
         ui_updates,
     )
     .await?;
-    to_value(SessionForkResult {
+    let value = to_value(SessionForkResult {
         session_id: runtime.shared.session_id.clone(),
         leaf: session.leaf,
-    })
+    })?;
+    if let Some(key) = params.client_request_id {
+        runtime
+            .shared
+            .state
+            .lock()
+            .await
+            .idempotency
+            .insert(key, value.clone());
+    }
+    Ok(value)
 }
 
 pub(super) async fn session_plan(
@@ -596,20 +640,44 @@ pub(super) async fn session_set_name(
         Ok(())
     };
     if let Some(runtime) = get_registered(state, &params.session_id).await {
+        if let Some(key) = params.client_request_id.as_deref() {
+            let runtime_state = runtime.shared.state.lock().await;
+            if let Some(cached) = runtime_state.idempotency.get(key) {
+                return Ok(cached);
+            }
+        }
+        crate::ownership::check_expected_revision(
+            runtime.shared.store.as_ref(),
+            &params.session_id,
+            params.expected_revision,
+        )?;
         ensure_idle(&runtime, "cannot rename session while a turn is running").await?;
         let _backend = runtime.backend.lock().await;
         ensure_idle(&runtime, "cannot rename session while a turn is running").await?;
         append_name(runtime.shared.store.clone())?;
         drop(_backend);
+        let value = to_value(SessionSetNameResult {
+            session_id: params.session_id,
+            name: params.name.clone(),
+        })?;
         let mut runtime_state = runtime.shared.state.lock().await;
         let mut info = runtime_state.info.clone();
-        info.name = Some(params.name.clone());
+        info.name = Some(params.name);
         runtime
             .shared
             .update_info_locked(&mut runtime_state, info)
             .await;
+        if let Some(key) = params.client_request_id {
+            runtime_state.idempotency.insert(key, value.clone());
+        }
+        return Ok(value);
     } else {
         let store = resolve_store_for(state, &params.session_id).await?;
+        crate::ownership::check_expected_revision(
+            store.as_ref(),
+            &params.session_id,
+            params.expected_revision,
+        )?;
         append_name(store)?;
     }
     to_value(SessionSetNameResult {
@@ -624,7 +692,7 @@ pub(super) async fn session_delete(
 ) -> Result<Value, RpcError> {
     let params: SessionDeleteParams = parse_params(request)?;
     let (store, runtime, task) = {
-        let mut sessions = state.sessions.lock().await;
+        let mut sessions = state.ownership.lock_owners().await;
         let store = if let Some(runtime) = sessions.get(&params.session_id) {
             runtime.shared.store.clone()
         } else if let Some(store) = &state.config.store {
@@ -634,7 +702,11 @@ pub(super) async fn session_delete(
         } else {
             return Err(RpcError::invalid_state("no session store configured"));
         };
-        store.load(&params.session_id).map_err(map_store_error)?;
+        crate::ownership::check_expected_revision(
+            store.as_ref(),
+            &params.session_id,
+            params.expected_revision,
+        )?;
         let runtime = sessions.remove(&params.session_id);
         let task = match &runtime {
             Some(runtime) => {
@@ -660,23 +732,26 @@ pub(super) async fn session_delete(
         // Tombstone the id while deletion is in flight so `load_or_get` cannot
         // recreate a runtime between removing it and deleting its storage.
         state
-            .deleting_sessions
-            .lock()
-            .await
-            .insert(params.session_id.clone());
+            .ownership
+            .mark_deleting(params.session_id.clone())
+            .await;
         (store, runtime, task)
     };
-    state
-        .extension_ui
-        .close_session(&params.session_id, "session_deleted")
-        .await;
+    if let Some(ui) = runtime
+        .as_ref()
+        .and_then(|runtime| runtime.extension_ui.as_ref())
+    {
+        ui.close_session(&params.session_id, "session_deleted")
+            .await;
+    }
     {
         let mut uploads = state.uploads.lock().await;
         crate::attachments::remove_session_uploads(&mut uploads, &params.session_id);
     }
     if let Some(runtime) = runtime {
-        // Resolve pending interactions while suppression is still off so
-        // `interaction_resolved` reaches the client and the turn unblocks.
+        // Resolve pending interactions while suppression is still off and
+        // subscribers are still attached so `interaction_resolved` reaches
+        // clients and the turn unblocks cleanly.
         let _ = crate::broker::resolve_all_pending(&runtime.shared, "cancelled").await;
         // Wait for the turn task (bounded) so no in-flight store append can
         // recreate the session file after deletion; abort if it does not stop.
@@ -690,17 +765,15 @@ pub(super) async fn session_delete(
         runtime.shared.mark_deleted();
         runtime.shared.close_journal();
     }
+    state.ownership.clear_subscribers(&params.session_id);
+    state.subscriptions.lock().await.remove(&params.session_id);
     let delete_result = store.delete(&params.session_id);
     if delete_result.is_ok()
         && let Some(dir) = &state.config.journal_dir
     {
         crate::journal::remove_files(dir, &params.session_id);
     }
-    state
-        .deleting_sessions
-        .lock()
-        .await
-        .remove(&params.session_id);
+    state.ownership.clear_deleting(&params.session_id).await;
     match delete_result {
         Ok(()) => {}
         Err(error) if is_session_not_found(&error) => {

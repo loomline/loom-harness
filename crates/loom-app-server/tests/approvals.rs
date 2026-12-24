@@ -99,7 +99,7 @@ async fn approval_approve_resolves_waiter_and_persists_idempotently() {
     let resolved = client
         .call(
             "interaction/resolve",
-            json!({"interaction_id": interaction_id, "resolution": {"type": "approved"}}),
+            json!({"session_id": session_id, "interaction_id": interaction_id, "resolution": {"type": "approved"}}),
         )
         .await;
     assert_eq!(resolved["interaction_id"], interaction_id);
@@ -169,7 +169,7 @@ async fn approval_approve_resolves_waiter_and_persists_idempotently() {
     let repeat = client
         .call(
             "interaction/resolve",
-            json!({"interaction_id": interaction_id, "resolution": {"type": "approved"}}),
+            json!({"session_id": session_id, "interaction_id": interaction_id, "resolution": {"type": "approved"}}),
         )
         .await;
     assert_eq!(repeat["status"], "already_resolved");
@@ -179,7 +179,7 @@ async fn approval_approve_resolves_waiter_and_persists_idempotently() {
     let unknown = client
         .call(
             "interaction/resolve",
-            json!({"interaction_id": "nope", "resolution": {"type": "approved"}}),
+            json!({"session_id": session_id, "interaction_id": "nope", "resolution": {"type": "approved"}}),
         )
         .await;
     assert_eq!(unknown["status"], "unknown");
@@ -211,6 +211,7 @@ async fn approval_deny_maps_reason_and_unblocks_tool_as_error() {
         .call(
             "interaction/resolve",
             json!({
+                "session_id": session_id,
                 "interaction_id": interaction.id,
                 "resolution": {"type": "denied", "reason": "not on my watch"}
             }),
@@ -354,49 +355,64 @@ async fn loading_session_resolves_stale_pending_interactions_without_events() {
     let (mut client, _handle) = spawn_server(&env);
     client.initialize().await;
 
-    // session/load auto-loads and cleans stale pending interactions.
+    // session/load preserves durable pending interactions for crash-safe resume
+    // without emitting historical events.
     let loaded = client
         .call("session/load", json!({"session_id": session.id}))
         .await;
-    assert_eq!(loaded["snapshot"]["pending_interactions"], json!([]));
-    assert_eq!(loaded["snapshot"]["seq"], 0);
-    assert_stored_resolution(
-        &env,
-        &session.id,
-        &stale_id,
-        &InteractionResolution::denied(Some("session resumed after interruption".to_string())),
+    assert_eq!(
+        loaded["snapshot"]["pending_interactions"][0]["id"],
+        stale_id
     );
+    assert_eq!(
+        loaded["snapshot"]["pending_interactions"][0]["session_id"],
+        session.id
+    );
+    assert_eq!(loaded["snapshot"]["seq"], 0);
     let requests = env.requests.lock().unwrap().clone();
     assert_eq!(
         requests.last().unwrap().session_id.as_deref(),
         Some(session.id.as_str())
     );
     assert_eq!(requests.last().unwrap().model, None);
-    // No historical events are emitted for the cleanup.
+    // No historical events are emitted on cold load.
     assert_no_pending_events(&mut client, &session.id).await;
 
-    // The stale interaction now resolves as already_resolved.
+    // Resolving the replayed interaction succeeds, emits interaction_resolved,
+    // and repeating returns already_resolved.
+    let resolved = client
+        .call(
+            "interaction/resolve",
+            json!({"session_id": session.id, "interaction_id": stale_id, "resolution": {"type": "approved"}}),
+        )
+        .await;
+    assert_eq!(resolved["status"], "resolved");
+    let resolved_event = client.next_event().await;
+    assert_eq!(
+        resolved_event.event,
+        SessionEvent::InteractionResolved {
+            interaction_id: stale_id.clone(),
+            resolution: InteractionResolution::Approved,
+        }
+    );
     let already = client
         .call(
             "interaction/resolve",
-            json!({"interaction_id": stale_id, "resolution": {"type": "approved"}}),
+            json!({"session_id": session.id, "interaction_id": stale_id, "resolution": {"type": "approved"}}),
         )
         .await;
     assert_eq!(already["status"], "already_resolved");
 
-    // session/subscribe auto-loads an unknown session the same way.
+    // session/subscribe auto-loads an unknown session and replays pending interactions.
     let subscribed = client
         .call("session/subscribe", json!({"session_id": second.id}))
         .await;
     assert_eq!(subscribed["replayed"], false);
-    assert_eq!(subscribed["snapshot"]["pending_interactions"], json!([]));
-    assert_eq!(subscribed["snapshot"]["seq"], 0);
-    assert_stored_resolution(
-        &env,
-        &second.id,
-        &second_stale,
-        &InteractionResolution::denied(Some("session resumed after interruption".to_string())),
+    assert_eq!(
+        subscribed["snapshot"]["pending_interactions"][0]["id"],
+        second_stale
     );
+    assert_eq!(subscribed["snapshot"]["seq"], 0);
     assert_no_pending_events(&mut client, &second.id).await;
 }
 
@@ -425,7 +441,7 @@ async fn resolve_is_unknown_for_unregistered_sessions() {
     let result = client
         .call(
             "interaction/resolve",
-            json!({"interaction_id": "hidden-1", "resolution": {"type": "approved"}}),
+            json!({"session_id": session.id, "interaction_id": "hidden-1", "resolution": {"type": "approved"}}),
         )
         .await;
     assert_eq!(result["status"], "unknown");

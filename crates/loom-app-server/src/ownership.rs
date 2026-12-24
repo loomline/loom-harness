@@ -1,0 +1,440 @@
+//! Server-level session ownership registry, multi-client fan-out, revision
+//! checks, idempotency cache, authoritative interaction correlation, and
+//! pure cold-read / continuation helpers.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Instant;
+
+use loom_core::{
+    CancellationToken, CommitSeq, ErrorKind, ExecutionFrame, ExecutionRef, LoomError,
+    OperationKind, PendingInteraction,
+};
+use loom_protocol::error_codes;
+use loom_protocol::jsonrpc::{Notification, RpcError};
+use loom_protocol::params::InteractionResolveParams;
+use loom_protocol::results::{SNAPSHOT_MESSAGE_LIMIT, SessionStatus, Snapshot, SnapshotMessage};
+use loom_protocol::{SessionEvent, SessionInfo};
+use loom_session::{Session, SessionStore};
+use serde_json::{Value, json};
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
+
+use crate::error::map_store_error;
+use crate::runtime::{SessionRuntime, latest_session_model, latest_session_name};
+use crate::server::Outbound;
+
+/// Default maximum number of `client_request_id` entries cached per session.
+pub const DEFAULT_IDEMPOTENCY_CACHE_CAPACITY: usize = 256;
+
+/// One subscribed client connection receiving live session notifications.
+#[derive(Clone)]
+pub struct SubscriberHandle {
+    pub outbound: mpsc::Sender<Outbound>,
+    pub close: CancellationToken,
+}
+
+/// Bounded per-session FIFO cache for idempotent `client_request_id` replies.
+#[derive(Debug, Clone)]
+pub struct IdempotencyCache {
+    capacity: usize,
+    order: VecDeque<String>,
+    entries: HashMap<String, Value>,
+}
+
+impl Default for IdempotencyCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_IDEMPOTENCY_CACHE_CAPACITY)
+    }
+}
+
+impl IdempotencyCache {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            order: VecDeque::new(),
+            entries: HashMap::new(),
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Option<Value> {
+        self.entries.get(key).cloned()
+    }
+
+    pub fn insert(&mut self, key: String, value: Value) {
+        match self.entries.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                entry.insert(value);
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let inserted_key = entry.key().clone();
+                entry.insert(value);
+                while self.order.len() >= self.capacity {
+                    if let Some(evicted) = self.order.pop_front() {
+                        self.entries.remove(&evicted);
+                    }
+                }
+                self.order.push_back(inserted_key);
+            }
+        }
+    }
+}
+
+/// Server-level registry guaranteeing at most one live [`SessionRuntime`] owner
+/// per `session_id` across connections, plus multi-client notification fan-out.
+pub struct SessionOwnershipRegistry {
+    owners: AsyncMutex<HashMap<String, Arc<SessionRuntime>>>,
+    deleting_sessions: AsyncMutex<HashSet<String>>,
+    subscribers: StdMutex<HashMap<String, HashMap<u64, SubscriberHandle>>>,
+    next_subscriber_id: AtomicU64,
+}
+
+impl Default for SessionOwnershipRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SessionOwnershipRegistry {
+    pub fn new() -> Self {
+        Self {
+            owners: AsyncMutex::new(HashMap::new()),
+            deleting_sessions: AsyncMutex::new(HashSet::new()),
+            subscribers: StdMutex::new(HashMap::new()),
+            next_subscriber_id: AtomicU64::new(1),
+        }
+    }
+
+    pub async fn lock_owners(
+        &self,
+    ) -> tokio::sync::MutexGuard<'_, HashMap<String, Arc<SessionRuntime>>> {
+        self.owners.lock().await
+    }
+
+    pub async fn get(&self, session_id: &str) -> Option<Arc<SessionRuntime>> {
+        self.owners.lock().await.get(session_id).cloned()
+    }
+
+    pub async fn insert(&self, session_id: String, runtime: Arc<SessionRuntime>) {
+        self.owners.lock().await.insert(session_id, runtime);
+    }
+
+    pub async fn remove(&self, session_id: &str) -> Option<Arc<SessionRuntime>> {
+        self.owners.lock().await.remove(session_id)
+    }
+
+    pub async fn all_runtimes(&self) -> Vec<Arc<SessionRuntime>> {
+        self.owners.lock().await.values().cloned().collect()
+    }
+
+    pub async fn is_deleting(&self, session_id: &str) -> bool {
+        self.deleting_sessions.lock().await.contains(session_id)
+    }
+
+    pub async fn mark_deleting(&self, session_id: String) {
+        self.deleting_sessions.lock().await.insert(session_id);
+    }
+
+    pub async fn clear_deleting(&self, session_id: &str) {
+        self.deleting_sessions.lock().await.remove(session_id);
+    }
+
+    /// Registers a subscriber stream for `session_id` and returns its id.
+    pub fn add_subscriber(
+        &self,
+        session_id: &str,
+        outbound: mpsc::Sender<Outbound>,
+        close: CancellationToken,
+    ) -> u64 {
+        let id = self.next_subscriber_id.fetch_add(1, Ordering::SeqCst);
+        let mut map = self
+            .subscribers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.entry(session_id.to_string())
+            .or_default()
+            .insert(id, SubscriberHandle { outbound, close });
+        id
+    }
+
+    /// Detaches `subscriber_id` from `session_id` and returns how many
+    /// subscribers remain attached to that session.
+    pub fn remove_subscriber(&self, session_id: &str, subscriber_id: u64) -> usize {
+        let mut map = self
+            .subscribers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(subs) = map.get_mut(session_id) {
+            subs.remove(&subscriber_id);
+            let remaining = subs.len();
+            if remaining == 0 {
+                map.remove(session_id);
+            }
+            return remaining;
+        }
+        0
+    }
+
+    /// Number of subscribers currently attached to `session_id`.
+    pub fn subscriber_count(&self, session_id: &str) -> usize {
+        let map = self
+            .subscribers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.get(session_id).map_or(0, HashMap::len)
+    }
+
+    /// Removes all subscriber handles for `session_id` (used on delete).
+    pub fn clear_subscribers(&self, session_id: &str) {
+        let mut map = self
+            .subscribers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.remove(session_id);
+    }
+
+    /// Fans out `notification` to every live subscriber of `session_id`,
+    /// pruning closed or cancelled subscribers.
+    pub async fn broadcast(&self, session_id: &str, notification: Notification) {
+        let targets: Vec<(u64, SubscriberHandle)> = {
+            let map = self
+                .subscribers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match map.get(session_id) {
+                Some(subs) => subs.iter().map(|(id, h)| (*id, h.clone())).collect(),
+                None => return,
+            }
+        };
+        let mut dead = Vec::new();
+        for (id, sub) in targets {
+            if sub.close.is_cancelled() || sub.outbound.is_closed() {
+                dead.push(id);
+                continue;
+            }
+            let message = Outbound::Notification(notification.clone());
+            let delivered = tokio::select! {
+                biased;
+                _ = sub.close.cancelled() => false,
+                res = sub.outbound.send(message) => res.is_ok(),
+            };
+            if !delivered {
+                dead.push(id);
+            }
+        }
+        if !dead.is_empty() {
+            let mut map = self
+                .subscribers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(subs) = map.get_mut(session_id) {
+                for id in dead {
+                    subs.remove(&id);
+                }
+                if subs.is_empty() {
+                    map.remove(session_id);
+                }
+            }
+        }
+    }
+}
+
+/// Validates an optional optimistic-concurrency `expected_revision` against the
+/// session's current canonical `CommitSeq`. Fails closed with a `Conflict` error
+/// (`details.code = "stale_revision"`) on mismatch.
+pub fn check_expected_revision(
+    store: &dyn SessionStore,
+    session_id: &str,
+    expected: Option<CommitSeq>,
+) -> Result<CommitSeq, RpcError> {
+    let session = store.load(session_id).map_err(map_store_error)?;
+    let current = session.commit_seq;
+    if let Some(expected_rev) = expected
+        && expected_rev != current
+    {
+        let err = LoomError::new(
+            ErrorKind::Conflict,
+            format!("stale revision for session {session_id}: expected {expected_rev}, current {current}"),
+        )
+        .with_details(json!({
+            "code": "stale_revision",
+            "session_id": session_id,
+            "expected": expected_rev.as_u64(),
+            "current": current.as_u64(),
+        }));
+        return Err(RpcError::with_error_info(error_codes::CONFLICT, err));
+    }
+    Ok(current)
+}
+
+/// Validates supplied authoritative correlation fields on
+/// `interaction/resolve` against the persisted pending interaction.
+pub fn verify_interaction_correlation(
+    pending: &PendingInteraction,
+    params: &InteractionResolveParams,
+) -> Result<(), RpcError> {
+    if let Some(expected_session) = &pending.session_id
+        && expected_session != &params.session_id
+    {
+        return Err(RpcError::invalid_params(format!(
+            "interaction session mismatch: expected {expected_session}, got {}",
+            params.session_id
+        )));
+    }
+    if let Some(supplied) = &params.invocation_id
+        && pending.invocation_id.as_deref() != Some(supplied.as_str())
+    {
+        return Err(RpcError::invalid_params(format!(
+            "interaction invocation_id mismatch for {}",
+            params.interaction_id
+        )));
+    }
+    if let Some(supplied) = &params.operation_id
+        && pending.operation_id.as_deref() != Some(supplied.as_str())
+    {
+        return Err(RpcError::invalid_params(format!(
+            "interaction operation_id mismatch for {}",
+            params.interaction_id
+        )));
+    }
+    if let Some(supplied) = params.attempt
+        && pending.attempt != Some(supplied)
+    {
+        return Err(RpcError::invalid_params(format!(
+            "interaction attempt mismatch for {}",
+            params.interaction_id
+        )));
+    }
+    if let Some(supplied) = &params.argument_digest
+        && pending.argument_digest.as_deref() != Some(supplied.as_str())
+    {
+        return Err(RpcError::invalid_params(format!(
+            "interaction argument_digest mismatch for {}",
+            params.interaction_id
+        )));
+    }
+    Ok(())
+}
+
+/// Computes `remaining_timeout_ms` for a pending interaction given its deadline.
+/// Returns `None` if the interaction has already expired.
+pub fn apply_interaction_timeout(
+    mut interaction: PendingInteraction,
+    deadline: Option<Instant>,
+    now: Instant,
+) -> Option<PendingInteraction> {
+    if let Some(deadline) = deadline {
+        if now >= deadline {
+            return None;
+        }
+        interaction.remaining_timeout_ms = Some(deadline.duration_since(now).as_millis() as u64);
+    }
+    Some(interaction)
+}
+
+/// Derives authoritative `(ExecutionRef, ExecutionFrame)` correlation metadata
+/// for an emitted `SessionEventParams`.
+pub fn event_correlation(
+    session_id: &str,
+    active_turn_id: Option<&str>,
+    event: &SessionEvent,
+) -> (ExecutionRef, ExecutionFrame) {
+    let invocation_id = match event {
+        SessionEvent::TurnStart { turn_id, .. }
+        | SessionEvent::TurnEnd { turn_id, .. }
+        | SessionEvent::MessageStart { turn_id, .. } => turn_id.clone(),
+        SessionEvent::Error {
+            turn_id: Some(turn_id),
+            ..
+        } => turn_id.clone(),
+        _ => active_turn_id.unwrap_or("").to_string(),
+    };
+    let mut exec_ref = ExecutionRef::new(session_id, "agent", invocation_id.clone());
+    let frame = match event {
+        SessionEvent::TurnStart { index, .. } | SessionEvent::TurnEnd { index, .. } => {
+            ExecutionFrame::Step {
+                index: *index as u32,
+            }
+        }
+        SessionEvent::ToolStart { tool_call_id, .. }
+        | SessionEvent::ToolUpdate { tool_call_id, .. }
+        | SessionEvent::ToolEnd { tool_call_id, .. } => {
+            exec_ref.operation_id = Some(tool_call_id.clone());
+            ExecutionFrame::Operation {
+                kind: OperationKind::Tool,
+                attempt: 1,
+            }
+        }
+        SessionEvent::RetryStart { attempt, .. } | SessionEvent::RetryEnd { attempt, .. } => {
+            ExecutionFrame::ModelAttempt {
+                model_call_id: invocation_id,
+                attempt: *attempt,
+            }
+        }
+        _ => ExecutionFrame::Invocation,
+    };
+    (exec_ref, frame)
+}
+
+/// Performs a pure cold read of `session_id` directly from `store`: creates no
+/// live runtime owner, acquires no writer lease, and produces no side effects.
+pub fn cold_read_snapshot(
+    store: &dyn SessionStore,
+    session_id: &str,
+) -> Result<Snapshot, RpcError> {
+    let session = store.load(session_id).map_err(map_store_error)?;
+    build_cold_snapshot(&session)
+}
+
+fn build_cold_snapshot(session: &Session) -> Result<Snapshot, RpcError> {
+    let mut entries = session.project_client_entries().map_err(map_store_error)?;
+    let history_cursor = if entries.len() > SNAPSHOT_MESSAGE_LIMIT {
+        let start = entries.len() - SNAPSHOT_MESSAGE_LIMIT;
+        let cursor = entries[start].0.clone();
+        entries.drain(..start);
+        cursor
+    } else {
+        None
+    };
+    let messages: Vec<SnapshotMessage> = entries
+        .into_iter()
+        .map(|(entry_id, message)| SnapshotMessage { entry_id, message })
+        .collect();
+    let pending_interactions = loom_session::pending_interactions(session)
+        .map_err(map_store_error)?
+        .into_iter()
+        .map(|interaction| {
+            if interaction.session_id.is_none() {
+                interaction.with_session_id(&session.id)
+            } else {
+                interaction
+            }
+        })
+        .collect();
+    let extension_states =
+        crate::runtime::extension_state_snapshots(session).map_err(map_store_error)?;
+    let mut info = SessionInfo::default();
+    info.name = latest_session_name(session);
+    info.model = latest_session_model(session);
+    Ok(Snapshot {
+        session_id: session.id.clone(),
+        log_epoch: 0,
+        seq: 0,
+        commit_seq: session.commit_seq,
+        writer_epoch: session.writer_epoch,
+        branch_id: Some(session.branch_id.clone()),
+        head: session.leaf.clone(),
+        status: SessionStatus::Idle,
+        active_turn: None,
+        active_work: None,
+        info,
+        messages,
+        history_cursor,
+        pending_interactions,
+        usage: None,
+        extension_states,
+        ui_descriptors: Vec::new(),
+        ui_render_descriptors: Vec::new(),
+        ui_resources: Vec::new(),
+    })
+}

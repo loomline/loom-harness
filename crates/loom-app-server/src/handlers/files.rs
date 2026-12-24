@@ -27,7 +27,7 @@ async fn session_exists(state: &Arc<ConnectionState>, session_id: &str) -> bool 
     if session_id.trim().is_empty() {
         return false;
     }
-    let sessions = state.sessions.lock().await;
+    let sessions = state.ownership.lock_owners().await;
     if sessions.contains_key(session_id) {
         return true;
     }

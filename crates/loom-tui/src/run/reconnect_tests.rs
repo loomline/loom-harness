@@ -112,8 +112,13 @@ fn snapshot(
         session_id: session_id.to_string(),
         log_epoch,
         seq,
+        commit_seq: Default::default(),
+        writer_epoch: 0,
+        branch_id: None,
+        head: None,
         status: SessionStatus::Idle,
         active_turn: None,
+        active_work: None,
         info: SessionInfo::default(),
         messages: Vec::new(),
         history_cursor: None,
@@ -197,6 +202,8 @@ fn event_params(session_id: &str, seq: u64, event: SessionEvent) -> SessionEvent
         seq,
         event_id: format!("evt-{seq}"),
         timestamp: 1_700_000_000_000 + seq,
+        execution: None,
+        frame: None,
         event,
     }
 }

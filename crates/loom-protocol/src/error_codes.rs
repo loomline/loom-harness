@@ -15,3 +15,4 @@ pub const TIMED_OUT: i64 = -32005;
 pub const UNSUPPORTED_MEDIA: i64 = -32006;
 pub const ATTACHMENT_ERROR: i64 = -32007;
 pub const STORAGE_ERROR: i64 = -32008;
+pub const CONFLICT: i64 = -32009;

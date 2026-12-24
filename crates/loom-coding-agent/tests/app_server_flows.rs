@@ -115,14 +115,14 @@ async fn approval_flow_resolves_pending_interaction_and_runs_write() {
     let resolved = client
         .call(
             "interaction/resolve",
-            json!({"interaction_id": interaction_id, "resolution": {"type": "approved"}}),
+            json!({"session_id": session_id, "interaction_id": interaction_id, "resolution": {"type": "approved"}}),
         )
         .await;
     assert_eq!(resolved["status"], "resolved");
     let repeat = client
         .call(
             "interaction/resolve",
-            json!({"interaction_id": interaction_id, "resolution": {"type": "approved"}}),
+            json!({"session_id": session_id, "interaction_id": interaction_id, "resolution": {"type": "approved"}}),
         )
         .await;
     assert_eq!(repeat["status"], "already_resolved");
@@ -220,6 +220,7 @@ async fn approval_denied_blocks_write_and_reports_error_tool_result() {
         .call(
             "interaction/resolve",
             json!({
+                "session_id": session_id,
                 "interaction_id": interaction.id,
                 "resolution": {"type": "denied", "reason": "not allowed"}
             }),

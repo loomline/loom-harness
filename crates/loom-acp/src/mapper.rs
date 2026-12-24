@@ -293,9 +293,11 @@ impl EventMapper {
                         // deny fail-closed so the prompt does not stall.
                         if let Some(client) = self.client.clone() {
                             let interaction_id = interaction.id;
+                            let session_id = interaction.session_id.unwrap_or_default();
                             tokio::spawn(async move {
                                 let _ = client
                                     .interaction_resolve(
+                                        &session_id,
                                         &interaction_id,
                                         InteractionResolution::denied(Some(
                                             "interactive user input is not supported over ACP"

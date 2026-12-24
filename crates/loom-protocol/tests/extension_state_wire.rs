@@ -8,6 +8,8 @@ fn event_params(event: SessionEvent) -> SessionEventParams {
         seq: 7,
         event_id: "e7".into(),
         timestamp: 1_700_000_000_000,
+        execution: None,
+        frame: None,
         event,
     }
 }
@@ -17,8 +19,13 @@ fn snapshot() -> Snapshot {
         session_id: "s1".into(),
         log_epoch: 0,
         seq: 0,
+        commit_seq: Default::default(),
+        writer_epoch: 0,
+        branch_id: None,
+        head: None,
         status: SessionStatus::Idle,
         active_turn: None,
+        active_work: None,
         info: SessionInfo::default(),
         messages: vec![],
         history_cursor: None,

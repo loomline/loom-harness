@@ -5,8 +5,9 @@ use serde_json::Value;
 
 use loom_core::event::MessageDelta as CoreMessageDelta;
 use loom_core::{
-    AgentEndReason, ArtifactRef, CompactionOutcome, CompactionTrigger, InteractionResolution,
-    LoomError, Message, PendingInteraction, RetryOutcome, Role, StopReason, ToolResult, Usage,
+    AgentEndReason, ArtifactRef, CompactionOutcome, CompactionTrigger, ExecutionFrame,
+    ExecutionRef, InteractionResolution, LoomError, Message, PendingInteraction, RetryOutcome,
+    Role, StopReason, ToolResult, Usage,
 };
 
 /// Envelope of the single `session/event` notification. `seq` is the durable
@@ -23,6 +24,12 @@ pub struct SessionEventParams {
     pub seq: u64,
     pub event_id: String,
     pub timestamp: u64,
+    /// Stable execution correlation identity stamped by the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<ExecutionRef>,
+    /// Position within the invocation lifecycle stamped by the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<ExecutionFrame>,
     pub event: SessionEvent,
 }
 

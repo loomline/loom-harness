@@ -178,11 +178,16 @@ fn protocol_capability_negotiation_and_type_roundtrips() {
         session_id: "session-1".to_string(),
         log_epoch: 1,
         seq: 2,
+        commit_seq: Default::default(),
+        writer_epoch: 0,
+        branch_id: None,
+        head: None,
         status: SessionStatus::Running,
         active_turn: Some(ActiveTurn {
             turn_id: "turn-1".to_string(),
             index: 1,
         }),
+        active_work: None,
         info: {
             let mut info = SessionInfo::default();
             info.name = Some("demo".to_string());
@@ -245,6 +250,8 @@ fn protocol_capability_negotiation_and_type_roundtrips() {
         seq: 3,
         event_id: "evt-3".to_string(),
         timestamp: 1_700_000_000_000,
+        execution: None,
+        frame: None,
         event: SessionEvent::MessageDelta {
             message_id: "msg-1".to_string(),
             delta: MessageDelta::TextDelta {
@@ -265,6 +272,8 @@ fn protocol_capability_negotiation_and_type_roundtrips() {
         seq: 4,
         event_id: "evt-4".to_string(),
         timestamp: 1_700_000_000_001,
+        execution: None,
+        frame: None,
         event: SessionEvent::UiDescriptors {
             descriptors: vec![sample_descriptor()],
             render_descriptors: vec![sample_render_descriptor()],

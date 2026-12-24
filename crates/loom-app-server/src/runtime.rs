@@ -2,15 +2,15 @@ use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use loom_core::{
     AgentInput, CancellationToken, InteractionResolution, LoomError, Message, PermissionDecision,
 };
 use loom_protocol::methods;
 use loom_protocol::results::{
-    CommandInfo, ExtensionInfo, ModelSummary, ResourceDiagnosticInfo, SNAPSHOT_MESSAGE_LIMIT,
-    SnapshotMessage,
+    ActiveBackgroundWork, CommandInfo, ExtensionInfo, ModelSummary, ResourceDiagnosticInfo,
+    SNAPSHOT_MESSAGE_LIMIT, SnapshotMessage,
 };
 use loom_protocol::ui_descriptors::{
     ClientUiCapabilities, UiDescriptor, UiRenderDescriptor, UiResourceDeclaration,
@@ -29,6 +29,9 @@ use crate::extension_ui::{
     ExtensionUiShared, filter_descriptors_for_client, filter_resources_for_client,
 };
 use crate::journal::JournalFile;
+use crate::ownership::{
+    IdempotencyCache, SessionOwnershipRegistry, apply_interaction_timeout, event_correlation,
+};
 use crate::server::Outbound;
 
 /// Process-global epoch source; every newly registered session runtime gets a
@@ -54,10 +57,12 @@ pub struct RuntimeShared {
     /// Epoch of this runtime's event log; stamped on every emitted event.
     pub log_epoch: u64,
     pub store: Arc<dyn SessionStore>,
-    outbound: mpsc::Sender<Outbound>,
-    /// Cancelled when the connection shuts down so a blocked outbound send
-    /// does not keep the state lock held during cancellation cleanup.
+    /// Server-level ownership & subscriber fan-out registry.
+    pub ownership: Arc<SessionOwnershipRegistry>,
+    /// Cancelled when the owning connection shuts down (only used for
+    /// standalone single-connection runtimes).
     outbound_close: CancellationToken,
+    pub interaction_timeout: Option<Duration>,
     pub state: AsyncMutex<RuntimeState>,
     /// Serializes all interaction resolution paths (client resolve, cancel,
     /// turn cleanup) so a persisted pending interaction is resolved once and
@@ -296,6 +301,9 @@ pub struct RuntimeState {
     pub pending_user_messages: Vec<PendingUserMessage>,
     pub waiters: HashMap<String, oneshot::Sender<PermissionDecision>>,
     pub input_waiters: HashMap<String, oneshot::Sender<InteractionResolution>>,
+    pub interaction_deadlines: HashMap<String, Instant>,
+    pub idempotency: IdempotencyCache,
+    pub active_work: (usize, usize),
     pub compacting: bool,
     pub commands: Option<Result<Vec<CommandInfo>, LoomError>>,
     pub resource_diagnostics: Option<Vec<ResourceDiagnosticInfo>>,
@@ -410,10 +418,14 @@ impl RuntimeShared {
         outbound: mpsc::Sender<Outbound>,
         max_journal_events: usize,
     ) -> Self {
+        let outbound_close = CancellationToken::new();
+        let ownership = Arc::new(SessionOwnershipRegistry::new());
+        ownership.add_subscriber(&session_id, outbound, outbound_close.clone());
         Self::assemble(
             session_id,
             store,
-            outbound,
+            ownership,
+            outbound_close,
             max_journal_events.max(1),
             None,
             None,
@@ -434,10 +446,13 @@ impl RuntimeShared {
         model: Option<String>,
         journal_dir: Option<&Path>,
     ) -> Result<Self, LoomError> {
-        Self::with_journal_and_usage(
+        let outbound_close = CancellationToken::new();
+        let ownership = Arc::new(SessionOwnershipRegistry::new());
+        ownership.add_subscriber(&session_id, outbound, outbound_close.clone());
+        Self::with_ownership_and_journal(
             session_id,
             store,
-            outbound,
+            ownership,
             max_journal_events,
             model,
             journal_dir,
@@ -445,12 +460,13 @@ impl RuntimeShared {
         )
     }
 
-    /// Like [`Self::with_journal`], seeding the initial snapshot usage summary.
+    /// Constructs shared runtime state backed by a server-level
+    /// [`SessionOwnershipRegistry`] for multi-client event fan-out.
     #[allow(clippy::too_many_arguments)]
-    pub fn with_journal_and_usage(
+    pub fn with_ownership_and_journal(
         session_id: String,
         store: Arc<dyn SessionStore>,
-        outbound: mpsc::Sender<Outbound>,
+        ownership: Arc<SessionOwnershipRegistry>,
         max_journal_events: usize,
         model: Option<String>,
         journal_dir: Option<&Path>,
@@ -467,7 +483,8 @@ impl RuntimeShared {
         Ok(Self::assemble(
             session_id,
             store,
-            outbound,
+            ownership,
+            CancellationToken::new(),
             max_journal_events,
             model,
             usage,
@@ -482,7 +499,8 @@ impl RuntimeShared {
     fn assemble(
         session_id: String,
         store: Arc<dyn SessionStore>,
-        outbound: mpsc::Sender<Outbound>,
+        ownership: Arc<SessionOwnershipRegistry>,
+        outbound_close: CancellationToken,
         max_journal_events: usize,
         model: Option<String>,
         usage: Option<SessionUsageSummary>,
@@ -495,8 +513,9 @@ impl RuntimeShared {
             session_id,
             log_epoch,
             store,
-            outbound,
-            outbound_close: CancellationToken::new(),
+            ownership,
+            outbound_close,
+            interaction_timeout: None,
             state: AsyncMutex::new(RuntimeState {
                 log_epoch,
                 seq,
@@ -508,6 +527,9 @@ impl RuntimeShared {
                 pending_user_messages: Vec::new(),
                 waiters: HashMap::new(),
                 input_waiters: HashMap::new(),
+                interaction_deadlines: HashMap::new(),
+                idempotency: IdempotencyCache::default(),
+                active_work: (0, 0),
                 compacting: false,
                 commands: None,
                 resource_diagnostics: None,
@@ -530,6 +552,13 @@ impl RuntimeShared {
             child_event_seqs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             user_input_pending: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Configures an optional timeout applied to newly created pending
+    /// interactions on this runtime.
+    pub(crate) fn with_interaction_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.interaction_timeout = timeout;
+        self
     }
 
     /// Updates the shared pending-user-input flag from the current runtime
@@ -580,12 +609,16 @@ impl RuntimeShared {
             state.seq += 1;
         }
         let seq = state.seq;
+        let active_turn_id = state.active.as_ref().map(|active| active.turn_id.as_str());
+        let (execution, frame) = event_correlation(&self.session_id, active_turn_id, &event);
         let params = SessionEventParams {
             session_id: self.session_id.clone(),
             log_epoch: state.log_epoch,
             seq,
             event_id: Uuid::new_v4().simple().to_string(),
             timestamp: now_unix_ms(),
+            execution: Some(execution),
+            frame: Some(frame),
             event,
         };
         if !transient {
@@ -599,13 +632,9 @@ impl RuntimeShared {
         }
         let value = serde_json::to_value(&params).expect("session event params serialize");
         let notification = Notification::new(methods::SESSION_EVENT).with_params(value);
-        tokio::select! {
-            biased;
-            _ = self.outbound_close.cancelled() => {}
-            _ = self
-                .outbound
-                .send(Outbound::Notification(notification)) => {}
-        }
+        self.ownership
+            .broadcast(&self.session_id, notification)
+            .await;
     }
 
     /// Shares the connection's per-child forwarded-event sequence map so
@@ -641,12 +670,15 @@ impl RuntimeShared {
             *next += 1;
             *next
         };
+        let (execution, frame) = event_correlation(child_session_id, None, &event);
         Some(SessionEventParams {
             session_id: child_session_id.to_string(),
             log_epoch: self.log_epoch,
             seq,
             event_id: Uuid::new_v4().simple().to_string(),
             timestamp: now_unix_ms(),
+            execution: Some(execution),
+            frame: Some(frame),
             event,
         })
     }
@@ -658,11 +690,9 @@ impl RuntimeShared {
         }
         let value = serde_json::to_value(&params).expect("session event params serialize");
         let notification = Notification::new(methods::SESSION_EVENT).with_params(value);
-        tokio::select! {
-            biased;
-            _ = self.outbound_close.cancelled() => {}
-            _ = self.outbound.send(Outbound::Notification(notification)) => {}
-        }
+        self.ownership
+            .broadcast(&self.session_id, notification)
+            .await;
     }
 
     /// Emits a forwarded child/subagent event as a `session/event`
@@ -685,8 +715,9 @@ impl RuntimeShared {
             .copied()
     }
 
-    /// Shares the connection's outbound-close token so blocking emits yield
-    /// when the connection shuts down.
+    /// Shares a runtime-scoped outbound-close token (used by standalone tests
+    /// that bind a runtime directly to one connection).
+    #[allow(dead_code)]
     pub(crate) fn with_outbound_cancel(mut self, cancel: CancellationToken) -> Self {
         self.outbound_close = cancel;
         self
@@ -820,7 +851,19 @@ impl SessionRuntime {
                 message: entry.message,
             });
         }
-        let pending_interactions = loom_session::pending_interactions(&session)?;
+        let now = Instant::now();
+        let pending_interactions = loom_session::pending_interactions(&session)?
+            .into_iter()
+            .filter_map(|interaction| {
+                let deadline = state.interaction_deadlines.get(&interaction.id).copied();
+                let interaction = if interaction.session_id.is_none() {
+                    interaction.with_session_id(&self.shared.session_id)
+                } else {
+                    interaction
+                };
+                apply_interaction_timeout(interaction, deadline, now)
+            })
+            .collect();
         let extension_states = extension_state_snapshots(&session)?;
         let capabilities = self
             .extension_ui
@@ -834,10 +877,20 @@ impl SessionRuntime {
         );
         let ui_resources =
             merged_ui_resources(state, self.extension_ui.as_ref(), &self.shared.session_id);
+        let (background_tasks, subagents) = self
+            .backend
+            .try_lock()
+            .map(|backend| backend.active_work())
+            .unwrap_or(state.active_work);
+        state.active_work = (background_tasks, subagents);
         Ok(Snapshot {
             session_id: self.shared.session_id.clone(),
             log_epoch: state.log_epoch,
             seq: state.seq,
+            commit_seq: session.commit_seq,
+            writer_epoch: session.writer_epoch,
+            branch_id: Some(session.branch_id.clone()),
+            head: session.leaf.clone(),
             status: if state.active.is_some() {
                 SessionStatus::Running
             } else {
@@ -846,6 +899,10 @@ impl SessionRuntime {
             active_turn: state.active.as_ref().map(|active| ActiveTurn {
                 turn_id: active.turn_id.clone(),
                 index: active.index.load(Ordering::SeqCst),
+            }),
+            active_work: Some(ActiveBackgroundWork {
+                background_tasks,
+                subagents,
             }),
             info: state.info.clone(),
             messages,
@@ -860,7 +917,7 @@ impl SessionRuntime {
     }
 }
 
-fn extension_state_snapshots(
+pub(crate) fn extension_state_snapshots(
     session: &Session,
 ) -> Result<Vec<loom_protocol::ExtensionStateSnapshot>, LoomError> {
     Ok(loom_session::extension_states(session)?

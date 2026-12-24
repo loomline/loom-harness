@@ -636,7 +636,8 @@ async fn passive_slot_client_rejects_modal_show_while_legacy_and_rich_allow() {
 
 #[tokio::test]
 async fn disabled_extensions_and_ui_skip_brokers_listing_and_wake_task() {
-    // extensions = false: no list_extensions, no ui broker, no wake notifier.
+    // extensions = false: no list_extensions, no ui broker; wake listener
+    // remains active so background tasks and subagents can still wake.
     let shared = SharedState::new();
     let caps = BackendCapabilities {
         extensions: false,
@@ -647,7 +648,7 @@ async fn disabled_extensions_and_ui_skip_brokers_listing_and_wake_task() {
     let _session_id = client.create_session().await;
     assert_eq!(shared.list_extensions_calls.load(Ordering::SeqCst), 0);
     assert_eq!(shared.set_ui_broker_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(shared.set_wake_notifier_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(shared.set_wake_notifier_calls.load(Ordering::SeqCst), 1);
 
     // extensions = true, ui_descriptors = false: list_extensions + wake notifier run,
     // but no ui broker or UI descriptors/resources.

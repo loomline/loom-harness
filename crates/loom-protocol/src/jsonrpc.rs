@@ -194,6 +194,10 @@ impl RpcError {
     pub fn storage_error(message: impl Into<String>) -> Self {
         Self::new(error_codes::STORAGE_ERROR, message)
     }
+
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::new(error_codes::CONFLICT, message)
+    }
 }
 
 /// JSON-RPC response: exactly one of `result` or `error`, discriminated by

@@ -3,6 +3,8 @@ mod control;
 mod files;
 mod registry;
 mod session;
+#[cfg(test)]
+mod session_tests;
 
 use std::sync::Arc;
 

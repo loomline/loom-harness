@@ -348,8 +348,13 @@ mod tests {
             session_id: "session".to_string(),
             log_epoch: 1,
             seq: 1,
+            commit_seq: Default::default(),
+            writer_epoch: 0,
+            branch_id: None,
+            head: None,
             status: SessionStatus::Idle,
             active_turn: None,
+            active_work: None,
             info: SessionInfo::default(),
             messages: messages
                 .into_iter()

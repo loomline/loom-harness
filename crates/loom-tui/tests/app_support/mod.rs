@@ -58,8 +58,13 @@ pub fn snapshot_with(messages: Vec<SnapshotMessage>) -> Snapshot {
         session_id: SESSION.to_string(),
         log_epoch: 1,
         seq: 10,
+        commit_seq: Default::default(),
+        writer_epoch: 0,
+        branch_id: None,
+        head: None,
         status: SessionStatus::Idle,
         active_turn: None,
+        active_work: None,
         info: {
             let mut info = SessionInfo::default();
             info.name = Some("demo".to_string());
@@ -287,6 +292,8 @@ pub fn event(seq: u64, event: SessionEvent) -> SessionEventParams {
         seq,
         event_id: format!("evt-{seq}"),
         timestamp: 1_700_000_000_000 + seq,
+        execution: None,
+        frame: None,
         event,
     }
 }
@@ -332,8 +339,11 @@ pub fn model(id: &str, provider: &str) -> ModelSummary {
     ModelSummary {
         id: id.to_string(),
         provider: provider.to_string(),
+        api: None,
         context_window: 200_000,
         max_output_tokens: 8_192,
+        capabilities: None,
+        pricing: None,
     }
 }
 

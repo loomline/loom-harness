@@ -78,6 +78,12 @@ pub(super) async fn command_run(
         return Err(RpcError::invalid_params("name must not be empty"));
     }
     let runtime = load_or_get(state, &params.session_id).await?;
+    if let Some(key) = params.client_request_id.as_deref() {
+        let runtime_state = runtime.shared.state.lock().await;
+        if let Some(cached) = runtime_state.idempotency.get(key) {
+            return Ok(cached);
+        }
+    }
     ensure_idle(&runtime, "cannot run a command while a turn is running").await?;
     let session_id = runtime.shared.session_id.clone();
     let mut backend = runtime.backend.lock().await;
@@ -93,6 +99,7 @@ pub(super) async fn command_run(
     let extension_updates = backend.take_extension_state_updates();
     let ui_updates = backend.take_ui_descriptor_updates();
     drop(backend);
+    let value = to_value(CommandRunResult { output })?;
     {
         let mut runtime_state = runtime.shared.state.lock().await;
         emit_extension_state_updates_locked(&runtime.shared, &mut runtime_state, extension_updates)
@@ -120,8 +127,11 @@ pub(super) async fn command_run(
                 .update_info_locked(&mut runtime_state, info)
                 .await;
         }
+        if let Some(key) = params.client_request_id {
+            runtime_state.idempotency.insert(key, value.clone());
+        }
     }
-    to_value(CommandRunResult { output })
+    Ok(value)
 }
 
 pub(super) async fn extension_list(
@@ -183,13 +193,15 @@ pub(super) async fn extension_reload(
         Vec::new()
     };
     drop(backend);
-    let had_broker_resources = !state.extension_ui.ui_resources(&session_id).is_empty();
+    let had_broker_resources = runtime
+        .extension_ui
+        .as_ref()
+        .is_some_and(|ui| !ui.ui_resources(&session_id).is_empty());
     // Extension generations are immutable; pending UI from the old generation
     // must not survive a reload.
-    state
-        .extension_ui
-        .close_session(&session_id, "extensions_reloaded")
-        .await;
+    if let Some(ui) = &runtime.extension_ui {
+        ui.close_session(&session_id, "extensions_reloaded").await;
+    }
     new_resources.sort_by(|left, right| left.uri.cmp(&right.uri));
     new_resources.dedup_by(|left, right| left.uri == right.uri);
     if loom_protocol::ui_descriptors::validate_ui_resources(&new_resources).is_err() {

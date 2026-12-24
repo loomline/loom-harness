@@ -9,20 +9,21 @@ use loom_protocol::params::{
     ArtifactReadParams, AttachmentAbortParams, AttachmentBeginParams, AttachmentChunkParams,
     AttachmentCommitParams, CommandListParams, CommandRunParams, ExtensionListParams,
     ExtensionReloadParams, FileSearchCancelParams, FileSearchParams, InteractionResolveParams,
-    ModelListParams, PromptContent, SessionCancelParams, SessionCompactParams, SessionCreateParams,
-    SessionDeleteParams, SessionForkParams, SessionHistoryParams, SessionLoadParams,
-    SessionPlanParams, SessionPromptParams, SessionSetModelParams, SessionSetNameParams,
-    SessionSetPermissionModeParams, SessionSetThinkingParams, SessionSubscribeParams,
-    SessionSwitchLeafParams, SessionTreeParams, SessionUnsubscribeParams, StreamingBehavior,
+    ModelListParams, PromptContent, SessionCancelParams, SessionCompactParams,
+    SessionContinueParams, SessionCreateParams, SessionDeleteParams, SessionForkParams,
+    SessionHistoryParams, SessionLoadParams, SessionPlanParams, SessionPromptParams,
+    SessionReadParams, SessionSetModelParams, SessionSetNameParams, SessionSetPermissionModeParams,
+    SessionSetThinkingParams, SessionSubscribeParams, SessionSwitchLeafParams, SessionTreeParams,
+    SessionUnsubscribeParams, StreamingBehavior,
 };
 use loom_protocol::results::{
     ArtifactReadResult, AttachmentAbortResult, AttachmentBeginResult, AttachmentBeginState,
     AttachmentChunkResult, AttachmentCommitResult, CommandListResult, CommandRunResult,
     ExtensionListResult, ExtensionReloadResult, FileSearchCancelResult, FileSearchResult,
     InteractionResolveResult, ModelListResult, SessionCancelResult, SessionCompactResult,
-    SessionDeleteResult, SessionForkResult, SessionHistoryResult, SessionIdResult,
-    SessionListResult, SessionLoadResult, SessionPlanResult, SessionPromptResult,
-    SessionSetModelResult, SessionSetNameResult, SessionSetPermissionModeResult,
+    SessionContinueResult, SessionDeleteResult, SessionForkResult, SessionHistoryResult,
+    SessionIdResult, SessionListResult, SessionLoadResult, SessionPlanResult, SessionPromptResult,
+    SessionReadResult, SessionSetModelResult, SessionSetNameResult, SessionSetPermissionModeResult,
     SessionSetThinkingResult, SessionSubscribeResult, SessionSwitchLeafResult, SessionTreeResult,
     SessionUnsubscribeResult,
 };
@@ -170,9 +171,38 @@ impl AppClient {
             session_id: session_id.to_string(),
             content,
             streaming_behavior,
+            client_request_id: None,
+            expected_revision: None,
         };
         self.request_typed(methods::SESSION_PROMPT, Some(&params))
             .await
+    }
+
+    pub async fn session_read(&self, session_id: &str) -> Result<SessionReadResult, ClientError> {
+        self.request_typed(
+            methods::SESSION_READ,
+            Some(&SessionReadParams {
+                session_id: session_id.to_string(),
+            }),
+        )
+        .await
+    }
+
+    pub async fn session_continue(
+        &self,
+        session_id: &str,
+        recovery_note: Option<&str>,
+    ) -> Result<SessionContinueResult, ClientError> {
+        self.request_typed(
+            methods::SESSION_CONTINUE,
+            Some(&SessionContinueParams {
+                session_id: session_id.to_string(),
+                recovery_note: recovery_note.map(str::to_string),
+                client_request_id: None,
+                expected_revision: None,
+            }),
+        )
+        .await
     }
 
     pub async fn session_cancel(
@@ -196,6 +226,8 @@ impl AppClient {
             methods::SESSION_COMPACT,
             Some(&SessionCompactParams {
                 session_id: session_id.to_string(),
+                client_request_id: None,
+                expected_revision: None,
             }),
         )
         .await
@@ -259,6 +291,8 @@ impl AppClient {
         let params = SessionForkParams {
             session_id: session_id.to_string(),
             from_entry_id: from_entry_id.map(str::to_string),
+            client_request_id: None,
+            expected_revision: None,
         };
         self.request_typed(methods::SESSION_FORK, Some(&params))
             .await
@@ -297,6 +331,8 @@ impl AppClient {
             session_id: session_id.to_string(),
             entry_id: entry_id.to_string(),
             summarize,
+            client_request_id: None,
+            expected_revision: None,
         };
         self.request_typed(methods::SESSION_SWITCH_LEAF, Some(&params))
             .await
@@ -325,6 +361,8 @@ impl AppClient {
             Some(&SessionSetNameParams {
                 session_id: session_id.to_string(),
                 name: name.to_string(),
+                client_request_id: None,
+                expected_revision: None,
             }),
         )
         .await
@@ -338,6 +376,8 @@ impl AppClient {
             methods::SESSION_DELETE,
             Some(&SessionDeleteParams {
                 session_id: session_id.to_string(),
+                client_request_id: None,
+                expected_revision: None,
             }),
         )
         .await
@@ -345,14 +385,20 @@ impl AppClient {
 
     pub async fn interaction_resolve(
         &self,
+        session_id: &str,
         interaction_id: &str,
         resolution: InteractionResolution,
     ) -> Result<InteractionResolveResult, ClientError> {
         self.request_typed(
             methods::INTERACTION_RESOLVE,
             Some(&InteractionResolveParams {
+                session_id: session_id.to_string(),
                 interaction_id: interaction_id.to_string(),
                 resolution,
+                invocation_id: None,
+                operation_id: None,
+                attempt: None,
+                argument_digest: None,
             }),
         )
         .await
@@ -430,6 +476,7 @@ impl AppClient {
                 session_id: session_id.to_string(),
                 name: name.to_string(),
                 arguments: arguments.to_string(),
+                client_request_id: None,
             }),
         )
         .await

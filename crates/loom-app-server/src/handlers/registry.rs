@@ -155,6 +155,15 @@ fn builtin_registry() -> HashMap<String, Arc<MethodHandler>> {
     );
     register(
         &mut registry,
+        methods::SESSION_READ,
+        |state, request| async move {
+            super::session::read(&state, &request)
+                .await
+                .map(MethodOutcome::Result)
+        },
+    );
+    register(
+        &mut registry,
         methods::SESSION_SUBSCRIBE,
         |state, request| async move {
             let id = request.id.clone();
@@ -178,6 +187,15 @@ fn builtin_registry() -> HashMap<String, Arc<MethodHandler>> {
             let id = request.id.clone();
             super::session::subscribe(&state, &request, id, true).await;
             Ok(MethodOutcome::Responded)
+        },
+    );
+    register(
+        &mut registry,
+        methods::SESSION_CONTINUE,
+        |state, request| async move {
+            super::session::continue_work(&state, &request)
+                .await
+                .map(MethodOutcome::Result)
         },
     );
     register(

@@ -255,6 +255,8 @@ mod tests {
             seq,
             event_id: format!("event-{seq}"),
             timestamp: seq,
+            execution: None,
+            frame: None,
             event: SessionEvent::AgentEnd {
                 reason: AgentEndReason::Completed,
             },

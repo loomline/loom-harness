@@ -160,7 +160,7 @@ pub(crate) async fn execute_effect(
         } => RpcOutcome::Resolved {
             interaction_id: interaction_id.clone(),
             result: client
-                .interaction_resolve(&interaction_id, resolution)
+                .interaction_resolve(session_id, &interaction_id, resolution)
                 .await,
         },
         Effect::ExtensionUiResolve {

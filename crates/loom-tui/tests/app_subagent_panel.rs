@@ -102,6 +102,8 @@ fn child_params(session_id: &str, seq: u64, event: SessionEvent) -> SessionEvent
         seq,
         event_id: format!("child-evt-{seq}"),
         timestamp: 1_700_000_000_000 + seq,
+        execution: None,
+        frame: None,
         event,
     }
 }

@@ -5,7 +5,7 @@ use serde_json::json;
 fn session_unsubscribe_method_is_advertised_and_protocol_version_stays_one() {
     assert_eq!(PROTOCOL_VERSION, 1);
     assert_eq!(methods::SESSION_UNSUBSCRIBE, "session/unsubscribe");
-    assert_eq!(methods::ALL.len(), 34);
+    assert_eq!(methods::ALL.len(), 36);
     assert!(methods::ALL.contains(&methods::SESSION_UNSUBSCRIBE));
     let subscribe = methods::ALL
         .iter()

@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::error::LoomError;
+use crate::permission::{ApprovalReason, GrantScope};
 use crate::tool::ToolAnnotations;
 
 fn annotations_are_empty(annotations: &ToolAnnotations) -> bool {
@@ -36,6 +37,24 @@ pub enum InteractionKind {
 pub struct PendingInteraction {
     pub id: String,
     pub kind: InteractionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invocation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argument_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ApprovalReason>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggestions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scope_options: Vec<GrantScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_timeout_ms: Option<u64>,
 }
 
 impl PendingInteraction {
@@ -43,7 +62,58 @@ impl PendingInteraction {
         Self {
             id: id.into(),
             kind,
+            session_id: None,
+            invocation_id: None,
+            operation_id: None,
+            attempt: None,
+            argument_digest: None,
+            reason: None,
+            suggestions: Vec::new(),
+            scope_options: Vec::new(),
+            remaining_timeout_ms: None,
         }
+    }
+
+    pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
+        self.session_id = Some(session_id.into());
+        self
+    }
+
+    pub fn with_execution_correlation(
+        mut self,
+        invocation_id: Option<String>,
+        operation_id: Option<String>,
+        attempt: Option<u32>,
+    ) -> Self {
+        self.invocation_id = invocation_id;
+        self.operation_id = operation_id;
+        self.attempt = attempt;
+        self
+    }
+
+    pub fn with_argument_digest(mut self, digest: impl Into<String>) -> Self {
+        self.argument_digest = Some(digest.into());
+        self
+    }
+
+    pub fn with_reason(mut self, reason: ApprovalReason) -> Self {
+        self.reason = Some(reason);
+        self
+    }
+
+    pub fn with_suggestions(mut self, suggestions: Vec<String>) -> Self {
+        self.suggestions = suggestions;
+        self
+    }
+
+    pub fn with_scope_options(mut self, scope_options: Vec<GrantScope>) -> Self {
+        self.scope_options = scope_options;
+        self
+    }
+
+    pub fn with_remaining_timeout_ms(mut self, remaining_timeout_ms: u64) -> Self {
+        self.remaining_timeout_ms = Some(remaining_timeout_ms);
+        self
     }
 
     pub fn tool_approval(

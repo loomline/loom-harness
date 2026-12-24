@@ -660,6 +660,12 @@ pub trait SessionBackend: Send {
         true
     }
 
+    /// Active detached background work counts `(background_tasks, subagents)`
+    /// reported in snapshots.
+    fn active_work(&self) -> (usize, usize) {
+        (0, 0)
+    }
+
     /// Dispatches a dynamic namespaced extension RPC (`ext/<id>/<method>`).
     /// Backends without extension RPC support return a `method_not_found` error.
     async fn call_extension_rpc(

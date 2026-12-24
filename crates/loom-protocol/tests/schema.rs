@@ -111,6 +111,12 @@ fn event_params(event: SessionEvent) -> Value {
         seq: 3,
         event_id: "event-3".to_string(),
         timestamp: 1_700_000_000_000,
+        execution: Some(loom_protocol::ExecutionRef::new(
+            "session-1",
+            "agent",
+            "inv-1",
+        )),
+        frame: Some(loom_protocol::ExecutionFrame::Invocation),
         event,
     };
     serde_json::to_value(params).unwrap()
@@ -368,10 +374,18 @@ fn snapshot_sample_matches_definition() {
         session_id: "session-1".to_string(),
         log_epoch: 2,
         seq: 9,
+        commit_seq: loom_protocol::CommitSeq::new(4),
+        writer_epoch: 1,
+        branch_id: Some("main".to_string()),
+        head: Some("entry-1".to_string()),
         status: SessionStatus::Running,
         active_turn: Some(ActiveTurn {
             turn_id: "turn-1".to_string(),
             index: 1,
+        }),
+        active_work: Some(loom_protocol::ActiveBackgroundWork {
+            background_tasks: 0,
+            subagents: 0,
         }),
         info,
         messages: vec![SnapshotMessage {

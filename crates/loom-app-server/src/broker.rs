@@ -1,17 +1,20 @@
 use std::sync::Arc;
+use std::time::Instant;
 
 use async_trait::async_trait;
 use loom_core::{
     ErrorKind, InteractionResolution, LoomError, PendingInteraction, PermissionBroker,
-    PermissionDecision, PermissionRequest, UserInputBroker,
+    PermissionDecision, PermissionRequest, UserInputBroker, canonical_arguments_digest,
 };
 use loom_protocol::SessionEvent;
+use loom_protocol::params::InteractionResolveParams;
 use loom_protocol::results::InteractionResolveStatus;
 use loom_session::EntryKind;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::error::is_session_not_found;
+use crate::ownership::verify_interaction_correlation;
 use crate::runtime::RuntimeShared;
 
 /// Broker that turns permission and user-input requests into
@@ -33,14 +36,28 @@ impl ProtocolPermissionBroker {
 impl PermissionBroker for ProtocolPermissionBroker {
     async fn request_approval(&self, request: &PermissionRequest) -> PermissionDecision {
         let interaction_id = Uuid::new_v4().simple().to_string();
-        let interaction = PendingInteraction::tool_approval(
+        let digest = if request.argument_digest.is_empty() {
+            canonical_arguments_digest(&request.arguments)
+        } else {
+            request.argument_digest.clone()
+        };
+        let mut interaction = PendingInteraction::tool_approval(
             interaction_id.clone(),
             request.call_id.clone(),
             request.tool_name.clone(),
             request.arguments.clone(),
-            None,
+            request.reason.as_ref().map(|r| format!("{r:?}")),
         )
-        .with_tool_annotations(request.annotations.clone());
+        .with_tool_annotations(request.annotations.clone())
+        .with_session_id(&self.shared.session_id)
+        .with_argument_digest(digest)
+        .with_suggestions(request.suggestions.clone());
+        if let Some(reason) = request.reason.clone() {
+            interaction = interaction.with_reason(reason);
+        }
+        if let Some(timeout) = self.shared.interaction_timeout {
+            interaction = interaction.with_remaining_timeout_ms(timeout.as_millis() as u64);
+        }
         let (tx, rx) = oneshot::channel();
         // Register the waiter and persist the pending entry under the
         // interaction lock so resolution paths cannot miss the waiter or
@@ -55,6 +72,23 @@ impl PermissionBroker for ProtocolPermissionBroker {
             {
                 return PermissionDecision::allow();
             }
+            let invocation_id = if !request.execution.invocation_id.is_empty() {
+                Some(request.execution.invocation_id.clone())
+            } else {
+                state.active.as_ref().map(|active| active.turn_id.clone())
+            };
+            let operation_id = if !request.operation_id.is_empty() {
+                Some(request.operation_id.clone())
+            } else {
+                request.execution.operation_id.clone()
+            };
+            interaction =
+                interaction.with_execution_correlation(invocation_id, operation_id, Some(1));
+            if let Some(timeout) = self.shared.interaction_timeout {
+                state
+                    .interaction_deadlines
+                    .insert(interaction_id.clone(), Instant::now() + timeout);
+            }
             state.waiters.insert(interaction_id.clone(), tx);
         }
         if let Err(error) = self.shared.store.append(
@@ -65,6 +99,7 @@ impl PermissionBroker for ProtocolPermissionBroker {
         ) {
             let mut state = self.shared.state.lock().await;
             state.waiters.remove(&interaction_id);
+            state.interaction_deadlines.remove(&interaction_id);
             drop(state);
             drop(interaction_lock);
             return PermissionDecision::deny(format!(
@@ -100,8 +135,12 @@ impl UserInputBroker for ProtocolPermissionBroker {
 impl ProtocolPermissionBroker {
     async fn ask_user_input(&self, prompt: &str, options: &[String]) -> Result<String, LoomError> {
         let interaction_id = Uuid::new_v4().simple().to_string();
-        let interaction =
-            PendingInteraction::user_input_with_options(interaction_id.clone(), prompt, options);
+        let mut interaction =
+            PendingInteraction::user_input_with_options(interaction_id.clone(), prompt, options)
+                .with_session_id(&self.shared.session_id);
+        if let Some(timeout) = self.shared.interaction_timeout {
+            interaction = interaction.with_remaining_timeout_ms(timeout.as_millis() as u64);
+        }
         let (tx, rx) = oneshot::channel();
         // Register the waiter and persist the pending entry under the
         // interaction lock so resolution paths cannot miss the waiter or
@@ -109,6 +148,13 @@ impl ProtocolPermissionBroker {
         let interaction_lock = self.shared.interaction_lock.lock().await;
         {
             let mut state = self.shared.state.lock().await;
+            let invocation_id = state.active.as_ref().map(|active| active.turn_id.clone());
+            interaction = interaction.with_execution_correlation(invocation_id, None, Some(1));
+            if let Some(timeout) = self.shared.interaction_timeout {
+                state
+                    .interaction_deadlines
+                    .insert(interaction_id.clone(), Instant::now() + timeout);
+            }
             state.input_waiters.insert(interaction_id.clone(), tx);
         }
         if let Err(error) = self.shared.store.append(
@@ -119,6 +165,7 @@ impl ProtocolPermissionBroker {
         ) {
             let mut state = self.shared.state.lock().await;
             state.input_waiters.remove(&interaction_id);
+            state.interaction_deadlines.remove(&interaction_id);
             drop(state);
             drop(interaction_lock);
             return Err(LoomError::new(
@@ -186,14 +233,15 @@ fn deny_waiter(waiter: Option<InteractionWaiter>, reason: &str) {
     }
 }
 
-/// Attempts to resolve `interaction_id` within one runtime. Returns `None`
-/// when the runtime has no waiter, pending interaction, or prior resolution
-/// with that id.
-pub async fn try_resolve_interaction(
+/// Authoritatively resolves `params.interaction_id` on its owning runtime,
+/// verifying supplied correlation fields (`invocation_id`, `operation_id`,
+/// `attempt`, `argument_digest`) fail-closed before resolving.
+pub async fn resolve_interaction_authoritative(
     shared: &Arc<RuntimeShared>,
-    interaction_id: &str,
-    resolution: InteractionResolution,
+    params: &InteractionResolveParams,
 ) -> Result<Option<InteractionResolveStatus>, LoomError> {
+    let interaction_id = params.interaction_id.as_str();
+    let resolution = params.resolution.clone();
     let _guard = shared.interaction_lock.lock().await;
     let session = match shared.store.load(&shared.session_id) {
         Ok(session) => session,
@@ -233,6 +281,37 @@ pub async fn try_resolve_interaction(
             }
             return Ok(None);
         };
+        if let Err(rpc_err) = verify_interaction_correlation(&pending_interaction, params) {
+            return Err(LoomError::new(ErrorKind::InvalidRequest, rpc_err.message));
+        }
+        // Expire timed-out interactions cleanly before allowing resolution.
+        let expired = {
+            let state = shared.state.lock().await;
+            state
+                .interaction_deadlines
+                .get(interaction_id)
+                .is_some_and(|deadline| Instant::now() >= *deadline)
+        };
+        if expired {
+            let waiter = take_waiter(shared, interaction_id).await;
+            let _ = loom_session::resolve_interaction(
+                shared.store.as_ref(),
+                &shared.session_id,
+                interaction_id,
+                InteractionResolution::denied(Some("timed_out".to_string())),
+            );
+            shared
+                .emit(SessionEvent::InteractionResolved {
+                    interaction_id: interaction_id.to_string(),
+                    resolution: InteractionResolution::denied(Some("timed_out".to_string())),
+                })
+                .await;
+            deny_waiter(waiter, "interaction timed out");
+            return Err(LoomError::new(
+                ErrorKind::Timeout,
+                format!("interaction {interaction_id} expired"),
+            ));
+        }
         if matches!(resolution, InteractionResolution::ApprovedAlways) {
             if !matches!(
                 pending_interaction.kind,
@@ -295,6 +374,7 @@ async fn take_waiter(
     interaction_id: &str,
 ) -> Option<InteractionWaiter> {
     let mut state = shared.state.lock().await;
+    state.interaction_deadlines.remove(interaction_id);
     let permission = state.waiters.remove(interaction_id);
     let input = state.input_waiters.remove(interaction_id);
     permission

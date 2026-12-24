@@ -96,6 +96,7 @@ async fn user_input_answer_resolves_waiter_and_persists_idempotently() {
         .call(
             "interaction/resolve",
             json!({
+                "session_id": session_id,
                 "interaction_id": interaction_id,
                 "resolution": {"type": "answered", "answer": "a.rs"}
             }),
@@ -136,6 +137,7 @@ async fn user_input_answer_resolves_waiter_and_persists_idempotently() {
         .call(
             "interaction/resolve",
             json!({
+                "session_id": session_id,
                 "interaction_id": interaction_id,
                 "resolution": {"type": "answered", "answer": "b.rs"}
             }),
@@ -166,6 +168,7 @@ async fn user_input_denied_reason_reaches_backend_as_error() {
         .call(
             "interaction/resolve",
             json!({
+                "session_id": session_id,
                 "interaction_id": interaction.id,
                 "resolution": {"type": "denied", "reason": "not telling"}
             }),
@@ -253,20 +256,29 @@ async fn loading_session_resolves_stale_pending_user_input_without_events() {
     let loaded = client
         .call("session/load", json!({"session_id": session.id}))
         .await;
-    assert_eq!(loaded["snapshot"]["pending_interactions"], json!([]));
-    assert_eq!(loaded["snapshot"]["seq"], 0);
-    assert_stored_resolution(
-        &env,
-        &session.id,
-        &stale_id,
-        &InteractionResolution::denied(Some("session resumed after interruption".to_string())),
+    assert_eq!(
+        loaded["snapshot"]["pending_interactions"][0]["id"],
+        stale_id
     );
+    assert_eq!(loaded["snapshot"]["seq"], 0);
     assert_no_pending_events(&mut client, &session.id).await;
 
+    let resolved = client
+        .call(
+            "interaction/resolve",
+            json!({
+                "session_id": session.id,
+                "interaction_id": stale_id,
+                "resolution": {"type": "answered", "answer": "a.rs"}
+            }),
+        )
+        .await;
+    assert_eq!(resolved["status"], "resolved");
     let already = client
         .call(
             "interaction/resolve",
             json!({
+                "session_id": session.id,
                 "interaction_id": stale_id,
                 "resolution": {"type": "answered", "answer": "a.rs"}
             }),
@@ -314,6 +326,7 @@ async fn structured_user_input_options_survive_pending_event_and_snapshot() {
         .call(
             "interaction/resolve",
             json!({
+                "session_id": session_id,
                 "interaction_id": interaction.id,
                 "resolution": {"type": "answered", "answer": "a.rs"}
             }),

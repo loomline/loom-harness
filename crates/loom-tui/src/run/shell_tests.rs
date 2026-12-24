@@ -62,8 +62,13 @@ fn snapshot(session_id: &str, name: Option<&str>) -> Snapshot {
         session_id: session_id.to_string(),
         log_epoch: 1,
         seq: 0,
+        commit_seq: Default::default(),
+        writer_epoch: 0,
+        branch_id: None,
+        head: None,
         status: SessionStatus::Idle,
         active_turn: None,
+        active_work: None,
         info: {
             let mut info = SessionInfo::default();
             info.name = name.map(str::to_string);
@@ -119,6 +124,8 @@ fn params(session_id: &str, seq: u64, event: SessionEvent) -> SessionEventParams
         seq,
         event_id: format!("evt-{seq}"),
         timestamp: 1_700_000_000_000 + seq,
+        execution: None,
+        frame: None,
         event,
     }
 }

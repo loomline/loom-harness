@@ -10,8 +10,13 @@ fn state_with_panel() -> AppState {
         session_id: "parent".to_string(),
         log_epoch: 1,
         seq: 1,
+        commit_seq: Default::default(),
+        writer_epoch: 0,
+        branch_id: None,
+        head: None,
         status: loom_app_client::SessionStatus::Idle,
         active_turn: None,
+        active_work: None,
         info: loom_app_client::SessionInfo::default(),
         messages: vec![SnapshotMessage {
             entry_id: None,

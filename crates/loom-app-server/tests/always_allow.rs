@@ -141,6 +141,7 @@ async fn approved_always_records_matcher_and_auto_allows_subsequent_request() {
         .call(
             "interaction/resolve",
             json!({
+                "session_id": session_id,
                 "interaction_id": interaction_id,
                 "resolution": {"type": "approved_always"}
             }),
@@ -261,6 +262,7 @@ async fn approved_always_recorder_failure_leaves_pending_until_approved() {
         .call_err(
             "interaction/resolve",
             json!({
+                "session_id": session_id,
                 "interaction_id": interaction_id,
                 "resolution": {"type": "approved_always"}
             }),
@@ -283,6 +285,7 @@ async fn approved_always_recorder_failure_leaves_pending_until_approved() {
         .call(
             "interaction/resolve",
             json!({
+                "session_id": session_id,
                 "interaction_id": interaction_id,
                 "resolution": {"type": "approved"}
             }),
@@ -327,6 +330,7 @@ async fn approved_always_without_recorder_fails_closed_and_keeps_pending() {
         .call_err(
             "interaction/resolve",
             json!({
+                "session_id": session_id,
                 "interaction_id": interaction_id,
                 "resolution": {"type": "approved_always"}
             }),
@@ -348,6 +352,7 @@ async fn approved_always_without_recorder_fails_closed_and_keeps_pending() {
         .call(
             "interaction/resolve",
             json!({
+                "session_id": session_id,
                 "interaction_id": interaction_id,
                 "resolution": {"type": "approved"}
             }),
@@ -386,6 +391,7 @@ async fn approved_always_is_rejected_for_user_input() {
         .call_err(
             "interaction/resolve",
             json!({
+                "session_id": session_id,
                 "interaction_id": interaction_id,
                 "resolution": {"type": "approved_always"}
             }),
@@ -407,6 +413,7 @@ async fn approved_always_is_rejected_for_user_input() {
         .call(
             "interaction/resolve",
             json!({
+                "session_id": session_id,
                 "interaction_id": interaction_id,
                 "resolution": {"type": "answered", "answer": "a.rs"}
             }),

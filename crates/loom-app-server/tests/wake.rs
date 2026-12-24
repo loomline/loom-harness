@@ -636,6 +636,8 @@ async fn snapshots_and_history_agree_on_ordinary_steered_and_notification_messag
                 seq: 0,
                 event_id: String::new(),
                 timestamp: 0,
+                execution: None,
+                frame: None,
                 event: SessionEvent::MessageEnd {
                     message_id: String::new(),
                     message: serde_json::from_value(item["message"].clone()).unwrap(),

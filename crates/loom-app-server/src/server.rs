@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -18,6 +18,7 @@ use crate::attachments::Upload;
 use crate::backend::{BackendCapabilities, BackendFactory, MethodGate};
 use crate::extension_ui::{DEFAULT_EXTENSION_UI_TIMEOUT, ExtensionUiShared};
 use crate::handlers::{self, MethodHandler, MethodOutcome};
+use crate::ownership::SessionOwnershipRegistry;
 use crate::runtime::SessionRuntime;
 
 /// Source of model summaries for `model/list` when no session runtime is
@@ -70,6 +71,10 @@ pub struct ServerConfig {
     pub session_list_decorator: Option<SessionListDecorator>,
     /// Capability gates registered together with custom method handlers.
     pub method_gates: std::collections::BTreeMap<String, MethodGate>,
+    /// Server-level session ownership registry shared across connections.
+    pub ownership: Arc<SessionOwnershipRegistry>,
+    /// Optional timeout applied to pending approval and user-input interactions.
+    pub interaction_timeout: Option<Duration>,
 }
 
 impl ServerConfig {
@@ -92,7 +97,21 @@ impl ServerConfig {
             ignored_search_names: Vec::new(),
             session_list_decorator: None,
             method_gates: std::collections::BTreeMap::new(),
+            ownership: Arc::new(SessionOwnershipRegistry::new()),
+            interaction_timeout: None,
         }
+    }
+
+    /// Shares a server-level [`SessionOwnershipRegistry`] across connections.
+    pub fn with_ownership(mut self, ownership: Arc<SessionOwnershipRegistry>) -> Self {
+        self.ownership = ownership;
+        self
+    }
+
+    /// Sets the deadline duration applied to newly created pending interactions.
+    pub fn with_interaction_timeout(mut self, timeout: Duration) -> Self {
+        self.interaction_timeout = Some(timeout);
+        self
     }
 
     pub fn with_capabilities(mut self, capabilities: BackendCapabilities) -> Self {
@@ -222,10 +241,10 @@ pub struct ConnectionState {
     pub config: ServerConfig,
     pub factory: BackendFactory,
     pub outbound: mpsc::Sender<Outbound>,
-    pub sessions: tokio::sync::Mutex<HashMap<String, Arc<SessionRuntime>>>,
-    /// Session ids whose `session/delete` is in flight; reloads reject them
-    /// until storage removal finishes.
-    pub deleting_sessions: tokio::sync::Mutex<HashSet<String>>,
+    /// Server-level session ownership registry shared across connections.
+    pub ownership: Arc<SessionOwnershipRegistry>,
+    /// Subscriber IDs registered by this connection (`session_id -> sub_id`).
+    pub subscriptions: tokio::sync::Mutex<HashMap<String, u64>>,
     pub uploads: tokio::sync::Mutex<HashMap<String, Upload>>,
     /// Active workspace file searches keyed by client `search_id`. Removing an
     /// entry cancels its traversal token; `ActiveSearch::id` lets a finishing
@@ -259,18 +278,22 @@ impl ConnectionState {
         outbound: mpsc::Sender<Outbound>,
     ) -> Self {
         let outbound_close = CancellationToken::new();
-        let extension_ui = Arc::new(ExtensionUiShared::new(
-            outbound.clone(),
-            outbound_close.clone(),
-            config.extension_ui_timeout,
-        ));
+        let ownership = config.ownership.clone();
+        let extension_ui = Arc::new(
+            ExtensionUiShared::new(
+                outbound.clone(),
+                outbound_close.clone(),
+                config.extension_ui_timeout,
+            )
+            .with_ownership(ownership.clone()),
+        );
         let method_handlers = handlers::build_registry(&config.method_handlers);
         Self {
             config,
             factory,
             outbound,
-            sessions: tokio::sync::Mutex::new(HashMap::new()),
-            deleting_sessions: tokio::sync::Mutex::new(HashSet::new()),
+            ownership,
+            subscriptions: tokio::sync::Mutex::new(HashMap::new()),
             uploads: tokio::sync::Mutex::new(HashMap::new()),
             searches: std::sync::Mutex::new(HashMap::new()),
             next_search_id: AtomicU64::new(0),
@@ -280,6 +303,31 @@ impl ConnectionState {
             method_handlers,
             initialized: AtomicBool::new(false),
             outbound_close,
+        }
+    }
+
+    /// Ensures this connection has exactly one subscriber registered for
+    /// `session_id` in the server-level ownership registry.
+    pub async fn ensure_subscribed(&self, session_id: &str) {
+        let mut subs = self.subscriptions.lock().await;
+        if subs.contains_key(session_id) {
+            return;
+        }
+        let id = self.ownership.add_subscriber(
+            session_id,
+            self.outbound.clone(),
+            self.outbound_close.clone(),
+        );
+        subs.insert(session_id.to_string(), id);
+    }
+
+    /// Detaches this connection's subscriber from `session_id`, returning the
+    /// number of other subscribers still attached.
+    pub async fn detach_subscriber(&self, session_id: &str) -> usize {
+        let sub_id = self.subscriptions.lock().await.remove(session_id);
+        match sub_id {
+            Some(id) => self.ownership.remove_subscriber(session_id, id),
+            None => self.ownership.subscriber_count(session_id),
         }
     }
 
@@ -333,6 +381,7 @@ impl ConnectionState {
         self.initialized.store(true, Ordering::SeqCst);
     }
 
+    #[allow(dead_code)]
     pub(crate) fn outbound_close_token(&self) -> CancellationToken {
         self.outbound_close.clone()
     }
@@ -524,8 +573,16 @@ async fn shutdown(state: &Arc<ConnectionState>) {
             active.token.cancel();
         }
     }
-    let runtimes: Vec<Arc<SessionRuntime>> =
-        state.sessions.lock().await.values().cloned().collect();
+    let subscribed: Vec<(String, u64)> = state.subscriptions.lock().await.drain().collect();
+    let mut runtimes: Vec<Arc<SessionRuntime>> = Vec::new();
+    for (session_id, sub_id) in subscribed {
+        let remaining = state.ownership.remove_subscriber(&session_id, sub_id);
+        if remaining == 0
+            && let Some(runtime) = state.ownership.remove(&session_id).await
+        {
+            runtimes.push(runtime);
+        }
+    }
     let mut tasks = Vec::new();
     for runtime in &runtimes {
         {
@@ -539,6 +596,10 @@ async fn shutdown(state: &Arc<ConnectionState>) {
                 }
             }
             runtime.shared.sync_user_input_pending(&runtime_state);
+        }
+        if let Some(ui) = &runtime.extension_ui {
+            ui.close_session(&runtime.shared.session_id, "connection_closed")
+                .await;
         }
         let _ = crate::broker::resolve_all_pending(&runtime.shared, "cancelled").await;
     }

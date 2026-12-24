@@ -20,17 +20,8 @@ use crate::session::sessions_dir;
 /// factory so embedded servers behave identically to `--app-server`.
 pub fn app_server_components(workspace: PathBuf, config: Config) -> (ServerConfig, BackendFactory) {
     let catalog = config::build_catalog(&config);
-    let models: loom_app_server::server::ModelListSource = Arc::new(move || {
-        catalog
-            .iter()
-            .map(|info| loom_protocol::results::ModelSummary {
-                id: info.id.clone(),
-                provider: info.provider.clone(),
-                context_window: info.effective.context_window,
-                max_output_tokens: info.effective.max_output_tokens,
-            })
-            .collect()
-    });
+    let models: loom_app_server::server::ModelListSource =
+        Arc::new(move || loom_runtime::model_list_summaries(&catalog));
     let sessions_dir = sessions_dir(&workspace);
     let journal_dir = sessions_dir.join("journal");
     let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(sessions_dir));

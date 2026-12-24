@@ -167,6 +167,7 @@ pub struct ExtensionUiShared {
     timeout: Duration,
     outbound: mpsc::Sender<Outbound>,
     outbound_close: CancellationToken,
+    ownership: Option<Arc<crate::ownership::SessionOwnershipRegistry>>,
     registry: Mutex<Registry>,
     /// Declared `ui://` resources grouped by session id so declarations never
     /// leak across sessions and can be dropped on session close/reload.
@@ -184,9 +185,18 @@ impl ExtensionUiShared {
             timeout,
             outbound,
             outbound_close,
+            ownership: None,
             registry: Mutex::new(Registry::default()),
             resources: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    pub fn with_ownership(
+        mut self,
+        ownership: Arc<crate::ownership::SessionOwnershipRegistry>,
+    ) -> Self {
+        self.ownership = Some(ownership);
+        self
     }
 
     /// Legacy boolean capability toggle: true advertises every descriptor
@@ -301,11 +311,17 @@ impl ExtensionUiShared {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    async fn emit(&self, method: &str, params: serde_json::Value) -> bool {
+    async fn emit(&self, session_id: &str, method: &str, params: serde_json::Value) -> bool {
+        let notification = Notification::new(method).with_params(params);
+        if let Some(ownership) = &self.ownership
+            && ownership.subscriber_count(session_id) > 0
+        {
+            ownership.broadcast(session_id, notification).await;
+            return true;
+        }
         if self.outbound_close.is_cancelled() {
             return false;
         }
-        let notification = Notification::new(method).with_params(params);
         tokio::select! {
             biased;
             _ = self.outbound_close.cancelled() => false,
@@ -356,19 +372,21 @@ impl ExtensionUiShared {
             for request_id in ids {
                 registry.waiters.remove(&request_id);
                 if let Some(entry) = registry.pending.remove(&request_id) {
-                    closed.push(entry.handle.request_id.clone());
+                    closed.push((entry.handle.session_id, entry.handle.request_id));
                     senders.push(entry.sender);
                 }
             }
             (closed, senders)
         };
-        for request_id in &closed {
+        for (session_id, request_id) in &closed {
             let params = ExtensionUiCloseParams {
                 request_id: request_id.clone(),
                 reason: Some(reason.to_string()),
             };
             let value = serde_json::to_value(&params).expect("close params serialize");
-            let _ = self.emit(methods::EXTENSION_UI_CLOSE, value).await;
+            let _ = self
+                .emit(session_id, methods::EXTENSION_UI_CLOSE, value)
+                .await;
         }
         for sender in senders {
             let _ = sender.send(Err(close_error(Some(reason))));
@@ -442,14 +460,17 @@ impl ExtensionUiShared {
             registry.waiters.insert(request_id.clone(), receiver);
         }
         let params = ExtensionUiShowParams {
-            session_id: request.session_id,
+            session_id: request.session_id.clone(),
             request_id: request_id.clone(),
             extension: request.extension,
             generation: request.generation,
             document: request.document,
         };
         let value = serde_json::to_value(&params).expect("show params serialize");
-        if !self.emit(methods::EXTENSION_UI_SHOW, value).await {
+        if !self
+            .emit(&request.session_id, methods::EXTENSION_UI_SHOW, value)
+            .await
+        {
             let mut registry = self.lock_registry();
             registry.pending.remove(&request_id);
             registry.waiters.remove(&request_id);
@@ -482,7 +503,10 @@ impl ExtensionUiShared {
             document,
         };
         let value = serde_json::to_value(&params).expect("update params serialize");
-        if !self.emit(methods::EXTENSION_UI_UPDATE, value).await {
+        if !self
+            .emit(&handle.session_id, methods::EXTENSION_UI_UPDATE, value)
+            .await
+        {
             return Err(LoomError::cancel());
         }
         Ok(())
@@ -515,7 +539,9 @@ impl ExtensionUiShared {
             reason: reason.clone(),
         };
         let value = serde_json::to_value(&params).expect("close params serialize");
-        let _ = self.emit(methods::EXTENSION_UI_CLOSE, value).await;
+        let _ = self
+            .emit(&handle.session_id, methods::EXTENSION_UI_CLOSE, value)
+            .await;
         if let Some(sender) = sender {
             let _ = sender.send(Err(close_error(reason.as_deref())));
         }
@@ -569,7 +595,9 @@ impl ExtensionUiShared {
                             reason: Some("timeout".to_string()),
                         };
                         let value = serde_json::to_value(&params).expect("close params serialize");
-                        let _ = self.emit(methods::EXTENSION_UI_CLOSE, value).await;
+                        let _ = self
+                            .emit(&handle.session_id, methods::EXTENSION_UI_CLOSE, value)
+                            .await;
                         let _ = sender.send(Err(close_error(Some("timeout"))));
                         Err(close_error(Some("timeout")))
                     }

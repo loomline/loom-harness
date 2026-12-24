@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use loom_core::{ArtifactRef, MediaKind, Message, PendingInteraction};
+use loom_core::{ArtifactRef, CommitSeq, MediaKind, Message, PendingInteraction};
 
 use crate::events::{ExtensionStateSnapshot, SessionInfo, SessionUsageSummary};
 
@@ -9,15 +9,53 @@ pub struct SessionIdResult {
     pub session_id: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Capability summary for a model entry in `model/list`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ModelCapabilitiesSummary {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_modalities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_modalities: Vec<String>,
+    #[serde(default)]
+    pub tool_call: bool,
+    #[serde(default)]
+    pub reasoning: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_levels: Vec<String>,
+    #[serde(default)]
+    pub prompt_caching: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_output: Option<String>,
+}
+
+/// Optional pricing summary (USD per 1M tokens) for a model entry in `model/list`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ModelPricingSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_per_million: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_per_million: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_per_million: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_per_million: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelSummary {
     pub id: String,
     pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<String>,
     pub context_window: usize,
     pub max_output_tokens: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<ModelCapabilitiesSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing: Option<ModelPricingSummary>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelListResult {
     pub models: Vec<ModelSummary>,
 }
@@ -370,6 +408,15 @@ pub struct ActiveTurn {
     pub index: usize,
 }
 
+/// Counts of active detached work keeping a session busy while no turn is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ActiveBackgroundWork {
+    #[serde(default)]
+    pub background_tasks: usize,
+    #[serde(default)]
+    pub subagents: usize,
+}
+
 /// One projected transcript message with its session entry id when persisted.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SnapshotMessage {
@@ -382,19 +429,34 @@ pub struct SnapshotMessage {
 /// Older messages are fetched through `session/history` using `history_cursor`.
 pub const SNAPSHOT_MESSAGE_LIMIT: usize = 200;
 
-/// Point-in-time view of a session used for `session/load`, `session/subscribe`
-/// and `session/resume` responses. `messages` is the newest page of the
-/// projected model-visible transcript (bounded to [`SNAPSHOT_MESSAGE_LIMIT`]
-/// persisted messages plus pending synthesized user messages); pending
-/// interactions must be resolved via `interaction/resolve`.
+/// Point-in-time view of a session used for `session/load`, `session/read`,
+/// `session/subscribe`, and `session/resume` responses. `messages` is the
+/// newest page of the projected client transcript (bounded to
+/// [`SNAPSHOT_MESSAGE_LIMIT`] persisted messages plus pending synthesized user
+/// messages); pending interactions must be resolved via `interaction/resolve`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub session_id: String,
     pub log_epoch: u64,
     pub seq: u64,
+    /// Canonical session-log commit sequence represented by this snapshot.
+    #[serde(default)]
+    pub commit_seq: CommitSeq,
+    /// Current writer fencing epoch recorded on the session log.
+    #[serde(default)]
+    pub writer_epoch: u64,
+    /// Stable branch identifier for this snapshot's projection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<String>,
+    /// Current head (leaf) entry id on the active branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
     pub status: SessionStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_turn: Option<ActiveTurn>,
+    /// Active background tasks and subagents associated with this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_work: Option<ActiveBackgroundWork>,
     #[serde(default)]
     pub info: SessionInfo,
     #[serde(default)]
@@ -424,6 +486,19 @@ pub struct Snapshot {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionLoadResult {
     pub snapshot: Snapshot,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionReadResult {
+    pub snapshot: Snapshot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionContinueResult {
+    pub session_id: String,
+    pub invocation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_invocation_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

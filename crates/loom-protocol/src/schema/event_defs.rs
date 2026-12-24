@@ -179,6 +179,8 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                 ("seq", non_negative_integer()),
                 ("event_id", string()),
                 ("timestamp", non_negative_integer()),
+                ("execution", reference("ExecutionRef")),
+                ("frame", reference("ExecutionFrame")),
                 ("event", reference("SessionEvent")),
             ],
         ),

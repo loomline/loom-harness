@@ -577,7 +577,7 @@ async fn interaction_resolve_reports_unknown_status_without_error() {
     let result = client
         .call(
             "interaction/resolve",
-            json!({"interaction_id": "missing", "resolution": {"type": "approved"}}),
+            json!({"session_id": "missing-session", "interaction_id": "missing", "resolution": {"type": "approved"}}),
         )
         .await;
     assert_eq!(result["status"], "unknown");

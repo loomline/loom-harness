@@ -96,6 +96,7 @@ async fn readonly_lists_respond_while_turn_awaits_approval() {
         .call(
             "interaction/resolve",
             json!({
+                "session_id": session_id,
                 "interaction_id": interaction.id,
                 "resolution": {"type": "approved"}
             }),

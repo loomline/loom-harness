@@ -5,7 +5,7 @@ use crate::params::PROTOCOL_VERSION;
 
 use super::{
     any, array, boolean, enum_strings, error_kinds, integer, non_negative_integer, number, object,
-    one_of, reference, string,
+    one_of, reference, string, tagged_variant,
 };
 
 pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
@@ -445,6 +445,163 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
         ),
     );
     add(
+        "ExecutionRef",
+        object(
+            &["session_id", "agent_id", "invocation_id"],
+            vec![
+                ("session_id", string()),
+                ("branch_id", string()),
+                ("agent_id", string()),
+                ("invocation_id", string()),
+                ("operation_id", string()),
+                ("parent_operation_id", string()),
+            ],
+        ),
+    );
+    add(
+        "OperationKind",
+        one_of(vec![
+            enum_strings(&[
+                "tool",
+                "nested_tool",
+                "command",
+                "extension_callback",
+                "compaction",
+                "web_search",
+            ]),
+            object(&["custom"], vec![("custom", string())]),
+        ]),
+    );
+    add(
+        "ExecutionFrame",
+        one_of(vec![
+            tagged_variant("type", "invocation", &[], vec![]),
+            tagged_variant(
+                "type",
+                "step",
+                &["index"],
+                vec![("index", non_negative_integer())],
+            ),
+            tagged_variant(
+                "type",
+                "model_call",
+                &["model_call_id"],
+                vec![("model_call_id", string())],
+            ),
+            tagged_variant(
+                "type",
+                "model_attempt",
+                &["model_call_id", "attempt"],
+                vec![
+                    ("model_call_id", string()),
+                    ("attempt", non_negative_integer()),
+                ],
+            ),
+            tagged_variant(
+                "type",
+                "operation",
+                &["kind", "attempt"],
+                vec![
+                    ("kind", reference("OperationKind")),
+                    ("attempt", non_negative_integer()),
+                ],
+            ),
+        ]),
+    );
+    add(
+        "ActiveBackgroundWork",
+        object(
+            &["background_tasks", "subagents"],
+            vec![
+                ("background_tasks", non_negative_integer()),
+                ("subagents", non_negative_integer()),
+            ],
+        ),
+    );
+    add(
+        "ModelCapabilitiesSummary",
+        object(
+            &[],
+            vec![
+                ("input_modalities", array(string())),
+                ("output_modalities", array(string())),
+                ("tool_call", boolean()),
+                ("reasoning", boolean()),
+                ("reasoning_levels", array(string())),
+                ("prompt_caching", boolean()),
+                ("structured_output", string()),
+            ],
+        ),
+    );
+    add(
+        "ModelPricingSummary",
+        object(
+            &[],
+            vec![
+                ("input_per_million", number()),
+                ("output_per_million", number()),
+                ("cache_read_per_million", number()),
+                ("cache_write_per_million", number()),
+            ],
+        ),
+    );
+    add(
+        "ModelSummary",
+        object(
+            &["id", "provider", "context_window", "max_output_tokens"],
+            vec![
+                ("id", string()),
+                ("provider", string()),
+                ("api", string()),
+                ("context_window", non_negative_integer()),
+                ("max_output_tokens", non_negative_integer()),
+                ("capabilities", reference("ModelCapabilitiesSummary")),
+                ("pricing", reference("ModelPricingSummary")),
+            ],
+        ),
+    );
+    add(
+        "ModelListResult",
+        object(
+            &["models"],
+            vec![("models", array(reference("ModelSummary")))],
+        ),
+    );
+    add(
+        "PendingInteraction",
+        object(
+            &["id", "kind"],
+            vec![
+                ("id", string()),
+                ("kind", any()),
+                ("session_id", string()),
+                ("invocation_id", string()),
+                ("operation_id", string()),
+                ("attempt", non_negative_integer()),
+                ("argument_digest", string()),
+                ("reason", any()),
+                ("suggestions", array(string())),
+                ("scope_options", array(any())),
+                ("remaining_timeout_ms", non_negative_integer()),
+            ],
+        ),
+    );
+    add(
+        "InteractionResolveParams",
+        object(
+            &["session_id", "interaction_id", "resolution"],
+            vec![
+                ("session_id", string()),
+                ("interaction_id", string()),
+                ("resolution", reference("InteractionResolution")),
+                ("invocation_id", string()),
+                ("operation_id", string()),
+                ("attempt", non_negative_integer()),
+                ("argument_digest", string()),
+            ],
+        ),
+    );
+    add(
         "Snapshot",
         object(
             &[
@@ -460,12 +617,20 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                 ("session_id", string()),
                 ("log_epoch", non_negative_integer()),
                 ("seq", non_negative_integer()),
+                ("commit_seq", non_negative_integer()),
+                ("writer_epoch", non_negative_integer()),
+                ("branch_id", string()),
+                ("head", string()),
                 ("status", enum_strings(&["idle", "running"])),
                 ("active_turn", reference("ActiveTurn")),
+                ("active_work", reference("ActiveBackgroundWork")),
                 ("info", reference("SessionInfo")),
                 ("messages", array(reference("SnapshotMessage"))),
                 ("history_cursor", string()),
-                ("pending_interactions", array(any())),
+                (
+                    "pending_interactions",
+                    array(reference("PendingInteraction")),
+                ),
                 ("usage", reference("SessionUsageSummary")),
                 (
                     "extension_states",
@@ -483,6 +648,37 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
     add(
         "SessionLoadResult",
         object(&["snapshot"], vec![("snapshot", reference("Snapshot"))]),
+    );
+    add(
+        "SessionReadParams",
+        object(&["session_id"], vec![("session_id", string())]),
+    );
+    add(
+        "SessionReadResult",
+        object(&["snapshot"], vec![("snapshot", reference("Snapshot"))]),
+    );
+    add(
+        "SessionContinueParams",
+        object(
+            &["session_id"],
+            vec![
+                ("session_id", string()),
+                ("recovery_note", string()),
+                ("client_request_id", string()),
+                ("expected_revision", non_negative_integer()),
+            ],
+        ),
+    );
+    add(
+        "SessionContinueResult",
+        object(
+            &["session_id", "invocation_id"],
+            vec![
+                ("session_id", string()),
+                ("invocation_id", string()),
+                ("parent_invocation_id", string()),
+            ],
+        ),
     );
     add(
         "SessionSubscribeResult",

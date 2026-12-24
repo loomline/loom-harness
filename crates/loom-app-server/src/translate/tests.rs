@@ -68,6 +68,8 @@ fn serialize_wire_len(event: &SessionEvent) -> usize {
         seq: 1,
         event_id: "event-1".into(),
         timestamp: 1,
+        execution: None,
+        frame: None,
         event: event.clone(),
     };
     serde_json::to_vec(&params).expect("serialize event").len()

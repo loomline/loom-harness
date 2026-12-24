@@ -64,6 +64,8 @@ fn session_switch_leaf_params_and_result_roundtrip() {
         session_id: "s1".into(),
         entry_id: "u1".into(),
         summarize: true,
+        client_request_id: None,
+        expected_revision: None,
     };
     let value = serde_json::to_value(&params).unwrap();
     assert_eq!(

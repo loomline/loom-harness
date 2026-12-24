@@ -35,25 +35,26 @@ pub use params::{
     InitializeParams, InitializeResult, InteractionResolveParams, MAX_FILE_SEARCH_LIMIT,
     MAX_FILE_SEARCH_QUERY_BYTES, MAX_SESSION_HISTORY_LIMIT, ModelListParams, PROTOCOL_VERSION,
     PromptContent, ServerCapabilities, ServerInfo, SessionCancelParams, SessionCompactParams,
-    SessionCreateParams, SessionDeleteParams, SessionForkParams, SessionHistoryParams,
-    SessionListParams, SessionLoadParams, SessionPlanParams, SessionPromptParams,
-    SessionResumeParams, SessionSetModelParams, SessionSetNameParams,
-    SessionSetPermissionModeParams, SessionSetThinkingParams, SessionSubscribeParams,
-    SessionSwitchLeafParams, SessionTreeParams, SessionUnsubscribeParams, StreamingBehavior,
-    StreamingCapabilities, WorkspaceInfo,
+    SessionContinueParams, SessionCreateParams, SessionDeleteParams, SessionForkParams,
+    SessionHistoryParams, SessionListParams, SessionLoadParams, SessionPlanParams,
+    SessionPromptParams, SessionReadParams, SessionResumeParams, SessionSetModelParams,
+    SessionSetNameParams, SessionSetPermissionModeParams, SessionSetThinkingParams,
+    SessionSubscribeParams, SessionSwitchLeafParams, SessionTreeParams, SessionUnsubscribeParams,
+    StreamingBehavior, StreamingCapabilities, WorkspaceInfo,
 };
 pub use results::{
-    ActiveTurn, ArtifactReadResult, AttachmentAbortResult, AttachmentBeginResult,
-    AttachmentBeginState, AttachmentChunkResult, AttachmentCommitResult, AttachmentRef,
-    CancelStatus, CommandAction, CommandActionKind, CommandInfo, CommandKind, CommandListResult,
-    CommandOutputAction, CommandRunResult, CompactStatus, DiagnosticSeverity, ExtensionInfo,
-    ExtensionListResult, ExtensionReloadResult, FileSearchCancelResult, FileSearchMatch,
-    FileSearchResult, InteractionResolveResult, InteractionResolveStatus, ModelListResult,
-    ModelSummary, ResourceDiagnosticInfo, SNAPSHOT_MESSAGE_LIMIT, SessionCancelResult,
-    SessionCompactResult, SessionDeleteResult, SessionForkResult, SessionHistoryResult,
+    ActiveBackgroundWork, ActiveTurn, ArtifactReadResult, AttachmentAbortResult,
+    AttachmentBeginResult, AttachmentBeginState, AttachmentChunkResult, AttachmentCommitResult,
+    AttachmentRef, CancelStatus, CommandAction, CommandActionKind, CommandInfo, CommandKind,
+    CommandListResult, CommandOutputAction, CommandRunResult, CompactStatus, DiagnosticSeverity,
+    ExtensionInfo, ExtensionListResult, ExtensionReloadResult, FileSearchCancelResult,
+    FileSearchMatch, FileSearchResult, InteractionResolveResult, InteractionResolveStatus,
+    ModelCapabilitiesSummary, ModelListResult, ModelPricingSummary, ModelSummary,
+    ResourceDiagnosticInfo, SNAPSHOT_MESSAGE_LIMIT, SessionCancelResult, SessionCompactResult,
+    SessionContinueResult, SessionDeleteResult, SessionForkResult, SessionHistoryResult,
     SessionIdResult, SessionListEntry, SessionListResult, SessionLoadResult, SessionPlanResult,
-    SessionPromptResult, SessionRelationship, SessionSetModelResult, SessionSetNameResult,
-    SessionSetPermissionModeResult, SessionSetThinkingResult, SessionStatus,
+    SessionPromptResult, SessionReadResult, SessionRelationship, SessionSetModelResult,
+    SessionSetNameResult, SessionSetPermissionModeResult, SessionSetThinkingResult, SessionStatus,
     SessionSubscribeResult, SessionSwitchLeafResult, SessionTreeNode, SessionTreeResult,
     SessionUnsubscribeResult, Snapshot, SnapshotMessage,
 };
@@ -61,10 +62,11 @@ pub use results::{
 /// Re-exported core contract types so protocol-only clients (such as the
 /// terminal frontend) do not need a direct `loom-core` dependency.
 pub use loom_core::{
-    AgentEndReason, ArtifactRef, CompactionOutcome, CompactionTrigger, ContentBlock, ContextTrust,
-    ErrorKind, InteractionKind, InteractionResolution, LoomError, MediaKind, MediaSource, Message,
-    MessageProvenance, PendingInteraction, PermissionMode, RetryOutcome, Role, StopReason,
-    ToolResult, Usage,
+    AgentEndReason, ApprovalReason, ArtifactRef, CommitSeq, CompactionOutcome, CompactionTrigger,
+    ContentBlock, ContextTrust, ErrorKind, ExecutionFrame, ExecutionRef, GrantScope,
+    InteractionKind, InteractionResolution, LoomError, MediaKind, MediaSource, Message,
+    MessageProvenance, OperationKind, PendingInteraction, PermissionMode, RetryOutcome, Role,
+    StopReason, ToolResult, Usage,
 };
 pub use schema::{protocol_schema, protocol_schema_json};
 pub use ui::{

@@ -229,14 +229,20 @@ impl ControlEnv {
                 ModelSummary {
                     id: "control-a".to_string(),
                     provider: "mock".to_string(),
+                    api: None,
                     context_window: 1000,
                     max_output_tokens: 100,
+                    capabilities: None,
+                    pricing: None,
                 },
                 ModelSummary {
                     id: "control-b".to_string(),
                     provider: "mock".to_string(),
+                    api: None,
                     context_window: 2000,
                     max_output_tokens: 200,
+                    capabilities: None,
+                    pricing: None,
                 },
             ],
         });
@@ -673,8 +679,11 @@ async fn model_list_closure_and_backend_sources() {
         vec![ModelSummary {
             id: "closure-model".to_string(),
             provider: "closure".to_string(),
+            api: None,
             context_window: 4096,
             max_output_tokens: 512,
+            capabilities: None,
+            pricing: None,
         }]
     });
     let config = env.config().with_models(catalog);

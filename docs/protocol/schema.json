@@ -2,6 +2,23 @@
   "$id": "https://loom.dev/protocol/schema/1.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "definitions": {
+    "ActiveBackgroundWork": {
+      "properties": {
+        "background_tasks": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "subagents": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "background_tasks",
+        "subagents"
+      ],
+      "type": "object"
+    },
     "ActiveTurn": {
       "properties": {
         "index": {
@@ -213,6 +230,120 @@
       ],
       "type": "string"
     },
+    "ExecutionFrame": {
+      "oneOf": [
+        {
+          "properties": {
+            "type": {
+              "const": "invocation"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "index": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "step"
+            }
+          },
+          "required": [
+            "type",
+            "index"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "model_call_id": {
+              "type": "string"
+            },
+            "type": {
+              "const": "model_call"
+            }
+          },
+          "required": [
+            "type",
+            "model_call_id"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "attempt": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "model_call_id": {
+              "type": "string"
+            },
+            "type": {
+              "const": "model_attempt"
+            }
+          },
+          "required": [
+            "type",
+            "model_call_id",
+            "attempt"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "attempt": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "$ref": "#/definitions/OperationKind"
+            },
+            "type": {
+              "const": "operation"
+            }
+          },
+          "required": [
+            "type",
+            "kind",
+            "attempt"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ExecutionRef": {
+      "properties": {
+        "agent_id": {
+          "type": "string"
+        },
+        "branch_id": {
+          "type": "string"
+        },
+        "invocation_id": {
+          "type": "string"
+        },
+        "operation_id": {
+          "type": "string"
+        },
+        "parent_operation_id": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "agent_id",
+        "invocation_id"
+      ],
+      "type": "object"
+    },
     "ExtensionReloadResult": {
       "properties": {
         "diagnostics": {
@@ -418,6 +549,38 @@
           "type": "object"
         }
       ]
+    },
+    "InteractionResolveParams": {
+      "properties": {
+        "argument_digest": {
+          "type": "string"
+        },
+        "attempt": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "interaction_id": {
+          "type": "string"
+        },
+        "invocation_id": {
+          "type": "string"
+        },
+        "operation_id": {
+          "type": "string"
+        },
+        "resolution": {
+          "$ref": "#/definitions/InteractionResolution"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "interaction_id",
+        "resolution"
+      ],
+      "type": "object"
     },
     "JsonRpcErrorResponse": {
       "properties": {
@@ -714,6 +877,106 @@
         }
       ]
     },
+    "ModelCapabilitiesSummary": {
+      "properties": {
+        "input_modalities": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "output_modalities": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "prompt_caching": {
+          "type": "boolean"
+        },
+        "reasoning": {
+          "type": "boolean"
+        },
+        "reasoning_levels": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "structured_output": {
+          "type": "string"
+        },
+        "tool_call": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "ModelListResult": {
+      "properties": {
+        "models": {
+          "items": {
+            "$ref": "#/definitions/ModelSummary"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "models"
+      ],
+      "type": "object"
+    },
+    "ModelPricingSummary": {
+      "properties": {
+        "cache_read_per_million": {
+          "type": "number"
+        },
+        "cache_write_per_million": {
+          "type": "number"
+        },
+        "input_per_million": {
+          "type": "number"
+        },
+        "output_per_million": {
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "ModelSummary": {
+      "properties": {
+        "api": {
+          "type": "string"
+        },
+        "capabilities": {
+          "$ref": "#/definitions/ModelCapabilitiesSummary"
+        },
+        "context_window": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "id": {
+          "type": "string"
+        },
+        "max_output_tokens": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pricing": {
+          "$ref": "#/definitions/ModelPricingSummary"
+        },
+        "provider": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "provider",
+        "context_window",
+        "max_output_tokens"
+      ],
+      "type": "object"
+    },
     "NotificationMethod": {
       "enum": [
         "session/event",
@@ -722,6 +985,76 @@
         "extension/ui/close"
       ],
       "type": "string"
+    },
+    "OperationKind": {
+      "oneOf": [
+        {
+          "enum": [
+            "tool",
+            "nested_tool",
+            "command",
+            "extension_callback",
+            "compaction",
+            "web_search"
+          ],
+          "type": "string"
+        },
+        {
+          "properties": {
+            "custom": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "custom"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "PendingInteraction": {
+      "properties": {
+        "argument_digest": {
+          "type": "string"
+        },
+        "attempt": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "id": {
+          "type": "string"
+        },
+        "invocation_id": {
+          "type": "string"
+        },
+        "kind": {},
+        "operation_id": {
+          "type": "string"
+        },
+        "reason": {},
+        "remaining_timeout_ms": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "scope_options": {
+          "items": {},
+          "type": "array"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "suggestions": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "kind"
+      ],
+      "type": "object"
     },
     "ProtocolVersion": {
       "const": 1
@@ -745,9 +1078,11 @@
         "model/list",
         "session/create",
         "session/load",
+        "session/read",
         "session/subscribe",
         "session/unsubscribe",
         "session/resume",
+        "session/continue",
         "session/prompt",
         "session/cancel",
         "session/compact",
@@ -937,6 +1272,45 @@
       "required": [
         "name",
         "version"
+      ],
+      "type": "object"
+    },
+    "SessionContinueParams": {
+      "properties": {
+        "client_request_id": {
+          "type": "string"
+        },
+        "expected_revision": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "recovery_note": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "SessionContinueResult": {
+      "properties": {
+        "invocation_id": {
+          "type": "string"
+        },
+        "parent_invocation_id": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "invocation_id"
       ],
       "type": "object"
     },
@@ -1411,6 +1785,12 @@
         "event_id": {
           "type": "string"
         },
+        "execution": {
+          "$ref": "#/definitions/ExecutionRef"
+        },
+        "frame": {
+          "$ref": "#/definitions/ExecutionFrame"
+        },
         "log_epoch": {
           "minimum": 0,
           "type": "integer"
@@ -1488,6 +1868,28 @@
       ],
       "type": "object"
     },
+    "SessionReadParams": {
+      "properties": {
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "SessionReadResult": {
+      "properties": {
+        "snapshot": {
+          "$ref": "#/definitions/Snapshot"
+        }
+      },
+      "required": [
+        "snapshot"
+      ],
+      "type": "object"
+    },
     "SessionSubscribeResult": {
       "properties": {
         "replayed": {
@@ -1538,11 +1940,24 @@
         "active_turn": {
           "$ref": "#/definitions/ActiveTurn"
         },
+        "active_work": {
+          "$ref": "#/definitions/ActiveBackgroundWork"
+        },
+        "branch_id": {
+          "type": "string"
+        },
+        "commit_seq": {
+          "minimum": 0,
+          "type": "integer"
+        },
         "extension_states": {
           "items": {
             "$ref": "#/definitions/ExtensionStateSnapshot"
           },
           "type": "array"
+        },
+        "head": {
+          "type": "string"
         },
         "history_cursor": {
           "type": "string"
@@ -1561,7 +1976,9 @@
           "type": "array"
         },
         "pending_interactions": {
-          "items": {},
+          "items": {
+            "$ref": "#/definitions/PendingInteraction"
+          },
           "type": "array"
         },
         "seq": {
@@ -1598,6 +2015,10 @@
         },
         "usage": {
           "$ref": "#/definitions/SessionUsageSummary"
+        },
+        "writer_epoch": {
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "required": [
@@ -1936,9 +2357,11 @@
     "model/list",
     "session/create",
     "session/load",
+    "session/read",
     "session/subscribe",
     "session/unsubscribe",
     "session/resume",
+    "session/continue",
     "session/prompt",
     "session/cancel",
     "session/compact",

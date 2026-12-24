@@ -187,12 +187,19 @@ pub async fn run_headless(
                 if !protocol_event.is_transient() {
                     seq += 1;
                 }
+                let (execution, frame) = loom_app_server::ownership::event_correlation(
+                    &session_id,
+                    None,
+                    &protocol_event,
+                );
                 let params = SessionEventParams {
                     session_id: session_id.clone(),
                     log_epoch: 1,
                     seq,
                     event_id: Uuid::new_v4().simple().to_string(),
                     timestamp: now_unix_ms(),
+                    execution: Some(execution),
+                    frame: Some(frame),
                     event: protocol_event,
                 };
                 let line = match serde_json::to_string(&params) {

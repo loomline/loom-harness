@@ -123,15 +123,57 @@ fn protocol_ui_state(
     )
 }
 
-/// Maps a model catalog to the protocol `model/list` summary shape.
+/// Maps a model catalog to the protocol `model/list` summary shape, including
+/// wire `api`, `capabilities`, and optional `pricing`.
 pub fn model_list_summaries(catalog: &ModelCatalog) -> Vec<ModelSummary> {
+    use loom_protocol::results::{ModelCapabilitiesSummary, ModelPricingSummary};
     catalog
         .iter()
-        .map(|info| ModelSummary {
-            id: info.id.clone(),
-            provider: info.provider.clone(),
-            context_window: info.effective.context_window,
-            max_output_tokens: info.effective.max_output_tokens,
+        .map(|info| {
+            let eff = &info.effective;
+            let reasoning_levels = if eff.reasoning {
+                vec!["low", "medium", "high"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let structured_output = match eff.structured_output {
+                loom_providers::StructuredOutputSupport::Native => Some("native".to_string()),
+                loom_providers::StructuredOutputSupport::Tool => Some("tool".to_string()),
+                loom_providers::StructuredOutputSupport::None => Some("none".to_string()),
+            };
+            ModelSummary {
+                id: info.id.clone(),
+                provider: info.provider.clone(),
+                api: Some(info.effective_api().as_str().to_string()),
+                context_window: eff.context_window,
+                max_output_tokens: eff.max_output_tokens,
+                capabilities: Some(ModelCapabilitiesSummary {
+                    input_modalities: eff
+                        .input_modalities
+                        .iter()
+                        .map(|m| m.name().to_string())
+                        .collect(),
+                    output_modalities: eff
+                        .output_modalities
+                        .iter()
+                        .map(|m| m.name().to_string())
+                        .collect(),
+                    tool_call: eff.tool_call,
+                    reasoning: eff.reasoning,
+                    reasoning_levels,
+                    prompt_caching: eff.prompt_caching,
+                    structured_output,
+                }),
+                pricing: eff.pricing.as_ref().map(|p| ModelPricingSummary {
+                    input_per_million: p.input_per_million,
+                    output_per_million: p.output_per_million,
+                    cache_read_per_million: p.cache_read_per_million,
+                    cache_write_per_million: p.cache_write_per_million,
+                }),
+            }
         })
         .collect()
 }
@@ -497,6 +539,16 @@ impl SessionBackend for RuntimeSessionBackend {
 
     fn is_session_idle(&self) -> bool {
         self.session.is_session_idle()
+    }
+
+    fn active_work(&self) -> (usize, usize) {
+        #[cfg(feature = "tasks")]
+        let background_tasks = self.session.task_registry().map_or(0, |registry| {
+            registry.active_count(self.session.session_id())
+        });
+        #[cfg(not(feature = "tasks"))]
+        let background_tasks = 0;
+        (background_tasks, 0)
     }
 
     async fn call_extension_rpc(

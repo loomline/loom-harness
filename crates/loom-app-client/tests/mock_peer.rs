@@ -77,6 +77,8 @@ fn session_event(session_id: &str, seq: u64, event_id: &str, event: SessionEvent
         seq,
         event_id: event_id.to_string(),
         timestamp: 100 + seq,
+        execution: None,
+        frame: None,
         event,
     })
     .expect("serialize session event")

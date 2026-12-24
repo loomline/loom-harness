@@ -17,6 +17,7 @@ fn command_and_extension_params_roundtrip() {
                 session_id: "s1".into(),
                 name: "review".into(),
                 arguments: "--staged".into(),
+                client_request_id: None,
             })
             .unwrap(),
             json!({"session_id": "s1", "name": "review", "arguments": "--staged"}),
@@ -327,7 +328,7 @@ fn method_names_are_listed_for_feature_detection() {
             "methods::ALL missing {method}"
         );
     }
-    assert_eq!(methods::ALL.len(), 34);
+    assert_eq!(methods::ALL.len(), 36);
 }
 
 #[test]

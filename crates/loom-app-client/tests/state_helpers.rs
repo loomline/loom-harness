@@ -14,8 +14,13 @@ fn snapshot(
         session_id: session_id.to_string(),
         log_epoch,
         seq,
+        commit_seq: Default::default(),
+        writer_epoch: 0,
+        branch_id: None,
+        head: None,
         status: SessionStatus::Idle,
         active_turn: None,
+        active_work: None,
         info: SessionInfo::default(),
         messages: Vec::<SnapshotMessage>::new(),
         history_cursor: None,
@@ -44,6 +49,8 @@ fn event_with_epoch(
         seq,
         event_id: format!("e{seq}"),
         timestamp: seq,
+        execution: None,
+        frame: None,
         event,
     }
 }
