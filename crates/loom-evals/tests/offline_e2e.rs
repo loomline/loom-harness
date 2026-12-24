@@ -27,8 +27,8 @@ use loom_embed::{
 };
 use loom_evals::run_paths;
 use loom_providers::{
-    Modality, build_anthropic_messages_request_with_cache, build_openai_request,
-    build_responses_request,
+    Modality, build_anthropic_messages_request_with_cache, build_openai_chat_request,
+    build_openai_responses_request,
 };
 use loom_runtime::PermissionOverlayFn;
 use loom_testing::{
@@ -505,11 +505,11 @@ fn cross_provider_wire_prompt_cache_hit_ratio_exceeds_ninety_percent() {
         .collect();
     let openai_chat: Vec<Value> = requests
         .iter()
-        .map(|req| build_openai_request(req).unwrap())
+        .map(|req| build_openai_chat_request(req).unwrap())
         .collect();
     let openai_responses: Vec<Value> = requests
         .iter()
-        .map(|req| build_responses_request(req).unwrap())
+        .map(|req| build_openai_responses_request(req).unwrap())
         .collect();
 
     for (name, format, wire) in [

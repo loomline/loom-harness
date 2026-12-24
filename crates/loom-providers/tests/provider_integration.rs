@@ -5,7 +5,7 @@ use loom_core::{
 };
 use loom_providers::{
     ANTHROPIC_MAX_IMAGE_BYTES, AnthropicMessagesProvider, Modality, ModelCapabilities,
-    ModelCatalog, ModelInfo, ModelPricing, OPENAI_MAX_IMAGE_BYTES, OpenAiProvider,
+    ModelCatalog, ModelInfo, ModelPricing, OPENAI_MAX_IMAGE_BYTES, OpenAiChatProvider,
     validate_request_images,
 };
 use serde_json::json;
@@ -364,7 +364,7 @@ async fn providers_reject_invalid_image_without_network() {
         other => panic!("expected provider error, got {other:?}"),
     }
 
-    let openai = OpenAiProvider::new("test-key").with_base_url("http://127.0.0.1:9/v1");
+    let openai = OpenAiChatProvider::new("test-key").with_base_url("http://127.0.0.1:9/v1");
     let event = openai.stream(request).next().await.unwrap();
     match event {
         ModelEvent::Error(error) => {
@@ -435,7 +435,7 @@ async fn http_400_context_overflow_maps_to_context_overflow() {
         })))
         .mount(&server)
         .await;
-    let provider = OpenAiProvider::new("test-key").with_base_url(server.uri());
+    let provider = OpenAiChatProvider::new("test-key").with_base_url(server.uri());
     let events: Vec<ModelEvent> = provider.stream(text_request("gpt-4o")).collect().await;
     assert!(matches!(
         events.as_slice(),
@@ -479,7 +479,7 @@ async fn sse_error_frames_classify_context_overflow() {
         .respond_with(sse_template(sse))
         .mount(&server)
         .await;
-    let provider = OpenAiProvider::new("test-key").with_base_url(server.uri());
+    let provider = OpenAiChatProvider::new("test-key").with_base_url(server.uri());
     let events: Vec<ModelEvent> = provider.stream(text_request("gpt-4o")).collect().await;
     match events.as_slice() {
         [ModelEvent::Error(error)] => {
@@ -526,7 +526,7 @@ async fn normal_sse_error_stays_upstream_error() {
         .respond_with(sse_template(sse))
         .mount(&server)
         .await;
-    let provider = OpenAiProvider::new("test-key").with_base_url(server.uri());
+    let provider = OpenAiChatProvider::new("test-key").with_base_url(server.uri());
     let events: Vec<ModelEvent> = provider.stream(text_request("gpt-4o")).collect().await;
     match events.as_slice() {
         [ModelEvent::Error(error)] => {

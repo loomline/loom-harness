@@ -3,7 +3,7 @@ use loom_core::{
     CancellationToken, ContentBlock, Message, ModelEvent, ModelParams, ModelProvider, ModelRequest,
     StopReason, Usage,
 };
-use loom_providers::{AnthropicMessagesProvider, OpenAiProvider};
+use loom_providers::{AnthropicMessagesProvider, OpenAiChatProvider};
 use serde_json::{Value, json};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -216,7 +216,8 @@ data: [DONE]
         .mount(&server)
         .await;
 
-    let provider = OpenAiProvider::new("test-key").with_base_url(format!("{}/v1", server.uri()));
+    let provider =
+        OpenAiChatProvider::new("test-key").with_base_url(format!("{}/v1", server.uri()));
     let events: Vec<ModelEvent> = provider.stream(openai_request("gpt-4o")).collect().await;
 
     let expected = vec![
@@ -354,7 +355,8 @@ async fn pre_cancelled_openai_request_yields_no_events() {
         .mount(&server)
         .await;
 
-    let provider = OpenAiProvider::new("test-key").with_base_url(format!("{}/v1", server.uri()));
+    let provider =
+        OpenAiChatProvider::new("test-key").with_base_url(format!("{}/v1", server.uri()));
     let request = openai_request("gpt-4o");
     request.attempt.cancel.cancel();
     let events: Vec<ModelEvent> = provider.stream(request).collect().await;

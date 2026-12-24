@@ -10,12 +10,12 @@ use serde_json::Value;
 
 use crate::auth::{AuthProvider, ProviderAuth};
 use crate::catalog::{ModelCapabilities, ModelCatalog, WireApi};
-use crate::compat::OpenAiCompat;
 use crate::hooks::RequestHeaderHook;
+use crate::openai::chat::OpenAiChatCompat;
 
 /// Option key controlling Anthropic-style ephemeral prompt caching breakpoints.
 pub const OPTION_PROMPT_CACHE: &str = "prompt_cache";
-/// Option key carrying serialized [`OpenAiCompat`] gateway compatibility switches.
+/// Option key carrying serialized [`OpenAiChatCompat`] gateway compatibility switches.
 pub const OPTION_COMPAT: &str = "compat";
 
 /// Wire-agnostic configuration for a single provider endpoint.
@@ -74,12 +74,12 @@ impl ProviderConfig {
         })
     }
 
-    pub fn with_openai_compat(self, compat: &OpenAiCompat) -> Self {
-        let value = serde_json::to_value(compat).expect("OpenAiCompat serializes to JSON");
+    pub fn with_openai_chat_compat(self, compat: &OpenAiChatCompat) -> Self {
+        let value = serde_json::to_value(compat).expect("OpenAiChatCompat serializes to JSON");
         self.with_option(OPTION_COMPAT, value)
     }
 
-    pub fn openai_compat(&self) -> Result<Option<OpenAiCompat>, LoomError> {
+    pub fn openai_chat_compat(&self) -> Result<Option<OpenAiChatCompat>, LoomError> {
         let Some(value) = self.option(OPTION_COMPAT) else {
             return Ok(None);
         };

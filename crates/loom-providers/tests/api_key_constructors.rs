@@ -1,6 +1,6 @@
 use futures::StreamExt;
 use loom_core::{CancellationToken, Message, ModelEvent, ModelParams, ModelProvider, ModelRequest};
-use loom_providers::{AnthropicMessagesProvider, OpenAiProvider, OpenAiResponsesProvider};
+use loom_providers::{AnthropicMessagesProvider, OpenAiChatProvider, OpenAiResponsesProvider};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -27,7 +27,7 @@ fn from_api_key_mirrors_env_default_base_urls() {
         "https://api.anthropic.com"
     );
     assert_eq!(
-        OpenAiProvider::from_api_key("key").base_url(),
+        OpenAiChatProvider::from_api_key("key").base_url(),
         "https://api.openai.com/v1"
     );
     assert_eq!(
@@ -78,7 +78,7 @@ async fn openai_from_api_key_with_custom_base_url() {
         .mount(&server)
         .await;
 
-    let provider = OpenAiProvider::from_api_key("explicit-openai-key")
+    let provider = OpenAiChatProvider::from_api_key("explicit-openai-key")
         .with_base_url(format!("{}/v1/", server.uri()));
     let events: Vec<ModelEvent> = provider.stream(request()).collect().await;
     assert!(

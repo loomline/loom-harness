@@ -2,7 +2,7 @@ use loom_core::{
     CancellationToken, ContentBlock, Message, ModelParams, ModelRequest, Role, ThinkingConfig,
     ToolDefinition,
 };
-use loom_providers::{build_anthropic_messages_request, build_openai_request};
+use loom_providers::{build_anthropic_messages_request, build_openai_chat_request};
 use serde_json::json;
 
 fn request(
@@ -370,7 +370,7 @@ fn openai_request_mapping_full() {
         ..Default::default()
     };
     let req = request_with_system(Some("canonical system"), messages, tools, params);
-    let body = build_openai_request(&req).unwrap();
+    let body = build_openai_chat_request(&req).unwrap();
 
     assert_eq!(body["model"], "test-model");
     assert_eq!(body["stream"], true);
@@ -454,7 +454,7 @@ fn openai_request_mapping_full() {
 
 #[test]
 fn openai_request_optional_params_and_plain_user_and_no_tools() {
-    let body = build_openai_request(&request(
+    let body = build_openai_chat_request(&request(
         vec![Message::user("only text")],
         vec![],
         ModelParams::default(),
@@ -603,7 +603,7 @@ fn openai_system_prepended_legacy_system_ignored_hint_text_and_custom_skipped() 
             synthetic: false,
         }]),
     ];
-    let body = build_openai_request(&request_with_system(
+    let body = build_openai_chat_request(&request_with_system(
         Some("canonical system"),
         messages,
         vec![],
@@ -640,7 +640,7 @@ fn openai_system_prepended_legacy_system_ignored_hint_text_and_custom_skipped() 
 
     // With no request.system, no system message is emitted even if legacy
     // Role::System messages are present.
-    let body = build_openai_request(&request_with_system(
+    let body = build_openai_chat_request(&request_with_system(
         None,
         vec![Message::system("legacy only"), Message::user("hello")],
         vec![],
@@ -660,7 +660,7 @@ fn openai_request_maps_response_schema_to_response_format() {
         "properties": {"answer": {"type": "integer"}},
         "required": ["answer"]
     });
-    let body = build_openai_request(&request(
+    let body = build_openai_chat_request(&request(
         vec![Message::user("hello")],
         vec![],
         ModelParams {
@@ -685,7 +685,7 @@ fn openai_request_maps_response_schema_to_response_format() {
 
 #[test]
 fn openai_request_without_response_schema_has_no_response_format() {
-    let body = build_openai_request(&request(
+    let body = build_openai_chat_request(&request(
         vec![Message::user("hello")],
         vec![],
         ModelParams::default(),
@@ -750,7 +750,8 @@ fn openai_request_replays_thinking_in_its_stream_reasoning_field() {
             ContentBlock::text("done"),
         ]),
     ];
-    let body = build_openai_request(&request(messages, vec![], ModelParams::default())).unwrap();
+    let body =
+        build_openai_chat_request(&request(messages, vec![], ModelParams::default())).unwrap();
     let messages = body["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 4);
     assert_eq!(messages[0]["role"], "assistant");
@@ -773,7 +774,7 @@ fn openai_request_uses_developer_role_and_max_completion_tokens_for_reasoning() 
         }),
         ..Default::default()
     };
-    let body = build_openai_request(&request_with_system(
+    let body = build_openai_chat_request(&request_with_system(
         Some("sys"),
         vec![Message::user("hi")],
         vec![],
@@ -791,7 +792,7 @@ fn openai_request_uses_developer_role_and_max_completion_tokens_for_reasoning() 
         max_tokens: Some(64),
         ..Default::default()
     };
-    let body = build_openai_request(&request_with_system(
+    let body = build_openai_chat_request(&request_with_system(
         Some("sys"),
         vec![Message::user("hi")],
         vec![],

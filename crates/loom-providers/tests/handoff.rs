@@ -1,6 +1,6 @@
 use loom_core::{CancellationToken, ContentBlock, Message, ModelParams, ModelRequest, ToolChoice};
 use loom_providers::{
-    build_anthropic_messages_request, build_openai_request, build_responses_request,
+    build_anthropic_messages_request, build_openai_chat_request, build_openai_responses_request,
 };
 use serde_json::{Value, json};
 
@@ -115,15 +115,15 @@ fn openai_and_responses_keep_same_source_behavior_and_drop_foreign_thinking() {
     };
 
     let chat_same =
-        build_openai_request(&request_with(Some("openai"), Some("gpt-4o"), "gpt-4o")).unwrap();
-    let chat_legacy = build_openai_request(&request_with(None, None, "gpt-4o")).unwrap();
+        build_openai_chat_request(&request_with(Some("openai"), Some("gpt-4o"), "gpt-4o")).unwrap();
+    let chat_legacy = build_openai_chat_request(&request_with(None, None, "gpt-4o")).unwrap();
     // OpenAI adapters never serialize thinking blocks; same-source and legacy
     // bodies stay identical, while foreign-source messages still keep text/tools.
     assert_eq!(chat_same, chat_legacy);
     assert!(!chat_same.to_string().contains("thought text"));
     assert!(!chat_same.to_string().contains("sig_foreign"));
 
-    let chat_foreign = build_openai_request(&request_with(
+    let chat_foreign = build_openai_chat_request(&request_with(
         Some("anthropic"),
         Some("claude-sonnet-4-5"),
         "gpt-4o",
@@ -143,18 +143,19 @@ fn openai_and_responses_keep_same_source_behavior_and_drop_foreign_thinking() {
         Value::String("read".into())
     );
 
-    let responses_same = build_responses_request(&request_with(
+    let responses_same = build_openai_responses_request(&request_with(
         Some("openai-responses"),
         Some("gpt-4.1"),
         "gpt-4.1",
     ))
     .unwrap();
-    let responses_legacy = build_responses_request(&request_with(None, None, "gpt-4.1")).unwrap();
+    let responses_legacy =
+        build_openai_responses_request(&request_with(None, None, "gpt-4.1")).unwrap();
     assert_eq!(responses_same, responses_legacy);
     assert!(!responses_same.to_string().contains("thought text"));
     assert!(!responses_same.to_string().contains("sig_foreign"));
 
-    let responses_foreign = build_responses_request(&request_with(
+    let responses_foreign = build_openai_responses_request(&request_with(
         Some("anthropic"),
         Some("claude-sonnet-4-5"),
         "gpt-4.1",
@@ -183,9 +184,9 @@ fn openai_request_bodies_ignore_thinking_for_metadata_and_legacy_messages() {
     ] {
         let mut request = conversation(provider, model, Some(("thought", Some("sig"))));
         request.model = "gpt-4o".into();
-        let chat = build_openai_request(&request).unwrap();
+        let chat = build_openai_chat_request(&request).unwrap();
         assert!(!chat.to_string().contains("thought"));
-        let responses = build_responses_request(&request).unwrap();
+        let responses = build_openai_responses_request(&request).unwrap();
         assert!(!responses.to_string().contains("thought"));
     }
 }
@@ -194,8 +195,8 @@ fn openai_request_bodies_ignore_thinking_for_metadata_and_legacy_messages() {
 fn tool_choice_none_is_supported_by_all_adapters_for_handoff() {
     for body in [
         build_anthropic_messages_request(&request_with_choice(ToolChoice::None)).unwrap(),
-        build_openai_request(&request_with_choice(ToolChoice::None)).unwrap(),
-        build_responses_request(&request_with_choice(ToolChoice::None)).unwrap(),
+        build_openai_chat_request(&request_with_choice(ToolChoice::None)).unwrap(),
+        build_openai_responses_request(&request_with_choice(ToolChoice::None)).unwrap(),
     ] {
         assert!(body.get("tool_choice").is_some());
     }

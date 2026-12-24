@@ -1,9 +1,26 @@
-//! Provider-owned default model catalogs. Each adapter declares the models it
-//! ships with; `ModelCatalog::builtin()` composes these definitions.
+use super::chat::OpenAiChatProvider;
+use super::responses::OpenAiResponsesProvider;
+use crate::catalog::{
+    Modality, ModelCapabilities, ModelInfo, ModelPricing, StructuredOutputSupport, WireApi,
+};
 
-use crate::catalog::{ModelInfo, ModelPricing, WireApi, openai_capabilities};
-use crate::openai::OpenAiProvider;
-use crate::openai_responses::OpenAiResponsesProvider;
+fn openai_capabilities(
+    context_window: usize,
+    max_output_tokens: usize,
+    pricing: ModelPricing,
+) -> ModelCapabilities {
+    ModelCapabilities {
+        context_window,
+        max_output_tokens,
+        input_modalities: vec![Modality::Text, Modality::Image],
+        output_modalities: vec![Modality::Text],
+        tool_call: true,
+        reasoning: false,
+        prompt_caching: true,
+        structured_output: StructuredOutputSupport::Native,
+        pricing: Some(pricing),
+    }
+}
 
 fn openai_default_models(provider: &str, api: WireApi) -> Vec<ModelInfo> {
     vec![
@@ -55,9 +72,9 @@ fn openai_default_models(provider: &str, api: WireApi) -> Vec<ModelInfo> {
     ]
 }
 
-impl OpenAiProvider {
+impl OpenAiChatProvider {
     pub fn default_models() -> Vec<ModelInfo> {
-        openai_default_models("openai", WireApi::OpenAiChat)
+        openai_default_models(super::chat::DEFAULT_PROVIDER_NAME, WireApi::OpenAiChat)
     }
 }
 
@@ -65,6 +82,9 @@ impl OpenAiResponsesProvider {
     /// Responses entries register under their own `(openai-responses, ...)`
     /// composite catalog key so they coexist with OpenAI Chat entries.
     pub fn default_models() -> Vec<ModelInfo> {
-        openai_default_models("openai-responses", WireApi::OpenAiResponses)
+        openai_default_models(
+            super::responses::DEFAULT_PROVIDER_NAME,
+            WireApi::OpenAiResponses,
+        )
     }
 }

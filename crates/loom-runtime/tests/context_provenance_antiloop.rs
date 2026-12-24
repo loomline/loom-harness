@@ -10,7 +10,8 @@ use loom_core::{
     StopReason, Tool, ToolContext, ToolResult,
 };
 use loom_providers::{
-    build_anthropic_messages_request_with_cache, build_openai_request, build_responses_request,
+    build_anthropic_messages_request_with_cache, build_openai_chat_request,
+    build_openai_responses_request,
 };
 use loom_runtime::{
     AntiLoopConfig, AntiLoopHook, ContextReport, ContextReportObserver, DefaultProvenanceFormatter,
@@ -259,8 +260,8 @@ async fn default_provenance_formatter_wraps_s3_escapes_spoof_is_idempotent_and_l
     req_for_wire.ephemeral_tail[0].content.truncate(1);
     let expected_envelope = text_of(&req_for_wire.ephemeral_tail[1]);
     let anthropic = build_anthropic_messages_request_with_cache(&req_for_wire, true).unwrap();
-    let openai_chat = build_openai_request(&req_for_wire).unwrap();
-    let openai_resp = build_responses_request(&req_for_wire).unwrap();
+    let openai_chat = build_openai_chat_request(&req_for_wire).unwrap();
+    let openai_resp = build_openai_responses_request(&req_for_wire).unwrap();
 
     let anthropic_str = serde_json::to_string(&anthropic).unwrap();
     let chat_str = serde_json::to_string(&openai_chat).unwrap();

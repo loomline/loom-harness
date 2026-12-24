@@ -2,7 +2,7 @@ use futures::StreamExt;
 use loom_core::{
     CancellationToken, ContentBlock, Message, ModelEvent, ModelParams, ModelProvider, ModelRequest,
 };
-use loom_providers::{OpenAiResponsesProvider, build_responses_request};
+use loom_providers::{OpenAiResponsesProvider, build_openai_responses_request};
 use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -148,7 +148,7 @@ async fn reasoning_item_with_empty_summary_and_encrypted_content_is_kept_and_rep
 
     let mut req = request("gpt-4.1");
     req.messages.push(message.clone());
-    let body = build_responses_request(&req).unwrap();
+    let body = build_openai_responses_request(&req).unwrap();
     let input = body["input"].as_array().unwrap();
     assert_eq!(
         input[1],

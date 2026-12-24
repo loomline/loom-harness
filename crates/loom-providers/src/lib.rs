@@ -6,22 +6,16 @@
 pub mod anthropic;
 pub mod auth;
 pub mod catalog;
-pub mod compat;
 pub mod factory;
 pub mod hooks;
 pub mod images;
 pub mod openai;
-mod openai_request;
-pub mod openai_responses;
-mod openai_responses_stream;
 pub mod retry_after;
 pub mod selection;
 pub mod spec;
 pub mod sse;
 pub mod tokens;
 
-mod catalog_overlay;
-mod defaults;
 mod errors;
 mod params;
 mod provider_core;
@@ -44,7 +38,6 @@ pub use catalog::{
     ModelPricing, ProviderId, StructuredOutputSupport, VirtualModelDefinition, WireApi,
     media_kind_to_modality, validate_model_capabilities, validate_request_capabilities,
 };
-pub use compat::{MaxTokensField, OpenAiCompat};
 pub use errors::{HTTP_STATUS_DETAIL_KEY, attach_http_status, http_status_of};
 pub use factory::{ProviderFactory, WireAdapter};
 pub use hooks::{ProviderRequestContext, RequestHeaderHook, StaticHeaderHook};
@@ -52,12 +45,14 @@ pub use images::{
     ANTHROPIC_MAX_IMAGE_BYTES, ANTHROPIC_MEDIA_LIMITS, MediaLimits, OPENAI_MAX_IMAGE_BYTES,
     OPENAI_MEDIA_LIMITS, validate_request_images, validate_request_media,
 };
-pub use openai::{
-    OpenAiProvider, build_openai_request, build_openai_request_with_compat,
-    build_openai_request_with_options,
+pub use openai::chat::{
+    MaxTokensField, OpenAiChatAdapter, OpenAiChatCompat, OpenAiChatProvider,
+    build_openai_chat_request, build_openai_chat_request_with_compat,
+    build_openai_chat_request_with_options,
 };
-pub use openai_responses::{
-    OpenAiResponsesProvider, build_responses_request, build_responses_request_with_capabilities,
+pub use openai::responses::{
+    OpenAiResponsesAdapter, OpenAiResponsesProvider, build_openai_responses_request,
+    build_openai_responses_request_with_capabilities,
 };
 pub use retry_after::{parse_http_date, parse_retry_after};
 pub use selection::{

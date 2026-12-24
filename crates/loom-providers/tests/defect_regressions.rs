@@ -9,7 +9,7 @@ use loom_core::{
     RetryMiddleware, Role, StopReason, ToolDefinition,
 };
 use loom_providers::{
-    AnthropicMessagesProvider, OpenAiProvider, OpenAiResponsesProvider,
+    AnthropicMessagesProvider, OpenAiChatProvider, OpenAiResponsesProvider,
     build_anthropic_messages_request, build_anthropic_messages_request_with_cache,
 };
 use serde_json::{Value, json};
@@ -51,7 +51,7 @@ async fn stream_openai(server: &MockServer, sse: &str) -> Vec<ModelEvent> {
         .respond_with(sse_template(sse))
         .mount(server)
         .await;
-    let provider = OpenAiProvider::new("test-key").with_base_url(server.uri());
+    let provider = OpenAiChatProvider::new("test-key").with_base_url(server.uri());
     provider
         .stream(request("gpt-4o", vec![Message::user("hello")]))
         .collect()

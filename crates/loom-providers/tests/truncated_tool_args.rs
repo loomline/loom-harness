@@ -3,7 +3,7 @@ use loom_core::{
     CancellationToken, ContentBlock, Message, ModelEvent, ModelParams, ModelProvider, ModelRequest,
     StopReason,
 };
-use loom_providers::{AnthropicMessagesProvider, OpenAiProvider, OpenAiResponsesProvider};
+use loom_providers::{AnthropicMessagesProvider, OpenAiChatProvider, OpenAiResponsesProvider};
 use serde_json::Value;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -70,7 +70,7 @@ async fn openai_chat_truncated_tool_arguments_become_max_tokens_message() {
         .respond_with(sse_template(body))
         .mount(&server)
         .await;
-    let provider = OpenAiProvider::new("test-key").with_base_url(server.uri());
+    let provider = OpenAiChatProvider::new("test-key").with_base_url(server.uri());
     let events: Vec<ModelEvent> = provider.stream(stream_request("gpt-4o")).collect().await;
     assert_truncated_message(&events);
 }

@@ -14,10 +14,10 @@ use loom_core::{
 };
 use loom_providers::{
     AnthropicMessagesProvider, AuthProvider, MaxTokensField, Modality, ModelCapabilities,
-    ModelCatalog, ModelInfo, OpenAiCompat, OpenAiProvider, OpenAiResponsesProvider, RequestParts,
-    StructuredOutputSupport, WireApi, build_anthropic_messages_request_with_capabilities,
-    build_openai_request_with_compat, build_openai_request_with_options,
-    build_responses_request_with_capabilities,
+    ModelCatalog, ModelInfo, OpenAiChatCompat, OpenAiChatProvider, OpenAiResponsesProvider,
+    RequestParts, StructuredOutputSupport, WireApi,
+    build_anthropic_messages_request_with_capabilities, build_openai_chat_request_with_compat,
+    build_openai_chat_request_with_options, build_openai_responses_request_with_capabilities,
 };
 use loom_testing::{WireProviderFormat, simulate_wire_cache};
 use serde_json::{Value, json};
@@ -177,29 +177,29 @@ fn structured_output_is_capability_driven_across_adapters() {
     assert_eq!(a_native["output_format"]["type"], "json_schema");
 
     // OpenAI Chat: Native emits response_format, Tool/None omit it.
-    let c_native = build_openai_request_with_options(
+    let c_native = build_openai_chat_request_with_options(
         &req,
-        &OpenAiCompat::openai_default(),
+        &OpenAiChatCompat::openai_default(),
         Some(&text_only_caps(StructuredOutputSupport::Native)),
     )
     .unwrap();
     assert_eq!(c_native["response_format"]["type"], "json_schema");
-    let c_tool = build_openai_request_with_options(
+    let c_tool = build_openai_chat_request_with_options(
         &req,
-        &OpenAiCompat::openai_default(),
+        &OpenAiChatCompat::openai_default(),
         Some(&text_only_caps(StructuredOutputSupport::Tool)),
     )
     .unwrap();
     assert!(c_tool.get("response_format").is_none());
 
     // OpenAI Responses: Native emits text.format, Tool/None omit it.
-    let r_native = build_responses_request_with_capabilities(
+    let r_native = build_openai_responses_request_with_capabilities(
         &req,
         Some(&text_only_caps(StructuredOutputSupport::Native)),
     )
     .unwrap();
     assert_eq!(r_native["text"]["format"]["type"], "json_schema");
-    let r_tool = build_responses_request_with_capabilities(
+    let r_tool = build_openai_responses_request_with_capabilities(
         &req,
         Some(&text_only_caps(StructuredOutputSupport::Tool)),
     )
@@ -220,7 +220,7 @@ async fn openai_compat_matrix_controls_wire_payload_and_stream_rules() {
         .mount(&server)
         .await;
 
-    let compat = OpenAiCompat {
+    let compat = OpenAiChatCompat {
         supports_developer_role: false,
         max_tokens_field: MaxTokensField::MaxCompletionTokens,
         reasoning_effort: false,
@@ -251,7 +251,7 @@ async fn openai_compat_matrix_controls_wire_payload_and_stream_rules() {
     ];
     req.ephemeral_tail = vec![Message::user("ephemeral")];
 
-    let provider = OpenAiProvider::new("test-key")
+    let provider = OpenAiChatProvider::new("test-key")
         .with_base_url(server.uri())
         .with_compat(compat.clone());
     let events: Vec<ModelEvent> = provider.stream(req.clone()).collect().await;
@@ -294,7 +294,7 @@ async fn openai_compat_matrix_controls_wire_payload_and_stream_rules() {
     assert_eq!(body["messages"][6]["content"], "ephemeral");
 
     // Sanity check builder matches directly.
-    let direct = build_openai_request_with_compat(&req, &compat).unwrap();
+    let direct = build_openai_chat_request_with_compat(&req, &compat).unwrap();
     assert_eq!(body, direct);
 }
 
@@ -362,7 +362,7 @@ async fn custom_auth_provider_signs_body_and_refreshes_once_on_401() {
 
     let signer = Arc::new(HmacSigningAuth::new("stale-token", true));
     let provider: Arc<dyn ModelProvider> = Arc::new(
-        OpenAiProvider::new("unused")
+        OpenAiChatProvider::new("unused")
             .with_base_url(server.uri())
             .with_auth_provider(signer.clone()),
     );
@@ -419,7 +419,7 @@ async fn custom_auth_provider_signs_body_and_refreshes_once_on_401() {
         .mount(&server2)
         .await;
     let signer2 = Arc::new(HmacSigningAuth::new("bad", true));
-    let provider2 = OpenAiProvider::new("unused")
+    let provider2 = OpenAiChatProvider::new("unused")
         .with_base_url(server2.uri())
         .with_auth_provider(signer2.clone());
     let mut retry_req = basic_request("gpt-4o");
@@ -494,7 +494,7 @@ async fn error_classification_matrix_covers_529_408_409_and_quota_429() {
             .mount(&server)
             .await;
 
-        let provider = OpenAiProvider::new("key").with_base_url(server.uri());
+        let provider = OpenAiChatProvider::new("key").with_base_url(server.uri());
         let events: Vec<ModelEvent> = provider.stream(basic_request("gpt-4o")).collect().await;
         match &events[0] {
             ModelEvent::Error(error) => {
@@ -540,7 +540,7 @@ async fn stream_idle_timeout_emits_timeout_error_across_adapters() {
                 .with_stream_idle_timeout(timeout),
         ),
         Box::new(
-            OpenAiProvider::new("k")
+            OpenAiChatProvider::new("k")
                 .with_base_url(&base_url)
                 .with_stream_idle_timeout(timeout),
         ),
@@ -575,7 +575,7 @@ async fn stream_idle_timeout_emits_timeout_error_across_adapters() {
 #[tokio::test]
 async fn provider_boundary_rejects_unsupported_media_and_artifacts_before_http() {
     let server = MockServer::start().await;
-    let provider = OpenAiProvider::new("key")
+    let provider = OpenAiChatProvider::new("key")
         .with_base_url(server.uri())
         .with_model_capabilities(text_only_caps(StructuredOutputSupport::Native));
 
@@ -674,11 +674,13 @@ fn offline_wire_cache_simulator_exceeds_ninety_percent_warm_hit_ratio() {
         .collect();
     let openai_chat: Vec<Value> = requests
         .iter()
-        .map(|req| build_openai_request_with_compat(req, &OpenAiCompat::openai_default()).unwrap())
+        .map(|req| {
+            build_openai_chat_request_with_compat(req, &OpenAiChatCompat::openai_default()).unwrap()
+        })
         .collect();
     let openai_responses: Vec<Value> = requests
         .iter()
-        .map(|req| build_responses_request_with_capabilities(req, None).unwrap())
+        .map(|req| build_openai_responses_request_with_capabilities(req, None).unwrap())
         .collect();
 
     for (label, format, bodies) in [

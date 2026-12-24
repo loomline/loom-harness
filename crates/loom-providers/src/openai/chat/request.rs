@@ -1,10 +1,11 @@
-//! OpenAI Chat Completions request body mapping driven by [`OpenAiCompat`].
+//! OpenAI Chat Completions request body mapping driven by [`OpenAiChatCompat`].
 
 use loom_core::{ContentBlock, LoomError, MediaKind, MediaSource, Message, ModelRequest, Role};
 use serde_json::{Map, Value, json};
 
+use super::DEFAULT_PROVIDER_NAME;
+pub use super::compat::{MaxTokensField, OpenAiChatCompat};
 use crate::catalog::{ModelCapabilities, StructuredOutputSupport};
-pub use crate::compat::{MaxTokensField, OpenAiCompat};
 use crate::params::{insert_openai_tool_choice, insert_stop_openai, insert_top_p, merge_extra};
 use crate::shared::{
     ensure_json_object, join_text_blocks, join_text_blocks_iter, json_f32, media_kind_label,
@@ -18,32 +19,32 @@ const TOOL_MEDIA_REPLACEMENT: &str = "(see attached image)";
 const TOOL_MEDIA_FOLLOWUP_NOTE: &str = "(images attached in the following user message)";
 const TOOL_MEDIA_CAPTION: &str = "(images attached from the preceding tool results)";
 
-pub fn build_openai_request(request: &ModelRequest) -> Result<Value, LoomError> {
-    build_openai_request_with_compat(request, &OpenAiCompat::openai_default())
+pub fn build_openai_chat_request(request: &ModelRequest) -> Result<Value, LoomError> {
+    build_openai_chat_request_with_compat(request, &OpenAiChatCompat::openai_default())
 }
 
-/// Build a Chat Completions request with explicit [`OpenAiCompat`] switches.
-pub fn build_openai_request_with_compat(
+/// Build a Chat Completions request with explicit [`OpenAiChatCompat`] switches.
+pub fn build_openai_chat_request_with_compat(
     request: &ModelRequest,
-    compat: &OpenAiCompat,
+    compat: &OpenAiChatCompat,
 ) -> Result<Value, LoomError> {
-    build_openai_request_with_options(request, compat, None)
+    build_openai_chat_request_with_options(request, compat, None)
 }
 
-/// Build a Chat Completions request with explicit [`OpenAiCompat`] switches
+/// Build a Chat Completions request with explicit [`OpenAiChatCompat`] switches
 /// and optional effective model capabilities (for capability-driven
 /// `structured_output`).
-pub fn build_openai_request_with_options(
+pub fn build_openai_chat_request_with_options(
     request: &ModelRequest,
-    compat: &OpenAiCompat,
+    compat: &OpenAiChatCompat,
     capabilities: Option<&ModelCapabilities>,
 ) -> Result<Value, LoomError> {
-    build_openai_request_for_provider(request, compat, capabilities, "openai")
+    build_openai_chat_request_for_provider(request, compat, capabilities, DEFAULT_PROVIDER_NAME)
 }
 
-pub(crate) fn build_openai_request_for_provider(
+pub(crate) fn build_openai_chat_request_for_provider(
     request: &ModelRequest,
-    compat: &OpenAiCompat,
+    compat: &OpenAiChatCompat,
     capabilities: Option<&ModelCapabilities>,
     provider_name: &str,
 ) -> Result<Value, LoomError> {
@@ -232,7 +233,7 @@ fn append_openai_messages(
     input: &[Message],
     provider_name: &str,
     model: &str,
-    compat: &OpenAiCompat,
+    compat: &OpenAiChatCompat,
     thinking_enabled: bool,
     messages: &mut Vec<Value>,
 ) -> Result<(), LoomError> {

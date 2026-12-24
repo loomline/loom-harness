@@ -5,7 +5,8 @@ use loom_core::{
 };
 use loom_providers::{
     AnthropicMessagesProvider, build_anthropic_messages_request,
-    build_anthropic_messages_request_with_cache, build_openai_request, build_responses_request,
+    build_anthropic_messages_request_with_cache, build_openai_chat_request,
+    build_openai_responses_request,
 };
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path};
@@ -349,7 +350,7 @@ fn openai_chat_and_responses_encode_ephemeral_tail_and_prompt_cache_key() {
     req.ephemeral_tail = vec![Message::user("s3 ephemeral reminder")];
     req.prompt_cache_key = Some("session:abc-123".into());
 
-    let chat = build_openai_request(&req).unwrap();
+    let chat = build_openai_chat_request(&req).unwrap();
     assert_eq!(chat["prompt_cache_key"], "session:abc-123");
     let chat_msgs = chat["messages"].as_array().unwrap();
     assert_eq!(chat_msgs.len(), 4, "{chat_msgs:?}");
@@ -359,7 +360,7 @@ fn openai_chat_and_responses_encode_ephemeral_tail_and_prompt_cache_key() {
     assert_eq!(chat_msgs[3]["role"], "user");
     assert_eq!(chat_msgs[3]["content"], "s3 ephemeral reminder");
 
-    let responses = build_responses_request(&req).unwrap();
+    let responses = build_openai_responses_request(&req).unwrap();
     assert_eq!(responses["prompt_cache_key"], "session:abc-123");
     let input = responses["input"].as_array().unwrap();
     assert_eq!(input.len(), 3, "{input:?}");
@@ -371,13 +372,13 @@ fn openai_chat_and_responses_encode_ephemeral_tail_and_prompt_cache_key() {
     // Empty or None prompt_cache_key must be omitted.
     req.prompt_cache_key = None;
     assert!(
-        build_openai_request(&req)
+        build_openai_chat_request(&req)
             .unwrap()
             .get("prompt_cache_key")
             .is_none()
     );
     assert!(
-        build_responses_request(&req)
+        build_openai_responses_request(&req)
             .unwrap()
             .get("prompt_cache_key")
             .is_none()
@@ -385,13 +386,13 @@ fn openai_chat_and_responses_encode_ephemeral_tail_and_prompt_cache_key() {
 
     req.prompt_cache_key = Some(String::new());
     assert!(
-        build_openai_request(&req)
+        build_openai_chat_request(&req)
             .unwrap()
             .get("prompt_cache_key")
             .is_none()
     );
     assert!(
-        build_responses_request(&req)
+        build_openai_responses_request(&req)
             .unwrap()
             .get("prompt_cache_key")
             .is_none()

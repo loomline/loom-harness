@@ -1,5 +1,5 @@
 use loom_core::{CancellationToken, ContentBlock, Message, ModelParams, ModelRequest, Role};
-use loom_providers::build_openai_request;
+use loom_providers::build_openai_chat_request;
 use serde_json::json;
 
 fn request(messages: Vec<Message>) -> ModelRequest {
@@ -28,7 +28,7 @@ fn assistant(blocks: Vec<ContentBlock>) -> Message {
 
 #[test]
 fn thinking_only_assistant_message_is_skipped() {
-    let body = build_openai_request(&request(vec![
+    let body = build_openai_chat_request(&request(vec![
         Message::user("hi"),
         assistant(vec![ContentBlock::Thinking {
             thinking: "internal".into(),
@@ -49,7 +49,7 @@ fn thinking_only_assistant_message_is_skipped() {
 
 #[test]
 fn adjacent_user_text_blocks_are_newline_separated() {
-    let body = build_openai_request(&request(vec![Message::new(
+    let body = build_openai_chat_request(&request(vec![Message::new(
         Role::User,
         vec![ContentBlock::text("hello"), ContentBlock::text("world")],
     )]))
@@ -73,7 +73,7 @@ fn user_messages_without_renderable_blocks_are_skipped() {
         stop_reason: None,
         usage: None,
     };
-    let body = build_openai_request(&request(vec![custom_only, Message::user("")])).unwrap();
+    let body = build_openai_chat_request(&request(vec![custom_only, Message::user("")])).unwrap();
     let messages = body["messages"].as_array().unwrap();
     assert!(
         messages.is_empty(),

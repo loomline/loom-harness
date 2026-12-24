@@ -4,8 +4,8 @@ use loom_core::{
 };
 use loom_providers::{
     ANTHROPIC_MEDIA_LIMITS, MediaLimits, Modality, ModelCapabilities, ModelCatalog,
-    OPENAI_MEDIA_LIMITS, build_anthropic_messages_request, build_openai_request,
-    build_responses_request, media_kind_to_modality, validate_request_capabilities,
+    OPENAI_MEDIA_LIMITS, build_anthropic_messages_request, build_openai_chat_request,
+    build_openai_responses_request, media_kind_to_modality, validate_request_capabilities,
     validate_request_media,
 };
 use serde_json::json;
@@ -100,7 +100,7 @@ fn openai_maps_image_base64_and_url() {
             url("https://example.com/a.png"),
         ),
     ]);
-    let body = build_openai_request(&req).unwrap();
+    let body = build_openai_chat_request(&req).unwrap();
     assert_eq!(
         body["messages"][0]["content"],
         json!([
@@ -141,7 +141,7 @@ fn providers_trim_ascii_whitespace_from_base64_media_payloads() {
 
     let image_req = text_request(vec![ContentBlock::image("image/png", "  YWJj\n\t")]);
 
-    let openai = build_openai_request(&image_req).unwrap();
+    let openai = build_openai_chat_request(&image_req).unwrap();
     assert_eq!(
         openai["messages"][0]["content"],
         json!([
@@ -152,7 +152,7 @@ fn providers_trim_ascii_whitespace_from_base64_media_payloads() {
         ])
     );
 
-    let responses = build_responses_request(&image_req).unwrap();
+    let responses = build_openai_responses_request(&image_req).unwrap();
     assert_eq!(
         responses["input"][0]["content"],
         json!([
@@ -209,7 +209,7 @@ fn openai_rejects_file_audio_video_and_artifact_media() {
     ];
     for block in cases {
         let req = text_request(vec![block]);
-        let err = build_openai_request(&req).unwrap_err();
+        let err = build_openai_chat_request(&req).unwrap_err();
         assert_eq!(err.kind, ErrorKind::UnsupportedMedia, "error: {err:?}");
         assert_eq!(err.phase, Some(ErrorPhase::Setup));
     }
@@ -318,7 +318,7 @@ fn openai_moves_tool_result_images_into_following_user_message() {
             ),
         ]),
     ]);
-    let body = build_openai_request(&req).unwrap();
+    let body = build_openai_chat_request(&req).unwrap();
     let messages = body["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 4);
     assert_eq!(messages[0]["role"], "assistant");
@@ -385,7 +385,7 @@ fn openai_collects_media_across_consecutive_tool_messages_and_nested_results() {
         )]),
         Message::user("continue"),
     ]);
-    let body = build_openai_request(&req).unwrap();
+    let body = build_openai_chat_request(&req).unwrap();
     let messages = body["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 5);
     assert_eq!(messages[0]["role"], "assistant");

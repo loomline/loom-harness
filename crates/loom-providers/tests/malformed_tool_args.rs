@@ -4,8 +4,8 @@ use loom_core::{
     StopReason,
 };
 use loom_providers::{
-    AnthropicMessagesProvider, OpenAiProvider, OpenAiResponsesProvider,
-    build_anthropic_messages_request, build_openai_request, build_responses_request,
+    AnthropicMessagesProvider, OpenAiChatProvider, OpenAiResponsesProvider,
+    build_anthropic_messages_request, build_openai_chat_request, build_openai_responses_request,
 };
 use serde_json::json;
 use wiremock::matchers::{method, path};
@@ -87,7 +87,7 @@ async fn openai_chat_malformed_tool_arguments_become_structured_error_block() {
         .respond_with(sse_template(body))
         .mount(&server)
         .await;
-    let provider = OpenAiProvider::new("test-key").with_base_url(server.uri());
+    let provider = OpenAiChatProvider::new("test-key").with_base_url(server.uri());
     let events: Vec<ModelEvent> = provider.stream(stream_request("gpt-4o")).collect().await;
     assert_malformed_tool_call_message(&events);
 }
@@ -150,13 +150,13 @@ fn outbound_providers_coerce_non_object_tool_args_and_skip_empty_signatures_and_
     assert_eq!(content[1]["id"], "c_legacy");
     assert_eq!(content[1]["input"], json!({}));
 
-    let openai = build_openai_request(&request).unwrap();
+    let openai = build_openai_chat_request(&request).unwrap();
     let tool_calls = openai["messages"][1]["tool_calls"].as_array().unwrap();
     assert_eq!(tool_calls.len(), 1);
     assert_eq!(tool_calls[0]["id"], "c_legacy");
     assert_eq!(tool_calls[0]["function"]["arguments"], "{}");
 
-    let responses = build_responses_request(&request).unwrap();
+    let responses = build_openai_responses_request(&request).unwrap();
     let input = responses["input"].as_array().unwrap();
     let fn_calls: Vec<_> = input
         .iter()

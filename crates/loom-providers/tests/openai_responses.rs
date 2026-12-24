@@ -4,7 +4,7 @@ use loom_core::{
     ModelEvent, ModelParams, ModelProvider, ModelRequest, Role, StopReason, ThinkingConfig,
     ToolDefinition, Usage,
 };
-use loom_providers::{OpenAiResponsesProvider, build_responses_request};
+use loom_providers::{OpenAiResponsesProvider, build_openai_responses_request};
 use serde_json::{Value, json};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -126,7 +126,7 @@ fn responses_request_mapping_full() {
         ..Default::default()
     };
     let req = request_with_system(Some("canonical system"), messages, tools, params);
-    let body = build_responses_request(&req).unwrap();
+    let body = build_openai_responses_request(&req).unwrap();
 
     assert_eq!(body["model"], "test-model");
     assert_eq!(body["stream"], true);
@@ -219,7 +219,7 @@ fn responses_request_mapping_full() {
 
 #[test]
 fn responses_request_optional_params_omitted_and_media_rejected() {
-    let body = build_responses_request(&request(vec![Message::user("only text")])).unwrap();
+    let body = build_openai_responses_request(&request(vec![Message::user("only text")])).unwrap();
     assert_eq!(
         body["input"],
         json!([{"role": "user", "content": [{"type": "input_text", "text": "only text"}]}])
@@ -261,7 +261,7 @@ fn responses_request_optional_params_omitted_and_media_rejected() {
         ),
     ];
     for block in cases {
-        let err = build_responses_request(&request(vec![Message {
+        let err = build_openai_responses_request(&request(vec![Message {
             provenance: None,
             provider: None,
             model: None,
@@ -291,7 +291,7 @@ fn responses_tool_result_with_nested_image_uses_content_parts() {
             synthetic: false,
         }]),
     ]);
-    let body = build_responses_request(&req).unwrap();
+    let body = build_openai_responses_request(&req).unwrap();
     assert_eq!(
         body["input"][1],
         json!({
@@ -689,7 +689,7 @@ fn responses_request_maps_response_schema_to_text_format() {
         "properties": {"answer": {"type": "integer"}},
         "required": ["answer"]
     });
-    let body = build_responses_request(&request_with_system(
+    let body = build_openai_responses_request(&request_with_system(
         None,
         vec![Message::user("hello")],
         vec![],
@@ -714,7 +714,7 @@ fn responses_request_maps_response_schema_to_text_format() {
 
 #[test]
 fn responses_request_without_response_schema_has_no_text_format() {
-    let body = build_responses_request(&request(vec![Message::user("hello")])).unwrap();
+    let body = build_openai_responses_request(&request(vec![Message::user("hello")])).unwrap();
     assert!(body.get("text").is_none());
 }
 
@@ -840,7 +840,7 @@ fn responses_request_replays_reasoning_items_and_requests_encrypted_content() {
         ..Default::default()
     };
     let req = request_with_system(None, vec![message], vec![], params);
-    let body = build_responses_request(&req).unwrap();
+    let body = build_openai_responses_request(&req).unwrap();
     assert_eq!(body["store"], false);
     assert_eq!(
         body["reasoning"],
@@ -882,7 +882,7 @@ fn responses_request_skips_invalid_or_missing_reasoning_signatures() {
         },
         ContentBlock::text("answer"),
     ]);
-    let body = build_responses_request(&request(vec![message])).unwrap();
+    let body = build_openai_responses_request(&request(vec![message])).unwrap();
     let input = body["input"].as_array().unwrap();
     assert_eq!(input.len(), 1, "{input:?}");
     assert_eq!(

@@ -1,6 +1,6 @@
 use futures::StreamExt;
 use loom_core::{CancellationToken, Message, ModelEvent, ModelParams, ModelProvider, ModelRequest};
-use loom_providers::OpenAiProvider;
+use loom_providers::OpenAiChatProvider;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -25,7 +25,7 @@ async fn stream_openai(sse: &str) -> Vec<ModelEvent> {
         )
         .mount(&server)
         .await;
-    let provider = OpenAiProvider::new("test-key").with_base_url(server.uri());
+    let provider = OpenAiChatProvider::new("test-key").with_base_url(server.uri());
     provider.stream(request()).collect().await
 }
 

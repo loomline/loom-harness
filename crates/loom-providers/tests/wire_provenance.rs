@@ -3,7 +3,8 @@ use loom_core::{
     ModelRequest, ToolDefinition,
 };
 use loom_providers::{
-    build_anthropic_messages_request_with_cache, build_openai_request, build_responses_request,
+    build_anthropic_messages_request_with_cache, build_openai_chat_request,
+    build_openai_responses_request,
 };
 use serde_json::{Value, json};
 
@@ -130,7 +131,7 @@ fn formatted_s3_provenance_envelopes_render_identically_across_all_three_provide
     assert_eq!(cache_breakpoint_count(&anthropic), 3);
 
     // 2. OpenAI Chat Completions API.
-    let openai_chat = build_openai_request(&req).unwrap();
+    let openai_chat = build_openai_chat_request(&req).unwrap();
     let chat_messages = openai_chat["messages"].as_array().unwrap();
     // system + user + assistant(tool_call) + tool(result) + 2 S3 user messages = 6.
     assert_eq!(chat_messages.len(), 6, "{chat_messages:?}");
@@ -142,7 +143,7 @@ fn formatted_s3_provenance_envelopes_render_identically_across_all_three_provide
     assert_eq!(chat_messages[5]["content"], expected_trusted);
 
     // 3. OpenAI Responses API.
-    let openai_responses = build_responses_request(&req).unwrap();
+    let openai_responses = build_openai_responses_request(&req).unwrap();
     let input = openai_responses["input"].as_array().unwrap();
     // user + function_call + function_call_output + 2 S3 user messages = 5.
     assert_eq!(input.len(), 5, "{input:?}");

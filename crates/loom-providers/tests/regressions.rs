@@ -8,9 +8,9 @@ use loom_core::{
 };
 use loom_providers::{
     AnthropicMessagesProvider, CatalogCacheState, CatalogRefreshOutcome, MemoryCredentialStore,
-    ModelCapabilities, ModelCatalog, ModelInfo, OAuthConfig, OAuthToken, OpenAiProvider,
-    OpenAiResponsesProvider, ProviderAuth, build_anthropic_messages_request, build_openai_request,
-    build_responses_request,
+    ModelCapabilities, ModelCatalog, ModelInfo, OAuthConfig, OAuthToken, OpenAiChatProvider,
+    OpenAiResponsesProvider, ProviderAuth, build_anthropic_messages_request,
+    build_openai_chat_request, build_openai_responses_request,
 };
 use serde_json::json;
 use wiremock::matchers::{header, method, path};
@@ -389,7 +389,7 @@ data: [DONE]
         .respond_with(sse_template(sse))
         .mount(&server)
         .await;
-    let provider = OpenAiProvider::new("test-key").with_base_url(server.uri());
+    let provider = OpenAiChatProvider::new("test-key").with_base_url(server.uri());
     let events: Vec<ModelEvent> = provider.stream(stream_request("gpt-4o")).collect().await;
     let message = assistant_message(&events);
     assert_eq!(
@@ -434,7 +434,7 @@ data: [DONE]
         .respond_with(sse_template(sse))
         .mount(&server)
         .await;
-    let provider = OpenAiProvider::new("test-key").with_base_url(server.uri());
+    let provider = OpenAiChatProvider::new("test-key").with_base_url(server.uri());
     let events: Vec<ModelEvent> = provider.stream(stream_request("gpt-4o")).collect().await;
     assert_eq!(
         events
@@ -471,7 +471,7 @@ data: [DONE]
 #[test]
 fn responses_thinking_budget_maps_to_distinct_effort_levels() {
     let effort_for = |budget: u32| {
-        let body = build_responses_request(&request(
+        let body = build_openai_responses_request(&request(
             vec![Message::user("hi")],
             ModelParams {
                 thinking: Some(ThinkingConfig {
@@ -494,7 +494,7 @@ fn responses_thinking_budget_maps_to_distinct_effort_levels() {
 #[test]
 fn openai_chat_thinking_enabled_sends_reasoning_effort() {
     let effort_for = |budget: u32| {
-        let body = build_openai_request(&request(
+        let body = build_openai_chat_request(&request(
             vec![Message::user("hi")],
             ModelParams {
                 thinking: Some(ThinkingConfig {
@@ -647,7 +647,7 @@ data: [DONE]
         .respond_with(sse_template(sse))
         .mount(&server)
         .await;
-    let provider = OpenAiProvider::new("test-key").with_base_url(server.uri());
+    let provider = OpenAiChatProvider::new("test-key").with_base_url(server.uri());
     let events: Vec<ModelEvent> = provider.stream(stream_request("gpt-4o")).collect().await;
     let usage = assistant_message(&events).usage.unwrap();
     assert_eq!(usage.input_tokens, 70);
@@ -764,7 +764,7 @@ data: [DONE]
         .respond_with(sse_template(sse))
         .mount(&server)
         .await;
-    let provider = OpenAiProvider::new("test-key").with_base_url(server.uri());
+    let provider = OpenAiChatProvider::new("test-key").with_base_url(server.uri());
     let events: Vec<ModelEvent> = provider.stream(stream_request("gpt-4o")).collect().await;
     assert_eq!(
         events,
@@ -806,7 +806,7 @@ data: [DONE]
 
 #[test]
 fn responses_max_output_tokens_is_clamped_to_api_minimum() {
-    let body = build_responses_request(&request(
+    let body = build_openai_responses_request(&request(
         vec![Message::user("hi")],
         ModelParams {
             max_tokens: Some(8),
@@ -817,7 +817,7 @@ fn responses_max_output_tokens_is_clamped_to_api_minimum() {
     let value = body["max_output_tokens"].as_u64().unwrap();
     assert!(value >= 16, "max_output_tokens {value} below minimum");
 
-    let body = build_responses_request(&request(
+    let body = build_openai_responses_request(&request(
         vec![Message::user("hi")],
         ModelParams {
             max_tokens: Some(100),

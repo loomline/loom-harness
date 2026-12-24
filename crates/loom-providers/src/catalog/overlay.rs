@@ -7,7 +7,7 @@
 use loom_core::{ErrorKind, ErrorPhase, LoomError};
 use serde::{Deserialize, Serialize};
 
-use crate::catalog::{
+use super::{
     CatalogMergeStats, ModelCapabilities, ModelCatalog, ModelInfo, validate_model_capabilities,
 };
 

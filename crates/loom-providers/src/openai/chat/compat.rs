@@ -16,10 +16,10 @@ pub enum MaxTokensField {
     MaxTokens,
 }
 
-/// Composable wire-level compatibility switches for `OpenAiProvider`.
+/// Composable wire-level compatibility switches for `OpenAiChatProvider`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct OpenAiCompat {
+pub struct OpenAiChatCompat {
     /// Emit `developer` role for system instructions when reasoning is enabled;
     /// otherwise use `system`.
     pub supports_developer_role: bool,
@@ -49,13 +49,13 @@ pub struct OpenAiCompat {
     pub thinking_format: Option<String>,
 }
 
-impl Default for OpenAiCompat {
+impl Default for OpenAiChatCompat {
     fn default() -> Self {
         Self::openai_compatible_default()
     }
 }
 
-impl OpenAiCompat {
+impl OpenAiChatCompat {
     /// Official OpenAI Chat Completions defaults.
     pub fn openai_default() -> Self {
         Self {

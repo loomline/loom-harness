@@ -1,6 +1,6 @@
 use loom_core::{CancellationToken, Message, ModelParams, ModelRequest, ToolChoice};
 use loom_providers::{
-    build_anthropic_messages_request, build_openai_request, build_responses_request,
+    build_anthropic_messages_request, build_openai_chat_request, build_openai_responses_request,
 };
 use serde_json::{Map, json};
 
@@ -60,7 +60,7 @@ fn openai_chat_params_map_to_standard_fields_and_tool_choice() {
         ),
     ];
     for (choice, expected) in cases {
-        let body = build_openai_request(&request(params_with(choice))).unwrap();
+        let body = build_openai_chat_request(&request(params_with(choice))).unwrap();
         assert_eq!(body["top_p"], 0.9);
         assert_eq!(body["stop"], json!(["END", "STOP"]));
         assert_eq!(body["tool_choice"], expected);
@@ -81,7 +81,7 @@ fn responses_params_map_top_p_tool_choice_and_ignore_stop() {
         ),
     ];
     for (choice, expected) in cases {
-        let body = build_responses_request(&request(params_with(choice))).unwrap();
+        let body = build_openai_responses_request(&request(params_with(choice))).unwrap();
         assert_eq!(body["top_p"], 0.9);
         assert!(
             body.get("stop").is_none(),
@@ -108,8 +108,8 @@ fn extra_fields_are_merged_last_and_override_standard_fields() {
     };
 
     let anthropic = build_anthropic_messages_request(&request(params.clone())).unwrap();
-    let openai = build_openai_request(&request(params.clone())).unwrap();
-    let responses = build_responses_request(&request(params)).unwrap();
+    let openai = build_openai_chat_request(&request(params.clone())).unwrap();
+    let responses = build_openai_responses_request(&request(params)).unwrap();
 
     for body in [&anthropic, &openai, &responses] {
         assert_eq!(body["temperature"], 0.75);
@@ -128,8 +128,8 @@ fn extra_fields_are_merged_last_and_override_standard_fields() {
     };
     for body in [
         build_anthropic_messages_request(&request(params.clone())).unwrap(),
-        build_openai_request(&request(params.clone())).unwrap(),
-        build_responses_request(&request(params)).unwrap(),
+        build_openai_chat_request(&request(params.clone())).unwrap(),
+        build_openai_responses_request(&request(params)).unwrap(),
     ] {
         assert_eq!(body["model"], "overridden");
     }

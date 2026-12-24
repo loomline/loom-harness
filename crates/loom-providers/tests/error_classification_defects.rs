@@ -3,7 +3,7 @@ use loom_core::{
     CancellationToken, ErrorKind, LoomError, Message, ModelEvent, ModelParams, ModelProvider,
     ModelRequest,
 };
-use loom_providers::{AnthropicMessagesProvider, OpenAiProvider};
+use loom_providers::{AnthropicMessagesProvider, OpenAiChatProvider};
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -43,7 +43,7 @@ async fn stream_openai(server: &MockServer, sse: &str) -> Vec<ModelEvent> {
         .respond_with(sse_template(sse))
         .mount(server)
         .await;
-    let provider = OpenAiProvider::new("test-key").with_base_url(server.uri());
+    let provider = OpenAiChatProvider::new("test-key").with_base_url(server.uri());
     provider.stream(request("gpt-4o")).collect().await
 }
 

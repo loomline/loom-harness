@@ -10,7 +10,7 @@ use loom_providers::{
     AnthropicMessagesProvider, ApiKeyStore, AuthMode, ChainedApiKeyStore, EnvApiKeyStore,
     MemoryApiKeyStore, Modality, ModelCapabilities, ModelCatalog, ModelCatalogOverlay, ModelInfo,
     ModelOverride, ModelPricing, ModelSelection, ModelSelectionDecision, ModelSelectionHook,
-    ModelSelectionHookChain, OpenAiProvider, OpenAiResponsesProvider, ProviderAuth,
+    ModelSelectionHookChain, OpenAiChatProvider, OpenAiResponsesProvider, ProviderAuth,
     ProviderRequestContext, RequestHeaderHook, StaticHeaderHook, VirtualModelDefinition,
     build_api_key_auth, resolve_api_key, run_model_selection_hooks, validate_model_capabilities,
     validate_model_selection,
@@ -715,7 +715,7 @@ async fn header_hooks_apply_to_all_adapters_after_auth_and_custom_headers() {
             ],
         }))
         .with_base_url(server.uri());
-    let openai = OpenAiProvider::from_api_key("openai-key")
+    let openai = OpenAiChatProvider::from_api_key("openai-key")
         .with_header_hook(Arc::new(RecordingHeaderHook {
             contexts: contexts.clone(),
             headers: vec![("x-hook".into(), "openai-hook".into())],
@@ -818,7 +818,7 @@ async fn header_hook_errors_end_stream_without_sending_request() {
     }
 
     let invalid_value = StaticHeaderHook::new([("x-bad".to_string(), "line\nbreak".into())]);
-    let provider = OpenAiProvider::from_api_key("key")
+    let provider = OpenAiChatProvider::from_api_key("key")
         .with_header_hook(Arc::new(invalid_value))
         .with_base_url(server.uri());
     let events = collect(&provider, "gpt-4o").await;

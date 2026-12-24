@@ -7,9 +7,8 @@ use loom_core::{LoomError, ModelProvider};
 
 use crate::anthropic::AnthropicMessagesAdapter;
 use crate::catalog::{ModelCatalog, ModelInfo, WireApi};
-use crate::openai::OpenAiProvider;
-use crate::openai_responses::OpenAiResponsesProvider;
-use crate::provider_core::ProviderCore;
+use crate::openai::chat::OpenAiChatAdapter;
+use crate::openai::responses::OpenAiResponsesAdapter;
 use crate::spec::{ProviderConfig, ProviderSpec};
 
 /// Factory adapter for one wire protocol.
@@ -114,68 +113,4 @@ impl ProviderFactory {
 
 fn canonicalize_api(api: &WireApi) -> WireApi {
     WireApi::parse(api.as_str())
-}
-
-struct OpenAiChatAdapter;
-
-impl WireAdapter for OpenAiChatAdapter {
-    fn api(&self) -> WireApi {
-        WireApi::OpenAiChat
-    }
-
-    fn default_models(&self) -> Vec<ModelInfo> {
-        OpenAiProvider::default_models()
-    }
-
-    fn default_api_key_env(&self) -> Option<&'static str> {
-        Some("OPENAI_API_KEY")
-    }
-
-    fn default_base_url(&self) -> Option<&'static str> {
-        Some(crate::openai::DEFAULT_BASE_URL)
-    }
-
-    fn validate(&self, config: &ProviderConfig) -> Result<(), LoomError> {
-        let _ = config.openai_compat()?;
-        Ok(())
-    }
-
-    fn build(&self, spec: &ProviderSpec) -> Result<Arc<dyn ModelProvider>, LoomError> {
-        let core = ProviderCore::from_spec("openai", crate::openai::DEFAULT_BASE_URL, spec)?;
-        let compat = spec.config.openai_compat()?;
-        let mut provider = OpenAiProvider::from_core(core);
-        if let Some(compat) = compat {
-            provider = provider.with_compat(compat);
-        }
-        Ok(Arc::new(provider))
-    }
-}
-
-struct OpenAiResponsesAdapter;
-
-impl WireAdapter for OpenAiResponsesAdapter {
-    fn api(&self) -> WireApi {
-        WireApi::OpenAiResponses
-    }
-
-    fn default_models(&self) -> Vec<ModelInfo> {
-        OpenAiResponsesProvider::default_models()
-    }
-
-    fn default_api_key_env(&self) -> Option<&'static str> {
-        Some("OPENAI_API_KEY")
-    }
-
-    fn default_base_url(&self) -> Option<&'static str> {
-        Some(crate::openai_responses::DEFAULT_BASE_URL)
-    }
-
-    fn build(&self, spec: &ProviderSpec) -> Result<Arc<dyn ModelProvider>, LoomError> {
-        let core = ProviderCore::from_spec(
-            "openai-responses",
-            crate::openai_responses::DEFAULT_BASE_URL,
-            spec,
-        )?;
-        Ok(Arc::new(OpenAiResponsesProvider::from_core(core)))
-    }
 }

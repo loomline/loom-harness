@@ -21,7 +21,7 @@ use loom_ext_host::{
     CompositeExtensionHost, InMemoryExtensionSource, NativeExtension, StaticRustAdapter,
 };
 use loom_providers::{
-    AuthProvider, Modality, OpenAiProvider, RequestParts, StructuredOutputSupport, WireApi,
+    AuthProvider, Modality, OpenAiChatProvider, RequestParts, StructuredOutputSupport, WireApi,
 };
 use loom_runtime::MediaMiddleware;
 use loom_testing::{MemoryBlobStore, MemorySessionStore, ScriptedProvider};
@@ -260,7 +260,7 @@ async fn custom_auth_signer_and_boundary_media_gating_work_without_coding_agent(
         socket.write_all(resp.as_bytes()).await.unwrap();
     });
 
-    let provider = OpenAiProvider::new("unused")
+    let provider = OpenAiChatProvider::new("unused")
         .with_base_url(format!("http://{addr}"))
         .with_auth_provider(Arc::new(StaticHeaderSigner))
         .with_model_capabilities(text_caps());

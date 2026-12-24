@@ -9,7 +9,7 @@ use loom_core::{
 };
 use loom_providers::{
     AuthProvider, ModelCapabilities, ModelCatalog, ModelInfo, OPTION_COMPAT, OPTION_PROMPT_CACHE,
-    OpenAiCompat, ProviderAuth, ProviderAuthSpec, ProviderConfig, ProviderFactory,
+    OpenAiChatCompat, ProviderAuth, ProviderAuthSpec, ProviderConfig, ProviderFactory,
     ProviderRequestContext, ProviderSpec, RequestHeaderHook, RequestParts, StaticHeaderHook,
     WireAdapter, WireApi,
 };
@@ -121,7 +121,7 @@ fn builtin_factory_builds_all_three_adapters_and_exposes_defaults() {
             config = config.with_prompt_cache(true);
         }
         if api == WireApi::OpenAiChat {
-            config = config.with_openai_compat(&OpenAiCompat::deepseek_default());
+            config = config.with_openai_chat_compat(&OpenAiChatCompat::deepseek_default());
         }
 
         let spec = ProviderSpec::new(config)
@@ -323,7 +323,7 @@ fn provider_config_round_trips_without_wire_specific_top_level_fields() {
     let config = ProviderConfig::new("my-endpoint", WireApi::Custom("openai-chat".to_string()))
         .with_base_url("https://proxy.example/v1")
         .with_prompt_cache(true)
-        .with_openai_compat(&OpenAiCompat::deepseek_default());
+        .with_openai_chat_compat(&OpenAiChatCompat::deepseek_default());
 
     assert_eq!(config.api, WireApi::OpenAiChat);
     let serialized = serde_json::to_value(&config).expect("serialize ProviderConfig");
@@ -340,8 +340,8 @@ fn provider_config_round_trips_without_wire_specific_top_level_fields() {
     assert_eq!(decoded, config);
     assert_eq!(decoded.prompt_cache().unwrap(), Some(true));
     assert_eq!(
-        decoded.openai_compat().unwrap(),
-        Some(OpenAiCompat::deepseek_default())
+        decoded.openai_chat_compat().unwrap(),
+        Some(OpenAiChatCompat::deepseek_default())
     );
 }
 

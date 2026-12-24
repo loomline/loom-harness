@@ -12,7 +12,9 @@ use std::time::Duration;
 use loom_core::{LoomError, ModelParams, PermissionDecision, PermissionMode, RetryConfig};
 use loom_ext::abi::ExtensionRuntimeSettings;
 use loom_policy::PermissionRule;
-use loom_providers::{Modality, ModelCapabilities, ModelInfo, ModelPricing, OpenAiCompat, WireApi};
+use loom_providers::{
+    Modality, ModelCapabilities, ModelInfo, ModelPricing, OpenAiChatCompat, WireApi,
+};
 use loom_session::CompactionConfig;
 
 pub mod loader;
@@ -315,7 +317,7 @@ pub struct ProviderSettings {
     pub request_flavor: Option<String>,
     /// Composable OpenAI Chat Completions compatibility switches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compat: Option<OpenAiCompat>,
+    pub compat: Option<OpenAiChatCompat>,
     #[serde(default)]
     pub models: Vec<ProviderModelConfig>,
 }
@@ -364,25 +366,27 @@ impl ProviderSettings {
         WireApi::from_provider_kind(provider_name)
     }
 
-    /// Resolve effective [`OpenAiCompat`] switches: explicit `compat` wins
+    /// Resolve effective [`OpenAiChatCompat`] switches: explicit `compat` wins
     /// over `request_flavor` preset, which wins over `base_url` inference.
     /// Unknown `request_flavor` names fail config validation.
     pub fn resolve_compat(
         &self,
         provider_name: &str,
         base_url: &str,
-    ) -> Result<OpenAiCompat, LoomError> {
+    ) -> Result<OpenAiChatCompat, LoomError> {
         let preset = match self.request_flavor.as_deref() {
             None => None,
-            Some(raw) => Some(OpenAiCompat::from_preset(raw, base_url).map_err(|error| {
-                LoomError::config(format!("provider `{provider_name}`: {}", error.message))
-            })?),
+            Some(raw) => Some(
+                OpenAiChatCompat::from_preset(raw, base_url).map_err(|error| {
+                    LoomError::config(format!("provider `{provider_name}`: {}", error.message))
+                })?,
+            ),
         };
         Ok(self
             .compat
             .clone()
             .or(preset)
-            .unwrap_or_else(|| OpenAiCompat::from_base_url(base_url)))
+            .unwrap_or_else(|| OpenAiChatCompat::from_base_url(base_url)))
     }
 }
 

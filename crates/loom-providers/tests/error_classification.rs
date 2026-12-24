@@ -3,7 +3,7 @@ use loom_core::{
     CancellationToken, ErrorKind, ErrorPhase, LoomError, Message, ModelEvent, ModelParams,
     ModelProvider, ModelRequest,
 };
-use loom_providers::{AnthropicMessagesProvider, OpenAiProvider};
+use loom_providers::{AnthropicMessagesProvider, OpenAiChatProvider};
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -171,7 +171,7 @@ async fn openai_provider_code_prefers_error_code_over_type() {
         })))
         .mount(&server)
         .await;
-    let provider = OpenAiProvider::new("test-key").with_base_url(server.uri());
+    let provider = OpenAiChatProvider::new("test-key").with_base_url(server.uri());
     let events: Vec<ModelEvent> = provider.stream(openai_request("gpt-4o")).collect().await;
     match events.as_slice() {
         [ModelEvent::Error(err)] => {
@@ -245,7 +245,7 @@ async fn malformed_sse_json_is_non_retryable_stream_protocol_error() {
         .respond_with(sse_template("data: {not json\n\n"))
         .mount(&server)
         .await;
-    let provider = OpenAiProvider::new("test-key").with_base_url(server.uri());
+    let provider = OpenAiChatProvider::new("test-key").with_base_url(server.uri());
     let events: Vec<ModelEvent> = provider.stream(openai_request("gpt-4o")).collect().await;
     match events.as_slice() {
         [ModelEvent::Error(err)] => {
@@ -289,7 +289,7 @@ async fn truncated_stream_is_non_retryable_stream_protocol_error() {
         .respond_with(sse_template(body))
         .mount(&server)
         .await;
-    let provider = OpenAiProvider::new("test-key").with_base_url(server.uri());
+    let provider = OpenAiChatProvider::new("test-key").with_base_url(server.uri());
     let events: Vec<ModelEvent> = provider.stream(openai_request("gpt-4o")).collect().await;
     assert!(
         matches!(
@@ -318,7 +318,7 @@ async fn stream_error_frames_classify_rate_limits() {
         .respond_with(sse_template(body))
         .mount(&server)
         .await;
-    let provider = OpenAiProvider::new("test-key").with_base_url(server.uri());
+    let provider = OpenAiChatProvider::new("test-key").with_base_url(server.uri());
     let events: Vec<ModelEvent> = provider.stream(openai_request("gpt-4o")).collect().await;
     match events.as_slice() {
         [ModelEvent::Error(err)] => {
@@ -377,7 +377,7 @@ async fn invalid_tool_arguments_json_becomes_malformed_tool_call_message() {
         .respond_with(sse_template(body))
         .mount(&server)
         .await;
-    let provider = OpenAiProvider::new("test-key").with_base_url(server.uri());
+    let provider = OpenAiChatProvider::new("test-key").with_base_url(server.uri());
     let events: Vec<ModelEvent> = provider.stream(openai_request("gpt-4o")).collect().await;
     assert!(
         !events

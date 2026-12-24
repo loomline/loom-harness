@@ -1,166 +1,16 @@
-use std::sync::Arc;
-use std::time::Duration;
-
-use loom_core::{
-    ContentBlock, LoomError, MediaKind, MediaSource, Message, ModelProvider, ModelRequest,
-    ModelStream, Role,
-};
+use loom_core::{ContentBlock, LoomError, MediaKind, MediaSource, Message, ModelRequest, Role};
 use serde_json::{Map, Value, json};
 
-use crate::auth::{AuthProvider, AuthStyle, ProviderAuth};
-use crate::catalog::{ModelCapabilities, ModelCatalog, StructuredOutputSupport, WireApi};
-use crate::hooks::RequestHeaderHook;
-use crate::images::OPENAI_MEDIA_LIMITS;
-use crate::openai_responses_stream::ResponsesState;
+use super::DEFAULT_PROVIDER_NAME;
+use crate::catalog::{ModelCapabilities, StructuredOutputSupport};
 use crate::params::{insert_responses_tool_choice, insert_top_p, merge_extra};
-use crate::provider_core::ProviderCore;
 use crate::shared::{
     ensure_json_object, json_f32, media_kind_label, outbound_blocks, reasoning_effort,
     unsupported_media,
 };
-use crate::transport::stream_sse;
 
-pub(crate) const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
-const DEFAULT_PROVIDER_NAME: &str = "openai-responses";
 /// Responses API rejects `max_output_tokens` values below this minimum.
 const OPENAI_RESPONSES_MIN_OUTPUT_TOKENS: u32 = 16;
-
-#[derive(Clone)]
-pub struct OpenAiResponsesProvider {
-    core: ProviderCore,
-}
-
-impl OpenAiResponsesProvider {
-    pub fn new(api_key: impl Into<String>) -> Self {
-        Self::from_api_key(api_key)
-    }
-
-    pub fn from_api_key(api_key: impl Into<String>) -> Self {
-        Self::from_core(ProviderCore::from_api_key(
-            DEFAULT_PROVIDER_NAME,
-            DEFAULT_BASE_URL,
-            api_key,
-        ))
-    }
-
-    pub(crate) fn from_core(core: ProviderCore) -> Self {
-        Self { core }
-    }
-
-    pub fn from_env() -> Result<Self, LoomError> {
-        match std::env::var("OPENAI_API_KEY") {
-            Ok(api_key) if !api_key.trim().is_empty() => Ok(Self::from_api_key(api_key)),
-            _ => Err(LoomError::config("OPENAI_API_KEY is not set or is empty")),
-        }
-    }
-
-    pub fn with_provider_name(mut self, name: impl Into<String>) -> Self {
-        self.core = self.core.with_provider_name(name);
-        self
-    }
-
-    /// Replace the provider authentication (API key or OAuth). An auth-level
-    /// base URL, when set, overrides the provider base URL.
-    pub fn with_auth(mut self, auth: ProviderAuth) -> Self {
-        self.core = self.core.with_auth(auth);
-        self
-    }
-
-    /// Plug in a custom request-signing [`AuthProvider`] (SigV4, ADC, HMAC).
-    pub fn with_auth_provider(mut self, provider: Arc<dyn AuthProvider>) -> Self {
-        self.core = self.core.with_auth_provider(provider);
-        self
-    }
-
-    /// Add a custom request header; overrides colliding auth/default headers.
-    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.core = self.core.with_header(name, value);
-        self
-    }
-
-    /// Add multiple custom request headers.
-    pub fn with_headers(mut self, headers: impl IntoIterator<Item = (String, String)>) -> Self {
-        self.core = self.core.with_headers(headers);
-        self
-    }
-
-    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
-        self.core = self.core.with_base_url(base_url);
-        self
-    }
-
-    pub fn with_client(mut self, client: reqwest::Client) -> Self {
-        self.core = self.core.with_client(client);
-        self
-    }
-
-    /// Attach effective model capabilities for request-boundary media and
-    /// structured-output gating.
-    pub fn with_model_capabilities(mut self, capabilities: ModelCapabilities) -> Self {
-        self.core = self.core.with_model_capabilities(capabilities);
-        self
-    }
-
-    /// Attach a catalog used to resolve effective model capabilities at
-    /// request time.
-    pub fn with_catalog(mut self, catalog: ModelCatalog) -> Self {
-        self.core = self.core.with_catalog(catalog);
-        self
-    }
-
-    /// Configure an idle timeout enforced while awaiting each SSE chunk.
-    pub fn with_stream_idle_timeout(mut self, timeout: Duration) -> Self {
-        self.core = self.core.with_stream_idle_timeout(timeout);
-        self
-    }
-
-    pub fn stream_idle_timeout(&self) -> Option<Duration> {
-        self.core.stream_idle_timeout()
-    }
-
-    pub fn base_url(&self) -> &str {
-        self.core.base_url()
-    }
-
-    pub fn with_header_hook(mut self, hook: Arc<dyn RequestHeaderHook>) -> Self {
-        self.core = self.core.with_header_hook(hook);
-        self
-    }
-
-    pub fn with_header_hooks(
-        mut self,
-        hooks: impl IntoIterator<Item = Arc<dyn RequestHeaderHook>>,
-    ) -> Self {
-        self.core = self.core.with_header_hooks(hooks);
-        self
-    }
-}
-
-impl ModelProvider for OpenAiResponsesProvider {
-    fn name(&self) -> &str {
-        self.core.provider_name()
-    }
-
-    fn stream(&self, request: ModelRequest) -> ModelStream {
-        let config = self.core.transport_config(
-            &WireApi::OpenAiResponses,
-            &request.model,
-            "/responses",
-            DEFAULT_PROVIDER_NAME,
-            AuthStyle::Bearer,
-            vec![("content-type", "application/json")],
-            OPENAI_MEDIA_LIMITS,
-        );
-        let provider_name = config.provider_name.clone();
-        let body_provider = provider_name.clone();
-        stream_sse(
-            config,
-            request,
-            move |req, caps| build_responses_request_for_provider(req, caps, &body_provider),
-            move |req| ResponsesState::new(provider_name, req.model.clone()),
-        )
-    }
-}
 
 /// Map a `ModelRequest` into a Responses API request body. Messages become
 /// input items: user messages are content-part arrays (`input_text` /
@@ -168,20 +18,20 @@ impl ModelProvider for OpenAiResponsesProvider {
 /// assistant `ToolCall` blocks become flat `function_call` items keyed by
 /// their call id, and tool results become `function_call_output` items whose
 /// output is plain text or, when nested media is present, an input-part array.
-pub fn build_responses_request(request: &ModelRequest) -> Result<Value, LoomError> {
-    build_responses_request_with_capabilities(request, None)
+pub fn build_openai_responses_request(request: &ModelRequest) -> Result<Value, LoomError> {
+    build_openai_responses_request_with_capabilities(request, None)
 }
 
 /// Build a Responses API request body honoring effective model capabilities
 /// for capability-driven `structured_output`.
-pub fn build_responses_request_with_capabilities(
+pub fn build_openai_responses_request_with_capabilities(
     request: &ModelRequest,
     capabilities: Option<&ModelCapabilities>,
 ) -> Result<Value, LoomError> {
-    build_responses_request_for_provider(request, capabilities, DEFAULT_PROVIDER_NAME)
+    build_openai_responses_request_for_provider(request, capabilities, DEFAULT_PROVIDER_NAME)
 }
 
-pub(crate) fn build_responses_request_for_provider(
+pub(crate) fn build_openai_responses_request_for_provider(
     request: &ModelRequest,
     capabilities: Option<&ModelCapabilities>,
     provider_name: &str,

@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use loom_core::{LoomError, ModelProvider, ProviderHeaderContext};
 use loom_providers::{
-    AnthropicMessagesProvider, ApiKeyStore, OpenAiCompat, OpenAiProvider, OpenAiResponsesProvider,
-    ProviderRequestContext, RequestHeaderHook, WireApi,
+    AnthropicMessagesProvider, ApiKeyStore, OpenAiChatCompat, OpenAiChatProvider,
+    OpenAiResponsesProvider, ProviderRequestContext, RequestHeaderHook, WireApi,
 };
 
 use crate::catalog::ResolvedModel;
@@ -63,7 +63,7 @@ pub struct ProviderBuildOptions<'a> {
     pub base_url_env_key: Option<&'a str>,
     /// Explicit OpenAI Chat compatibility override; wins over configured
     /// `compat` / `request_flavor`.
-    pub compat: Option<OpenAiCompat>,
+    pub compat: Option<OpenAiChatCompat>,
 }
 
 impl<'a> ProviderBuildOptions<'a> {
@@ -92,12 +92,12 @@ impl<'a> ProviderBuildOptions<'a> {
         self
     }
 
-    pub fn with_compat(mut self, compat: OpenAiCompat) -> Self {
+    pub fn with_compat(mut self, compat: OpenAiChatCompat) -> Self {
         self.compat = Some(compat);
         self
     }
 
-    pub fn with_compat_opt(mut self, compat: Option<OpenAiCompat>) -> Self {
+    pub fn with_compat_opt(mut self, compat: Option<OpenAiChatCompat>) -> Self {
         self.compat = compat;
         self
     }
@@ -176,7 +176,7 @@ pub fn build_provider(
                 let key_env = settings.api_key_env.as_deref().unwrap_or("OPENAI_API_KEY");
                 let key = key_value(options.keys, key_env)?;
                 let compat = options.compat.unwrap_or(configured_compat);
-                let mut provider = OpenAiProvider::from_api_key(key)
+                let mut provider = OpenAiChatProvider::from_api_key(key)
                     .with_compat(compat)
                     .with_model_capabilities(model_caps);
                 if let Some(base_url) = base_url {
@@ -223,7 +223,7 @@ pub fn build_provider(
             "openai" => {
                 let key = key_value(options.keys, "OPENAI_API_KEY")?;
                 let mut provider =
-                    OpenAiProvider::from_api_key(key).with_model_capabilities(model_caps);
+                    OpenAiChatProvider::from_api_key(key).with_model_capabilities(model_caps);
                 if let Some(compat) = options.compat {
                     provider = provider.with_compat(compat);
                 }

@@ -5,10 +5,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use loom_core::{ContentBlock, ErrorKind, ErrorPhase, LoomError, MediaKind, ModelRequest, Usage};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::anthropic::AnthropicMessagesProvider;
-pub use crate::catalog_overlay::{ModelCatalogOverlay, ModelOverride, VirtualModelDefinition};
-use crate::openai::OpenAiProvider;
-use crate::openai_responses::OpenAiResponsesProvider;
+mod overlay;
+
+pub use overlay::{ModelCatalogOverlay, ModelOverride, VirtualModelDefinition};
 
 /// Provider endpoint identifier (configured provider name).
 pub type ProviderId = String;
@@ -377,15 +376,7 @@ impl ModelCatalog {
     /// Entries are keyed by `(api, provider, model_id)` so protocol variants
     /// sharing a model id coexist cleanly.
     pub fn builtin() -> Self {
-        let mut catalog = Self::new();
-        for info in AnthropicMessagesProvider::default_models()
-            .into_iter()
-            .chain(OpenAiProvider::default_models())
-            .chain(OpenAiResponsesProvider::default_models())
-        {
-            catalog.insert(info);
-        }
-        catalog
+        crate::factory::ProviderFactory::builtin().builtin_catalog()
     }
 
     pub fn new() -> Self {
@@ -765,22 +756,4 @@ pub fn validate_model_capabilities(capabilities: &ModelCapabilities) -> Result<(
         }
     }
     Ok(())
-}
-
-pub(crate) fn openai_capabilities(
-    context_window: usize,
-    max_output_tokens: usize,
-    pricing: ModelPricing,
-) -> ModelCapabilities {
-    ModelCapabilities {
-        context_window,
-        max_output_tokens,
-        input_modalities: vec![Modality::Text, Modality::Image],
-        output_modalities: vec![Modality::Text],
-        tool_call: true,
-        reasoning: false,
-        prompt_caching: true,
-        structured_output: StructuredOutputSupport::Native,
-        pricing: Some(pricing),
-    }
 }

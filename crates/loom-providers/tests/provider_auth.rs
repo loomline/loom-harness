@@ -6,7 +6,7 @@ use loom_core::{
     CancellationToken, ErrorKind, Message, ModelEvent, ModelParams, ModelProvider, ModelRequest,
 };
 use loom_providers::{
-    AnthropicMessagesProvider, MemoryCredentialStore, OAuthConfig, OAuthToken, OpenAiProvider,
+    AnthropicMessagesProvider, MemoryCredentialStore, OAuthConfig, OAuthToken, OpenAiChatProvider,
     OpenAiResponsesProvider, ProviderAuth,
 };
 use wiremock::matchers::{header, method, path};
@@ -134,7 +134,7 @@ async fn static_api_key_and_custom_headers_apply_to_all_adapters() {
     let anthropic = AnthropicMessagesProvider::from_api_key("anthropic-key")
         .with_header("x-custom", "yes")
         .with_base_url(server.uri());
-    let openai = OpenAiProvider::from_api_key("openai-key")
+    let openai = OpenAiChatProvider::from_api_key("openai-key")
         .with_header("x-custom", "yes")
         .with_base_url(server.uri());
     let responses = OpenAiResponsesProvider::from_api_key("responses-key")
@@ -179,7 +179,7 @@ async fn custom_headers_override_colliding_auth_headers_case_insensitively() {
     let anthropic = AnthropicMessagesProvider::from_api_key("ignored")
         .with_header("X-Api-Key", "override-anthropic")
         .with_base_url(server.uri());
-    let openai = OpenAiProvider::from_api_key("ignored")
+    let openai = OpenAiChatProvider::from_api_key("ignored")
         .with_header("AUTHORIZATION", "Bearer override-openai")
         .with_base_url(server.uri());
     let responses = OpenAiResponsesProvider::from_api_key("ignored")
@@ -223,7 +223,7 @@ async fn oauth_stored_token_is_sent_as_bearer_for_all_adapters() {
     let anthropic = AnthropicMessagesProvider::from_api_key("ignored")
         .with_auth(auth.clone())
         .with_base_url(server.uri());
-    let openai = OpenAiProvider::from_api_key("ignored")
+    let openai = OpenAiChatProvider::from_api_key("ignored")
         .with_auth(auth.clone())
         .with_base_url(server.uri());
     let responses = OpenAiResponsesProvider::from_api_key("ignored")
@@ -676,7 +676,7 @@ async fn concurrent_refresh_is_serialized_to_one_token_request() {
         OAuthConfig::new(format!("{}/oauth/token", server.uri()), "client-id"),
         store.clone(),
     );
-    let provider = OpenAiProvider::from_api_key("ignored")
+    let provider = OpenAiChatProvider::from_api_key("ignored")
         .with_auth(auth)
         .with_base_url(server.uri());
     let first = provider.clone();
