@@ -4,7 +4,7 @@ English | [中文](zh/subagent.md)
 
 > Companion design records: [2026-12-23-subagent-system.md](../.agents/notes/proposed/architecture/2026-12-23-subagent-system.md) and [2026-12-24-subagent-and-multi-agent-collaboration.md](../.agents/notes/proposed/architecture/2026-12-24-subagent-and-multi-agent-collaboration.md)
 >
-> Status: **Slice 1a/1b Implemented**. `loom-subagent` ships Markdown + YAML `SubagentDefinition`, host-parameterized discovery with `agents.json` manifests and dependency confinement, override resolution with monotonic user disable, `ChildContextManifest`, `ScopedBlobStore`, unified 6,000-character return budget, child deferred tool discipline, reusable delegation tools (`delegate`, `send_message`, `stop_subagent`, `list_subagents`, `define_subagent`), and restart reconciliation utilities. `loom-coding-agent` default-enables `scripting`, ships `general-purpose`, `research`, and `self` built-ins (no implicit `default`), wires `.agents/agents/` repo-root discovery, `injectAgentsMd` alias, `excludeDefaultComponents`, `thoughtLevel` validation, MCP metadata/override checks, consolidated delegation tools, resume reconciliation, and the `loom agents` CLI. Remaining slices cover permit-yielding nesting states/pause/kill, approval bubbling, interactive single-owner child protocol sessions, TUI subsession views, `loom-collab`, and Lua workflows.
+> Status: **Slice 1a/1b & Slice 2a/2b Implemented**. `loom-core` ships `ErrorKind::QuotaExhausted` and turn-boundary `ModelSwitchSlot`. `loom-providers` classifies HTTP 402 and explicit quota/credit errors as `ErrorKind::QuotaExhausted` (taking precedence over `Retry-After`). `loom-subagent` ships Markdown + YAML `SubagentDefinition`, discovery with `agents.json` manifests and dependency confinement, monotonic user disable, `ChildContextManifest`, `ScopedBlobStore`, unified 6,000-character return budget, deferred tool discipline, permit-yielding foreground nesting (`max_depth = 10`, `max_concurrent = 4`), unified lifecycle states (`Running`, `Idle`, `Paused { reason: QuotaExhausted }`, `Failed`, `TimedOut`, `Interrupted`, `Killed`) and `ChildPhase`, `StopMode::{Kill, Interrupt}`, `before_spawn`/`before_resume` gate hooks, unified `send_message` (replacing `respond_to_coordinator`) with capability dominance, same-tree confinement, and direct-parent-only resume from error/interrupted states, `NarrowedChildApprovalGuard`, cleanup hooks, and reusable delegation tools. `loom-coding-agent` wires Slice 2 contracts: worktree lifecycle decoupling (worktrees stay alive across `Idle` and resumable error states and are diffed/deleted only on `Killed`), parent `.loom/worktrees/<child_id>` exemption with concurrent-write conflict blocking while `Running`, turn-boundary model switch persistence (`EntryKind::ModelChange`) and middleware refresh, opt-in approval bubbling via `ChildServiceGrants`, `ChildWakeCallback`, and `loom-acp` forwards child `InteractionPending` events through the parent prompt and resolves against `child_session_id`. Remaining slices cover interactive single-owner child protocol sessions, TUI subsession views, `loom-collab`, and Lua workflows.
 >
 > Cross-cutting contracts, conflict resolutions, and delivery phases are governed by the [System Optimization Plan](system-optimization-plan.md). Delegation composes [Context Engineering](context-engineering.md) (§7), [Execution Context](execution-context.md) (§10), [Session Persistence](session-persistence.md), [Approval](approval.md) (§7), [Hooks](hooks.md) (§4), [Middleware](middleware.md) (§8.3), and [Tools, Skills, and MCP](tools-skills-mcp.md) (§6.2); those documents own the general mechanisms and this one owns their delegation-specific contract.
 
@@ -452,33 +452,43 @@ for results by ending its turn: background completions arrive as persisted
 notifications that steer, queue, or wake the parent under a bounded wake-turn
 cap (default 8).
 
-### 7.2 Child-side coordination tool
+### 7.2 Unified `send_message` and confused-deputy defense
 
-A non-removable `respond_to_coordinator` tool is injected last into every
-child's toolset; definition filters cannot remove it. It runs sequentially,
-carries the child session id, writes through the child-scoped return budget,
-and may spill large messages to `BlobStore` with a receipt. Children cannot
-address arbitrary sessions: messages are delivered to the owning parent.
+`send_message` replaces the retired `respond_to_coordinator` tool everywhere
+and is injected last into every child's toolset; definition filters cannot
+remove it, and `max_depth` strips only spawning tools (`delegate`), never
+`send_message`.
+
+- **Default rule:** direct `parent <-> child` messaging is always allowed
+  (child replies targeting its immediate parent route through
+  `report_to_parent`).
+- **Authorized peers:** peer/cross-layer messaging within the same session tree
+  requires an explicit ancestor grant (`grant_peer_messaging`), enforces
+  capability dominance (a read-only or lower-privileged peer cannot wake or
+  command a writable/higher-privileged peer), and denies resuming peers from
+  `Failed`, `TimedOut`, or `Interrupted` states (`only the direct parent may
+  resume child ... from error/interrupted state`).
+- **Killed targets:** `ChildState::Killed` rejects all messages, resumes, and
+  model switches with `InvalidRequest` (`details.reason = "session_killed"`).
+- **Unknown / cross-tree targets:** fail closed with `ErrorKind::Permission`.
 
 ### 7.3 Tool surface derivation
 
 Child tools are derived, never globally configured:
 
 1. Start from the parent's active and deferred tool registry with origins.
-2. Remove `ToolScope::Main` tools and any existing coordinator tool.
+2. Remove `ToolScope::Main` tools and any existing `send_message` tool.
 3. Apply the definition's `disallowed_tools` first, then its `tools`
    allowlist (or inherit when `tools` is `None`).
 4. Remove host-specific interactive or workflow tools strictly via
    `ToolScope::Main` and host-injected `excluded_tools` / policy hooks (never
    hardcoded coding-agent tool names inside `loom-subagent`—names such as
    `ask_user`, `enter_plan_mode`, or `exit_plan_mode` are reference-host
-   configuration examples only). The existing hardcoded exclusions in
-   `crates/loom-subagent/src/host.rs` are scheduled for removal and guarded by
-   `tools/check_boundaries.py`. At `depth >= max_depth`, remove all delegation
-   tools.
+   configuration examples only). At `depth >= max_depth`, remove all delegation
+   tools **except** `send_message`.
 5. Keep remaining deferred tools deferred; activate only explicitly listed or
    `default_active` tools.
-6. Inject `respond_to_coordinator` last.
+6. Inject `send_message` last (bound to the child's real session id).
 7. Fail the spawn if the resulting set is empty.
 
 The parent's spawn itself passes through the normal preflight: argument
@@ -510,8 +520,20 @@ executing children. A background child that has not yet been admitted never
 emits `Started`; admission is the point at which `Started` is emitted and
 graceful rollback calls `abort_child` on later failures.
 
-### 8.2 Foreground and background
+### 8.2 Foreground, background, states, and Slice 2 lifecycle contracts
 
+- **Lifecycle states and phases:**
+  - `Running`: actively executing a turn (`ChildPhase::{Starting, Running, Returning}`).
+  - `Idle`: completed normally; retains transcript and worktree; auto-wakes on authorized message or user input.
+  - `Paused { reason: PauseReason::QuotaExhausted }`: triggered by `ErrorKind::QuotaExhausted` (HTTP 402 / explicit quota codes, taking precedence over `Retry-After` and distinct from local `RolloutBudget` exhaustion). No auto-retry; wakes on authorized message or model switch.
+  - `Failed`, `TimedOut`, `Interrupted`: resumable by the **direct parent** (or user UI) while keeping transcript and worktree intact.
+  - `Killed`: permanent, non-wakeable, read-only transcript; diff summary captured and isolated worktree deleted via `ChildKillCleanupHook`.
+- **Deadlock-free permit-yielding nesting:** Foreground and background children share one unified runtime registry and FIFO semaphore (`max_concurrent = 4`, `max_depth = 10`). When a running child blocks awaiting a nested foreground `delegate`, it yields its semaphore permit first and re-acquires it after return.
+- **`stop_subagent` modes:** Accepts `mode = "kill" | "interrupt"` (default `"kill"`). `kill` cancels the subtree, invokes approval and kill cleanup hooks (capturing diff and removing worktrees), and transitions permanently to `Killed`. `interrupt` cancels only the in-flight turn, invokes approval cleanup hooks, and transitions to resumable `Interrupted` while preserving context and worktree.
+- **Worktree lifecycle & parent access (`loom-coding-agent`):** Isolated `.loom/worktrees/<child_id>` worktrees survive `Idle`, `Paused`, and resumable error states (`Failed`, `TimedOut`, `Interrupted`). Diff capture and worktree deletion run only in the `ChildKillCleanupHook` on permanent `Killed`. Active owned child worktrees are exempted from `.loom/**` protection for the owning parent (nested `.git`/`.loom` and escaping symlinks stay protected); concurrent parent writes are denied whenever the child is `Running` and allowed once it is `Idle` or `Interrupted`.
+- **Mid-run model switching:** `ModelSwitchSlot` applies switches cleanly at the next turn boundary for `Running` children and immediately for `Idle`/`Paused`/error-terminal children (waking `Paused(QuotaExhausted)`). In `loom-coding-agent`, `on_applied` persists `EntryKind::ModelChange` to the child session log and refreshes shared `MediaMiddleware` capabilities and `CodingCompactionHandler` config/summarizer handles.
+- **Opt-in approval bubbling & `loom-acp`:** `ChildServiceGrants::deny_all()` remains the default. When a host enables `with_approval_broker(true)` and installs a parent `PermissionBroker`, `loom-coding-agent` wraps it in `NarrowedChildApprovalGuard` (pinning requests to `child_session_id` and clamping `approved_always` so persistent global config is never widened). `ChildApprovalCleanupHook` clears pending approvals on `Kill`, `Interrupt`, timeout, error, and shutdown. `loom-acp` forwards child `InteractionPending` events through the active parent ACP prompt (without advancing the parent `SessionCursor`) and resolves permissions directly against `child_session_id`.
+- **`before_spawn` / `before_resume` gate hooks:** Built-in-priority, generation-checked, cancellation-aware hooks on `SubagentRuntime`. Widening patches, errors, and panics fail closed with `ErrorKind::Permission`.
 - **Foreground** is for work the parent needs to continue. It validates the
   spec, acquires a cancellable permit, runs with the parent's cancellation
   and local timeout, bounds and returns the envelope, and emits terminal

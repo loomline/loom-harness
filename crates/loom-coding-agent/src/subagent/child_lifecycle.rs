@@ -1,0 +1,439 @@
+//! Slice 2 child lifecycle helpers: kill-time worktree diff/cleanup,
+//! turn-boundary model-switch persistence & middleware refresh, opt-in
+//! narrowed approval bubbling, worktree access checks, and wake callbacks.
+
+use std::sync::{Arc, RwLock};
+
+use loom_core::{ErrorKind, LoomError, ModelSwitchSlot, PendingModelSwitch, PermissionBroker};
+use loom_providers::ModelCapabilities;
+use loom_session::{CompactionConfig, EntryKind, SessionStore, Summarizer};
+use loom_subagent::{
+    ChildApprovalCleanupHook, ChildServiceGrants, ChildState, ChildWakeCallback,
+    ModelSwitchOutcome, NarrowedChildApprovalGuard,
+};
+
+use crate::config;
+use crate::permission::ChildWorktreeAccess;
+
+use super::spawn::child_metadata;
+use super::worktree::{
+    combine_warning_diff, format_worktree_diff, remove_worktree, worktree_diff_summary,
+    worktree_path_for,
+};
+use super::{SubagentContext, SubagentHost};
+
+/// Shared mutable handles refreshed whenever a child's turn-boundary model
+/// switch applies.
+#[derive(Clone)]
+pub(crate) struct ChildModelHandles {
+    pub(crate) media_capabilities: Arc<RwLock<ModelCapabilities>>,
+    pub(crate) compaction_config: Arc<RwLock<CompactionConfig>>,
+    pub(crate) summarizer: Arc<RwLock<Arc<dyn Summarizer>>>,
+    pub(crate) store: Arc<dyn SessionStore>,
+    pub(crate) config: config::Config,
+    pub(crate) services: Option<crate::session::SessionServices>,
+    pub(crate) provider_name: Arc<RwLock<String>>,
+}
+
+impl ChildModelHandles {
+    pub(crate) fn apply_model_change(
+        &self,
+        child_session_id: &str,
+        model: &str,
+        provider_override: Option<&str>,
+        target_provider: Option<(Arc<dyn loom_core::ModelProvider>, loom_core::ModelParams)>,
+    ) {
+        let provider_name = provider_override.map(str::to_string).unwrap_or_else(|| {
+            self.provider_name
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        });
+        if provider_override.is_some() {
+            *self
+                .provider_name
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = provider_name.clone();
+        }
+        let _ = self.store.append(
+            child_session_id,
+            EntryKind::ModelChange {
+                model: model.to_string(),
+                provider: Some(provider_name.clone()),
+            },
+        );
+        let catalog = match &self.services {
+            Some(services) => services.build_model_catalog(&self.config),
+            None => config::build_catalog(&self.config),
+        };
+        let model_info = catalog
+            .get(model)
+            .cloned()
+            .unwrap_or_else(|| config::fallback_model_info(model, &provider_name));
+        *self
+            .media_capabilities
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = model_info.effective_capabilities().clone();
+        *self
+            .compaction_config
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) =
+            config::compaction_config_for_model_info(&model_info, &self.config);
+        if let Some((provider, params)) = target_provider {
+            let new_summarizer: Arc<dyn Summarizer> = match &self.services {
+                Some(services) => {
+                    let resolved = config::ResolvedModel {
+                        model: model.to_string(),
+                        provider: provider_name,
+                        base_url: None,
+                        params,
+                        info: model_info,
+                    };
+                    services.summarizer(provider, &resolved, None, None)
+                }
+                None => Arc::new(crate::compaction::ProviderSummarizer::new(
+                    provider,
+                    model.to_string(),
+                    params,
+                )),
+            };
+            *self.summarizer.write().unwrap_or_else(|e| e.into_inner()) = new_summarizer;
+        }
+    }
+}
+
+impl SubagentHost {
+    /// Configure the service grants applied to derived children.
+    /// Defaults to [`ChildServiceGrants::deny_all()`].
+    pub fn set_service_grants(&self, grants: ChildServiceGrants) {
+        *self
+            .inner
+            .service_grants
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = grants;
+    }
+
+    pub fn service_grants(&self) -> ChildServiceGrants {
+        *self
+            .inner
+            .service_grants
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Install an optional parent [`PermissionBroker`] used when
+    /// `ChildServiceGrants::allow_approval_broker` is enabled.
+    pub fn set_approval_broker(&self, broker: Option<Arc<dyn PermissionBroker>>) {
+        *self
+            .inner
+            .parent_approval_broker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = broker;
+    }
+
+    /// Register a callback invoked whenever a child session is killed,
+    /// interrupted, times out, fails, or shuts down so pending approval
+    /// interactions for that `child_session_id` are cleaned up.
+    pub fn add_approval_cleanup_handler(&self, hook: ChildApprovalCleanupHook) {
+        self.inner
+            .approval_cleanup_handlers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(hook);
+    }
+
+    /// Build the broker attached to a child agent when approval bubbling is
+    /// explicitly granted. Wraps the parent broker in
+    /// [`NarrowedChildApprovalGuard`] so requests carry `child_session_id` and
+    /// persistent `approved_always` scopes are clamped.
+    pub(crate) fn approval_broker_for_child(
+        &self,
+        child_session_id: &str,
+    ) -> (bool, Option<Arc<dyn PermissionBroker>>) {
+        let grants = self.service_grants();
+        if !grants.allow_approval_broker {
+            return (false, None);
+        }
+        let parent = self
+            .inner
+            .parent_approval_broker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match parent {
+            Some(broker) => {
+                let guarded: Arc<dyn PermissionBroker> =
+                    Arc::new(NarrowedChildApprovalGuard::new(child_session_id, broker));
+                (true, Some(guarded))
+            }
+            None => (true, None),
+        }
+    }
+
+    pub(crate) fn register_child_model_handles(
+        &self,
+        child_session_id: &str,
+        handles: ChildModelHandles,
+    ) {
+        self.inner
+            .child_model_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(child_session_id.to_string(), handles);
+    }
+
+    pub(crate) fn register_model_switch_slot_for_child(
+        &self,
+        child_session_id: &str,
+        slot: ModelSwitchSlot,
+    ) {
+        self.inner
+            .runtime
+            .register_model_switch_slot(child_session_id, slot);
+    }
+
+    /// Request a mid-run or idle/paused model switch for `child_session_id`.
+    ///
+    /// Wraps `on_applied` so the switch persists `EntryKind::ModelChange` to
+    /// the child session log and refreshes the child's `MediaMiddleware` and
+    /// `CodingCompactionHandler` capabilities/config from the model catalog.
+    pub fn request_child_model_switch(
+        &self,
+        caller_session_id: &str,
+        child_session_id: &str,
+        mut switch: PendingModelSwitch,
+    ) -> Result<ModelSwitchOutcome, LoomError> {
+        let target_provider = Some(switch.provider.name().to_string());
+        let target_provider_arc = Arc::clone(&switch.provider);
+        let target_params = switch.params.clone();
+        let user_on_applied = switch.on_applied.take();
+        let inner = Arc::downgrade(&self.inner);
+        let child_id = child_session_id.to_string();
+        switch.on_applied = Some(Arc::new(move |model: &str| {
+            if let Some(inner) = inner.upgrade() {
+                let handles = inner
+                    .child_model_targets
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&child_id)
+                    .cloned();
+                if let Some(handles) = handles {
+                    handles.apply_model_change(
+                        &child_id,
+                        model,
+                        target_provider.as_deref(),
+                        Some((Arc::clone(&target_provider_arc), target_params.clone())),
+                    );
+                } else if let Ok(root) = inner.contexts.lock() {
+                    let _ = root.root.store.append(
+                        &child_id,
+                        EntryKind::ModelChange {
+                            model: model.to_string(),
+                            provider: target_provider.clone(),
+                        },
+                    );
+                }
+            }
+            if let Some(cb) = &user_on_applied {
+                cb(model);
+            }
+        }));
+        self.inner
+            .runtime
+            .request_model_switch(caller_session_id, child_session_id, switch)
+    }
+
+    /// Register a [`ChildWakeCallback`] so authorized messages or model
+    /// switches targeting an `Idle` or `Paused(QuotaExhausted)` foreground
+    /// child wake/resume it on the host runtime.
+    pub(crate) fn register_child_wake_callback(&self, child_session_id: &str) {
+        let weak = Arc::downgrade(&self.inner);
+        let callback: ChildWakeCallback = Arc::new(move |id: &str, text: &str| {
+            let inner = weak
+                .upgrade()
+                .ok_or_else(|| LoomError::new(ErrorKind::Internal, "subagent host unavailable"))?;
+            let host = super::host_from_inner(inner);
+            let child_id = id.to_string();
+            let prompt = text.to_string();
+            let handle = tokio::runtime::Handle::try_current().map_err(|_| {
+                LoomError::new(
+                    ErrorKind::Internal,
+                    "cannot wake child without an active tokio runtime",
+                )
+            })?;
+            handle.spawn(async move {
+                let Ok(root) = host.context() else {
+                    return;
+                };
+                let Ok(session) = root.store.load(&child_id) else {
+                    return;
+                };
+                let Some(meta) = child_metadata(&session) else {
+                    return;
+                };
+                let definition = meta
+                    .definition_spec
+                    .unwrap_or_else(|| loom_subagent::SubagentDefinition::named("subagent"));
+                let depth = meta.depth.unwrap_or(1);
+                let max_turns = definition
+                    .max_turns
+                    .unwrap_or(host.runtime().limits().max_turns);
+                let timeout_ms = definition.timeout_ms.filter(|&ms| ms > 0);
+                let spec = loom_subagent::ChildRunSpec {
+                    child_session_id: child_id.clone(),
+                    definition,
+                    depth,
+                    prompt,
+                    max_turns,
+                    timeout_ms,
+                    context_manifest: meta.context_manifest,
+                };
+                let cancel = loom_core::CancellationToken::new();
+                let _ = host
+                    .resume_child_with_worktree_deferred(&spec, cancel, None)
+                    .await;
+            });
+            Ok(true)
+        });
+        self.inner
+            .runtime
+            .register_wake_callback(child_session_id, callback);
+    }
+
+    /// Return the diff summary (and any cleanup warning) captured when
+    /// `child_session_id` transitioned permanently to `Killed`.
+    pub fn kill_diff_summary(&self, child_session_id: &str) -> Option<String> {
+        self.inner
+            .kill_diffs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(child_session_id)
+            .cloned()
+    }
+
+    /// Take the diff summary captured when `child_session_id` was killed.
+    pub fn take_kill_diff_summary(&self, child_session_id: &str) -> Option<String> {
+        self.inner
+            .kill_diffs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(child_session_id)
+    }
+
+    /// Capture diff summary and delete the isolated worktree for a child that
+    /// has transitioned permanently to `ChildState::Killed`.
+    pub(crate) fn cleanup_killed_child(&self, child_session_id: &str) {
+        self.inner
+            .child_model_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(child_session_id);
+        let Ok(root) = self.context() else {
+            return;
+        };
+        let Ok(session) = root.store.load(child_session_id) else {
+            return;
+        };
+        let Some(metadata) = child_metadata(&session) else {
+            return;
+        };
+        let Some(parent_id) = metadata
+            .parent_session_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+        else {
+            return;
+        };
+        let Ok(parent_context) = self.context_for(parent_id) else {
+            return;
+        };
+        let worktree_path = match metadata.worktree_path.clone() {
+            Some(path) => Some(path),
+            None if metadata.worktree => {
+                worktree_path_for(&parent_context.workspace, child_session_id).ok()
+            }
+            None => None,
+        };
+        let Some(path) = worktree_path.as_deref().filter(|p| p.is_dir()) else {
+            return;
+        };
+        let diff = match worktree_diff_summary(path) {
+            Ok(diff) => Some(format_worktree_diff(path, &diff)),
+            Err(error) => Some(format!("warning: {error}")),
+        };
+        let warning = remove_worktree(&parent_context.workspace, path)
+            .err()
+            .map(|error| format!("warning: {error}"));
+        if let Some(summary) = combine_warning_diff(warning, diff) {
+            self.inner
+                .kill_diffs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(child_session_id.to_string(), summary);
+        }
+    }
+
+    /// Build a [`ChildWorktreeAccessHook`] scoped to `owner_session_id`.
+    ///
+    /// Returns `Allowed` for non-running, non-killed children owned by
+    /// `owner_session_id` (exempting them from `.loom/**` protection),
+    /// `ConflictRunning` when the owned child is currently `Running`, and
+    /// `NotOwned` for unknown, killed, or other-parent children.
+    pub fn child_worktree_access_hook(
+        &self,
+        owner_session_id: impl Into<String>,
+    ) -> crate::permission::ChildWorktreeAccessHook {
+        let weak = Arc::downgrade(&self.inner);
+        let owner = owner_session_id.into();
+        Arc::new(move |child_session_id: &str| {
+            let Some(inner) = weak.upgrade() else {
+                return ChildWorktreeAccess::NotOwned;
+            };
+            let host = super::host_from_inner(inner);
+            let live_children = host.runtime().list_children(Some(&owner));
+            if let Some(summary) = live_children
+                .iter()
+                .find(|c| c.child_session_id == child_session_id)
+            {
+                return match summary.state {
+                    ChildState::Running => ChildWorktreeAccess::ConflictRunning {
+                        child_session_id: child_session_id.to_string(),
+                    },
+                    ChildState::Killed => ChildWorktreeAccess::NotOwned,
+                    _ => ChildWorktreeAccess::Allowed {
+                        child_session_id: child_session_id.to_string(),
+                    },
+                };
+            }
+            // Fall back to persisted child metadata for cold/idle worktrees.
+            if let Ok(root) = host.context()
+                && let Ok(session) = root.store.load(child_session_id)
+                && let Some(meta) = child_metadata(&session)
+                && meta.parent_session_id.as_deref() == Some(owner.as_str())
+                && (meta.worktree || meta.worktree_path.is_some())
+            {
+                return ChildWorktreeAccess::Allowed {
+                    child_session_id: child_session_id.to_string(),
+                };
+            }
+            ChildWorktreeAccess::NotOwned
+        })
+    }
+
+    pub(crate) fn context_model_handles(
+        context: &SubagentContext,
+        media_capabilities: Arc<RwLock<ModelCapabilities>>,
+        compaction_config: Arc<RwLock<CompactionConfig>>,
+        summarizer: Arc<RwLock<Arc<dyn Summarizer>>>,
+    ) -> ChildModelHandles {
+        ChildModelHandles {
+            media_capabilities,
+            compaction_config,
+            summarizer,
+            store: context.store.clone(),
+            config: context.config.clone(),
+            services: context.services.clone(),
+            provider_name: Arc::new(RwLock::new(context.provider_name.clone())),
+        }
+    }
+}

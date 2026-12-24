@@ -214,23 +214,94 @@ pub struct ChildNotification {
 /// Sink the host installs to receive background child notifications.
 pub type ChildNotificationSink = Arc<dyn Fn(ChildNotification) + Send + Sync>;
 
-/// Lifecycle state of a background child session tracked by the runtime.
+/// Reason a child session entered [`ChildState::Paused`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PauseReason {
+    QuotaExhausted,
+}
+
+/// Lifecycle state of a child session tracked by the runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChildState {
     Running,
-    Completed,
+    Idle,
+    Paused { reason: PauseReason },
     Failed,
-    Stopped,
+    TimedOut,
     Interrupted,
+    Killed,
 }
 
-/// Status snapshot for a background child session.
+impl ChildState {
+    pub fn is_running(self) -> bool {
+        matches!(self, Self::Running)
+    }
+
+    pub fn is_killed(self) -> bool {
+        matches!(self, Self::Killed)
+    }
+
+    pub fn is_wakeable(self) -> bool {
+        !matches!(self, Self::Killed)
+    }
+
+    pub fn is_paused_quota(self) -> bool {
+        matches!(
+            self,
+            Self::Paused {
+                reason: PauseReason::QuotaExhausted
+            }
+        )
+    }
+
+    pub fn pause_reason(self) -> Option<PauseReason> {
+        match self {
+            Self::Paused { reason } => Some(reason),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Idle => "idle",
+            Self::Paused { .. } => "paused",
+            Self::Failed => "failed",
+            Self::TimedOut => "timed_out",
+            Self::Interrupted => "interrupted",
+            Self::Killed => "killed",
+        }
+    }
+}
+
+/// Fine-grained execution phase exposed alongside [`ChildState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChildPhase {
+    Starting,
+    Running,
+    Returning,
+    Finished,
+}
+
+/// How `stop_subagent` terminates a child session and its subtree.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopMode {
+    #[default]
+    Kill,
+    Interrupt,
+}
+
+/// Status snapshot for a tracked child session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct ChildStatus {
     pub child_session_id: String,
     pub state: ChildState,
+    pub phase: ChildPhase,
 }
 
 /// Summary of a tracked child session returned by listing tools and runtime
@@ -241,6 +312,7 @@ pub struct ChildSummary {
     pub child_session_id: String,
     pub parent_session_id: String,
     pub state: ChildState,
+    pub phase: ChildPhase,
     pub depth: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub definition: Option<String>,

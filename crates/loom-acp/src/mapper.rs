@@ -93,6 +93,48 @@ impl EventMapper {
         );
     }
 
+    /// Maps a forwarded child `InteractionPending` event onto an ACP
+    /// permission request carrying child session context, without disturbing
+    /// the parent turn cursor or state.
+    pub(crate) fn map_child_interaction_pending(
+        &mut self,
+        child_session_id: &str,
+        mut interaction: loom_core::PendingInteraction,
+        events: &AcpEventSink,
+    ) {
+        if interaction.session_id.is_none() {
+            interaction.session_id = Some(child_session_id.to_string());
+        }
+        match interaction.kind {
+            InteractionKind::ToolApproval {
+                call_id,
+                tool_name,
+                arguments,
+                reason,
+                ..
+            } => {
+                let base_title = format_permission_title(
+                    &tool_name,
+                    reason.as_deref(),
+                    interaction.reason.as_ref(),
+                    &interaction.suggestions,
+                );
+                let title = format!("[child {child_session_id}] {base_title}");
+                events(AcpEvent::PermissionRequest {
+                    interaction_id: interaction.id,
+                    tool_call: PermissionToolCall::new(call_id, title, Some(arguments)),
+                    // Narrowed child approvals never offer `allow_always` or
+                    // persistent rule-amendment suggestions over ACP.
+                    options: RequestPermissionParams::options_with_suggestions(false, &[]),
+                });
+            }
+            InteractionKind::UserInput { .. } => {
+                // Delegate fail-closed denial so the child waiter never hangs.
+                let _ = self.map_event(SessionEvent::InteractionPending { interaction }, events);
+            }
+        }
+    }
+
     /// Applies one session event and returns the stop reason when the target
     /// turn reaches its terminal `AgentEnd`.
     pub(crate) fn map_event(

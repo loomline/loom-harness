@@ -32,15 +32,15 @@ provider = "openai"
 [models."test-model"]
 provider = "openai"
 
-[subagents.user_worker]
+[subagents.user-worker]
 description = "user worker"
 "#;
     let project_body = r#"
-[subagents.project_only]
+[subagents.project-only]
 description = "project worker"
 permission_mode = "dont-ask"
 
-[subagents.user_worker]
+[subagents.user-worker]
 description = "project override"
 "#;
     std::fs::write(&user_path, user_body).unwrap();
@@ -48,9 +48,9 @@ description = "project override"
 
     let untrusted = Config::load_paths(Some(&project_path), Some(&user_path)).unwrap();
     assert!(!untrusted.trust_project);
-    assert!(!untrusted.subagents.contains_key("project_only"));
+    assert!(!untrusted.subagents.contains_key("project-only"));
     assert_eq!(
-        untrusted.subagents["user_worker"].description,
+        untrusted.subagents["user-worker"].description,
         "user worker"
     );
 
@@ -58,19 +58,19 @@ description = "project override"
     let trusted = Config::load_paths(Some(&project_path), Some(&user_path)).unwrap();
     assert!(trusted.trust_project);
     assert_eq!(
-        trusted.subagents["project_only"].permission_mode,
+        trusted.subagents["project-only"].permission_mode,
         Some(PermissionMode::new("dont-ask"))
     );
     assert_eq!(
-        trusted.subagents["user_worker"].description,
+        trusted.subagents["user-worker"].description,
         "project override"
     );
 
-    let invalid_project = "[subagents.project_only]\npermission_mode = \"nope\"\n";
+    let invalid_project = "[subagents.project-only]\npermission_mode = \"nope\"\n";
     std::fs::write(&project_path, invalid_project).unwrap();
     std::fs::write(&user_path, user_body).unwrap();
     let untrusted = Config::load_paths(Some(&project_path), Some(&user_path)).unwrap();
-    assert!(!untrusted.subagents.contains_key("project_only"));
+    assert!(!untrusted.subagents.contains_key("project-only"));
     std::fs::write(&user_path, format!("trust_project = true\n{user_body}")).unwrap();
     let error = Config::load_paths(Some(&project_path), Some(&user_path)).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Config);
@@ -130,15 +130,15 @@ limit_tokens = 400
         Some(400)
     );
 
-    std::fs::write(&project_path, "[subagent]\ntimeout_ms = 0\n").unwrap();
+    std::fs::write(&project_path, "[subagent]\nmax_turns = 0\n").unwrap();
     std::fs::write(&user_path, user_body).unwrap();
     let untrusted = Config::load_paths(Some(&project_path), Some(&user_path)).unwrap();
-    assert_eq!(untrusted.subagent.timeout_ms, Some(500));
+    assert_eq!(untrusted.subagent.max_turns, None);
     std::fs::write(&user_path, format!("trust_project = true\n{user_body}")).unwrap();
     let error = Config::load_paths(Some(&project_path), Some(&user_path)).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Config);
     assert!(
-        error.message.contains("timeout_ms must be at least 1"),
+        error.message.contains("max_turns must be at least 1"),
         "{error}"
     );
 }
@@ -193,7 +193,7 @@ loom.register_subagent{
         assistant_calls(vec![(
             "call_default",
             "delegate",
-            json!({"prompt": "default task"}),
+            json!({"prompt": "default task", "subagent": "default"}),
         )]),
         assistant_text("default child done"),
         assistant_calls(vec![(
@@ -243,7 +243,7 @@ loom.register_subagent{
         .iter()
         .map(|tool| tool.name.as_str())
         .collect();
-    assert_eq!(lint_tools, vec!["read", "respond_to_coordinator"]);
+    assert_eq!(lint_tools, vec!["read", "send_message"]);
     let lint_system = requests[1].system.as_deref().unwrap_or_default();
     assert!(lint_system.contains("LINT EXT PROMPT"), "{lint_system}");
     let default_system = requests[3].system.as_deref().unwrap_or_default();

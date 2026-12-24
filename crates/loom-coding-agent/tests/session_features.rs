@@ -101,6 +101,8 @@ fn expected_initial_tools() -> Vec<String> {
         "delegate",
         "send_message",
         "stop_subagent",
+        "list_subagents",
+        "define_subagent",
         "context_read",
     ]
     .into_iter()

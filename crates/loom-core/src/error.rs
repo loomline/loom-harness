@@ -35,6 +35,7 @@ pub enum ErrorKind {
     InvalidRequest,
     NotFound,
     RateLimit,
+    QuotaExhausted,
     Upstream,
     Network,
     Timeout,
@@ -51,8 +52,8 @@ pub enum ErrorKind {
 
 impl ErrorKind {
     /// Default retryability for errors classified under this kind. Timeouts
-    /// and transport hiccups are transient; auth, permission, and config
-    /// failures are not.
+    /// and transport hiccups are transient; auth, permission, quota, and
+    /// config failures are not.
     pub fn default_retryable(self) -> bool {
         matches!(
             self,

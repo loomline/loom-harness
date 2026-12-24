@@ -98,7 +98,7 @@ async fn shutdown_during_resumed_run_cancels_it_silently() {
     assert_eq!(runner.resume_calls.load(Ordering::SeqCst), 1);
     assert_eq!(
         runtime.child_status("child-1").unwrap().state,
-        ChildState::Stopped
+        ChildState::Interrupted
     );
     assert!(notifications.try_recv().is_err());
     let recorded = events.lock().unwrap();
@@ -202,7 +202,7 @@ async fn shutdown_wakes_resumed_run_waiting_on_semaphore() {
     }
     assert_eq!(
         runtime.child_status("child-1").unwrap().state,
-        ChildState::Stopped
+        ChildState::Interrupted
     );
     assert!(notifications.try_recv().is_err());
     assert_eq!(runner.resume_calls.load(Ordering::SeqCst), 0);
@@ -335,6 +335,6 @@ async fn steer_triggers_shutdown_and_under_lock_recheck_rejects_send() {
     );
     assert_eq!(
         runtime.child_status("child-1").unwrap().state,
-        ChildState::Stopped
+        ChildState::Interrupted
     );
 }

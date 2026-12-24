@@ -34,7 +34,7 @@ pub mod tool_validate;
 pub mod toolkit;
 pub mod toolkit_search;
 
-pub use agent::{Agent, AgentBuilder, AgentConfig};
+pub use agent::{Agent, AgentBuilder, AgentConfig, ModelSwitchSlot, PendingModelSwitch};
 pub use artifact::ArtifactRef;
 pub use cancellation::CancellationToken;
 pub use error::{ErrorInfo, ErrorKind, ErrorPhase, LoomError};

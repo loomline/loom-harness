@@ -107,14 +107,6 @@ fn child_session_id(result_text: &str) -> String {
         .to_string()
 }
 
-fn worktree_path_from_result(result_text: &str) -> PathBuf {
-    result_text
-        .lines()
-        .find_map(|line| line.strip_prefix("worktree: "))
-        .map(|line| PathBuf::from(line.trim()))
-        .expect("delegate result names the worktree path")
-}
-
 fn git(workspace: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .arg("-C")
@@ -336,18 +328,24 @@ async fn worktree_diff_summary_does_not_mutate_real_index() {
     let results = delegate_results(&session);
     assert_eq!(results.len(), 1);
     assert!(!results[0].1, "{}", results[0].0);
-    assert!(results[0].0.contains("new.txt"), "{}", results[0].0);
-    assert!(
-        results[0].0.contains("--- subagent diff ---"),
-        "{}",
-        results[0].0
-    );
-    let worktree = worktree_path_from_result(&results[0].0);
+    let child_id = child_session_id(&results[0].0);
+    let worktree = workspace.join(".loom").join("worktrees").join(&child_id);
+    assert!(worktree.exists(), "worktree must survive Idle");
     let status = git(&worktree, &["status", "--porcelain"]);
     assert_eq!(status, "?? new.txt\n", "{status}");
     let staged = git(&worktree, &["diff", "--cached", "--name-only"]);
     assert!(staged.trim().is_empty(), "real index was mutated: {staged}");
-    assert!(worktree.exists());
+    session
+        .subagent_host()
+        .runtime()
+        .stop_subtree_with_mode(&child_id, loom_subagent::StopMode::Kill)
+        .unwrap();
+    let diff = session
+        .subagent_host()
+        .take_kill_diff_summary(&child_id)
+        .expect("kill captures diff summary");
+    assert!(diff.contains("new.txt"), "{diff}");
+    assert!(!worktree.exists());
 }
 
 #[tokio::test]
@@ -379,14 +377,20 @@ async fn clean_on_success_removes_worktree_and_keeps_diff_summary() {
     assert_eq!(results.len(), 1);
     assert!(!results[0].1, "{}", results[0].0);
     assert!(results[0].0.contains("wrote"), "{}", results[0].0);
-    assert!(results[0].0.contains("new.txt"), "{}", results[0].0);
-    assert!(
-        results[0].0.contains("--- subagent diff ---"),
-        "{}",
-        results[0].0
-    );
-    let worktree = worktree_path_from_result(&results[0].0);
     let child_id = child_session_id(&results[0].0);
+    let worktree = workspace.join(".loom").join("worktrees").join(&child_id);
+    assert!(worktree.is_dir(), "worktree survives Idle");
+    assert!(runtime_worktree_registered(&workspace, &child_id));
+    session
+        .subagent_host()
+        .runtime()
+        .stop_subtree_with_mode(&child_id, loom_subagent::StopMode::Kill)
+        .unwrap();
+    let diff = session
+        .subagent_host()
+        .take_kill_diff_summary(&child_id)
+        .expect("kill captures diff summary");
+    assert!(diff.contains("new.txt"), "{diff}");
     assert!(!worktree.exists(), "{}", worktree.display());
     assert!(!runtime_worktree_registered(&workspace, &child_id));
 }
@@ -417,41 +421,15 @@ async fn clean_on_success_keeps_worktree_on_child_failure() {
     let results = delegate_results(&session);
     assert_eq!(results.len(), 1);
     assert!(results[0].1, "{}", results[0].0);
+    // Slice 2: worktrees survive resumable error states until Kill.
     let kept = worktree_entries(&workspace);
     assert_eq!(kept.len(), 1, "{kept:?}");
-    assert!(kept[0].is_dir());
-    assert!(runtime_worktree_registered(
-        &workspace,
-        kept[0].file_name().unwrap().to_str().unwrap()
-    ));
-}
-
-#[tokio::test]
-async fn clean_removes_worktree_on_child_failure() {
-    let (_dir, workspace) = git_repo();
-    let mut config = test_config();
-    config.subagent.worktree_cleanup = Some(WorktreeCleanup::Clean);
-    let provider = Arc::new(ScriptedProvider::new(vec![
-        assistant_calls(vec![(
-            "call_delegate",
-            "delegate",
-            json!({"prompt": "fail", "worktree": true, "subagent": "general-purpose"}),
-        )]),
-        vec![ModelEvent::Error(LoomError::new(
-            ErrorKind::InvalidRequest,
-            "child boom",
-        ))],
-        assistant_text("recovered"),
-    ]));
-    let mut session = CodingSession::new_with_provider(&workspace, config, provider).unwrap();
-
-    assert_eq!(
-        run(&mut session, "delegate failing work").await,
-        AgentEndReason::Completed
-    );
-    let results = delegate_results(&session);
-    assert_eq!(results.len(), 1);
-    assert!(results[0].1, "{}", results[0].0);
+    let child_id = kept[0].file_name().unwrap().to_str().unwrap().to_string();
+    session
+        .subagent_host()
+        .runtime()
+        .stop_subtree_with_mode(&child_id, loom_subagent::StopMode::Kill)
+        .unwrap();
     assert!(
         worktree_entries(&workspace).is_empty(),
         "{:?}",
@@ -474,7 +452,7 @@ fn background_timeout_config(cleanup: WorktreeCleanup) -> Config {
 
 async fn background_timeout_outcome(
     cleanup: WorktreeCleanup,
-) -> (tempfile::TempDir, PathBuf, String, String) {
+) -> (tempfile::TempDir, PathBuf, String, String, CodingSession) {
     let (dir, workspace) = git_repo();
     let provider = Arc::new(subagent_support::RoutingProvider::new());
     provider.push(
@@ -517,37 +495,35 @@ async fn background_timeout_outcome(
         subagent_support::wait_until(Duration::from_secs(5), || dropped.load(Ordering::SeqCst))
             .await;
     assert!(dropped, "timed-out child stream was not dropped");
-    (dir, workspace, child_id, text)
+    (dir, workspace, child_id, text, session)
 }
 
 #[tokio::test]
 async fn background_timeout_removes_worktree_when_cleanup_is_clean() {
-    let (_dir, workspace, child_id, text) =
+    let (_dir, workspace, child_id, text, session) =
         background_timeout_outcome(WorktreeCleanup::Clean).await;
     assert!(text.contains("timed out"), "{text}");
-    assert!(
-        text.contains("worktree:"),
-        "timeout diff summary missing: {text}"
-    );
     let worktree = workspace.join(".loom").join("worktrees").join(&child_id);
+    assert!(worktree.is_dir(), "worktree survives TimedOut until Kill");
+    session
+        .subagent_host()
+        .runtime()
+        .stop_subtree_with_mode(&child_id, loom_subagent::StopMode::Kill)
+        .unwrap();
+    let diff = session
+        .subagent_host()
+        .take_kill_diff_summary(&child_id)
+        .expect("kill captures diff");
+    assert!(diff.contains("worktree:"), "{diff}");
     assert!(!worktree.exists(), "{}", worktree.display());
     assert!(!runtime_worktree_registered(&workspace, &child_id));
-    assert!(
-        worktree_entries(&workspace).is_empty(),
-        "{:?}",
-        worktree_entries(&workspace)
-    );
 }
 
 #[tokio::test]
 async fn background_timeout_keeps_worktree_when_cleanup_is_clean_on_success() {
-    let (_dir, workspace, child_id, text) =
+    let (_dir, workspace, child_id, text, _session) =
         background_timeout_outcome(WorktreeCleanup::CleanOnSuccess).await;
     assert!(text.contains("timed out"), "{text}");
-    assert!(
-        text.contains("worktree:"),
-        "timeout diff summary missing: {text}"
-    );
     let worktree = workspace.join(".loom").join("worktrees").join(&child_id);
     assert!(worktree.is_dir(), "{}", worktree.display());
     assert!(runtime_worktree_registered(&workspace, &child_id));
@@ -582,11 +558,20 @@ async fn foreground_timeout_removes_worktree_when_cleanup_is_clean() {
         subagent_support::wait_until(Duration::from_secs(5), || dropped.load(Ordering::SeqCst))
             .await;
     assert!(dropped, "timed-out child stream was not dropped");
-    assert!(
-        worktree_entries(&workspace).is_empty(),
-        "{:?}",
-        worktree_entries(&workspace)
-    );
+    let entries = worktree_entries(&workspace);
+    assert_eq!(entries.len(), 1, "worktree survives TimedOut until Kill");
+    let child_id = entries[0]
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    session
+        .subagent_host()
+        .runtime()
+        .stop_subtree_with_mode(&child_id, loom_subagent::StopMode::Kill)
+        .unwrap();
+    assert!(worktree_entries(&workspace).is_empty());
     let registrations = git(&workspace, &["worktree", "list", "--porcelain"])
         .lines()
         .filter(|line| line.starts_with("worktree "))
@@ -752,13 +737,16 @@ async fn background_store_error_finalizes_worktree_and_notifies() {
             other => panic!("expected notification, got {other:?}"),
         };
         assert!(text.contains("injected child run append failure"), "{text}");
-        assert!(
-            text.contains("worktree:"),
-            "store-error diff summary missing: {text}"
-        );
         let worktree = workspace.join(".loom").join("worktrees").join(&child_id);
-        assert_eq!(worktree.is_dir(), keep, "{}", worktree.display());
-        assert_eq!(runtime_worktree_registered(&workspace, &child_id), keep);
+        assert!(worktree.is_dir(), "worktree survives Failed until Kill");
+        assert!(runtime_worktree_registered(&workspace, &child_id));
+        if !keep {
+            host.runtime()
+                .stop_subtree_with_mode(&child_id, loom_subagent::StopMode::Kill)
+                .unwrap();
+            assert!(!worktree.exists(), "{}", worktree.display());
+            assert!(!runtime_worktree_registered(&workspace, &child_id));
+        }
     }
 }
 
@@ -801,7 +789,14 @@ async fn foreground_store_error_propagates_and_applies_cleanup_policy() {
             "{error}"
         );
         let worktrees = worktree_entries(&workspace);
-        assert_eq!(worktrees.is_empty(), !keep, "{worktrees:?}");
+        assert_eq!(worktrees.len(), 1, "worktree survives Failed until Kill");
+        if !keep {
+            let child_id = worktrees[0].file_name().unwrap().to_str().unwrap();
+            host.runtime()
+                .stop_subtree_with_mode(child_id, loom_subagent::StopMode::Kill)
+                .unwrap();
+            assert!(worktree_entries(&workspace).is_empty());
+        }
         assert_eq!(
             store.list().unwrap().len(),
             2,
@@ -841,7 +836,7 @@ async fn cleanup_failure_warning_is_attached_to_run_error() {
         String::from_utf8_lossy(&lock.stderr)
     );
     let run_spec = ChildRunSpec {
-        child_session_id: child_id,
+        child_session_id: child_id.clone(),
         definition,
         depth: 1,
         prompt: "task".to_string(),
@@ -853,10 +848,31 @@ async fn cleanup_failure_warning_is_attached_to_run_error() {
         .run_child_with_worktree(&run_spec, true, CancellationToken::new(), None)
         .await
         .expect_err("store error must fail child run");
-    assert!(error.message.starts_with("warning: "), "{error}");
     assert!(
         error.message.contains("injected child run append failure"),
         "{error}"
     );
+    assert!(worktree.is_dir(), "locked worktree must remain");
+    let spec_kill = ChildSessionSpec::new(parent_id.clone(), ChildSessionMode::Fresh)
+        .with_definition(run_spec.definition.clone())
+        .with_depth(1);
+    host.runtime()
+        .register_resumable_child(
+            &child_id,
+            spec_kill,
+            Arc::new(HostWorktreeLauncher { host: host.clone() }),
+            Arc::new(HostWorktreeRunner { host: host.clone() }),
+            None,
+            None,
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+    host.runtime()
+        .stop_subtree_with_mode(&child_id, loom_subagent::StopMode::Kill)
+        .unwrap();
+    let summary = host
+        .take_kill_diff_summary(&child_id)
+        .expect("kill cleanup records warning");
+    assert!(summary.contains("warning: "), "{summary}");
     assert!(worktree.is_dir(), "locked worktree must remain");
 }

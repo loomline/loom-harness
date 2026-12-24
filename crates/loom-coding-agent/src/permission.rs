@@ -39,6 +39,125 @@ pub fn coding_protected_paths(config_dir: Option<&Path>) -> Vec<String> {
     paths
 }
 
+fn is_loom_state_pattern(pattern: &str) -> bool {
+    matches!(pattern, ".loom" | ".loom/**" | "**/.loom" | "**/.loom/**")
+}
+
+/// Result of checking whether a mutating path targets an owned child worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChildWorktreeAccess {
+    /// Path does not target a child worktree owned by the caller.
+    NotOwned,
+    /// Child is owned by the caller and not currently `Running`.
+    Allowed { child_session_id: String },
+    /// Child is owned by the caller and currently `Running`; concurrent parent
+    /// writes must be blocked to avoid clobbering the child's workspace.
+    ConflictRunning { child_session_id: String },
+}
+
+/// Resolver supplied by [`crate::subagent::SubagentHost`] to exempt active
+/// owned child worktrees from `.loom/**` protection and block concurrent
+/// parent writes while the child is running.
+pub type ChildWorktreeAccessHook = Arc<dyn Fn(&str) -> ChildWorktreeAccess + Send + Sync>;
+
+/// If `raw_path` lexically resolves inside `<workspace>/.loom/worktrees/<child_id>`
+/// without symlinks escaping the workspace/worktree and without targeting nested
+/// `.git` or `.loom` metadata inside the worktree, returns `Some(child_id)`.
+pub fn resolve_child_worktree_id(workspace_root: &Path, raw_path: &str) -> Option<String> {
+    let ws = normalize_lexical(&absolutize(workspace_root));
+    let worktrees_dir = crate::config::workspace_layout(&ws)
+        .state_dir()
+        .join("worktrees");
+    let resolved = resolve_argument_path(&ws, raw_path);
+    let relative = resolved.strip_prefix(&worktrees_dir).ok()?;
+    let mut components = relative.components();
+    let child_id = match components.next()? {
+        Component::Normal(part) => part.to_str()?.to_string(),
+        _ => return None,
+    };
+    if child_id.is_empty() || path_contains_symlink(&ws, &resolved) {
+        return None;
+    }
+    // Keep nested `.git` and `.loom` inside a child worktree protected.
+    for comp in components {
+        if let Component::Normal(part) = comp
+            && (part == ".git" || part == ".loom")
+        {
+            return None;
+        }
+    }
+    Some(child_id)
+}
+
+fn request_is_mutating(request: &PermissionRequest) -> bool {
+    !request.is_read_only && !request.annotations.read_only_hint
+}
+
+fn request_target_path(request: &PermissionRequest) -> Option<&str> {
+    let path_key = request.annotations.path_arg.as_deref().unwrap_or("path");
+    request
+        .arguments
+        .get(path_key)
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.is_empty())
+}
+
+/// Evaluate the worktree conflict/exemption check for a mutating request.
+pub(crate) fn check_child_worktree_access(
+    workspace_root: Option<&Path>,
+    hook: Option<&ChildWorktreeAccessHook>,
+    request: &PermissionRequest,
+) -> ChildWorktreeAccess {
+    if !request_is_mutating(request) {
+        return ChildWorktreeAccess::NotOwned;
+    }
+    let (Some(ws), Some(hook), Some(raw_path)) =
+        (workspace_root, hook, request_target_path(request))
+    else {
+        return ChildWorktreeAccess::NotOwned;
+    };
+    let Some(child_id) = resolve_child_worktree_id(ws, raw_path) else {
+        return ChildWorktreeAccess::NotOwned;
+    };
+    hook(&child_id)
+}
+
+pub(crate) fn worktree_conflict_denial(child_session_id: &str) -> PermissionDecision {
+    PermissionDecision::deny(format!(
+        "cannot write to child worktree `{child_session_id}` while child is running"
+    ))
+}
+
+pub(crate) fn evaluate_protected_without_loom(
+    mode: &PermissionMode,
+    rules: &[PermissionRule],
+    workspace_root: Option<&Path>,
+    protected_paths: &[String],
+    request: &PermissionRequest,
+    snapshot: bool,
+) -> PermissionDecision {
+    let filtered: Vec<String> = protected_paths
+        .iter()
+        .filter(|pattern| !is_loom_state_pattern(pattern))
+        .cloned()
+        .collect();
+    if snapshot {
+        let mut policy = PolicySnapshot::new(mode.clone(), rules.to_vec());
+        if let Some(root) = workspace_root {
+            policy = policy.with_workspace_root(root.to_path_buf());
+        }
+        policy = policy.with_protected_paths(filtered);
+        policy.evaluate(request)
+    } else {
+        let mut engine = PolicyEngine::with_rules(mode.clone(), rules.to_vec());
+        if let Some(root) = workspace_root {
+            engine = engine.with_workspace_root(root.to_path_buf());
+        }
+        engine = engine.with_protected_paths(filtered);
+        engine.evaluate(request)
+    }
+}
+
 fn intern_plan_path(path: PathBuf) -> &'static Path {
     Box::leak(path.into_boxed_path())
 }
@@ -281,17 +400,42 @@ fn apply_plan_overlay(
 pub struct CodingPermissionPolicy {
     base: PolicyEngine,
     plan: PlanModeState,
+    child_worktree_hook: Option<ChildWorktreeAccessHook>,
 }
 
 impl CodingPermissionPolicy {
     pub fn new(base: PolicyEngine, plan: PlanModeState) -> Self {
-        Self { base, plan }
+        Self {
+            base,
+            plan,
+            child_worktree_hook: None,
+        }
+    }
+
+    pub fn with_child_worktree_hook(mut self, hook: ChildWorktreeAccessHook) -> Self {
+        self.child_worktree_hook = Some(hook);
+        self
     }
 }
 
 impl PermissionPolicy for CodingPermissionPolicy {
     fn evaluate(&self, request: &PermissionRequest) -> PermissionDecision {
-        let base = self.base.evaluate(request);
+        let ws = self.base.workspace_root().or(Some(self.plan.workspace()));
+        let access = check_child_worktree_access(ws, self.child_worktree_hook.as_ref(), request);
+        let base = match &access {
+            ChildWorktreeAccess::ConflictRunning { child_session_id } => {
+                return worktree_conflict_denial(child_session_id);
+            }
+            ChildWorktreeAccess::Allowed { .. } => evaluate_protected_without_loom(
+                self.base.mode(),
+                self.base.rules(),
+                ws,
+                self.base.protected_paths(),
+                request,
+                false,
+            ),
+            ChildWorktreeAccess::NotOwned => self.base.evaluate(request),
+        };
         apply_plan_overlay(
             base,
             self.base.has_matching_rule(request),
@@ -310,6 +454,7 @@ pub struct CodingPermissionSnapshot {
     plan: PlanModeState,
     restrictions: Vec<Arc<dyn PermissionPolicy>>,
     mode: PermissionMode,
+    child_worktree_hook: Option<ChildWorktreeAccessHook>,
 }
 
 fn mode_restrictiveness(mode: &PermissionMode) -> u8 {
@@ -333,7 +478,13 @@ impl CodingPermissionSnapshot {
             plan,
             restrictions: Vec::new(),
             mode,
+            child_worktree_hook: None,
         }
+    }
+
+    pub fn with_child_worktree_hook(mut self, hook: ChildWorktreeAccessHook) -> Self {
+        self.child_worktree_hook = Some(hook);
+        self
     }
 
     pub fn with_workspace_root(mut self, root: impl Into<PathBuf>) -> Self {
@@ -403,7 +554,22 @@ impl CodingPermissionSnapshot {
 
 impl PermissionPolicy for CodingPermissionSnapshot {
     fn evaluate(&self, request: &PermissionRequest) -> PermissionDecision {
-        let base = self.base.evaluate(request);
+        let ws = self.base.workspace_root().or(Some(self.plan.workspace()));
+        let access = check_child_worktree_access(ws, self.child_worktree_hook.as_ref(), request);
+        let base = match &access {
+            ChildWorktreeAccess::ConflictRunning { child_session_id } => {
+                return worktree_conflict_denial(child_session_id);
+            }
+            ChildWorktreeAccess::Allowed { .. } => evaluate_protected_without_loom(
+                self.base.mode(),
+                self.base.rules(),
+                ws,
+                self.base.protected_paths(),
+                request,
+                true,
+            ),
+            ChildWorktreeAccess::NotOwned => self.base.evaluate(request),
+        };
         let mut decision = apply_plan_overlay(
             base,
             self.base.has_matching_rule(request),

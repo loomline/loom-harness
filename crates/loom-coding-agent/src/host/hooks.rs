@@ -450,6 +450,10 @@ pub(crate) fn build_runtime_hooks(
     hooks.permission_broker = permission_broker;
     hooks.default_permission_mode = Some(PermissionMode::DEFAULT.to_string());
     hooks.protected_paths = crate::permission::coding_protected_paths(Some(&prompt_config_dir));
+    hooks.permission_overlay = Some(Arc::new(ChildWorktreePermissionOverlay {
+        state: state.clone(),
+        config_dir: prompt_config_dir.clone(),
+    }));
     hooks.plan_state = Some(Arc::new(CodingPlanState::new(plan.clone())));
     let scope_plan = plan;
     hooks = hooks.with_scope_metadata_provider(move || {
@@ -482,4 +486,44 @@ pub(crate) fn build_runtime_hooks(
         crate::builtin_policy::apply_resource_policy(resources, &resource_state.config());
     }));
     Ok(hooks)
+}
+
+/// Exempts owned non-running child worktrees (`.loom/worktrees/<child_id>`)
+/// from `.loom/**` protection for the owning parent, and blocks concurrent
+/// parent writes while the child is `ChildState::Running`.
+struct ChildWorktreePermissionOverlay {
+    state: CodingHostState,
+    config_dir: std::path::PathBuf,
+}
+
+impl loom_runtime::PermissionOverlay for ChildWorktreePermissionOverlay {
+    fn overlay(
+        &self,
+        request: &loom_core::PermissionRequest,
+        base: loom_core::PermissionDecision,
+        _base_has_matching_rule: bool,
+    ) -> loom_core::PermissionDecision {
+        let ws = self.state.workspace();
+        let hook = self
+            .state
+            .subagent()
+            .child_worktree_access_hook(self.state.session_id());
+        match crate::permission::check_child_worktree_access(Some(ws), Some(&hook), request) {
+            crate::permission::ChildWorktreeAccess::ConflictRunning { child_session_id } => {
+                crate::permission::worktree_conflict_denial(&child_session_id)
+            }
+            crate::permission::ChildWorktreeAccess::Allowed { .. } => {
+                let protected = crate::permission::coding_protected_paths(Some(&self.config_dir));
+                crate::permission::evaluate_protected_without_loom(
+                    &self.state.permission_mode(),
+                    &self.state.permission_rules(),
+                    Some(ws),
+                    &protected,
+                    request,
+                    false,
+                )
+            }
+            crate::permission::ChildWorktreeAccess::NotOwned => base,
+        }
+    }
 }

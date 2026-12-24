@@ -52,6 +52,7 @@ pub(crate) fn json_status(value: Option<&serde_json::Value>) -> Option<u16> {
 fn status_classification(status: u16) -> (ErrorKind, bool) {
     match status {
         401 | 403 => (ErrorKind::Auth, false),
+        402 => (ErrorKind::QuotaExhausted, false),
         429 => (ErrorKind::RateLimit, true),
         408 => (ErrorKind::Timeout, true),
         409 => (ErrorKind::Upstream, true),
@@ -195,7 +196,11 @@ pub(crate) fn provider_error_from_message(message: String, meta: StreamErrorMeta
         error.kind = ErrorKind::Timeout;
         error.retryable = true;
     }
-    if error.retryable && is_quota_exhausted(error.provider_code.as_deref(), &lowered_message) {
+    if error.kind != ErrorKind::ContextOverflow
+        && (meta.status == Some(402)
+            || is_quota_exhausted(error.provider_code.as_deref(), &lowered_message))
+    {
+        error.kind = ErrorKind::QuotaExhausted;
         error.retryable = false;
     }
     if let Some(status) = meta.status {

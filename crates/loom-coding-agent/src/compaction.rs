@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use loom_compaction::CompactionHandler;
@@ -19,8 +19,8 @@ pub use loom_runtime::{ProviderSummarizer, latest_relevant_usage, render_transcr
 pub struct CodingCompactionHandler {
     store: Arc<dyn SessionStore>,
     session_id: String,
-    config: CompactionConfig,
-    summarizer: Arc<dyn Summarizer>,
+    config: Arc<RwLock<CompactionConfig>>,
+    summarizer: Arc<RwLock<Arc<dyn Summarizer>>>,
     middlewares: Option<MiddlewareRegistry>,
 }
 
@@ -34,10 +34,20 @@ impl CodingCompactionHandler {
         Self {
             store,
             session_id,
-            config,
-            summarizer,
+            config: Arc::new(RwLock::new(config)),
+            summarizer: Arc::new(RwLock::new(summarizer)),
             middlewares: None,
         }
+    }
+
+    pub fn with_shared_config(mut self, config: Arc<RwLock<CompactionConfig>>) -> Self {
+        self.config = config;
+        self
+    }
+
+    pub fn with_shared_summarizer(mut self, summarizer: Arc<RwLock<Arc<dyn Summarizer>>>) -> Self {
+        self.summarizer = summarizer;
+        self
     }
 
     /// Run summarization through the given `Middleware::compaction` chain.
@@ -46,8 +56,11 @@ impl CodingCompactionHandler {
         self
     }
 
-    pub fn config(&self) -> &CompactionConfig {
-        &self.config
+    pub fn config(&self) -> CompactionConfig {
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     async fn compact_forced(
@@ -55,6 +68,12 @@ impl CodingCompactionHandler {
         instructions: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<Option<Vec<Message>>, LoomError> {
+        let config = self.config();
+        let base_summarizer = self
+            .summarizer
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let options = CompactionOptions {
             force: true,
             instructions: instructions.map(str::to_string),
@@ -62,15 +81,15 @@ impl CodingCompactionHandler {
         };
         let summarizer: Arc<dyn Summarizer> = match &self.middlewares {
             Some(middlewares) => Arc::new(MiddlewareSummarizer::new(
-                Arc::clone(&self.summarizer),
+                base_summarizer,
                 middlewares.clone(),
             )),
-            None => Arc::clone(&self.summarizer),
+            None => base_summarizer,
         };
         let entry = compact_session_with_options_and_cancel(
             self.store.as_ref(),
             &self.session_id,
-            &self.config,
+            &config,
             summarizer.as_ref(),
             &options,
             cancel,
@@ -114,8 +133,9 @@ impl CompactionHandler for CodingCompactionHandler {
         }
         match trigger {
             CompactionTrigger::Threshold { estimated_tokens } => {
+                let config = self.config();
                 let session = self.store.load(&self.session_id)?;
-                if !should_compact_for_threshold(&session, &self.config, estimated_tokens)? {
+                if !should_compact_for_threshold(&session, &config, estimated_tokens)? {
                     return Ok(None);
                 }
                 self.compact_forced(instructions, cancel).await

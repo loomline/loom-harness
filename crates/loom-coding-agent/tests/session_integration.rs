@@ -132,6 +132,8 @@ fn expected_tool_names() -> Vec<String> {
         "delegate",
         "send_message",
         "stop_subagent",
+        "list_subagents",
+        "define_subagent",
         "context_read",
     ]
     .into_iter()

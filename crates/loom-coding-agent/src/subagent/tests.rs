@@ -443,12 +443,12 @@ async fn host_finalizer_reports_diff_cleans_up_and_deletes_failed_or_timed_out_c
     let definition = host.resolve_definition("general-purpose").unwrap();
     let runner = host.background_runner(true);
 
-    for (kind, deleted) in [
-        (ChildRunEndKind::Failed, true),
-        (ChildRunEndKind::TimedOut, true),
-        (ChildRunEndKind::Completed, false),
-        (ChildRunEndKind::Cancelled, false),
-        (ChildRunEndKind::Abandoned, false),
+    for kind in [
+        ChildRunEndKind::Failed,
+        ChildRunEndKind::TimedOut,
+        ChildRunEndKind::Completed,
+        ChildRunEndKind::Cancelled,
+        ChildRunEndKind::Abandoned,
     ] {
         let (child_id, worktree) = spawn_worktree_child(&host, &root_id, &definition).await;
         let result = ChildRunResult::default();
@@ -459,14 +459,28 @@ async fn host_finalizer_reports_diff_cleans_up_and_deletes_failed_or_timed_out_c
             kind,
             result: (kind == ChildRunEndKind::Completed).then_some(&result),
         });
-        let summary = summary.expect("worktree diff summary");
-        assert!(summary.contains("worktree:"), "{kind:?}: {summary}");
-        assert!(summary.contains("new.txt"), "{kind:?}: {summary}");
-        assert!(!worktree.exists(), "{kind:?}: worktree not cleaned");
         assert_eq!(
-            store.load(&child_id).is_err(),
-            deleted,
-            "{kind:?}: child session deletion mismatch"
+            summary, None,
+            "{kind:?}: per-run finalizer must not capture diff or remove worktree"
+        );
+        assert!(
+            worktree.is_dir(),
+            "{kind:?}: worktree must survive until explicit Kill"
+        );
+        assert!(
+            store.load(&child_id).is_ok(),
+            "{kind:?}: child session must remain resumable until killed"
+        );
+
+        host.cleanup_killed_child(&child_id);
+        let kill_diff = host
+            .take_kill_diff_summary(&child_id)
+            .expect("kill cleanup must capture diff summary");
+        assert!(kill_diff.contains("worktree:"), "{kind:?}: {kill_diff}");
+        assert!(kill_diff.contains("new.txt"), "{kind:?}: {kill_diff}");
+        assert!(
+            !worktree.exists(),
+            "{kind:?}: worktree must be removed on Kill"
         );
     }
 }
@@ -488,17 +502,23 @@ async fn host_finalizer_second_call_has_no_double_cleanup_warning() {
         kind: ChildRunEndKind::Completed,
         result: Some(&result),
     };
-    let first = runner.finalize_child(context);
-    assert!(first.is_some_and(|summary| summary.contains("new.txt")));
+    assert_eq!(runner.finalize_child(context), None);
+    assert!(worktree.is_dir(), "worktree stays alive after Idle");
+    host.cleanup_killed_child(&child_id);
+    assert!(
+        host.take_kill_diff_summary(&child_id)
+            .is_some_and(|summary| summary.contains("new.txt"))
+    );
     assert!(!worktree.exists());
     assert!(
         store.load(&child_id).is_ok(),
-        "completed child stays inspectable"
+        "killed child stays inspectable"
     );
+    host.cleanup_killed_child(&child_id);
     assert_eq!(
-        runner.finalize_child(context),
+        host.take_kill_diff_summary(&child_id),
         None,
-        "repeated finalization must not emit a cleanup warning"
+        "repeated kill cleanup must not emit a cleanup warning"
     );
 }
 
@@ -560,11 +580,16 @@ async fn dropped_foreground_future_finalizes_as_abandoned_and_cleans_worktree() 
     let worktree = workspace.join(".loom").join("worktrees").join(&child.id);
     assert!(worktree.is_dir(), "{}", worktree.display());
     drop(fut);
-    assert!(!worktree.exists(), "abandoned future must clean worktree");
+    assert!(
+        worktree.is_dir(),
+        "abandoned foreground future leaves worktree alive until killed"
+    );
     assert!(
         store.load(&child.id).is_ok(),
         "abandoned/cancelled child session must not be deleted"
     );
+    host.cleanup_killed_child(&child.id);
+    assert!(!worktree.exists(), "explicit kill cleanup removes worktree");
 }
 
 struct FailAfterResponse;

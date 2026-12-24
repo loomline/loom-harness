@@ -156,6 +156,8 @@ async fn six_builtin_tools_end_to_end() {
         "delegate",
         "send_message",
         "stop_subagent",
+        "list_subagents",
+        "define_subagent",
         "context_read",
         "context_search",
     ];

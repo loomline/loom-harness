@@ -4,7 +4,7 @@
 //! keeps coding-agent callers that also enforce capability checks before
 //! downstream middleware runs working without duplicating deref logic.
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use loom_artifacts::BlobStore;
@@ -16,17 +16,38 @@ pub use loom_runtime::media::{resolve_messages, resolve_messages_with_limit};
 /// Outermost model-call middleware: delegates `Artifact -> Base64`
 /// dereferencing to [`loom_runtime::MediaMiddleware`] and validates effective
 /// model capabilities before retry/compaction/provider layers run.
+///
+/// Capabilities live behind a shared `Arc<RwLock<...>>` so turn-boundary model
+/// switches can refresh validation without rebuilding the middleware stack.
 pub struct MediaMiddleware {
     inner: loom_runtime::MediaMiddleware,
-    capabilities: ModelCapabilities,
+    capabilities: Arc<RwLock<ModelCapabilities>>,
 }
 
 impl MediaMiddleware {
     pub fn new(store: Arc<dyn BlobStore>, capabilities: ModelCapabilities) -> Self {
         Self {
             inner: loom_runtime::MediaMiddleware::new(store),
+            capabilities: Arc::new(RwLock::new(capabilities)),
+        }
+    }
+
+    pub fn with_shared_capabilities(
+        store: Arc<dyn BlobStore>,
+        capabilities: Arc<RwLock<ModelCapabilities>>,
+    ) -> Self {
+        Self {
+            inner: loom_runtime::MediaMiddleware::new(store),
             capabilities,
         }
+    }
+
+    pub fn capabilities_handle(&self) -> Arc<RwLock<ModelCapabilities>> {
+        Arc::clone(&self.capabilities)
+    }
+
+    pub fn set_capabilities(&self, capabilities: ModelCapabilities) {
+        *self.capabilities.write().unwrap_or_else(|e| e.into_inner()) = capabilities;
     }
 
     fn error_stream(error: LoomError) -> ModelStream {
@@ -43,7 +64,11 @@ impl Middleware for MediaMiddleware {
     }
 
     async fn model_call(&self, request: ModelRequest, next: ModelCallNext) -> ModelStream {
-        let capabilities = self.capabilities.clone();
+        let capabilities = self
+            .capabilities
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let cap_check: ModelCallNext = Arc::new(move |req| {
             let capabilities = capabilities.clone();
             let next = Arc::clone(&next);

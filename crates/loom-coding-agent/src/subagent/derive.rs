@@ -14,10 +14,9 @@ use loom_runtime::tools::ToolSearchTool;
 use loom_runtime::{ContextReadTool, ContextSearchTool};
 use loom_session::EntryKind;
 use loom_subagent::{
-    ChildContextManifest, ChildDerivationOptions, CoordinatorHandler, DEFINE_SUBAGENT_TOOL_NAME,
-    DELEGATE_TOOL_NAME, DefineSubagentTool, LIST_SUBAGENTS_TOOL_NAME, ListSubagentsTool,
-    McpToolMetadataResolver, ParentContext, RESPOND_TO_COORDINATOR_TOOL_NAME,
-    RespondToCoordinatorTool, SEND_MESSAGE_TOOL_NAME, STOP_SUBAGENT_TOOL_NAME, ScopedBlobStore,
+    ChildContextManifest, ChildDerivationOptions, DEFINE_SUBAGENT_TOOL_NAME, DELEGATE_TOOL_NAME,
+    DefineSubagentTool, LIST_SUBAGENTS_TOOL_NAME, ListSubagentsTool, McpToolMetadataResolver,
+    ParentContext, SEND_MESSAGE_TOOL_NAME, STOP_SUBAGENT_TOOL_NAME, ScopedBlobStore,
     ScopedHandlePolicy, SendMessageTool, StopSubagentTool, SubagentDefinition,
     SubagentPermissionSnapshot, derive_child_context as host_derive_child,
 };
@@ -294,10 +293,6 @@ pub(crate) fn derive_child_context_with_scope(
     let mut placed_coordination = HashSet::new();
     for (tool, origin) in &parent_tools {
         let name = tool.name();
-        if name == RESPOND_TO_COORDINATOR_TOOL_NAME {
-            // Always reinjected below with the child's own session id.
-            continue;
-        }
         if definition.exclude_default_components
             && name == "tool_search"
             && !definition
@@ -375,17 +370,6 @@ pub(crate) fn derive_child_context_with_scope(
     // inactive in the child toolkit until discovered via `tool_search` or
     // explicitly selected in `definition.tools` inside `host_derive_child`.
     let parent_toolkit = Toolkit::new_with_origins(assembled_pairs, Vec::new());
-    let handler_host = host.clone();
-    let handler_child_id = child_session_id.to_string();
-    let coordinator_handler: CoordinatorHandler =
-        Arc::new(move |text: String| handler_host.report_to_parent(&handler_child_id, &text));
-    let respond: Arc<dyn Tool> = wrap_child_tool(
-        Arc::new(RespondToCoordinatorTool::new(
-            child_session_id,
-            coordinator_handler,
-        )),
-        &parent.config,
-    );
     let mcp_resolver: &McpToolMetadataResolver<'_> = &resolve_mcp_tool_metadata;
     let derivation_options = ChildDerivationOptions::default()
         .with_depth(depth)
@@ -423,7 +407,7 @@ pub(crate) fn derive_child_context_with_scope(
         child_session_id,
         definition,
         &derivation_options,
-        respond,
+        send_message_tool,
     )?;
     let child_toolkit = if derived.toolkit.origin_of("tool_search") == Some(ToolOrigin::Builtin) {
         let search_tool: Arc<dyn Tool> = wrap_child_tool(
@@ -438,7 +422,7 @@ pub(crate) fn derive_child_context_with_scope(
         .all_tools_with_origins()
         .into_iter()
         .map(|(tool, _)| tool.name().to_string())
-        .filter(|name| name == RESPOND_TO_COORDINATOR_TOOL_NAME || is_parent_builtin(name))
+        .filter(|name| name == SEND_MESSAGE_TOOL_NAME || is_parent_builtin(name))
         .collect();
 
     let inject_context_files = definition

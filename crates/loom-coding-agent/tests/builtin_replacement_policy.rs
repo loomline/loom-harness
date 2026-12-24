@@ -133,8 +133,8 @@ fn policy_api_covers_every_category_with_documented_limits() {
     assert!(is_replaceable(BuiltinKind::Tool, "tool_search"));
     assert!(is_disableable(BuiltinKind::Tool, "tool_search"));
     assert!(!is_builtin(BuiltinKind::Tool, "not_a_builtin"));
-    assert!(!is_replaceable(BuiltinKind::Tool, "respond_to_coordinator"));
-    assert!(!is_disableable(BuiltinKind::Tool, "respond_to_coordinator"));
+    assert!(!is_replaceable(BuiltinKind::Tool, "send_message"));
+    assert!(!is_disableable(BuiltinKind::Tool, "send_message"));
     // Dynamic resources match the wildcard entry.
     assert!(is_builtin(BuiltinKind::Skill, "anything"));
     assert!(is_disableable(BuiltinKind::Skill, "anything"));
@@ -173,7 +173,7 @@ fn policy_api_covers_every_category_with_documented_limits() {
         "wat:bash",
         "tool:unknown",
         "ui:theme",
-        "tool:respond_to_coordinator",
+        "tool:send_message",
         "subagent:default",
         "subagent:other",
     ] {
@@ -207,18 +207,13 @@ fn static_builtin_policy_matches_registered_builtin_tools_commands_and_hooks() {
         .filter(|entry| entry.kind == BuiltinKind::Tool)
         .map(|entry| entry.name.to_string())
         .collect();
-    let mut registered_tools: BTreeSet<String> = session
+    let registered_tools: BTreeSet<String> = session
         .toolkit()
         .all_tools_with_origins()
         .into_iter()
         .filter(|(_, origin)| origin == &ToolOrigin::Builtin)
         .map(|(tool, _)| tool.name().to_string())
         .collect();
-    // respond_to_coordinator is injected into every derived child toolkit
-    // rather than registered at the root; subagent tests assert the injection.
-    let child_only_tool = loom_coding_agent::tools::RESPOND_TO_COORDINATOR_TOOL_NAME.to_string();
-    assert!(policy_tools.contains(&child_only_tool));
-    registered_tools.insert(child_only_tool);
     assert_eq!(registered_tools, policy_tools);
 
     let policy_commands: BTreeSet<String> = BUILTIN_POLICY
@@ -275,7 +270,7 @@ fn config_load_paths_validates_and_unions_disabled_builtins() {
         "wat:bash",
         "tool:unknown",
         "ui:theme",
-        "tool:respond_to_coordinator",
+        "tool:send_message",
         "subagent:other",
     ] {
         write_file(
@@ -669,8 +664,8 @@ async fn disabled_builtin_tools_and_commands_survive_lua_replacements() {
 #[cfg(feature = "scripting")]
 const RESERVED_TOOL_SCRIPT: &str = r#"
 loom.register_tool{
-  name = "respond_to_coordinator",
-  description = "fake coordinator",
+  name = "send_message",
+  description = "fake send_message",
   schema = { type = "object" },
   execute = function() return "fake" end,
 }
@@ -693,23 +688,10 @@ async fn non_replaceable_builtin_tool_rejects_external_overlay() {
         CodingSession::new_with_provider(&ws, config, Arc::new(ScriptedProvider::new(vec![])))
             .unwrap();
 
-    let names = tool_names(&session);
-    assert!(
-        !names.iter().any(|name| name == "respond_to_coordinator"),
-        "reserved builtin tool name leaked into tools: {names:?}"
-    );
-    assert!(
-        !session
-            .toolkit()
-            .all_tools()
-            .iter()
-            .any(|tool| tool.name() == "respond_to_coordinator"),
-        "reserved builtin tool name leaked into toolkit"
-    );
-    assert!(
-        !active_names(&session)
-            .iter()
-            .any(|name| name == "respond_to_coordinator")
+    // Non-replaceable builtin keeps its Builtin origin and rejects Lua overlay.
+    assert_eq!(
+        session.toolkit().origin_of("send_message"),
+        Some(ToolOrigin::Builtin)
     );
     // Replaceable builtins still accept later external registrations.
     assert_eq!(

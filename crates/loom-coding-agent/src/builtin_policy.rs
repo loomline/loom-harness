@@ -28,8 +28,8 @@
 //! - Skill, template, and subagent names are dynamic. Skill and template
 //!   policies use a wildcard entry so any named resource can be hidden; only
 //!   the built-in `default` subagent definition is disableable.
-//! - `respond_to_coordinator` is mandatory in children and cannot be replaced
-//!   or disabled.
+//! - `send_message` is mandatory in children and cannot be replaced or
+//!   disabled.
 
 use std::sync::OnceLock;
 
@@ -198,9 +198,9 @@ pub const BUILTIN_POLICY: &[BuiltinPolicyEntry] = &[
     entry(
         BuiltinKind::Tool,
         "send_message",
-        true,
-        true,
-        "builtin delegate extension tool",
+        false,
+        false,
+        "mandatory messaging tool",
     ),
     entry(
         BuiltinKind::Tool,
@@ -250,13 +250,6 @@ pub const BUILTIN_POLICY: &[BuiltinPolicyEntry] = &[
         true,
         true,
         "runtime deferred session history search tool",
-    ),
-    entry(
-        BuiltinKind::Tool,
-        "respond_to_coordinator",
-        false,
-        false,
-        "mandatory child-agent tool",
     ),
     entry(
         BuiltinKind::Tool,
@@ -572,7 +565,7 @@ pub fn is_disableable(kind: BuiltinKind, name: &str) -> bool {
 /// Whether a later extension, package, or MCP registration may supply a
 /// resource with this name. Names outside the built-in policy are unrestricted;
 /// known built-ins follow their `replaceable` flag, so a non-replaceable
-/// built-in such as `tool:respond_to_coordinator` rejects external overrides.
+/// built-in such as `tool:send_message` rejects external overrides.
 pub fn allows_external_registration(kind: BuiltinKind, name: &str) -> bool {
     coding_builtin_policy().allows_external_registration(&kind.to_abi(), name)
 }
@@ -704,8 +697,8 @@ mod tests {
         }
         assert!(is_replaceable(BuiltinKind::Tool, "bash"));
         assert!(is_disableable(BuiltinKind::Tool, "bash"));
-        assert!(!is_replaceable(BuiltinKind::Tool, "respond_to_coordinator"));
-        assert!(!is_disableable(BuiltinKind::Tool, "respond_to_coordinator"));
+        assert!(!is_replaceable(BuiltinKind::Tool, "send_message"));
+        assert!(!is_disableable(BuiltinKind::Tool, "send_message"));
         assert!(is_disableable(BuiltinKind::Skill, "anything"));
         assert!(is_disableable(BuiltinKind::Template, "anything"));
         assert!(!is_disableable(BuiltinKind::Ui, "theme"));
@@ -715,7 +708,7 @@ mod tests {
         assert!(allows_external_registration(BuiltinKind::Ui, "custom"));
         assert!(!allows_external_registration(
             BuiltinKind::Tool,
-            "respond_to_coordinator"
+            "send_message"
         ));
         assert!(!allows_external_registration(BuiltinKind::Ui, "theme"));
     }
@@ -749,7 +742,7 @@ mod tests {
             "wat:bash",
             "tool:unknown",
             "ui:theme",
-            "tool:respond_to_coordinator",
+            "tool:send_message",
             "subagent:default",
             "subagent:other",
         ] {

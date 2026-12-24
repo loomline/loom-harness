@@ -115,7 +115,7 @@ async fn cap_rejects_new_child_until_completed_entries_prune() {
     tokio::task::yield_now().await;
     assert_eq!(
         runtime.child_status("child-1").unwrap().state,
-        ChildState::Stopped
+        ChildState::Interrupted
     );
     assert_eq!(runtime.background_child_count(), 1);
 
@@ -183,7 +183,7 @@ async fn prune_removes_finished_children_and_keeps_active_or_unwinding_ones() {
     assert_eq!(runtime.background_child_count(), 1);
     assert_eq!(
         runtime.child_status("child-1").unwrap().state,
-        ChildState::Stopped
+        ChildState::Interrupted
     );
 
     release_tx.send(()).unwrap();
@@ -313,7 +313,7 @@ async fn registered_resumable_children_survive_prune_and_cap() {
     assert!(runtime.child_status("c1").is_none());
     assert_eq!(
         runtime.child_status("c2").unwrap().state,
-        ChildState::Stopped
+        ChildState::Interrupted
     );
 }
 

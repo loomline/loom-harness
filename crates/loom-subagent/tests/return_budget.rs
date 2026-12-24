@@ -2,20 +2,16 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use loom_artifacts::{Artifact, BlobStore};
-use loom_core::{
-    AgentInput, ArtifactRef, CancellationToken, ContentBlock, ErrorKind, LoomError, Tool,
-    ToolContext,
-};
+use loom_core::{AgentInput, ArtifactRef, CancellationToken, ContentBlock, ErrorKind, LoomError};
 use loom_session::{EntryKind, FileSessionStore, SessionStore};
 use loom_subagent::{
     ChildAgentRunner, ChildFinalizeContext, ChildNotification, ChildNotificationKind,
     ChildRunResult, ChildRunSpec, ChildSessionHandle, ChildSessionLauncher, ChildSessionMode,
-    ChildSessionSpec, DEFAULT_SUBAGENT_RETURN_BUDGET_CHARS, RespondToCoordinatorTool, ReturnBudget,
-    SubAgentEvent, SubagentLimits, SubagentNotifications, SubagentProgress, SubagentRuntime,
-    TaskSpawner, bound_subagent_payload, notification_sink, status_event_sink,
+    ChildSessionSpec, DEFAULT_SUBAGENT_RETURN_BUDGET_CHARS, ReturnBudget, SubAgentEvent,
+    SubagentLimits, SubagentNotifications, SubagentProgress, SubagentRuntime, TaskSpawner,
+    bound_subagent_payload, notification_sink, status_event_sink,
 };
 use loom_testing::MemoryBlobStore;
-use serde_json::json;
 
 struct FixedLauncher {
     child_id: String,
@@ -297,60 +293,6 @@ async fn background_notification_bounds_50k_report_and_200k_diff_without_double_
         .expect("persisted notification entry");
     assert!(persisted_text.chars().count() <= DEFAULT_SUBAGENT_RETURN_BUDGET_CHARS);
     assert_eq!(extract_blob_id(&persisted_text), Some(blob_id));
-}
-
-#[tokio::test]
-async fn respond_to_coordinator_bounds_50k_message_and_spills_to_blob_store() {
-    let report = make_50k_report();
-    let blob_store = Arc::new(MemoryBlobStore::new());
-    let delivered = Arc::new(Mutex::new(Vec::<String>::new()));
-    let captured = delivered.clone();
-
-    let tool = RespondToCoordinatorTool::new(
-        "child-coord-1",
-        Arc::new(move |text| {
-            captured.lock().unwrap().push(text);
-            Ok(())
-        }),
-    )
-    .with_blob_store(blob_store.clone());
-
-    let ctx = ToolContext {
-        call_id: "call-resp-1".into(),
-        tool_name: tool.name().into(),
-        cancel: CancellationToken::new(),
-        updates: None,
-        nested_depth: 0,
-        ..Default::default()
-    };
-    let result = tool
-        .execute(
-            json!({
-                "summary": "Interim report",
-                "message": report,
-            }),
-            ctx,
-        )
-        .await;
-    assert!(!result.is_error, "{result:?}");
-
-    let body = {
-        let messages = delivered.lock().unwrap();
-        assert_eq!(messages.len(), 1);
-        messages[0].clone()
-    };
-    assert!(
-        body.chars().count() <= DEFAULT_SUBAGENT_RETURN_BUDGET_CHARS,
-        "respond_to_coordinator delivered {} chars",
-        body.chars().count()
-    );
-    assert!(body.contains("Interim report"));
-    assert!(body.contains("TAIL_MARKER: final conclusion verified"));
-
-    let blob_id = extract_blob_id(&body).expect("intact blob:<sha256> handle");
-    let spilled = read_spilled_artifact_text(&blob_store, &blob_id).await;
-    assert!(spilled.contains("HEAD_MARKER:"));
-    assert!(spilled.contains("TAIL_MARKER: final conclusion verified"));
 }
 
 #[tokio::test]

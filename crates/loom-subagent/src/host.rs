@@ -7,181 +7,24 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use async_trait::async_trait;
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use loom_artifacts::BlobStore;
 use loom_core::{
-    ErrorKind, ExecutionMode, HookRegistry, LoomError, Middleware, PermissionDecision,
-    PermissionMode, PermissionPolicy, PermissionRequest, Tool, ToolContext, ToolExposure,
-    ToolOrigin, ToolResult, ToolScope, Toolkit, parse_tool_args,
+    ErrorKind, HookRegistry, LoomError, Middleware, PermissionDecision, PermissionMode,
+    PermissionPolicy, PermissionRequest, Tool, ToolExposure, ToolOrigin, ToolScope, Toolkit,
 };
 use loom_policy::{
     NarrowedPolicy, PermissionRule, PolicyEngine, PolicySnapshot, intersect_decisions,
 };
 
-use crate::budget::{ReturnBudget, bound_subagent_payload};
 use crate::definition::SubagentDefinition;
+use crate::delegation_tools::SEND_MESSAGE_TOOL_NAME;
 use crate::tools::{
     DELEGATE_TOOL_NAME, McpToolMetadataResolver, apply_tool_filter_with_options,
     ensure_toolset_non_empty,
 };
 
-/// Name of the child-only tool that reports messages to its coordinator.
-pub const RESPOND_TO_COORDINATOR_TOOL_NAME: &str = "respond_to_coordinator";
-
 const DEFAULT_DELEGATION_TOOL_NAMES: [&str; 1] = [DELEGATE_TOOL_NAME];
-
-/// Generic sink invoked when a child reports to its coordinator.
-pub type CoordinatorHandler = Arc<dyn Fn(String) -> Result<(), LoomError> + Send + Sync>;
-
-#[derive(Debug, Deserialize)]
-struct RespondArgs {
-    #[serde(default)]
-    summary: String,
-    message: String,
-}
-
-/// Child-only tool that forwards a report through the host-supplied handler.
-pub struct RespondToCoordinatorTool {
-    child_session_id: String,
-    definition: Option<String>,
-    untrusted_framing: bool,
-    handler: CoordinatorHandler,
-    return_budget: ReturnBudget,
-}
-
-impl RespondToCoordinatorTool {
-    pub fn new(child_session_id: impl Into<String>, handler: CoordinatorHandler) -> Self {
-        Self {
-            child_session_id: child_session_id.into(),
-            definition: None,
-            untrusted_framing: false,
-            handler,
-            return_budget: ReturnBudget::default(),
-        }
-    }
-
-    pub fn with_definition(mut self, definition: impl Into<String>) -> Self {
-        let name = definition.into();
-        if !name.trim().is_empty() {
-            self.definition = Some(name);
-        }
-        self
-    }
-
-    /// Wrap delivered coordinator messages with untrusted subagent provenance
-    /// framing via [`crate::manifest::ChildReturnEnvelope::render_untrusted_markdown`].
-    pub fn with_untrusted_framing(mut self, enabled: bool) -> Self {
-        self.untrusted_framing = enabled;
-        self
-    }
-
-    pub fn with_return_budget(mut self, budget: ReturnBudget) -> Self {
-        self.return_budget = budget;
-        self
-    }
-
-    pub fn with_return_budget_chars(mut self, max_chars: usize) -> Self {
-        self.return_budget.max_chars = max_chars;
-        self
-    }
-
-    pub fn with_blob_store(mut self, store: Arc<dyn BlobStore>) -> Self {
-        self.return_budget.blob_store = Some(store);
-        self
-    }
-
-    pub fn child_session_id(&self) -> &str {
-        &self.child_session_id
-    }
-}
-
-#[async_trait]
-impl Tool for RespondToCoordinatorTool {
-    fn name(&self) -> &str {
-        RESPOND_TO_COORDINATOR_TOOL_NAME
-    }
-
-    fn description(&self) -> &str {
-        "Send a message to the coordinator/parent session that delegated this task."
-    }
-
-    fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "summary": {
-                    "type": "string",
-                    "description": "Short summary placed before the message."
-                },
-                "message": {
-                    "type": "string",
-                    "description": "Message text delivered to the coordinator."
-                }
-            },
-            "required": ["summary", "message"]
-        })
-    }
-
-    fn execution_mode(&self) -> ExecutionMode {
-        ExecutionMode::Sequential
-    }
-
-    fn is_read_only(&self) -> bool {
-        false
-    }
-
-    fn is_concurrency_safe(&self) -> bool {
-        false
-    }
-
-    async fn execute(&self, args: Value, _ctx: ToolContext) -> ToolResult {
-        let args = match parse_tool_args::<RespondArgs>(args) {
-            Ok(args) => args,
-            Err(err) => return err,
-        };
-        let text = if args.summary.trim().is_empty() {
-            args.message
-        } else {
-            format!("{}\n{}", args.summary, args.message)
-        };
-        let bounded = if self.untrusted_framing {
-            let mut envelope = crate::manifest::ChildReturnEnvelope::from_plain_text(
-                &self.child_session_id,
-                &text,
-            );
-            if let Some(def) = &self.definition {
-                envelope = envelope.with_definition(def.clone());
-            }
-            let rendered = envelope.render_untrusted_markdown();
-            bound_subagent_payload(
-                &rendered,
-                &self.child_session_id,
-                RESPOND_TO_COORDINATOR_TOOL_NAME,
-                false,
-                self.return_budget.max_chars,
-                self.return_budget.blob_store.as_deref(),
-            )
-            .await
-        } else {
-            bound_subagent_payload(
-                &text,
-                &self.child_session_id,
-                RESPOND_TO_COORDINATOR_TOOL_NAME,
-                false,
-                self.return_budget.max_chars,
-                self.return_budget.blob_store.as_deref(),
-            )
-            .await
-        };
-        match (self.handler)(bounded.text) {
-            Ok(()) => ToolResult::text("reported to parent"),
-            Err(error) => ToolResult::with_error(error.clone(), error.to_string()),
-        }
-    }
-}
 
 pub(crate) fn mode_restrictiveness(mode: &PermissionMode) -> u8 {
     match mode.as_str() {
@@ -448,22 +291,23 @@ impl DerivedChildContext {
 }
 
 /// Derive a child's effective context from the immediate parent's effective
-/// state. Main-scoped tools and any existing coordinator tool are dropped, the
-/// definition filter is applied with host-supplied delegation tool names, and
-/// the child's responder is injected last so it cannot be filtered away.
+/// state. Main-scoped tools and any existing `send_message` tool are dropped,
+/// the definition filter is applied with host-supplied delegation tool names
+/// (never stripping `send_message`), and the child's bound `send_message` tool
+/// is injected last so allowlists cannot remove it.
 pub fn derive_child_context(
     parent: &ParentContext,
     child_session_id: &str,
     definition: &SubagentDefinition,
     options: &ChildDerivationOptions<'_>,
-    responder: Arc<dyn Tool>,
+    messenger: Arc<dyn Tool>,
 ) -> Result<DerivedChildContext, LoomError> {
-    if responder.name() != RESPOND_TO_COORDINATOR_TOOL_NAME {
+    if messenger.name() != SEND_MESSAGE_TOOL_NAME {
         return Err(LoomError::new(
             ErrorKind::InvalidRequest,
             format!(
-                "child responder must be named `{RESPOND_TO_COORDINATOR_TOOL_NAME}`; got `{}`",
-                responder.name()
+                "child messenger must be named `{SEND_MESSAGE_TOOL_NAME}`; got `{}`",
+                messenger.name()
             ),
         ));
     }
@@ -476,7 +320,7 @@ pub fn derive_child_context(
     let mut candidate_tools: Vec<Arc<dyn Tool>> = Vec::with_capacity(parent_active.len());
     for (tool, origin) in parent_active {
         let name = tool.name();
-        if tool.scope() == ToolScope::Main || name == RESPOND_TO_COORDINATOR_TOOL_NAME {
+        if tool.scope() == ToolScope::Main || name == SEND_MESSAGE_TOOL_NAME {
             continue;
         }
         if seen_names.insert(name.to_string()) {
@@ -491,7 +335,7 @@ pub fn derive_child_context(
         let name = tool.name();
         if tool.exposure() != ToolExposure::Deferred
             || tool.scope() == ToolScope::Main
-            || name == RESPOND_TO_COORDINATOR_TOOL_NAME
+            || name == SEND_MESSAGE_TOOL_NAME
         {
             continue;
         }
@@ -500,13 +344,19 @@ pub fn derive_child_context(
             candidate_tools.push(tool);
         }
     }
+    let effective_delegation: Vec<&str> = options
+        .delegation_tool_names
+        .iter()
+        .copied()
+        .filter(|name| *name != SEND_MESSAGE_TOOL_NAME)
+        .collect();
     let filtered = apply_tool_filter_with_options(
         candidate_tools,
         definition,
         options.depth,
         options.max_depth,
         options.framework_excluded,
-        options.delegation_tool_names,
+        &effective_delegation,
         options.mcp_metadata,
     );
     ensure_toolset_non_empty(definition, &filtered)?;
@@ -520,8 +370,8 @@ pub fn derive_child_context(
         })
         .collect();
     // Injected after the definition filter so allowlists cannot remove the
-    // child's only way to report progress to its coordinator.
-    child_pairs.push((responder, ToolOrigin::Builtin));
+    // child's unified messaging tool.
+    child_pairs.push((messenger, ToolOrigin::Builtin));
     let toolkit = Toolkit::new_with_origins(child_pairs, Vec::new());
     for (tool, _) in toolkit.all_tools_with_origins() {
         if tool.exposure() == ToolExposure::Deferred {

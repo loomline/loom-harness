@@ -10,34 +10,29 @@ use loom_core::cancellation::CancellationToken;
 use loom_core::error::{ErrorKind, LoomError};
 
 use crate::contracts::{
-    ChildNotificationSink, ChildSessionLauncher, ChildSessionSpec, ChildState, ChildStatus,
-    ChildSummary, SubAgentEvent,
+    ChildNotificationSink, ChildPhase, ChildSessionLauncher, ChildSessionSpec, ChildState,
+    ChildStatus, ChildSummary, StopMode, SubAgentEvent,
 };
 use crate::definition::SubagentDefinition;
+use crate::gate_hooks::{run_resume_gates_sync, run_spawn_gates};
 use crate::isolation::ChildJobGuard;
+use crate::messaging::ChildCapabilityProfile;
 use crate::runner::{ChildAgentRunner, SubagentProgress};
 use crate::semaphore::acquire_cancellable;
 
 use super::background::{BackgroundRun, emit_background, run_background_attempt};
 use super::{
-    BackgroundAttempt, BackgroundChild, BackgroundChildRun, BackgroundHandle, RuntimeInner,
-    SendAction, SendInputOutcome, SubAgentEventSink, SubagentRuntime, shutdown_error,
-    spawner_missing_error, still_stopping_error, validate_background_cap, validate_depth,
-    validate_limits,
+    BackgroundAttempt, BackgroundChildRun, BackgroundHandle, RuntimeInner, SendAction,
+    SendInputOutcome, SubAgentEventSink, SubagentRuntime, TrackedChild, session_killed_error,
+    shutdown_error, spawner_missing_error, still_stopping_error, validate_background_cap,
+    validate_depth, validate_limits,
 };
 
 impl SubagentRuntime {
     /// Start a delegation that runs on the configured task spawner and
     /// returns as soon as the child session has been launched and `Started`
-    /// emitted. Only background children are tracked in the registry and
-    /// controllable through [`Self::send_input`], [`Self::stop_child`], and
-    /// [`Self::child_status`]; foreground delegations are not registered.
-    ///
-    /// The child holds a concurrency permit until its terminal state. The
-    /// detached task uses its own cancellation token so parent-turn
-    /// cancellation does not stop background children; use
-    /// [`Self::stop_child`], [`Self::cancel_all_background`], or
-    /// [`Self::shutdown`].
+    /// emitted. Both foreground and background children share the unified
+    /// runtime registry.
     #[allow(clippy::too_many_arguments)]
     pub async fn delegate_background(
         &self,
@@ -59,7 +54,8 @@ impl SubagentRuntime {
                 "delegation prompt must not be empty",
             ));
         }
-        definition.validate()?;
+        let mut effective_def = definition.clone();
+        effective_def.validate()?;
         validate_depth(&self.inner.limits, depth)?;
         if self.inner.shutdown.load(Ordering::SeqCst) {
             return Err(shutdown_error());
@@ -70,8 +66,27 @@ impl SubagentRuntime {
             .clone()
             .ok_or_else(spawner_missing_error)?;
         self.inner.check_background_capacity()?;
-        let max_turns = definition.max_turns.unwrap_or(self.inner.limits.max_turns);
-        let timeout_ms = definition.timeout_ms.filter(|&ms| ms > 0);
+        let mut max_turns = effective_def
+            .max_turns
+            .unwrap_or(self.inner.limits.max_turns);
+        let mut timeout_ms = effective_def.timeout_ms.filter(|&ms| ms > 0);
+
+        let (gate_hooks, gate_gen) = self.inner.gate_hooks_snapshot();
+        if !gate_hooks.is_empty() {
+            run_spawn_gates(
+                &gate_hooks,
+                gate_gen,
+                &spec,
+                &mut effective_def,
+                &mut max_turns,
+                &mut timeout_ms,
+                prompt,
+                &self.inner.shutdown_cancel,
+            )
+            .await?;
+            effective_def.validate()?;
+        }
+
         let permit = acquire_cancellable(&self.inner.semaphore, &self.inner.shutdown_cancel)
             .await
             .map_err(|_| shutdown_error())?;
@@ -79,13 +94,19 @@ impl SubagentRuntime {
             drop(permit);
             return Err(shutdown_error());
         }
-        spec.definition = definition.clone();
+        spec.definition = effective_def.clone();
         spec.depth = depth;
         let handle = match AssertUnwindSafe(launcher.spawn_child(spec.clone()))
             .catch_unwind()
             .await
         {
-            Ok(result) => result?,
+            Ok(result) => match result {
+                Ok(handle) => handle,
+                Err(error) => {
+                    drop(permit);
+                    return Err(error);
+                }
+            },
             Err(_) => {
                 drop(permit);
                 return Err(LoomError::new(
@@ -106,6 +127,7 @@ impl SubagentRuntime {
             timeout_ms,
         };
         let cancel = CancellationToken::new();
+        let capability = ChildCapabilityProfile::from_definition(&effective_def);
         let rollback = {
             let mut children = self.inner.lock_children();
             if self.inner.shutdown.load(Ordering::SeqCst) {
@@ -113,7 +135,7 @@ impl SubagentRuntime {
             } else if children.contains_key(&child_session_id) {
                 Some(LoomError::new(
                     ErrorKind::InvalidRequest,
-                    format!("background child session `{child_session_id}` is already tracked"),
+                    format!("child session `{child_session_id}` is already tracked"),
                 ))
             } else {
                 let cap = self.inner.max_background_children.load(Ordering::SeqCst);
@@ -126,18 +148,21 @@ impl SubagentRuntime {
                         };
                         children.insert(
                             child_session_id.clone(),
-                            BackgroundChild {
+                            TrackedChild {
                                 state: ChildState::Running,
+                                phase: ChildPhase::Starting,
                                 parent_session_id: setup.spec.parent_session_id.clone(),
                                 definition_name,
                                 depth: setup.spec.depth,
                                 name: setup.spec.name.clone(),
+                                capability,
                                 run_id: 1,
                                 run_seq: 1,
                                 stop_requested: false,
+                                stop_mode: None,
                                 finishing: false,
                                 cancel: Some(cancel.clone()),
-                                setup: setup.clone(),
+                                setup: Some(setup.clone()),
                                 pending_resumes: VecDeque::new(),
                                 resumable: false,
                             },
@@ -189,15 +214,15 @@ impl SubagentRuntime {
         Ok(BackgroundHandle {
             child_session_id,
             state: ChildState::Running,
+            phase: ChildPhase::Starting,
         })
     }
 
-    /// Register an existing finished child session so a later
+    /// Register an existing non-running child session so a later
     /// [`Self::send_input`] cold-resumes it without spawning a new session.
     ///
-    /// The entry starts in `Stopped` with no cancellation token and zeroed run
-    /// ids; the first `send_input` starts a resume run via
-    /// [`ChildAgentRunner::resume_child`]. Duplicate ids are rejected.
+    /// The entry starts in `Interrupted` (resumable) with `ChildPhase::Finished`
+    /// and zeroed run ids. Duplicate ids are rejected.
     #[allow(clippy::too_many_arguments)]
     pub fn register_resumable_child(
         &self,
@@ -241,9 +266,6 @@ impl SubagentRuntime {
         self.insert_resumable_child(child_session_id, setup)
     }
 
-    /// Rechecks shutdown and duplicate ids under the children lock after all
-    /// fallible pre-admission work so a concurrent shutdown cannot admit an
-    /// entry that will never be scheduled.
     pub(super) fn insert_resumable_child(
         &self,
         child_session_id: &str,
@@ -256,7 +278,7 @@ impl SubagentRuntime {
         if children.contains_key(child_session_id) {
             return Err(LoomError::new(
                 ErrorKind::InvalidRequest,
-                format!("background child session `{child_session_id}` is already tracked"),
+                format!("child session `{child_session_id}` is already tracked"),
             ));
         }
         let cap = self.inner.max_background_children.load(Ordering::SeqCst);
@@ -268,20 +290,24 @@ impl SubagentRuntime {
         let parent_session_id = setup.spec.parent_session_id.clone();
         let depth = setup.spec.depth;
         let name = setup.spec.name.clone();
+        let capability = ChildCapabilityProfile::from_definition(&setup.spec.definition);
         children.insert(
             child_session_id.to_string(),
-            BackgroundChild {
-                state: ChildState::Stopped,
+            TrackedChild {
+                state: ChildState::Interrupted,
+                phase: ChildPhase::Finished,
                 parent_session_id,
                 definition_name,
                 depth,
                 name,
+                capability,
                 run_id: 0,
                 run_seq: 0,
                 stop_requested: false,
+                stop_mode: None,
                 finishing: false,
                 cancel: None,
-                setup,
+                setup: Some(setup),
                 pending_resumes: VecDeque::new(),
                 resumable: true,
             },
@@ -289,26 +315,13 @@ impl SubagentRuntime {
         Ok(())
     }
 
-    /// Send input to a tracked background child, discarding whether the input
-    /// was steered into a running child or started a resume run.
+    /// Send input to a tracked child, discarding the delivery outcome.
     pub fn send_input(&self, child_session_id: &str, text: &str) -> Result<(), LoomError> {
         self.send_input_with_outcome(child_session_id, text)
             .map(|_| ())
     }
 
-    /// Send input to a tracked background child and report how it was
-    /// consumed.
-    ///
-    /// A running child receives the input through [`ChildAgentRunner::steer_child`]
-    /// and returns [`SendInputOutcome::Steered`]. A finished child (completed,
-    /// failed, or stopped) starts a new background run for the same child
-    /// session via [`ChildAgentRunner::resume_child`] without launching a new
-    /// session and returns [`SendInputOutcome::Resumed`]; `Started` is emitted
-    /// again for each resumed run. When `steer_child` returns `false` the state
-    /// is rechecked under the children lock: a finished child resumes
-    /// immediately, while a child whose active run is still unwinding queues a
-    /// resume that starts after the active run publishes its terminal state,
-    /// and also reports [`SendInputOutcome::Resumed`].
+    /// Send input to a tracked child and report how it was consumed.
     pub fn send_input_with_outcome(
         &self,
         child_session_id: &str,
@@ -324,7 +337,7 @@ impl SubagentRuntime {
         if self.inner.shutdown.load(Ordering::SeqCst) {
             return Err(shutdown_error());
         }
-        let mut action = self.prepare_send_action(child_session_id)?;
+        let mut action = self.prepare_send_action(child_session_id, text)?;
         if let SendAction::Steer(runner) = &action {
             let runner = runner.clone();
             let steered = std::panic::catch_unwind(AssertUnwindSafe(|| {
@@ -340,59 +353,115 @@ impl SubagentRuntime {
                     ));
                 }
                 Ok(Ok(false)) => {
-                    // The run may have finished or still be unwinding; recheck
-                    // under the lock before choosing resume or queueing.
                     action = self.prepare_resend_action(child_session_id, text)?;
                 }
             }
         }
-        let (setup, run_id, cancel) = match action {
+        self.dispatch_send_action(child_session_id, text, action)
+    }
+
+    fn dispatch_send_action(
+        &self,
+        child_session_id: &str,
+        text: &str,
+        action: SendAction,
+    ) -> Result<SendInputOutcome, LoomError> {
+        match action {
+            SendAction::QueuedPending => Ok(SendInputOutcome::Resumed),
+            SendAction::WakeCallback(callback) => {
+                callback(child_session_id, text)?;
+                Ok(SendInputOutcome::Resumed)
+            }
             SendAction::Resume {
                 setup,
                 run_id,
                 cancel,
-            } => (setup, run_id, cancel),
-            SendAction::QueuedPending => return Ok(SendInputOutcome::Resumed),
+            } => {
+                let spawner = self
+                    .inner
+                    .spawner
+                    .clone()
+                    .ok_or_else(spawner_missing_error)?;
+                emit_background(
+                    &setup.events,
+                    SubAgentEvent::started(child_session_id.to_string(), setup.spec.mode),
+                );
+                self.inner.emit_hook_sync(HookEvent::SubagentSpawned {
+                    child_session_id: child_session_id.to_string(),
+                });
+                let run = BackgroundRun::new(
+                    self.inner.clone(),
+                    child_session_id.to_string(),
+                    run_id,
+                    *setup,
+                    None,
+                );
+                let task_text = text.to_string();
+                let spawned = std::panic::catch_unwind(AssertUnwindSafe(move || {
+                    spawner.spawn(Box::pin(async move {
+                        run_background_attempt(run, task_text, cancel, BackgroundAttempt::Resume)
+                            .await;
+                    }));
+                }));
+                if spawned.is_err() {
+                    return Err(LoomError::new(
+                        ErrorKind::Internal,
+                        "subagent task spawner panicked",
+                    ));
+                }
+                Ok(SendInputOutcome::Resumed)
+            }
             SendAction::Steer(_) => unreachable!("steer action handled above"),
-        };
-        let spawner = self
-            .inner
-            .spawner
-            .clone()
-            .ok_or_else(spawner_missing_error)?;
-        emit_background(
-            &setup.events,
-            SubAgentEvent::started(child_session_id.to_string(), setup.spec.mode),
-        );
-        self.inner.emit_hook_sync(HookEvent::SubagentSpawned {
-            child_session_id: child_session_id.to_string(),
-        });
-        let run = BackgroundRun::new(
-            self.inner.clone(),
-            child_session_id.to_string(),
-            run_id,
-            *setup,
-            None,
-        );
-        let task_text = text.to_string();
-        let spawned = std::panic::catch_unwind(AssertUnwindSafe(move || {
-            spawner.spawn(Box::pin(async move {
-                run_background_attempt(run, task_text, cancel, BackgroundAttempt::Resume).await;
-            }));
-        }));
-        if spawned.is_err() {
-            return Err(LoomError::new(
-                ErrorKind::Internal,
-                "subagent task spawner panicked",
-            ));
         }
-        Ok(SendInputOutcome::Resumed)
     }
 
     pub(super) fn prepare_send_action(
         &self,
         child_session_id: &str,
+        text: &str,
     ) -> Result<SendAction, LoomError> {
+        let resume_spec = {
+            let children = self.inner.lock_children();
+            if self.inner.shutdown.load(Ordering::SeqCst) {
+                return Err(shutdown_error());
+            }
+            let child = children.get(child_session_id).ok_or_else(|| {
+                LoomError::new(
+                    ErrorKind::InvalidRequest,
+                    format!("unknown child session `{child_session_id}`"),
+                )
+            })?;
+            if child.state == ChildState::Killed {
+                return Err(session_killed_error(child_session_id));
+            }
+            if child.finishing {
+                return Err(still_stopping_error(child_session_id));
+            }
+            if child.state == ChildState::Running {
+                if let Some(setup) = &child.setup {
+                    return Ok(SendAction::Steer(setup.runner.clone()));
+                }
+                return Err(LoomError::new(
+                    ErrorKind::InvalidRequest,
+                    format!("foreground child `{child_session_id}` cannot be steered directly"),
+                ));
+            }
+            if child.cancel.is_some() {
+                return Err(still_stopping_error(child_session_id));
+            }
+            child.setup.as_ref().map(|s| s.spec.clone())
+        };
+        if let Some(spec) = &resume_spec {
+            let (gate_hooks, gate_gen) = self.inner.gate_hooks_snapshot();
+            run_resume_gates_sync(
+                &gate_hooks,
+                gate_gen,
+                child_session_id,
+                spec,
+                text,
+                &self.inner.shutdown_cancel,
+            )?;
+        }
         let mut children = self.inner.lock_children();
         if self.inner.shutdown.load(Ordering::SeqCst) {
             return Err(shutdown_error());
@@ -403,18 +472,22 @@ impl SubagentRuntime {
                 format!("unknown child session `{child_session_id}`"),
             )
         })?;
-        if child.finishing {
+        if child.state == ChildState::Killed {
+            return Err(session_killed_error(child_session_id));
+        }
+        if child.finishing || child.cancel.is_some() {
             return Err(still_stopping_error(child_session_id));
         }
         if child.state == ChildState::Running {
-            return Ok(SendAction::Steer(child.setup.runner.clone()));
+            if let Some(setup) = &child.setup {
+                return Ok(SendAction::Steer(setup.runner.clone()));
+            }
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!("foreground child `{child_session_id}` cannot be steered directly"),
+            ));
         }
-        if child.cancel.is_some() {
-            // A stopped run has not finished unwinding yet; resuming now would
-            // write the same child session concurrently.
-            return Err(still_stopping_error(child_session_id));
-        }
-        self.prepare_resume_locked(child)
+        self.prepare_resume_locked(child_session_id, child)
     }
 
     fn prepare_resend_action(
@@ -422,6 +495,40 @@ impl SubagentRuntime {
         child_session_id: &str,
         text: &str,
     ) -> Result<SendAction, LoomError> {
+        let resume_spec = {
+            let children = self.inner.lock_children();
+            if self.inner.shutdown.load(Ordering::SeqCst) {
+                return Err(shutdown_error());
+            }
+            let child = children.get(child_session_id).ok_or_else(|| {
+                LoomError::new(
+                    ErrorKind::InvalidRequest,
+                    format!("unknown child session `{child_session_id}`"),
+                )
+            })?;
+            if child.state == ChildState::Killed {
+                return Err(session_killed_error(child_session_id));
+            }
+            if child.finishing {
+                return Err(still_stopping_error(child_session_id));
+            }
+            if child.state == ChildState::Running {
+                None
+            } else {
+                child.setup.as_ref().map(|s| s.spec.clone())
+            }
+        };
+        if let Some(spec) = &resume_spec {
+            let (gate_hooks, gate_gen) = self.inner.gate_hooks_snapshot();
+            run_resume_gates_sync(
+                &gate_hooks,
+                gate_gen,
+                child_session_id,
+                spec,
+                text,
+                &self.inner.shutdown_cancel,
+            )?;
+        }
         let mut children = self.inner.lock_children();
         if self.inner.shutdown.load(Ordering::SeqCst) {
             return Err(shutdown_error());
@@ -432,6 +539,9 @@ impl SubagentRuntime {
                 format!("unknown child session `{child_session_id}`"),
             )
         })?;
+        if child.state == ChildState::Killed {
+            return Err(session_killed_error(child_session_id));
+        }
         if child.finishing {
             return Err(still_stopping_error(child_session_id));
         }
@@ -445,31 +555,55 @@ impl SubagentRuntime {
         if child.cancel.is_some() {
             return Err(still_stopping_error(child_session_id));
         }
-        self.prepare_resume_locked(child)
+        self.prepare_resume_locked(child_session_id, child)
     }
 
-    fn prepare_resume_locked(&self, child: &mut BackgroundChild) -> Result<SendAction, LoomError> {
-        if self.inner.spawner.is_none() {
-            return Err(spawner_missing_error());
+    fn prepare_resume_locked(
+        &self,
+        child_session_id: &str,
+        child: &mut TrackedChild,
+    ) -> Result<SendAction, LoomError> {
+        if let Some(setup) = child.setup.clone() {
+            if self.inner.spawner.is_none() {
+                return Err(spawner_missing_error());
+            }
+            child.run_seq = child.run_seq.wrapping_add(1);
+            let run_id = child.run_seq;
+            child.run_id = run_id;
+            let cancel = CancellationToken::new();
+            child.state = ChildState::Running;
+            child.phase = ChildPhase::Starting;
+            child.stop_requested = false;
+            child.stop_mode = None;
+            child.cancel = Some(cancel.clone());
+            child.resumable = false;
+            return Ok(SendAction::Resume {
+                setup: Box::new(setup),
+                run_id,
+                cancel,
+            });
         }
-        child.run_seq = child.run_seq.wrapping_add(1);
-        let run_id = child.run_seq;
-        child.run_id = run_id;
-        let cancel = CancellationToken::new();
-        child.state = ChildState::Running;
-        child.stop_requested = false;
-        child.cancel = Some(cancel.clone());
-        child.resumable = false;
-        Ok(SendAction::Resume {
-            setup: Box::new(child.setup.clone()),
-            run_id,
-            cancel,
-        })
+        let callback = self
+            .inner
+            .wake_callbacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(child_session_id)
+            .cloned();
+        if let Some(callback) = callback {
+            child.resumable = false;
+            return Ok(SendAction::WakeCallback(callback));
+        }
+        Err(LoomError::new(
+            ErrorKind::InvalidRequest,
+            format!(
+                "child session `{child_session_id}` cannot be resumed without a runner or wake callback"
+            ),
+        ))
     }
 
-    /// Stop a running background child by cancelling its token and marking the
-    /// terminal result silent: state becomes `Stopped` and no parent
-    /// notification is emitted. Returns immediately without waiting for the
+    /// Interrupt a running child silently (transitions to resumable
+    /// `ChildState::Interrupted`). Returns immediately without waiting for the
     /// child task to unwind.
     pub fn stop_child(&self, child_session_id: &str) -> Result<(), LoomError> {
         let token = {
@@ -480,6 +614,9 @@ impl SubagentRuntime {
                     format!("unknown child session `{child_session_id}`"),
                 )
             })?;
+            if child.state == ChildState::Killed {
+                return Err(session_killed_error(child_session_id));
+            }
             if child.state != ChildState::Running {
                 return Err(LoomError::new(
                     ErrorKind::InvalidRequest,
@@ -487,13 +624,16 @@ impl SubagentRuntime {
                 ));
             }
             child.stop_requested = true;
-            child.state = ChildState::Stopped;
+            child.stop_mode = Some(StopMode::Interrupt);
+            child.state = ChildState::Interrupted;
+            child.phase = ChildPhase::Finished;
             child.pending_resumes.clear();
             child.cancel.clone()
         };
         if let Some(token) = token {
             token.cancel();
         }
+        self.inner.run_approval_cleanup(child_session_id);
         if let Some(jobs) = self.inner.extension_jobs() {
             let guard = ChildJobGuard::new(child_session_id, Some(jobs));
             let _ = guard.cancel_child_jobs_sync();
@@ -501,17 +641,20 @@ impl SubagentRuntime {
         Ok(())
     }
 
-    /// Current state of a tracked background child, or `None` for an unknown id.
+    /// Current status snapshot of a tracked child (foreground or background),
+    /// or `None` for an unknown id.
     pub fn child_status(&self, child_session_id: &str) -> Option<ChildStatus> {
         let children = self.inner.lock_children();
         children.get(child_session_id).map(|child| ChildStatus {
             child_session_id: child_session_id.to_string(),
             state: child.state,
+            phase: child.phase,
         })
     }
 
     /// Queue input for delivery at the next safe boundary when a child is
-    /// running, or resume it immediately when finished.
+    /// running, or resume/wake it immediately when `Idle`, `Paused`, or
+    /// error-terminal.
     pub fn queue_input_with_outcome(
         &self,
         child_session_id: &str,
@@ -525,59 +668,40 @@ impl SubagentRuntime {
             ));
         }
         let action = self.prepare_resend_action(child_session_id, text)?;
-        let (setup, run_id, cancel) = match action {
-            SendAction::QueuedPending => return Ok(SendInputOutcome::Queued),
-            SendAction::Resume {
-                setup,
-                run_id,
-                cancel,
-            } => (setup, run_id, cancel),
-            SendAction::Steer(_) => unreachable!("queue_input never steers"),
-        };
-        let spawner = self
-            .inner
-            .spawner
-            .clone()
-            .ok_or_else(spawner_missing_error)?;
-        emit_background(
-            &setup.events,
-            SubAgentEvent::started(child_session_id.to_string(), setup.spec.mode),
-        );
-        self.inner.emit_hook_sync(HookEvent::SubagentSpawned {
-            child_session_id: child_session_id.to_string(),
-        });
-        let run = BackgroundRun::new(
-            self.inner.clone(),
-            child_session_id.to_string(),
-            run_id,
-            *setup,
-            None,
-        );
-        let task_text = text.to_string();
-        let spawned = std::panic::catch_unwind(AssertUnwindSafe(move || {
-            spawner.spawn(Box::pin(async move {
-                run_background_attempt(run, task_text, cancel, BackgroundAttempt::Resume).await;
-            }));
-        }));
-        if spawned.is_err() {
-            return Err(LoomError::new(
-                ErrorKind::Internal,
-                "subagent task spawner panicked",
-            ));
+        if matches!(action, SendAction::QueuedPending) {
+            return Ok(SendInputOutcome::Queued);
         }
-        Ok(SendInputOutcome::Resumed)
+        self.dispatch_send_action(child_session_id, text, action)
     }
 
-    /// Stop `child_session_id` and every running tracked descendant in its
-    /// subtree. Returns the stopped child session ids in breadth-first order.
+    /// Stop `child_session_id` and its descendants using [`StopMode::Kill`].
     pub fn stop_subtree(&self, child_session_id: &str) -> Result<Vec<String>, LoomError> {
+        self.stop_subtree_with_mode(child_session_id, StopMode::Kill)
+    }
+
+    /// Stop `child_session_id` and its descendant subtree with `mode`.
+    ///
+    /// - [`StopMode::Kill`]: cancels running tasks, invokes approval and kill
+    ///   cleanup hooks, clears queues, and transitions permanently to
+    ///   [`ChildState::Killed`] (also allowed on non-running wakeable children).
+    /// - [`StopMode::Interrupt`]: cancels in-flight turns, invokes approval
+    ///   cleanup hooks, clears queues, and transitions to resumable
+    ///   [`ChildState::Interrupted`] while keeping context/worktree intact.
+    pub fn stop_subtree_with_mode(
+        &self,
+        child_session_id: &str,
+        mode: StopMode,
+    ) -> Result<Vec<String>, LoomError> {
         let (tokens, stopped_ids) = {
             let mut children = self.inner.lock_children();
-            if !children.contains_key(child_session_id) {
-                return Err(LoomError::new(
+            let root_child = children.get(child_session_id).ok_or_else(|| {
+                LoomError::new(
                     ErrorKind::InvalidRequest,
                     format!("unknown child session `{child_session_id}`"),
-                ));
+                )
+            })?;
+            if root_child.state == ChildState::Killed {
+                return Err(session_killed_error(child_session_id));
             }
             let mut subtree = Vec::new();
             let mut frontier = VecDeque::new();
@@ -601,16 +725,26 @@ impl SubagentRuntime {
             let mut tokens = Vec::new();
             let mut stopped_ids = Vec::new();
             for id in subtree {
-                if let Some(child) = children.get_mut(&id)
-                    && child.state == ChildState::Running
-                {
-                    child.stop_requested = true;
-                    child.state = ChildState::Stopped;
-                    child.pending_resumes.clear();
-                    if let Some(token) = child.cancel.clone() {
-                        tokens.push(token);
+                if let Some(child) = children.get_mut(&id) {
+                    let should_transition = match mode {
+                        StopMode::Kill => child.state != ChildState::Killed,
+                        StopMode::Interrupt => child.state == ChildState::Running,
+                    };
+                    if should_transition {
+                        child.stop_requested = true;
+                        child.stop_mode = Some(mode);
+                        child.state = match mode {
+                            StopMode::Kill => ChildState::Killed,
+                            StopMode::Interrupt => ChildState::Interrupted,
+                        };
+                        child.phase = ChildPhase::Finished;
+                        child.pending_resumes.clear();
+                        child.resumable = false;
+                        if let Some(token) = child.cancel.clone() {
+                            tokens.push(token);
+                        }
+                        stopped_ids.push(id);
                     }
-                    stopped_ids.push(id);
                 }
             }
             if stopped_ids.is_empty() {
@@ -624,6 +758,12 @@ impl SubagentRuntime {
         for token in tokens {
             token.cancel();
         }
+        for id in &stopped_ids {
+            self.inner.run_approval_cleanup(id);
+            if mode == StopMode::Kill {
+                self.inner.run_kill_cleanup(id);
+            }
+        }
         if let Some(jobs) = self.inner.extension_jobs() {
             for id in &stopped_ids {
                 let guard = ChildJobGuard::new(id, Some(jobs.clone()));
@@ -633,27 +773,9 @@ impl SubagentRuntime {
         Ok(stopped_ids)
     }
 
-    /// Returns `true` when `child_session_id` is tracked by this runtime and
-    /// `ancestor_session_id` appears in its `parent_session_id` chain.
-    pub fn is_descendant_of(&self, ancestor_session_id: &str, child_session_id: &str) -> bool {
-        let children = self.inner.lock_children();
-        let mut cursor = child_session_id;
-        let mut visited = std::collections::HashSet::new();
-        while visited.insert(cursor) {
-            let Some(child) = children.get(cursor) else {
-                return false;
-            };
-            if child.parent_session_id == ancestor_session_id {
-                return true;
-            }
-            cursor = child.parent_session_id.as_str();
-        }
-        false
-    }
-
-    /// List tracked background children sorted by child session id. When
-    /// `parent_session_id` is `Some`, filters to children belonging to that
-    /// immediate parent.
+    /// List tracked children (foreground and background) sorted by child
+    /// session id. When `parent_session_id` is `Some`, filters to children
+    /// belonging to that immediate parent.
     pub fn list_children(&self, parent_session_id: Option<&str>) -> Vec<ChildSummary> {
         let children = self.inner.lock_children();
         let mut summaries: Vec<ChildSummary> = children
@@ -665,6 +787,7 @@ impl SubagentRuntime {
                 child_session_id: id.clone(),
                 parent_session_id: child.parent_session_id.clone(),
                 state: child.state,
+                phase: child.phase,
                 depth: child.depth,
                 definition: child.definition_name.clone(),
                 name: child.name.clone(),
@@ -674,15 +797,15 @@ impl SubagentRuntime {
         summaries
     }
 
-    /// Cancel every running background child silently and refuse future
-    /// background launches and sends.
+    /// Cancel every running child silently (as `Interrupted`) and refuse
+    /// future launches and sends.
     pub fn shutdown(&self) {
         self.inner.shutdown.store(true, Ordering::SeqCst);
         self.inner.shutdown_cancel.cancel();
         self.inner.cancel_all_background();
     }
 
-    /// Cancel every running background child without shutting the runtime down.
+    /// Cancel every running child without shutting the runtime down.
     pub fn cancel_all_background(&self) {
         self.inner.cancel_all_background();
     }

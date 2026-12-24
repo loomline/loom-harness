@@ -4,6 +4,7 @@ mod background;
 mod background_tracker;
 pub mod builtins;
 mod child;
+mod child_lifecycle;
 mod derive;
 mod derive_runtime;
 mod notifications;
@@ -16,15 +17,15 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 
 use loom_core::{
-    ErrorKind, HookRegistry, LoomError, Middleware, ModelParams, ModelProvider, PromptSection,
-    Toolkit,
+    ErrorKind, HookRegistry, LoomError, Middleware, ModelParams, ModelProvider, PermissionBroker,
+    PromptSection, Toolkit,
 };
 use loom_mcp::McpServerConfig;
 use loom_resources::ResourceSet;
 use loom_session::SessionStore;
 use loom_subagent::{
-    DiscoveryReport, LoadedDefinition, ResolvedRule, RolloutBudget, SubagentDefinition,
-    SubagentRegistry, SubagentRuntime, TaskSpawner,
+    ChildApprovalCleanupHook, ChildServiceGrants, DiscoveryReport, LoadedDefinition, ResolvedRule,
+    RolloutBudget, SubagentDefinition, SubagentRegistry, SubagentRuntime, TaskSpawner,
 };
 
 use crate::config::{Config, ResolvedModel, build_catalog, discover_coding_subagents};
@@ -164,6 +165,11 @@ pub(crate) struct HostInner {
     pub(crate) discovery_report: StdMutex<DiscoveryReport>,
     pub(crate) steers: StdMutex<HashMap<String, SteerHandle>>,
     pub(crate) background: background_tracker::BackgroundTracker,
+    pub(crate) service_grants: StdMutex<ChildServiceGrants>,
+    pub(crate) parent_approval_broker: StdMutex<Option<Arc<dyn PermissionBroker>>>,
+    pub(crate) approval_cleanup_handlers: StdMutex<Vec<ChildApprovalCleanupHook>>,
+    pub(crate) child_model_targets: StdMutex<HashMap<String, child_lifecycle::ChildModelHandles>>,
+    pub(crate) kill_diffs: StdMutex<HashMap<String, String>>,
     extension_controller: StdMutex<Option<Arc<RuntimeExtensionController>>>,
 }
 
@@ -263,7 +269,7 @@ impl SubagentHost {
             None => SubagentRuntime::with_spawner(limits, Arc::new(TokioSpawner)),
         }
         .with_max_background_children(max_background_children);
-        Ok(Self {
+        let host = Self {
             inner: Arc::new(HostInner {
                 runtime: Arc::new(runtime),
                 contexts: StdMutex::new(HostContexts {
@@ -275,9 +281,38 @@ impl SubagentHost {
                 discovery_report: StdMutex::new(report),
                 steers: StdMutex::new(HashMap::new()),
                 background: background_tracker::BackgroundTracker::default(),
+                service_grants: StdMutex::new(ChildServiceGrants::deny_all()),
+                parent_approval_broker: StdMutex::new(None),
+                approval_cleanup_handlers: StdMutex::new(Vec::new()),
+                child_model_targets: StdMutex::new(HashMap::new()),
+                kill_diffs: StdMutex::new(HashMap::new()),
                 extension_controller: StdMutex::new(None),
             }),
-        })
+        };
+        let kill_weak = Arc::downgrade(&host.inner);
+        host.inner
+            .runtime
+            .add_kill_cleanup_hook(Arc::new(move |id| {
+                if let Some(inner) = kill_weak.upgrade() {
+                    host_from_inner(inner).cleanup_killed_child(id);
+                }
+            }));
+        let approval_weak = Arc::downgrade(&host.inner);
+        host.inner
+            .runtime
+            .add_approval_cleanup_hook(Arc::new(move |id| {
+                if let Some(inner) = approval_weak.upgrade() {
+                    let handlers = inner
+                        .approval_cleanup_handlers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    for handler in handlers {
+                        handler(id);
+                    }
+                }
+            }));
+        Ok(host)
     }
 
     pub fn runtime(&self) -> Arc<SubagentRuntime> {

@@ -188,6 +188,31 @@ impl SubagentHost {
             ));
         }
         let root = self.context()?;
+        // Direct child -> parent reply routes through report_to_parent so the
+        // unified `send_message` tool replaces retired `respond_to_coordinator`.
+        if let Ok(caller_session) = root.store.load(caller_session_id)
+            && let Some(meta) = child_metadata(&caller_session)
+            && meta.parent_session_id.as_deref() == Some(child_session_id)
+        {
+            self.report_to_parent(caller_session_id, text)?;
+            return Ok(SendInputOutcome::Queued);
+        }
+        // Authorized peer messaging within the same session tree (enforces
+        // capability dominance and blocks resuming error/interrupted peers).
+        if self.runtime().child_status(child_session_id).is_some()
+            && self
+                .runtime()
+                .authorize_message(caller_session_id, child_session_id)
+                .is_ok()
+            && find_parent_child_record(&root, caller_session_id, child_session_id).is_err()
+        {
+            let runtime = self.runtime();
+            return if steer {
+                runtime.send_input_with_outcome(child_session_id, text)
+            } else {
+                runtime.queue_input_with_outcome(child_session_id, text)
+            };
+        }
         // Validate ownership through the shared store before resolving caller
         // context so an unknown caller keeps the same "unknown child session"
         // error as a caller that does not own the target.
@@ -338,15 +363,32 @@ impl SubagentHost {
     }
 
     /// Stop a running child and its running descendant subtree owned by
-    /// `caller_session_id`.
+    /// `caller_session_id` using [`loom_subagent::StopMode::Kill`].
     pub(crate) fn stop_subtree_from(
         &self,
         caller_session_id: &str,
         child_session_id: &str,
     ) -> Result<Vec<String>, LoomError> {
+        self.stop_subtree_with_mode_from(
+            caller_session_id,
+            child_session_id,
+            loom_subagent::StopMode::Kill,
+        )
+    }
+
+    /// Stop a child and its descendant subtree owned by `caller_session_id`
+    /// with an explicit [`loom_subagent::StopMode`].
+    pub(crate) fn stop_subtree_with_mode_from(
+        &self,
+        caller_session_id: &str,
+        child_session_id: &str,
+        mode: loom_subagent::StopMode,
+    ) -> Result<Vec<String>, LoomError> {
         let context = self.context()?;
         find_parent_child_record(&context, caller_session_id, child_session_id)?;
-        let stopped = self.runtime().stop_subtree(child_session_id)?;
+        let stopped = self
+            .runtime()
+            .stop_subtree_with_mode(child_session_id, mode)?;
         for id in &stopped {
             self.untrack_background(id);
         }

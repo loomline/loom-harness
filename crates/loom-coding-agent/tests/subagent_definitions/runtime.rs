@@ -49,7 +49,7 @@ async fn named_definition_applies_prompt_tools_and_max_turns() {
         .iter()
         .map(|tool| tool.name.as_str())
         .collect();
-    assert_eq!(child_tools, vec!["read", "respond_to_coordinator"]);
+    assert_eq!(child_tools, vec!["read", "send_message"]);
     let child_system = requests[1].system.as_deref().unwrap_or_default();
     assert!(
         child_system.contains("DEFINITION PROMPT MARKER"),
@@ -58,7 +58,7 @@ async fn named_definition_applies_prompt_tools_and_max_turns() {
     let child_id = child_session_id(&delegate.text);
     let child = session.store().load(&child_id).unwrap();
     let snapshot = latest_prompt_snapshot(&child).unwrap().expect("snapshot");
-    assert_eq!(snapshot.tools.join(","), "read,respond_to_coordinator");
+    assert_eq!(snapshot.tools.join(","), "read,send_message");
     assert!(
         snapshot
             .sections
@@ -94,8 +94,9 @@ async fn definition_max_turns_error_surfaces_through_delegate() {
     std::fs::write(workspace.join("README.txt"), "seed").unwrap();
     let mut config = test_config();
     config.subagents.insert(
-        "one_turn".to_string(),
+        "one-turn".to_string(),
         SubagentDefinitionConfig {
+            description: "one turn".to_string(),
             max_turns: Some(1),
             ..SubagentDefinitionConfig::default()
         },
@@ -104,7 +105,7 @@ async fn definition_max_turns_error_surfaces_through_delegate() {
         assistant_calls(vec![(
             "call_delegate",
             "delegate",
-            json!({"prompt": "work", "subagent": "one_turn"}),
+            json!({"prompt": "work", "subagent": "one-turn"}),
         )]),
         assistant_calls(vec![("call_read", "read", json!({"path": "README.txt"}))]),
         assistant_text("parent done"),
@@ -160,7 +161,9 @@ async fn unknown_subagent_name_lists_available_definitions() {
         delegate.text
     );
     assert!(
-        delegate.text.contains("available: default, reviewer"),
+        delegate
+            .text
+            .contains("available: general-purpose, research, reviewer, self"),
         "{}",
         delegate.text
     );
@@ -218,11 +221,12 @@ async fn child_inherits_parent_skill_tool_and_excludes_framework_tools() {
     .unwrap();
     let mut config = test_config();
     config.trust_project = true;
+    config.subagent.max_depth = Some(1);
     let provider = Arc::new(ScriptedProvider::new(vec![
         assistant_calls(vec![(
             "call_delegate",
             "delegate",
-            json!({"prompt": "review"}),
+            json!({"prompt": "review", "subagent": "general-purpose"}),
         )]),
         assistant_text("child done"),
         assistant_text("parent done"),
@@ -289,7 +293,7 @@ loom.register_middleware{
         assistant_calls(vec![(
             "call_delegate",
             "delegate",
-            json!({"prompt": "use extra tool"}),
+            json!({"prompt": "use extra tool", "subagent": "general-purpose"}),
         )]),
         assistant_calls(vec![(
             "call_extra",
@@ -355,12 +359,12 @@ async fn nested_delegation_respects_max_depth() {
         assistant_calls(vec![(
             "call_parent",
             "delegate",
-            json!({"prompt": "parent task"}),
+            json!({"prompt": "parent task", "subagent": "general-purpose"}),
         )]),
         assistant_calls(vec![(
             "call_child",
             "delegate",
-            json!({"prompt": "leaf task"}),
+            json!({"prompt": "leaf task", "subagent": "general-purpose"}),
         )]),
         assistant_text("leaf done"),
         assistant_text("child done"),
@@ -434,6 +438,7 @@ async fn run_model_override(reference: &str, expected_provider: &str, expected_m
     config.subagents.insert(
         "alt".to_string(),
         SubagentDefinitionConfig {
+            description: "alt model".to_string(),
             model: Some(reference.to_string()),
             ..SubagentDefinitionConfig::default()
         },

@@ -463,22 +463,22 @@ async fn error_classification_matrix_covers_529_408_409_and_quota_429() {
             429,
             None,
             json!({"error": {"code": "billing_hard_limit", "message": "limit reached"}}),
-            ErrorKind::RateLimit,
+            ErrorKind::QuotaExhausted,
             false,
         ),
         (
             429,
             None,
             json!({"error": {"code": "credit_balance_too_low", "message": "top up"}}),
-            ErrorKind::RateLimit,
+            ErrorKind::QuotaExhausted,
             false,
         ),
         (
             429,
             Some("3"),
             json!({"error": {"code": "quota_exceeded", "message": "slow down"}}),
-            ErrorKind::RateLimit,
-            true,
+            ErrorKind::QuotaExhausted,
+            false,
         ),
     ];
 

@@ -87,6 +87,116 @@ impl Semaphore {
     }
 }
 
+/// Shared holder for a running child's concurrency permit so a foreground
+/// nested `delegate` call can temporarily yield its parent's permit into the
+/// FIFO semaphore while awaiting the child, preventing nesting deadlock.
+#[derive(Clone)]
+pub(crate) struct ActivePermitSlot {
+    pub(crate) slot_id: u64,
+    state: Arc<Mutex<ActivePermitState>>,
+}
+
+struct ActivePermitState {
+    permit: Option<Permit>,
+    yielded_count: usize,
+}
+
+impl ActivePermitSlot {
+    pub(crate) fn new(slot_id: u64, permit: Permit) -> Self {
+        Self {
+            slot_id,
+            state: Arc::new(Mutex::new(ActivePermitState {
+                permit: Some(permit),
+                yielded_count: 0,
+            })),
+        }
+    }
+
+    /// Release the held permit (if this is the first concurrent yield) and
+    /// increment the nested-wait refcount.
+    pub(crate) fn yield_permit(&self) {
+        let permit = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.yielded_count = state.yielded_count.saturating_add(1);
+            if state.yielded_count == 1 {
+                state.permit.take()
+            } else {
+                None
+            }
+        };
+        drop(permit);
+    }
+
+    /// Decrement the nested-wait refcount. Returns `true` when the caller
+    /// should re-acquire a FIFO permit and pass it to [`Self::restore_permit`].
+    pub(crate) fn begin_restore(&self) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.yielded_count = state.yielded_count.saturating_sub(1);
+        state.yielded_count == 0 && state.permit.is_none()
+    }
+
+    /// Store a freshly re-acquired permit back into the slot if nobody else
+    /// started another yield in the meantime.
+    pub(crate) fn restore_permit(&self, permit: Permit) {
+        let overflow = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.yielded_count == 0 && state.permit.is_none() {
+                state.permit = Some(permit);
+                None
+            } else {
+                Some(permit)
+            }
+        };
+        drop(overflow);
+    }
+
+    /// Take the currently held permit (if any) when the owning child finishes.
+    pub(crate) fn take_permit(&self) -> Option<Permit> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.permit.take()
+    }
+}
+
+/// Guard balancing one nested foreground wait against a parent's
+/// [`ActivePermitSlot`]. Always await [`Self::restore`] on normal exits so the
+/// parent re-acquires a FIFO permit before resuming its turn.
+pub(crate) struct PermitYieldGuard {
+    slot: ActivePermitSlot,
+    sem: Semaphore,
+    active: bool,
+}
+
+impl PermitYieldGuard {
+    pub(crate) fn new(slot: ActivePermitSlot, sem: Semaphore) -> Self {
+        slot.yield_permit();
+        Self {
+            slot,
+            sem,
+            active: true,
+        }
+    }
+
+    /// Finish the yield and re-acquire a FIFO permit when this was the last
+    /// active nested wait for the parent (unless `skip_reacquire` is true
+    /// because the parent itself is cancelled/unwinding).
+    pub(crate) async fn restore(mut self, skip_reacquire: bool) {
+        self.active = false;
+        if self.slot.begin_restore() && !skip_reacquire {
+            let permit = self.sem.acquire().await;
+            self.slot.restore_permit(permit);
+        }
+    }
+}
+
+impl Drop for PermitYieldGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            let _ = self.slot.begin_restore();
+        }
+    }
+}
+
 /// RAII permit: dropping it returns the slot to the pool.
 pub(crate) struct Permit {
     sem: Semaphore,

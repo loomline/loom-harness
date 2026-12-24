@@ -313,7 +313,7 @@ async fn stopped_run_returning_ok_emits_failed_and_suppresses_notification() {
     runtime.stop_child("child-1").unwrap();
     assert_eq!(
         runtime.child_status("child-1").unwrap().state,
-        ChildState::Stopped
+        ChildState::Interrupted
     );
     gate_tx.send(()).unwrap();
 
@@ -331,7 +331,7 @@ async fn stopped_run_returning_ok_emits_failed_and_suppresses_notification() {
     assert!(notifications.try_recv().is_err());
     assert_eq!(
         runtime.child_status("child-1").unwrap().state,
-        ChildState::Stopped
+        ChildState::Interrupted
     );
 }
 
@@ -381,7 +381,7 @@ async fn stop_from_completed_event_sink_is_rejected_and_completion_publishes() {
     assert!(error.message.contains("not running"), "{}", error.message);
     assert_eq!(
         runtime.child_status("child-1").unwrap().state,
-        ChildState::Completed
+        ChildState::Idle
     );
     assert_eq!(
         *events.lock().unwrap(),

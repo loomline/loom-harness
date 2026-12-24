@@ -37,9 +37,6 @@ async fn delegate_worktree_isolates_writes_and_reports_diff() {
     assert_eq!(results.len(), 1);
     assert!(!results[0].is_error, "{}", results[0].text);
     assert!(results[0].text.contains("wrote"), "{}", results[0].text);
-    assert!(results[0].text.contains("worktree:"), "{}", results[0].text);
-    assert!(results[0].text.contains("new.txt"), "{}", results[0].text);
-    assert!(results[0].text.contains("--- subagent diff ---"));
     assert!(!workspace.join("new.txt").exists());
 
     let child_id = child_session_id(&results[0].text);
@@ -51,6 +48,20 @@ async fn delegate_worktree_isolates_writes_and_reports_diff() {
     assert!(worktree_file.exists(), "{}", worktree_file.display());
     assert_eq!(std::fs::read_to_string(&worktree_file).unwrap(), "hi");
     assert!(runtime_worktree_registered(&workspace, &child_id));
+
+    // Diff capture and worktree deletion happen on permanent Kill.
+    session
+        .subagent_host()
+        .runtime()
+        .stop_subtree_with_mode(&child_id, loom_subagent::StopMode::Kill)
+        .unwrap();
+    let diff = session
+        .subagent_host()
+        .take_kill_diff_summary(&child_id)
+        .expect("kill diff summary");
+    assert!(diff.contains("worktree:"), "{diff}");
+    assert!(diff.contains("new.txt"), "{diff}");
+    assert!(!worktree_file.exists());
 }
 
 fn runtime_worktree_registered(workspace: &Path, child_id: &str) -> bool {
@@ -108,7 +119,6 @@ async fn delegate_worktree_handles_relative_workspace_path() {
     assert_eq!(results.len(), 1);
     assert!(!results[0].is_error, "{}", results[0].text);
     assert!(results[0].text.contains("wrote"), "{}", results[0].text);
-    assert!(results[0].text.contains("new.txt"), "{}", results[0].text);
     let child_id = child_session_id(&results[0].text);
     let worktree_file = workspace
         .join(".loom")
@@ -134,6 +144,16 @@ async fn delegate_worktree_handles_relative_workspace_path() {
         .join("worktrees")
         .join(&child_id);
     assert!(!nested.exists(), "nested worktree at {}", nested.display());
+    session
+        .subagent_host()
+        .runtime()
+        .stop_subtree_with_mode(&child_id, loom_subagent::StopMode::Kill)
+        .unwrap();
+    let diff = session
+        .subagent_host()
+        .take_kill_diff_summary(&child_id)
+        .expect("kill diff summary");
+    assert!(diff.contains("new.txt"), "{diff}");
 }
 
 fn worktree_list_paths(workspace: &Path) -> Vec<std::path::PathBuf> {
@@ -186,16 +206,17 @@ async fn delegate_worktree_reports_staging_failure_warning() {
     assert_eq!(results.len(), 1);
     assert!(!results[0].is_error, "{}", results[0].text);
     assert!(results[0].text.contains("locked"), "{}", results[0].text);
-    assert!(
-        results[0].text.contains("warning: git add -A failed"),
-        "{}",
-        results[0].text
-    );
-    assert!(
-        results[0].text.contains("--- subagent diff ---"),
-        "{}",
-        results[0].text
-    );
+    let child_id = child_session_id(&results[0].text);
+    session
+        .subagent_host()
+        .runtime()
+        .stop_subtree_with_mode(&child_id, loom_subagent::StopMode::Kill)
+        .unwrap();
+    let diff = session
+        .subagent_host()
+        .take_kill_diff_summary(&child_id)
+        .expect("kill diff summary");
+    assert!(diff.contains("warning: git add -A failed"), "{diff}");
 }
 
 #[tokio::test]

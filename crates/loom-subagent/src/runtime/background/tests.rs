@@ -7,15 +7,16 @@ use loom_core::cancellation::CancellationToken;
 use loom_core::error::{ErrorKind, LoomError};
 
 use crate::contracts::{
-    ChildNotification, ChildNotificationSink, ChildSessionHandle, ChildSessionLauncher,
+    ChildNotification, ChildNotificationSink, ChildPhase, ChildSessionHandle, ChildSessionLauncher,
     ChildSessionMode, ChildSessionSpec, ChildState, SubAgentEvent,
 };
+use crate::messaging::ChildCapabilityProfile;
 use crate::runner::{
     ChildAgentRunner, ChildFinalizeContext, ChildRunEndKind, ChildRunResult, ChildRunSpec,
     SubagentProgress,
 };
 use crate::runtime::{
-    BackgroundChild, BackgroundChildRun, SubAgentEventSink, SubagentLimits, SubagentRuntime,
+    BackgroundChildRun, SubAgentEventSink, SubagentLimits, SubagentRuntime, TrackedChild,
 };
 
 use super::BackgroundRun;
@@ -120,18 +121,21 @@ fn stale_run_id_completion_is_silent_and_leaves_tracked_child_untouched() {
     let setup = setup(log.clone(), counters.clone());
     runtime.inner.lock_children().insert(
         "child-1".to_string(),
-        BackgroundChild {
+        TrackedChild {
             state: ChildState::Running,
+            phase: ChildPhase::Running,
             parent_session_id: "parent".to_string(),
             definition_name: None,
             depth: 1,
             name: None,
+            capability: ChildCapabilityProfile::default(),
             run_id: 2,
             run_seq: 2,
             stop_requested: false,
+            stop_mode: None,
             finishing: false,
             cancel: None,
-            setup: setup.clone(),
+            setup: Some(setup.clone()),
             pending_resumes: Default::default(),
             resumable: false,
         },

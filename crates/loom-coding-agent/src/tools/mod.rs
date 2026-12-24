@@ -18,8 +18,7 @@ pub use crate::subagent::CodingDelegateTool as DelegateTool;
 pub use ask_user::AskUserTool;
 pub use loom_subagent::{
     DEFINE_SUBAGENT_TOOL_NAME, DefineSubagentTool, LIST_SUBAGENTS_TOOL_NAME, ListSubagentsTool,
-    RESPOND_TO_COORDINATOR_TOOL_NAME, RespondToCoordinatorTool, SEND_MESSAGE_TOOL_NAME,
-    STOP_SUBAGENT_TOOL_NAME, SendMessageTool, StopSubagentTool,
+    SEND_MESSAGE_TOOL_NAME, STOP_SUBAGENT_TOOL_NAME, SendMessageTool, StopSubagentTool,
 };
 pub use loom_tools::{
     BashTool, EditHunk, EditTool, GlobTool, GrepTool, ImageProcessingConfig, ReadTool, WriteTool,

@@ -11,16 +11,19 @@ use loom_core::error::{ErrorKind, LoomError};
 
 use crate::budget::bound_child_notification;
 use crate::contracts::{
-    ChildNotification, ChildNotificationKind, ChildNotificationSink, ChildState, SubAgentEvent,
+    ChildNotification, ChildNotificationKind, ChildNotificationSink, ChildPhase, ChildState,
+    StopMode, SubAgentEvent,
 };
 use crate::definition::SubagentDefinition;
 use crate::isolation::ChildJobGuard;
 use crate::runner::{
     ChildAgentRunner, ChildRunEndKind, ChildRunResult, ChildRunSpec, invoke_finalize_child,
 };
-use crate::semaphore::{Permit, acquire_cancellable};
+use crate::semaphore::{ActivePermitSlot, Permit, acquire_cancellable};
 
-use super::{BackgroundAttempt, BackgroundChildRun, RuntimeInner, SubAgentEventSink};
+use super::{
+    BackgroundAttempt, BackgroundChildRun, RuntimeInner, SubAgentEventSink, state_for_result,
+};
 
 pub(super) fn end_kind_for_result(
     result: &Result<ChildRunResult, LoomError>,
@@ -134,13 +137,21 @@ impl Drop for FinishCleanup {
             }
             child.finishing = false;
             child.cancel = None;
-            if self.inner.shutdown.load(Ordering::SeqCst) || child.stop_requested {
+            child.phase = ChildPhase::Finished;
+            if self.inner.shutdown.load(Ordering::SeqCst)
+                || child.stop_requested
+                || child.state == ChildState::Killed
+            {
                 child.pending_resumes.clear();
                 return;
             }
             if self.inner.spawner.is_none() {
                 return;
             }
+            let Some(setup) = child.setup.clone() else {
+                child.pending_resumes.clear();
+                return;
+            };
             let Some(text) = child.pending_resumes.pop_front() else {
                 return;
             };
@@ -149,9 +160,11 @@ impl Drop for FinishCleanup {
             let cancel = CancellationToken::new();
             child.run_id = run_id;
             child.state = ChildState::Running;
+            child.phase = ChildPhase::Starting;
             child.stop_requested = false;
+            child.stop_mode = None;
             child.cancel = Some(cancel.clone());
-            Some((child.setup.clone(), run_id, cancel, text))
+            Some((setup, run_id, cancel, text))
         };
         let Some((setup, run_id, cancel, text)) = next else {
             return;
@@ -191,6 +204,7 @@ pub(super) struct BackgroundRun {
     run_id: u64,
     setup: BackgroundChildRun,
     permit: Option<Permit>,
+    permit_slot: Option<ActivePermitSlot>,
     job_guard: Option<ChildJobGuard>,
     finalized: bool,
     finished: bool,
@@ -213,10 +227,21 @@ impl BackgroundRun {
             run_id,
             setup,
             permit,
+            permit_slot: None,
             job_guard,
             finalized: false,
             finished: false,
         }
+    }
+
+    fn release_permit(&mut self) {
+        if let Some(slot) = self.permit_slot.take() {
+            let permit = self
+                .inner
+                .remove_active_permit(&self.child_session_id, slot.slot_id);
+            drop(permit);
+        }
+        drop(self.permit.take());
     }
 
     fn finalize(
@@ -255,22 +280,31 @@ impl BackgroundRun {
         let child_session_id = self.child_session_id.clone();
         let run_id = self.run_id;
         let mut stopped = false;
+        let mut stop_mode: Option<StopMode> = None;
         let mut stale_kind = None;
+        let mut final_state = ChildState::Failed;
         {
             let mut children = inner.lock_children();
             match children.get_mut(&child_session_id) {
                 Some(child) if child.run_id == run_id => {
                     stopped = child.stop_requested || inner.shutdown.load(Ordering::SeqCst);
+                    stop_mode = child.stop_mode.or_else(|| {
+                        if inner.shutdown.load(Ordering::SeqCst) {
+                            Some(StopMode::Interrupt)
+                        } else {
+                            None
+                        }
+                    });
                     if stopped && result.is_ok() {
                         result = Err(LoomError::cancel());
                     }
-                    child.state = if stopped {
-                        ChildState::Stopped
-                    } else if result.is_ok() {
-                        ChildState::Completed
+                    final_state = if child.state == ChildState::Killed {
+                        ChildState::Killed
                     } else {
-                        ChildState::Failed
+                        state_for_result(&result, stop_mode)
                     };
+                    child.state = final_state;
+                    child.phase = ChildPhase::Returning;
                     child.finishing = true;
                 }
                 // A stale completion must stay silent for events and
@@ -286,6 +320,7 @@ impl BackgroundRun {
                 guard.disarm();
             }
             let _ = self.finalize(kind, result.as_ref().ok());
+            self.release_permit();
             return;
         }
         let _cleanup = FinishCleanup {
@@ -304,6 +339,19 @@ impl BackgroundRun {
         if let Some(guard) = &self.job_guard {
             let _ = guard.cancel_child_jobs_sync();
         }
+        // Only run cleanup hooks here when stop_subtree_with_mode did not
+        // already fire them for this stop.
+        if stop_mode.is_none()
+            && matches!(
+                final_state,
+                ChildState::Failed
+                    | ChildState::TimedOut
+                    | ChildState::Interrupted
+                    | ChildState::Killed
+            )
+        {
+            inner.run_approval_cleanup(&child_session_id);
+        }
         let manifest_cap = self
             .setup
             .spec
@@ -318,16 +366,14 @@ impl BackgroundRun {
             let name = self.setup.spec.definition.name.trim();
             (!name.is_empty()).then(|| self.setup.spec.definition.name.clone())
         };
-        let hook_status = if stopped {
-            "stopped"
-        } else {
-            match kind {
-                ChildRunEndKind::Completed => "completed",
-                ChildRunEndKind::Failed => "failed",
-                ChildRunEndKind::TimedOut => "timed_out",
-                ChildRunEndKind::Cancelled => "cancelled",
-                ChildRunEndKind::Abandoned => "interrupted",
-            }
+        let hook_status = match final_state {
+            ChildState::Idle => "idle",
+            ChildState::Paused { .. } => "paused",
+            ChildState::Failed => "failed",
+            ChildState::TimedOut => "timed_out",
+            ChildState::Interrupted => "interrupted",
+            ChildState::Killed => "killed",
+            ChildState::Running => "running",
         };
         let events = self.setup.events.clone();
         let sink = self.setup.sink.clone();
@@ -369,7 +415,7 @@ impl BackgroundRun {
                     child_session_id: child_session_id.clone(),
                     status: hook_status.to_string(),
                 });
-                drop(self.permit.take());
+                self.release_permit();
                 if !stopped {
                     notify_guarded(&sink, notification);
                 }
@@ -393,7 +439,7 @@ impl BackgroundRun {
                     child_session_id: child_session_id.clone(),
                     status: hook_status.to_string(),
                 });
-                drop(self.permit.take());
+                self.release_permit();
                 if !stopped {
                     notify_guarded(&sink, notification);
                 }
@@ -427,6 +473,21 @@ pub(super) async fn run_background_attempt(
                 run.finish(Err(error));
                 return;
             }
+        }
+    }
+    if let Some(permit) = run.permit.take() {
+        let slot = run
+            .inner
+            .register_active_permit(&run.child_session_id, permit);
+        run.permit_slot = Some(slot);
+    }
+    {
+        let mut children = run.inner.lock_children();
+        if let Some(child) = children.get_mut(&run.child_session_id)
+            && child.run_id == run.run_id
+            && child.state == ChildState::Running
+        {
+            child.phase = ChildPhase::Running;
         }
     }
     let result = if cancel.is_cancelled() {

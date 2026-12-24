@@ -73,7 +73,7 @@ fn insert_resumable_child_rechecks_shutdown_under_children_lock() {
         .unwrap();
     assert_eq!(
         runtime.child_status("child-1").unwrap().state,
-        ChildState::Stopped
+        ChildState::Interrupted
     );
     let duplicate = runtime
         .insert_resumable_child("child-1", setup)
@@ -87,7 +87,7 @@ fn prepare_send_action_rechecks_shutdown_under_children_lock() {
     let runtime = SubagentRuntime::new(SubagentLimits::new(1, 5));
     runtime.insert_resumable_child("child-1", setup()).unwrap();
     runtime.inner.shutdown.store(true, Ordering::SeqCst);
-    let error = match runtime.prepare_send_action("child-1") {
+    let error = match runtime.prepare_send_action("child-1", "hi") {
         Ok(_) => panic!("expected shutdown rejection"),
         Err(error) => error,
     };
@@ -95,7 +95,7 @@ fn prepare_send_action_rechecks_shutdown_under_children_lock() {
     assert!(error.message.contains("shut down"), "{}", error.message);
 
     runtime.inner.shutdown.store(false, Ordering::SeqCst);
-    let error = match runtime.prepare_send_action("child-1") {
+    let error = match runtime.prepare_send_action("child-1", "hi") {
         Ok(_) => panic!("expected missing spawner rejection"),
         Err(error) => error,
     };

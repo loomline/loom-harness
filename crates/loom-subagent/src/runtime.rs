@@ -1,29 +1,34 @@
-use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use loom_ext_host::ScopedJobService;
 use serde::{Deserialize, Serialize};
 
 use loom_artifacts::BlobStore;
+use loom_core::ModelSwitchSlot;
 use loom_core::cancellation::CancellationToken;
 use loom_core::error::{ErrorKind, LoomError};
 use loom_core::{HookEvent, HookRegistry};
 
+use crate::approval::{ChildApprovalCleanupHook, ChildKillCleanupHook, ChildWakeCallback};
 use crate::budget::{ReturnBudget, RolloutBudget};
 use crate::contracts::{
-    ChildNotificationSink, ChildSessionLauncher, ChildSessionSpec, ChildState, SubAgentEvent,
-    TaskSpawner,
+    ChildNotificationSink, ChildPhase, ChildSessionLauncher, ChildSessionSpec, ChildState,
+    PauseReason, StopMode, SubAgentEvent, TaskSpawner,
 };
+use crate::gate_hooks::SubagentGateHook;
 use crate::isolation::ChildJobGuard;
+use crate::messaging::ChildCapabilityProfile;
 use crate::runner::{ChildAgentRunner, ChildRunResult, SubagentProgress};
-use crate::semaphore::Semaphore;
+use crate::semaphore::{ActivePermitSlot, Semaphore};
 use crate::settings::{
     DEFAULT_MAX_BACKGROUND_CHILDREN, DEFAULT_SUBAGENT_MAX_DEPTH, HARD_MAX_SUBAGENT_DEPTH,
 };
 
 mod background;
 mod control;
+mod control_auth;
 mod foreground;
 
 /// Bounds applied to a [`SubagentRuntime`]: how many child delegations may run
@@ -66,12 +71,23 @@ impl SubagentLimits {
 pub type SubAgentEventSink = Arc<dyn Fn(SubAgentEvent) + Send + Sync>;
 
 /// Whether a message sent to a child was queued for the next boundary,
-/// steered into a running child, or started a resume run for a finished child.
+/// steered into a running child, or started a resume run for a non-running child.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendInputOutcome {
     Queued,
     Steered,
     Resumed,
+}
+
+/// Result of [`SubagentRuntime::request_model_switch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelSwitchOutcome {
+    /// Child was running; switch queued for the next turn boundary.
+    Queued,
+    /// Child was idle or stopped in a resumable state; switch applied immediately.
+    Applied,
+    /// Child was paused due to quota exhaustion; switch applied and child woken.
+    AppliedAndWoke,
 }
 
 /// Successful outcome of a delegation, pairing the spawned child id with its
@@ -88,6 +104,7 @@ pub struct SubagentOutcome {
 pub struct BackgroundHandle {
     pub child_session_id: String,
     pub state: ChildState,
+    pub phase: ChildPhase,
 }
 
 /// Coordinates child-session spawning, bounded concurrent agent runs, and
@@ -99,12 +116,21 @@ pub struct SubagentRuntime {
 struct RuntimeInner {
     limits: SubagentLimits,
     semaphore: Semaphore,
+    active_permits: Mutex<HashMap<String, ActivePermitSlot>>,
+    permit_seq: AtomicU64,
     spawner: Option<Arc<dyn TaskSpawner>>,
     budget: Option<Arc<RolloutBudget>>,
     extension_jobs: OnceLock<Arc<ScopedJobService>>,
     hooks: Mutex<Option<HookRegistry>>,
+    gate_hooks: Mutex<Vec<Arc<dyn SubagentGateHook>>>,
+    gate_generation: AtomicU64,
+    approval_cleanup_hooks: Mutex<Vec<ChildApprovalCleanupHook>>,
+    kill_cleanup_hooks: Mutex<Vec<ChildKillCleanupHook>>,
+    peer_grants: Mutex<HashSet<(String, String)>>,
+    model_switch_slots: Mutex<HashMap<String, ModelSwitchSlot>>,
+    wake_callbacks: Mutex<HashMap<String, ChildWakeCallback>>,
     return_budget: Mutex<ReturnBudget>,
-    children: Mutex<HashMap<String, BackgroundChild>>,
+    children: Mutex<HashMap<String, TrackedChild>>,
     max_background_children: AtomicUsize,
     shutdown: AtomicBool,
     shutdown_cancel: CancellationToken,
@@ -122,18 +148,21 @@ struct BackgroundChildRun {
     timeout_ms: Option<u64>,
 }
 
-struct BackgroundChild {
+struct TrackedChild {
     state: ChildState,
+    phase: ChildPhase,
     parent_session_id: String,
     definition_name: Option<String>,
     depth: usize,
     name: Option<String>,
+    capability: ChildCapabilityProfile,
     run_id: u64,
     run_seq: u64,
     stop_requested: bool,
+    stop_mode: Option<StopMode>,
     finishing: bool,
     cancel: Option<CancellationToken>,
-    setup: BackgroundChildRun,
+    setup: Option<BackgroundChildRun>,
     pending_resumes: VecDeque<String>,
     /// Registered only for cold resume; retained until the first resume runs.
     resumable: bool,
@@ -151,6 +180,7 @@ enum SendAction {
         run_id: u64,
         cancel: CancellationToken,
     },
+    WakeCallback(ChildWakeCallback),
     QueuedPending,
 }
 
@@ -185,10 +215,19 @@ impl SubagentRuntime {
             inner: Arc::new(RuntimeInner {
                 limits,
                 semaphore,
+                active_permits: Mutex::new(HashMap::new()),
+                permit_seq: AtomicU64::new(1),
                 spawner,
                 budget,
                 extension_jobs: OnceLock::new(),
                 hooks: Mutex::new(None),
+                gate_hooks: Mutex::new(Vec::new()),
+                gate_generation: AtomicU64::new(0),
+                approval_cleanup_hooks: Mutex::new(Vec::new()),
+                kill_cleanup_hooks: Mutex::new(Vec::new()),
+                peer_grants: Mutex::new(HashSet::new()),
+                model_switch_slots: Mutex::new(HashMap::new()),
+                wake_callbacks: Mutex::new(HashMap::new()),
                 return_budget: Mutex::new(ReturnBudget::default()),
                 children: Mutex::new(HashMap::new()),
                 max_background_children: AtomicUsize::new(DEFAULT_MAX_BACKGROUND_CHILDREN),
@@ -212,14 +251,14 @@ impl SubagentRuntime {
         self.inner.max_background_children.load(Ordering::SeqCst)
     }
 
-    /// Number of tracked background children, including finished entries not
-    /// yet pruned.
+    /// Number of tracked children (foreground and background), including
+    /// finished entries not yet pruned.
     pub fn background_child_count(&self) -> usize {
         self.inner.lock_children().len()
     }
 
-    /// Remove finished, non-resumable background children that are not active
-    /// or waiting to resume. Returns how many entries were removed.
+    /// Remove finished, non-resumable children that are not active or waiting
+    /// to resume. Returns how many entries were removed.
     pub fn prune_background_children(&self) -> usize {
         let mut children = self.inner.lock_children();
         RuntimeInner::prune_children_locked(&mut children)
@@ -242,6 +281,65 @@ impl SubagentRuntime {
 
     pub fn extension_jobs(&self) -> Option<Arc<ScopedJobService>> {
         self.inner.extension_jobs()
+    }
+
+    /// Register a `before_spawn` / `before_resume` gate hook.
+    pub fn add_gate_hook(&self, hook: Arc<dyn SubagentGateHook>) {
+        self.inner
+            .gate_hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(hook);
+    }
+
+    /// Update the active gate-hook generation used to skip stale hooks.
+    pub fn set_gate_generation(&self, generation: u64) {
+        self.inner
+            .gate_generation
+            .store(generation, Ordering::SeqCst);
+    }
+
+    pub fn gate_generation(&self) -> u64 {
+        self.inner.gate_generation.load(Ordering::SeqCst)
+    }
+
+    /// Register a callback invoked to resolve/clear pending approvals when a
+    /// child is killed, interrupted, times out, fails, or shuts down.
+    pub fn add_approval_cleanup_hook(&self, hook: ChildApprovalCleanupHook) {
+        self.inner
+            .approval_cleanup_hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(hook);
+    }
+
+    /// Register a callback invoked when a child transitions permanently to
+    /// `Killed` (for diff capture and worktree cleanup).
+    pub fn add_kill_cleanup_hook(&self, hook: ChildKillCleanupHook) {
+        self.inner
+            .kill_cleanup_hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(hook);
+    }
+
+    /// Register a turn-boundary [`ModelSwitchSlot`] for `child_session_id`.
+    pub fn register_model_switch_slot(&self, child_session_id: &str, slot: ModelSwitchSlot) {
+        self.inner
+            .model_switch_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(child_session_id.to_string(), slot);
+    }
+
+    /// Register an external wake callback for an `Idle` or `Paused` child
+    /// session (used when waking outside a spawner-backed runner).
+    pub fn register_wake_callback(&self, child_session_id: &str, callback: ChildWakeCallback) {
+        self.inner
+            .wake_callbacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(child_session_id.to_string(), callback);
     }
 
     /// Attach a [`HookRegistry`] so the runtime emits `subagent.spawned`,
@@ -313,6 +411,83 @@ impl RuntimeInner {
         self.extension_jobs.get().cloned()
     }
 
+    pub(super) fn gate_hooks_snapshot(&self) -> (Vec<Arc<dyn SubagentGateHook>>, u64) {
+        let hooks = self
+            .gate_hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let generation = self.gate_generation.load(Ordering::SeqCst);
+        (hooks, generation)
+    }
+
+    pub(super) fn run_approval_cleanup(&self, child_session_id: &str) {
+        let hooks = self
+            .approval_cleanup_hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for hook in hooks {
+            let id = child_session_id.to_string();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || hook(&id)));
+        }
+    }
+
+    pub(super) fn run_kill_cleanup(&self, child_session_id: &str) {
+        let hooks = self
+            .kill_cleanup_hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for hook in hooks {
+            let id = child_session_id.to_string();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || hook(&id)));
+        }
+    }
+
+    pub(super) fn register_active_permit(
+        &self,
+        child_session_id: &str,
+        permit: crate::semaphore::Permit,
+    ) -> ActivePermitSlot {
+        let slot_id = self.permit_seq.fetch_add(1, Ordering::Relaxed);
+        let slot = ActivePermitSlot::new(slot_id, permit);
+        self.active_permits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(child_session_id.to_string(), slot.clone());
+        slot
+    }
+
+    pub(super) fn take_active_permit_slot(
+        &self,
+        parent_session_id: &str,
+    ) -> Option<ActivePermitSlot> {
+        self.active_permits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(parent_session_id)
+            .cloned()
+    }
+
+    pub(super) fn remove_active_permit(
+        &self,
+        child_session_id: &str,
+        slot_id: u64,
+    ) -> Option<crate::semaphore::Permit> {
+        let slot = {
+            let mut map = self
+                .active_permits
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match map.get(child_session_id) {
+                Some(existing) if existing.slot_id == slot_id => map.remove(child_session_id),
+                _ => None,
+            }
+        };
+        slot.and_then(|s| s.take_permit())
+    }
+
     pub(super) fn hooks(&self) -> Option<HookRegistry> {
         self.hooks.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -365,7 +540,7 @@ impl RuntimeInner {
             .clone()
     }
 
-    fn lock_children(&self) -> std::sync::MutexGuard<'_, HashMap<String, BackgroundChild>> {
+    fn lock_children(&self) -> std::sync::MutexGuard<'_, HashMap<String, TrackedChild>> {
         self.children.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -379,7 +554,7 @@ impl RuntimeInner {
     /// Make room under the children lock only when the cap is reached, so
     /// finished children stay resumable until space is actually needed.
     fn reserve_child_slot(
-        children: &mut HashMap<String, BackgroundChild>,
+        children: &mut HashMap<String, TrackedChild>,
         cap: usize,
     ) -> Result<(), LoomError> {
         if children.len() < cap {
@@ -392,7 +567,7 @@ impl RuntimeInner {
         Ok(())
     }
 
-    fn prune_children_locked(children: &mut HashMap<String, BackgroundChild>) -> usize {
+    fn prune_children_locked(children: &mut HashMap<String, TrackedChild>) -> usize {
         let before = children.len();
         children.retain(|_, child| !is_prunable(child));
         before - children.len()
@@ -411,17 +586,20 @@ impl RuntimeInner {
                 }
                 if let Some(token) = child.cancel.clone() {
                     child.stop_requested = true;
-                    child.state = ChildState::Stopped;
+                    child.stop_mode = Some(StopMode::Interrupt);
+                    child.state = ChildState::Interrupted;
+                    child.phase = ChildPhase::Finished;
                     tokens.push(token);
-                    if jobs.is_some() {
-                        child_ids.push(child_id.clone());
-                    }
+                    child_ids.push(child_id.clone());
                 }
             }
             (tokens, child_ids)
         };
         for token in tokens {
             token.cancel();
+        }
+        for child_id in &child_ids {
+            self.run_approval_cleanup(child_id);
         }
         if let Some(jobs) = jobs {
             for child_id in child_ids {
@@ -430,20 +608,65 @@ impl RuntimeInner {
             }
         }
     }
+
+    pub(super) fn root_of_locked<'a>(
+        children: &'a HashMap<String, TrackedChild>,
+        session_id: &'a str,
+    ) -> &'a str {
+        let mut cursor = session_id;
+        let mut visited = HashSet::new();
+        while visited.insert(cursor) {
+            match children.get(cursor) {
+                Some(child) => cursor = child.parent_session_id.as_str(),
+                None => return cursor,
+            }
+        }
+        cursor
+    }
 }
 
-fn is_prunable(child: &BackgroundChild) -> bool {
+fn is_prunable(child: &TrackedChild) -> bool {
     !child.resumable
         && matches!(
             child.state,
-            ChildState::Completed
+            ChildState::Idle
                 | ChildState::Failed
-                | ChildState::Stopped
+                | ChildState::TimedOut
                 | ChildState::Interrupted
+                | ChildState::Killed
         )
         && child.cancel.is_none()
         && !child.finishing
         && child.pending_resumes.is_empty()
+}
+
+pub(super) fn state_for_result(
+    result: &Result<ChildRunResult, LoomError>,
+    stop_mode: Option<StopMode>,
+) -> ChildState {
+    if let Some(mode) = stop_mode {
+        return match mode {
+            StopMode::Kill => ChildState::Killed,
+            StopMode::Interrupt => ChildState::Interrupted,
+        };
+    }
+    match result {
+        Ok(_) => ChildState::Idle,
+        Err(error) if error.kind == ErrorKind::QuotaExhausted => ChildState::Paused {
+            reason: PauseReason::QuotaExhausted,
+        },
+        Err(error) if error.kind == ErrorKind::ToolTimeout => ChildState::TimedOut,
+        Err(error) if error.kind == ErrorKind::Cancelled => ChildState::Interrupted,
+        Err(_) => ChildState::Failed,
+    }
+}
+
+pub(super) fn session_killed_error(child_session_id: &str) -> LoomError {
+    LoomError::new(
+        ErrorKind::InvalidRequest,
+        format!("child session `{child_session_id}` has been killed"),
+    )
+    .with_details(serde_json::json!({ "reason": "session_killed" }))
 }
 
 fn validate_limits(limits: &SubagentLimits) -> Result<(), LoomError> {

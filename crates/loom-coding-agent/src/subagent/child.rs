@@ -8,20 +8,19 @@ use futures::StreamExt;
 use loom_artifacts::ContextHandleRef;
 use loom_core::{
     Agent, AgentEndReason, AgentEvent, CancellationToken, ContentBlock, ErrorKind, LoomError,
-    Message, PromptSection, Role, ToolDefinition,
+    Message, ModelSwitchSlot, PromptSection, Role, ToolDefinition,
 };
 use loom_session::{
     EntryKind, MicroCompactionConfig, SessionStore, limit_context_media, microcompact_messages,
     record_prompt_snapshot, record_usage,
 };
 use loom_subagent::{
-    ChildAgentRunner, ChildBrokerGatedPolicy, ChildFinalizeContext, ChildRunEndKind,
-    ChildRunResult, ChildRunSpec, ChildServiceGrants, ChildSessionHandle, ChildSessionLauncher,
-    ChildSessionSpec, ScopedHandlePolicy, SubagentProgress,
+    ChildAgentRunner, ChildBrokerGatedPolicy, ChildFinalizeContext, ChildRunResult, ChildRunSpec,
+    ChildSessionHandle, ChildSessionLauncher, ChildSessionSpec, ScopedHandlePolicy,
+    SubagentProgress,
 };
 use serde_json::json;
 
-use crate::config::WorktreeCleanup;
 use crate::session_build::tool_names_from_definitions;
 
 use super::derive::{
@@ -29,10 +28,7 @@ use super::derive::{
 };
 use super::notifications::notifications_for_context;
 use super::spawn::child_metadata;
-use super::worktree::{
-    apply_cleanup_warning, cleanup_warning, combine_warning_diff, format_worktree_diff,
-    worktree_diff_summary, worktree_path_for,
-};
+use super::worktree::{format_worktree_diff, worktree_diff_summary, worktree_path_for};
 use super::{HostInner, SubagentContext, SubagentHost, host_from_inner};
 
 const SUBAGENT_PROMPT: &str = "Complete the delegated task and return a concise final answer.";
@@ -54,57 +50,6 @@ struct RawChildRun {
     last_assistant_text: String,
     end_reason: Option<AgentEndReason>,
     stream_error: Option<LoomError>,
-}
-
-/// Applies the worktree cleanup policy exactly once: explicit finalization
-/// consumes the guard, while Drop handles a run future dropped on timeout or
-/// cancellation before it could finalize.
-struct WorktreeFinalizer {
-    workspace: PathBuf,
-    worktree_path: Option<PathBuf>,
-    cleanup: WorktreeCleanup,
-    active: bool,
-}
-
-impl WorktreeFinalizer {
-    fn new(workspace: PathBuf, worktree_path: Option<PathBuf>, cleanup: WorktreeCleanup) -> Self {
-        Self {
-            workspace,
-            worktree_path,
-            cleanup,
-            active: true,
-        }
-    }
-
-    fn finalize(
-        mut self,
-        result: Result<ChildRunResult, LoomError>,
-    ) -> Result<ChildRunResult, LoomError> {
-        self.active = false;
-        let success = result.is_ok();
-        let warning = cleanup_warning(
-            self.cleanup,
-            success,
-            &self.workspace,
-            self.worktree_path.as_deref(),
-        );
-        apply_cleanup_warning(result, warning)
-    }
-}
-
-impl Drop for WorktreeFinalizer {
-    fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
-        // The run produced no result: apply the failure cleanup policy.
-        let _ = cleanup_warning(
-            self.cleanup,
-            false,
-            &self.workspace,
-            self.worktree_path.as_deref(),
-        );
-    }
 }
 
 fn upgrade_host(inner: &Weak<HostInner>) -> Result<SubagentHost, LoomError> {
@@ -318,55 +263,13 @@ impl SubagentHost {
         .await
     }
 
-    /// Finalize host-owned resources for one runtime child run. The runtime
-    /// invokes this exactly once on every exit path; diff computation happens
-    /// before cleanup removes the worktree.
-    pub(crate) fn finalize_child_run(&self, context: ChildFinalizeContext<'_>) -> Option<String> {
-        let root = self.context().ok()?;
-        let session = root.store.load(context.child_session_id).ok()?;
-        let metadata = child_metadata(&session)?;
-        let parent_id = metadata
-            .parent_session_id
-            .as_deref()
-            .filter(|id| !id.trim().is_empty())?;
-        let parent_context = self.context_for(parent_id).ok()?;
-        let worktree_path = match metadata.worktree_path.clone() {
-            Some(path) => Some(path),
-            None if metadata.worktree => {
-                worktree_path_for(&parent_context.workspace, context.child_session_id).ok()
-            }
-            None => None,
-        };
-        let diff = worktree_path
-            .as_deref()
-            .filter(|path| path.is_dir())
-            .map(|path| match worktree_diff_summary(path) {
-                Ok(diff) => format_worktree_diff(path, &diff),
-                Err(error) => format!("warning: {error}"),
-            });
-        let success = matches!(context.kind, ChildRunEndKind::Completed);
-        let warning = cleanup_warning(
-            parent_context.config.subagent.resolved_worktree_cleanup(),
-            success,
-            &parent_context.workspace,
-            worktree_path.as_deref(),
-        );
-        let summary = combine_warning_diff(warning, diff);
-        if parent_context
-            .config
-            .subagent
-            .resolved_child_session_cleanup()
-            .deletes_on_failure()
-            && matches!(
-                context.kind,
-                ChildRunEndKind::Failed | ChildRunEndKind::TimedOut
-            )
-        {
-            // Parent logs are append-only, so a deleted failed child leaves
-            // its parent-side ParentChildRecord in place.
-            let _ = parent_context.store.delete(context.child_session_id);
-        }
-        summary
+    /// Per-run finalizer no longer removes worktrees or resumable child
+    /// sessions. Isolated worktrees survive `Idle` and resumable error states
+    /// (`Failed`, `TimedOut`, `Interrupted`, `Paused`) and are diffed and
+    /// removed only when the child transitions permanently to `Killed` via
+    /// `ChildKillCleanupHook`.
+    pub(crate) fn finalize_child_run(&self, _context: ChildFinalizeContext<'_>) -> Option<String> {
+        None
     }
 
     async fn run_child_attempt(
@@ -404,17 +307,6 @@ impl SubagentHost {
         let parent_context = self.context_for(&parent_session_id)?;
         let worktree_path =
             resolve_worktree(&parent_context, &metadata, child_session_id, &worktree)?;
-        // Direct callers keep the RAII guard; runtime runners defer cleanup to
-        // the host finalizer so timeout, cancellation, and dropped futures
-        // clean up exactly once through the contract.
-        let finalizer = match finalization {
-            ChildFinalization::Inline => Some(WorktreeFinalizer::new(
-                parent_context.workspace.clone(),
-                worktree_path.clone(),
-                parent_context.config.subagent.resolved_worktree_cleanup(),
-            )),
-            ChildFinalization::Deferred => None,
-        };
         let outcome = self
             .run_child_body(
                 spec,
@@ -425,7 +317,7 @@ impl SubagentHost {
                 progress,
             )
             .await;
-        let result = match outcome {
+        match outcome {
             Ok(outcome) => child_run_result(
                 worktree_path.as_deref(),
                 spec.max_turns,
@@ -435,10 +327,6 @@ impl SubagentHost {
                 matches!(finalization, ChildFinalization::Inline),
             ),
             Err(error) => Err(error),
-        };
-        match finalizer {
-            Some(finalizer) => finalizer.finalize(result),
-            None => result,
         }
     }
 
@@ -546,11 +434,11 @@ impl SubagentHost {
         }
         context.parent_prompt_sections = Some(system_prompt.sections.clone());
         let _context_guard = self.register_child_context(child_session_id, context.clone());
-        let service_grants = ChildServiceGrants::deny_all();
+        let (allow_broker, guarded_broker) = self.approval_broker_for_child(child_session_id);
         let policy: Arc<dyn loom_core::PermissionPolicy> = Arc::new(ChildBrokerGatedPolicy::new(
             child_session_id,
             Arc::new(context.permission_snapshot.clone()),
-            service_grants.allow_approval_broker,
+            allow_broker,
         ));
         let permission_mode = context.permission_snapshot.mode().clone();
         let child_provider = context.provider.clone();
@@ -565,6 +453,9 @@ impl SubagentHost {
                 budget,
             ))));
         }
+        let model_switch_slot = ModelSwitchSlot::new();
+        self.register_model_switch_slot_for_child(child_session_id, model_switch_slot.clone());
+        self.register_child_wake_callback(child_session_id);
         let mut builder = Agent::builder(child_provider, child_model.clone())
             .toolkit(context.toolkit.clone())
             .hooks(child_hooks)
@@ -572,8 +463,14 @@ impl SubagentHost {
             .max_turns(max_turns)
             .system_prompt(system_prompt.clone())
             .permission_mode(permission_mode)
-            .permission_policy(policy);
-        for middleware in child_runtime_middlewares(&context, scoped_blob_store) {
+            .permission_policy(policy)
+            .model_switch(model_switch_slot);
+        if let Some(broker) = guarded_broker {
+            builder = builder.permission_broker(broker);
+        }
+        let (middlewares, model_handles) = child_runtime_middlewares(&context, scoped_blob_store);
+        self.register_child_model_handles(child_session_id, model_handles);
+        for middleware in middlewares {
             builder = builder.middleware(middleware);
         }
         let agent = builder.build();

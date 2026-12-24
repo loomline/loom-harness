@@ -48,7 +48,7 @@ async fn shutdown_cancels_running_children_and_rejects_new_work() {
     assert!(token.is_cancelled());
     assert_eq!(
         runtime.child_status("child-1").unwrap().state,
-        ChildState::Stopped
+        ChildState::Interrupted
     );
     match recv_event(&mut events_rx).await {
         SubAgentEvent::Failed { .. } => {}
@@ -115,7 +115,7 @@ async fn cancel_all_background_cancels_without_shutting_down() {
     assert!(token.is_cancelled());
     assert_eq!(
         runtime.child_status("child-1").unwrap().state,
-        ChildState::Stopped
+        ChildState::Interrupted
     );
     match recv_event(&mut events_rx).await {
         SubAgentEvent::Failed { .. } => {}

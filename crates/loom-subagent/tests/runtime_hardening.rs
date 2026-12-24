@@ -477,7 +477,7 @@ async fn finalizer_panic_is_caught_and_state_is_cleaned() {
     assert_eq!(first.text, "first");
     assert_eq!(
         runtime.child_status("child-1").unwrap().state,
-        ChildState::Completed
+        ChildState::Idle
     );
     assert_eq!(
         runtime.send_input_with_outcome("child-1", "two"),
@@ -546,7 +546,7 @@ fn finalizer_runs_without_holding_children_lock_and_before_permit_release() {
     // free, and the permit is still held.
     assert_eq!(
         runtime.child_status("child-1").unwrap().state,
-        ChildState::Completed
+        ChildState::Idle
     );
     let error = runtime.stop_child("child-1").unwrap_err();
     assert_eq!(error.kind, ErrorKind::InvalidRequest);

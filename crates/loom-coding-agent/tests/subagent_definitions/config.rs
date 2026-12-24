@@ -48,10 +48,13 @@ timeout_ms = 1000
         SubagentLimits {
             max_concurrent: 4,
             max_turns: 20,
-            max_depth: 1,
+            max_depth: 10,
         }
     );
-    assert_eq!(SubagentSettings::default().resolved_timeout_ms(), None);
+    assert_eq!(
+        SubagentSettings::default().resolved_timeout_ms(),
+        Some(1_800_000)
+    );
 
     let definition = parsed
         .subagents
@@ -112,10 +115,6 @@ timeout_ms = 1000
 
 #[test]
 fn subagent_config_validation_rejects_invalid_settings_and_definitions() {
-    assert_invalid_definition(
-        "[subagent]\ntimeout_ms = 0\n",
-        "timeout_ms must be at least 1",
-    );
     for field in [
         "max_concurrent",
         "max_turns",
@@ -129,38 +128,34 @@ fn subagent_config_validation_rejects_invalid_settings_and_definitions() {
     }
     assert_invalid_definition(
         "[subagents.\"  \"]\ndescription = \"blank\"\n",
-        "name must not be empty",
+        "must be 3..=50 characters matching [a-z0-9-]",
     );
     assert_invalid_definition(
-        "[subagents.x]\nmax_turns = 0\n",
+        "[subagents.bad]\nmax_turns = 0\n",
         "max_turns must be at least 1",
     );
     assert_invalid_definition(
-        "[subagents.x]\ntimeout_ms = 0\n",
-        "timeout_ms must be at least 1",
-    );
-    assert_invalid_definition(
-        "[subagents.x]\npermission_mode = \"nope\"\n",
+        "[subagents.bad]\npermission_mode = \"nope\"\n",
         "unsupported permission_mode `nope`",
     );
     assert_invalid_definition(
-        "[subagents.x]\nmodel = \"   \"\n",
+        "[subagents.bad]\nmodel = \"   \"\n",
         "model must not be empty",
     );
     assert_invalid_definition(
-        "[subagents.x]\nmodel = \"openai/\"\n",
+        "[subagents.bad]\nmodel = \"openai/\"\n",
         "expected `provider/model`",
     );
     assert_invalid_definition(
-        "[subagents.x]\nmodel = \"missing-model\"\n",
+        "[subagents.bad]\nmodel = \"missing-model\"\n",
         "unknown model `missing-model`",
     );
     assert_invalid_definition(
-        "[subagents.x]\nmodel = \"mystery/gpt-4o\"\n",
+        "[subagents.bad]\nmodel = \"mystery/gpt-4o\"\n",
         "unknown provider `mystery`",
     );
     assert_invalid_definition(
-        "[subagents.x]\nmodel = \"anthropic/gpt-4o\"\n",
+        "[subagents.bad]\nmodel = \"anthropic/gpt-4o\"\n",
         "model `gpt-4o` belongs to provider `openai` not `anthropic`",
     );
 }
@@ -207,10 +202,6 @@ model = "anthropic/claude-haiku-4-5"
         &format!("{base}[subagents.bad]\nmodel = \"mystery/gpt-4o\"\n"),
         "unknown provider `mystery`",
     );
-    assert_load_invalid(
-        &format!("{base}[subagent]\ntimeout_ms = 0\n"),
-        "timeout_ms must be at least 1",
-    );
     for field in [
         "max_concurrent",
         "max_turns",
@@ -235,12 +226,7 @@ fn session_creation_rejects_invalid_subagent_config() {
             ..SubagentDefinitionConfig::default()
         },
     );
-    let mut bad_timeout = test_config();
-    bad_timeout.subagent.timeout_ms = Some(0);
-    let mut cases = vec![
-        (bad_model, "unknown model `missing-model`".to_string()),
-        (bad_timeout, "timeout_ms must be at least 1".to_string()),
-    ];
+    let mut cases = vec![(bad_model, "unknown model `missing-model`".to_string())];
     for field in [
         "max_concurrent",
         "max_turns",
@@ -299,7 +285,9 @@ fn delegate_description_lists_definitions_and_parallel_guidance() {
         "{description}"
     );
     assert!(
-        description.lines().any(|line| line == "default"),
+        description
+            .lines()
+            .any(|line| line.starts_with("general-purpose:")),
         "{description}"
     );
     assert!(
@@ -314,10 +302,10 @@ fn delegate_description_lists_definitions_and_parallel_guidance() {
     );
     assert!(!description.contains("tiny:"), "{description}");
     assert!(
-        description.contains("disjoint write sets"),
-        "parallel workspace guidance missing: {description}"
+        description.contains("Set worktree=true to isolate writes in a git worktree."),
+        "worktree guidance missing: {description}"
     );
     let parameters = delegate.parameters();
     assert_eq!(parameters["properties"]["subagent"]["type"], "string");
-    assert_eq!(parameters["required"], json!(["prompt"]));
+    assert_eq!(parameters["required"], json!(["prompt", "subagent"]));
 }

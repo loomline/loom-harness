@@ -16,10 +16,10 @@ use loom_subagent::{
     ChildAgentRunner, ChildContextManifest, ChildDerivationOptions, ChildExecutionSpec,
     ChildReturnEnvelope, ChildRunResult, ChildRunSpec, ChildServiceGrants, ChildSessionHandle,
     ChildSessionLauncher, ChildSessionSpec, DelegateTool, ListSubagentsTool, ParentContext,
-    RESPOND_TO_COORDINATOR_TOOL_NAME, RespondToCoordinatorTool, RuntimeSubagentToolHost,
-    ScopedHandlePolicy, ScopedHandleReader, SendMessageTool, StopSubagentTool, SubagentDefinition,
-    SubagentLimits, SubagentPermissionSnapshot, SubagentProgress, SubagentRegistry,
-    SubagentRuntime, TaskSpawner, derive_child_context,
+    RuntimeSubagentToolHost, SEND_MESSAGE_TOOL_NAME, ScopedHandlePolicy, ScopedHandleReader,
+    SendMessageTool, StopSubagentTool, SubagentDefinition, SubagentLimits,
+    SubagentPermissionSnapshot, SubagentProgress, SubagentRegistry, SubagentRuntime, TaskSpawner,
+    derive_child_context,
 };
 use loom_testing::{MemoryBlobStore, MemorySessionStore};
 use serde_json::{Value, json};
@@ -200,7 +200,7 @@ async fn secondary_host_enables_replaces_and_disables_subagent_delegation() {
         &[
             "spawned:sec-child-1",
             "progress:sec-child-1",
-            "ended:sec-child-1:completed",
+            "ended:sec-child-1:idle",
         ]
     );
 
@@ -282,10 +282,27 @@ async fn secondary_host_enables_replaces_and_disables_subagent_delegation() {
         "sec-root",
         SubagentPermissionSnapshot::new(PermissionMode::new("default"), Vec::new(), false),
     );
-    let responder: Arc<dyn Tool> = Arc::new(RespondToCoordinatorTool::new(
-        "sec-child-2",
-        Arc::new(|_| Ok(())),
-    ));
+    struct MessengerTool;
+    #[async_trait]
+    impl Tool for MessengerTool {
+        fn name(&self) -> &str {
+            SEND_MESSAGE_TOOL_NAME
+        }
+        fn description(&self) -> &str {
+            "send_message"
+        }
+        fn parameters(&self) -> serde_json::Value {
+            json!({"type": "object"})
+        }
+        async fn execute(
+            &self,
+            _args: serde_json::Value,
+            _ctx: loom_core::ToolContext,
+        ) -> loom_core::ToolResult {
+            loom_core::ToolResult::text("sent")
+        }
+    }
+    let messenger: Arc<dyn Tool> = Arc::new(MessengerTool);
     let disabled_parent = ParentContext {
         toolkit: Toolkit::new(vec![Arc::new(ReplacementTool) as Arc<dyn Tool>], Vec::new()),
         ..parent
@@ -295,7 +312,7 @@ async fn secondary_host_enables_replaces_and_disables_subagent_delegation() {
         "sec-child-2",
         &SubagentDefinition::named("secondary-worker"),
         &ChildDerivationOptions::default(),
-        responder,
+        messenger,
     )
     .unwrap();
     let names: Vec<String> = derived
@@ -304,8 +321,5 @@ async fn secondary_host_enables_replaces_and_disables_subagent_delegation() {
         .into_iter()
         .map(|t| t.name().to_string())
         .collect();
-    assert_eq!(
-        names,
-        vec!["custom_delegate", RESPOND_TO_COORDINATOR_TOOL_NAME]
-    );
+    assert_eq!(names, vec!["custom_delegate", SEND_MESSAGE_TOOL_NAME]);
 }

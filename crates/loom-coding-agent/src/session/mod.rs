@@ -139,6 +139,10 @@ impl CodingSession {
         self.host.session().session_id()
     }
 
+    pub fn subagent_host(&self) -> &crate::subagent::SubagentHost {
+        self.host.state().subagent()
+    }
+
     /// Shared session store backing this session (used by hosts such as the
     /// app-server to persist interactions and read transcripts).
     pub fn store(&self) -> Arc<dyn SessionStore> {

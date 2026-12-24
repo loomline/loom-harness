@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
 use std::time::Duration;
 
@@ -8,21 +9,73 @@ use loom_core::cancellation::CancellationToken;
 use loom_core::error::{ErrorKind, LoomError};
 
 use crate::budget::{bound_failure_with_diff, bound_subagent_payload};
-use crate::contracts::{ChildSessionLauncher, ChildSessionSpec, SubAgentEvent};
+use crate::contracts::{
+    ChildPhase, ChildSessionLauncher, ChildSessionSpec, ChildState, SubAgentEvent,
+};
 use crate::definition::SubagentDefinition;
+use crate::gate_hooks::run_spawn_gates;
 use crate::isolation::ChildJobGuard;
-use crate::runner::{ChildAgentRunner, ChildRunEndKind, ChildRunSpec, SubagentProgress};
-use crate::semaphore::acquire_cancellable;
+use crate::messaging::ChildCapabilityProfile;
+use crate::runner::{ChildAgentRunner, ChildRunSpec, SubagentProgress};
+use crate::semaphore::{PermitYieldGuard, acquire_cancellable};
 
 use super::background::{ForegroundFinalizer, emit_foreground, end_kind_for_result};
-use super::{SubagentOutcome, SubagentRuntime, validate_depth, validate_limits};
+use super::{
+    RuntimeInner, SubagentOutcome, SubagentRuntime, TrackedChild, state_for_result, validate_depth,
+    validate_limits,
+};
+
+struct ForegroundPermitGuard<'a> {
+    inner: &'a RuntimeInner,
+    child_session_id: String,
+    slot_id: u64,
+    active: bool,
+}
+
+impl<'a> ForegroundPermitGuard<'a> {
+    fn new(inner: &'a RuntimeInner, child_session_id: String, slot_id: u64) -> Self {
+        Self {
+            inner,
+            child_session_id,
+            slot_id,
+            active: true,
+        }
+    }
+
+    fn release(mut self) {
+        self.active = false;
+        let permit = self
+            .inner
+            .remove_active_permit(&self.child_session_id, self.slot_id);
+        drop(permit);
+    }
+}
+
+impl Drop for ForegroundPermitGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let permit = self
+            .inner
+            .remove_active_permit(&self.child_session_id, self.slot_id);
+        drop(permit);
+        let mut children = self.inner.lock_children();
+        if let Some(child) = children.get_mut(&self.child_session_id)
+            && child.state == ChildState::Running
+        {
+            child.state = ChildState::Interrupted;
+            child.phase = ChildPhase::Finished;
+            child.cancel = None;
+            child.finishing = false;
+        }
+    }
+}
 
 impl SubagentRuntime {
     /// Run one single-level delegation end to end with the default definition
-    /// at depth 1. The permit is held from before `spawn_child` until after the
-    /// terminal event is emitted, so concurrent callers are serialized by
-    /// `limits.max_concurrent`. A spawn error returns before any `Started`
-    /// event because no child id exists yet.
+    /// at depth 1.
     #[allow(clippy::too_many_arguments)]
     pub async fn delegate(
         &self,
@@ -79,11 +132,10 @@ impl SubagentRuntime {
 
     /// Run one delegation using a resolved definition.
     ///
-    /// The definition is validated and `depth` is checked against
-    /// `limits.max_depth` before acquiring a permit. The definition's
-    /// `max_turns` overrides the runtime default and its `timeout_ms` races
-    /// the child run against a timer; on timeout the child's cancellation token
-    /// fires, a `Failed` event is emitted, and a `ToolTimeout` error returns.
+    /// When the caller (`spec.parent_session_id`) is an active child holding a
+    /// concurrency permit in this runtime, that permit is yielded into the FIFO
+    /// semaphore while awaiting the nested child and re-acquired before
+    /// returning, preventing deadlock under bounded concurrency.
     #[allow(clippy::too_many_arguments)]
     pub async fn delegate_with_definition(
         &self,
@@ -104,12 +156,76 @@ impl SubagentRuntime {
                 "delegation prompt must not be empty",
             ));
         }
-        definition.validate()?;
+        let mut effective_def = definition.clone();
+        effective_def.validate()?;
         validate_depth(&self.inner.limits, depth)?;
-        let max_turns = definition.max_turns.unwrap_or(self.inner.limits.max_turns);
+        let mut max_turns = effective_def
+            .max_turns
+            .unwrap_or(self.inner.limits.max_turns);
         // `timeout_ms: Some(0)` explicitly disables per-run timeout.
-        let timeout_ms = definition.timeout_ms.filter(|&ms| ms > 0);
-        let permit = acquire_cancellable(&self.inner.semaphore, &cancel).await?;
+        let mut timeout_ms = effective_def.timeout_ms.filter(|&ms| ms > 0);
+
+        let (gate_hooks, gate_gen) = self.inner.gate_hooks_snapshot();
+        if !gate_hooks.is_empty() {
+            run_spawn_gates(
+                &gate_hooks,
+                gate_gen,
+                &spec,
+                &mut effective_def,
+                &mut max_turns,
+                &mut timeout_ms,
+                prompt,
+                &cancel,
+            )
+            .await?;
+            effective_def.validate()?;
+        }
+
+        // Yield the calling child's permit BEFORE acquiring the grandchild's
+        // permit so bounded foreground nesting can never deadlock.
+        let yield_guard = self
+            .inner
+            .take_active_permit_slot(&spec.parent_session_id)
+            .map(|slot| PermitYieldGuard::new(slot, self.inner.semaphore.clone()));
+
+        let outcome = self
+            .run_foreground_inner(
+                launcher,
+                runner,
+                &mut spec,
+                prompt,
+                &effective_def,
+                depth,
+                max_turns,
+                timeout_ms,
+                &cancel,
+                progress,
+                events,
+            )
+            .await;
+
+        if let Some(guard) = yield_guard {
+            guard.restore(cancel.is_cancelled()).await;
+        }
+        outcome
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_foreground_inner(
+        &self,
+        launcher: &dyn ChildSessionLauncher,
+        runner: &dyn ChildAgentRunner,
+        spec: &mut ChildSessionSpec,
+        prompt: &str,
+        definition: &SubagentDefinition,
+        depth: usize,
+        max_turns: usize,
+        timeout_ms: Option<u64>,
+        cancel: &CancellationToken,
+        progress: Option<SubagentProgress>,
+        events: Option<&(dyn Fn(SubAgentEvent) + Send + Sync)>,
+    ) -> Result<SubagentOutcome, LoomError> {
+        let permit = acquire_cancellable(&self.inner.semaphore, cancel).await?;
         if cancel.is_cancelled() {
             drop(permit);
             return Err(LoomError::cancel());
@@ -117,11 +233,17 @@ impl SubagentRuntime {
         spec.definition = definition.clone();
         spec.depth = depth;
         let context_manifest = spec.context_manifest.clone();
-        let handle = match AssertUnwindSafe(launcher.spawn_child(spec))
+        let handle = match AssertUnwindSafe(launcher.spawn_child(spec.clone()))
             .catch_unwind()
             .await
         {
-            Ok(result) => result?,
+            Ok(result) => match result {
+                Ok(handle) => handle,
+                Err(error) => {
+                    drop(permit);
+                    return Err(error);
+                }
+            },
             Err(_) => {
                 drop(permit);
                 return Err(LoomError::new(
@@ -131,6 +253,43 @@ impl SubagentRuntime {
             }
         };
         let child_session_id = handle.child_session_id.clone();
+        let child_cancel = cancel.child_token();
+        let def_name = {
+            let name = definition.name.trim();
+            (!name.is_empty()).then(|| name.to_string())
+        };
+        let capability = ChildCapabilityProfile::from_definition(definition);
+
+        // Register foreground child in the unified children table and expose
+        // its active permit slot for nested foreground delegations.
+        {
+            let mut children = self.inner.lock_children();
+            children.insert(
+                child_session_id.clone(),
+                TrackedChild {
+                    state: ChildState::Running,
+                    phase: ChildPhase::Starting,
+                    parent_session_id: spec.parent_session_id.clone(),
+                    definition_name: def_name.clone(),
+                    depth,
+                    name: spec.name.clone(),
+                    capability,
+                    run_id: 1,
+                    run_seq: 1,
+                    stop_requested: false,
+                    stop_mode: None,
+                    finishing: false,
+                    cancel: Some(child_cancel.clone()),
+                    setup: None,
+                    pending_resumes: VecDeque::new(),
+                    resumable: false,
+                },
+            );
+        }
+        let permit_slot = self.inner.register_active_permit(&child_session_id, permit);
+        let permit_guard =
+            ForegroundPermitGuard::new(&self.inner, child_session_id.clone(), permit_slot.slot_id);
+
         let job_guard = self
             .inner
             .extension_jobs()
@@ -146,7 +305,16 @@ impl SubagentRuntime {
                 child_session_id: child_session_id.clone(),
             })
             .await;
-        let child_cancel = cancel.child_token();
+
+        {
+            let mut children = self.inner.lock_children();
+            if let Some(child) = children.get_mut(&child_session_id)
+                && child.state == ChildState::Running
+            {
+                child.phase = ChildPhase::Running;
+            }
+        }
+
         let wrapped_progress = self.inner.wrap_progress(child_session_id.clone(), progress);
         let run_spec = ChildRunSpec {
             child_session_id: child_session_id.clone(),
@@ -190,26 +358,48 @@ impl SubagentRuntime {
                 "subagent runner panicked",
             )),
         };
-        let kind = end_kind_for_result(&result, false);
+
+        // Transition phase to Returning while finalizing and bounding payload.
+        let stop_mode = {
+            let mut children = self.inner.lock_children();
+            if let Some(child) = children.get_mut(&child_session_id) {
+                child.phase = ChildPhase::Returning;
+                child.stop_mode
+            } else {
+                None
+            }
+        };
+        let kind = end_kind_for_result(&result, stop_mode.is_some());
         let finalizer_diff = finalizer.finalize(kind, result.as_ref().ok());
         if let Some(guard) = &job_guard {
             let _ = guard.cancel_child_jobs().await;
         }
+        if stop_mode.is_none()
+            && matches!(
+                state_for_result(&result, stop_mode),
+                ChildState::Failed
+                    | ChildState::TimedOut
+                    | ChildState::Interrupted
+                    | ChildState::Killed
+            )
+        {
+            self.inner.run_approval_cleanup(&child_session_id);
+        }
+
         let manifest_cap = context_manifest.as_ref().and_then(|m| m.return_budget);
         let return_budget = self
             .return_budget()
             .narrowed_by(definition.return_budget)
             .narrowed_by(manifest_cap);
-        let def_name = {
-            let name = definition.name.trim();
-            (!name.is_empty()).then(|| name.to_string())
-        };
-        let hook_status = match kind {
-            ChildRunEndKind::Completed => "completed",
-            ChildRunEndKind::Failed => "failed",
-            ChildRunEndKind::TimedOut => "timed_out",
-            ChildRunEndKind::Cancelled => "cancelled",
-            ChildRunEndKind::Abandoned => "interrupted",
+        let final_state = state_for_result(&result, stop_mode);
+        let hook_status = match final_state {
+            ChildState::Idle => "idle",
+            ChildState::Paused { .. } => "paused",
+            ChildState::Failed => "failed",
+            ChildState::TimedOut => "timed_out",
+            ChildState::Interrupted => "interrupted",
+            ChildState::Killed => "killed",
+            ChildState::Running => "running",
         };
         let outcome = match result {
             Ok(mut result) => {
@@ -259,7 +449,7 @@ impl SubagentRuntime {
                     })
                     .await;
                 Ok(SubagentOutcome {
-                    child_session_id,
+                    child_session_id: child_session_id.clone(),
                     result,
                 })
             }
@@ -284,7 +474,7 @@ impl SubagentRuntime {
                 );
                 self.inner
                     .emit_hook_async(HookEvent::SubagentEnded {
-                        child_session_id,
+                        child_session_id: child_session_id.clone(),
                         status: hook_status.to_string(),
                     })
                     .await;
@@ -294,7 +484,21 @@ impl SubagentRuntime {
                 Err(error)
             }
         };
-        drop(permit);
+
+        {
+            let mut children = self.inner.lock_children();
+            if let Some(child) = children.get_mut(&child_session_id) {
+                child.state = if child.state == ChildState::Killed {
+                    ChildState::Killed
+                } else {
+                    final_state
+                };
+                child.phase = ChildPhase::Finished;
+                child.cancel = None;
+                child.finishing = false;
+            }
+        }
+        permit_guard.release();
         outcome
     }
 }

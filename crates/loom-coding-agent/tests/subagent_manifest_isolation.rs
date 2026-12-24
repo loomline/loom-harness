@@ -50,6 +50,7 @@ impl ModelProvider for SpilledBlobReaderProvider {
                     "delegate",
                     json!({
                         "prompt": "inspect authorized blob and read big file",
+                        "subagent": "general-purpose",
                         "context_refs": [format!("blob:{}", self.authorized_blob_id)],
                     }),
                 )],
@@ -257,7 +258,7 @@ async fn child_keeps_unselected_deferred_context_search_inactive_until_searched_
         assistant_calls(vec![(
             "call_default",
             "delegate",
-            json!({"prompt": "search history if needed"}),
+            json!({"prompt": "search history if needed", "subagent": "general-purpose"}),
         )]),
         // Default child searches for context_search via tool_search.
         assistant_calls(vec![(

@@ -50,7 +50,7 @@ async fn shutdown_from_completed_event_sink_keeps_state_event_and_notification_c
     assert_eq!(notification.text, "done");
     assert_eq!(
         runtime.child_status("child-1").unwrap().state,
-        ChildState::Completed
+        ChildState::Idle
     );
     assert_eq!(
         *events.lock().unwrap(),
@@ -93,7 +93,7 @@ async fn background_started_event_sink_panic_does_not_strand_child() {
     assert_eq!(notification.kind, ChildNotificationKind::Completed);
     assert_eq!(
         runtime.child_status("child-1").unwrap().state,
-        ChildState::Completed
+        ChildState::Idle
     );
 }
 
@@ -153,7 +153,7 @@ async fn background_terminal_event_sink_panic_still_notifies_and_clears_finishin
         };
         assert_eq!(notification.kind, expected);
         let expected_state = if panic_completed {
-            ChildState::Completed
+            ChildState::Idle
         } else {
             ChildState::Failed
         };
@@ -209,7 +209,7 @@ async fn notification_sink_panic_does_not_leave_child_finishing() {
     ));
     assert_eq!(
         runtime.child_status("child-1").unwrap().state,
-        ChildState::Completed
+        ChildState::Idle
     );
     assert_eq!(
         runtime.send_input_with_outcome("child-1", "second"),
@@ -218,7 +218,7 @@ async fn notification_sink_panic_does_not_leave_child_finishing() {
     tokio::task::yield_now().await;
     assert_eq!(
         runtime.child_status("child-1").unwrap().state,
-        ChildState::Completed
+        ChildState::Idle
     );
     assert_eq!(control.records().len(), 2);
 }

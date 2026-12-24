@@ -106,8 +106,16 @@ async fn two_delegate_calls_in_one_message_overlap() {
     let barrier = r#"touch started-$$; for i in $(seq 1 60); do count=$(ls started-* 2>/dev/null | wc -l); if [ "$count" -ge 2 ]; then touch done-$$; exit 0; fi; sleep 0.05; done; exit 1"#;
     let provider = Arc::new(ScriptedProvider::new(vec![
         assistant_calls(vec![
-            ("call_one", "delegate", json!({"prompt": "one"})),
-            ("call_two", "delegate", json!({"prompt": "two"})),
+            (
+                "call_one",
+                "delegate",
+                json!({"prompt": "one", "subagent": "general-purpose"}),
+            ),
+            (
+                "call_two",
+                "delegate",
+                json!({"prompt": "two", "subagent": "general-purpose"}),
+            ),
         ]),
         assistant_calls(vec![("call_barrier", "bash", json!({"command": barrier}))]),
         assistant_calls(vec![("call_barrier", "bash", json!({"command": barrier}))]),

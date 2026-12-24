@@ -188,10 +188,10 @@ async fn live_send_and_stop_reject_unowned_callers_and_allow_owner() {
         .execute(json!({"child_session_id": child_id}), tool_context())
         .await;
     assert!(!result.is_error, "{}", tool_text(&result));
-    assert_eq!(tool_text(&result), format!("stopped {child_id}"));
+    assert_eq!(tool_text(&result), format!("killed {child_id}"));
     assert_eq!(
         host.runtime().child_status(&child_id).unwrap().state,
-        ChildState::Stopped
+        ChildState::Killed
     );
 
     provider.pending_forever("child-model");
@@ -219,10 +219,10 @@ async fn live_send_and_stop_reject_unowned_callers_and_allow_owner() {
         .execute(json!({"child_session_id": grandchild}), tool_context())
         .await;
     assert!(!child_stop.is_error, "{}", tool_text(&child_stop));
-    assert_eq!(tool_text(&child_stop), format!("stopped {grandchild}"));
+    assert_eq!(tool_text(&child_stop), format!("killed {grandchild}"));
     assert_eq!(
         host.runtime().child_status(&grandchild).unwrap().state,
-        ChildState::Stopped
+        ChildState::Killed
     );
 }
 
@@ -316,33 +316,22 @@ async fn leaf_and_non_leaf_child_tools_follow_max_depth() {
     let requests = provider.requests();
     assert_eq!(requests.len(), 5);
     let parent_tools = tool_names(&requests[0]);
-    assert!(
-        !parent_tools.contains(&"respond_to_coordinator"),
-        "{parent_tools:?}"
-    );
+    assert!(parent_tools.contains(&"send_message"), "{parent_tools:?}");
     let child_tools = tool_names(&requests[1]);
-    for expected in [
-        "delegate",
-        "send_message",
-        "stop_subagent",
-        "respond_to_coordinator",
-    ] {
+    for expected in ["delegate", "stop_subagent", "send_message"] {
         assert!(
             child_tools.contains(&expected),
             "child missing {expected}: {child_tools:?}"
         );
     }
     let leaf_tools = tool_names(&requests[2]);
-    for excluded in ["delegate", "send_message", "stop_subagent"] {
+    for excluded in ["delegate", "stop_subagent"] {
         assert!(
             !leaf_tools.contains(&excluded),
             "leaf must exclude {excluded}: {leaf_tools:?}"
         );
     }
-    assert!(
-        leaf_tools.contains(&"respond_to_coordinator"),
-        "{leaf_tools:?}"
-    );
+    assert!(leaf_tools.contains(&"send_message"), "{leaf_tools:?}");
 
     let statuses = status_records(&session_entries(&session));
     assert!(
@@ -373,13 +362,10 @@ async fn default_leaf_child_excludes_coordination_tools() {
     );
     let requests = provider.requests();
     let child_tools = tool_names(&requests[1]);
-    for excluded in ["delegate", "send_message", "stop_subagent"] {
+    for excluded in ["delegate", "stop_subagent"] {
         assert!(!child_tools.contains(&excluded), "{child_tools:?}");
     }
-    assert!(
-        child_tools.contains(&"respond_to_coordinator"),
-        "{child_tools:?}"
-    );
+    assert!(child_tools.contains(&"send_message"), "{child_tools:?}");
 }
 
 #[tokio::test]
@@ -392,6 +378,10 @@ async fn nested_child_report_reaches_real_parent() {
         definition_config("nested worker", None, None, vec![]),
     );
     let provider = Arc::new(RoutingProvider::new());
+    let mut session =
+        CodingSession::new_with_provider(&ws, config, provider.clone() as Arc<dyn ModelProvider>)
+            .unwrap();
+    let root_id = session.session_id().to_string();
     provider.push(
         "test-model",
         tool_call(
@@ -413,16 +403,12 @@ async fn nested_child_report_reaches_real_parent() {
         "test-model",
         tool_call(
             "call_report",
-            "respond_to_coordinator",
-            json!({"summary": "done", "message": "nested report"}),
+            "send_message",
+            json!({"child_session_id": root_id, "text": "nested report"}),
         ),
     );
     provider.push_text("test-model", "child final");
     provider.push_text("test-model", "parent done");
-
-    let mut session =
-        CodingSession::new_with_provider(&ws, config, provider.clone() as Arc<dyn ModelProvider>)
-            .unwrap();
     run(&mut session, "root task").await;
     let delegate_text = tool_result_text(&session, "delegate");
     assert!(delegate_text.contains("child final"), "{delegate_text}");

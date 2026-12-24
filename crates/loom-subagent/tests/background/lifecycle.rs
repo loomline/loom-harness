@@ -33,9 +33,11 @@ fn notification_contract_serde_uses_snake_case() {
 
     for (state, expected) in [
         (ChildState::Running, "running"),
-        (ChildState::Completed, "completed"),
+        (ChildState::Idle, "idle"),
         (ChildState::Failed, "failed"),
-        (ChildState::Stopped, "stopped"),
+        (ChildState::TimedOut, "timed_out"),
+        (ChildState::Interrupted, "interrupted"),
+        (ChildState::Killed, "killed"),
     ] {
         assert_eq!(
             serde_json::to_value(state).unwrap(),
@@ -43,16 +45,24 @@ fn notification_contract_serde_uses_snake_case() {
         );
     }
     assert_eq!(
+        serde_json::to_value(ChildState::Paused {
+            reason: loom_subagent::PauseReason::QuotaExhausted
+        })
+        .unwrap(),
+        serde_json::json!({"paused": {"reason": "quota_exhausted"}})
+    );
+    assert_eq!(
         serde_json::to_value(ChildNotificationKind::Message).unwrap(),
         serde_json::json!("message")
     );
     let status = ChildStatus {
         child_session_id: "child-1".to_string(),
         state: ChildState::Running,
+        phase: loom_subagent::ChildPhase::Running,
     };
     assert_eq!(
         serde_json::to_value(&status).unwrap(),
-        serde_json::json!({"child_session_id": "child-1", "state": "running"})
+        serde_json::json!({"child_session_id": "child-1", "state": "running", "phase": "running"})
     );
 }
 
@@ -132,7 +142,7 @@ async fn background_delegate_returns_handle_and_completes_with_events_and_notifi
     );
     assert_eq!(
         runtime.child_status("child-1").unwrap().state,
-        ChildState::Completed
+        ChildState::Idle
     );
 }
 
@@ -289,7 +299,7 @@ async fn timeout_cancels_child_token_and_emits_failed_notification() {
     assert!(token.is_cancelled(), "timeout must cancel the child token");
     assert_eq!(
         runtime.child_status("child-1").unwrap().state,
-        ChildState::Failed
+        ChildState::TimedOut
     );
     assert_eq!(
         recv_event(&mut events_rx).await,

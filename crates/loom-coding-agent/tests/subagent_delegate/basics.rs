@@ -204,13 +204,12 @@ async fn delegate_runs_fresh_child_with_restricted_tools_and_persists_session() 
             "glob",
             "grep",
             "delegate",
-            "send_message",
             "stop_subagent",
             "list_subagents",
             "define_subagent",
             "context_read",
             "tool_search",
-            "respond_to_coordinator"
+            "send_message"
         ]
     );
     assert!(child_tools.contains(&"delegate".to_string()));

@@ -25,6 +25,9 @@ use crate::tool_exec::{
 use crate::toolkit::Toolkit;
 
 mod loop_runner;
+mod model_switch;
+
+pub use model_switch::{ModelSwitchSlot, PendingModelSwitch};
 
 /// Configuration for an [`Agent`]. `Debug` is omitted because policies and
 /// brokers are trait objects.
@@ -71,6 +74,7 @@ pub struct Agent {
     pub(crate) invocation_context: Option<InvocationContext>,
     pub(crate) operation_commit: Option<Arc<dyn OperationCommitPort>>,
     pub(crate) effect_commit: Option<Arc<dyn EffectCommitPort>>,
+    pub(crate) model_switch: Option<ModelSwitchSlot>,
     pub(crate) config: AgentConfig,
     in_flight: Arc<AtomicBool>,
 }
@@ -88,6 +92,7 @@ pub struct AgentBuilder {
     invocation_context: Option<InvocationContext>,
     operation_commit: Option<Arc<dyn OperationCommitPort>>,
     effect_commit: Option<Arc<dyn EffectCommitPort>>,
+    model_switch: Option<ModelSwitchSlot>,
     params: ModelParams,
     max_turns: Option<usize>,
     max_compaction_reprojections: usize,
@@ -193,6 +198,13 @@ impl AgentBuilder {
         self
     }
 
+    /// Attach a [`ModelSwitchSlot`] checked at the start of every turn before
+    /// assembling the model request.
+    pub fn model_switch(mut self, slot: ModelSwitchSlot) -> Self {
+        self.model_switch = Some(slot);
+        self
+    }
+
     pub fn system_prompt(mut self, system_prompt: SystemPrompt) -> Self {
         self.system_prompt = system_prompt;
         self
@@ -210,6 +222,7 @@ impl AgentBuilder {
             invocation_context: self.invocation_context,
             operation_commit: self.operation_commit,
             effect_commit: self.effect_commit,
+            model_switch: self.model_switch,
             config: AgentConfig {
                 model: self.model,
                 params: self.params,
@@ -238,6 +251,7 @@ impl Agent {
             invocation_context: None,
             operation_commit: None,
             effect_commit: None,
+            model_switch: None,
             params: ModelParams::default(),
             max_turns: None,
             max_compaction_reprojections: DEFAULT_MAX_COMPACTION_REPROJECTIONS,
@@ -265,6 +279,7 @@ impl Agent {
             invocation_context: None,
             operation_commit: None,
             effect_commit: None,
+            model_switch: None,
             config,
             in_flight: Arc::new(AtomicBool::new(false)),
         }
@@ -282,6 +297,20 @@ impl Agent {
         derived.in_flight = Arc::new(AtomicBool::new(false));
         derived.active_turn_toolkit = Arc::new(RwLock::new(None));
         derived
+    }
+
+    /// Clone this agent wired to a turn-boundary [`ModelSwitchSlot`].
+    pub fn with_model_switch(&self, slot: ModelSwitchSlot) -> Agent {
+        let mut derived = self.clone();
+        derived.model_switch = Some(slot);
+        derived.in_flight = Arc::new(AtomicBool::new(false));
+        derived.active_turn_toolkit = Arc::new(RwLock::new(None));
+        derived
+    }
+
+    /// Borrow the [`ModelSwitchSlot`] attached to this agent, if any.
+    pub fn model_switch_slot(&self) -> Option<&ModelSwitchSlot> {
+        self.model_switch.as_ref()
     }
 
     /// Snapshot of the most recent `model_call` [`MiddlewareReport`] recorded

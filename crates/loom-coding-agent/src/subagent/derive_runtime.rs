@@ -280,7 +280,10 @@ pub(crate) fn resolve_child_model_and_thinking(
 pub(crate) fn child_runtime_middlewares(
     context: &SubagentContext,
     scoped_blob_store: Arc<dyn BlobStore>,
-) -> Vec<Arc<dyn Middleware>> {
+) -> (
+    Vec<Arc<dyn Middleware>>,
+    super::child_lifecycle::ChildModelHandles,
+) {
     let catalog = match &context.services {
         Some(services) => services.build_model_catalog(&context.config),
         None => crate::config::build_catalog(&context.config),
@@ -290,6 +293,44 @@ pub(crate) fn child_runtime_middlewares(
         .clone()
         .or_else(|| catalog.get(&context.model).cloned())
         .unwrap_or_else(|| config::fallback_model_info(&context.model, &context.provider_name));
+    let media_caps = Arc::new(std::sync::RwLock::new(
+        model_info.effective_capabilities().clone(),
+    ));
+    let compaction_cfg = Arc::new(std::sync::RwLock::new(
+        config::compaction_config_for_model_info(&model_info, &context.config),
+    ));
+    let summarizer: Arc<dyn Summarizer> = match &context.services {
+        Some(services) => {
+            let resolved = crate::config::ResolvedModel {
+                model: context.model.clone(),
+                provider: context.provider_name.clone(),
+                base_url: None,
+                params: context.params.clone(),
+                info: model_info.clone(),
+            };
+            services.summarizer(
+                context.provider.clone(),
+                &resolved,
+                context.budget.clone(),
+                None,
+            )
+        }
+        None => Arc::new(
+            ProviderSummarizer::new(
+                context.provider.clone(),
+                context.model.clone(),
+                context.params.clone(),
+            )
+            .with_budget(context.budget.clone()),
+        ),
+    };
+    let shared_summarizer = Arc::new(std::sync::RwLock::new(summarizer));
+    let handles = SubagentHost::context_model_handles(
+        context,
+        Arc::clone(&media_caps),
+        Arc::clone(&compaction_cfg),
+        Arc::clone(&shared_summarizer),
+    );
     let blob_store = scoped_blob_store;
     // Mirrors `session_build::runtime_middlewares` order with child-bound
     // components: media resolution and capability gating, retry, compaction
@@ -302,9 +343,9 @@ pub(crate) fn child_runtime_middlewares(
     }
     let mut middlewares: Vec<Arc<dyn Middleware>> = Vec::new();
     if !disabled.is_middleware("media") {
-        middlewares.push(Arc::new(MediaMiddleware::new(
+        middlewares.push(Arc::new(MediaMiddleware::with_shared_capabilities(
             blob_store.clone(),
-            model_info.effective_capabilities().clone(),
+            media_caps,
         )));
     }
     if !disabled.is_middleware("retry") {
@@ -313,38 +354,23 @@ pub(crate) fn child_runtime_middlewares(
         )));
     }
     if !disabled.is_middleware("compaction") {
-        let summarizer: Arc<dyn Summarizer> = match &context.services {
-            Some(services) => {
-                let resolved = crate::config::ResolvedModel {
-                    model: context.model.clone(),
-                    provider: context.provider_name.clone(),
-                    base_url: None,
-                    params: context.params.clone(),
-                    info: model_info.clone(),
-                };
-                services.summarizer(
-                    context.provider.clone(),
-                    &resolved,
-                    context.budget.clone(),
-                    None,
-                )
-            }
-            None => Arc::new(
-                ProviderSummarizer::new(
-                    context.provider.clone(),
-                    context.model.clone(),
-                    context.params.clone(),
-                )
-                .with_budget(context.budget.clone()),
-            ),
-        };
+        let initial_summarizer = shared_summarizer
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let initial_compaction_cfg = compaction_cfg
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let handler: Arc<dyn CompactionHandler> = Arc::new(
             CodingCompactionHandler::new(
                 context.store.clone(),
                 context.session_id.clone(),
-                config::compaction_config_for_model_info(&model_info, &context.config),
-                summarizer,
+                initial_compaction_cfg,
+                initial_summarizer,
             )
+            .with_shared_config(compaction_cfg)
+            .with_shared_summarizer(shared_summarizer)
             .with_middlewares(child_compaction_middlewares),
         );
         middlewares.push(Arc::new(CompactionMiddleware::new(handler)));
@@ -364,7 +390,7 @@ pub(crate) fn child_runtime_middlewares(
         )));
     }
     middlewares.extend(context.middlewares.iter().cloned());
-    middlewares
+    (middlewares, handles)
 }
 
 use loom_core::RetryMiddleware;

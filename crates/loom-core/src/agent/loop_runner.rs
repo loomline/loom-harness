@@ -37,7 +37,7 @@ pub(super) fn run_agent_loop(
 ) -> BoxStream<'static, AgentEvent> {
     Box::pin(async_stream::stream! {
         let Agent {
-            provider,
+            mut provider,
             tools,
             toolkit,
             active_turn_toolkit,
@@ -47,7 +47,8 @@ pub(super) fn run_agent_loop(
             invocation_context,
             operation_commit,
             effect_commit,
-            config,
+            model_switch,
+            mut config,
             in_flight: _,
         } = agent;
         let invocation = invocation_context
@@ -210,6 +211,24 @@ pub(super) fn run_agent_loop(
                         messages.push(message.clone());
                         pending_user_events.push(message);
                     }
+                }
+            }
+
+            if let Some(slot) = &model_switch
+                && let Some(switch) = slot.take()
+            {
+                let next_model = switch.model.clone();
+                provider = switch.provider;
+                config.model = switch.model;
+                config.params = switch.params;
+                if let Some(on_applied) = switch.on_applied
+                    && let Err(error) =
+                        guard_sync(ErrorPhase::Hook, "model switch callback", move || {
+                            on_applied(&next_model);
+                        })
+                {
+                    yield AgentEvent::Error { error };
+                    break 'run AgentEndReason::Error;
                 }
             }
 

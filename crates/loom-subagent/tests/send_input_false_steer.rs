@@ -309,7 +309,7 @@ async fn stop_child_clears_queued_resume() {
     assert_eq!(runner.calls().len(), 1);
     assert_eq!(
         runtime.child_status("child-1").unwrap().state,
-        ChildState::Stopped
+        ChildState::Interrupted
     );
 }
 
@@ -366,6 +366,6 @@ async fn shutdown_clears_queued_resume() {
     assert_eq!(runner.calls().len(), 1);
     assert_eq!(
         runtime.child_status("child-1").unwrap().state,
-        ChildState::Stopped
+        ChildState::Interrupted
     );
 }

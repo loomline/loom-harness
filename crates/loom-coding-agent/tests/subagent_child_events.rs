@@ -50,7 +50,7 @@ async fn foreground_delegate_forwards_child_events_with_child_id() {
         assistant_calls(vec![(
             "call_delegate",
             "delegate",
-            json!({"prompt": "do X"}),
+            json!({"prompt": "do X", "subagent": "general-purpose"}),
         )]),
         tool_call("call_read", "read", json!({"path": "note.txt"})),
         assistant_text("child done"),
@@ -132,7 +132,7 @@ async fn app_server_forwards_child_events_and_reads_child_history_without_runtim
         assistant_calls(vec![(
             "call_delegate",
             "delegate",
-            json!({"prompt": "do X"}),
+            json!({"prompt": "do X", "subagent": "general-purpose"}),
         )]),
         tool_call("call_read", "read", json!({"path": "note.txt"})),
         assistant_text("child done"),
@@ -358,7 +358,7 @@ async fn app_server_forwards_steered_child_prompt_as_user_message() {
         tool_call(
             "call_send",
             "send_message",
-            json!({"child_session_id": child_id, "text": "steer prompt"}),
+            json!({"child_session_id": child_id, "text": "steer prompt", "steer": true}),
         ),
     );
     provider.push_text("test-model", "parent steered done");

@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test]
-async fn respond_to_coordinator_reports_to_parent_and_cannot_be_removed() {
+async fn send_message_reports_to_parent_and_cannot_be_removed() {
     let (_dir, ws) = workspace();
     let mut config = test_config();
     add_child_model_definition(
@@ -13,12 +13,16 @@ async fn respond_to_coordinator_reports_to_parent_and_cannot_be_removed() {
             ..definition_config(
                 "reports progress",
                 Some("child-model"),
-                Some(vec!["read", "respond_to_coordinator"]),
-                vec!["respond_to_coordinator"],
+                Some(vec!["read", "send_message"]),
+                vec!["send_message"],
             )
         },
     );
     let provider = Arc::new(RoutingProvider::new());
+    let mut session =
+        CodingSession::new_with_provider(&ws, config, provider.clone() as Arc<dyn ModelProvider>)
+            .unwrap();
+    let parent_id = session.session_id().to_string();
     provider.push_calls(
         "test-model",
         vec![(
@@ -32,15 +36,12 @@ async fn respond_to_coordinator_reports_to_parent_and_cannot_be_removed() {
         "child-model",
         vec![(
             "call_report",
-            "respond_to_coordinator",
-            json!({"summary": "done", "message": "all set"}),
+            "send_message",
+            json!({"child_session_id": parent_id, "text": "done\nall set"}),
         )],
     );
     provider.push_text("child-model", "child final");
 
-    let mut session =
-        CodingSession::new_with_provider(&ws, config, provider.clone() as Arc<dyn ModelProvider>)
-            .unwrap();
     let wakes = Arc::new(AtomicUsize::new(0));
     let wakes_for_cb = wakes.clone();
     session.set_wake_notifier(Arc::new(move || {
@@ -57,28 +58,15 @@ async fn respond_to_coordinator_reports_to_parent_and_cannot_be_removed() {
     let parent_requests = provider.requests_for("test-model");
     let root_tools = tool_names(parent_requests.last().unwrap());
     assert!(
-        !root_tools.contains(&"respond_to_coordinator"),
-        "root must not expose coordinator tool: {root_tools:?}"
+        root_tools.contains(&"send_message"),
+        "root exposes unified send_message tool: {root_tools:?}"
     );
     let child_requests = provider.requests_for("child-model");
-    assert_eq!(
-        tool_names(&child_requests[0]),
-        vec!["read", "respond_to_coordinator"]
-    );
+    assert_eq!(tool_names(&child_requests[0]), vec!["read", "send_message"]);
     let child_session = session.store().load(&child_id).unwrap();
     let snapshot = latest_prompt_snapshot(&child_session).unwrap().unwrap();
-    assert_eq!(snapshot.tools, vec!["read", "respond_to_coordinator"]);
+    assert_eq!(snapshot.tools, vec!["read", "send_message"]);
     let root_entries = session_entries(&session);
-    let root_session = session.store().load(session.session_id()).unwrap();
-    let root_snapshot = latest_prompt_snapshot(&root_session).unwrap().unwrap();
-    assert!(
-        !root_snapshot
-            .tools
-            .iter()
-            .any(|name| name == "respond_to_coordinator"),
-        "{:?}",
-        root_snapshot.tools
-    );
 
     let notifications = notification_entries(&root_entries);
     assert_eq!(notifications.len(), 1, "{notifications:?}");
@@ -354,10 +342,7 @@ async fn send_message_cold_resumes_persisted_child_and_rejects_unowned() {
     assert!(delivered, "cold resume completion notification missing");
     let child_requests = provider2.requests_for("child-model");
     assert_eq!(child_requests.len(), 1);
-    assert_eq!(
-        tool_names(&child_requests[0]),
-        vec!["read", "respond_to_coordinator"]
-    );
+    assert_eq!(tool_names(&child_requests[0]), vec!["read", "send_message"]);
     let system = child_requests[0].system.as_deref().unwrap_or_default();
     assert!(system.contains("PINNED PROMPT"), "{system}");
     let users = user_texts(&child_requests[0]);

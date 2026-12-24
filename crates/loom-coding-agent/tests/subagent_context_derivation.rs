@@ -231,12 +231,12 @@ async fn grandchild_derives_tools_permission_model_and_worktree_from_child() {
     assert_eq!(requests.len(), 5, "requests: {}", requests.len());
     assert_eq!(
         tool_names(&requests[0]),
-        vec!["write", "bash", "delegate", "respond_to_coordinator"]
+        vec!["write", "bash", "delegate", "send_message"]
     );
     for request in &requests[1..4] {
         assert_eq!(
             tool_names(request),
-            vec!["write", "bash", "respond_to_coordinator"],
+            vec!["write", "bash", "send_message"],
             "grandchild must see child-filtered tools"
         );
         let system = request.system.as_deref().unwrap_or_default();
@@ -270,11 +270,7 @@ async fn cold_resumed_grandchild_rebuilds_pinned_parent_chain_context() {
     add_model(&mut config, "model-a");
     add_model(&mut config, "model-b");
     config.subagent.max_depth = Some(2);
-    config.permissions.rules = vec![
-        allow_tool("delegate"),
-        allow_tool("send_message"),
-        allow_tool("respond_to_coordinator"),
-    ];
+    config.permissions.rules = vec![allow_tool("delegate"), allow_tool("send_message")];
     config.subagents.insert(
         "narrow".to_string(),
         SubagentDefinitionConfig {
@@ -403,8 +399,8 @@ async fn cold_resumed_grandchild_rebuilds_pinned_parent_chain_context() {
         "model-b",
         vec![(
             "call_report",
-            "respond_to_coordinator",
-            json!({"summary": "done", "message": "grand report"}),
+            "send_message",
+            json!({"child_session_id": a_id, "text": "grand report"}),
         )],
     );
     provider2.push_text("model-b", "B resumed done");
@@ -445,13 +441,7 @@ async fn cold_resumed_grandchild_rebuilds_pinned_parent_chain_context() {
     assert_eq!(a_requests.len(), 2, "A resumed request count");
     assert_eq!(
         tool_names(&a_requests[0]),
-        vec![
-            "read",
-            "write",
-            "delegate",
-            "send_message",
-            "respond_to_coordinator"
-        ]
+        vec!["read", "write", "delegate", "send_message"]
     );
     let a_system = a_requests[0].system.as_deref().unwrap_or_default();
     assert!(a_system.contains("OLD A PROMPT"), "{a_system}");
@@ -462,7 +452,7 @@ async fn cold_resumed_grandchild_rebuilds_pinned_parent_chain_context() {
     for request in &b_requests {
         assert_eq!(
             tool_names(request),
-            vec!["read", "write", "respond_to_coordinator"],
+            vec!["read", "write", "send_message"],
             "resumed grandchild tools must come from pinned A/B definitions"
         );
     }
@@ -506,7 +496,7 @@ async fn child_model_override_uses_target_params_instead_of_parent_max_tokens() 
             assistant_calls(vec![(
                 "call_same",
                 "delegate",
-                json!({"prompt": "same task"}),
+                json!({"prompt": "same task", "subagent": "general-purpose"}),
             )]),
             assistant_text("same child done"),
             assistant_text("parent done"),
@@ -566,7 +556,7 @@ loom.register_tool{
         assistant_calls(vec![(
             "call_delegate",
             "delegate",
-            json!({"prompt": "override task", "worktree": true}),
+            json!({"prompt": "override task", "subagent": "general-purpose", "worktree": true}),
         )]),
         assistant_calls(vec![(
             "call_write",

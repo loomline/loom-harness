@@ -40,6 +40,10 @@ pub struct AppClientBackend {
 
 enum PromptEvent {
     Session(Box<SessionEventParams>),
+    ChildInteractionPending {
+        child_session_id: String,
+        interaction: Box<loom_core::PendingInteraction>,
+    },
     ExtensionUiShow(ExtensionUiShowParams),
     ExtensionUiUpdate(ExtensionUiUpdateParams),
     ExtensionUiClose,
@@ -305,11 +309,33 @@ fn send_to_session(shared: &RouterShared, session_id: &str, event: PromptEvent) 
     }
 }
 
+fn find_parent_subscription(
+    shared: &RouterShared,
+    child_session_id: &str,
+    execution_session_id: Option<&str>,
+) -> Option<mpsc::UnboundedSender<PromptEvent>> {
+    let subscriptions = shared
+        .subscriptions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(exec_session) = execution_session_id
+        && exec_session != child_session_id
+        && let Some(sender) = subscriptions.get(exec_session)
+    {
+        return Some(sender.clone());
+    }
+    if subscriptions.len() == 1 {
+        return subscriptions.values().next().cloned();
+    }
+    None
+}
+
 async fn route_events(mut events: EventStream, shared: Arc<RouterShared>, client: AppClient) {
     while let Some(event) = events.recv().await {
         match event {
             ClientEvent::Session(params) => {
                 let session_id = params.session_id.clone();
+                let mut child_interaction = None;
                 match &params.event {
                     loom_app_client::SessionEvent::InteractionPending { interaction } => {
                         let target_session = interaction
@@ -323,13 +349,14 @@ async fn route_events(mut events: EventStream, shared: Arc<RouterShared>, client
                             .insert(
                                 interaction.id.clone(),
                                 InteractionCorrelation {
-                                    session_id: target_session,
+                                    session_id: target_session.clone(),
                                     invocation_id: interaction.invocation_id.clone(),
                                     operation_id: interaction.operation_id.clone(),
                                     attempt: interaction.attempt,
                                     argument_digest: interaction.argument_digest.clone(),
                                 },
                             );
+                        child_interaction = Some((target_session, interaction.clone()));
                     }
                     loom_app_client::SessionEvent::InteractionResolved {
                         interaction_id, ..
@@ -342,8 +369,23 @@ async fn route_events(mut events: EventStream, shared: Arc<RouterShared>, client
                     }
                     _ => {}
                 }
-                let _ =
-                    send_to_session(&shared, &session_id, PromptEvent::Session(Box::new(params)));
+                let execution_session_id = params
+                    .execution
+                    .as_ref()
+                    .map(|exec| exec.session_id.clone());
+                if !send_to_session(&shared, &session_id, PromptEvent::Session(Box::new(params)))
+                    && let Some((child_session_id, interaction)) = child_interaction
+                    && let Some(parent_sender) = find_parent_subscription(
+                        &shared,
+                        &session_id,
+                        execution_session_id.as_deref(),
+                    )
+                {
+                    let _ = parent_sender.send(PromptEvent::ChildInteractionPending {
+                        child_session_id,
+                        interaction: Box::new(interaction),
+                    });
+                }
             }
             ClientEvent::ExtensionUiShow(params) => {
                 let session_id = params.session_id.clone();
@@ -543,6 +585,13 @@ impl AcpBackend for AppClientBackend {
                 PromptEvent::Session(params) => {
                     let params = *params;
                     if params.session_id != session_id {
+                        if let loom_app_client::SessionEvent::InteractionPending { interaction } =
+                            params.event
+                        {
+                            let child_id =
+                                interaction.session_id.clone().unwrap_or(params.session_id);
+                            mapper.map_child_interaction_pending(&child_id, interaction, &events);
+                        }
                         continue;
                     }
                     match cursor.advance(&params) {
@@ -550,12 +599,36 @@ impl AcpBackend for AppClientBackend {
                         CursorAdvance::Transient => {
                             // Live-only events do not advance the durable
                             // cursor but are still mapped to ACP updates.
+                            if let loom_app_client::SessionEvent::InteractionPending { interaction } =
+                                &params.event
+                                && let Some(target_id) = interaction.session_id.as_deref()
+                                && target_id != session_id
+                            {
+                                mapper.map_child_interaction_pending(
+                                    target_id,
+                                    interaction.clone(),
+                                    &events,
+                                );
+                                continue;
+                            }
                             if let Some(stop) = mapper.map_event(params.event, &events) {
                                 return Ok(stop);
                             }
                         }
                         CursorAdvance::Advanced => {
                             self.shared.store_cursor(&cursor);
+                            if let loom_app_client::SessionEvent::InteractionPending { interaction } =
+                                &params.event
+                                && let Some(target_id) = interaction.session_id.as_deref()
+                                && target_id != session_id
+                            {
+                                mapper.map_child_interaction_pending(
+                                    target_id,
+                                    interaction.clone(),
+                                    &events,
+                                );
+                                continue;
+                            }
                             if let Some(stop) = mapper.map_event(params.event, &events) {
                                 return Ok(stop);
                             }
@@ -593,6 +666,12 @@ impl AcpBackend for AppClientBackend {
                             return Ok(mapper.stop_from_snapshot());
                         }
                     }
+                }
+                PromptEvent::ChildInteractionPending {
+                    child_session_id,
+                    interaction,
+                } => {
+                    mapper.map_child_interaction_pending(&child_session_id, *interaction, &events);
                 }
                 PromptEvent::ExtensionUiShow(params) => {
                     mapper.map_extension_ui(&params.extension, &params.document, &events);

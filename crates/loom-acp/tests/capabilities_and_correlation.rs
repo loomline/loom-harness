@@ -326,3 +326,242 @@ async fn permission_request_propagates_reason_suggestions_and_forwards_correlati
     let _ = acp_handle.await;
     server.abort();
 }
+
+#[tokio::test]
+async fn child_interaction_pending_bubbles_through_parent_prompt_and_resolves_against_child() {
+    let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+    let (read, mut write) = tokio::io::split(server_io);
+    let recorded = Arc::new(RecordedResolve::default());
+    let recorded_task = recorded.clone();
+    let child_interaction = PendingInteraction::tool_approval(
+        "int-child-1",
+        "call-child-1",
+        "write",
+        json!({"path": "out.txt", "content": "hi"}),
+        Some("needs approval".to_string()),
+    )
+    .with_session_id("child-99")
+    .with_suggestions(vec!["path: out.txt".to_string()]);
+
+    let server = tokio::spawn(async move {
+        let mut lines = BufReader::new(read).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let req: Value = serde_json::from_str(&line).expect("valid json-rpc request");
+            let id = req.get("id").cloned().unwrap_or(Value::Null);
+            let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+            match method {
+                "initialize" => {
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "server_info": {"name": "mock-server", "version": "0.1.0"},
+                            "protocol_version": 1,
+                            "capabilities": {"approval_recorder": true}
+                        }
+                    });
+                    write_json_line(&mut write, &resp).await;
+                }
+                "session/create" => {
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {"session_id": "parent-1"}
+                    });
+                    write_json_line(&mut write, &resp).await;
+                }
+                "session/subscribe" => {
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "snapshot": {
+                                "session_id": "parent-1",
+                                "log_epoch": 1,
+                                "seq": 1,
+                                "status": "idle",
+                                "info": {},
+                                "messages": [],
+                                "pending_interactions": []
+                            },
+                            "replayed": false
+                        }
+                    });
+                    write_json_line(&mut write, &resp).await;
+                }
+                "session/prompt" => {
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {"session_id": "parent-1", "turn_id": "t-1", "queued": false}
+                    });
+                    write_json_line(&mut write, &resp).await;
+
+                    let turn_start = SessionEventParams {
+                        session_id: "parent-1".to_string(),
+                        log_epoch: 1,
+                        seq: 2,
+                        event_id: "evt-p2".to_string(),
+                        timestamp: 1000,
+                        execution: Some(ExecutionRef::new("parent-1", "agent-root", "inv-1")),
+                        frame: Some(ExecutionFrame::default()),
+                        event: SessionEvent::TurnStart {
+                            turn_id: "t-1".to_string(),
+                            index: 0,
+                        },
+                    };
+                    write_json_line(
+                        &mut write,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/event",
+                            "params": serde_json::to_value(turn_start).unwrap()
+                        }),
+                    )
+                    .await;
+
+                    // Emit InteractionPending under the CHILD session_id and a
+                    // completely independent (log_epoch, seq) stream.
+                    let child_event = SessionEventParams {
+                        session_id: "child-99".to_string(),
+                        log_epoch: 7,
+                        seq: 42,
+                        event_id: "evt-c42".to_string(),
+                        timestamp: 1001,
+                        execution: Some(ExecutionRef::new("child-99", "agent-child", "inv-2")),
+                        frame: Some(ExecutionFrame::default()),
+                        event: SessionEvent::InteractionPending {
+                            interaction: child_interaction.clone(),
+                        },
+                    };
+                    write_json_line(
+                        &mut write,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/event",
+                            "params": serde_json::to_value(child_event).unwrap()
+                        }),
+                    )
+                    .await;
+                }
+                "interaction/resolve" => {
+                    *recorded_task.params.lock().unwrap() = req.get("params").cloned();
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {"interaction_id": "int-child-1", "status": "resolved"}
+                    });
+                    write_json_line(&mut write, &resp).await;
+
+                    let end_event = SessionEventParams {
+                        session_id: "parent-1".to_string(),
+                        log_epoch: 1,
+                        seq: 3,
+                        event_id: "evt-p3".to_string(),
+                        timestamp: 1002,
+                        execution: Some(ExecutionRef::new("parent-1", "agent-root", "inv-1")),
+                        frame: Some(ExecutionFrame::default()),
+                        event: SessionEvent::AgentEnd {
+                            reason: loom_core::AgentEndReason::Completed,
+                        },
+                    };
+                    write_json_line(
+                        &mut write,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/event",
+                            "params": serde_json::to_value(end_event).unwrap()
+                        }),
+                    )
+                    .await;
+                }
+                _ => {
+                    let resp = json!({"jsonrpc": "2.0", "id": id, "result": {}});
+                    write_json_line(&mut write, &resp).await;
+                }
+            }
+        }
+    });
+
+    let (client, events) = connect_stream(client_io, ClientConfig::new("loom-acp-test", "0.1.0"))
+        .await
+        .expect("connect");
+    let _ = client.initialize().await.expect("initialize");
+    let backend = AppClientBackend::from_parts(client, events);
+    let (mut acp_client, acp_handle) = spawn_acp(Arc::new(backend)).await;
+
+    let _ = acp_client
+        .send_request("initialize", Some(initialize_params()))
+        .await;
+    let _ = acp_client.next().await;
+
+    let _ = acp_client
+        .send_request(
+            "session/new",
+            Some(json!({"cwd": "/tmp", "mcpServers": []})),
+        )
+        .await;
+    let _ = acp_client.next().await;
+
+    let prompt_id = acp_client
+        .send_request(
+            "session/prompt",
+            Some(json!({
+                "sessionId": "parent-1",
+                "prompt": [{"type": "text", "text": "delegate"}]
+            })),
+        )
+        .await;
+
+    let mut saw_child_permission = false;
+    loop {
+        match timeout(Duration::from_secs(5), acp_client.next())
+            .await
+            .expect("next acp frame (must not deadlock)")
+        {
+            Incoming::Request(req) if req.method == "session/request_permission" => {
+                let params = req.params.expect("permission params");
+                let title = params["toolCall"]["title"].as_str().expect("title");
+                assert!(
+                    title.contains("[child child-99]"),
+                    "expected child context in title: {title}"
+                );
+                let options = params["options"].as_array().expect("options");
+                let ids: Vec<&str> = options
+                    .iter()
+                    .map(|o| o["optionId"].as_str().unwrap())
+                    .collect();
+                assert_eq!(
+                    ids,
+                    vec!["allow_once", "reject_once"],
+                    "child approval must never offer allow_always"
+                );
+                saw_child_permission = true;
+                acp_client
+                    .send_response(
+                        req.id,
+                        json!({"outcome": {"outcome": "selected", "optionId": "allow_once"}}),
+                    )
+                    .await;
+            }
+            Incoming::Response(Response::Success { id, .. }) if id == prompt_id => break,
+            Incoming::Notification(_) => continue,
+            other => panic!("unexpected frame: {other:?}"),
+        }
+    }
+
+    assert!(saw_child_permission);
+    let resolved = recorded
+        .params
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("interaction/resolve captured");
+    assert_eq!(resolved["session_id"], "child-99");
+    assert_eq!(resolved["interaction_id"], "int-child-1");
+    assert_eq!(resolved["resolution"]["type"], "approved");
+
+    drop(acp_client);
+    let _ = acp_handle.await;
+    server.abort();
+}

@@ -11,7 +11,7 @@ use loom_subagent::{
     ChildAgentRunner, ChildContextManifest, ChildDerivationOptions, ChildNotification,
     ChildNotificationKind, ChildNotificationSink, ChildReturnEnvelope, ChildRunResult,
     ChildRunSpec, ChildSessionHandle, ChildSessionLauncher, ChildSessionMode, ChildSessionSpec,
-    ParentContext, RespondToCoordinatorTool, ReturnBudget, ScopedBlobStore, ScopedHandlePolicy,
+    ParentContext, ReturnBudget, SEND_MESSAGE_TOOL_NAME, ScopedBlobStore, ScopedHandlePolicy,
     SubagentDefinition, SubagentLimits, SubagentPermissionSnapshot, SubagentProgress,
     SubagentRuntime, TaskSpawner, derive_child_context,
 };
@@ -436,10 +436,7 @@ fn derive_child_context_keeps_unselected_deferred_tools_inactive_and_activates_s
         hooks: HookRegistry::new(),
         middlewares: Vec::new(),
     };
-    let responder: Arc<dyn Tool> = Arc::new(RespondToCoordinatorTool::new(
-        "child-1",
-        Arc::new(|_: String| Ok(())),
-    ));
+    let responder: Arc<dyn Tool> = Arc::new(StubTool::direct(SEND_MESSAGE_TOOL_NAME));
 
     // Default definition (tools = None): unselected deferred tools stay inactive,
     // default_active deferred tools activate, and inactive deferred tools remain

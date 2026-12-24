@@ -53,7 +53,7 @@ async fn stop_child_cancels_silently_errors_on_unknown_and_finished() {
     assert!(token.is_cancelled(), "stop must cancel the child token");
     assert_eq!(
         runtime.child_status("child-1").unwrap().state,
-        ChildState::Stopped
+        ChildState::Interrupted
     );
     match recv_event(&mut events_rx).await {
         SubAgentEvent::Failed { .. } => {}
@@ -78,7 +78,7 @@ async fn stop_child_cancels_silently_errors_on_unknown_and_finished() {
     assert_eq!(notification.text, "resumed");
     assert_eq!(
         runtime.child_status("child-1").unwrap().state,
-        ChildState::Completed
+        ChildState::Idle
     );
 
     let error = runtime.stop_child("child-1").unwrap_err();
@@ -210,7 +210,7 @@ async fn send_input_resumes_finished_child_without_relaunching() {
     assert_eq!(first.text, "first");
     assert_eq!(
         runtime.child_status("child-1").unwrap().state,
-        ChildState::Completed
+        ChildState::Idle
     );
     assert_eq!(launcher.spawns(), 1);
 
@@ -232,7 +232,7 @@ async fn send_input_resumes_finished_child_without_relaunching() {
     );
     assert_eq!(
         runtime.child_status("child-1").unwrap().state,
-        ChildState::Completed
+        ChildState::Idle
     );
     assert_eq!(launcher.spawns(), 1);
 

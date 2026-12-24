@@ -1,5 +1,6 @@
 //! Bounded sub-agent delegation contracts and runtime.
 
+mod approval;
 mod budget;
 mod contracts;
 mod define_subagent_tool;
@@ -10,9 +11,11 @@ mod discovery;
 mod discovery_paths;
 mod execution_spec;
 mod extension;
+mod gate_hooks;
 mod host;
 mod isolation;
 mod manifest;
+mod messaging;
 mod notifications;
 mod overrides;
 mod reconciliation;
@@ -22,15 +25,19 @@ mod semaphore;
 mod settings;
 mod tools;
 
+pub use approval::{
+    ChildApprovalCleanupHook, ChildKillCleanupHook, ChildWakeCallback, NarrowedChildApprovalGuard,
+};
 pub use budget::{
     BoundedSubagentPayload, DEFAULT_SUBAGENT_RETURN_BUDGET_CHARS, ReturnBudget, RolloutBudget,
     RolloutBudgetConfig, bound_child_notification, bound_failure_with_diff, bound_subagent_payload,
     bound_subagent_payload_sync, bound_untrusted_failure_with_diff,
 };
 pub use contracts::{
-    ChildNotification, ChildNotificationKind, ChildNotificationSink, ChildSessionHandle,
-    ChildSessionLauncher, ChildSessionMode, ChildSessionSpec, ChildState, ChildStatus,
-    ChildSummary, ParentChildRecord, SubAgentEvent, TaskSpawner,
+    ChildNotification, ChildNotificationKind, ChildNotificationSink, ChildPhase,
+    ChildSessionHandle, ChildSessionLauncher, ChildSessionMode, ChildSessionSpec, ChildState,
+    ChildStatus, ChildSummary, ParentChildRecord, PauseReason, StopMode, SubAgentEvent,
+    TaskSpawner,
 };
 pub use define_subagent_tool::{DEFINE_SUBAGENT_TOOL_NAME, DefineSubagentTool};
 pub use definition::{
@@ -59,9 +66,12 @@ pub use extension::{
     SUBAGENT_DEFINITION_KIND, decode_subagent_definition, encode_subagent_definition,
     subagent_definitions_from_contributions,
 };
+pub use gate_hooks::{
+    BUILTIN_GATE_PRIORITY, ResumeGateDecision, SpawnGateDecision, SubagentGateHook,
+    SubagentSpawnPatch, apply_spawn_patch,
+};
 pub use host::{
-    ChildDerivationOptions, CoordinatorHandler, DerivedChildContext, ParentContext,
-    PlanAskPredicate, RESPOND_TO_COORDINATOR_TOOL_NAME, RespondToCoordinatorTool,
+    ChildDerivationOptions, DerivedChildContext, ParentContext, PlanAskPredicate,
     SubagentPermissionSnapshot, derive_child_context,
 };
 pub use isolation::{
@@ -71,6 +81,7 @@ pub use manifest::{
     ChildContextManifest, ChildReturnEnvelope, ScopedBlobStore, ScopedHandleContent,
     ScopedHandlePolicy, ScopedHandleReader,
 };
+pub use messaging::ChildCapabilityProfile;
 pub use notifications::{
     ADVISORY_WAKE_TURN_LIMIT, ChildEventForwarder, ChildEventSerializer, ChildEventSink,
     MAX_STATUS_TEXT_CHARS, NotificationDelivery, NotificationWakeInput,
@@ -86,8 +97,8 @@ pub use runner::{
     SubagentProgress,
 };
 pub use runtime::{
-    BackgroundHandle, SendInputOutcome, SubAgentEventSink, SubagentLimits, SubagentOutcome,
-    SubagentRuntime,
+    BackgroundHandle, ModelSwitchOutcome, SendInputOutcome, SubAgentEventSink, SubagentLimits,
+    SubagentOutcome, SubagentRuntime,
 };
 pub use settings::{
     ChildSessionCleanup, DEFAULT_MAX_BACKGROUND_CHILDREN, DEFAULT_SUBAGENT_MAX_DEPTH,

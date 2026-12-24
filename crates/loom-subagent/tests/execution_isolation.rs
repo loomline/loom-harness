@@ -17,13 +17,13 @@ use loom_subagent::{
     ChildNotification, ChildNotificationKind, ChildReturnEnvelope, ChildRunResult, ChildRunSpec,
     ChildServiceGrants, ChildSessionHandle, ChildSessionLauncher, ChildSessionMode,
     ChildSessionSpec, ChildState, ChildSummary, DEFAULT_SUBAGENT_RETURN_BUDGET_CHARS, DelegateTool,
-    ListSubagentsTool, ParentContext, RESPOND_TO_COORDINATOR_TOOL_NAME, RespondToCoordinatorTool,
-    ReturnBudget, RolloutBudgetConfig, RuntimeSubagentToolHost, ScopedHandleContent,
-    ScopedHandlePolicy, ScopedHandleReader, SendInputOutcome, SendMessageTool, StopSubagentTool,
-    SubagentDefinition, SubagentLimits, SubagentPermissionSnapshot, SubagentProgress,
-    SubagentRegistry, SubagentRuntime, TaskSpawner, bound_child_notification,
-    bound_untrusted_failure_with_diff, build_agent_path, derive_child_context,
-    reconcile_orphan_running_children, reconstruct_rollout_budget_from_sessions,
+    ListSubagentsTool, ParentContext, ReturnBudget, RolloutBudgetConfig, RuntimeSubagentToolHost,
+    SEND_MESSAGE_TOOL_NAME, ScopedHandleContent, ScopedHandlePolicy, ScopedHandleReader,
+    SendMessageTool, StopSubagentTool, SubagentDefinition, SubagentLimits,
+    SubagentPermissionSnapshot, SubagentProgress, SubagentRegistry, SubagentRuntime, TaskSpawner,
+    bound_child_notification, bound_untrusted_failure_with_diff, build_agent_path,
+    derive_child_context, reconcile_orphan_running_children,
+    reconstruct_rollout_budget_from_sessions,
 };
 use loom_testing::{MemoryBlobStore, MemorySessionStore};
 use serde_json::{Value, json};
@@ -253,17 +253,17 @@ fn c10_derivation_defaults_empty_and_uses_host_exclusions_and_predicate() {
         toolkit,
         ..ParentContext::new("parent-1", snapshot)
     };
-    let responder: Arc<dyn Tool> = Arc::new(RespondToCoordinatorTool::new(
-        "child-1",
-        Arc::new(|_| Ok(())),
-    ));
+    let messenger: Arc<dyn Tool> = Arc::new(StubTool {
+        name: SEND_MESSAGE_TOOL_NAME.to_string(),
+        scope: ToolScope::All,
+    });
     let excluded = ["host_modal"];
     let derived = derive_child_context(
         &parent,
         "child-1",
         &SubagentDefinition::named("subagent"),
         &ChildDerivationOptions::default().with_framework_excluded(&excluded),
-        responder,
+        messenger,
     )
     .unwrap();
     let names: Vec<String> = derived
@@ -272,7 +272,7 @@ fn c10_derivation_defaults_empty_and_uses_host_exclusions_and_predicate() {
         .into_iter()
         .map(|t| t.name().to_string())
         .collect();
-    assert_eq!(names, vec!["search", RESPOND_TO_COORDINATOR_TOOL_NAME]);
+    assert_eq!(names, vec!["search", SEND_MESSAGE_TOOL_NAME]);
 }
 
 #[test]
@@ -584,33 +584,7 @@ async fn return_envelope_untrusted_framing_and_6k_budget_across_all_four_paths()
     assert!(bg_notification.text.contains("[untrusted subagent output"));
     assert!(bg_notification.text.contains("blob:"));
 
-    // Path 3: respond_to_coordinator with untrusted framing.
-    let captured = Arc::new(Mutex::new(Vec::new()));
-    let cap_clone = captured.clone();
-    let responder = RespondToCoordinatorTool::new(
-        "child-resp",
-        Arc::new(move |msg: String| {
-            cap_clone.lock().unwrap().push(msg);
-            Ok(())
-        }),
-    )
-    .with_definition("worker")
-    .with_untrusted_framing(true)
-    .with_blob_store(blobs.clone());
-    let res = responder
-        .execute(
-            json!({"summary": "status", "message": large_body}),
-            tool_ctx("respond_to_coordinator"),
-        )
-        .await;
-    assert!(!res.is_error);
-    let delivered = captured.lock().unwrap()[0].clone();
-    assert!(delivered.chars().count() <= 6_000);
-    assert!(delivered.contains("[untrusted subagent output"));
-    assert!(delivered.contains("child_session_id: child-resp"));
-    assert!(delivered.contains("blob:"));
-
-    // Path 4: failure preserving root cause ahead of huge diff.
+    // Path 3: failure preserving root cause ahead of huge diff.
     let long_error = format!(
         "{}ROOT_CAUSE: connection refused on port 5432",
         "e".repeat(9_000)
@@ -808,7 +782,7 @@ async fn reusable_tools_queue_vs_steer_stop_subtree_and_list() {
         &[("child-1".to_string(), "urgent steer".to_string())]
     );
 
-    // StopSubagentTool cancels BOTH child-1 and grandchild child-2.
+    // StopSubagentTool (default mode="kill") permanently kills BOTH child-1 and grandchild child-2.
     let stop_res = stop
         .execute(
             json!({"child_session_id": "child-1"}),
@@ -821,35 +795,29 @@ async fn reusable_tools_queue_vs_steer_stop_subtree_and_list() {
     assert!(stopped_text.contains("child-2"), "{stopped_text}");
     assert_eq!(
         runtime.child_status("child-1").unwrap().state,
-        ChildState::Stopped
+        ChildState::Killed
     );
     assert_eq!(
         runtime.child_status("child-2").unwrap().state,
-        ChildState::Stopped
+        ChildState::Killed
     );
 
     // Let first gate drop cleanly and confirm no panic.
     let _ = release_tx.send(());
     let _ = done_rx.try_recv();
 
-    // While child-1 is still unwinding from stop, queueing must fail closed
-    // ("still stopping") instead of silently dropping the message; once
-    // unwound, queueing resumes cleanly.
-    let mut after_stop = None;
-    for _ in 0..50 {
-        match runtime.queue_input_with_outcome("child-1", "after stop") {
-            Ok(outcome) => {
-                after_stop = Some(outcome);
-                break;
-            }
-            Err(err) if err.message.contains("still stopping") => {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            Err(err) => panic!("unexpected error after stop: {err:?}"),
-        }
-    }
-    assert_eq!(after_stop, Some(SendInputOutcome::Resumed));
-    let _ = runtime.stop_child("child-1");
+    // Killed child rejects subsequent messages with session_killed.
+    let err = runtime
+        .queue_input_with_outcome("child-1", "after kill")
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::InvalidRequest);
+    assert_eq!(
+        err.details
+            .as_ref()
+            .and_then(|d| d.get("reason"))
+            .and_then(|r| r.as_str()),
+        Some("session_killed")
+    );
 }
 
 #[tokio::test]
@@ -906,7 +874,7 @@ async fn lifecycle_hooks_emit_spawned_progress_ended_and_isolate_errors() {
     assert!(matches!(
         &recorded[2],
         HookEvent::SubagentEnded { child_session_id, status }
-            if child_session_id == "child-1" && status == "completed"
+            if child_session_id == "child-1" && status == "idle"
     ));
 }
 

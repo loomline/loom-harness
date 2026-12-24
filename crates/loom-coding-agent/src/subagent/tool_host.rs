@@ -12,8 +12,8 @@ use loom_core::{
 };
 use loom_subagent::{
     BackgroundHandle, ChildSessionSpec, ChildSummary, DELEGATE_TOOL_NAME, DefinitionSource,
-    DelegateTool, SendInputOutcome, SubagentDefinition, SubagentOutcome, SubagentProgress,
-    SubagentToolHost, bound_subagent_payload,
+    DelegateTool, SendInputOutcome, StopMode, SubagentDefinition, SubagentOutcome,
+    SubagentProgress, SubagentToolHost, bound_subagent_payload,
 };
 use serde_json::{Value, json};
 
@@ -107,6 +107,17 @@ impl SubagentToolHost for WorktreeScopedToolHost {
     ) -> Result<Vec<String>, LoomError> {
         self.host
             .stop_subtree(caller_session_id, child_session_id)
+            .await
+    }
+
+    async fn stop_subtree_with_mode(
+        &self,
+        caller_session_id: &str,
+        child_session_id: &str,
+        mode: StopMode,
+    ) -> Result<Vec<String>, LoomError> {
+        self.host
+            .stop_subtree_with_mode(caller_session_id, child_session_id, mode)
             .await
     }
 
@@ -405,6 +416,15 @@ impl SubagentToolHost for SubagentHost {
         child_session_id: &str,
     ) -> Result<Vec<String>, LoomError> {
         self.stop_subtree_from(caller_session_id, child_session_id)
+    }
+
+    async fn stop_subtree_with_mode(
+        &self,
+        caller_session_id: &str,
+        child_session_id: &str,
+        mode: StopMode,
+    ) -> Result<Vec<String>, LoomError> {
+        self.stop_subtree_with_mode_from(caller_session_id, child_session_id, mode)
     }
 
     fn list_subagents(&self, caller_session_id: &str) -> Vec<ChildSummary> {

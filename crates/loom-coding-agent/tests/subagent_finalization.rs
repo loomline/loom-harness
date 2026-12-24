@@ -551,20 +551,36 @@ async fn background_timeout_finalizer_deletes_failed_child_session() {
         EntryKind::SubagentNotification { .. }
     ));
     let store = session.store();
-    let deleted = subagent_support::wait_until(TIMEOUT, || store.load(&child_id).is_err()).await;
-    assert!(deleted, "failed child session was not deleted by finalizer");
+    // Slice 2: timed-out children stay resumable with session & worktree intact until Kill.
+    assert!(
+        store.load(&child_id).is_ok(),
+        "timed-out child session must stay resumable until killed"
+    );
     assert_eq!(
         parent_records_for(&store, session.session_id(), &child_id),
         1,
-        "append-only parent record remains after child deletion"
+        "append-only parent record remains"
     );
+    assert!(
+        workspace
+            .join(".loom")
+            .join("worktrees")
+            .join(&child_id)
+            .is_dir(),
+        "timed-out worktree must survive until Kill"
+    );
+    session
+        .subagent_host()
+        .runtime()
+        .stop_subtree_with_mode(&child_id, loom_subagent::StopMode::Kill)
+        .unwrap();
     assert!(
         !workspace
             .join(".loom")
             .join("worktrees")
             .join(&child_id)
             .exists(),
-        "timed-out worktree was not cleaned"
+        "worktree must be cleaned on Kill"
     );
     let dropped = subagent_support::wait_until(TIMEOUT, || dropped.load(Ordering::SeqCst)).await;
     assert!(dropped, "timed-out child stream was not dropped");
@@ -604,15 +620,24 @@ async fn foreground_timeout_finalizer_deletes_failed_child_session() {
     let child_ids = child_ids_from_parent(&store, session.session_id());
     assert_eq!(child_ids.len(), 1, "{child_ids:?}");
     let child_id = child_ids[0].clone();
-    let deleted = subagent_support::wait_until(TIMEOUT, || store.load(&child_id).is_err()).await;
-    assert!(
-        deleted,
-        "foreground timed-out child session was not deleted"
-    );
+    // Slice 2: foreground timed-out child stays resumable with worktree until Kill.
+    assert!(store.load(&child_id).is_ok());
     assert_eq!(
         parent_records_for(&store, session.session_id(), &child_id),
         1
     );
+    assert!(
+        workspace
+            .join(".loom")
+            .join("worktrees")
+            .join(&child_id)
+            .is_dir()
+    );
+    session
+        .subagent_host()
+        .runtime()
+        .stop_subtree_with_mode(&child_id, loom_subagent::StopMode::Kill)
+        .unwrap();
     assert!(
         !workspace
             .join(".loom")
@@ -626,7 +651,7 @@ async fn foreground_timeout_finalizer_deletes_failed_child_session() {
 
 #[tokio::test]
 async fn delete_on_failure_removes_failed_foreground_child_but_keeps_completed() {
-    for (cleanup, expect_child) in [("delete_on_failure", true), ("keep", false)] {
+    for cleanup in ["delete_on_failure", "keep"] {
         let (_dir, workspace) = git_repo();
         let provider = Arc::new(subagent_support::RoutingProvider::new());
         let first_error = cleanup == "delete_on_failure";
@@ -671,12 +696,12 @@ async fn delete_on_failure_removes_failed_foreground_child_but_keeps_completed()
         let child_ids = child_ids_from_parent(&store, session.session_id());
         assert_eq!(child_ids.len(), 1, "{child_ids:?}");
         let child_id = child_ids[0].clone();
-        let load_err = store.load(&child_id).is_err();
-        assert_eq!(
-            load_err, expect_child,
+        // Slice 2: failed and completed children stay resumable until killed.
+        assert!(
+            store.load(&child_id).is_ok(),
             "cleanup={cleanup} text={text} child={child_id}"
         );
-        if expect_child {
+        if first_error {
             assert!(text.contains("child boom"), "{text}");
         } else {
             assert!(!text.contains("child boom"), "{text}");
@@ -869,21 +894,17 @@ async fn foreground_store_error_finalizer_cleans_worktree_and_deletes_failed_chi
         .collect::<Vec<_>>()
         .join("\n");
     assert!(text.contains("injected child run append failure"), "{text}");
-    assert!(
-        worktree_entries(&workspace).is_empty(),
-        "worktree not cleaned"
-    );
-    assert_eq!(
-        store.list().unwrap().len(),
-        1,
-        "failed child session must be deleted, leaving only the parent"
-    );
     let child_ids = child_ids_from_parent(&store, &parent_id);
     assert_eq!(child_ids.len(), 1, "{child_ids:?}");
+    assert!(
+        !worktree_entries(&workspace).is_empty(),
+        "failed child worktree survives until Kill"
+    );
+    assert!(store.load(&child_ids[0]).is_ok());
     assert_eq!(
         parent_records_for(&store, &parent_id, &child_ids[0]),
         1,
-        "append-only parent-child record remains after child deletion"
+        "append-only parent-child record remains"
     );
 }
 
@@ -912,11 +933,21 @@ async fn background_store_error_finalizer_deletes_failed_child_and_cleans_worktr
         other => panic!("expected notification, got {other:?}"),
     };
     assert!(text.contains("injected child run append failure"), "{text}");
-    let deleted = subagent_support::wait_until(TIMEOUT, || store.load(&child_id).is_err()).await;
-    assert!(deleted, "failed background child session was not deleted");
+    assert!(text.contains("injected child run append failure"), "{text}");
     assert!(
-        worktree_entries(&workspace).is_empty(),
-        "worktree not cleaned"
+        store.load(&child_id).is_ok(),
+        "failed background child session stays resumable until Kill"
+    );
+    assert!(
+        !worktree_entries(&workspace).is_empty(),
+        "worktree survives until Kill"
     );
     assert_eq!(parent_records_for(&store, &parent_id, &child_id), 1);
+    host.runtime()
+        .stop_subtree_with_mode(&child_id, loom_subagent::StopMode::Kill)
+        .unwrap();
+    assert!(
+        worktree_entries(&workspace).is_empty(),
+        "worktree must be cleaned on Kill"
+    );
 }

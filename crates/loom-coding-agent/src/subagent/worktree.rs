@@ -2,9 +2,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use loom_core::{ErrorKind, LoomError};
-use loom_subagent::ChildRunResult;
-
-use crate::config::WorktreeCleanup;
 
 pub(crate) const WORKTREE_DIFF_LIMIT: usize = 4000;
 
@@ -229,47 +226,6 @@ pub(crate) fn truncate_diff_summary(trimmed: &str) -> String {
     format!("{}\n... (diff summary truncated)", &trimmed[..end])
 }
 
-pub(crate) fn cleanup_warning(
-    cleanup: WorktreeCleanup,
-    success: bool,
-    workspace: &Path,
-    worktree: Option<&Path>,
-) -> Option<String> {
-    let path = worktree?;
-    let remove = match cleanup {
-        WorktreeCleanup::Keep => false,
-        WorktreeCleanup::CleanOnSuccess => success,
-        WorktreeCleanup::Clean => true,
-    };
-    if !remove || !path.exists() {
-        return None;
-    }
-    remove_worktree(workspace, path)
-        .err()
-        .map(|error| format!("warning: {error}"))
-}
-
-pub(crate) fn apply_cleanup_warning(
-    result: Result<ChildRunResult, LoomError>,
-    warning: Option<String>,
-) -> Result<ChildRunResult, LoomError> {
-    match (result, warning) {
-        (Ok(mut run_result), Some(warning)) => {
-            run_result.diff_summary = Some(match run_result.diff_summary.take() {
-                Some(diff) => format!("{warning}\n{diff}"),
-                None => warning,
-            });
-            Ok(run_result)
-        }
-        (Ok(run_result), None) => Ok(run_result),
-        (Err(mut error), Some(warning)) => {
-            error.message = format!("{warning}; {}", error.message);
-            Err(error)
-        }
-        (Err(error), None) => Err(error),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,20 +248,5 @@ mod tests {
     #[test]
     fn truncate_diff_summary_keeps_short_summary() {
         assert_eq!(truncate_diff_summary("a.txt | 1 +"), "a.txt | 1 +");
-    }
-
-    #[test]
-    fn cleanup_warning_skips_already_removed_worktree() {
-        let workspace = Path::new("/nonexistent/loom-workspace");
-        let worktree = PathBuf::from("/nonexistent/loom-worktree");
-        assert_eq!(
-            cleanup_warning(
-                WorktreeCleanup::Clean,
-                true,
-                workspace,
-                Some(worktree.as_path()),
-            ),
-            None
-        );
     }
 }

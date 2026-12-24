@@ -173,11 +173,14 @@ fn reclassify_overflow(
         error.kind = ErrorKind::ContextOverflow;
         error.retryable = false;
     }
-    // HTTP 429 with billing/quota exhaustion and no Retry-After header is
-    // non-retryable; when a Retry-After hint is present, keep 429 retryable.
-    let quota_non_retryable = !(status == 429 && has_retry_after)
-        && crate::shared::is_quota_exhausted(error.provider_code.as_deref(), &lowered_message);
-    if error.retryable && quota_non_retryable {
+    // Explicit quota/billing exhaustion always classifies as QuotaExhausted
+    // and non-retryable, even when a gateway attaches a Retry-After header.
+    let _ = has_retry_after;
+    if error.kind != ErrorKind::ContextOverflow
+        && (status == 402
+            || crate::shared::is_quota_exhausted(error.provider_code.as_deref(), &lowered_message))
+    {
+        error.kind = ErrorKind::QuotaExhausted;
         error.retryable = false;
     }
     error
@@ -194,6 +197,7 @@ pub(crate) fn classify_http_error(
     let code = status.as_u16();
     let (kind, retryable) = match code {
         401 | 403 => (ErrorKind::Auth, false),
+        402 => (ErrorKind::QuotaExhausted, false),
         429 => (ErrorKind::RateLimit, true),
         408 => (ErrorKind::Timeout, true),
         409 => (ErrorKind::Upstream, true),

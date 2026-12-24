@@ -521,7 +521,7 @@ async fn stop_subagent_cancels_without_notification_and_rejects_errors() {
     provider.push_text("test-model", "stopped done");
     run(&mut session, "stop it").await;
     let stop_text = tool_result_text(&session, "stop_subagent");
-    assert_eq!(stop_text, format!("stopped {child_id}"));
+    assert_eq!(stop_text, format!("killed {child_id}"));
     let dropped = wait_until(TIMEOUT, || dropped.load(Ordering::SeqCst)).await;
     assert!(dropped, "stopped child stream was not dropped");
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -543,7 +543,7 @@ async fn stop_subagent_cancels_without_notification_and_rejects_errors() {
     provider.push_text("test-model", "done");
     run(&mut session, "stop again").await;
     let err = tool_result_text(&session, "stop_subagent");
-    assert!(err.contains("not running"), "{err}");
+    assert!(err.contains("has been killed"), "{err}");
 
     provider.push(
         "test-model",

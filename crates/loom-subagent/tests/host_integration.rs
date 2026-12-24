@@ -1,18 +1,17 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use loom_core::{
-    AgentInput, CancellationToken, ContextTransform, ErrorKind, Hook, HookRegistry, LoomError,
-    Middleware, ModelCallNext, PermissionDecision, PermissionMode, PermissionPolicy,
-    PermissionRequest, Tool, ToolContext, ToolExposure, ToolOrigin, ToolResult, ToolScope, Toolkit,
-    Verdict,
+    AgentInput, ContextTransform, ErrorKind, Hook, HookRegistry, LoomError, Middleware,
+    ModelCallNext, PermissionDecision, PermissionMode, PermissionPolicy, PermissionRequest, Tool,
+    ToolContext, ToolExposure, ToolOrigin, ToolResult, ToolScope, Toolkit, Verdict,
 };
 use loom_policy::PermissionRule;
 use serde_json::{Value, json};
 
 use loom_subagent::{
-    ChildDerivationOptions, CoordinatorHandler, ParentContext, RESPOND_TO_COORDINATOR_TOOL_NAME,
-    RespondToCoordinatorTool, SubagentDefinition, SubagentPermissionSnapshot, derive_child_context,
+    ChildDerivationOptions, ParentContext, SEND_MESSAGE_TOOL_NAME, SubagentDefinition,
+    SubagentPermissionSnapshot, derive_child_context,
 };
 
 struct NamedTool {
@@ -144,17 +143,6 @@ fn exit_plan_request() -> PermissionRequest {
     )
 }
 
-fn tool_ctx(name: &str) -> ToolContext {
-    ToolContext {
-        call_id: "call-1".into(),
-        tool_name: name.into(),
-        cancel: CancellationToken::new(),
-        updates: None,
-        nested_depth: 0,
-        ..Default::default()
-    }
-}
-
 #[test]
 fn permission_narrowing_keeps_ask_and_never_widens() {
     let parent = SubagentPermissionSnapshot::new(
@@ -259,51 +247,7 @@ fn plan_mode_propagates_to_children_and_restricts_tools() {
 }
 
 #[test]
-fn respond_to_coordinator_tool_reports_through_generic_handler() {
-    let reports = Arc::new(Mutex::new(Vec::new()));
-    let recorded = reports.clone();
-    let handler: CoordinatorHandler = Arc::new(move |text: String| {
-        recorded.lock().unwrap().push(text);
-        Ok(())
-    });
-    let tool = RespondToCoordinatorTool::new("child-1", handler);
-    assert_eq!(tool.name(), RESPOND_TO_COORDINATOR_TOOL_NAME);
-    assert_eq!(tool.execution_mode(), loom_core::ExecutionMode::Sequential);
-    assert!(!tool.is_read_only());
-    assert!(!tool.is_concurrency_safe());
-
-    let ctx = tool_ctx(RESPOND_TO_COORDINATOR_TOOL_NAME);
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
-    let result = runtime.block_on(tool.execute(
-        json!({"summary": "progress", "message": "halfway"}),
-        ctx.clone(),
-    ));
-    assert!(!result.is_error);
-    assert_eq!(reports.lock().unwrap().as_slice(), ["progress\nhalfway"]);
-
-    let message_only = runtime.block_on(tool.execute(
-        json!({"summary": "  ", "message": "message only"}),
-        ctx.clone(),
-    ));
-    assert!(!message_only.is_error);
-    assert_eq!(
-        reports.lock().unwrap().as_slice(),
-        ["progress\nhalfway", "message only"]
-    );
-
-    let failing = RespondToCoordinatorTool::new(
-        "child-2",
-        Arc::new(|_| Err(LoomError::tool("parent missing"))),
-    );
-    let failed = runtime.block_on(failing.execute(json!({"summary": "s", "message": "m"}), ctx));
-    assert!(failed.is_error);
-    assert_eq!(failed.error.unwrap().kind, ErrorKind::ToolError);
-}
-
-#[test]
-fn child_derivation_inherits_context_and_injects_non_removable_responder() {
+fn child_derivation_inherits_context_and_injects_non_removable_messenger() {
     let parent_permission = SubagentPermissionSnapshot::new(
         PermissionMode::new("default"),
         vec![PermissionRule::new(
@@ -320,7 +264,7 @@ fn child_derivation_inherits_context_and_injects_non_removable_responder() {
     let exit_plan: Arc<dyn Tool> = Arc::new(NamedTool::new("exit_plan_mode"));
     let delegate: Arc<dyn Tool> = Arc::new(NamedTool::new("delegate"));
     let main_only: Arc<dyn Tool> = Arc::new(NamedTool::main_only("root_only"));
-    let old_responder: Arc<dyn Tool> = Arc::new(NamedTool::new(RESPOND_TO_COORDINATOR_TOOL_NAME));
+    let old_messenger: Arc<dyn Tool> = Arc::new(NamedTool::new(SEND_MESSAGE_TOOL_NAME));
     let toolkit = Toolkit::new_with_origins(
         vec![
             (read.clone(), ToolOrigin::Builtin),
@@ -331,7 +275,7 @@ fn child_derivation_inherits_context_and_injects_non_removable_responder() {
             (exit_plan, ToolOrigin::Builtin),
             (delegate, ToolOrigin::Builtin),
             (main_only, ToolOrigin::Builtin),
-            (old_responder, ToolOrigin::Builtin),
+            (old_messenger, ToolOrigin::Builtin),
         ],
         Vec::new(),
     );
@@ -350,30 +294,22 @@ fn child_derivation_inherits_context_and_injects_non_removable_responder() {
         middlewares: vec![middleware.clone()],
     };
 
-    let reported = Arc::new(Mutex::new(Vec::new()));
-    let recorded = reported.clone();
-    let responder: Arc<dyn Tool> = Arc::new(RespondToCoordinatorTool::new(
-        "child-1",
-        Arc::new(move |text: String| {
-            recorded.lock().unwrap().push(text);
-            Ok(())
-        }),
-    ));
-    // The injected responder must survive both the allowlist and deny list.
+    let messenger: Arc<dyn Tool> = Arc::new(NamedTool::new(SEND_MESSAGE_TOOL_NAME));
+    // The injected send_message must survive both the allowlist and deny list.
     let definition = SubagentDefinition::named("worker")
         .with_tools(vec![
             "read".to_string(),
             "write".to_string(),
             "custom_tool".to_string(),
-            RESPOND_TO_COORDINATOR_TOOL_NAME.to_string(),
+            SEND_MESSAGE_TOOL_NAME.to_string(),
         ])
-        .with_disallowed_tools(vec![RESPOND_TO_COORDINATOR_TOOL_NAME.to_string()])
+        .with_disallowed_tools(vec![SEND_MESSAGE_TOOL_NAME.to_string()])
         .with_permission_mode(PermissionMode::new("bypass"));
     let options = ChildDerivationOptions::default()
         .with_depth(1)
         .with_max_depth(1)
         .with_framework_excluded(&["ask_user", "enter_plan_mode", "exit_plan_mode"]);
-    let child = derive_child_context(&parent, "child-1", &definition, &options, responder)
+    let child = derive_child_context(&parent, "child-1", &definition, &options, messenger)
         .expect("derivation succeeds");
 
     assert_eq!(child.session_id, "child-1");
@@ -397,12 +333,7 @@ fn child_derivation_inherits_context_and_injects_non_removable_responder() {
         .collect();
     assert_eq!(
         active_names,
-        vec![
-            "write",
-            "custom_tool",
-            RESPOND_TO_COORDINATOR_TOOL_NAME,
-            "read",
-        ]
+        vec!["write", "custom_tool", SEND_MESSAGE_TOOL_NAME, "read"]
     );
     assert!(child.toolkit.is_tool_active("read"));
     assert_eq!(
@@ -410,7 +341,7 @@ fn child_derivation_inherits_context_and_injects_non_removable_responder() {
         Some(ToolOrigin::extension("ext-1"))
     );
     assert_eq!(
-        child.toolkit.origin_of(RESPOND_TO_COORDINATOR_TOOL_NAME),
+        child.toolkit.origin_of(SEND_MESSAGE_TOOL_NAME),
         Some(ToolOrigin::Builtin)
     );
 
@@ -419,31 +350,15 @@ fn child_derivation_inherits_context_and_injects_non_removable_responder() {
     assert!(Arc::ptr_eq(&child.hooks.hooks()[1], &hook_two));
     assert_eq!(child.middlewares.len(), 1);
     assert!(Arc::ptr_eq(&child.middlewares[0], &middleware));
-
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
-    let responder_tool = child
-        .toolkit
-        .active_tools()
-        .into_iter()
-        .find(|tool| tool.name() == RESPOND_TO_COORDINATOR_TOOL_NAME)
-        .unwrap();
-    let result = runtime.block_on(responder_tool.execute(
-        json!({"summary": "s", "message": "child report"}),
-        tool_ctx(RESPOND_TO_COORDINATOR_TOOL_NAME),
-    ));
-    assert!(!result.is_error);
-    assert_eq!(reported.lock().unwrap().as_slice(), ["s\nchild report"]);
 }
 
 #[test]
-fn child_derivation_rejects_empty_toolset_and_bad_responder_name() {
+fn child_derivation_rejects_empty_toolset_and_bad_messenger_name() {
     let parent = ParentContext::new(
         "parent-1",
         SubagentPermissionSnapshot::new(PermissionMode::new("default"), Vec::new(), false),
     );
-    let responder: Arc<dyn Tool> = Arc::new(NamedTool::new(RESPOND_TO_COORDINATOR_TOOL_NAME));
+    let messenger: Arc<dyn Tool> = Arc::new(NamedTool::new(SEND_MESSAGE_TOOL_NAME));
     let options = ChildDerivationOptions::default();
     let empty_definition =
         SubagentDefinition::named("narrow").with_tools(vec!["missing".to_string()]);
@@ -452,7 +367,7 @@ fn child_derivation_rejects_empty_toolset_and_bad_responder_name() {
         "child-1",
         &empty_definition,
         &options,
-        responder.clone(),
+        messenger.clone(),
     )
     .err()
     .expect("empty toolset must fail");
@@ -462,26 +377,26 @@ fn child_derivation_rejects_empty_toolset_and_bad_responder_name() {
     let mut toolkit = Toolkit::new(Vec::new(), Vec::new());
     toolkit = toolkit.with_tool(Arc::new(NamedTool::new("read")));
     let parent = ParentContext { toolkit, ..parent };
-    let bad_responder: Arc<dyn Tool> = Arc::new(NamedTool::new("not_a_responder"));
+    let bad_messenger: Arc<dyn Tool> = Arc::new(NamedTool::new("not_a_messenger"));
     let error = derive_child_context(
         &parent,
         "child-1",
         &SubagentDefinition::named("subagent"),
         &options,
-        bad_responder,
+        bad_messenger,
     )
     .err()
-    .expect("wrong responder name must fail");
+    .expect("wrong messenger name must fail");
     assert_eq!(error.kind, ErrorKind::InvalidRequest);
     assert!(
-        error.message.contains(RESPOND_TO_COORDINATOR_TOOL_NAME),
+        error.message.contains(SEND_MESSAGE_TOOL_NAME),
         "{}",
         error.message
     );
 }
 
 #[test]
-fn host_supplied_delegation_tools_are_removed_at_max_depth() {
+fn host_supplied_delegation_tools_are_removed_at_max_depth_except_send_message() {
     let parent = ParentContext {
         session_id: "parent-1".to_string(),
         permission_snapshot: SubagentPermissionSnapshot::new(
@@ -501,10 +416,7 @@ fn host_supplied_delegation_tools_are_removed_at_max_depth() {
         hooks: HookRegistry::new(),
         middlewares: Vec::new(),
     };
-    let responder: Arc<dyn Tool> = Arc::new(RespondToCoordinatorTool::new(
-        "child-1",
-        Arc::new(|_: String| Ok(())),
-    ));
+    let messenger: Arc<dyn Tool> = Arc::new(NamedTool::new(SEND_MESSAGE_TOOL_NAME));
     let host_delegation_tools = ["delegate", "send_message", "stop_subagent"];
 
     let below = ChildDerivationOptions::default()
@@ -516,7 +428,7 @@ fn host_supplied_delegation_tools_are_removed_at_max_depth() {
         "child-1",
         &SubagentDefinition::named("subagent"),
         &below,
-        responder.clone(),
+        messenger.clone(),
     )
     .unwrap();
     assert_eq!(
@@ -526,13 +438,7 @@ fn host_supplied_delegation_tools_are_removed_at_max_depth() {
             .iter()
             .map(|tool| tool.name().to_string())
             .collect::<Vec<_>>(),
-        vec![
-            "read",
-            "delegate",
-            "send_message",
-            "stop_subagent",
-            RESPOND_TO_COORDINATOR_TOOL_NAME
-        ]
+        vec!["read", "delegate", "stop_subagent", SEND_MESSAGE_TOOL_NAME]
     );
 
     let at_limit = ChildDerivationOptions::default()
@@ -544,7 +450,7 @@ fn host_supplied_delegation_tools_are_removed_at_max_depth() {
         "child-1",
         &SubagentDefinition::named("subagent"),
         &at_limit,
-        responder,
+        messenger,
     )
     .unwrap();
     assert_eq!(
@@ -554,7 +460,7 @@ fn host_supplied_delegation_tools_are_removed_at_max_depth() {
             .iter()
             .map(|tool| tool.name().to_string())
             .collect::<Vec<_>>(),
-        vec!["read", RESPOND_TO_COORDINATOR_TOOL_NAME]
+        vec!["read", SEND_MESSAGE_TOOL_NAME]
     );
 
     assert_eq!(
@@ -576,16 +482,13 @@ fn default_options_do_not_hardcode_host_tool_exclusions() {
             SubagentPermissionSnapshot::new(PermissionMode::new("default"), Vec::new(), false),
         )
     };
-    let responder: Arc<dyn Tool> = Arc::new(RespondToCoordinatorTool::new(
-        "child-1",
-        Arc::new(|_: String| Ok(())),
-    ));
+    let messenger: Arc<dyn Tool> = Arc::new(NamedTool::new(SEND_MESSAGE_TOOL_NAME));
     let child_default = derive_child_context(
         &parent,
         "child-1",
         &SubagentDefinition::named("subagent"),
         &ChildDerivationOptions::default(),
-        responder.clone(),
+        messenger.clone(),
     )
     .unwrap();
     assert_eq!(
@@ -599,7 +502,7 @@ fn default_options_do_not_hardcode_host_tool_exclusions() {
             "read",
             "host_interactive",
             "host_plan_enter",
-            RESPOND_TO_COORDINATOR_TOOL_NAME
+            SEND_MESSAGE_TOOL_NAME
         ]
     );
 
@@ -609,7 +512,7 @@ fn default_options_do_not_hardcode_host_tool_exclusions() {
         "child-1",
         &SubagentDefinition::named("subagent"),
         &ChildDerivationOptions::default().with_framework_excluded(&host_excluded),
-        responder,
+        messenger,
     )
     .unwrap();
     assert_eq!(
@@ -619,7 +522,7 @@ fn default_options_do_not_hardcode_host_tool_exclusions() {
             .iter()
             .map(|tool| tool.name().to_string())
             .collect::<Vec<_>>(),
-        vec!["read", RESPOND_TO_COORDINATOR_TOOL_NAME]
+        vec!["read", SEND_MESSAGE_TOOL_NAME]
     );
 }
 
