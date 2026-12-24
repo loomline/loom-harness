@@ -45,6 +45,8 @@ pub const EXTENSION_UI_RESOLVE: &str = "extension/ui/resolve";
 pub const FILES_SEARCH: &str = "files/search";
 pub const FILES_SEARCH_CANCEL: &str = "files/search/cancel";
 
+pub const TRIGGER_LIST: &str = "trigger/list";
+
 /// Server-to-client notification carrying a [`crate::SessionEventParams`].
 pub const SESSION_EVENT: &str = "session/event";
 /// Server-to-client notification carrying [`crate::ExtensionUiShowParams`].
@@ -93,4 +95,5 @@ pub const ALL: &[&str] = &[
     EXTENSION_UI_RESOLVE,
     FILES_SEARCH,
     FILES_SEARCH_CANCEL,
+    TRIGGER_LIST,
 ];

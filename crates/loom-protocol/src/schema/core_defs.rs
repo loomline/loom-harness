@@ -568,6 +568,156 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
         ),
     );
     add(
+        "SubsessionState",
+        enum_strings(&[
+            "running",
+            "idle",
+            "paused",
+            "failed",
+            "timed_out",
+            "interrupted",
+            "killed",
+        ]),
+    );
+    add(
+        "SubsessionPhase",
+        enum_strings(&["starting", "running", "returning", "finished"]),
+    );
+    add(
+        "SubsessionDescriptor",
+        object(
+            &[
+                "child_session_id",
+                "parent_session_id",
+                "label",
+                "state",
+                "phase",
+            ],
+            vec![
+                ("child_session_id", string()),
+                ("parent_session_id", string()),
+                ("label", string()),
+                ("description", string()),
+                ("state", reference("SubsessionState")),
+                ("pause_reason", string()),
+                ("phase", reference("SubsessionPhase")),
+                ("started_at_ms", non_negative_integer()),
+                ("ended_at_ms", non_negative_integer()),
+                ("duration_ms", non_negative_integer()),
+                ("model", string()),
+                ("color", string()),
+                ("tool_use_id", string()),
+                ("pending_approvals", non_negative_integer()),
+                ("interactive", boolean()),
+            ],
+        ),
+    );
+    add(
+        "TriggerKind",
+        enum_strings(&["subsession", "profile", "resource", "custom"]),
+    );
+    add(
+        "TriggerItem",
+        object(
+            &["id", "label", "insert_text", "kind"],
+            vec![
+                ("id", string()),
+                ("label", string()),
+                ("insert_text", string()),
+                ("description", string()),
+                ("kind", reference("TriggerKind")),
+                ("group", string()),
+                ("color", string()),
+                ("disambiguator", string()),
+            ],
+        ),
+    );
+    add(
+        "TriggerGroup",
+        object(
+            &["prefix", "kind", "title"],
+            vec![
+                ("prefix", string()),
+                ("kind", reference("TriggerKind")),
+                ("title", string()),
+                ("items", array(reference("TriggerItem"))),
+            ],
+        ),
+    );
+    add(
+        "TriggerListParams",
+        object(
+            &["session_id"],
+            vec![
+                ("session_id", string()),
+                ("prefix", string()),
+                ("query", string()),
+            ],
+        ),
+    );
+    add(
+        "TriggerListResult",
+        object(&[], vec![("groups", array(reference("TriggerGroup")))]),
+    );
+    add(
+        "SessionCreateParams",
+        object(
+            &[],
+            vec![
+                ("model", string()),
+                ("cwd", string()),
+                ("profile", string()),
+            ],
+        ),
+    );
+    add(
+        "SessionForkParams",
+        object(
+            &["session_id"],
+            vec![
+                ("session_id", string()),
+                ("from_entry_id", string()),
+                ("profile", string()),
+                ("client_request_id", string()),
+                ("expected_revision", non_negative_integer()),
+            ],
+        ),
+    );
+    add(
+        "SessionListParams",
+        object(
+            &[],
+            vec![
+                ("parent_session_id", string()),
+                ("include_children", boolean()),
+            ],
+        ),
+    );
+    add(
+        "SessionRelationship",
+        object(
+            &[],
+            vec![("parent_session_id", string()), ("kind", string())],
+        ),
+    );
+    add(
+        "SessionListEntry",
+        object(
+            &["session_id", "entry_count", "message_count"],
+            vec![
+                ("session_id", string()),
+                ("name", string()),
+                ("leaf", string()),
+                ("entry_count", non_negative_integer()),
+                ("message_count", non_negative_integer()),
+                ("updated_at", non_negative_integer()),
+                ("model", string()),
+                ("relationship", reference("SessionRelationship")),
+                ("subsession", reference("SubsessionDescriptor")),
+            ],
+        ),
+    );
+    add(
         "PendingInteraction",
         object(
             &["id", "kind"],
@@ -575,6 +725,8 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                 ("id", string()),
                 ("kind", any()),
                 ("session_id", string()),
+                ("parent_session_id", string()),
+                ("source_label", string()),
                 ("invocation_id", string()),
                 ("operation_id", string()),
                 ("attempt", non_negative_integer()),
@@ -621,7 +773,13 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                 ("writer_epoch", non_negative_integer()),
                 ("branch_id", string()),
                 ("head", string()),
-                ("status", enum_strings(&["idle", "running"])),
+                (
+                    "status",
+                    enum_strings(&["idle", "running", "paused", "killed"]),
+                ),
+                ("pause_reason", string()),
+                ("subsession", reference("SubsessionDescriptor")),
+                ("subsessions", array(reference("SubsessionDescriptor"))),
                 ("active_turn", reference("ActiveTurn")),
                 ("active_work", reference("ActiveBackgroundWork")),
                 ("info", reference("SessionInfo")),

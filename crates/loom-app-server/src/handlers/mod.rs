@@ -5,6 +5,7 @@ mod registry;
 mod session;
 #[cfg(test)]
 mod session_tests;
+mod subsession;
 
 use std::sync::Arc;
 

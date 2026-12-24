@@ -349,6 +349,11 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                 &[],
                 vec![("ui_resources", array(reference("UiResourceDeclaration")))],
             ),
+            event_variant(
+                "subsession_updated",
+                &["descriptor"],
+                vec![("descriptor", reference("SubsessionDescriptor"))],
+            ),
             event_variant("custom", &[], vec![("data", any())]),
         ]),
     );

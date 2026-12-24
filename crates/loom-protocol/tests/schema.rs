@@ -379,6 +379,9 @@ fn snapshot_sample_matches_definition() {
         branch_id: Some("main".to_string()),
         head: Some("entry-1".to_string()),
         status: SessionStatus::Running,
+        pause_reason: None,
+        subsession: None,
+        subsessions: Vec::new(),
         active_turn: Some(ActiveTurn {
             turn_id: "turn-1".to_string(),
             index: 1,
@@ -465,6 +468,7 @@ fn session_event_variants_and_samples_match_definitions() {
         ),
         ("ui_descriptors", vec![]),
         ("ui_resources", vec![]),
+        ("subsession_updated", vec!["descriptor"]),
         ("custom", vec![]),
     ];
     let variants = schema["definitions"]["SessionEvent"]["oneOf"]

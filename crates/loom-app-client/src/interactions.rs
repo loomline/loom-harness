@@ -58,4 +58,37 @@ impl PendingInteractions {
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
+
+    /// Returns every tracked pending interaction in deterministic id order.
+    pub fn all(&self) -> Vec<&PendingInteraction> {
+        self.items.values().collect()
+    }
+
+    /// Returns pending interactions whose authoritative `session_id` matches.
+    pub fn for_session(&self, session_id: &str) -> Vec<&PendingInteraction> {
+        self.items
+            .values()
+            .filter(|interaction| interaction.session_id.as_deref() == Some(session_id))
+            .collect()
+    }
+
+    /// Returns pending interactions bubbled from children of `parent_session_id`.
+    pub fn for_parent(&self, parent_session_id: &str) -> Vec<&PendingInteraction> {
+        self.items
+            .values()
+            .filter(|interaction| {
+                interaction.parent_session_id.as_deref() == Some(parent_session_id)
+            })
+            .collect()
+    }
+
+    /// Counts pending interactions bubbled from children of `parent_session_id`.
+    pub fn count_for_parent(&self, parent_session_id: &str) -> usize {
+        self.items
+            .values()
+            .filter(|interaction| {
+                interaction.parent_session_id.as_deref() == Some(parent_session_id)
+            })
+            .count()
+    }
 }

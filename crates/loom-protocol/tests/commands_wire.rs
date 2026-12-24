@@ -322,13 +322,14 @@ fn method_names_are_listed_for_feature_detection() {
         methods::SESSION_SWITCH_LEAF,
         methods::FILES_SEARCH,
         methods::FILES_SEARCH_CANCEL,
+        methods::TRIGGER_LIST,
     ] {
         assert!(
             methods::ALL.contains(&method),
             "methods::ALL missing {method}"
         );
     }
-    assert_eq!(methods::ALL.len(), 36);
+    assert_eq!(methods::ALL.len(), 37);
 }
 
 #[test]

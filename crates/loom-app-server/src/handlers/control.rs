@@ -20,6 +20,7 @@ use loom_session::{EntryKind, Session, SessionStore, session_tree as build_sessi
 use serde_json::{Value, json};
 
 use super::session::{get_registered, load_or_get};
+use super::subsession::{collect_live_subsessions, ensure_not_killed};
 use super::{parse_params, parse_params_or_default, to_value};
 use crate::error::{is_session_not_found, map_loom_error, map_session_error, map_store_error};
 use crate::runtime::{
@@ -145,9 +146,10 @@ pub(super) async fn session_list(
     state: &Arc<ConnectionState>,
     request: &Request,
 ) -> Result<Value, RpcError> {
-    let _params: SessionListParams = parse_params_or_default(request)?;
+    let params: SessionListParams = parse_params_or_default(request)?;
     let store = resolve_store(state).await?;
     let summaries = store.list().map_err(map_store_error)?;
+    let live_subsessions = collect_live_subsessions(state).await;
     let mut sessions = Vec::with_capacity(summaries.len());
     for summary in summaries {
         let session = store.load(&summary.id).map_err(map_store_error)?;
@@ -160,9 +162,42 @@ pub(super) async fn session_list(
             updated_at: summary.updated_at,
             model: latest_session_model(&session),
             relationship: None,
+            subsession: None,
         };
         if let Some(decorator) = &state.config.session_list_decorator {
             decorator(&session, &mut entry);
+        }
+        if let Some(desc) = live_subsessions.get(&entry.session_id) {
+            entry.subsession = Some(desc.clone());
+            if entry.relationship.is_none() && !desc.parent_session_id.is_empty() {
+                entry.relationship = Some(loom_protocol::results::SessionRelationship {
+                    parent_session_id: Some(desc.parent_session_id.clone()),
+                    kind: Some("subsession".to_string()),
+                });
+            }
+            if desc.model.is_some() {
+                entry.model = desc.model.clone();
+            }
+        }
+        if let Some(live_decorator) = &state.config.live_session_decorator {
+            live_decorator(&mut entry);
+        }
+        let parent_id = entry
+            .relationship
+            .as_ref()
+            .and_then(|rel| rel.parent_session_id.as_deref())
+            .or_else(|| {
+                entry
+                    .subsession
+                    .as_ref()
+                    .map(|sub| sub.parent_session_id.as_str())
+            });
+        if let Some(target_parent) = params.parent_session_id.as_deref() {
+            if parent_id != Some(target_parent) {
+                continue;
+            }
+        } else if params.include_children == Some(false) && parent_id.is_some() {
+            continue;
         }
         sessions.push(entry);
     }
@@ -186,13 +221,63 @@ pub(super) async fn session_set_model(
         return Err(RpcError::invalid_params("model must not be empty"));
     }
     let runtime = load_or_get(state, &params.session_id).await?;
+    ensure_not_killed(&runtime)?;
+    let (is_running, is_paused) = {
+        let state = runtime.shared.state.lock().await;
+        (
+            state.active.is_some(),
+            runtime.shared.pause_reason().is_some(),
+        )
+    };
+    if is_running || is_paused {
+        if let Some(handle) = runtime.shared.model_switch_handle() {
+            let outcome = handle
+                .request_model_switch(&params.model)
+                .map_err(map_backend_error)?;
+            let effective_model = match outcome {
+                crate::backend::ModelSwitchOutcome::Applied { model, woke_paused } => {
+                    if woke_paused {
+                        runtime.shared.set_pause_reason(None);
+                    }
+                    model
+                }
+                crate::backend::ModelSwitchOutcome::Queued { model } => model,
+            };
+            {
+                let mut runtime_state = runtime.shared.state.lock().await;
+                runtime_state.model = Some(effective_model.clone());
+                let mut info = runtime_state.info.clone();
+                info.model = Some(effective_model.clone());
+                runtime
+                    .shared
+                    .update_info_locked(&mut runtime_state, info)
+                    .await;
+            }
+            return to_value(SessionSetModelResult {
+                session_id: runtime.shared.session_id.clone(),
+                model: effective_model,
+            });
+        }
+        if is_running {
+            return Err(RpcError::invalid_state(
+                "cannot change model while a turn is running",
+            ));
+        }
+    }
     ensure_idle(&runtime, "cannot change model while a turn is running").await?;
     let mut backend = runtime.backend.lock().await;
+    runtime.shared.sync_from_backend(backend.as_ref());
+    if runtime.shared.is_killed() {
+        return Err(crate::error::session_killed_error(
+            &runtime.shared.session_id,
+        ));
+    }
     ensure_idle(&runtime, "cannot change model while a turn is running").await?;
     backend
         .set_model(&params.model)
         .await
         .map_err(map_backend_error)?;
+    runtime.shared.sync_from_backend(backend.as_ref());
     let backend_info = backend.session_info();
     let backend_model = backend.model();
     let context_window = backend.context_window();
@@ -240,6 +325,7 @@ pub(super) async fn session_set_permission_mode(
         )));
     }
     let runtime = load_or_get(state, &params.session_id).await?;
+    ensure_not_killed(&runtime)?;
     ensure_idle(
         &runtime,
         "cannot change permission mode while a turn is running",
@@ -288,6 +374,7 @@ pub(super) async fn session_set_thinking(
         return Err(RpcError::invalid_params("thinking level must not be empty"));
     }
     let runtime = load_or_get(state, &params.session_id).await?;
+    ensure_not_killed(&runtime)?;
     ensure_idle(
         &runtime,
         "cannot change thinking level while a turn is running",
@@ -476,6 +563,7 @@ pub(super) async fn session_switch_leaf(
         return Err(RpcError::invalid_params("entry_id must not be empty"));
     }
     let runtime = load_or_get(state, &params.session_id).await?;
+    ensure_not_killed(&runtime)?;
     if let Some(key) = params.client_request_id.as_deref() {
         let runtime_state = runtime.shared.state.lock().await;
         if let Some(cached) = runtime_state.idempotency.get(key) {
@@ -548,7 +636,7 @@ pub(super) async fn session_fork(
     let mut backend = runtime.backend.lock().await;
     ensure_idle(&runtime, "cannot fork while a turn is running").await?;
     backend
-        .fork(params.from_entry_id)
+        .fork_with_profile(params.from_entry_id, params.profile)
         .await
         .map_err(map_backend_error)?;
     let info = backend.session_info();

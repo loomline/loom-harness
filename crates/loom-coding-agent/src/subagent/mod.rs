@@ -36,7 +36,7 @@ use loom_runtime::RuntimeExtensionController;
 use loom_runtime::session::SteerHandle;
 
 use derive::derive_child_context;
-use spawn::{ChildMetadata, child_metadata};
+pub(crate) use spawn::{ChildMetadata, child_metadata};
 
 pub use builtins::{
     GENERAL_PURPOSE_SUBAGENT_NAME, RESEARCH_SUBAGENT_NAME, SELF_SUBAGENT_NAME,
@@ -52,6 +52,7 @@ pub(crate) fn session_parent_id(session: &loom_session::Session) -> Option<Strin
 }
 
 pub use background::SendMessageOutcome;
+pub use child_lifecycle::ChildApprovalBrokerFactory;
 pub use notifications::{ADVISORY_WAKE_TURN_LIMIT, SubagentNotifications};
 pub(crate) use worktree::worktree_path_for;
 
@@ -167,6 +168,10 @@ pub(crate) struct HostInner {
     pub(crate) background: background_tracker::BackgroundTracker,
     pub(crate) service_grants: StdMutex<ChildServiceGrants>,
     pub(crate) parent_approval_broker: StdMutex<Option<Arc<dyn PermissionBroker>>>,
+    pub(crate) child_approval_broker_factory:
+        StdMutex<Option<child_lifecycle::ChildApprovalBrokerFactory>>,
+    pub(crate) child_turn_sinks:
+        StdMutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<loom_core::AgentEvent>>>,
     pub(crate) approval_cleanup_handlers: StdMutex<Vec<ChildApprovalCleanupHook>>,
     pub(crate) child_model_targets: StdMutex<HashMap<String, child_lifecycle::ChildModelHandles>>,
     pub(crate) kill_diffs: StdMutex<HashMap<String, String>>,
@@ -283,6 +288,8 @@ impl SubagentHost {
                 background: background_tracker::BackgroundTracker::default(),
                 service_grants: StdMutex::new(ChildServiceGrants::deny_all()),
                 parent_approval_broker: StdMutex::new(None),
+                child_approval_broker_factory: StdMutex::new(None),
+                child_turn_sinks: StdMutex::new(HashMap::new()),
                 approval_cleanup_handlers: StdMutex::new(Vec::new()),
                 child_model_targets: StdMutex::new(HashMap::new()),
                 kill_diffs: StdMutex::new(HashMap::new()),

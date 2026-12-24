@@ -1,0 +1,611 @@
+//! Single-owner child session backend and lock-free model-switch handles.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use async_trait::async_trait;
+use loom_app_server::{ModelSwitchHandle, ModelSwitchOutcome, SessionBackend, SteerSink};
+use loom_core::{
+    AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, LoomError, ModelProvider,
+    ModelSwitchSlot, PendingModelSwitch, PermissionBroker, UserInputBroker,
+};
+use loom_protocol::SessionInfo;
+use loom_protocol::results::ModelSummary;
+use loom_protocol::subsession::SubsessionDescriptor;
+use loom_protocol::triggers::TriggerGroup;
+use loom_providers::ModelCatalog;
+use loom_session::{EntryKind, SessionStore};
+use loom_subagent::{ChildPhase, ChildRunSpec, ChildState, PauseReason, SubagentDefinition};
+
+use crate::config::Config;
+use crate::session::SessionServices;
+use crate::subagent::{SubagentHost, child_metadata};
+
+use super::registry::{
+    SubagentHostRegistry, build_subsession_descriptor, emit_subsession_updated,
+    persisted_child_status,
+};
+use super::triggers::trigger_groups_for_session;
+
+fn session_killed_error(child_session_id: &str) -> LoomError {
+    LoomError::new(
+        ErrorKind::InvalidRequest,
+        format!("child session `{child_session_id}` has been killed"),
+    )
+    .with_details(serde_json::json!({ "reason": "session_killed" }))
+}
+
+fn input_to_text(input: &AgentInput) -> String {
+    input
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            loom_core::ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn resolve_model_provider(
+    model_id: &str,
+    config: &Config,
+    catalog: &ModelCatalog,
+    services: &SessionServices,
+    provider_override: Option<&Arc<dyn ModelProvider>>,
+) -> Result<(Arc<dyn ModelProvider>, loom_core::ModelParams, String), LoomError> {
+    let info = catalog.get(model_id).ok_or_else(|| {
+        LoomError::new(
+            ErrorKind::InvalidRequest,
+            format!("unknown model: {model_id}"),
+        )
+    })?;
+    let provider_name = info.provider.clone();
+    if let Some(provider) = provider_override {
+        return Ok((Arc::clone(provider), config.params.clone(), provider_name));
+    }
+    let mut temp_config = config.clone();
+    temp_config.model = Some(model_id.to_string());
+    temp_config.provider = Some(provider_name.clone());
+    let api_keys = services.api_key_store();
+    let resolved =
+        crate::config::resolve_model_with_env(&temp_config, catalog, &|key| api_keys.get(key))?;
+    let request = crate::config::ProviderBuildRequest::from_keys(api_keys.as_ref())
+        .with_header_hook(Some(services.header_hook()))
+        .with_factory(services.provider_factory());
+    let provider = crate::config::build_provider(&temp_config, &resolved, request)?;
+    Ok((provider, resolved.params, resolved.provider))
+}
+
+/// Lock-free model-switch handle for root `CodingSessionBackend` instances.
+pub struct ParentModelSwitchHandle {
+    session_id: String,
+    slot: ModelSwitchSlot,
+    store: Arc<dyn SessionStore>,
+    config: Config,
+    catalog: ModelCatalog,
+    services: SessionServices,
+    provider_override: Option<Arc<dyn ModelProvider>>,
+    running: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+}
+
+impl ParentModelSwitchHandle {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        session_id: String,
+        slot: ModelSwitchSlot,
+        store: Arc<dyn SessionStore>,
+        config: Config,
+        catalog: ModelCatalog,
+        services: SessionServices,
+        provider_override: Option<Arc<dyn ModelProvider>>,
+        running: Arc<AtomicBool>,
+        paused: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            session_id,
+            slot,
+            store,
+            config,
+            catalog,
+            services,
+            provider_override,
+            running,
+            paused,
+        }
+    }
+}
+
+impl ModelSwitchHandle for ParentModelSwitchHandle {
+    fn request_model_switch(&self, model: &str) -> Result<ModelSwitchOutcome, LoomError> {
+        let (provider, params, provider_name) = resolve_model_provider(
+            model,
+            &self.config,
+            &self.catalog,
+            &self.services,
+            self.provider_override.as_ref(),
+        )?;
+        let store = self.store.clone();
+        let session_id = self.session_id.clone();
+        let switch =
+            PendingModelSwitch::new(provider, model, params).with_on_applied(Arc::new(move |m| {
+                let _ = store.append(
+                    &session_id,
+                    EntryKind::ModelChange {
+                        model: m.to_string(),
+                        provider: Some(provider_name.clone()),
+                    },
+                );
+            }));
+        if self.paused.swap(false, Ordering::SeqCst) {
+            self.slot.request_switch(switch);
+            let _ = self.store.append(
+                &self.session_id,
+                EntryKind::ModelChange {
+                    model: model.to_string(),
+                    provider: self.catalog.get(model).map(|info| info.provider.clone()),
+                },
+            );
+            return Ok(ModelSwitchOutcome::Applied {
+                model: model.to_string(),
+                woke_paused: true,
+            });
+        }
+        if self.running.load(Ordering::SeqCst) {
+            self.slot.request_switch(switch);
+            return Ok(ModelSwitchOutcome::Queued {
+                model: model.to_string(),
+            });
+        }
+        self.slot.request_switch(switch);
+        Ok(ModelSwitchOutcome::Applied {
+            model: model.to_string(),
+            woke_paused: false,
+        })
+    }
+}
+
+struct ChildModelSwitchHandle {
+    child_session_id: String,
+    parent_session_id: String,
+    host: Option<SubagentHost>,
+    registry: SubagentHostRegistry,
+    store: Arc<dyn SessionStore>,
+    config: Config,
+    catalog: ModelCatalog,
+    services: SessionServices,
+    provider_override: Option<Arc<dyn ModelProvider>>,
+}
+
+impl ModelSwitchHandle for ChildModelSwitchHandle {
+    fn request_model_switch(&self, model: &str) -> Result<ModelSwitchOutcome, LoomError> {
+        let host = self
+            .host
+            .clone()
+            .or_else(|| self.registry.host_for_parent(&self.parent_session_id))
+            .ok_or_else(|| {
+                LoomError::new(
+                    ErrorKind::InvalidRequest,
+                    format!(
+                        "parent host for child `{}` is not loaded",
+                        self.child_session_id
+                    ),
+                )
+            })?;
+        if host
+            .runtime()
+            .child_status(&self.child_session_id)
+            .is_some_and(|s| s.state.is_killed())
+        {
+            return Err(session_killed_error(&self.child_session_id));
+        }
+        let (provider, params, _provider_name) = resolve_model_provider(
+            model,
+            &self.config,
+            &self.catalog,
+            &self.services,
+            self.provider_override.as_ref(),
+        )?;
+        let switch = PendingModelSwitch::new(provider, model, params);
+        match host.request_child_model_switch(
+            &self.parent_session_id,
+            &self.child_session_id,
+            switch,
+        )? {
+            loom_subagent::ModelSwitchOutcome::Queued => Ok(ModelSwitchOutcome::Queued {
+                model: model.to_string(),
+            }),
+            loom_subagent::ModelSwitchOutcome::Applied => Ok(ModelSwitchOutcome::Applied {
+                model: model.to_string(),
+                woke_paused: false,
+            }),
+            loom_subagent::ModelSwitchOutcome::AppliedAndWoke => {
+                if let Some(ownership) = self.registry.ownership() {
+                    let desc = build_subsession_descriptor(
+                        &self.child_session_id,
+                        &self.parent_session_id,
+                        Some(&host),
+                        &self.store,
+                    );
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(async move {
+                            emit_subsession_updated(Some(&ownership), desc).await;
+                        });
+                    }
+                }
+                Ok(ModelSwitchOutcome::Applied {
+                    model: model.to_string(),
+                    woke_paused: true,
+                })
+            }
+        }
+    }
+}
+
+struct ChildSteerSink {
+    child_session_id: String,
+    parent_session_id: String,
+    host: Option<SubagentHost>,
+    registry: SubagentHostRegistry,
+}
+
+impl SteerSink for ChildSteerSink {
+    fn steer(&self, input: AgentInput) -> bool {
+        let text = input_to_text(&input);
+        if text.trim().is_empty() {
+            return false;
+        }
+        let Some(host) = self
+            .host
+            .clone()
+            .or_else(|| self.registry.host_for_parent(&self.parent_session_id))
+        else {
+            return false;
+        };
+        host.send_message_with_steer(&self.parent_session_id, &self.child_session_id, &text, true)
+            .is_ok()
+    }
+}
+
+/// Single-owner app-server [`SessionBackend`] for a child session.
+///
+/// Guarantees child RPCs (`session/subscribe`, `session/prompt`,
+/// `session/cancel`, `session/set_model`, `interaction/resolve`) always execute
+/// under the child's narrowed `ChildExecutionSpec`/tools/permissions/worktree
+/// via the owning parent [`SubagentHost`], never as a root `CodingSession`.
+pub struct ChildCodingSessionBackend {
+    child_session_id: String,
+    parent_session_id: String,
+    host: Option<SubagentHost>,
+    registry: SubagentHostRegistry,
+    store: Arc<dyn SessionStore>,
+    config: Config,
+    catalog: ModelCatalog,
+    services: SessionServices,
+    provider_override: Option<Arc<dyn ModelProvider>>,
+}
+
+impl ChildCodingSessionBackend {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        child_session_id: String,
+        parent_session_id: String,
+        host: Option<SubagentHost>,
+        registry: SubagentHostRegistry,
+        store: Arc<dyn SessionStore>,
+        config: Config,
+        catalog: ModelCatalog,
+        services: SessionServices,
+        provider_override: Option<Arc<dyn ModelProvider>>,
+    ) -> Self {
+        registry.register_child(child_session_id.clone(), parent_session_id.clone());
+        Self {
+            child_session_id,
+            parent_session_id,
+            host,
+            registry,
+            store,
+            config,
+            catalog,
+            services,
+            provider_override,
+        }
+    }
+
+    fn resolve_host(&self) -> Option<SubagentHost> {
+        self.host
+            .clone()
+            .or_else(|| self.registry.host_for_parent(&self.parent_session_id))
+    }
+
+    fn child_run_spec(
+        &self,
+        prompt: String,
+        host: &SubagentHost,
+    ) -> Result<ChildRunSpec, LoomError> {
+        let session = self.store.load(&self.child_session_id)?;
+        let meta = child_metadata(&session).ok_or_else(|| {
+            LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!(
+                    "child session `{}` is missing subagent metadata",
+                    self.child_session_id
+                ),
+            )
+        })?;
+        let definition = meta
+            .definition_spec
+            .unwrap_or_else(|| SubagentDefinition::named("subagent"));
+        let depth = meta.depth.unwrap_or(1);
+        let max_turns = definition
+            .max_turns
+            .unwrap_or(host.runtime().limits().max_turns);
+        let timeout_ms = definition.timeout_ms.filter(|&ms| ms > 0);
+        Ok(ChildRunSpec {
+            child_session_id: self.child_session_id.clone(),
+            definition,
+            depth,
+            prompt,
+            max_turns,
+            timeout_ms,
+            context_manifest: meta.context_manifest,
+        })
+    }
+}
+
+#[async_trait]
+impl SessionBackend for ChildCodingSessionBackend {
+    fn session_id(&self) -> String {
+        self.child_session_id.clone()
+    }
+
+    fn model(&self) -> Option<String> {
+        self.subsession_descriptor().and_then(|d| d.model)
+    }
+
+    fn store(&self) -> Arc<dyn SessionStore> {
+        self.store.clone()
+    }
+
+    fn set_permission_broker(&mut self, broker: Option<Arc<dyn PermissionBroker>>) {
+        if let Some(host) = self.resolve_host()
+            && host.service_grants().allow_approval_broker
+            && broker.is_some()
+        {
+            // Keep host's per-child ProtocolPermissionBroker factory active
+            // when already installed so child_session_id stays pinned.
+            let _ = broker;
+        }
+    }
+
+    fn set_user_input_broker(&mut self, _broker: Option<Arc<dyn UserInputBroker>>) {}
+
+    fn steering_handle(&self) -> Box<dyn SteerSink> {
+        Box::new(ChildSteerSink {
+            child_session_id: self.child_session_id.clone(),
+            parent_session_id: self.parent_session_id.clone(),
+            host: self.host.clone(),
+            registry: self.registry.clone(),
+        })
+    }
+
+    fn session_info(&self) -> SessionInfo {
+        let mut info = SessionInfo::default();
+        info.model = self.model();
+        info.metadata.insert(
+            "parent_session_id".to_string(),
+            serde_json::json!(self.parent_session_id),
+        );
+        info
+    }
+
+    fn models(&self) -> Vec<ModelSummary> {
+        loom_runtime::model_list_summaries(&self.catalog)
+    }
+
+    fn is_narrowed_child(&self) -> bool {
+        true
+    }
+
+    fn is_killed(&self) -> bool {
+        if let Some(host) = self.resolve_host()
+            && let Some(status) = host.runtime().child_status(&self.child_session_id)
+        {
+            return status.state.is_killed();
+        }
+        persisted_child_status(
+            self.store.as_ref(),
+            &self.parent_session_id,
+            &self.child_session_id,
+        )
+        .as_deref()
+            == Some("killed")
+    }
+
+    fn pause_reason(&self) -> Option<String> {
+        if let Some(host) = self.resolve_host()
+            && let Some(status) = host.runtime().child_status(&self.child_session_id)
+        {
+            return match status.state {
+                ChildState::Paused {
+                    reason: PauseReason::QuotaExhausted,
+                } => Some("quota_exhausted".to_string()),
+                _ => None,
+            };
+        }
+        if persisted_child_status(
+            self.store.as_ref(),
+            &self.parent_session_id,
+            &self.child_session_id,
+        )
+        .as_deref()
+            == Some("paused")
+        {
+            Some("quota_exhausted".to_string())
+        } else {
+            None
+        }
+    }
+
+    fn subsession_descriptor(&self) -> Option<SubsessionDescriptor> {
+        let host = self.resolve_host();
+        Some(build_subsession_descriptor(
+            &self.child_session_id,
+            &self.parent_session_id,
+            host.as_ref(),
+            &self.store,
+        ))
+    }
+
+    fn model_switch_handle(&self) -> Option<Arc<dyn ModelSwitchHandle>> {
+        Some(Arc::new(ChildModelSwitchHandle {
+            child_session_id: self.child_session_id.clone(),
+            parent_session_id: self.parent_session_id.clone(),
+            host: self.host.clone(),
+            registry: self.registry.clone(),
+            store: self.store.clone(),
+            config: self.config.clone(),
+            catalog: self.catalog.clone(),
+            services: self.services.clone(),
+            provider_override: self.provider_override.clone(),
+        }))
+    }
+
+    fn list_triggers(&self, prefix: Option<&str>, query: Option<&str>) -> Vec<TriggerGroup> {
+        trigger_groups_for_session(&self.registry, &self.parent_session_id, prefix, query)
+    }
+
+    async fn run_turn(
+        &mut self,
+        input: AgentInput,
+        cancel: CancellationToken,
+        on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+    ) -> Result<AgentEndReason, LoomError> {
+        if self.is_killed() {
+            return Err(session_killed_error(&self.child_session_id));
+        }
+        let host = self.resolve_host().ok_or_else(|| {
+            LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!(
+                    "parent session `{}` must be loaded before messaging child `{}`",
+                    self.parent_session_id, self.child_session_id
+                ),
+            )
+        })?;
+        let text = input_to_text(&input);
+        if text.trim().is_empty() {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                "child input must not be empty",
+            ));
+        }
+        // If a background execution is already running for this child, queue
+        // the message into that active run rather than starting a second loop.
+        if host
+            .runtime()
+            .child_status(&self.child_session_id)
+            .is_some_and(|s| s.state.is_running())
+        {
+            host.send_message_with_steer(
+                &self.parent_session_id,
+                &self.child_session_id,
+                &text,
+                false,
+            )?;
+            return Ok(AgentEndReason::Completed);
+        }
+
+        let spec = self.child_run_spec(text, &host)?;
+        let child_name = self
+            .store
+            .load(&self.child_session_id)
+            .ok()
+            .and_then(|s| child_metadata(&s))
+            .and_then(|m| m.name);
+        if !host.runtime().ensure_tracked_child(
+            &self.child_session_id,
+            &self.parent_session_id,
+            Some(&spec.definition),
+            spec.depth,
+            child_name,
+            ChildState::Running,
+            ChildPhase::Starting,
+        ) {
+            return Err(session_killed_error(&self.child_session_id));
+        }
+        let ownership = self.registry.ownership();
+        emit_subsession_updated(
+            ownership.as_deref(),
+            build_subsession_descriptor(
+                &self.child_session_id,
+                &self.parent_session_id,
+                Some(&host),
+                &self.store,
+            ),
+        )
+        .await;
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
+        let _sink_guard = host.set_child_turn_event_tx(&self.child_session_id, tx);
+        let run_future = host.resume_child_with_worktree_deferred(&spec, cancel.clone(), None);
+        tokio::pin!(run_future);
+        let result = loop {
+            tokio::select! {
+                maybe_event = rx.recv() => {
+                    if let Some(event) = maybe_event {
+                        on_event(&event);
+                    }
+                }
+                outcome = &mut run_future => {
+                    break outcome;
+                }
+            }
+        };
+        while let Ok(event) = rx.try_recv() {
+            on_event(&event);
+        }
+        drop(_sink_guard);
+
+        let (final_state, return_val) = match &result {
+            Ok(_) => (ChildState::Idle, Ok(AgentEndReason::Completed)),
+            Err(err) if err.kind == ErrorKind::QuotaExhausted => (
+                ChildState::Paused {
+                    reason: PauseReason::QuotaExhausted,
+                },
+                Err(err.clone()),
+            ),
+            Err(err) if err.kind == ErrorKind::ToolTimeout => {
+                (ChildState::TimedOut, Err(err.clone()))
+            }
+            Err(err) if err.kind == ErrorKind::Cancelled => {
+                (ChildState::Interrupted, Ok(AgentEndReason::Cancelled))
+            }
+            Err(err) => (ChildState::Failed, Err(err.clone())),
+        };
+        host.runtime().update_child_state(
+            &self.child_session_id,
+            final_state,
+            ChildPhase::Finished,
+        );
+        emit_subsession_updated(
+            ownership.as_deref(),
+            build_subsession_descriptor(
+                &self.child_session_id,
+                &self.parent_session_id,
+                Some(&host),
+                &self.store,
+            ),
+        )
+        .await;
+        return_val
+    }
+
+    async fn compact(&mut self) -> Result<bool, LoomError> {
+        if self.is_killed() {
+            return Err(session_killed_error(&self.child_session_id));
+        }
+        Ok(false)
+    }
+}

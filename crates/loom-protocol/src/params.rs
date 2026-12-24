@@ -143,6 +143,9 @@ pub struct SessionCreateParams {
     /// Optional workspace directory for the new session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// Optional host-defined session profile name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -272,7 +275,14 @@ pub struct ExtensionReloadParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct SessionListParams {}
+pub struct SessionListParams {
+    /// When set, return only sessions whose parent matches this session id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    /// When `false` (and `parent_session_id` is unset), exclude child sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_children: Option<bool>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSetModelParams {
@@ -297,6 +307,9 @@ pub struct SessionForkParams {
     pub session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_entry_id: Option<String>,
+    /// Optional host-defined session profile name for the forked session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_request_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

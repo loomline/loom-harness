@@ -10,6 +10,8 @@ pub mod methods;
 pub mod params;
 pub mod results;
 pub mod schema;
+pub mod subsession;
+pub mod triggers;
 pub mod ui;
 pub mod ui_descriptors;
 
@@ -58,6 +60,8 @@ pub use results::{
     SessionSubscribeResult, SessionSwitchLeafResult, SessionTreeNode, SessionTreeResult,
     SessionUnsubscribeResult, Snapshot, SnapshotMessage,
 };
+pub use subsession::{SubsessionDescriptor, SubsessionPhase, SubsessionState};
+pub use triggers::{TriggerGroup, TriggerItem, TriggerKind, TriggerListParams, TriggerListResult};
 
 /// Re-exported core contract types so protocol-only clients (such as the
 /// terminal frontend) do not need a direct `loom-core` dependency.

@@ -1,0 +1,359 @@
+mod ops;
+mod stream;
+
+use std::collections::HashMap;
+use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Mutex as StdMutex};
+
+use loom_protocol::SessionEventParams;
+use loom_protocol::error_codes;
+use loom_protocol::jsonrpc::{Request, RpcError};
+use loom_protocol::params::{InteractionResolveParams, SessionCreateParams, SessionReadParams};
+use loom_protocol::results::{
+    InteractionResolveResult, InteractionResolveStatus, SessionIdResult, SessionReadResult,
+};
+use loom_protocol::ui::{ExtensionUiResolveParams, ExtensionUiResolveResult, ExtensionUiResponse};
+use loom_session::SessionStore;
+use serde_json::Value;
+use tokio::sync::Mutex as AsyncMutex;
+
+use super::{parse_params, parse_params_or_default, to_value};
+use crate::backend::{BackendRequest, ChildEventSerializer, SessionBackend};
+use crate::broker::{ProtocolPermissionBroker, resolve_interaction_authoritative};
+use crate::error::{map_loom_error, map_session_error};
+use crate::extension_ui::{ExtensionUiShared, ProtocolExtensionUiBroker};
+use crate::ownership::cold_read_snapshot;
+use crate::runtime::{RuntimeShared, SessionRuntime, apply_context_info, latest_session_name};
+use crate::server::ConnectionState;
+use crate::translate::Translator;
+
+pub(super) use ops::{cancel, compact, prompt};
+pub(super) use stream::{continue_work, load, subscribe, unsubscribe};
+
+pub(super) async fn get_registered(
+    state: &Arc<ConnectionState>,
+    session_id: &str,
+) -> Option<Arc<SessionRuntime>> {
+    state.ownership.get(session_id).await
+}
+
+/// Builds a runtime around a backend, optionally resolving stale pending
+/// interactions inherited from a previous process before the snapshot is
+/// served (no historical events are emitted for those resolutions).
+async fn create_runtime(
+    state: &ConnectionState,
+    mut backend: Box<dyn SessionBackend>,
+    _load_stale: bool,
+) -> Result<Arc<SessionRuntime>, loom_core::LoomError> {
+    let session_id = backend.session_id();
+    let store: Arc<dyn SessionStore> = backend.store();
+    let model = backend.model();
+    let usage = backend.usage_summary();
+    let mut info = backend.session_info();
+    if info.model.is_none() {
+        info.model = model.clone();
+    }
+    if info.name.is_none() {
+        info.name = store
+            .load(&session_id)
+            .ok()
+            .and_then(|session| latest_session_name(&session));
+    }
+    let context_window = backend.context_window();
+    let context_usage = backend.context_usage();
+    apply_context_info(&mut info, context_window, context_usage);
+    let approval_recorder = backend.approval_recorder();
+    let extensions_enabled = state.config.capabilities.extensions;
+    let extension_ui_enabled = state.config.capabilities.extension_ui_enabled();
+    let commands = backend.list_commands(&session_id).await;
+    let extensions = if extensions_enabled {
+        backend.list_extensions(&session_id).await
+    } else {
+        Ok((0, Vec::new()))
+    };
+    let models = backend.models();
+    let active_work = backend.active_work();
+    let (initial_ui_state, initial_resources) = if extension_ui_enabled {
+        let (initial_descriptors, initial_render_descriptors) = backend.client_ui_state();
+        let ui_state =
+            crate::runtime::normalize_ui_state(initial_descriptors, initial_render_descriptors);
+        let mut resources = backend.ui_resources();
+        resources.sort_by(|left, right| left.uri.cmp(&right.uri));
+        resources.dedup_by(|left, right| left.uri == right.uri);
+        if loom_protocol::ui_descriptors::validate_ui_resources(&resources).is_err() {
+            resources.clear();
+        }
+        (ui_state, resources)
+    } else {
+        (None, Vec::new())
+    };
+    let shared = Arc::new(
+        RuntimeShared::with_ownership_and_journal(
+            session_id.clone(),
+            store,
+            state.ownership.clone(),
+            state.config.max_journal_events,
+            model,
+            state.config.journal_dir.as_deref(),
+            usage,
+        )?
+        .with_child_event_seqs(state.child_event_seqs.clone())
+        .with_interaction_timeout(state.config.interaction_timeout),
+    );
+    shared.sync_from_backend(backend.as_ref());
+    shared.set_model_switch_handle(backend.model_switch_handle());
+    let sink_shared = shared.clone();
+    {
+        let mut runtime_state = shared.state.lock().await;
+        runtime_state.commands = Some(commands);
+        runtime_state.extensions = Some(extensions);
+        runtime_state.models = Some(models);
+        runtime_state.info = info;
+        runtime_state.context_window = context_window;
+        runtime_state.approval_recorder = approval_recorder;
+        runtime_state.active_work = active_work;
+        if let Some((descriptors, render_descriptors)) = initial_ui_state {
+            runtime_state.ui_descriptors = descriptors;
+            runtime_state.ui_render_descriptors = render_descriptors;
+        }
+        runtime_state.ui_resources = initial_resources;
+    }
+    let broker = Arc::new(ProtocolPermissionBroker::new(shared.clone()));
+    backend.set_permission_broker(Some(broker.clone()));
+    backend.set_user_input_broker(Some(broker));
+    backend.set_user_input_pending_flag(shared.user_input_pending.clone());
+    // Attach a runtime-owned extension UI broker when extensions and UI
+    // descriptors are enabled so multi-client fan-out and resolution stay
+    // independent of the connection that created the session.
+    let extension_ui = if extension_ui_enabled {
+        let runtime_ui = Arc::new(
+            ExtensionUiShared::new(
+                state.outbound.clone(),
+                loom_core::CancellationToken::new(),
+                state.config.extension_ui_timeout,
+            )
+            .with_ownership(state.ownership.clone()),
+        );
+        runtime_ui.set_capabilities(state.extension_ui.capabilities());
+        backend.set_extension_ui_broker(Some(Arc::new(ProtocolExtensionUiBroker::with_runtime(
+            runtime_ui.clone(),
+            session_id.clone(),
+            shared.clone(),
+        ))));
+        Some(runtime_ui)
+    } else {
+        None
+    };
+    let runtime = Arc::new(SessionRuntime {
+        shared,
+        backend: AsyncMutex::new(backend),
+        extension_ui,
+        extensions_enabled,
+        background_tasks: StdMutex::new(Vec::new()),
+    });
+    // Wake listener is always active so background tasks and subagents wake
+    // the session even when extensions are disabled.
+    let wake_rx = {
+        let (wake_tx, wake_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let mut backend = runtime.backend.lock().await;
+        backend.set_wake_notifier(Arc::new(move || {
+            let _ = wake_tx.send(());
+        }));
+        wake_rx
+    };
+    let (child_tx, mut child_rx) = tokio::sync::mpsc::unbounded_channel::<SessionEventParams>();
+    let translators = Arc::new(StdMutex::new(HashMap::<String, Translator>::new()));
+    {
+        let mut backend = runtime.backend.lock().await;
+        backend.set_child_event_serializer(Arc::new(ConnectionChildEventSerializer {
+            lock: state.child_event_sync.clone(),
+        }));
+        let sink_translators = Arc::clone(&translators);
+        let sink_tx = child_tx.clone();
+        backend.set_child_event_sink(Arc::new(move |child_session_id, event| {
+            // Translation and sequence assignment run synchronously inside the
+            // backend's serializer critical section so a history snapshot and
+            // the forwarded cursor are consistent with persisted messages.
+            let translated = {
+                let mut map = sink_translators
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let translator = map.entry(child_session_id.clone()).or_insert_with(|| {
+                    Translator::for_child(child_session_id.clone(), Arc::new(AtomicUsize::new(0)))
+                });
+                translator.translate(&event)
+            };
+            for protocol_event in translated {
+                if let Some(params) =
+                    sink_shared.prepare_child_event(&child_session_id, protocol_event)
+                {
+                    let _ = sink_tx.send(params);
+                }
+            }
+        }));
+    }
+    // The listener holds only a weak runtime handle: the notifier sender lives
+    // inside the backend inside the runtime, so dropping the runtime closes the
+    // channel and ends this task.
+    let wake_task = {
+        let mut wake_rx = wake_rx;
+        let weak = Arc::downgrade(&runtime);
+        tokio::spawn(async move {
+            while wake_rx.recv().await.is_some() {
+                let Some(runtime) = weak.upgrade() else {
+                    break;
+                };
+                crate::turn::handle_wake_signal(&runtime).await;
+            }
+        })
+    };
+    // Child/subagent events are translated per child session and forwarded
+    // without registering a runtime or touching the parent's journal.
+    let child_weak = Arc::downgrade(&runtime);
+    let child_task = tokio::spawn(async move {
+        while let Some(params) = child_rx.recv().await {
+            let Some(runtime) = child_weak.upgrade() else {
+                break;
+            };
+            let shared = runtime.shared.clone();
+            drop(runtime);
+            shared.send_child_event(params).await;
+        }
+    });
+    {
+        let mut tasks = runtime
+            .background_tasks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        tasks.push(wake_task);
+        tasks.push(child_task);
+    }
+    Ok(runtime)
+}
+
+struct ConnectionChildEventSerializer {
+    lock: Arc<StdMutex<()>>,
+}
+
+impl ChildEventSerializer for ConnectionChildEventSerializer {
+    fn serialize(&self, run: &mut dyn FnMut()) {
+        let _guard = self.lock.lock().unwrap_or_else(|error| error.into_inner());
+        run();
+    }
+}
+
+/// Returns the live owning runtime for `session_id` (`Attach` mode), or
+/// cold-loads it through the backend factory (`ResumeLoad` mode) without
+/// starting turns or executing tools.
+pub(in crate::handlers) async fn load_or_get(
+    state: &Arc<ConnectionState>,
+    session_id: &str,
+) -> Result<Arc<SessionRuntime>, RpcError> {
+    let mut sessions = state.ownership.lock_owners().await;
+    if let Some(runtime) = sessions.get(session_id) {
+        if runtime.shared.is_deleting() {
+            return Err(RpcError::session_not_found(session_id));
+        }
+        return Ok(runtime.clone());
+    }
+    if state.ownership.is_deleting(session_id).await {
+        return Err(RpcError::session_not_found(session_id));
+    }
+    let backend = (state.factory)(BackendRequest {
+        session_id: Some(session_id.to_string()),
+        model: None,
+        cwd: None,
+        profile: None,
+        capabilities: state.config.capabilities.clone(),
+    })
+    .map_err(map_session_error)?;
+    let runtime = create_runtime(state, backend, true)
+        .await
+        .map_err(map_session_error)?;
+    let actual_id = runtime.shared.session_id.clone();
+    sessions.insert(actual_id, runtime.clone());
+    Ok(runtime)
+}
+
+pub(super) async fn create(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+) -> Result<Value, RpcError> {
+    let params: SessionCreateParams = parse_params_or_default(request)?;
+    let backend = (state.factory)(BackendRequest {
+        session_id: None,
+        model: params.model,
+        cwd: params.cwd,
+        profile: params.profile,
+        capabilities: state.config.capabilities.clone(),
+    })
+    .map_err(|error| map_loom_error(error, error_codes::INTERNAL_ERROR))?;
+    let runtime = create_runtime(state, backend, false)
+        .await
+        .map_err(map_session_error)?;
+    let session_id = runtime.shared.session_id.clone();
+    state.ownership.insert(session_id.clone(), runtime).await;
+    state.ensure_subscribed(&session_id).await;
+    to_value(SessionIdResult { session_id })
+}
+
+/// Pure cold read (`session/read`): reads directly from `SessionStore` without
+/// creating a live runtime owner, acquiring a writer lease, or running any
+/// side effects.
+pub(super) async fn read(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+) -> Result<Value, RpcError> {
+    let params: SessionReadParams = parse_params(request)?;
+    let store = super::control::resolve_store_for(state, &params.session_id).await?;
+    let mut snapshot = cold_read_snapshot(store.as_ref(), &params.session_id)?;
+    super::subsession::enrich_cold_snapshot(state, &mut snapshot).await;
+    to_value(SessionReadResult { snapshot })
+}
+
+/// Resolves a pending extension UI request. Runs without backend or runtime
+/// locks so a backend blocked in `wait` under its own lock can be released.
+pub(super) async fn resolve_extension_ui(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+) -> Result<Value, RpcError> {
+    let params: ExtensionUiResolveParams = parse_params(request)?;
+    let response = ExtensionUiResponse {
+        action: params.action,
+        values: params.values,
+    };
+    let ui = state
+        .ownership
+        .get(&params.session_id)
+        .await
+        .and_then(|runtime| runtime.extension_ui.clone())
+        .unwrap_or_else(|| state.extension_ui.clone());
+    let resolved = ui
+        .resolve(&params.session_id, &params.request_id, response)
+        .map_err(|error| map_loom_error(error, error_codes::INVALID_PARAMS))?;
+    to_value(ExtensionUiResolveResult {
+        request_id: params.request_id,
+        resolved,
+    })
+}
+
+pub(super) async fn resolve_interaction(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+) -> Result<Value, RpcError> {
+    let params: InteractionResolveParams = parse_params(request)?;
+    let Some(shared) = state.ownership.get_shared(&params.session_id).await else {
+        return to_value(InteractionResolveResult {
+            interaction_id: params.interaction_id,
+            status: InteractionResolveStatus::Unknown,
+        });
+    };
+    let status = resolve_interaction_authoritative(&shared, &params)
+        .await
+        .map_err(|error| map_loom_error(error, error_codes::INTERNAL_ERROR))?
+        .unwrap_or(InteractionResolveStatus::Unknown);
+    to_value(InteractionResolveResult {
+        interaction_id: params.interaction_id,
+        status,
+    })
+}

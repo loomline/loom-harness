@@ -67,6 +67,9 @@ fn snapshot(session_id: &str, name: Option<&str>) -> Snapshot {
         branch_id: None,
         head: None,
         status: SessionStatus::Idle,
+        pause_reason: None,
+        subsession: None,
+        subsessions: Vec::new(),
         active_turn: None,
         active_work: None,
         info: {

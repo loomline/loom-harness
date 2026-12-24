@@ -57,3 +57,14 @@ pub fn map_store_error(error: LoomError) -> RpcError {
 pub fn internal_error(message: impl Into<String>) -> RpcError {
     RpcError::new(error_codes::INTERNAL_ERROR, message)
 }
+
+/// Returns the canonical read-only rejection error for mutating RPCs targeting
+/// a permanently killed session (`-32003 INVALID_STATE`, `reason = "session_killed"`).
+pub fn session_killed_error(session_id: &str) -> RpcError {
+    let error = LoomError::new(
+        ErrorKind::InvalidRequest,
+        format!("session {session_id} has been killed and is read-only"),
+    )
+    .with_details(serde_json::json!({ "reason": "session_killed" }));
+    RpcError::with_error_info(error_codes::INVALID_STATE, error)
+}

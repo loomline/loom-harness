@@ -143,6 +143,58 @@ impl CodingSession {
         self.host.state().subagent()
     }
 
+    pub fn task_registry(&self) -> &Arc<loom_tasks::TaskRegistry> {
+        self.host.state().task_registry()
+    }
+
+    pub fn profile(&self) -> Option<loom_subagent::SubagentDefinition> {
+        self.host.state().profile()
+    }
+
+    /// Apply a resolved main-agent profile definition (prompt, tools,
+    /// disallowed_tools, read_only, thought_level, narrowing-only
+    /// permission_mode, model, and color metadata) to this live session.
+    pub fn apply_profile(
+        &mut self,
+        profile: &loom_subagent::SubagentDefinition,
+        override_model: bool,
+    ) -> Result<(), LoomError> {
+        self.host.state().set_profile(Some(profile.clone()));
+        if override_model && let Some(model_spec) = profile.model.as_deref() {
+            let model_id = model_spec
+                .split_once('/')
+                .map(|(_, id)| id)
+                .unwrap_or(model_spec);
+            if self.model_info_for(model_id).is_some() {
+                self.host.session_mut().switch_model(model_id)?;
+            }
+        }
+        if let Some(level) = profile.thought_level.as_deref() {
+            self.host.session_mut().set_thinking_level(level)?;
+        }
+        if let Some(requested_mode) = &profile.permission_mode {
+            let current = self.permission_mode();
+            if crate::permission::mode_restrictiveness(requested_mode)
+                > crate::permission::mode_restrictiveness(current)
+            {
+                self.host
+                    .session_mut()
+                    .set_permission_mode(requested_mode.clone())?;
+            }
+        }
+        self.host.session_mut().rebuild_agent()?;
+        self.sync_config();
+        Ok(())
+    }
+
+    pub(crate) fn model_switch_slot(&self) -> loom_core::ModelSwitchSlot {
+        self.host.session().model_switch_slot()
+    }
+
+    pub(crate) fn provider_override(&self) -> Option<Arc<dyn loom_core::ModelProvider>> {
+        self.host.state().provider_override()
+    }
+
     /// Shared session store backing this session (used by hosts such as the
     /// app-server to persist interactions and read transcripts).
     pub fn store(&self) -> Arc<dyn SessionStore> {

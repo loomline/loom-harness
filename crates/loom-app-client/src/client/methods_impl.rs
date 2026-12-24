@@ -27,6 +27,7 @@ use loom_protocol::results::{
     SessionSetThinkingResult, SessionSubscribeResult, SessionSwitchLeafResult, SessionTreeResult,
     SessionUnsubscribeResult,
 };
+use loom_protocol::triggers::{TriggerListParams, TriggerListResult};
 use loom_protocol::ui::{ExtensionUiAction, ExtensionUiResolveParams, ExtensionUiResolveResult};
 use serde_json::Value;
 use uuid::Uuid;
@@ -69,6 +70,7 @@ impl AppClient {
                     Some(&SessionCreateParams {
                         model: Some(model),
                         cwd: None,
+                        profile: None,
                     }),
                 )
                 .await
@@ -94,9 +96,19 @@ impl AppClient {
             Some(&SessionCreateParams {
                 model,
                 cwd: cwd.map(str::to_string),
+                profile: None,
             }),
         )
         .await
+    }
+
+    /// Create a session with full parameters (including optional `profile`).
+    pub async fn session_create_with_params(
+        &self,
+        params: SessionCreateParams,
+    ) -> Result<SessionIdResult, ClientError> {
+        self.request_typed(methods::SESSION_CREATE, Some(&params))
+            .await
     }
 
     pub async fn session_load(&self, session_id: &str) -> Result<SessionLoadResult, ClientError> {
@@ -251,6 +263,16 @@ impl AppClient {
             .await
     }
 
+    /// Lists sessions filtered by optional `parent_session_id` or
+    /// `include_children`.
+    pub async fn session_list_with_params(
+        &self,
+        params: loom_protocol::params::SessionListParams,
+    ) -> Result<SessionListResult, ClientError> {
+        self.request_typed(methods::SESSION_LIST, Some(&params))
+            .await
+    }
+
     pub async fn session_set_model(
         &self,
         session_id: &str,
@@ -301,9 +323,21 @@ impl AppClient {
         session_id: &str,
         from_entry_id: Option<&str>,
     ) -> Result<SessionForkResult, ClientError> {
+        self.session_fork_with_profile(session_id, from_entry_id, None)
+            .await
+    }
+
+    /// Forks a session with an optional host-defined profile name.
+    pub async fn session_fork_with_profile(
+        &self,
+        session_id: &str,
+        from_entry_id: Option<&str>,
+        profile: Option<&str>,
+    ) -> Result<SessionForkResult, ClientError> {
         let params = SessionForkParams {
             session_id: session_id.to_string(),
             from_entry_id: from_entry_id.map(str::to_string),
+            profile: profile.map(str::to_string),
             client_request_id: None,
             expected_revision: None,
         };
@@ -587,6 +621,15 @@ impl AppClient {
             limit,
         };
         self.request_typed(methods::FILES_SEARCH, Some(&params))
+            .await
+    }
+
+    /// Lists host-supplied trigger/mention completion groups for `session_id`.
+    pub async fn trigger_list(
+        &self,
+        params: TriggerListParams,
+    ) -> Result<TriggerListResult, ClientError> {
+        self.request_typed(methods::TRIGGER_LIST, Some(&params))
             .await
     }
 

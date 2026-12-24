@@ -670,6 +670,7 @@ impl SubagentHost {
                     Ok(())
                 })();
                 if step.is_ok() {
+                    self.emit_child_turn_event(child_session_id, &event);
                     notifications.emit_child_event(child_session_id, &event);
                 }
                 step

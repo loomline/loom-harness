@@ -652,6 +652,89 @@ impl SubagentRuntime {
         })
     }
 
+    /// Update a tracked child's lifecycle state and phase from an external
+    /// single-owner session driver (refusing to transition out of `Killed`).
+    /// Returns `false` if the child is unknown or permanently killed.
+    pub fn update_child_state(
+        &self,
+        child_session_id: &str,
+        state: ChildState,
+        phase: ChildPhase,
+    ) -> bool {
+        let mut children = self.inner.lock_children();
+        let Some(child) = children.get_mut(child_session_id) else {
+            return false;
+        };
+        if child.state == ChildState::Killed {
+            return false;
+        }
+        child.state = state;
+        child.phase = phase;
+        if phase == ChildPhase::Finished {
+            child.cancel = None;
+            child.finishing = false;
+        }
+        true
+    }
+
+    /// Track an existing child session (or refresh its metadata) when an
+    /// external single-owner session driver starts a turn on a cold child.
+    /// Returns `false` if the child is already permanently `Killed`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_tracked_child(
+        &self,
+        child_session_id: &str,
+        parent_session_id: &str,
+        definition: Option<&SubagentDefinition>,
+        depth: usize,
+        name: Option<String>,
+        state: ChildState,
+        phase: ChildPhase,
+    ) -> bool {
+        let mut children = self.inner.lock_children();
+        if let Some(child) = children.get_mut(child_session_id) {
+            if child.state == ChildState::Killed {
+                return false;
+            }
+            child.state = state;
+            child.phase = phase;
+            if phase == ChildPhase::Finished {
+                child.cancel = None;
+                child.finishing = false;
+            }
+            return true;
+        }
+        let capability = definition
+            .map(ChildCapabilityProfile::from_definition)
+            .unwrap_or_default();
+        let definition_name = definition
+            .map(|d| d.name.trim())
+            .filter(|n| !n.is_empty())
+            .map(str::to_string);
+        children.insert(
+            child_session_id.to_string(),
+            TrackedChild {
+                state,
+                phase,
+                parent_session_id: parent_session_id.to_string(),
+                definition_name,
+                depth,
+                name,
+                capability,
+                run_id: 1,
+                run_seq: 1,
+                stop_requested: false,
+                stop_mode: None,
+                finishing: false,
+                cancel: None,
+                setup: None,
+                pending_resumes: VecDeque::new(),
+                resumable: true,
+            },
+        );
+        true
+    }
+
     /// Queue input for delivery at the next safe boundary when a child is
     /// running, or resume/wake it immediately when `Idle`, `Paused`, or
     /// error-terminal.

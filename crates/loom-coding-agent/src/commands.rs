@@ -25,6 +25,7 @@ pub(crate) const MODE_DESCRIPTION: &str = "Show or set the permission mode";
 pub(crate) const PLAN_DESCRIPTION: &str = "Show the plan or toggle plan mode";
 pub(crate) const EXT_DESCRIPTION: &str = "Manage extension packages";
 pub(crate) const TASKS_DESCRIPTION: &str = "List or stop background tasks";
+pub(crate) const AGENTS_DESCRIPTION: &str = "Inspect and manage subagents";
 pub(crate) const MODEL_DESCRIPTION: &str = "Show or switch the model";
 pub(crate) const NEW_DESCRIPTION: &str = "Start a new session";
 pub(crate) const SESSIONS_DESCRIPTION: &str = "List, resume, rename, or delete sessions";
@@ -90,6 +91,14 @@ fn coding_commands() -> Vec<CodingCommand> {
             hint: Some("[list|stop <task_id>]"),
             output_action: CommandOutputAction::Display,
             action: None,
+        },
+        CodingCommand {
+            name: "agents",
+            description: AGENTS_DESCRIPTION,
+            kind: CommandKind::Extension,
+            hint: Some("[list]"),
+            output_action: CommandOutputAction::Display,
+            action: action(CommandActionKind::InspectSubsessions),
         },
         CodingCommand {
             name: "model",

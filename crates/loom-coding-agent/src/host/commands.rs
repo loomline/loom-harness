@@ -21,8 +21,8 @@ use loom_runtime::session::CommandHandler;
 use crate::builtin_policy::BuiltinDisableSet;
 use crate::builtins::{BUILTIN_GENERATION, MCP_COMMAND_DESCRIPTION, builtin_extension_infos};
 use crate::commands::{
-    EXT_DESCRIPTION, INIT_DESCRIPTION, INIT_PROMPT, MODE_DESCRIPTION, PLAN_DESCRIPTION,
-    TASKS_DESCRIPTION,
+    AGENTS_DESCRIPTION, EXT_DESCRIPTION, INIT_DESCRIPTION, INIT_PROMPT, MODE_DESCRIPTION,
+    PLAN_DESCRIPTION, TASKS_DESCRIPTION,
 };
 use crate::ext_commands;
 
@@ -226,7 +226,65 @@ pub(crate) fn coding_command_handlers(
             Arc::new(TasksCommandHandler::new(state.clone())),
         );
     }
+    if !disabled.is_command("agents") {
+        handlers.insert(
+            "agents".to_string(),
+            Arc::new(AgentsCommandHandler::new(state.clone())),
+        );
+    }
     handlers
+}
+
+pub(crate) struct AgentsCommandHandler {
+    state: CodingHostState,
+}
+
+impl AgentsCommandHandler {
+    pub(crate) fn new(state: CodingHostState) -> Self {
+        Self { state }
+    }
+}
+
+fn format_agents_report(state: &CodingHostState, session_id: &str) -> String {
+    let children = state.subagent().runtime().list_children(Some(session_id));
+    if children.is_empty() {
+        return "no subagents".to_string();
+    }
+    children
+        .into_iter()
+        .map(|child| {
+            let label = child
+                .name
+                .or(child.definition)
+                .unwrap_or_else(|| child.child_session_id.clone());
+            format!(
+                "{} ({}) [{}]",
+                label,
+                child.child_session_id,
+                child.state.as_str()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[async_trait]
+impl CommandHandler for AgentsCommandHandler {
+    fn description(&self) -> &str {
+        AGENTS_DESCRIPTION
+    }
+
+    async fn handle(&self, args: &str) -> Result<String, LoomError> {
+        let trimmed = args.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("list") {
+            let session_id = self.state.session_id();
+            return Ok(format_agents_report(&self.state, &session_id));
+        }
+        Err(LoomError::new(
+            ErrorKind::InvalidRequest,
+            "usage: /agents [list]",
+        ))
+    }
 }
 
 pub(crate) struct TasksCommandHandler {
@@ -317,7 +375,9 @@ pub(crate) async fn run_host_builtin_command(
     name: &str,
     args: &str,
 ) -> Result<Option<String>, LoomError> {
-    if !matches!(name, "init" | "mode" | "plan" | "ext" | "tasks") || disabled.is_command(name) {
+    if !matches!(name, "init" | "mode" | "plan" | "ext" | "tasks" | "agents")
+        || disabled.is_command(name)
+    {
         return Ok(None);
     }
     let arg = args.trim();
@@ -412,6 +472,17 @@ pub(crate) async fn run_host_builtin_command(
                         ));
                     }
                 }
+            }
+        }
+        "agents" => {
+            if arg.is_empty() || arg.eq_ignore_ascii_case("list") {
+                let session_id = session.session_id().to_string();
+                format_agents_report(state, &session_id)
+            } else {
+                return Err(LoomError::new(
+                    ErrorKind::InvalidRequest,
+                    "usage: /agents [list]",
+                ));
             }
         }
         "tasks" => {

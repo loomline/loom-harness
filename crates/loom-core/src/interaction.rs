@@ -40,6 +40,10 @@ pub struct PendingInteraction {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invocation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<String>,
@@ -63,6 +67,8 @@ impl PendingInteraction {
             id: id.into(),
             kind,
             session_id: None,
+            parent_session_id: None,
+            source_label: None,
             invocation_id: None,
             operation_id: None,
             attempt: None,
@@ -76,6 +82,16 @@ impl PendingInteraction {
 
     pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
         self.session_id = Some(session_id.into());
+        self
+    }
+
+    pub fn with_parent_session_id(mut self, parent_session_id: impl Into<String>) -> Self {
+        self.parent_session_id = Some(parent_session_id.into());
+        self
+    }
+
+    pub fn with_source_label(mut self, source_label: impl Into<String>) -> Self {
+        self.source_label = Some(source_label.into());
         self
     }
 

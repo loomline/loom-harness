@@ -9,6 +9,7 @@ use loom_core::{CancellationToken, ErrorKind, ErrorPhase, LoomError};
 use loom_protocol::jsonrpc::{Incoming, Notification, Request, RequestId, Response, RpcError};
 use loom_protocol::methods;
 use loom_protocol::results::{ModelSummary, SessionListEntry};
+use loom_protocol::triggers::TriggerGroup;
 use loom_session::{Session, SessionStore};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
@@ -29,6 +30,15 @@ pub type ModelListSource = Arc<dyn Fn() -> Vec<ModelSummary> + Send + Sync>;
 /// Hosts use it to supply relationship or metadata fields (for example a
 /// parent session id) without app-server knowing host record conventions.
 pub type SessionListDecorator = Arc<dyn Fn(&Session, &mut SessionListEntry) + Send + Sync>;
+
+/// Host hook that enriches `session/list` entries with live in-memory state
+/// after stored session metadata and owned `SubsessionDescriptor`s are merged.
+pub type LiveSessionDecorator = Arc<dyn Fn(&mut SessionListEntry) + Send + Sync>;
+
+/// Host hook supplying trigger/mention completion groups for `trigger/list`.
+/// Receives `(session_id, prefix, query)`.
+pub type TriggerProvider =
+    Arc<dyn Fn(&str, Option<&str>, Option<&str>) -> Vec<TriggerGroup> + Send + Sync>;
 
 /// Server runtime configuration. Defaults are chosen for a single local
 /// client; tests may override capacities and limits.
@@ -69,6 +79,10 @@ pub struct ServerConfig {
     /// Optional host hook decorating `session/list` entries from stored
     /// sessions.
     pub session_list_decorator: Option<SessionListDecorator>,
+    /// Optional host hook enriching `session/list` entries with live state.
+    pub live_session_decorator: Option<LiveSessionDecorator>,
+    /// Optional host provider supplying trigger/mention groups for `trigger/list`.
+    pub trigger_provider: Option<TriggerProvider>,
     /// Capability gates registered together with custom method handlers.
     pub method_gates: std::collections::BTreeMap<String, MethodGate>,
     /// Server-level session ownership registry shared across connections.
@@ -96,6 +110,8 @@ impl ServerConfig {
             method_handlers: HashMap::new(),
             ignored_search_names: Vec::new(),
             session_list_decorator: None,
+            live_session_decorator: None,
+            trigger_provider: None,
             method_gates: std::collections::BTreeMap::new(),
             ownership: Arc::new(SessionOwnershipRegistry::new()),
             interaction_timeout: None,
@@ -172,6 +188,18 @@ impl ServerConfig {
     /// Installs the host hook that decorates `session/list` entries.
     pub fn with_session_list_decorator(mut self, decorator: SessionListDecorator) -> Self {
         self.session_list_decorator = Some(decorator);
+        self
+    }
+
+    /// Installs the host hook that enriches `session/list` entries with live state.
+    pub fn with_live_session_decorator(mut self, decorator: LiveSessionDecorator) -> Self {
+        self.live_session_decorator = Some(decorator);
+        self
+    }
+
+    /// Installs the host provider backing `trigger/list`.
+    pub fn with_trigger_provider(mut self, provider: TriggerProvider) -> Self {
+        self.trigger_provider = Some(provider);
         self
     }
 

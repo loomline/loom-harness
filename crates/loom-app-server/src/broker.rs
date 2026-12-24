@@ -52,6 +52,12 @@ impl PermissionBroker for ProtocolPermissionBroker {
         .with_session_id(&self.shared.session_id)
         .with_argument_digest(digest)
         .with_suggestions(request.suggestions.clone());
+        if let Some(parent_session_id) = self.shared.parent_session_id() {
+            interaction = interaction.with_parent_session_id(parent_session_id);
+        }
+        if let Some(source_label) = self.shared.source_label() {
+            interaction = interaction.with_source_label(source_label);
+        }
         if let Some(reason) = request.reason.clone() {
             interaction = interaction.with_reason(reason);
         }
@@ -138,6 +144,12 @@ impl ProtocolPermissionBroker {
         let mut interaction =
             PendingInteraction::user_input_with_options(interaction_id.clone(), prompt, options)
                 .with_session_id(&self.shared.session_id);
+        if let Some(parent_session_id) = self.shared.parent_session_id() {
+            interaction = interaction.with_parent_session_id(parent_session_id);
+        }
+        if let Some(source_label) = self.shared.source_label() {
+            interaction = interaction.with_source_label(source_label);
+        }
         if let Some(timeout) = self.shared.interaction_timeout {
             interaction = interaction.with_remaining_timeout_ms(timeout.as_millis() as u64);
         }
@@ -312,6 +324,7 @@ pub async fn resolve_interaction_authoritative(
                 format!("interaction {interaction_id} expired"),
             ));
         }
+        let mut effective_resolution = resolution.clone();
         if matches!(resolution, InteractionResolution::ApprovedAlways) {
             if !matches!(
                 pending_interaction.kind,
@@ -322,26 +335,32 @@ pub async fn resolve_interaction_authoritative(
                     "approved_always is only valid for tool approvals",
                 ));
             }
-            let recorder = {
-                let state = shared.state.lock().await;
-                state.approval_recorder.clone()
-            };
-            let Some(recorder) = recorder else {
-                return Err(LoomError::new(
-                    ErrorKind::InvalidRequest,
-                    "backend does not support remembered approvals",
-                ));
-            };
-            let approval = recorder.remember_tool_approval(&pending_interaction)?;
-            let mut state = shared.state.lock().await;
-            state.remembered_approvals.push(approval);
+            if shared.is_narrowed_child() {
+                // Narrowed child sessions never persist always-allow grants to
+                // the global recorder; clamp to a single-use approval.
+                effective_resolution = InteractionResolution::Approved;
+            } else {
+                let recorder = {
+                    let state = shared.state.lock().await;
+                    state.approval_recorder.clone()
+                };
+                let Some(recorder) = recorder else {
+                    return Err(LoomError::new(
+                        ErrorKind::InvalidRequest,
+                        "backend does not support remembered approvals",
+                    ));
+                };
+                let approval = recorder.remember_tool_approval(&pending_interaction)?;
+                let mut state = shared.state.lock().await;
+                state.remembered_approvals.push(approval);
+            }
         }
         let waiter = take_waiter(shared, interaction_id).await;
         if let Err(error) = loom_session::resolve_interaction(
             shared.store.as_ref(),
             &shared.session_id,
             interaction_id,
-            resolution.clone(),
+            effective_resolution.clone(),
         ) {
             deny_waiter(waiter, "failed to resolve interaction");
             return Err(error);
@@ -349,15 +368,15 @@ pub async fn resolve_interaction_authoritative(
         shared
             .emit(SessionEvent::InteractionResolved {
                 interaction_id: interaction_id.to_string(),
-                resolution: resolution.clone(),
+                resolution: effective_resolution.clone(),
             })
             .await;
         match waiter {
             Some(InteractionWaiter::Permission(tx)) => {
-                let _ = tx.send(decision_from_resolution(&resolution));
+                let _ = tx.send(decision_from_resolution(&effective_resolution));
             }
             Some(InteractionWaiter::Input(tx)) => {
-                let _ = tx.send(resolution);
+                let _ = tx.send(effective_resolution);
             }
             None => {}
         }

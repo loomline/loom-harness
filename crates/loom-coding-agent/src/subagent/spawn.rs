@@ -16,6 +16,7 @@ use super::{SubagentContext, SubagentHost};
 #[derive(Debug, Clone)]
 pub(crate) struct ChildMetadata {
     pub(crate) parent_session_id: Option<String>,
+    pub(crate) name: Option<String>,
     pub(crate) definition_spec: Option<SubagentDefinition>,
     pub(crate) depth: Option<usize>,
     pub(crate) worktree: bool,
@@ -53,6 +54,7 @@ pub(crate) fn child_metadata(session: &Session) -> Option<ChildMetadata> {
                 .get("parent_session_id")
                 .and_then(Value::as_str)
                 .map(str::to_string),
+            name: data.get("name").and_then(Value::as_str).map(str::to_string),
             definition_spec: data
                 .get("definition_spec")
                 .cloned()

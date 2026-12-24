@@ -55,6 +55,10 @@ pub use loom_protocol::results::{
     SessionSubscribeResult, SessionSwitchLeafResult, SessionTreeNode, SessionTreeResult,
     SessionUnsubscribeResult, Snapshot, SnapshotMessage,
 };
+pub use loom_protocol::subsession::{SubsessionDescriptor, SubsessionPhase, SubsessionState};
+pub use loom_protocol::triggers::{
+    TriggerGroup, TriggerItem, TriggerKind, TriggerListParams, TriggerListResult,
+};
 pub use loom_protocol::ui::{
     ExtensionUiAction, ExtensionUiCloseParams, ExtensionUiResolveParams, ExtensionUiResolveResult,
     ExtensionUiResponse, ExtensionUiShowParams, ExtensionUiUpdateParams, MAX_UI_DEPTH,

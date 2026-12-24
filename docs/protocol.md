@@ -64,7 +64,7 @@ Responses are `{"jsonrpc":"2.0","id":1,"result":{...}}` or
 | `-32603` | internal error | Unexpected server or backend failure |
 | `-32001` | not initialized | Any non-`initialize` request before the handshake |
 | `-32002` | session not found | Unknown session id, unregistered session, or missing resource such as an unknown command |
-| `-32003` | invalid state | Duplicate `initialize`, mutation during a running turn, prompt during compaction, unsubscribe during an active turn or compaction, duplicate active file search id, missing or invalid workspace |
+| `-32003` | invalid state | Duplicate `initialize`, mutation during a running turn, mutation against a killed session (`details.reason = "session_killed"`), prompt during compaction, unsubscribe during an active turn or compaction, duplicate active file search id, missing or invalid workspace |
 | `-32004` | cancelled | Operation was cancelled |
 | `-32005` | timed out | Operation timed out |
 | `-32006` | unsupported media | Media type not supported |
@@ -150,10 +150,10 @@ Result:
   accepted `streaming_behavior` values.
 - `methods` enumerates the methods registered on this connection and enabled by
   host capabilities: built-in protocol methods in the
-  `loom_protocol::methods::ALL` order (36 methods, including `session/read`,
+  `loom_protocol::methods::ALL` order (37 methods, including `session/read`,
   `session/continue`, `session/set_thinking`, `session/unsubscribe`,
-  `command/list`, `command/run`, `extension/list`, `extension/reload`, and
-  `extension/ui/resolve`; the
+  `command/list`, `command/run`, `extension/list`, `extension/reload`,
+  `extension/ui/resolve`, and `trigger/list`; the
   optional `files/search` and `files/search/cancel` methods appear only when a
   workspace is configured) followed by sorted custom methods registered with
   `ServerConfig::with_method`. Custom methods can carry host capability gates
@@ -198,9 +198,12 @@ not and return `-32002` for an unregistered session.
 
 ### `session/create`
 
-Params: `{}`, `{"model": "claude-sonnet-4-5"}`, or with an optional workspace
-directory `{"cwd": "/path/to/workspace"}` (`model` and `cwd` optional; `cwd` is
-passed to the backend factory in `BackendRequest`).
+Params: `{}`, `{"model": "claude-sonnet-4-5"}`, or with optional workspace
+directory and host-defined profile:
+`{"cwd": "/path/to/workspace", "profile": "architect"}` (`model`, `cwd`, and
+`profile` optional; `cwd` and `profile` are passed to the backend factory in
+`BackendRequest`). Hosts that enforce `main_agent` profiles fail closed when
+`profile` is unknown, disabled, or not permitted as a root session profile.
 
 Result: `{"session_id": "<id>"}`.
 
@@ -358,7 +361,14 @@ and then returns an error response.
 
 ### `session/list`
 
-Params: `{}`.
+Params: `{}`, or with optional child filtering:
+`{"parent_session_id": "<id>", "include_children": false}`.
+
+- When `parent_session_id` is set, returns only sessions whose parent matches
+  that session id (from `relationship.parent_session_id` or
+  `subsession.parent_session_id`).
+- When `parent_session_id` is unset and `include_children` is `false`, excludes
+  child sessions.
 
 Result:
 
@@ -367,7 +377,18 @@ Result:
   "sessions": [
     {"session_id": "<id>", "name": "optional", "leaf": "<entry id>",
      "entry_count": 12, "message_count": 8,
-     "updated_at": 1760000000000, "model": "claude-sonnet-4-5"}
+     "updated_at": 1760000000000, "model": "claude-sonnet-4-5",
+     "relationship": {"parent_session_id": "<parent>", "kind": "subsession"},
+     "subsession": {
+       "child_session_id": "<id>",
+       "parent_session_id": "<parent>",
+       "label": "worker#1",
+       "description": "runs checks",
+       "state": "running",
+       "phase": "running",
+       "pending_approvals": 0,
+       "interactive": true
+     }}
   ]
 }
 ```
@@ -375,7 +396,10 @@ Result:
 `name` reflects the latest `session`-namespaced custom entry written by
 `session/set_name`. `relationship` (optional) is a generic
 `{"parent_session_id": "<id>", "kind": "<host kind>"}` populated by the host
-`SessionListDecorator` (the coding agent sets `kind: "subagent"`). `model` is the latest model on the session's current branch
+`SessionListDecorator` (the coding agent sets `kind: "subagent"`) or merged
+from live subsession descriptors (`kind: "subsession"`). `subsession`
+(optional) carries the live or persisted `SubsessionDescriptor` after
+`LiveSessionDecorator` runs. `model` is the latest model on the session's current branch
 (most recent `ModelChange` entry, or the model on the latest usage record when
 the session never switched models). `updated_at` is the store-reported last
 modification time in Unix milliseconds. Both fields are optional and omitted
@@ -388,9 +412,14 @@ runtime).
 
 Params: `{"session_id": "<id>", "model": "<model id>"}`.
 
-Requires an idle session and a non-empty model id. Result:
-`{"session_id": "<id>", "model": "<model id>"}`. The backend validates the
-model (the coding-agent backend rejects unknown models).
+Requires a non-empty model id and rejects permanently `killed` sessions with
+`-32003` (`details.reason = "session_killed"`). When the backend exposes a
+lock-free `ModelSwitchHandle`, `session/set_model` succeeds while a turn is
+running (queuing the switch for the next turn boundary without blocking on the
+backend lock) and while a session is `paused` (applying immediately and waking
+the pause). Backends without a `ModelSwitchHandle` require an idle session.
+Result: `{"session_id": "<id>", "model": "<model id>"}`. The backend validates
+the model (the coding-agent backend rejects unknown models).
 
 ### `session/set_permission_mode`
 
@@ -412,13 +441,15 @@ through a `state_changed` event. Unknown levels are rejected by the backend.
 
 ### `session/fork`
 
-Params: `{"session_id": "<id>", "from_entry_id": "<entry id>"}` (`from_entry_id`
-optional).
+Params: `{"session_id": "<id>", "from_entry_id": "<entry id>", "profile": "reviewer"}`
+(`from_entry_id` and `profile` optional).
 
 Requires an idle session. Result:
 `{"session_id": "<id>", "leaf": "<optionally new leaf entry id>"}`. The coding
 agent backend forks within the session and writes a branch summary when the
-fork point abandons a tail.
+fork point abandons a tail. When `profile` is provided, the host resolves it
+through `SessionBackend::fork_with_profile` (failing closed for unknown,
+disabled, or non-`main_agent` profiles).
 
 ### `session/tree`
 
@@ -605,11 +636,14 @@ Result:
   carry an optional generic `action: { kind, options? }` where `kind` is
   `pick_model`, `pick_session`, `pick_thinking` (with `options` such as
   thinking levels), `pick_fork`, `pick_tree`, `attach`, `show_usage`,
-  `new_session`, `rename_session`, or `compact`; frontends implement only these
+  `new_session`, `rename_session`, `compact`, `inspect_subsessions`, or
+  `jump_pending_approval`; frontends implement only these
   generic actions and otherwise run the command through `command/run`.
 - The coding-agent backend reports its built-in extension-registered commands
   through the same listing, for example `mcp` with kind `extension` and source
-  `builtin`; `command/run` executes them through the same path as the REPL.
+  `builtin`, and `/agents` with action `inspect_subsessions` (keeping `/tasks`
+  for non-agent background processes); `command/run` executes them through the
+  same path as the REPL.
 
 ### `command/run`
 
@@ -741,12 +775,22 @@ or for user input:
 `read_only_hint`, `destructive_hint`, `idempotent_hint`, `open_world_hint`,
 `file_edit_hint`, `shell_command_arg`, `path_arg`); it is omitted when default and is
 propagated from the permission request by brokers so clients and remembered
-approvals can scope by command or file-edit hints. `UserInput` has no
+approvals can scope by command or file-edit hints. `PendingInteraction` also
+carries optional `session_id`, `parent_session_id`, and `source_label` fields
+so bubbled child-session approvals remain attributed to their owning child and
+parent sessions. `UserInput` has no
 `call_id`/`tool_name`/`arguments`/`annotations` fields. `options` is
 optional and omitted when empty; the coding-agent `ask_user` tool forwards its
 structured `options` array so clients can render selectable choices alongside
 free-form input. Brokers that only implement the plain prompt method compose
 options into the prompt text as `- choice` lines.
+
+When a narrowed child session (`SessionBackend::is_narrowed_child() == true`)
+receives `{"type": "approved_always"}`, the server clamps it to single-use
+`approved` and never persists a grant through `ApprovalRecorder`. Child
+`interaction_pending` and `interaction_resolved` events are forwarded to both
+child and parent subscribers without duplicating delivery on connections
+subscribed to both.
 
 ### `interaction/resolve`
 
@@ -1044,6 +1088,58 @@ Result: `{"search_id": "<id>", "cancelled": true}`.
 - Closing the connection cancels all active searches on it. Searches do not
   block or require a session, and their ids are scoped per connection.
 
+## Trigger completion: `trigger/list`
+
+`trigger/list` returns host-supplied completion groups (such as live child
+sessions and selectable profiles) for inline triggers like `@`. It is gated by
+the `triggers` capability in `BackendCapabilities`; when disabled, it is
+omitted from `initialize` `capabilities.methods` and requests fail with
+`-32601`.
+
+Params:
+
+```json
+{"session_id": "<id>", "prefix": "@", "query": "work"}
+```
+
+`prefix` and `query` are optional. When `prefix` is supplied, only matching
+groups are returned.
+
+Result:
+
+```json
+{
+  "groups": [
+    {
+      "prefix": "@",
+      "kind": "subsession",
+      "title": "Subsessions",
+      "items": [
+        {
+          "id": "<child_session_id>",
+          "label": "worker#1",
+          "insert_text": "@worker#1 ",
+          "description": "worker",
+          "kind": "subsession",
+          "group": "subsessions",
+          "color": "info",
+          "disambiguator": "#1"
+        }
+      ]
+    }
+  ]
+}
+```
+
+- `TriggerKind` values are `subsession`, `profile`, `resource`, and `custom`.
+- When a host installs `ServerConfig::with_trigger_provider`, `trigger/list`
+  answers without acquiring the backend lock so completion remains responsive
+  while a turn is streaming.
+- The coding-agent host excludes permanently `killed` children from
+  `subsession` items, disambiguates duplicate names by spawn order (`#1`, `#2`,
+  ...), and populates `profile` items with enabled runnable subagent
+  definitions.
+
 ## `session/event` notifications
 
 Every session event is one notification:
@@ -1100,6 +1196,7 @@ Every session event is one notification:
 | `error` | `error`, optional `turn_id` | Runtime error (structured `LoomError`) |
 | `extension_state` | `extension`, `key`, `revision`, `value`, optional `status` | Replayable extension state update |
 | `ui_descriptors` | optional `descriptors`, `render_descriptors` | Full replacement of declarative UI descriptors |
+| `subsession_updated` | `descriptor` | Lifecycle update for one tracked child `SubsessionDescriptor` |
 | `custom` | optional `data` | Opaque host-defined event payload |
 
 `message_delta.delta` is block-indexed:
@@ -1145,6 +1242,18 @@ not leak into the next turn.
   "branch_id": "main",
   "head": "<entry id>",
   "status": "idle",
+  "pause_reason": "quota_exhausted",
+  "subsession": {
+    "child_session_id": "<id>",
+    "parent_session_id": "<parent>",
+    "label": "worker#1",
+    "description": "runs checks",
+    "state": "idle",
+    "phase": "finished",
+    "pending_approvals": 0,
+    "interactive": true
+  },
+  "subsessions": [],
   "active_turn": {"turn_id": "...", "index": 2},
   "active_work": {"background_tasks": 0, "subagents": 0},
   "info": {
@@ -1196,6 +1305,22 @@ not leak into the next turn.
   session log commit represented by this snapshot.
 - `active_work` (optional) reports detached `background_tasks` and `subagents`
   counts keeping the session busy while no turn is active.
+- `status` is `idle`, `running`, `paused`, or `killed`. `pause_reason`
+  (optional) explains why a session is `paused` (for example
+  `"quota_exhausted"`). Permanently `killed` sessions reject mutating RPCs
+  (`session/prompt`, `session/continue`, `session/set_model`,
+  `session/set_permission_mode`, `session/set_thinking`, `session/compact`,
+  `session/switch_leaf`) with `-32003` and
+  `data.details.reason: "session_killed"`, while `session/read` and
+  `session/history` remain open.
+- `subsession` (optional) carries a `SubsessionDescriptor` when the snapshot
+  describes a child session; `subsessions` lists tracked child descriptors
+  owned by the session. `SubsessionDescriptor` fields are `child_session_id`,
+  `parent_session_id`, `label`, `description`, `state` (`running`, `idle`,
+  `paused`, `failed`, `timed_out`, `interrupted`, `killed`), optional
+  `pause_reason`, `phase` (`starting`, `running`, `returning`, `finished`),
+  optional `started_at_ms`, `ended_at_ms`, `duration_ms`, `model`, `color`,
+  `tool_use_id`, `pending_approvals`, and `interactive`.
 - `pending_interactions` lists persisted unresolved interactions, which must be
   resolved with `interaction/resolve`.
 - `context` (`ContextUsage`: `prompt_tokens`, `context_window`) reports the
@@ -1285,6 +1410,10 @@ These are host-library knobs on `ServerConfig`, not wire fields:
 - `session_list_decorator` — optional host hook applied to each stored
   session when building `session/list` entries (for example to populate
   `relationship.parent_session_id` and `relationship.kind` from host records).
+- `live_session_decorator` — optional host hook run after stored session
+  metadata and owned `SubsessionDescriptor`s are merged into `session/list`.
+- `trigger_provider` — optional lock-free provider backing `trigger/list`
+  without acquiring `backend.lock()`.
 
 The host binds the coding agent through the `SessionBackend` trait and
 `BackendFactory`: `SessionBackend` exposes `session_id`, `model`, `store`,

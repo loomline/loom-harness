@@ -22,6 +22,31 @@ use super::worktree::{
 };
 use super::{SubagentContext, SubagentHost};
 
+/// Factory invoked per child session when `ChildServiceGrants::allow_approval_broker`
+/// is enabled. Hosts (such as `loom-app-server`) use it to bind a real
+/// `child_session_id`-scoped broker without forcing every caller through a
+/// single parent broker.
+pub type ChildApprovalBrokerFactory =
+    Arc<dyn Fn(&str) -> Option<Arc<dyn PermissionBroker>> + Send + Sync>;
+
+/// Removes a child turn event sender when the owning `run_turn` exits.
+pub(crate) struct ChildTurnSinkGuard {
+    inner: std::sync::Weak<super::HostInner>,
+    child_session_id: String,
+}
+
+impl Drop for ChildTurnSinkGuard {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.upgrade() {
+            inner
+                .child_turn_sinks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.child_session_id);
+        }
+    }
+}
+
 /// Shared mutable handles refreshed whenever a child's turn-boundary model
 /// switch applies.
 #[derive(Clone)]
@@ -131,6 +156,53 @@ impl SubagentHost {
             .unwrap_or_else(|e| e.into_inner()) = broker;
     }
 
+    /// Install an optional per-child broker factory used when
+    /// `ChildServiceGrants::allow_approval_broker` is enabled. When set, it
+    /// takes precedence over the single parent broker so hosts can bind a
+    /// dedicated `RuntimeShared` broker to each `child_session_id`.
+    pub fn set_child_approval_broker_factory(&self, factory: Option<ChildApprovalBrokerFactory>) {
+        *self
+            .inner
+            .child_approval_broker_factory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = factory;
+    }
+
+    /// Register a temporary event channel capturing live `AgentEvent`s emitted
+    /// by `child_session_id` during a single-owner `ChildCodingSessionBackend` turn.
+    pub(crate) fn set_child_turn_event_tx(
+        &self,
+        child_session_id: &str,
+        tx: tokio::sync::mpsc::UnboundedSender<loom_core::AgentEvent>,
+    ) -> ChildTurnSinkGuard {
+        self.inner
+            .child_turn_sinks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(child_session_id.to_string(), tx);
+        ChildTurnSinkGuard {
+            inner: Arc::downgrade(&self.inner),
+            child_session_id: child_session_id.to_string(),
+        }
+    }
+
+    pub(crate) fn emit_child_turn_event(
+        &self,
+        child_session_id: &str,
+        event: &loom_core::AgentEvent,
+    ) {
+        let tx = self
+            .inner
+            .child_turn_sinks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(child_session_id)
+            .cloned();
+        if let Some(tx) = tx {
+            let _ = tx.send(event.clone());
+        }
+    }
+
     /// Register a callback invoked whenever a child session is killed,
     /// interrupted, times out, fails, or shuts down so pending approval
     /// interactions for that `child_session_id` are cleaned up.
@@ -153,6 +225,19 @@ impl SubagentHost {
         let grants = self.service_grants();
         if !grants.allow_approval_broker {
             return (false, None);
+        }
+        let factory = self
+            .inner
+            .child_approval_broker_factory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(factory) = factory
+            && let Some(broker) = factory(child_session_id)
+        {
+            let guarded: Arc<dyn PermissionBroker> =
+                Arc::new(NarrowedChildApprovalGuard::new(child_session_id, broker));
+            return (true, Some(guarded));
         }
         let parent = self
             .inner
@@ -347,6 +432,17 @@ impl SubagentHost {
         let Ok(parent_context) = self.context_for(parent_id) else {
             return;
         };
+        let _ = parent_context.store.append(
+            parent_id,
+            EntryKind::Custom {
+                namespace: Some("subagent".to_string()),
+                data: serde_json::json!({
+                    "record": "status",
+                    "child_session_id": child_session_id,
+                    "status": "killed",
+                }),
+            },
+        );
         let worktree_path = match metadata.worktree_path.clone() {
             Some(path) => Some(path),
             None if metadata.worktree => {

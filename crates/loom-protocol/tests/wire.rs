@@ -113,11 +113,13 @@ fn session_params_roundtrip() {
         serde_json::to_value(SessionCreateParams {
             model: Some("claude-sonnet".into()),
             cwd: None,
+            profile: None,
         })
         .unwrap(),
         serde_json::to_value(SessionCreateParams {
             model: None,
             cwd: None,
+            profile: None,
         })
         .unwrap(),
         serde_json::to_value(SessionLoadParams {
@@ -214,7 +216,7 @@ fn session_params_roundtrip() {
             session_id: Some("s1".into()),
         })
         .unwrap(),
-        serde_json::to_value(SessionListParams {}).unwrap(),
+        serde_json::to_value(SessionListParams::default()).unwrap(),
         serde_json::to_value(SessionSetModelParams {
             session_id: "s1".into(),
             model: "claude-sonnet".into(),
@@ -233,6 +235,7 @@ fn session_params_roundtrip() {
         serde_json::to_value(SessionForkParams {
             session_id: "s1".into(),
             from_entry_id: Some("e1".into()),
+            profile: None,
             client_request_id: None,
             expected_revision: None,
         })
@@ -411,6 +414,9 @@ fn results_roundtrip_and_wire_names() {
         branch_id: None,
         head: None,
         status: SessionStatus::Running,
+        pause_reason: None,
+        subsession: None,
+        subsessions: Vec::new(),
         active_turn: Some(ActiveTurn {
             turn_id: "t1".into(),
             index: 1,
@@ -464,6 +470,9 @@ fn results_roundtrip_and_wire_names() {
         branch_id: None,
         head: None,
         status: SessionStatus::Idle,
+        pause_reason: None,
+        subsession: None,
+        subsessions: Vec::new(),
         active_turn: None,
         active_work: None,
         info: SessionInfo::default(),
@@ -571,6 +580,7 @@ fn results_roundtrip_and_wire_names() {
                     parent_session_id: Some("s0".into()),
                     kind: None,
                 }),
+                subsession: None,
             }],
         })
         .unwrap(),

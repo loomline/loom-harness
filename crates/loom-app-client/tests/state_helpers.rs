@@ -19,6 +19,9 @@ fn snapshot(
         branch_id: None,
         head: None,
         status: SessionStatus::Idle,
+        pause_reason: None,
+        subsession: None,
+        subsessions: Vec::new(),
         active_turn: None,
         active_work: None,
         info: SessionInfo::default(),
@@ -255,4 +258,37 @@ fn cursor_adopts_authoritative_snapshot_regardless_of_replayed() {
     assert_eq!(cursor.seq, 20);
     cursor.adopt_snapshot(&snapshot("sess-1", 10, 2, Vec::new()));
     assert_eq!((cursor.log_epoch, cursor.seq), (10, 2));
+}
+
+#[test]
+fn pending_interactions_filter_by_session_and_parent() {
+    let mut pending = PendingInteractions::default();
+    let root_int = PendingInteraction::user_input("i-root", "root?").with_session_id("parent-1");
+    let child_a = PendingInteraction::user_input("i-a", "a?")
+        .with_session_id("child-a")
+        .with_parent_session_id("parent-1")
+        .with_source_label("worker#1");
+    let child_b = PendingInteraction::user_input("i-b", "b?")
+        .with_session_id("child-b")
+        .with_parent_session_id("parent-1")
+        .with_source_label("worker#2");
+    let other = PendingInteraction::user_input("i-other", "other?")
+        .with_session_id("child-c")
+        .with_parent_session_id("parent-2");
+
+    for interaction in [root_int, child_a, child_b, other] {
+        pending.apply(&SessionEvent::InteractionPending { interaction });
+    }
+    assert_eq!(pending.all().len(), 4);
+    assert_eq!(pending.for_session("child-a").len(), 1);
+    assert_eq!(pending.for_session("child-a")[0].id, "i-a");
+    assert_eq!(pending.count_for_parent("parent-1"), 2);
+    let parent_ids: Vec<&str> = pending
+        .for_parent("parent-1")
+        .into_iter()
+        .map(|item| item.id.as_str())
+        .collect();
+    assert_eq!(parent_ids, vec!["i-a", "i-b"]);
+    assert_eq!(pending.count_for_parent("parent-2"), 1);
+    assert_eq!(pending.count_for_parent("missing"), 0);
 }

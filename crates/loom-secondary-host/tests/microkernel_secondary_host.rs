@@ -685,6 +685,7 @@ async fn non_coding_voice_domain_host_with_custom_mode_service_and_slot() {
         session_id: None,
         model: None,
         cwd: Some(workspace.display().to_string()),
+        profile: None,
         capabilities: server_config.capabilities.clone(),
     })
     .expect("backend created");

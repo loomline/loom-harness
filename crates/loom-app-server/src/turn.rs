@@ -470,6 +470,7 @@ async fn run_turn_task(
     apply_context_info(&mut info, context_window, context_usage);
     let extension_updates = backend.take_extension_state_updates();
     let ui_updates = backend.take_ui_descriptor_updates();
+    shared.sync_from_backend(backend.as_ref());
     let settled_reason = match &result {
         Ok(reason) => Some(reason.clone()),
         Err(_) => Some(AgentEndReason::Error),

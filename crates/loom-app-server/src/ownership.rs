@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use crate::error::map_store_error;
-use crate::runtime::{SessionRuntime, latest_session_model, latest_session_name};
+use crate::runtime::{RuntimeShared, SessionRuntime, latest_session_model, latest_session_name};
 use crate::server::Outbound;
 
 /// Default maximum number of `client_request_id` entries cached per session.
@@ -84,6 +84,9 @@ impl IdempotencyCache {
 /// per `session_id` across connections, plus multi-client notification fan-out.
 pub struct SessionOwnershipRegistry {
     owners: AsyncMutex<HashMap<String, Arc<SessionRuntime>>>,
+    /// Optional child `RuntimeShared` lookup table for parent-hosted child
+    /// brokers that do not own a standalone `SessionRuntime`.
+    child_shared: StdMutex<HashMap<String, Arc<RuntimeShared>>>,
     deleting_sessions: AsyncMutex<HashSet<String>>,
     subscribers: StdMutex<HashMap<String, HashMap<u64, SubscriberHandle>>>,
     next_subscriber_id: AtomicU64,
@@ -99,6 +102,7 @@ impl SessionOwnershipRegistry {
     pub fn new() -> Self {
         Self {
             owners: AsyncMutex::new(HashMap::new()),
+            child_shared: StdMutex::new(HashMap::new()),
             deleting_sessions: AsyncMutex::new(HashSet::new()),
             subscribers: StdMutex::new(HashMap::new()),
             next_subscriber_id: AtomicU64::new(1),
@@ -125,6 +129,51 @@ impl SessionOwnershipRegistry {
 
     pub async fn all_runtimes(&self) -> Vec<Arc<SessionRuntime>> {
         self.owners.lock().await.values().cloned().collect()
+    }
+
+    /// Registers a child session's shared broker state when it is hosted via a
+    /// parent runtime rather than a standalone owner entry.
+    pub async fn register_child_shared(
+        &self,
+        child_session_id: String,
+        shared: Arc<RuntimeShared>,
+    ) {
+        self.register_child_shared_sync(child_session_id, shared);
+    }
+
+    /// Synchronously registers a child session's shared broker state so
+    /// broker factories can bind `child_session_id` before emitting events.
+    pub fn register_child_shared_sync(&self, child_session_id: String, shared: Arc<RuntimeShared>) {
+        self.child_shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(child_session_id, shared);
+    }
+
+    /// Removes a previously registered parent-hosted child broker entry.
+    pub async fn remove_child_shared(&self, child_session_id: &str) -> Option<Arc<RuntimeShared>> {
+        self.remove_child_shared_sync(child_session_id)
+    }
+
+    /// Synchronously removes a previously registered parent-hosted child broker entry.
+    pub fn remove_child_shared_sync(&self, child_session_id: &str) -> Option<Arc<RuntimeShared>> {
+        self.child_shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(child_session_id)
+    }
+
+    /// Resolves the [`RuntimeShared`] for `session_id`, checking direct owners
+    /// first and falling back to parent-registered child brokers.
+    pub async fn get_shared(&self, session_id: &str) -> Option<Arc<RuntimeShared>> {
+        if let Some(runtime) = self.get(session_id).await {
+            return Some(runtime.shared.clone());
+        }
+        self.child_shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(session_id)
+            .cloned()
     }
 
     pub async fn is_deleting(&self, session_id: &str) -> bool {
@@ -233,6 +282,73 @@ impl SessionOwnershipRegistry {
                 }
                 if subs.is_empty() {
                     map.remove(session_id);
+                }
+            }
+        }
+    }
+
+    /// Fans out `notification` to live subscribers of `primary` and `secondary`
+    /// without delivering twice to a connection subscribed to both.
+    pub async fn broadcast_to_sessions(
+        &self,
+        primary: &str,
+        secondary: &str,
+        notification: Notification,
+    ) {
+        if primary == secondary {
+            self.broadcast(primary, notification).await;
+            return;
+        }
+        let targets: Vec<(String, u64, SubscriberHandle)> = {
+            let map = self
+                .subscribers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut seen: Vec<mpsc::Sender<Outbound>> = Vec::new();
+            let mut out = Vec::new();
+            for session_id in [primary, secondary] {
+                if let Some(subs) = map.get(session_id) {
+                    for (id, h) in subs {
+                        if seen
+                            .iter()
+                            .any(|existing| existing.same_channel(&h.outbound))
+                        {
+                            continue;
+                        }
+                        seen.push(h.outbound.clone());
+                        out.push((session_id.to_string(), *id, h.clone()));
+                    }
+                }
+            }
+            out
+        };
+        let mut dead: Vec<(String, u64)> = Vec::new();
+        for (session_id, id, sub) in targets {
+            if sub.close.is_cancelled() || sub.outbound.is_closed() {
+                dead.push((session_id, id));
+                continue;
+            }
+            let message = Outbound::Notification(notification.clone());
+            let delivered = tokio::select! {
+                biased;
+                _ = sub.close.cancelled() => false,
+                res = sub.outbound.send(message) => res.is_ok(),
+            };
+            if !delivered {
+                dead.push((session_id, id));
+            }
+        }
+        if !dead.is_empty() {
+            let mut map = self
+                .subscribers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (session_id, id) in dead {
+                if let Some(subs) = map.get_mut(&session_id) {
+                    subs.remove(&id);
+                    if subs.is_empty() {
+                        map.remove(&session_id);
+                    }
                 }
             }
         }
@@ -425,6 +541,9 @@ fn build_cold_snapshot(session: &Session) -> Result<Snapshot, RpcError> {
         branch_id: Some(session.branch_id.clone()),
         head: session.leaf.clone(),
         status: SessionStatus::Idle,
+        pause_reason: None,
+        subsession: None,
+        subsessions: Vec::new(),
         active_turn: None,
         active_work: None,
         info,

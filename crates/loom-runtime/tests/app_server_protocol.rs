@@ -549,6 +549,7 @@ async fn factory_default_backend_reports_accurate_session_info() {
         session_id: None,
         model: None,
         cwd: None,
+        profile: None,
         capabilities: loom_app_server::BackendCapabilities::default(),
     })
     .expect("create backend");
@@ -584,6 +585,7 @@ async fn injected_user_input_slot_observes_backend_broker() {
         session_id: None,
         model: None,
         cwd: None,
+        profile: None,
         capabilities: loom_app_server::BackendCapabilities::default(),
     })
     .expect("create backend");

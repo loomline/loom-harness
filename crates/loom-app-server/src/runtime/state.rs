@@ -1,0 +1,339 @@
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::time::Instant;
+
+use loom_core::{
+    AgentInput, CancellationToken, InteractionResolution, LoomError, Message, PermissionDecision,
+};
+use loom_protocol::results::{CommandInfo, ExtensionInfo, ModelSummary, ResourceDiagnosticInfo};
+use loom_protocol::ui_descriptors::{UiDescriptor, UiRenderDescriptor, UiResourceDeclaration};
+use loom_protocol::{
+    ContextUsage, SessionEvent, SessionEventParams, SessionInfo, SessionUsageSummary,
+};
+use loom_session::{EntryKind, Session};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::backend::{ApprovalRecorder, RememberedApproval, SteerSink};
+use crate::ownership::IdempotencyCache;
+
+/// A synthesized user message awaiting persistence in the session store.
+#[derive(Debug, Clone)]
+pub struct PendingUserMessage {
+    pub message: Message,
+    /// Occurrences of `message` in the store projection when this synthetic
+    /// message was emitted, before the backend persisted this copy.
+    pub persisted_before: usize,
+    /// True when the wake input is already represented by a persisted
+    /// `SubagentNotification` entry; reconciliation matches it against
+    /// notification entries instead of counting plain user-message copies.
+    pub entry_backed: bool,
+}
+
+/// Compares two transcript messages for pending-message reconciliation
+/// ignoring provenance, which the session projection stamps onto extension
+/// inputs after the synthetic client message was emitted.
+pub(crate) fn messages_match(left: &Message, right: &Message) -> bool {
+    left.role == right.role
+        && left.content == right.content
+        && left.stop_reason == right.stop_reason
+        && left.usage == right.usage
+        && left.provider == right.provider
+        && left.model == right.model
+}
+
+/// Drops pending synthetic user messages that are now present in the store
+/// projection, matching by per-message occurrence counts so identical
+/// duplicate prompts stay distinct from copies persisted earlier. Entry-backed
+/// messages match one-to-one against persisted entry-projected messages
+/// (subagent notifications and extension inputs).
+pub fn reconcile_pending_user_messages(
+    pending: Vec<PendingUserMessage>,
+    store_messages: &[Message],
+    notification_messages: &[Message],
+) -> Vec<PendingUserMessage> {
+    let mut remaining = Vec::new();
+    let mut matched: Vec<(Message, usize)> = Vec::new();
+    let mut matched_notifications: Vec<(Message, usize)> = Vec::new();
+    for entry in pending {
+        if entry.entry_backed {
+            let notification_count = notification_messages
+                .iter()
+                .filter(|candidate| messages_match(candidate, &entry.message))
+                .count();
+            let already_matched = matched_notifications
+                .iter()
+                .find(|(message, _)| messages_match(message, &entry.message))
+                .map(|(_, count)| *count)
+                .unwrap_or(0);
+            if notification_count > already_matched {
+                match matched_notifications
+                    .iter_mut()
+                    .find(|(message, _)| messages_match(message, &entry.message))
+                {
+                    Some((_, count)) => *count += 1,
+                    None => matched_notifications.push((entry.message.clone(), 1)),
+                }
+            } else {
+                remaining.push(entry);
+            }
+            continue;
+        }
+        let store_count = store_messages
+            .iter()
+            .filter(|candidate| messages_match(candidate, &entry.message))
+            .count();
+        let already_matched = matched
+            .iter()
+            .find(|(message, _)| messages_match(message, &entry.message))
+            .map(|(_, count)| *count)
+            .unwrap_or(0);
+        if store_count > entry.persisted_before.saturating_add(already_matched) {
+            match matched
+                .iter_mut()
+                .find(|(message, _)| messages_match(message, &entry.message))
+            {
+                Some((_, count)) => *count += 1,
+                None => matched.push((entry.message.clone(), 1)),
+            }
+        } else {
+            remaining.push(entry);
+        }
+    }
+    remaining
+}
+
+const SESSION_NAME_NAMESPACE: &str = "session";
+
+/// Latest display name recorded on the session's custom metadata entries.
+pub(crate) fn latest_session_name(session: &Session) -> Option<String> {
+    let mut name = None;
+    for entry in &session.entries {
+        if let EntryKind::Custom {
+            namespace: Some(namespace),
+            data,
+        } = &entry.kind
+            && namespace == SESSION_NAME_NAMESPACE
+            && let Some(value) = data.get("name").and_then(serde_json::Value::as_str)
+        {
+            name = Some(value.to_string());
+        }
+    }
+    name
+}
+
+/// Latest model recorded on the current branch: a `ModelChange` entry, or the
+/// model on the latest usage record when the session never switched models.
+pub(crate) fn latest_session_model(session: &Session) -> Option<String> {
+    let path = session.current_path().ok();
+    let entries: Vec<&loom_session::SessionEntry> = match path {
+        Some(path) => path,
+        None => session.entries.iter().collect(),
+    };
+    entries
+        .into_iter()
+        .rev()
+        .find_map(|entry| match &entry.kind {
+            EntryKind::ModelChange { model, .. } => Some(model.clone()),
+            EntryKind::Usage {
+                model: Some(model), ..
+            } => Some(model.clone()),
+            _ => None,
+        })
+}
+
+/// Applies backend-reported context fields to session metadata.
+pub(crate) fn apply_context_info(
+    info: &mut SessionInfo,
+    context_window: Option<u64>,
+    context_usage: Option<ContextUsage>,
+) {
+    info.context = context_usage;
+    if let (Some(window), Some(context)) = (context_window, info.context.as_mut()) {
+        context.context_window = window;
+    }
+}
+
+/// Client-visible projected messages paired with entry-backed synthetic
+/// messages (projections from non-`Message` entries). Entry-backed pending
+/// wake inputs reconcile against the synthetic set without app-server knowing
+/// host entry conventions.
+pub(crate) fn projected_store_state(
+    session: &Session,
+) -> Result<(Vec<Message>, Vec<Message>), LoomError> {
+    let entries = session.project_client_entries()?;
+    let kinds: HashMap<&str, &EntryKind> = session
+        .entries
+        .iter()
+        .map(|entry| (entry.id.as_str(), &entry.kind))
+        .collect();
+    let mut messages = Vec::with_capacity(entries.len());
+    let mut synthetic = Vec::new();
+    for (entry_id, message) in entries {
+        let entry_backed = entry_id
+            .as_deref()
+            .and_then(|entry_id| kinds.get(entry_id).copied())
+            .is_some_and(|kind| !matches!(kind, EntryKind::Message { .. }));
+        if entry_backed {
+            synthetic.push(message.clone());
+        }
+        messages.push(message);
+    }
+    Ok((messages, synthetic))
+}
+
+/// Persisted entry-backed projected messages matched one-to-one with
+/// entry-backed pending wake inputs.
+pub(crate) fn notification_messages(
+    session: &Session,
+    entries: &[(Option<String>, Message)],
+) -> Vec<Message> {
+    let kinds: HashMap<&str, &EntryKind> = session
+        .entries
+        .iter()
+        .map(|entry| (entry.id.as_str(), &entry.kind))
+        .collect();
+    entries
+        .iter()
+        .filter(|(entry_id, _)| {
+            entry_id
+                .as_deref()
+                .and_then(|entry_id| kinds.get(entry_id).copied())
+                .is_some_and(|kind| !matches!(kind, EntryKind::Message { .. }))
+        })
+        .map(|(_, message)| message.clone())
+        .collect()
+}
+
+pub struct RuntimeState {
+    /// Fixed for the lifetime of this runtime unless restored from a durable
+    /// journal. A process restart without a durable journal (or a new runtime
+    /// for a reloaded session) yields a fresh epoch, which makes clients fall
+    /// back to a snapshot instead of a stale cursor.
+    pub log_epoch: u64,
+    /// Durable log sequence: incremented only for persisted events.
+    pub seq: u64,
+    pub journal: VecDeque<SessionEventParams>,
+    pub model: Option<String>,
+    pub usage: Option<SessionUsageSummary>,
+    pub active: Option<ActiveTurnState>,
+    pub follow_ups: VecDeque<QueuedTurn>,
+    /// Synthesized user messages whose `message_end` events already advanced
+    /// `seq` but which the backend has not persisted to the store yet. Each
+    /// entry records how many copies of the same message were already in the
+    /// store projection when it was emitted so duplicate prompts can still be
+    /// matched to their own persisted copies.
+    pub pending_user_messages: Vec<PendingUserMessage>,
+    pub waiters: HashMap<String, oneshot::Sender<PermissionDecision>>,
+    pub input_waiters: HashMap<String, oneshot::Sender<InteractionResolution>>,
+    pub interaction_deadlines: HashMap<String, Instant>,
+    pub idempotency: IdempotencyCache,
+    pub active_work: (usize, usize),
+    pub compacting: bool,
+    pub commands: Option<Result<Vec<CommandInfo>, LoomError>>,
+    pub resource_diagnostics: Option<Vec<ResourceDiagnosticInfo>>,
+    pub extensions: Option<Result<(u64, Vec<ExtensionInfo>), LoomError>>,
+    pub models: Option<Vec<ModelSummary>>,
+    pub info: SessionInfo,
+    pub remembered_approvals: Vec<Arc<dyn RememberedApproval>>,
+    pub approval_recorder: Option<Arc<dyn ApprovalRecorder>>,
+    pub context_window: Option<u64>,
+    /// Latest declarative UI descriptors for the active branch.
+    pub ui_descriptors: Vec<UiDescriptor>,
+    /// Latest structured render descriptors for the active branch.
+    pub ui_render_descriptors: Vec<UiRenderDescriptor>,
+    /// Resource declarations supplied by the backend for snapshots.
+    pub ui_resources: Vec<UiResourceDeclaration>,
+}
+
+/// Request for the turn task to drain pending events and pause polling the
+/// backend so a snapshot can be taken at a consistent seq/message boundary.
+pub struct PauseRequest {
+    pub ack: oneshot::Sender<()>,
+    pub release: oneshot::Receiver<()>,
+}
+
+/// Releases a paused turn task on drop.
+pub struct TurnPauseGuard {
+    release: Option<oneshot::Sender<()>>,
+}
+
+impl TurnPauseGuard {
+    pub(super) fn new(release: oneshot::Sender<()>) -> Self {
+        Self {
+            release: Some(release),
+        }
+    }
+}
+
+impl Drop for TurnPauseGuard {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.take() {
+            let _ = release.send(());
+        }
+    }
+}
+
+pub struct ActiveTurnState {
+    pub turn_id: String,
+    /// True when this turn was started by a backend wake input rather than an
+    /// external prompt; the turn task calls `run_wake_turn` instead of
+    /// `run_turn`.
+    pub wake: bool,
+    pub cancel: CancellationToken,
+    pub index: Arc<AtomicUsize>,
+    pub steer: Option<Box<dyn SteerSink>>,
+    pub pending_steers: Vec<AgentInput>,
+    /// Cleared once the backend turn ends (`AgentEnd` observed or `run_turn`
+    /// returned) while cleanup/follow-up promotion still owns the active slot.
+    pub accepting_steer: bool,
+    /// Task handle for the active turn so `session/delete` can cancel and
+    /// await/abort it before removing session storage.
+    pub task: Option<tokio::task::JoinHandle<()>>,
+    /// Pause channel for consistent snapshots taken during a running turn.
+    pub pause: Option<mpsc::UnboundedSender<PauseRequest>>,
+}
+
+impl ActiveTurnState {
+    pub fn new(turn_id: String, wake: bool) -> Self {
+        Self {
+            turn_id,
+            wake,
+            cancel: CancellationToken::new(),
+            index: Arc::new(AtomicUsize::new(0)),
+            steer: None,
+            pending_steers: Vec::new(),
+            accepting_steer: true,
+            task: None,
+            pause: None,
+        }
+    }
+}
+
+pub struct QueuedTurn {
+    pub turn_id: String,
+    pub input: AgentInput,
+    /// Preserved across follow-up promotion so a wake turn queued behind an
+    /// active or compacting session still runs through `run_wake_turn`.
+    pub wake: bool,
+    /// Preserved across follow-up promotion so notification-backed wake turns
+    /// do not synthesize a second user message.
+    pub entry_backed: bool,
+}
+
+pub(super) fn event_context(event: &SessionEvent) -> Option<&ContextUsage> {
+    match event {
+        SessionEvent::MessageEnd { context, .. }
+        | SessionEvent::TurnEnd { context, .. }
+        | SessionEvent::CompactionEnd { context, .. } => context.as_ref(),
+        _ => None,
+    }
+}
+
+/// Evicts the oldest retained durable events so the replay window stays within
+/// `max` events.
+pub(super) fn trim_journal(state: &mut RuntimeState, max: usize) {
+    while state.journal.len() > max {
+        state.journal.pop_front();
+    }
+}

@@ -308,6 +308,7 @@ fn rich_entry(
         updated_at,
         model: model.map(str::to_string),
         relationship: None,
+        subsession: None,
     }
 }
 

@@ -183,6 +183,9 @@ fn protocol_capability_negotiation_and_type_roundtrips() {
         branch_id: None,
         head: None,
         status: SessionStatus::Running,
+        pause_reason: None,
+        subsession: None,
+        subsessions: Vec::new(),
         active_turn: Some(ActiveTurn {
             turn_id: "turn-1".to_string(),
             index: 1,

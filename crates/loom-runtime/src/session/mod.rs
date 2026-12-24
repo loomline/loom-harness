@@ -151,6 +151,7 @@ pub struct RuntimeSession {
     pub(crate) anti_loop: Arc<Mutex<AntiLoopConfig>>,
     pub(crate) prompt_capture: PromptCapture,
     pub(crate) steer_router: SteerRouter,
+    pub(crate) model_switch_slot: loom_core::ModelSwitchSlot,
     pub(crate) active_cancel: Arc<Mutex<Option<CancellationToken>>>,
     pub(crate) extension_errors: Vec<String>,
     pub(crate) reported_resource_errors: HashSet<String>,
@@ -518,6 +519,7 @@ impl RuntimeSession {
             anti_loop,
             prompt_capture: PromptCapture::new(),
             steer_router,
+            model_switch_slot: loom_core::ModelSwitchSlot::new(),
             active_cancel: Arc::new(Mutex::new(None)),
             extension_errors,
             reported_resource_errors: HashSet::new(),
@@ -645,6 +647,11 @@ impl RuntimeSession {
         #[cfg(not(feature = "tasks"))]
         let tasks_idle = true;
         ext_idle && tasks_idle
+    }
+
+    /// Turn-boundary model switch slot wired into the underlying agent loop.
+    pub fn model_switch_slot(&self) -> loom_core::ModelSwitchSlot {
+        self.model_switch_slot.clone()
     }
 
     pub fn model_catalog(&self) -> &ModelCatalog {

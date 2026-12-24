@@ -450,6 +450,15 @@ fn builtin_registry() -> HashMap<String, Arc<MethodHandler>> {
                 .map(MethodOutcome::Result)
         },
     );
+    register(
+        &mut registry,
+        methods::TRIGGER_LIST,
+        |state, request| async move {
+            super::subsession::trigger_list(&state, &request)
+                .await
+                .map(MethodOutcome::Result)
+        },
+    );
 
     registry
 }

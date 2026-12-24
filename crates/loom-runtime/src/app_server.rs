@@ -246,10 +246,14 @@ impl ApprovalRecorder for RuntimeApprovalRecorder {
     }
 }
 
+/// Hook returning the count of active subagents owned by a session id.
+pub type ActiveSubagentCounter = Arc<dyn Fn(&str) -> usize + Send + Sync>;
+
 /// Adapts a [`RuntimeSession`] to the app-server [`SessionBackend`] contract.
 pub struct RuntimeSessionBackend {
     session: RuntimeSession,
     approval_recorder: Option<Arc<dyn ApprovalRecorder>>,
+    active_subagents: Option<ActiveSubagentCounter>,
 }
 
 impl RuntimeSessionBackend {
@@ -257,11 +261,19 @@ impl RuntimeSessionBackend {
         Self {
             session,
             approval_recorder: Some(Arc::new(RuntimeApprovalRecorder::new())),
+            active_subagents: None,
         }
     }
 
     pub fn with_approval_recorder(mut self, recorder: Arc<dyn ApprovalRecorder>) -> Self {
         self.approval_recorder = Some(recorder);
+        self
+    }
+
+    /// Configures a hook reporting live running subagents for
+    /// [`SessionBackend::active_work`] and [`SessionBackend::is_session_idle`].
+    pub fn with_active_subagents_counter(mut self, counter: ActiveSubagentCounter) -> Self {
+        self.active_subagents = Some(counter);
         self
     }
 
@@ -538,7 +550,8 @@ impl SessionBackend for RuntimeSessionBackend {
     }
 
     fn is_session_idle(&self) -> bool {
-        self.session.is_session_idle()
+        let (_, subagents) = self.active_work();
+        self.session.is_session_idle() && subagents == 0
     }
 
     fn active_work(&self) -> (usize, usize) {
@@ -548,7 +561,11 @@ impl SessionBackend for RuntimeSessionBackend {
         });
         #[cfg(not(feature = "tasks"))]
         let background_tasks = 0;
-        (background_tasks, 0)
+        let subagents = self
+            .active_subagents
+            .as_ref()
+            .map_or(0, |counter| counter(self.session.session_id()));
+        (background_tasks, subagents)
     }
 
     async fn call_extension_rpc(

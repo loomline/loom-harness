@@ -75,6 +75,7 @@ fn request(session_id: Option<&str>, model: Option<&str>) -> BackendRequest {
         session_id: session_id.map(str::to_string),
         model: model.map(str::to_string),
         cwd: None,
+        profile: None,
         capabilities: loom_app_server::BackendCapabilities::default(),
     }
 }
@@ -295,4 +296,39 @@ async fn backend_wrapper_exposes_session_and_model_summaries() {
         .unwrap();
     assert!(!events.is_empty());
     let _ = (env, resolved);
+}
+
+#[test]
+fn active_subagents_counter_reports_work_and_blocks_idle() {
+    let env = TestEnv::new();
+    let provider: Arc<dyn ModelProvider> = Arc::new(EchoProvider);
+    let config = config_for("embed-model");
+    let session = env.start(
+        config.clone(),
+        "embed-model",
+        Some(provider.clone()),
+        RuntimeHooks::default(),
+    );
+    let default_backend = RuntimeSessionBackend::new(session);
+    assert_eq!(default_backend.active_work(), (0, 0));
+    assert!(default_backend.is_session_idle());
+
+    let active_count = Arc::new(std::sync::atomic::AtomicUsize::new(2));
+    let counter_ref = active_count.clone();
+    let session2 = env.start(
+        config,
+        "embed-model",
+        Some(provider),
+        RuntimeHooks::default(),
+    );
+    let wired_backend =
+        RuntimeSessionBackend::new(session2).with_active_subagents_counter(Arc::new(move |_sid| {
+            counter_ref.load(std::sync::atomic::Ordering::SeqCst)
+        }));
+    assert_eq!(wired_backend.active_work(), (0, 2));
+    assert!(!wired_backend.is_session_idle());
+
+    active_count.store(0, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(wired_backend.active_work(), (0, 0));
+    assert!(wired_backend.is_session_idle());
 }

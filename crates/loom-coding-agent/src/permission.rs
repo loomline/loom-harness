@@ -457,7 +457,7 @@ pub struct CodingPermissionSnapshot {
     child_worktree_hook: Option<ChildWorktreeAccessHook>,
 }
 
-fn mode_restrictiveness(mode: &PermissionMode) -> u8 {
+pub(crate) fn mode_restrictiveness(mode: &PermissionMode) -> u8 {
     match mode.as_str() {
         PermissionMode::BYPASS => 0,
         PermissionMode::ACCEPT_EDITS => 1,

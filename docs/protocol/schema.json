@@ -1031,6 +1031,9 @@
         "operation_id": {
           "type": "string"
         },
+        "parent_session_id": {
+          "type": "string"
+        },
         "reason": {},
         "remaining_timeout_ms": {
           "minimum": 0,
@@ -1041,6 +1044,9 @@
           "type": "array"
         },
         "session_id": {
+          "type": "string"
+        },
+        "source_label": {
           "type": "string"
         },
         "suggestions": {
@@ -1109,7 +1115,8 @@
         "extension/reload",
         "extension/ui/resolve",
         "files/search",
-        "files/search/cancel"
+        "files/search/cancel",
+        "trigger/list"
       ],
       "type": "string"
     },
@@ -1312,6 +1319,20 @@
         "session_id",
         "invocation_id"
       ],
+      "type": "object"
+    },
+    "SessionCreateParams": {
+      "properties": {
+        "cwd": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "profile": {
+          "type": "string"
+        }
+      },
       "type": "object"
     },
     "SessionEvent": {
@@ -1765,6 +1786,21 @@
         },
         {
           "properties": {
+            "descriptor": {
+              "$ref": "#/definitions/SubsessionDescriptor"
+            },
+            "type": {
+              "const": "subsession_updated"
+            }
+          },
+          "required": [
+            "type",
+            "descriptor"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "data": {},
             "type": {
               "const": "custom"
@@ -1817,6 +1853,30 @@
       ],
       "type": "object"
     },
+    "SessionForkParams": {
+      "properties": {
+        "client_request_id": {
+          "type": "string"
+        },
+        "expected_revision": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "from_entry_id": {
+          "type": "string"
+        },
+        "profile": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "type": "object"
+    },
     "SessionInfo": {
       "properties": {
         "context": {
@@ -1838,6 +1898,57 @@
           "$ref": "#/definitions/SessionPlanState"
         },
         "thinking_level": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "SessionListEntry": {
+      "properties": {
+        "entry_count": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "leaf": {
+          "type": "string"
+        },
+        "message_count": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "model": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "relationship": {
+          "$ref": "#/definitions/SessionRelationship"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "subsession": {
+          "$ref": "#/definitions/SubsessionDescriptor"
+        },
+        "updated_at": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "session_id",
+        "entry_count",
+        "message_count"
+      ],
+      "type": "object"
+    },
+    "SessionListParams": {
+      "properties": {
+        "include_children": {
+          "type": "boolean"
+        },
+        "parent_session_id": {
           "type": "string"
         }
       },
@@ -1888,6 +1999,17 @@
       "required": [
         "snapshot"
       ],
+      "type": "object"
+    },
+    "SessionRelationship": {
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "parent_session_id": {
+          "type": "string"
+        }
+      },
       "type": "object"
     },
     "SessionSubscribeResult": {
@@ -1975,6 +2097,9 @@
           },
           "type": "array"
         },
+        "pause_reason": {
+          "type": "string"
+        },
         "pending_interactions": {
           "items": {
             "$ref": "#/definitions/PendingInteraction"
@@ -1991,9 +2116,20 @@
         "status": {
           "enum": [
             "idle",
-            "running"
+            "running",
+            "paused",
+            "killed"
           ],
           "type": "string"
+        },
+        "subsession": {
+          "$ref": "#/definitions/SubsessionDescriptor"
+        },
+        "subsessions": {
+          "items": {
+            "$ref": "#/definitions/SubsessionDescriptor"
+          },
+          "type": "array"
         },
         "ui_descriptors": {
           "items": {
@@ -2074,6 +2210,88 @@
       },
       "type": "object"
     },
+    "SubsessionDescriptor": {
+      "properties": {
+        "child_session_id": {
+          "type": "string"
+        },
+        "color": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "duration_ms": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ended_at_ms": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "interactive": {
+          "type": "boolean"
+        },
+        "label": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "parent_session_id": {
+          "type": "string"
+        },
+        "pause_reason": {
+          "type": "string"
+        },
+        "pending_approvals": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "phase": {
+          "$ref": "#/definitions/SubsessionPhase"
+        },
+        "started_at_ms": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "state": {
+          "$ref": "#/definitions/SubsessionState"
+        },
+        "tool_use_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "child_session_id",
+        "parent_session_id",
+        "label",
+        "state",
+        "phase"
+      ],
+      "type": "object"
+    },
+    "SubsessionPhase": {
+      "enum": [
+        "starting",
+        "running",
+        "returning",
+        "finished"
+      ],
+      "type": "string"
+    },
+    "SubsessionState": {
+      "enum": [
+        "running",
+        "idle",
+        "paused",
+        "failed",
+        "timed_out",
+        "interrupted",
+        "killed"
+      ],
+      "type": "string"
+    },
     "ToolUpdate": {
       "oneOf": [
         {
@@ -2120,6 +2338,103 @@
           "type": "object"
         }
       ]
+    },
+    "TriggerGroup": {
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/definitions/TriggerItem"
+          },
+          "type": "array"
+        },
+        "kind": {
+          "$ref": "#/definitions/TriggerKind"
+        },
+        "prefix": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "prefix",
+        "kind",
+        "title"
+      ],
+      "type": "object"
+    },
+    "TriggerItem": {
+      "properties": {
+        "color": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "disambiguator": {
+          "type": "string"
+        },
+        "group": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "insert_text": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/definitions/TriggerKind"
+        },
+        "label": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "insert_text",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "TriggerKind": {
+      "enum": [
+        "subsession",
+        "profile",
+        "resource",
+        "custom"
+      ],
+      "type": "string"
+    },
+    "TriggerListParams": {
+      "properties": {
+        "prefix": {
+          "type": "string"
+        },
+        "query": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "TriggerListResult": {
+      "properties": {
+        "groups": {
+          "items": {
+            "$ref": "#/definitions/TriggerGroup"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
     },
     "TruncatedOutput": {
       "properties": {
@@ -2388,7 +2703,8 @@
     "extension/reload",
     "extension/ui/resolve",
     "files/search",
-    "files/search/cancel"
+    "files/search/cancel",
+    "trigger/list"
   ],
   "notifications": [
     "session/event",

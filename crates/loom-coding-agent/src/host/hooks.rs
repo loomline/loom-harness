@@ -47,6 +47,7 @@ use super::state::{CodingHostState, CodingSessionSwitchHook, UserInputSlot};
 
 struct CodingHostToolPolicy {
     disabled: BuiltinDisableSet,
+    state: CodingHostState,
 }
 
 impl ToolOverlayPolicy for CodingHostToolPolicy {
@@ -55,8 +56,37 @@ impl ToolOverlayPolicy for CodingHostToolPolicy {
     }
 
     fn is_disabled(&self, name: &str) -> bool {
-        self.disabled.is_tool(name)
+        if self.disabled.is_tool(name) {
+            return true;
+        }
+        if let Some(profile) = self.state.profile() {
+            if profile.disallowed_tools.iter().any(|t| t == name) {
+                return true;
+            }
+            if let Some(allowed) = &profile.tools
+                && !allowed.iter().any(|t| t == name)
+            {
+                return true;
+            }
+        }
+        false
     }
+}
+
+fn profile_allows_tool(profile: &loom_subagent::SubagentDefinition, tool: &dyn Tool) -> bool {
+    let name = tool.name();
+    if profile.disallowed_tools.iter().any(|t| t == name) {
+        return false;
+    }
+    if let Some(allowed) = &profile.tools
+        && !allowed.iter().any(|t| t == name)
+    {
+        return false;
+    }
+    if profile.read_only && !tool.annotations().read_only_hint && !tool.is_read_only() {
+        return false;
+    }
+    true
 }
 
 struct DynamicMediaMiddleware {
@@ -342,6 +372,9 @@ fn base_tools(
             })
             .collect();
     }
+    if let Some(profile) = state.profile() {
+        tools.retain(|tool| profile_allows_tool(&profile, tool.as_ref()));
+    }
     tools
 }
 
@@ -395,12 +428,14 @@ pub(crate) fn build_runtime_hooks(
     hooks = hooks.with_context_tools(loom_runtime::ContextToolsConfig::enabled());
     hooks.tool_policy = Arc::new(CodingHostToolPolicy {
         disabled: disabled.clone(),
+        state: state.clone(),
     });
     let assembler_config_dir = prompt_config_dir.clone();
     let skills_metadata_max_bytes = config.resolved_skills_metadata_max_bytes();
+    let prompt_state = state.clone();
     hooks.skills_metadata_max_bytes = Some(skills_metadata_max_bytes);
     hooks.prompt_assembler = Some(Arc::new(move |context: &PromptContext<'_>| {
-        let prompt = crate::prompt::system_prompt_for_with_trust_and_config_dir_and_budget(
+        let mut prompt = crate::prompt::system_prompt_for_with_trust_and_config_dir_and_budget(
             context.workspace,
             context.tools,
             context.resources,
@@ -408,6 +443,25 @@ pub(crate) fn build_runtime_hooks(
             &assembler_config_dir,
             skills_metadata_max_bytes,
         );
+        if let Some(profile) = prompt_state.profile() {
+            if profile.exclude_default_components {
+                prompt.sections.clear();
+            } else if profile.inject_context_files == Some(false) {
+                prompt.sections.retain(|s| s.id != "context");
+            }
+            if let Some(body) = profile
+                .prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|body| !body.is_empty())
+            {
+                prompt.sections.push(loom_core::PromptSection::new(
+                    "profile_definition",
+                    "Profile Definition",
+                    body,
+                ));
+            }
+        }
         PromptParts {
             extra: prompt.sections,
             ..PromptParts::default()

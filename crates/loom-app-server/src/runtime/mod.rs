@@ -1,0 +1,697 @@
+mod snapshot;
+mod state;
+
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use loom_core::{CancellationToken, LoomError};
+use loom_protocol::methods;
+use loom_protocol::subsession::SubsessionDescriptor;
+use loom_protocol::{
+    Notification, SessionEvent, SessionEventParams, SessionInfo, SessionUsageSummary,
+};
+use loom_session::SessionStore;
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use uuid::Uuid;
+
+use crate::backend::{ModelSwitchHandle, SessionBackend};
+use crate::extension_ui::ExtensionUiShared;
+use crate::journal::JournalFile;
+use crate::ownership::{IdempotencyCache, SessionOwnershipRegistry, event_correlation};
+use crate::server::Outbound;
+
+pub use snapshot::resolve_stale_pending;
+pub(crate) use snapshot::{
+    emit_extension_state_updates_locked, emit_ui_descriptor_updates_locked,
+    emit_ui_resources_locked, extension_state_snapshots, normalize_ui_state,
+};
+pub use state::{
+    ActiveTurnState, PauseRequest, PendingUserMessage, QueuedTurn, RuntimeState, TurnPauseGuard,
+    reconcile_pending_user_messages,
+};
+pub(crate) use state::{
+    apply_context_info, latest_session_model, latest_session_name, messages_match,
+    projected_store_state,
+};
+use state::{event_context, trim_journal};
+
+/// Process-global epoch source; every newly registered session runtime gets a
+/// unique epoch so clients can detect a restarted server (and reset journals).
+static NEXT_LOG_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+fn next_log_epoch() -> u64 {
+    NEXT_LOG_EPOCH.fetch_add(1, Ordering::SeqCst)
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// State shared between the runtime handle and the permission broker (the
+/// broker must not hold the runtime itself, which owns the backend that owns
+/// the broker).
+pub struct RuntimeShared {
+    pub session_id: String,
+    /// Epoch of this runtime's event log; stamped on every emitted event.
+    pub log_epoch: u64,
+    pub store: Arc<dyn SessionStore>,
+    /// Server-level ownership & subscriber fan-out registry.
+    pub ownership: Arc<SessionOwnershipRegistry>,
+    /// Cancelled when the owning connection shuts down (only used for
+    /// standalone single-connection runtimes).
+    outbound_close: CancellationToken,
+    pub interaction_timeout: Option<Duration>,
+    pub state: AsyncMutex<RuntimeState>,
+    /// Serializes all interaction resolution paths (client resolve, cancel,
+    /// turn cleanup) so a persisted pending interaction is resolved once and
+    /// events stay ordered. Lock order is `interaction_lock` then `state`.
+    pub interaction_lock: AsyncMutex<()>,
+    max_journal_events: usize,
+    /// Durable journal when `ServerConfig::journal_dir` is configured.
+    journal: Option<JournalFile>,
+    /// Set when `session/delete` removes the runtime; suppresses any further
+    /// events or journal writes from a still-running turn task.
+    deleted: AtomicBool,
+    /// Set while `session/delete` is shutting down the runtime and deleting
+    /// storage; new prompts/turns and reloads must not attach to it.
+    deleting: AtomicBool,
+    /// Set when `session/unsubscribe` detaches the runtime from its
+    /// connection; suppresses later emits from any in-flight work so the
+    /// connection stops receiving events for the old runtime.
+    unsubscribed: AtomicBool,
+    /// Per-child seq counters for forwarded child/subagent events. Kept
+    /// separate from the parent session's `RuntimeState::seq` so child events
+    /// never perturb the parent's journal or replay cursors, and shared per
+    /// connection so `session/history` can report a child's forwarded-event
+    /// cursor consistently across runtimes.
+    child_event_seqs: Arc<std::sync::Mutex<HashMap<String, u64>>>,
+    /// True while queued user input (follow-ups or not-yet-installed steers)
+    /// is waiting. Shared with the backend for extension input admission.
+    pub user_input_pending: Arc<AtomicBool>,
+    /// True when the backend reported permanent `Killed` state.
+    killed: AtomicBool,
+    /// True when the backend represents a narrowed child session whose
+    /// `approved_always` resolutions must never persist to a global recorder.
+    narrowed_child: AtomicBool,
+    /// Optional parent session id stamped onto bubbled pending interactions.
+    parent_session_id: std::sync::RwLock<Option<String>>,
+    /// Optional source label stamped onto bubbled pending interactions.
+    source_label: std::sync::RwLock<Option<String>>,
+    /// Cached pause reason when the session is paused without holding the backend lock.
+    pause_reason: std::sync::RwLock<Option<String>>,
+    /// Cached own subsession descriptor refreshed whenever the backend lock is held.
+    subsession: std::sync::RwLock<Option<SubsessionDescriptor>>,
+    /// Cached child subsession descriptors refreshed whenever the backend lock is held.
+    child_subsessions: std::sync::RwLock<Vec<SubsessionDescriptor>>,
+    /// Optional lock-free model switch handle exposed by the backend.
+    model_switch_handle: std::sync::RwLock<Option<Arc<dyn ModelSwitchHandle>>>,
+}
+
+pub struct SessionRuntime {
+    pub(crate) shared: Arc<RuntimeShared>,
+    pub(crate) backend: AsyncMutex<Box<dyn SessionBackend>>,
+    pub(crate) extension_ui: Option<Arc<ExtensionUiShared>>,
+    pub(crate) extensions_enabled: bool,
+    /// Connection-scoped listener tasks owned by this runtime. Shutdown aborts
+    /// them explicitly so no background task outlives the connection.
+    pub(crate) background_tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for SessionRuntime {
+    fn drop(&mut self) {
+        if let Some(extension_ui) = &self.extension_ui {
+            extension_ui.clear_session_resources(&self.shared.session_id);
+        }
+        if let Ok(tasks) = self.background_tasks.get_mut() {
+            for task in tasks.drain(..) {
+                task.abort();
+            }
+        }
+    }
+}
+
+impl RuntimeShared {
+    pub fn new(
+        session_id: String,
+        store: Arc<dyn SessionStore>,
+        outbound: mpsc::Sender<Outbound>,
+        max_journal_events: usize,
+    ) -> Self {
+        let outbound_close = CancellationToken::new();
+        let ownership = Arc::new(SessionOwnershipRegistry::new());
+        ownership.add_subscriber(&session_id, outbound, outbound_close.clone());
+        Self::assemble(
+            session_id,
+            store,
+            ownership,
+            outbound_close,
+            max_journal_events.max(1),
+            None,
+            None,
+            next_log_epoch(),
+            0,
+            VecDeque::new(),
+            None,
+        )
+    }
+
+    /// Constructs shared runtime state, restoring epoch, seq, and journal tail
+    /// from `journal_dir` when configured.
+    pub fn with_journal(
+        session_id: String,
+        store: Arc<dyn SessionStore>,
+        outbound: mpsc::Sender<Outbound>,
+        max_journal_events: usize,
+        model: Option<String>,
+        journal_dir: Option<&Path>,
+    ) -> Result<Self, LoomError> {
+        let outbound_close = CancellationToken::new();
+        let ownership = Arc::new(SessionOwnershipRegistry::new());
+        ownership.add_subscriber(&session_id, outbound, outbound_close.clone());
+        Self::with_ownership_and_journal(
+            session_id,
+            store,
+            ownership,
+            max_journal_events,
+            model,
+            journal_dir,
+            None,
+        )
+    }
+
+    /// Constructs shared runtime state backed by a server-level
+    /// [`SessionOwnershipRegistry`] for multi-client event fan-out.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_ownership_and_journal(
+        session_id: String,
+        store: Arc<dyn SessionStore>,
+        ownership: Arc<SessionOwnershipRegistry>,
+        max_journal_events: usize,
+        model: Option<String>,
+        journal_dir: Option<&Path>,
+        usage: Option<SessionUsageSummary>,
+    ) -> Result<Self, LoomError> {
+        let max_journal_events = max_journal_events.max(1);
+        let (journal, log_epoch, seq, entries) = match journal_dir {
+            Some(dir) => {
+                let (file, restore) = JournalFile::open(dir, &session_id, max_journal_events)?;
+                (Some(file), restore.log_epoch, restore.seq, restore.journal)
+            }
+            None => (None, next_log_epoch(), 0, VecDeque::new()),
+        };
+        Ok(Self::assemble(
+            session_id,
+            store,
+            ownership,
+            CancellationToken::new(),
+            max_journal_events,
+            model,
+            usage,
+            log_epoch,
+            seq,
+            entries,
+            journal,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assemble(
+        session_id: String,
+        store: Arc<dyn SessionStore>,
+        ownership: Arc<SessionOwnershipRegistry>,
+        outbound_close: CancellationToken,
+        max_journal_events: usize,
+        model: Option<String>,
+        usage: Option<SessionUsageSummary>,
+        log_epoch: u64,
+        seq: u64,
+        journal: VecDeque<SessionEventParams>,
+        journal_file: Option<JournalFile>,
+    ) -> Self {
+        Self {
+            session_id,
+            log_epoch,
+            store,
+            ownership,
+            outbound_close,
+            interaction_timeout: None,
+            state: AsyncMutex::new(RuntimeState {
+                log_epoch,
+                seq,
+                journal,
+                model,
+                usage,
+                active: None,
+                follow_ups: VecDeque::new(),
+                pending_user_messages: Vec::new(),
+                waiters: HashMap::new(),
+                input_waiters: HashMap::new(),
+                interaction_deadlines: HashMap::new(),
+                idempotency: IdempotencyCache::default(),
+                active_work: (0, 0),
+                compacting: false,
+                commands: None,
+                resource_diagnostics: None,
+                extensions: None,
+                models: None,
+                info: SessionInfo::default(),
+                remembered_approvals: Vec::new(),
+                approval_recorder: None,
+                context_window: None,
+                ui_descriptors: Vec::new(),
+                ui_render_descriptors: Vec::new(),
+                ui_resources: Vec::new(),
+            }),
+            interaction_lock: AsyncMutex::new(()),
+            max_journal_events,
+            journal: journal_file,
+            deleted: AtomicBool::new(false),
+            deleting: AtomicBool::new(false),
+            unsubscribed: AtomicBool::new(false),
+            child_event_seqs: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            user_input_pending: Arc::new(AtomicBool::new(false)),
+            killed: AtomicBool::new(false),
+            narrowed_child: AtomicBool::new(false),
+            parent_session_id: std::sync::RwLock::new(None),
+            source_label: std::sync::RwLock::new(None),
+            pause_reason: std::sync::RwLock::new(None),
+            subsession: std::sync::RwLock::new(None),
+            child_subsessions: std::sync::RwLock::new(Vec::new()),
+            model_switch_handle: std::sync::RwLock::new(None),
+        }
+    }
+
+    /// Configures an optional timeout applied to newly created pending
+    /// interactions on this runtime.
+    pub(crate) fn with_interaction_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.interaction_timeout = timeout;
+        self
+    }
+
+    /// Updates the shared pending-user-input flag from the current runtime
+    /// state. Callers hold the state lock after mutating `follow_ups`,
+    /// `pending_steers`, or `active`.
+    pub fn sync_user_input_pending(&self, state: &RuntimeState) {
+        let pending = !state.follow_ups.is_empty()
+            || state
+                .active
+                .as_ref()
+                .is_some_and(|active| !active.pending_steers.is_empty());
+        self.user_input_pending.store(pending, Ordering::SeqCst);
+    }
+
+    /// Assigns the next durable `seq`, records the event in the bounded journal
+    /// (and durable journal file when configured), and enqueues the
+    /// `session/event` notification while holding the state lock. Holding the
+    /// lock across the awaited enqueue keeps seq order, journal order, and
+    /// outbound order identical and applies backpressure without dropping
+    /// events.
+    ///
+    /// Transient events (such as `tool_update`) stream live with the current
+    /// durable `seq` but never advance it, are never stored in the journal or
+    /// durable file, and never count toward replay coverage.
+    pub async fn emit(&self, event: SessionEvent) {
+        if self.is_deleted() || self.is_unsubscribed() {
+            return;
+        }
+        let mut state = self.state.lock().await;
+        if self.is_deleted() || self.is_unsubscribed() {
+            return;
+        }
+        self.emit_locked(&mut state, event).await;
+    }
+
+    /// Emits an event while the caller already holds the runtime state lock.
+    /// Used when an event pair must be ordered atomically with turn setup or
+    /// steering against snapshot/delete decisions.
+    pub async fn emit_locked(&self, state: &mut RuntimeState, event: SessionEvent) {
+        if self.is_deleted() || self.is_unsubscribed() || self.outbound_close.is_cancelled() {
+            return;
+        }
+        if let Some(context) = event_context(&event) {
+            state.info.context = Some(context.clone());
+        }
+        let transient = event.is_transient();
+        if !transient {
+            state.seq += 1;
+        }
+        let seq = state.seq;
+        let active_turn_id = state.active.as_ref().map(|active| active.turn_id.as_str());
+        let (execution, frame) = event_correlation(&self.session_id, active_turn_id, &event);
+        let params = SessionEventParams {
+            session_id: self.session_id.clone(),
+            log_epoch: state.log_epoch,
+            seq,
+            event_id: Uuid::new_v4().simple().to_string(),
+            timestamp: now_unix_ms(),
+            execution: Some(execution),
+            frame: Some(frame),
+            event,
+        };
+        if !transient {
+            state.journal.push_back(params.clone());
+            trim_journal(state, self.max_journal_events);
+            if let Some(journal) = &self.journal {
+                // A journal write failure must not break the live event stream
+                // the client still receives the event and can fall back to a snapshot.
+                let _ = journal.record(&params, &state.journal);
+            }
+        }
+        let value = serde_json::to_value(&params).expect("session event params serialize");
+        let notification = Notification::new(methods::SESSION_EVENT).with_params(value);
+        if let Some(parent_id) = self.parent_session_id()
+            && parent_id != self.session_id
+            && matches!(
+                params.event,
+                SessionEvent::InteractionPending { .. }
+                    | SessionEvent::InteractionResolved { .. }
+                    | SessionEvent::SubsessionUpdated { .. }
+            )
+        {
+            self.ownership
+                .broadcast_to_sessions(&self.session_id, &parent_id, notification)
+                .await;
+        } else {
+            self.ownership
+                .broadcast(&self.session_id, notification)
+                .await;
+        }
+    }
+
+    /// Shares the connection's per-child forwarded-event sequence map so
+    /// `session/history` and every runtime on the connection observe the same
+    /// cursor watermark.
+    pub(crate) fn with_child_event_seqs(
+        mut self,
+        child_event_seqs: Arc<std::sync::Mutex<HashMap<String, u64>>>,
+    ) -> Self {
+        self.child_event_seqs = child_event_seqs;
+        self
+    }
+
+    /// Assigns the next per-child forwarded-event sequence synchronously and
+    /// builds the notification params without sending it yet. Callers run this
+    /// under the connection's child-event serializer lock together with the
+    /// message persistence it covers, so a `session/history` snapshot cannot
+    /// observe the message without the cursor or vice versa.
+    pub fn prepare_child_event(
+        &self,
+        child_session_id: &str,
+        event: SessionEvent,
+    ) -> Option<SessionEventParams> {
+        if self.is_closed() {
+            return None;
+        }
+        let seq = {
+            let mut seqs = self
+                .child_event_seqs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let next = seqs.entry(child_session_id.to_string()).or_insert(0);
+            *next += 1;
+            *next
+        };
+        let (execution, frame) = event_correlation(child_session_id, None, &event);
+        Some(SessionEventParams {
+            session_id: child_session_id.to_string(),
+            log_epoch: self.log_epoch,
+            seq,
+            event_id: Uuid::new_v4().simple().to_string(),
+            timestamp: now_unix_ms(),
+            execution: Some(execution),
+            frame: Some(frame),
+            event,
+        })
+    }
+
+    /// Enqueues a previously prepared forwarded child event notification.
+    pub async fn send_child_event(&self, params: SessionEventParams) {
+        if self.is_closed() {
+            return;
+        }
+        let value = serde_json::to_value(&params).expect("session event params serialize");
+        let notification = Notification::new(methods::SESSION_EVENT).with_params(value);
+        self.ownership
+            .broadcast(&self.session_id, notification)
+            .await;
+    }
+
+    /// Emits a forwarded child/subagent event as a `session/event`
+    /// notification whose envelope carries `child_session_id`. Child events
+    /// are not journaled and do not advance the parent session's `seq`; each
+    /// child has its own monotonic forwarded-event sequence.
+    pub async fn emit_child_event(&self, child_session_id: &str, event: SessionEvent) {
+        if let Some(params) = self.prepare_child_event(child_session_id, event) {
+            self.send_child_event(params).await;
+        }
+    }
+
+    /// Forwarded-event sequence watermark for `child_session_id`; events with
+    /// `seq` at or below it have already been forwarded to this connection.
+    pub fn child_event_cursor(&self, child_session_id: &str) -> Option<u64> {
+        self.child_event_seqs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(child_session_id)
+            .copied()
+    }
+
+    /// Shares a runtime-scoped outbound-close token (used by standalone tests
+    /// that bind a runtime directly to one connection).
+    #[allow(dead_code)]
+    pub(crate) fn with_outbound_cancel(mut self, cancel: CancellationToken) -> Self {
+        self.outbound_close = cancel;
+        self
+    }
+
+    /// Replaces session metadata and emits `state_changed` only when the
+    /// visible info changed. Callers hold the state lock.
+    pub async fn update_info_locked(&self, state: &mut RuntimeState, info: SessionInfo) {
+        if state.info == info {
+            return;
+        }
+        state.info = info.clone();
+        self.emit_locked(state, SessionEvent::StateChanged { info })
+            .await;
+    }
+
+    /// Marks the runtime as being deleted; new prompts and reloads must reject
+    /// it while deletion cleanup is in progress.
+    pub fn mark_deleting(&self) {
+        self.deleting.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_deleting(&self) -> bool {
+        self.deleting.load(Ordering::SeqCst)
+    }
+
+    /// Marks the runtime as deleted so late turn events are dropped.
+    pub fn mark_deleted(&self) {
+        self.deleted.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_deleted(&self) -> bool {
+        self.deleted.load(Ordering::SeqCst)
+    }
+
+    /// Marks the runtime as detached by `session/unsubscribe` so late events
+    /// from in-flight work are not forwarded to the connection.
+    pub fn mark_unsubscribed(&self) {
+        self.unsubscribed.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_unsubscribed(&self) -> bool {
+        self.unsubscribed.load(Ordering::SeqCst)
+    }
+
+    /// True when the runtime no longer accepts new work: deleted, deleting,
+    /// detached from the connection, or its connection is shutting down.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.is_deleted()
+            || self.is_deleting()
+            || self.is_unsubscribed()
+            || self.outbound_close.is_cancelled()
+    }
+
+    /// Stops durable journal writes for a deleted or unsubscribed session so
+    /// late turn events cannot recreate files after deletion.
+    pub fn close_journal(&self) {
+        if let Some(journal) = &self.journal {
+            journal.close();
+        }
+    }
+
+    pub fn is_killed(&self) -> bool {
+        self.killed.load(Ordering::SeqCst)
+    }
+
+    pub fn set_killed(&self, killed: bool) {
+        self.killed.store(killed, Ordering::SeqCst);
+    }
+
+    pub fn is_narrowed_child(&self) -> bool {
+        self.narrowed_child.load(Ordering::SeqCst)
+    }
+
+    pub fn set_narrowed_child(&self, narrowed: bool) {
+        self.narrowed_child.store(narrowed, Ordering::SeqCst);
+    }
+
+    pub fn parent_session_id(&self) -> Option<String> {
+        self.parent_session_id
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn set_parent_session_id(&self, parent_session_id: Option<String>) {
+        *self
+            .parent_session_id
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = parent_session_id;
+    }
+
+    pub fn source_label(&self) -> Option<String> {
+        self.source_label
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn set_source_label(&self, label: Option<String>) {
+        *self
+            .source_label
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = label;
+    }
+
+    pub fn pause_reason(&self) -> Option<String> {
+        self.pause_reason
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn set_pause_reason(&self, reason: Option<String>) {
+        *self
+            .pause_reason
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = reason;
+    }
+
+    pub fn subsession_descriptor(&self) -> Option<SubsessionDescriptor> {
+        self.subsession
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn set_subsession_descriptor(&self, descriptor: Option<SubsessionDescriptor>) {
+        *self
+            .subsession
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = descriptor;
+    }
+
+    pub fn child_subsession_descriptors(&self) -> Vec<SubsessionDescriptor> {
+        self.child_subsessions
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn set_child_subsession_descriptors(&self, descriptors: Vec<SubsessionDescriptor>) {
+        *self
+            .child_subsessions
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = descriptors;
+    }
+
+    pub fn model_switch_handle(&self) -> Option<Arc<dyn ModelSwitchHandle>> {
+        self.model_switch_handle
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn set_model_switch_handle(&self, handle: Option<Arc<dyn ModelSwitchHandle>>) {
+        *self
+            .model_switch_handle
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = handle;
+    }
+
+    /// Refreshes cached subsession/lifecycle metadata from a locked backend.
+    pub fn sync_from_backend(&self, backend: &dyn SessionBackend) {
+        let subsession = backend.subsession_descriptor();
+        let child_subsessions = backend.child_subsession_descriptors();
+        let killed =
+            backend.is_killed() || subsession.as_ref().is_some_and(|d| d.state.is_killed());
+        let pause_reason = backend
+            .pause_reason()
+            .or_else(|| subsession.as_ref().and_then(|d| d.pause_reason.clone()));
+        self.set_killed(killed);
+        self.set_narrowed_child(backend.is_narrowed_child());
+        self.set_pause_reason(pause_reason);
+        if let Some(desc) = &subsession {
+            self.set_parent_session_id(Some(desc.parent_session_id.clone()));
+            self.set_source_label(Some(desc.label.clone()));
+        }
+        self.set_subsession_descriptor(subsession);
+        self.set_child_subsession_descriptors(child_subsessions);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loom_protocol::SessionEvent;
+    use loom_session::FileSessionStore;
+
+    #[tokio::test]
+    async fn new_runtime_clamps_zero_journal_limit_to_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+        let (outbound, _rx) = mpsc::channel(4);
+        let shared = RuntimeShared::new("session-1".to_string(), store, outbound, 0);
+        shared
+            .emit(SessionEvent::AgentEnd {
+                reason: loom_core::AgentEndReason::Completed,
+            })
+            .await;
+        let state = shared.state.lock().await;
+        assert_eq!(
+            state.journal.len(),
+            1,
+            "bounded journal must retain one event"
+        );
+        assert_eq!(state.seq, 1);
+    }
+
+    #[tokio::test]
+    async fn unsubscribed_runtime_drops_events_and_journal_writes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+        let (outbound, mut rx) = mpsc::channel(4);
+        let shared = RuntimeShared::new("session-1".to_string(), store, outbound, 8);
+        shared.mark_unsubscribed();
+        assert!(shared.is_unsubscribed());
+        shared
+            .emit(SessionEvent::AgentEnd {
+                reason: loom_core::AgentEndReason::Completed,
+            })
+            .await;
+        {
+            let state = shared.state.lock().await;
+            assert_eq!(state.seq, 0);
+            assert!(state.journal.is_empty());
+        }
+        assert!(rx.try_recv().is_err(), "unsubscribed runtime must not emit");
+    }
+}

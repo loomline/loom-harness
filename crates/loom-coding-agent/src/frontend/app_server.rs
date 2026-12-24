@@ -9,10 +9,10 @@ use loom_core::LoomError;
 use loom_protocol::WorkspaceInfo;
 use loom_session::{FileSessionStore, SessionStore};
 
-use crate::app_server::app_server_factory;
+use crate::app_server::{SubagentHostRegistry, app_server_factory_with_registry};
 use crate::artifacts::FileBlobStore;
 use crate::config::{self, Config};
-use crate::session::sessions_dir;
+use crate::session::{SessionOptions, sessions_dir};
 
 /// Build the server configuration and backend factory shared by the stdio
 /// app-server and in-process frontends (such as the TUI). Both paths see the
@@ -26,6 +26,10 @@ pub fn app_server_components(workspace: PathBuf, config: Config) -> (ServerConfi
     let journal_dir = sessions_dir.join("journal");
     let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(sessions_dir));
     let layout = config::workspace_layout(&workspace);
+    let ownership = Arc::new(loom_app_server::SessionOwnershipRegistry::new());
+    let registry = SubagentHostRegistry::new()
+        .with_ownership(ownership.clone())
+        .with_store(store.clone());
     let session_list_decorator: loom_app_server::SessionListDecorator =
         Arc::new(|session, entry| {
             entry.relationship = crate::subagent::session_parent_id(session).map(|parent| {
@@ -36,13 +40,22 @@ pub fn app_server_components(workspace: PathBuf, config: Config) -> (ServerConfi
             });
         });
     let server_config = ServerConfig::new(Arc::new(FileBlobStore::for_layout(&layout)))
+        .with_ownership(ownership)
         .with_journal_dir(journal_dir)
         .with_store(store)
         .with_models(models)
         .with_workspace(workspace_info(&workspace))
         .with_ignored_search_names([layout.state_dir_name()])
-        .with_session_list_decorator(session_list_decorator);
-    let factory = app_server_factory(workspace, config, None);
+        .with_session_list_decorator(session_list_decorator)
+        .with_live_session_decorator(registry.live_session_decorator())
+        .with_trigger_provider(registry.trigger_provider());
+    let factory = app_server_factory_with_registry(
+        workspace,
+        config,
+        None,
+        SessionOptions::default(),
+        registry,
+    );
     (server_config, factory)
 }
 

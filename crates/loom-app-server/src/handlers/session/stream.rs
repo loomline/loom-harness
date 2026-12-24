@@ -1,0 +1,308 @@
+use std::sync::Arc;
+
+use loom_core::AgentInput;
+use loom_protocol::SessionEventParams;
+use loom_protocol::jsonrpc::{Notification, Request, RequestId, RpcError};
+use loom_protocol::methods;
+use loom_protocol::params::{
+    SessionContinueParams, SessionLoadParams, SessionResumeParams, SessionSubscribeParams,
+    SessionUnsubscribeParams,
+};
+use loom_protocol::results::{
+    SessionContinueResult, SessionLoadResult, SessionSubscribeResult, SessionUnsubscribeResult,
+};
+use serde_json::Value;
+use uuid::Uuid;
+
+use super::load_or_get;
+use crate::error::{internal_error, map_session_error};
+use crate::handlers::{parse_params, to_value};
+use crate::ownership::check_expected_revision;
+use crate::runtime::{ActiveTurnState, RuntimeState};
+use crate::server::{ConnectionState, Outbound};
+use crate::turn::activate_turn_locked;
+
+pub(in crate::handlers) async fn load(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+    request_id: RequestId,
+) {
+    if let Err(error) = try_load(state, request, &request_id).await {
+        state.send_error(request_id, error).await;
+    }
+}
+
+async fn try_load(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+    request_id: &RequestId,
+) -> Result<(), RpcError> {
+    let params: SessionLoadParams = parse_params(request)?;
+    let runtime = load_or_get(state, &params.session_id).await?;
+    state.ensure_subscribed(&params.session_id).await;
+    let pause = runtime.pause_active_turn().await;
+    let snapshot = {
+        let mut runtime_state = runtime.shared.state.lock().await;
+        if runtime.shared.is_unsubscribed() {
+            return Err(RpcError::session_not_found(&params.session_id));
+        }
+        runtime
+            .snapshot_locked(&mut runtime_state)
+            .map_err(map_session_error)?
+    };
+    let value = to_value(SessionLoadResult { snapshot })?;
+    state.send_result(request_id.clone(), value).await;
+    drop(pause);
+    Ok(())
+}
+
+/// Replays journaled events after `after_seq` when the caller's epoch matches
+/// and the journal still covers the cursor contiguously; otherwise `None`
+/// signals a fresh snapshot.
+fn replay_events(
+    state: &RuntimeState,
+    log_epoch: Option<u64>,
+    after_seq: Option<u64>,
+) -> Option<Vec<SessionEventParams>> {
+    let (Some(epoch), Some(after_seq)) = (log_epoch, after_seq) else {
+        return None;
+    };
+    if epoch != state.log_epoch {
+        return None;
+    }
+    if after_seq > state.seq {
+        return None;
+    }
+    let needed = after_seq.saturating_add(1);
+    if needed > state.seq {
+        return Some(Vec::new());
+    }
+    if !covers_contiguously(state, needed) {
+        return None;
+    }
+    Some(
+        state
+            .journal
+            .iter()
+            .filter(|params| params.seq > after_seq)
+            .cloned()
+            .collect(),
+    )
+}
+
+/// True when every durable seq in `from..=state.seq` is retained in the
+/// journal. Transient events carry no durable seq of their own, so coverage is
+/// purely over persisted journal events.
+fn covers_contiguously(state: &RuntimeState, from: u64) -> bool {
+    let mut expected = from;
+    for params in &state.journal {
+        if params.seq < expected {
+            continue;
+        }
+        if params.seq != expected {
+            return false;
+        }
+        expected += 1;
+    }
+    expected > state.seq
+}
+
+pub(in crate::handlers) async fn subscribe(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+    request_id: RequestId,
+    resume: bool,
+) {
+    if let Err(error) = try_subscribe(state, request, &request_id, resume).await {
+        state.send_error(request_id, error).await;
+    }
+}
+
+async fn try_subscribe(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+    request_id: &RequestId,
+    resume: bool,
+) -> Result<(), RpcError> {
+    let (session_id, after_seq, log_epoch) = if resume {
+        let params: SessionResumeParams = parse_params(request)?;
+        (
+            params.session_id,
+            Some(params.after_seq),
+            Some(params.log_epoch),
+        )
+    } else {
+        let params: SessionSubscribeParams = parse_params(request)?;
+        (params.session_id, params.after_seq, params.log_epoch)
+    };
+    let runtime = load_or_get(state, &session_id).await?;
+    state.ensure_subscribed(&session_id).await;
+    let shared = runtime.shared.clone();
+    // Pause the active turn (draining its queued events first) and hold the
+    // emit lock until the response and any replayed events are enqueued so no
+    // later message_end can duplicate messages already in the snapshot.
+    let pause = runtime.pause_active_turn().await;
+    let mut runtime_state = shared.state.lock().await;
+    if shared.is_unsubscribed() {
+        return Err(RpcError::session_not_found(&session_id));
+    }
+    let snapshot = runtime
+        .snapshot_locked(&mut runtime_state)
+        .map_err(map_session_error)?;
+    let replay = replay_events(&runtime_state, log_epoch, after_seq);
+    let replayed = replay.is_some();
+    let replay_params = replay.unwrap_or_default();
+    let response_value = serde_json::to_value(SessionSubscribeResult { snapshot, replayed })
+        .map_err(|error| {
+            internal_error(format!("failed to serialize subscribe result: {error}"))
+        })?;
+    let mut notifications = Vec::with_capacity(replay_params.len());
+    for params in &replay_params {
+        let value = serde_json::to_value(params)
+            .map_err(|error| internal_error(format!("failed to serialize event: {error}")))?;
+        notifications.push(Outbound::Notification(
+            Notification::new(methods::SESSION_EVENT).with_params(value),
+        ));
+    }
+    state.send_result(request_id.clone(), response_value).await;
+    for notification in notifications {
+        state.send_outbound(notification).await;
+    }
+    drop(runtime_state);
+    drop(pause);
+    Ok(())
+}
+
+pub(in crate::handlers) async fn unsubscribe(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+) -> Result<Value, RpcError> {
+    let params: SessionUnsubscribeParams = parse_params(request)?;
+    let has_other_subscribers = {
+        let is_sub = state
+            .subscriptions
+            .lock()
+            .await
+            .contains_key(&params.session_id);
+        let count = state.ownership.subscriber_count(&params.session_id);
+        if is_sub { count > 1 } else { count > 0 }
+    };
+    if has_other_subscribers {
+        let had_sub = state
+            .subscriptions
+            .lock()
+            .await
+            .contains_key(&params.session_id);
+        state.detach_subscriber(&params.session_id).await;
+        return to_value(SessionUnsubscribeResult {
+            session_id: params.session_id,
+            unsubscribed: had_sub,
+        });
+    }
+    let runtime = {
+        let mut sessions = state.ownership.lock_owners().await;
+        let Some(runtime) = sessions.get(&params.session_id).cloned() else {
+            state.detach_subscriber(&params.session_id).await;
+            return to_value(SessionUnsubscribeResult {
+                session_id: params.session_id,
+                unsubscribed: false,
+            });
+        };
+        {
+            let mut runtime_state = runtime.shared.state.lock().await;
+            if runtime_state.active.is_some() {
+                return Err(RpcError::invalid_state(
+                    "cannot unsubscribe while a turn is running; cancel it or keep the session registered first",
+                ));
+            }
+            if runtime_state.compacting {
+                return Err(RpcError::invalid_state(
+                    "cannot unsubscribe while compaction is in progress",
+                ));
+            }
+            runtime_state.follow_ups.clear();
+            runtime.shared.sync_user_input_pending(&runtime_state);
+            runtime.shared.mark_unsubscribed();
+            sessions.remove(&params.session_id);
+        }
+        runtime
+    };
+    state.detach_subscriber(&params.session_id).await;
+    if let Some(ui) = &runtime.extension_ui {
+        ui.close_session(&params.session_id, "unsubscribed").await;
+    }
+    {
+        let mut uploads = state.uploads.lock().await;
+        crate::attachments::remove_session_uploads(&mut uploads, &params.session_id);
+    }
+    runtime.shared.close_journal();
+    to_value(SessionUnsubscribeResult {
+        session_id: params.session_id,
+        unsubscribed: true,
+    })
+}
+
+/// Explicit continuation (`session/continue`): starts a new `invocation_id`
+/// linked to any prior abandoned invocation, optionally injecting a recovery note.
+pub(in crate::handlers) async fn continue_work(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+) -> Result<Value, RpcError> {
+    let params: SessionContinueParams = parse_params(request)?;
+    let runtime = load_or_get(state, &params.session_id).await?;
+    super::super::subsession::ensure_not_killed(&runtime)?;
+    state.ensure_subscribed(&params.session_id).await;
+    let shared = runtime.shared.clone();
+    let mut runtime_state = shared.state.lock().await;
+    if let Some(key) = params.client_request_id.as_deref()
+        && let Some(cached) = runtime_state.idempotency.get(key)
+    {
+        return Ok(cached);
+    }
+    check_expected_revision(
+        shared.store.as_ref(),
+        &params.session_id,
+        params.expected_revision,
+    )?;
+    if runtime_state.active.is_some() {
+        return Err(RpcError::invalid_state(
+            "cannot continue while an invocation is already active",
+        ));
+    }
+    let parent_invocation_id = runtime_state
+        .journal
+        .iter()
+        .rev()
+        .find_map(|event| event.execution.as_ref().map(|e| e.invocation_id.clone()))
+        .filter(|id| !id.is_empty());
+    let invocation_id = Uuid::new_v4().simple().to_string();
+    let note = params.recovery_note.unwrap_or_else(|| {
+        "Previous execution was interrupted. Inspect current state before repeating any action that may already have completed.".to_string()
+    });
+    let input = AgentInput::text(note);
+    let active = ActiveTurnState::new(invocation_id.clone(), false);
+    let cancel = active.cancel.clone();
+    let index = active.index.clone();
+    runtime_state.active = Some(active);
+    shared.sync_user_input_pending(&runtime_state);
+    let result_value = to_value(SessionContinueResult {
+        session_id: params.session_id,
+        invocation_id: invocation_id.clone(),
+        parent_invocation_id,
+    })?;
+    if let Some(key) = params.client_request_id {
+        runtime_state.idempotency.insert(key, result_value.clone());
+    }
+    activate_turn_locked(
+        &runtime,
+        &mut runtime_state,
+        invocation_id,
+        input,
+        cancel,
+        index,
+        false,
+        false,
+    )
+    .await;
+    Ok(result_value)
+}

@@ -6,13 +6,14 @@ fn files_search_methods_are_advertised_and_protocol_version_stays_one() {
     assert_eq!(PROTOCOL_VERSION, 1);
     assert_eq!(methods::FILES_SEARCH, "files/search");
     assert_eq!(methods::FILES_SEARCH_CANCEL, "files/search/cancel");
-    assert_eq!(methods::ALL.len(), 36);
+    assert_eq!(methods::ALL.len(), 37);
     assert!(methods::ALL.contains(&methods::FILES_SEARCH));
     assert!(methods::ALL.contains(&methods::FILES_SEARCH_CANCEL));
-    assert_eq!(
-        &methods::ALL[methods::ALL.len() - 2..],
-        &[methods::FILES_SEARCH, methods::FILES_SEARCH_CANCEL]
-    );
+    let search_pos = methods::ALL
+        .iter()
+        .position(|method| *method == methods::FILES_SEARCH)
+        .unwrap();
+    assert_eq!(methods::ALL[search_pos + 1], methods::FILES_SEARCH_CANCEL);
     assert_eq!(DEFAULT_FILE_SEARCH_LIMIT, 50);
     assert_eq!(MAX_FILE_SEARCH_LIMIT, 200);
     assert_eq!(MAX_FILE_SEARCH_QUERY_BYTES, 512);

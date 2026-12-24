@@ -28,7 +28,8 @@ pub mod turn;
 
 pub use backend::{
     ApprovalRecorder, BackendCapabilities, BackendFactory, BackendRequest, ChildEventSerializer,
-    MethodGate, PlanState, RememberedApproval, SessionBackend, SteerSink, WakeInput,
+    MethodGate, ModelSwitchHandle, ModelSwitchOutcome, PlanState, RememberedApproval,
+    SessionBackend, SteerSink, WakeInput,
 };
 pub use extension_ui::{
     DEFAULT_EXTENSION_UI_TIMEOUT, ExtensionUiBroker, ExtensionUiHandle, ExtensionUiRequest,
@@ -41,4 +42,6 @@ pub use facets::{
 };
 pub use handlers::{MethodHandler, MethodOutcome};
 pub use ownership::SessionOwnershipRegistry;
-pub use server::{ServerConfig, SessionListDecorator, serve};
+pub use server::{
+    LiveSessionDecorator, ServerConfig, SessionListDecorator, TriggerProvider, serve,
+};

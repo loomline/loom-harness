@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use loom_core::{ArtifactRef, CommitSeq, MediaKind, Message, PendingInteraction};
 
 use crate::events::{ExtensionStateSnapshot, SessionInfo, SessionUsageSummary};
+use crate::subsession::SubsessionDescriptor;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionIdResult {
@@ -117,6 +118,10 @@ pub enum CommandActionKind {
     RenameSession,
     /// Compact the session context.
     Compact,
+    /// Open or focus the subsession directory view.
+    InspectSubsessions,
+    /// Jump to or focus a pending approval interaction.
+    JumpPendingApproval,
 }
 
 /// Optional generic UI action descriptor carried by a [`CommandInfo`].
@@ -277,6 +282,9 @@ pub struct SessionListEntry {
     /// Generic parent/child relationship when this session belongs to another.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relationship: Option<SessionRelationship>,
+    /// Live or tracked subsession metadata when this entry represents a child session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subsession: Option<SubsessionDescriptor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -400,6 +408,8 @@ pub struct SessionUnsubscribeResult {
 pub enum SessionStatus {
     Idle,
     Running,
+    Paused,
+    Killed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -452,6 +462,15 @@ pub struct Snapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
     pub status: SessionStatus,
+    /// Optional reason describing why the session is in `SessionStatus::Paused`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<String>,
+    /// Subsession descriptor when this snapshot describes a child session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subsession: Option<SubsessionDescriptor>,
+    /// Live or tracked child subsessions owned by this session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subsessions: Vec<SubsessionDescriptor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_turn: Option<ActiveTurn>,
     /// Active background tasks and subagents associated with this session.

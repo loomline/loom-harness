@@ -10,6 +10,8 @@ use loom_core::{
 };
 use loom_protocol::methods;
 use loom_protocol::results::{CommandInfo, ExtensionInfo, ModelSummary, ResourceDiagnosticInfo};
+use loom_protocol::subsession::SubsessionDescriptor;
+use loom_protocol::triggers::TriggerGroup;
 use loom_protocol::ui_descriptors::{UiDescriptor, UiRenderDescriptor, UiResourceDeclaration};
 use loom_protocol::{ContextUsage, ExtensionStateSnapshot, SessionInfo, SessionUsageSummary};
 use loom_session::SessionStore;
@@ -29,6 +31,28 @@ pub trait ApprovalRecorder: Send + Sync {
         &self,
         interaction: &PendingInteraction,
     ) -> Result<Arc<dyn RememberedApproval>, LoomError>;
+}
+
+/// Result of applying a model switch through a lock-free [`ModelSwitchHandle`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelSwitchOutcome {
+    /// Applied immediately (for example on an idle or paused session).
+    Applied {
+        model: String,
+        /// True when a paused session was woken up by the switch.
+        woke_paused: bool,
+    },
+    /// Queued to apply at the next turn/model-call boundary while running.
+    Queued { model: String },
+}
+
+/// Lock-free mid-run model switch handle exposed by a backend.
+///
+/// Allows `session/set_model` to succeed while a turn holds the backend lock
+/// (queuing the switch at the next turn boundary) and while a session is
+/// paused (applying immediately and waking the pause).
+pub trait ModelSwitchHandle: Send + Sync {
+    fn request_model_switch(&self, model: &str) -> Result<ModelSwitchOutcome, LoomError>;
 }
 
 /// Result of a plan-mode query or transition. `contents` is the persisted plan
@@ -184,6 +208,7 @@ pub struct BackendCapabilities {
     pub commands: bool,
     pub extensions: bool,
     pub files_search: bool,
+    pub triggers: bool,
     pub attachments: bool,
     pub steering: bool,
     pub compaction_events: bool,
@@ -214,6 +239,7 @@ impl Default for BackendCapabilities {
             commands: true,
             extensions: true,
             files_search: true,
+            triggers: true,
             attachments: true,
             steering: true,
             compaction_events: true,
@@ -302,6 +328,7 @@ impl BackendCapabilities {
             "commands" => self.commands,
             "extensions" => self.extensions,
             "files_search" => self.files_search,
+            "triggers" => self.triggers,
             "attachments" => self.attachments,
             "steering" => self.steering,
             "compaction_events" => self.compaction_events,
@@ -339,6 +366,7 @@ impl BackendCapabilities {
             methods::EXTENSION_LIST | methods::EXTENSION_RELOAD => self.extensions,
             methods::EXTENSION_UI_RESOLVE => self.extension_ui_enabled(),
             methods::FILES_SEARCH | methods::FILES_SEARCH_CANCEL => self.files_search,
+            methods::TRIGGER_LIST => self.triggers,
             methods::ATTACHMENT_BEGIN
             | methods::ATTACHMENT_CHUNK
             | methods::ATTACHMENT_COMMIT
@@ -365,8 +393,18 @@ pub struct BackendRequest {
     pub model: Option<String>,
     /// Optional workspace directory requested by the client.
     pub cwd: Option<String>,
+    /// Optional host-defined session profile requested when creating a session.
+    pub profile: Option<String>,
     /// Host capabilities configured on the connection that opened the backend.
     pub capabilities: BackendCapabilities,
+}
+
+impl BackendRequest {
+    /// Sets the optional host-defined session profile name.
+    pub fn with_profile(mut self, profile: Option<String>) -> Self {
+        self.profile = profile;
+        self
+    }
 }
 
 pub type BackendFactory =
@@ -524,6 +562,16 @@ pub trait SessionBackend: Send {
         ))
     }
 
+    /// Fork the session with an optional host-defined profile name. Defaults
+    /// to [`Self::fork`].
+    async fn fork_with_profile(
+        &mut self,
+        from_entry_id: Option<String>,
+        _profile: Option<String>,
+    ) -> Result<(), LoomError> {
+        self.fork(from_entry_id).await
+    }
+
     /// Move the active leaf to `entry_id` append-only, optionally generating a
     /// branch summary for the abandoned branch. Returns the generated summary
     /// text when one was appended. Unknown targets must fail with
@@ -664,6 +712,43 @@ pub trait SessionBackend: Send {
     /// reported in snapshots.
     fn active_work(&self) -> (usize, usize) {
         (0, 0)
+    }
+
+    /// Subsession descriptor when this backend represents a child session.
+    fn subsession_descriptor(&self) -> Option<SubsessionDescriptor> {
+        None
+    }
+
+    /// Live or tracked child subsession descriptors owned by this session.
+    fn child_subsession_descriptors(&self) -> Vec<SubsessionDescriptor> {
+        Vec::new()
+    }
+
+    /// True when this session has been permanently killed and is read-only.
+    fn is_killed(&self) -> bool {
+        false
+    }
+
+    /// Optional reason describing why this session is paused.
+    fn pause_reason(&self) -> Option<String> {
+        None
+    }
+
+    /// True when this backend represents a narrowed child session whose
+    /// `approved_always` resolutions must never persist to a global recorder.
+    fn is_narrowed_child(&self) -> bool {
+        false
+    }
+
+    /// Optional lock-free handle allowing `session/set_model` while a turn
+    /// holds the backend lock or while the session is paused.
+    fn model_switch_handle(&self) -> Option<Arc<dyn ModelSwitchHandle>> {
+        None
+    }
+
+    /// Lists host-supplied trigger/mention completion groups for `trigger/list`.
+    fn list_triggers(&self, _prefix: Option<&str>, _query: Option<&str>) -> Vec<TriggerGroup> {
+        Vec::new()
     }
 
     /// Dispatches a dynamic namespaced extension RPC (`ext/<id>/<method>`).

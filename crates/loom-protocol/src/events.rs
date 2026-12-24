@@ -10,6 +10,8 @@ use loom_core::{
     Role, StopReason, ToolResult, Usage,
 };
 
+use crate::subsession::SubsessionDescriptor;
+
 /// Envelope of the single `session/event` notification. `seq` is the durable
 /// per-session log sequence within `log_epoch`; transient events (see
 /// [`SessionEvent::is_transient`]) carry the current durable sequence and do
@@ -305,6 +307,10 @@ pub enum SessionEvent {
     UiResources {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         ui_resources: Vec<crate::ui_descriptors::UiResourceDeclaration>,
+    },
+    /// Lifecycle update for one tracked child subsession.
+    SubsessionUpdated {
+        descriptor: SubsessionDescriptor,
     },
     /// Opaque host-defined event payload. Hosts use this for events with no
     /// dedicated protocol variant; clients that do not understand it ignore it

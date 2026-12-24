@@ -377,7 +377,7 @@ impl RuntimeSession {
         order_middlewares(layers, &is_disabled)
     }
 
-    pub(crate) fn rebuild_agent(&mut self) -> Result<(), LoomError> {
+    pub fn rebuild_agent(&mut self) -> Result<(), LoomError> {
         self.refresh_extension_scope();
         // Hosts may activate groups or individual tools directly on the shared
         // toolkit between rebuilds; carry those activations into the candidate
@@ -614,6 +614,7 @@ impl RuntimeSession {
             .projector(projector)
             .permission_mode(self.permission_mode.clone())
             .permission_policy(policy)
+            .model_switch(self.model_switch_slot.clone())
             .middlewares(mw_registry);
         if let Some(broker) = &self.permission_broker {
             builder = builder.permission_broker(Arc::clone(broker));

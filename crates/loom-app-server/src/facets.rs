@@ -145,6 +145,16 @@ pub trait ControlFacet: Send {
         ))
     }
 
+    /// Forks the session with an optional host-defined profile name. Defaults
+    /// to [`Self::fork`].
+    async fn fork_with_profile(
+        &mut self,
+        from_entry_id: Option<String>,
+        _profile: Option<String>,
+    ) -> Result<(), LoomError> {
+        self.fork(from_entry_id).await
+    }
+
     /// Moves the active leaf to `entry_id`, optionally summarizing the
     /// abandoned branch.
     async fn switch_leaf(
