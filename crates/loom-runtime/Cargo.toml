@@ -106,8 +106,8 @@ path = "tests/paths_and_services.rs"
 required-features = ["extensions", "mcp"]
 
 [[test]]
-name = "phase4_runtime"
-path = "tests/phase4_runtime.rs"
+name = "runtime_capabilities"
+path = "tests/runtime_capabilities.rs"
 required-features = ["extensions", "packages", "mcp", "app-server"]
 
 [[test]]
