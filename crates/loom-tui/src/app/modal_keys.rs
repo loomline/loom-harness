@@ -156,6 +156,9 @@ impl Modal {
                 scroll_view_key(lines, scroll, action)
             }
             Self::CloseTabConfirm { selected } => close_tab_key(selected, action),
+            Self::Subsessions(state) => {
+                super::subsession_modal::subsessions_modal_key(state, key, action, width)
+            }
             Self::ExtensionUi {
                 request_id,
                 session_id,
@@ -214,6 +217,15 @@ impl Modal {
                 filter.insert_str(&single_line_paste(text));
                 *selected = 0;
             }
+            Self::Subsessions(state) => {
+                if matches!(
+                    state.mode,
+                    super::subsession_modal::SubsessionsModalMode::List
+                ) {
+                    state.filter.insert_str(&single_line_paste(text));
+                    state.selected = 0;
+                }
+            }
             Self::ExtensionUi {
                 controls, focus, ..
             } => super::extension_ui_keys::extension_ui_paste(controls, *focus, text),
@@ -259,13 +271,20 @@ fn approval_key(
         handle_single_line_key(composer, key, width);
         return ModalKeyOutcome::None;
     }
+    let child_approval = super::subsessions::is_child_approval(interaction);
     match action {
         Some(Action::ModalPrev) => {
             *selected = selected.prev();
+            if child_approval && *selected == ApprovalChoice::ApproveAlways {
+                *selected = ApprovalChoice::Approve;
+            }
             return ModalKeyOutcome::None;
         }
         Some(Action::ModalNext) => {
             *selected = selected.next();
+            if child_approval && *selected == ApprovalChoice::ApproveAlways {
+                *selected = ApprovalChoice::Deny;
+            }
             return ModalKeyOutcome::None;
         }
         Some(Action::ModalCancel) => {
@@ -279,7 +298,10 @@ fn approval_key(
         Some(Action::ModalConfirm) => {
             let resolution = match *selected {
                 ApprovalChoice::Approve => InteractionResolution::Approved,
-                ApprovalChoice::ApproveAlways => InteractionResolution::ApprovedAlways,
+                ApprovalChoice::ApproveAlways if !child_approval => {
+                    InteractionResolution::ApprovedAlways
+                }
+                ApprovalChoice::ApproveAlways => InteractionResolution::Approved,
                 ApprovalChoice::Deny => InteractionResolution::Denied {
                     reason: Some("denied by user".to_string()),
                 },
@@ -292,7 +314,9 @@ fn approval_key(
     if let Some(ch) = plain_char(key) {
         match ch.to_ascii_lowercase() {
             'y' => return close_resolved(interaction, InteractionResolution::Approved),
-            'a' => return close_resolved(interaction, InteractionResolution::ApprovedAlways),
+            'a' if !child_approval => {
+                return close_resolved(interaction, InteractionResolution::ApprovedAlways);
+            }
             'n' => {
                 return close_resolved(
                     interaction,

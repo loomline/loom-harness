@@ -6,13 +6,14 @@ use loom_app_client::{
     ActiveBackgroundWork, ActiveTurn, CommandInfo, ContextUsage, ExtensionStateSnapshot,
     ExtensionStateStatus, ModelSummary, PendingInteraction, PendingInteractions,
     ServerCapabilities, SessionCursor, SessionInfo, SessionStatus, SessionUsageSummary, Snapshot,
-    UiDescriptor, UiRenderDescriptor, UiRenderKind,
+    SubsessionDescriptor, UiDescriptor, UiRenderDescriptor, UiRenderKind,
 };
 use loom_app_client::{ContentBlock, Message, Role};
 
 use crate::editor::Composer;
 use crate::file_search::{FileSearchState, detect_file_token};
 use crate::keymap::KeyMap;
+use crate::mentions::TriggerState;
 use crate::mouse::MouseSettings;
 use crate::notify::{
     AppNotification, FocusState, NotificationContext, NotificationPolicy, NotificationSettings,
@@ -80,6 +81,21 @@ pub struct AppState {
     pub palette: SlashPalette,
     /// `@` workspace file-search popup state.
     pub file_search: FileSearchState,
+    /// Host-supplied trigger completion cache merged into the `@` popup.
+    pub triggers: TriggerState,
+    /// Session lifecycle status mirrored from snapshots and subsession events.
+    pub status: SessionStatus,
+    /// Optional reason describing why the session is paused.
+    pub pause_reason: Option<String>,
+    /// Subsession descriptor when this tab views a child session.
+    pub subsession: Option<SubsessionDescriptor>,
+    /// Live or tracked child subsessions owned by this session.
+    pub subsessions: Vec<SubsessionDescriptor>,
+    /// When true, prompt submission is disabled while scrolling, search,
+    /// selection/copy, and tab switching stay enabled.
+    pub read_only: bool,
+    /// Non-blocking pending approvals belonging to child/background sessions.
+    pub child_pending_approvals: BTreeMap<String, PendingInteraction>,
     /// Fullscreen transcript search state.
     pub search: TranscriptSearch,
     /// Fullscreen application-owned transcript selection.
@@ -207,6 +223,11 @@ impl AppState {
         )
         .with_tool_renderers(tool_renderers);
         let fork_choices = fork_choices_from_snapshot(snapshot, transcript.item_renderers());
+        let read_only = super::subsessions::compute_read_only(
+            snapshot.status,
+            snapshot.subsession.as_ref(),
+            false,
+        );
         let mut state = Self {
             session_id: snapshot.session_id.clone(),
             info: snapshot.info.clone(),
@@ -221,6 +242,13 @@ impl AppState {
             composer: Composer::new(),
             palette,
             file_search: FileSearchState::new(),
+            triggers: TriggerState::new(),
+            status: snapshot.status,
+            pause_reason: snapshot.pause_reason.clone(),
+            subsession: snapshot.subsession.clone(),
+            subsessions: snapshot.subsessions.clone(),
+            read_only,
+            child_pending_approvals: BTreeMap::new(),
             search: TranscriptSearch::new(),
             selection: TranscriptSelection::new(),
             select_mode: SelectModeState::default(),
@@ -269,7 +297,7 @@ impl AppState {
             background: false,
             tab_bar: None,
         };
-        state.seed_interaction_queue(&snapshot.pending_interactions);
+        state.seed_child_approvals_from_snapshot(&snapshot.pending_interactions);
         state
     }
 
@@ -627,8 +655,13 @@ impl AppState {
             }
         }
         self.interaction_queue = retained;
+        self.child_pending_approvals.clear();
         for interaction in &snapshot.pending_interactions {
-            self.enqueue_interaction(interaction);
+            if super::subsessions::is_child_interaction(&self.session_id, interaction) {
+                self.record_child_pending_approval(interaction);
+            } else {
+                self.enqueue_interaction(interaction);
+            }
         }
         self.advance_interaction_queue();
     }

@@ -7,6 +7,7 @@
 //! terminal.
 
 use crossterm::event::{KeyCode, KeyModifiers};
+use loom_app_client::TriggerKind;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
@@ -64,13 +65,40 @@ pub fn paste_label(id: usize, content: &str) -> String {
     }
 }
 
-/// One editor atom: a single grapheme cluster or an atomic paste block.
+/// One typed mention atom inserted from the unified `@` completion popup.
+///
+/// Storing trigger selections as dedicated atoms keeps them structurally
+/// distinct from plain text such as `@src/lib.rs:42`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MentionAtom {
+    /// Host-supplied trigger classification.
+    pub kind: TriggerKind,
+    /// Stable target identifier (for example child session id or profile id).
+    pub id: String,
+    /// Display label shown in the popup and composer.
+    pub label: String,
+    /// Inserted/expanded wire text (for example `@worker#1:`).
+    pub insert_text: String,
+}
+
+/// One editor atom: a single grapheme cluster, paste block, or mention atom.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Atom {
     /// One grapheme cluster, including `"\n"` as an explicit line break.
     Text(String),
     /// One atomic paste block.
     Paste(PasteBlock),
+    /// One typed mention atom selected from `@` autocomplete.
+    Mention {
+        /// Host-supplied trigger classification.
+        kind: TriggerKind,
+        /// Stable target identifier.
+        id: String,
+        /// Human-readable label.
+        label: String,
+        /// Text emitted on expansion and display.
+        insert_text: String,
+    },
 }
 
 impl Atom {
@@ -78,6 +106,7 @@ impl Atom {
         match self {
             Self::Text(text) => text,
             Self::Paste(paste) => &paste.content,
+            Self::Mention { insert_text, .. } => insert_text,
         }
     }
 
@@ -88,7 +117,7 @@ impl Atom {
     fn is_spaces(&self) -> bool {
         match self {
             Self::Text(text) => text != "\n" && text.chars().all(char::is_whitespace),
-            Self::Paste(_) => false,
+            Self::Paste(_) | Self::Mention { .. } => false,
         }
     }
 }
@@ -100,6 +129,8 @@ pub enum LayoutCellKind {
     Text,
     /// A paste placeholder label.
     Paste,
+    /// A typed mention atom.
+    Mention,
 }
 
 /// One cell in a visual row.
@@ -242,6 +273,7 @@ impl Editor {
             match atom {
                 Atom::Text(text) => out.push_str(text),
                 Atom::Paste(paste) => out.push_str(&paste.label),
+                Atom::Mention { insert_text, .. } => out.push_str(insert_text),
             }
         }
         out
@@ -365,6 +397,32 @@ impl Editor {
         self.cursor = start + inserted;
         self.coalesce_insert = false;
         true
+    }
+
+    /// Replace the atom range `start..end` with a typed [`Atom::Mention`]
+    /// followed by a trailing space when `insert_text` does not already end
+    /// with whitespace.
+    pub fn replace_range_with_mention(&mut self, start: usize, end: usize, mention: MentionAtom) {
+        let len = self.atoms.len();
+        let start = start.min(len);
+        let end = end.clamp(start, len);
+        let insert_text = sanitize_text(&mention.insert_text);
+        let label = sanitize_text(&mention.label);
+        let needs_space = !insert_text.chars().last().is_some_and(char::is_whitespace);
+        let mut replacement = vec![Atom::Mention {
+            kind: mention.kind,
+            id: mention.id,
+            label,
+            insert_text,
+        }];
+        if needs_space {
+            replacement.push(Atom::Text(" ".to_string()));
+        }
+        self.begin_edit(false);
+        let inserted = replacement.len();
+        self.atoms.splice(start..end, replacement);
+        self.cursor = start + inserted;
+        self.coalesce_insert = false;
     }
 
     /// Insert a line break at the cursor.
@@ -528,6 +586,22 @@ impl Editor {
                     rows.push(Vec::new());
                     row += 1;
                     col = 0;
+                }
+                Atom::Mention { insert_text, .. } => {
+                    let cell_width = display_width(insert_text);
+                    if !rows[row].is_empty() && col + cell_width > width {
+                        rows.push(Vec::new());
+                        row += 1;
+                        col = 0;
+                    }
+                    starts.push((row, col));
+                    rows[row].push(LayoutCell {
+                        atom: index,
+                        text: insert_text.clone(),
+                        width: cell_width,
+                        kind: LayoutCellKind::Mention,
+                    });
+                    col += cell_width;
                 }
             }
         }
@@ -848,6 +922,7 @@ impl Editor {
                 let style: Style = match cell.kind {
                     LayoutCellKind::Text => theme.base,
                     LayoutCellKind::Paste => theme.tool,
+                    LayoutCellKind::Mention => theme.accent,
                 };
                 if let Some(last) = spans.last_mut()
                     && last.style == style
@@ -1049,6 +1124,11 @@ impl Composer {
     /// Replace an atom range with plain text, preserving history browsing.
     pub fn replace_range(&mut self, start: usize, end: usize, text: &str) -> bool {
         self.editor.replace_range(start, end, text)
+    }
+
+    /// Replace an atom range with a typed mention atom.
+    pub fn replace_range_with_mention(&mut self, start: usize, end: usize, mention: MentionAtom) {
+        self.editor.replace_range_with_mention(start, end, mention);
     }
 
     /// Insert a line break.

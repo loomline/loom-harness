@@ -23,7 +23,24 @@ pub(crate) async fn open_session(
             let created = client.session_create(model.clone()).await?;
             client.session_subscribe(&created.session_id, None).await?
         }
+        SessionTarget::NewWithProfile { model, profile } => {
+            let created = client
+                .session_create_with_params(loom_app_client::SessionCreateParams {
+                    model: model.clone(),
+                    cwd: None,
+                    profile: Some(profile.clone()),
+                })
+                .await?;
+            client.session_subscribe(&created.session_id, None).await?
+        }
         SessionTarget::Resume(session_id) => client.session_subscribe(session_id, None).await?,
+        SessionTarget::ReadOnly(session_id) => {
+            let read = client.session_read(session_id).await?;
+            loom_app_client::SessionSubscribeResult {
+                snapshot: read.snapshot,
+                replayed: false,
+            }
+        }
     };
     let snapshot = subscribed.snapshot;
     let session_id = snapshot.session_id.clone();
@@ -92,9 +109,18 @@ pub(crate) async fn execute_effect(
         Effect::Prompt { content, behavior } => {
             RpcOutcome::Prompt(client.session_prompt(session_id, content, behavior).await)
         }
+        Effect::PromptTarget {
+            session_id: target,
+            content,
+            behavior,
+        } => RpcOutcome::Prompt(client.session_prompt(&target, content, behavior).await),
         Effect::Cancel => RpcOutcome::Mutation {
             label: "cancel",
             result: client.session_cancel(session_id).await.map(|_| ()),
+        },
+        Effect::CancelSession(target) => RpcOutcome::Mutation {
+            label: "cancel subsession",
+            result: client.session_cancel(&target).await.map(|_| ()),
         },
         Effect::Compact => RpcOutcome::Mutation {
             label: "compact",
@@ -135,6 +161,14 @@ pub(crate) async fn execute_effect(
         Effect::Fork(from) => {
             RpcOutcome::Fork(client.session_fork(session_id, from.as_deref()).await)
         }
+        Effect::ForkWithProfile {
+            from_entry_id,
+            profile,
+        } => RpcOutcome::Fork(
+            client
+                .session_fork_with_profile(session_id, from_entry_id.as_deref(), profile.as_deref())
+                .await,
+        ),
         Effect::LoadTree => RpcOutcome::Tree {
             session_id: session_id.to_string(),
             result: client.session_tree(session_id).await,
@@ -153,6 +187,29 @@ pub(crate) async fn execute_effect(
             result: client.session_delete(&target).await,
         },
         Effect::LoadSessions => RpcOutcome::Sessions(client.session_list().await),
+        Effect::LoadSubsessions { parent_session_id } => RpcOutcome::Subsessions {
+            result: client
+                .session_list_with_params(loom_app_client::SessionListParams {
+                    parent_session_id: Some(parent_session_id.clone()),
+                    include_children: Some(true),
+                })
+                .await,
+            parent_session_id,
+        },
+        Effect::LoadTriggers {
+            session_id: target,
+            query,
+        } => RpcOutcome::Triggers {
+            session_id: target.clone(),
+            result: client
+                .trigger_list(loom_app_client::TriggerListParams {
+                    session_id: target,
+                    prefix: Some("@".to_string()),
+                    query: query.clone(),
+                })
+                .await,
+            query,
+        },
         Effect::LoadModels => RpcOutcome::Models(client.model_list(Some(session_id)).await),
         Effect::ResolveInteraction {
             interaction_id,
@@ -217,6 +274,7 @@ pub(crate) async fn execute_effect(
         }
         Effect::OpenSessionInNewTab { .. }
         | Effect::CloseTab { .. }
+        | Effect::JumpPendingApproval(_)
         | Effect::SetTerminalMode(_)
         | Effect::CopySelection(_)
         | Effect::OpenExternalEditor
@@ -253,9 +311,13 @@ pub(crate) fn failure_outcome(effect: Effect, session_id: &str, error: ClientErr
             session_id,
             result: Err(error),
         },
-        Effect::Prompt { .. } => RpcOutcome::Prompt(Err(error)),
+        Effect::Prompt { .. } | Effect::PromptTarget { .. } => RpcOutcome::Prompt(Err(error)),
         Effect::Cancel => RpcOutcome::Mutation {
             label: "cancel",
+            result: Err(error),
+        },
+        Effect::CancelSession(_) => RpcOutcome::Mutation {
+            label: "cancel subsession",
             result: Err(error),
         },
         Effect::Compact => RpcOutcome::Mutation {
@@ -282,7 +344,7 @@ pub(crate) fn failure_outcome(effect: Effect, session_id: &str, error: ClientErr
             label: "rename",
             result: Err(error),
         },
-        Effect::Fork(_) => RpcOutcome::Fork(Err(error)),
+        Effect::Fork(_) | Effect::ForkWithProfile { .. } => RpcOutcome::Fork(Err(error)),
         Effect::LoadTree => RpcOutcome::Tree {
             session_id: session_id.to_string(),
             result: Err(error),
@@ -296,6 +358,15 @@ pub(crate) fn failure_outcome(effect: Effect, session_id: &str, error: ClientErr
             result: Err(error),
         },
         Effect::LoadSessions => RpcOutcome::Sessions(Err(error)),
+        Effect::LoadSubsessions { parent_session_id } => RpcOutcome::Subsessions {
+            parent_session_id,
+            result: Err(error),
+        },
+        Effect::LoadTriggers { session_id, query } => RpcOutcome::Triggers {
+            session_id,
+            query,
+            result: Err(error),
+        },
         Effect::LoadModels => RpcOutcome::Models(Err(error)),
         Effect::ResolveInteraction { interaction_id, .. } => RpcOutcome::Resolved {
             interaction_id,
@@ -331,6 +402,7 @@ pub(crate) fn failure_outcome(effect: Effect, session_id: &str, error: ClientErr
         },
         Effect::OpenSessionInNewTab { .. }
         | Effect::CloseTab { .. }
+        | Effect::JumpPendingApproval(_)
         | Effect::SetTerminalMode(_)
         | Effect::CopySelection(_)
         | Effect::OpenExternalEditor

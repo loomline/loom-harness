@@ -38,7 +38,7 @@ pub fn detect_file_token(atoms: &[Atom], cursor: usize) -> Option<FileToken> {
     while index > 0 {
         index -= 1;
         match &atoms[index] {
-            Atom::Paste(_) => return None,
+            Atom::Paste(_) | Atom::Mention { .. } => return None,
             Atom::Text(text) => {
                 if text.chars().all(char::is_whitespace) {
                     return None;
@@ -46,7 +46,7 @@ pub fn detect_file_token(atoms: &[Atom], cursor: usize) -> Option<FileToken> {
                 if text == "@" {
                     let at_boundary = index == 0
                         || match &atoms[index - 1] {
-                            Atom::Paste(_) => true,
+                            Atom::Paste(_) | Atom::Mention { .. } => true,
                             Atom::Text(previous) => previous.chars().all(char::is_whitespace),
                         };
                     if at_boundary {
@@ -62,7 +62,7 @@ pub fn detect_file_token(atoms: &[Atom], cursor: usize) -> Option<FileToken> {
     for atom in &atoms[start + 1..end] {
         match atom {
             Atom::Text(text) => query.push_str(text),
-            Atom::Paste(_) => return None,
+            Atom::Paste(_) | Atom::Mention { .. } => return None,
         }
     }
     Some(FileToken { start, end, query })

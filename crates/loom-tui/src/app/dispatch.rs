@@ -102,6 +102,9 @@ impl AppState {
                 if closed_interaction {
                     self.advance_interaction_queue();
                 }
+                if let Effect::JumpPendingApproval(target) = effect {
+                    return DispatchOutcome::Handled(self.jump_pending_approval(target.as_deref()));
+                }
                 DispatchOutcome::Handled(vec![effect])
             }
         }
@@ -136,45 +139,29 @@ impl AppState {
         if !self.file_search.is_open() {
             return DispatchOutcome::Declined;
         }
+        let total = self.unified_mention_count();
         match self.keymap.resolve(&[Context::Palette], key) {
             Some(Action::PaletteDismiss) => {
                 let effects = self.file_search.dismiss();
+                self.triggers.reset();
                 DispatchOutcome::Handled(effects)
             }
-            Some(Action::PalettePrev) if !self.file_search.matches().is_empty() => {
+            Some(Action::PalettePrev) if total > 0 => {
+                self.triggers.move_selection(-1, total);
                 self.file_search.move_selection(-1);
                 DispatchOutcome::Handled(Vec::new())
             }
-            Some(Action::PaletteNext) if !self.file_search.matches().is_empty() => {
+            Some(Action::PaletteNext) if total > 0 => {
+                self.triggers.move_selection(1, total);
                 self.file_search.move_selection(1);
                 DispatchOutcome::Handled(Vec::new())
             }
-            Some(Action::PaletteAccept) if !self.file_search.matches().is_empty() => {
-                let effects = self.accept_file_search();
+            Some(Action::PaletteAccept) if total > 0 => {
+                let effects = self.accept_unified_mention();
                 DispatchOutcome::Handled(effects)
             }
             _ => DispatchOutcome::Declined,
         }
-    }
-
-    fn accept_file_search(&mut self) -> Vec<Effect> {
-        let Some(path) = self
-            .file_search
-            .selected_match()
-            .map(|found| found.path.clone())
-        else {
-            return Vec::new();
-        };
-        let Some(token) = self.file_search.token().cloned() else {
-            return Vec::new();
-        };
-        let mention = crate::file_search::mention_text(&path);
-        self.composer
-            .replace_range(token.start, token.end, &mention);
-        self.vim.note_non_vim_edit(self.composer.editor_mut());
-        let effects = self.file_search.reset();
-        self.sync_palette();
-        effects
     }
 
     fn dispatch_search_key(&mut self, key: KeyStroke) -> DispatchOutcome {
@@ -231,7 +218,7 @@ impl AppState {
                         let (vim, composer) = (&mut self.vim, &mut self.composer);
                         vim.escape(composer.editor_mut());
                         self.sync_palette();
-                        let effects = self.sync_file_search();
+                        let effects = self.sync_mentions();
                         return DispatchOutcome::Handled(effects);
                     }
                 }
@@ -281,7 +268,7 @@ impl AppState {
             InsertPrepare::Buffered => return DispatchOutcome::Handled(Vec::new()),
             InsertPrepare::Exit => {
                 self.sync_palette();
-                let effects = self.sync_file_search();
+                let effects = self.sync_mentions();
                 return DispatchOutcome::Handled(effects);
             }
             InsertPrepare::Continue => {}
@@ -293,7 +280,7 @@ impl AppState {
                 vim.insert_newline(composer.editor_mut());
             }
             self.sync_palette();
-            let effects = self.sync_file_search();
+            let effects = self.sync_mentions();
             return DispatchOutcome::Handled(effects);
         }
         if let Some(action) = self.lookup_action(key) {
@@ -316,7 +303,7 @@ impl AppState {
         let mut effects = Vec::new();
         if handled {
             self.sync_palette();
-            effects.extend(self.sync_file_search());
+            effects.extend(self.sync_mentions());
         }
         (handled, effects)
     }
@@ -329,7 +316,7 @@ impl AppState {
         let mut effects = Vec::new();
         if handled {
             self.sync_palette();
-            effects.extend(self.sync_file_search());
+            effects.extend(self.sync_mentions());
         }
         (handled, effects)
     }
@@ -356,6 +343,8 @@ impl AppState {
                 effects
             }
             Action::ToggleChildPanel => self.toggle_child_panel(),
+            Action::PromoteSidePanel => self.promote_side_panel(),
+            Action::JumpPendingApproval => self.jump_pending_approval(None),
             Action::Cancel => {
                 if self.close_side_panel() {
                     Vec::new()
@@ -424,7 +413,7 @@ impl AppState {
                     if self.composer.history_prev() {
                         self.vim.note_non_vim_edit(self.composer.editor_mut());
                         self.sync_palette();
-                        effects.extend(self.sync_file_search());
+                        effects.extend(self.sync_mentions());
                     }
                     effects
                 } else {
@@ -437,7 +426,7 @@ impl AppState {
                     if self.composer.history_next() {
                         self.vim.note_non_vim_edit(self.composer.editor_mut());
                         self.sync_palette();
-                        effects.extend(self.sync_file_search());
+                        effects.extend(self.sync_mentions());
                     }
                     effects
                 } else {
@@ -453,6 +442,7 @@ impl AppState {
             Action::OpenExternalEditor => vec![Effect::OpenExternalEditor],
             Action::EnterSelectMode => self.enter_select_mode(),
             Action::CopySelection => self.copy_selection(),
+            Action::QuoteSelection => self.quote_selection(),
             Action::Suspend => {
                 if self.composer.is_empty() {
                     vec![Effect::Suspend]
@@ -514,7 +504,7 @@ impl AppState {
         if handled {
             self.vim.reconcile(self.composer.editor_mut());
             self.sync_palette();
-            effects.extend(self.sync_file_search());
+            effects.extend(self.sync_mentions());
         }
         (handled, effects)
     }

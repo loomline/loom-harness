@@ -234,6 +234,9 @@ fn build_modal(
             scroll,
         } => info_view(title, body, *scroll, width, body_cap, theme),
         Modal::CloseTabConfirm { selected } => close_tab_view(*selected, width, body_cap, theme),
+        Modal::Subsessions(state) => {
+            super::subsession_modal::subsessions_modal_view(state, width, body_cap, theme)
+        }
         Modal::ExtensionUi {
             extension,
             document,
@@ -268,6 +271,7 @@ fn wrap_text_line(text: &str, width: usize, style: Style) -> Vec<Line<'static>> 
 }
 
 const HINTS_APPROVAL: &str = "y approve · a always · n deny · f feedback · ←/→ select · Enter/Esc";
+const HINTS_APPROVAL_CHILD: &str = "y approve · n deny · f feedback · ←/→ select · Enter/Esc";
 const HINTS_APPROVAL_FEEDBACK: &str = "Enter deny with feedback · Esc back";
 const HINTS_ASK_USER: &str =
     "↑/↓ choose · type for free text · Enter submit · Alt+Enter newline · Esc cancel";
@@ -330,9 +334,32 @@ fn approval_view(
     body_cap: usize,
     theme: &Theme,
 ) -> ModalView {
-    let title = title_with_queue("Approve tool call", queue_position);
+    let child_approval = crate::app::is_child_approval(interaction);
+    let base_title = if child_approval || interaction.source_label.is_some() {
+        let source = interaction
+            .source_label
+            .as_deref()
+            .map(sanitize_inline)
+            .filter(|s| !s.trim().is_empty());
+        let child_id = interaction
+            .session_id
+            .as_deref()
+            .map(sanitize_inline)
+            .filter(|s| !s.trim().is_empty());
+        match (source, child_id) {
+            (Some(label), Some(id)) if label != id => format!("Approve tool call [{label} / {id}]"),
+            (Some(label), _) => format!("Approve tool call [{label}]"),
+            (None, Some(id)) => format!("Approve tool call [{id}]"),
+            (None, None) => "Approve tool call".to_string(),
+        }
+    } else {
+        "Approve tool call".to_string()
+    };
+    let title = title_with_queue(&base_title, queue_position);
     let hints = if feedback.is_some() {
         HINTS_APPROVAL_FEEDBACK
+    } else if child_approval {
+        HINTS_APPROVAL_CHILD
     } else {
         HINTS_APPROVAL
     };
@@ -444,13 +471,20 @@ fn approval_view(
             });
         }
     } else {
-        let choices = [
-            (ApprovalChoice::Approve, "[ Approve ]"),
-            (ApprovalChoice::ApproveAlways, "[ Always allow ]"),
-            (ApprovalChoice::Deny, "[ Deny ]"),
-        ];
+        let choices: &[(ApprovalChoice, &str)] = if child_approval {
+            &[
+                (ApprovalChoice::Approve, "[ Approve ]"),
+                (ApprovalChoice::Deny, "[ Deny ]"),
+            ]
+        } else {
+            &[
+                (ApprovalChoice::Approve, "[ Approve ]"),
+                (ApprovalChoice::ApproveAlways, "[ Always allow ]"),
+                (ApprovalChoice::Deny, "[ Deny ]"),
+            ]
+        };
         let mut button_spans = Vec::new();
-        for (index, (choice, label)) in choices.into_iter().enumerate() {
+        for (index, &(choice, label)) in choices.iter().enumerate() {
             if index > 0 {
                 button_spans.push(Span::raw("  "));
             }

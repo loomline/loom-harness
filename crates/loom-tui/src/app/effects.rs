@@ -15,6 +15,7 @@ use loom_app_client::{
     InteractionResolveResult, ModelListResult, ModelSummary, ServerCapabilities,
     SessionDeleteResult, SessionForkResult, SessionHistoryResult, SessionListResult,
     SessionLoadResult, SessionPromptResult, SessionSwitchLeafResult, SessionTreeResult, Snapshot,
+    TriggerListResult,
 };
 use loom_protocol::{PromptContent, StreamingBehavior};
 use serde_json::Value as JsonValue;
@@ -56,8 +57,17 @@ pub enum SessionTarget {
         /// Model passed to `session/create`, if any.
         model: Option<String>,
     },
-    /// Resume an existing session by id.
+    /// Create a new session with an explicit host profile.
+    NewWithProfile {
+        /// Model passed to `session/create`, if any.
+        model: Option<String>,
+        /// Profile passed to `session/create`.
+        profile: String,
+    },
+    /// Resume and subscribe to an existing interactive session by id.
     Resume(String),
+    /// Open an existing session read-only via `session/read` without subscribing.
+    ReadOnly(String),
 }
 
 /// Committed attachment waiting to be included in the next prompt.
@@ -134,9 +144,22 @@ pub enum Effect {
         /// Steering or follow-up behavior on the wire.
         behavior: StreamingBehavior,
     },
+    /// Send a direct message to a specific child session without posting to
+    /// the parent transcript. Report [`RpcOutcome::Prompt`].
+    PromptTarget {
+        /// Target child session id.
+        session_id: String,
+        /// Ordered text and attachment blocks.
+        content: Vec<PromptContent>,
+        /// Steering or follow-up behavior on the wire.
+        behavior: StreamingBehavior,
+    },
     /// Cancel the active turn. Report as a [`RpcOutcome::Mutation`] labeled
     /// `"cancel"`.
     Cancel,
+    /// Cancel a specific (typically child) session turn via `session/cancel`.
+    /// Report as a [`RpcOutcome::Mutation`] labeled `"cancel subsession"`.
+    CancelSession(String),
     /// Compact the session context. Report as a [`RpcOutcome::Mutation`]
     /// labeled `"compact"`.
     Compact,
@@ -155,6 +178,14 @@ pub enum Effect {
     /// Fork the current session at an entry (or the current leaf). Report
     /// [`RpcOutcome::Fork`].
     Fork(Option<String>),
+    /// Fork the current session with an optional host-defined profile. Report
+    /// [`RpcOutcome::Fork`].
+    ForkWithProfile {
+        /// Entry id to fork from, or `None` for the current leaf.
+        from_entry_id: Option<String>,
+        /// Optional profile name passed to `session/fork`.
+        profile: Option<String>,
+    },
     /// Load the session entry tree via `session/tree`. Report
     /// [`RpcOutcome::Tree`].
     LoadTree,
@@ -178,6 +209,23 @@ pub enum Effect {
     DeleteSession(String),
     /// List sessions via `session/list`. Report [`RpcOutcome::Sessions`].
     LoadSessions,
+    /// List child sessions filtered by `parent_session_id`. Report
+    /// [`RpcOutcome::Subsessions`].
+    LoadSubsessions {
+        /// Parent session id used to filter `session/list`.
+        parent_session_id: String,
+    },
+    /// List host-supplied trigger completion groups via `trigger/list`. Report
+    /// [`RpcOutcome::Triggers`].
+    LoadTriggers {
+        /// Active session id passed to `trigger/list`.
+        session_id: String,
+        /// Optional query string filter.
+        query: Option<String>,
+    },
+    /// Focus the pending child approval modal for an optional child session id.
+    /// Handled synchronously by `AppState` when emitted from a modal.
+    JumpPendingApproval(Option<String>),
     /// List available models via `model/list`. Report [`RpcOutcome::Models`].
     LoadModels,
     /// Resolve a pending interaction via `interaction/resolve`. Report
@@ -313,6 +361,22 @@ pub enum RpcOutcome {
     Prompt(Result<SessionPromptResult, ClientError>),
     /// Result of [`Effect::LoadSessions`].
     Sessions(Result<SessionListResult, ClientError>),
+    /// Result of [`Effect::LoadSubsessions`].
+    Subsessions {
+        /// Parent session id that was queried.
+        parent_session_id: String,
+        /// Filtered child session entries or error.
+        result: Result<SessionListResult, ClientError>,
+    },
+    /// Result of [`Effect::LoadTriggers`].
+    Triggers {
+        /// Session id that was queried.
+        session_id: String,
+        /// Optional query filter sent to `trigger/list`.
+        query: Option<String>,
+        /// Trigger groups or error.
+        result: Result<TriggerListResult, ClientError>,
+    },
     /// Result of [`Effect::LoadModels`].
     Models(Result<ModelListResult, ClientError>),
     /// Result of a mutation effect after discarding the typed result.

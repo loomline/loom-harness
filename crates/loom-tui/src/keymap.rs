@@ -460,6 +460,16 @@ pub fn default_bindings() -> Vec<KeyBinding> {
         ),
         KeyBinding::action(
             Context::Global,
+            KeyStroke::new(KeyCode::Char('O'), alt | KeyModifiers::SHIFT),
+            Action::PromoteSidePanel,
+        ),
+        KeyBinding::action(
+            Context::Global,
+            KeyStroke::new(KeyCode::Char('a'), alt),
+            Action::JumpPendingApproval,
+        ),
+        KeyBinding::action(
+            Context::Global,
             KeyStroke::new(KeyCode::Char('f'), ctrl),
             Action::FindInTranscript,
         ),

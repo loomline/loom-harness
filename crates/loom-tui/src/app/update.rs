@@ -77,11 +77,15 @@ impl AppState {
         match event {
             SessionEvent::AgentStart => {
                 self.running = true;
+                self.status = SessionStatus::Running;
                 self.activity = Activity::Working;
                 self.agent_run = self.agent_run.wrapping_add(1);
             }
             SessionEvent::AgentEnd { reason } => {
                 self.running = false;
+                if self.status != SessionStatus::Killed {
+                    self.status = SessionStatus::Idle;
+                }
                 self.activity = Activity::Idle;
                 self.active_turn = None;
                 let run = self.agent_run;
@@ -149,6 +153,15 @@ impl AppState {
             }
             SessionEvent::InteractionPending { interaction } => {
                 self.pending.apply(event);
+                if super::subsessions::is_child_interaction(&self.session_id, interaction) {
+                    self.record_child_pending_approval(interaction);
+                    let trigger = NotificationTrigger::Interaction {
+                        id: interaction.id.clone(),
+                        kind: interaction.kind.clone(),
+                    };
+                    self.queue_notification_trigger(&trigger);
+                    return search_effects;
+                }
                 self.ensure_interaction_modal(interaction);
                 let trigger = NotificationTrigger::Interaction {
                     id: interaction.id.clone(),
@@ -161,7 +174,11 @@ impl AppState {
             }
             SessionEvent::InteractionResolved { interaction_id, .. } => {
                 self.pending.apply(event);
+                self.remove_child_pending_approval(interaction_id);
                 self.remove_interaction_from_ui(interaction_id);
+            }
+            SessionEvent::SubsessionUpdated { descriptor } => {
+                self.apply_subsession_updated(descriptor.clone());
             }
             SessionEvent::Error { error, .. } => {
                 self.status_hint = Some(error.message.clone());
@@ -259,6 +276,15 @@ impl AppState {
                     self.usage = snapshot.usage.clone();
                     self.context = snapshot.info.context.clone();
                     self.active_work = snapshot.active_work;
+                    self.status = snapshot.status;
+                    self.pause_reason = snapshot.pause_reason.clone();
+                    self.subsession = snapshot.subsession.clone();
+                    self.subsessions = snapshot.subsessions.clone();
+                    self.read_only = super::subsessions::compute_read_only(
+                        snapshot.status,
+                        snapshot.subsession.as_ref(),
+                        self.read_only,
+                    );
                     self.set_extension_states(&snapshot.extension_states);
                     self.set_ui_descriptors(
                         &snapshot.ui_descriptors,
@@ -306,6 +332,21 @@ impl AppState {
             }
             RpcOutcome::Sessions(Err(error)) => {
                 self.report_error("list sessions", &error);
+                Vec::new()
+            }
+            RpcOutcome::Subsessions {
+                parent_session_id,
+                result,
+            } => {
+                self.apply_subsessions_outcome(&parent_session_id, result);
+                Vec::new()
+            }
+            RpcOutcome::Triggers {
+                session_id,
+                query,
+                result,
+            } => {
+                self.apply_triggers_outcome(&session_id, query.as_deref(), result);
                 Vec::new()
             }
             RpcOutcome::Models(Ok(result)) => {
@@ -518,7 +559,7 @@ impl AppState {
         self.composer.insert_str(text);
         self.vim.note_paste(self.composer.editor_mut(), text);
         self.sync_palette();
-        self.sync_file_search()
+        self.sync_mentions()
     }
 
     fn set_context(&mut self, context: Option<ContextUsage>) {
@@ -559,6 +600,15 @@ impl AppState {
         self.pending = PendingInteractions::from_snapshot(snapshot);
         let item_renderers = self.transcript.item_renderers().clone();
         self.fork_choices = fork_choices_from_snapshot(snapshot, &item_renderers);
+        self.status = snapshot.status;
+        self.pause_reason = snapshot.pause_reason.clone();
+        self.subsession = snapshot.subsession.clone();
+        self.subsessions = snapshot.subsessions.clone();
+        self.read_only = super::subsessions::compute_read_only(
+            snapshot.status,
+            snapshot.subsession.as_ref(),
+            false,
+        );
         self.running = snapshot.status == SessionStatus::Running;
         self.active_turn = snapshot.active_turn.clone();
         self.active_work = snapshot.active_work;
@@ -574,13 +624,14 @@ impl AppState {
         self.composer.set_text("");
         self.vim.after_submit();
         self.palette.reset();
+        self.triggers.reset();
         self.notification_policy.clear_dedupe();
         self.notification_queue.clear();
         self.agent_run = 0;
         self.capabilities = opened.capabilities;
         self.set_commands(opened.commands);
         self.set_models(opened.models);
-        self.seed_interaction_queue(&snapshot.pending_interactions);
+        self.seed_child_approvals_from_snapshot(&snapshot.pending_interactions);
         self.notify_pending_interactions();
         effects
     }
@@ -646,6 +697,15 @@ impl AppState {
         self.history_loading = false;
         let item_renderers = self.transcript.item_renderers().clone();
         self.fork_choices = fork_choices_from_snapshot(snapshot, &item_renderers);
+        self.status = snapshot.status;
+        self.pause_reason = snapshot.pause_reason.clone();
+        self.subsession = snapshot.subsession.clone();
+        self.subsessions = snapshot.subsessions.clone();
+        self.read_only = super::subsessions::compute_read_only(
+            snapshot.status,
+            snapshot.subsession.as_ref(),
+            same_session && self.read_only,
+        );
         self.running = snapshot.status == SessionStatus::Running;
         self.active_turn = snapshot.active_turn.clone();
         self.active_work = snapshot.active_work;
@@ -691,6 +751,15 @@ impl AppState {
         self.pending = PendingInteractions::from_snapshot(snapshot);
         let item_renderers = self.transcript.item_renderers().clone();
         self.fork_choices = fork_choices_from_snapshot(snapshot, &item_renderers);
+        self.status = snapshot.status;
+        self.pause_reason = snapshot.pause_reason.clone();
+        self.subsession = snapshot.subsession.clone();
+        self.subsessions = snapshot.subsessions.clone();
+        self.read_only = super::subsessions::compute_read_only(
+            snapshot.status,
+            snapshot.subsession.as_ref(),
+            self.read_only,
+        );
         self.running = snapshot.status == SessionStatus::Running;
         self.active_turn = snapshot.active_turn.clone();
         self.active_work = snapshot.active_work;
@@ -702,7 +771,7 @@ impl AppState {
         self.modals.clear();
         self.interaction_queue.clear();
         self.pending_resync = false;
-        self.seed_interaction_queue(&snapshot.pending_interactions);
+        self.seed_child_approvals_from_snapshot(&snapshot.pending_interactions);
         self.notify_pending_interactions();
         effects
     }

@@ -148,6 +148,31 @@ impl Transcript {
                 );
                 true
             }
+            SessionEvent::SubsessionUpdated { descriptor } => {
+                let finalized =
+                    !matches!(descriptor.state, loom_app_client::SubsessionState::Running);
+                if let Some(cell) = self.cells.iter_mut().find(|cell| {
+                    matches!(
+                        &cell.kind,
+                        CellKind::SubsessionCard { descriptor: existing }
+                            if existing.child_session_id == descriptor.child_session_id
+                    )
+                }) {
+                    cell.kind = CellKind::SubsessionCard {
+                        descriptor: descriptor.clone(),
+                    };
+                    cell.set_finalized(finalized);
+                    cell.invalidate();
+                } else {
+                    self.push_cell(
+                        CellKind::SubsessionCard {
+                            descriptor: descriptor.clone(),
+                        },
+                        finalized,
+                    );
+                }
+                true
+            }
             SessionEvent::AgentStart
             | SessionEvent::AgentEnd { .. }
             | SessionEvent::StateChanged { .. }

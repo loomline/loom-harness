@@ -49,6 +49,8 @@ mod selection;
 mod shell;
 mod side_panel;
 mod state;
+mod subsession_modal;
+mod subsessions;
 mod tree;
 mod ui_descriptors;
 mod update;
@@ -66,4 +68,8 @@ pub use modals::{
 pub use shell::{TabBarState, TabSummary};
 pub use side_panel::{SUBAGENT_HISTORY_LIMIT, SidePanelStatus, SubagentSidePanel};
 pub use state::{AppState, COMPOSER_CHROME_WIDTH, DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH};
+pub use subsession_modal::{
+    ProfileAction, SubsessionListItem, SubsessionsModalMode, SubsessionsModalState,
+};
+pub use subsessions::is_child_approval;
 pub(crate) use tree::{TreeRow, flatten_tree};

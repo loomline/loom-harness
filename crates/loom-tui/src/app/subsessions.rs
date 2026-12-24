@@ -1,0 +1,461 @@
+//! Subsession lifecycle state, non-blocking child approvals, side-panel
+//! promotion, unified `@` trigger acceptance, and DM submit routing.
+
+use loom_app_client::{
+    ClientError, PendingInteraction, PromptContent, SessionListResult, SessionStatus,
+    StreamingBehavior, SubsessionDescriptor, SubsessionState, TriggerKind, TriggerListResult,
+    methods,
+};
+
+use crate::editor::MentionAtom;
+use crate::mentions::{DmRoute, MentionEntry, resolve_dm_route};
+use crate::transcript::NoticeLevel;
+
+use super::effects::{Activity, Effect, SessionTarget};
+use super::modals::{Modal, modal_for_interaction};
+use super::state::AppState;
+use super::subsession_modal::SubsessionsModalState;
+
+/// Compute whether a tab should be read-only from status, subsession metadata,
+/// and whether it was opened via cold `session/read`.
+pub(crate) fn compute_read_only(
+    status: SessionStatus,
+    subsession: Option<&SubsessionDescriptor>,
+    opened_read_only: bool,
+) -> bool {
+    opened_read_only
+        || status == SessionStatus::Killed
+        || subsession.is_some_and(|desc| !desc.interactive || desc.state.is_killed())
+}
+
+/// Convert a [`SubsessionState`] to the closest [`SessionStatus`].
+pub(crate) fn session_status_from_subsession(state: SubsessionState) -> SessionStatus {
+    match state {
+        SubsessionState::Running => SessionStatus::Running,
+        SubsessionState::Paused => SessionStatus::Paused,
+        SubsessionState::Killed => SessionStatus::Killed,
+        _ => SessionStatus::Idle,
+    }
+}
+
+/// True when `interaction` belongs to a different (child/background) session
+/// than the active tab.
+///
+/// Interactions with `session_id: None` and `parent_session_id: None` are
+/// treated as belonging to the active tab so existing hosts/tests that omit
+/// `session_id` keep working unchanged.
+pub(crate) fn is_child_interaction(
+    active_session_id: &str,
+    interaction: &PendingInteraction,
+) -> bool {
+    match interaction.session_id.as_deref() {
+        Some(target) => target != active_session_id,
+        None => interaction.parent_session_id.is_some(),
+    }
+}
+
+/// True when `interaction` is a bubbled child approval whose `Always allow`
+/// option must be hidden so child grants cannot widen parent/global policy.
+pub fn is_child_approval(interaction: &PendingInteraction) -> bool {
+    interaction.parent_session_id.is_some()
+}
+
+impl AppState {
+    /// Human-readable read-only label when prompt submission is disabled.
+    pub fn read_only_label(&self) -> Option<&'static str> {
+        if !self.read_only {
+            return None;
+        }
+        if self.status == SessionStatus::Killed
+            || self
+                .subsession
+                .as_ref()
+                .is_some_and(|desc| desc.state.is_killed())
+        {
+            Some("read-only (killed)")
+        } else {
+            Some("read-only")
+        }
+    }
+
+    /// Count of pending child approvals currently tracked on this tab.
+    pub fn child_pending_approval_count(&self) -> usize {
+        self.child_pending_approvals.len()
+    }
+
+    /// Count of pending child approvals belonging to one child session id.
+    pub fn child_pending_approvals_for(&self, child_session_id: &str) -> usize {
+        self.child_pending_approvals
+            .values()
+            .filter(|interaction| interaction.session_id.as_deref() == Some(child_session_id))
+            .count()
+    }
+
+    /// Apply a `SessionEvent::SubsessionUpdated` descriptor.
+    pub(crate) fn apply_subsession_updated(&mut self, descriptor: SubsessionDescriptor) {
+        if descriptor.child_session_id == self.session_id {
+            self.status = session_status_from_subsession(descriptor.state);
+            self.pause_reason = descriptor.pause_reason.clone();
+            self.running = matches!(descriptor.state, SubsessionState::Running);
+            self.activity = if self.running {
+                Activity::Working
+            } else {
+                Activity::Idle
+            };
+            self.read_only = compute_read_only(self.status, Some(&descriptor), false);
+            self.subsession = Some(descriptor.clone());
+        }
+        if descriptor.parent_session_id == self.session_id {
+            let local_pending = self.child_pending_approvals_for(&descriptor.child_session_id);
+            let mut merged = descriptor.clone();
+            merged.pending_approvals = merged.pending_approvals.max(local_pending);
+            if let Some(existing) = self
+                .subsessions
+                .iter_mut()
+                .find(|entry| entry.child_session_id == merged.child_session_id)
+            {
+                *existing = merged.clone();
+            } else {
+                self.subsessions.push(merged.clone());
+            }
+            for modal in self.modals.iter_mut() {
+                if let Modal::Subsessions(state) = modal {
+                    state.upsert_descriptor(&merged, local_pending);
+                }
+            }
+        }
+    }
+
+    /// Store a pending interaction belonging to a child/background session
+    /// without opening a blocking modal.
+    pub(crate) fn record_child_pending_approval(&mut self, interaction: &PendingInteraction) {
+        self.child_pending_approvals
+            .insert(interaction.id.clone(), interaction.clone());
+        self.refresh_child_pending_badge(interaction.session_id.as_deref());
+    }
+
+    /// Remove a resolved interaction from `child_pending_approvals` and update
+    /// the matching subsession descriptor badge.
+    pub(crate) fn remove_child_pending_approval(&mut self, interaction_id: &str) {
+        if let Some(removed) = self.child_pending_approvals.remove(interaction_id) {
+            self.refresh_child_pending_badge(removed.session_id.as_deref());
+        }
+    }
+
+    fn refresh_child_pending_badge(&mut self, child_session_id: Option<&str>) {
+        let Some(child_id) = child_session_id else {
+            return;
+        };
+        let count = self.child_pending_approvals_for(child_id);
+        if let Some(desc) = self
+            .subsessions
+            .iter_mut()
+            .find(|entry| entry.child_session_id == child_id)
+        {
+            desc.pending_approvals = count;
+        }
+        for modal in self.modals.iter_mut() {
+            if let Modal::Subsessions(state) = modal
+                && let Some(item) = state
+                    .entries
+                    .iter_mut()
+                    .find(|entry| entry.session_id == child_id)
+            {
+                item.pending_approvals = count;
+            }
+        }
+    }
+
+    /// Open `Modal::Approval` for the next pending child approval (optionally
+    /// targeting one child session id).
+    pub fn jump_pending_approval(&mut self, target_session_id: Option<&str>) -> Vec<Effect> {
+        let next = self
+            .child_pending_approvals
+            .values()
+            .find(|interaction| match target_session_id {
+                Some(target) => interaction.session_id.as_deref() == Some(target),
+                None => true,
+            })
+            .cloned();
+        let Some(interaction) = next else {
+            self.status_hint = Some("no pending child approvals".to_string());
+            return Vec::new();
+        };
+        if !self.modals.has_interaction(&interaction.id) {
+            self.modals.push(modal_for_interaction(&interaction));
+        }
+        self.file_search.reset()
+    }
+
+    /// Promote the child session currently previewed in the read-only side
+    /// panel into a full `Tab` (interactive unless `Killed`).
+    pub fn promote_side_panel(&mut self) -> Vec<Effect> {
+        let Some(panel) = self.side_panel.take() else {
+            return Vec::new();
+        };
+        let is_killed = self
+            .subsessions
+            .iter()
+            .find(|desc| desc.child_session_id == panel.session_id)
+            .is_some_and(|desc| desc.state.is_killed());
+        let target = if is_killed {
+            SessionTarget::ReadOnly(panel.session_id)
+        } else {
+            SessionTarget::Resume(panel.session_id)
+        };
+        vec![Effect::OpenSessionInNewTab { target }]
+    }
+
+    /// Open the generic subsession inspector modal backed by
+    /// `CommandActionKind::InspectSubsessions`.
+    pub(crate) fn open_subsessions_modal(&mut self) -> Vec<Effect> {
+        let profiles = self.triggers.items_of_kind(TriggerKind::Profile);
+        let load_sessions = self.method_supported(methods::SESSION_LIST);
+        let load_triggers = self.method_supported(methods::TRIGGER_LIST);
+        let loading = load_sessions || load_triggers;
+        self.modals
+            .push(Modal::Subsessions(SubsessionsModalState::new(
+                &self.subsessions,
+                profiles,
+                loading,
+            )));
+        let mut effects = self.file_search.reset();
+        if load_sessions {
+            effects.push(Effect::LoadSubsessions {
+                parent_session_id: self.session_id.clone(),
+            });
+        }
+        if load_triggers {
+            effects.push(Effect::LoadTriggers {
+                session_id: self.session_id.clone(),
+                query: None,
+            });
+        }
+        effects
+    }
+
+    /// Apply a `session/list` result scoped to `parent_session_id`.
+    pub(crate) fn apply_subsessions_outcome(
+        &mut self,
+        parent_session_id: &str,
+        result: Result<SessionListResult, ClientError>,
+    ) {
+        if parent_session_id != self.session_id {
+            return;
+        }
+        match result {
+            Ok(list) => {
+                let pending_snapshot = self.child_pending_approvals.clone();
+                let count_for = |child_id: &str| {
+                    pending_snapshot
+                        .values()
+                        .filter(|interaction| interaction.session_id.as_deref() == Some(child_id))
+                        .count()
+                };
+                for modal in self.modals.iter_mut() {
+                    if let Modal::Subsessions(state) = modal {
+                        state.merge_sessions(&list.sessions, &self.subsessions, &count_for);
+                    }
+                }
+            }
+            Err(error) => {
+                for modal in self.modals.iter_mut() {
+                    if let Modal::Subsessions(state) = modal {
+                        state.loading = false;
+                        state.error = Some(error.to_string());
+                    }
+                }
+                self.report_error("list subsessions", &error);
+            }
+        }
+    }
+
+    /// Apply a `trigger/list` response to the unified trigger cache and any
+    /// open subsession inspector modal.
+    pub(crate) fn apply_triggers_outcome(
+        &mut self,
+        session_id: &str,
+        query: Option<&str>,
+        result: Result<TriggerListResult, ClientError>,
+    ) {
+        if session_id != self.session_id {
+            return;
+        }
+        self.triggers.apply_result(query, result);
+        let profiles = self.triggers.items_of_kind(TriggerKind::Profile);
+        let session_list_supported = self.method_supported(methods::SESSION_LIST);
+        for modal in self.modals.iter_mut() {
+            if let Modal::Subsessions(state) = modal {
+                state.set_profiles(profiles.clone());
+                if !session_list_supported {
+                    state.loading = false;
+                }
+            }
+        }
+    }
+
+    /// True when the unified `@` popup should stay visible.
+    pub fn mention_popup_open(&self) -> bool {
+        self.file_search.is_open()
+    }
+
+    /// Synchronize both file search and server-supplied `trigger/list` groups.
+    pub(crate) fn sync_mentions(&mut self) -> Vec<Effect> {
+        let mut effects = self.sync_file_search();
+        if self.file_search.is_open() {
+            if self.method_supported(methods::TRIGGER_LIST) {
+                let query = self.file_search.query().to_string();
+                if self.triggers.sync_query(&query) {
+                    effects.push(Effect::LoadTriggers {
+                        session_id: self.session_id.clone(),
+                        query: (!query.is_empty()).then_some(query),
+                    });
+                }
+            }
+        } else {
+            self.triggers.reset();
+        }
+        effects
+    }
+
+    /// Total selectable entries in the unified `@` completion popup.
+    pub(crate) fn unified_mention_count(&self) -> usize {
+        let (_, total) = self
+            .triggers
+            .flattened(self.file_search.query(), self.file_search.matches());
+        total
+    }
+
+    /// Accept the selected item in the unified `@` popup (typed `Atom::Mention`
+    /// for triggers, plain `@path ` text for files).
+    pub(crate) fn accept_unified_mention(&mut self) -> Vec<Effect> {
+        let Some(token) = self.file_search.token().cloned() else {
+            return Vec::new();
+        };
+        let entry = self
+            .triggers
+            .selected_entry(self.file_search.query(), self.file_search.matches())
+            .or_else(|| {
+                self.file_search
+                    .selected_match()
+                    .cloned()
+                    .map(MentionEntry::File)
+            });
+        let Some(entry) = entry else {
+            return Vec::new();
+        };
+        match entry {
+            MentionEntry::Trigger(item) => {
+                self.composer.replace_range_with_mention(
+                    token.start,
+                    token.end,
+                    MentionAtom {
+                        kind: item.kind,
+                        id: item.id,
+                        label: item.label,
+                        insert_text: item.insert_text,
+                    },
+                );
+            }
+            MentionEntry::File(found) => {
+                let mention = crate::file_search::mention_text(&found.path);
+                self.composer
+                    .replace_range(token.start, token.end, &mention);
+            }
+        }
+        self.vim.note_non_vim_edit(self.composer.editor_mut());
+        let effects = self.file_search.reset();
+        self.triggers.reset();
+        self.sync_palette();
+        effects
+    }
+
+    /// Inspect composer contents for DM routing before sending to the parent.
+    ///
+    /// Returns `Some(effects)` when submission was handled (either routed as a
+    /// DM or rejected with a disambiguation/empty-message notice), or `None`
+    /// to continue with normal parent submission.
+    pub(crate) fn try_route_dm_submit(&mut self, follow_up: bool) -> Option<Vec<Effect>> {
+        match resolve_dm_route(self.composer.atoms(), &self.subsessions) {
+            DmRoute::None => None,
+            DmRoute::Ambiguous { name, suggestions } => {
+                let message = format!(
+                    "ambiguous mention '@{name}:'; disambiguate with {}",
+                    suggestions.join(" or ")
+                );
+                self.status_hint = Some(message.clone());
+                self.transcript.push_notice(message, NoticeLevel::Warning);
+                Some(Vec::new())
+            }
+            DmRoute::Target {
+                session_id,
+                label,
+                message,
+            } => {
+                if message.is_empty() && self.attachments.is_empty() {
+                    let notice = format!("enter a message for @{label}");
+                    self.status_hint = Some(notice);
+                    return Some(Vec::new());
+                }
+                let mut content = Vec::new();
+                if !message.is_empty() {
+                    content.push(PromptContent::Text { text: message });
+                }
+                for chip in self.attachments.drain(..) {
+                    content.push(PromptContent::Attachment {
+                        attachment: chip.attachment,
+                    });
+                }
+                let behavior = if follow_up {
+                    StreamingBehavior::FollowUp
+                } else {
+                    StreamingBehavior::Steer
+                };
+                let full_text = self.composer.expanded_text();
+                self.composer.push_history(&full_text);
+                self.composer.set_text("");
+                self.vim.after_submit();
+                self.palette.reset();
+                let mut effects = self.file_search.reset();
+                self.triggers.reset();
+                effects.push(Effect::PromptTarget {
+                    session_id,
+                    content,
+                    behavior,
+                });
+                Some(effects)
+            }
+        }
+    }
+
+    /// Re-seed child pending approvals from an authoritative snapshot.
+    pub(crate) fn seed_child_approvals_from_snapshot(
+        &mut self,
+        interactions: &[PendingInteraction],
+    ) {
+        self.child_pending_approvals.clear();
+        let mut own = Vec::new();
+        for interaction in interactions {
+            if is_child_interaction(&self.session_id, interaction) {
+                self.child_pending_approvals
+                    .insert(interaction.id.clone(), interaction.clone());
+            } else {
+                own.push(interaction.clone());
+            }
+        }
+        let counts: std::collections::BTreeMap<String, usize> = self
+            .child_pending_approvals
+            .values()
+            .filter_map(|interaction| interaction.session_id.clone())
+            .fold(std::collections::BTreeMap::new(), |mut acc, id| {
+                *acc.entry(id).or_insert(0) += 1;
+                acc
+            });
+        for desc in &mut self.subsessions {
+            desc.pending_approvals = desc
+                .pending_approvals
+                .max(counts.get(&desc.child_session_id).copied().unwrap_or(0));
+        }
+        self.seed_interaction_queue(&own);
+    }
+}

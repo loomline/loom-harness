@@ -23,6 +23,7 @@ pub mod input;
 pub mod keymap;
 pub mod keymap_config;
 pub mod markdown;
+pub mod mentions;
 pub mod mouse;
 pub mod notify;
 pub mod run;
@@ -40,15 +41,17 @@ pub mod width;
 pub use action::Action;
 pub use app::{
     Activity, AppState, ApprovalChoice, AttachmentChip, CloseTabChoice, Effect,
-    ExtensionUiControlState, ForkChoice, Modal, ModalStack, OpenedSession, PickerMode, RpcOutcome,
-    SUBAGENT_HISTORY_LIMIT, SessionTarget, SidePanelStatus, SubagentSidePanel, TabBarState,
-    TabSummary, controls_from_document, extension_ui_prompt, extension_ui_values, filter_models,
-    filter_sessions,
+    ExtensionUiControlState, ForkChoice, Modal, ModalStack, OpenedSession, PickerMode,
+    ProfileAction, RpcOutcome, SUBAGENT_HISTORY_LIMIT, SessionTarget, SidePanelStatus,
+    SubagentSidePanel, SubsessionListItem, SubsessionsModalMode, SubsessionsModalState,
+    TabBarState, TabSummary, controls_from_document, extension_ui_prompt, extension_ui_values,
+    filter_models, filter_sessions, is_child_approval,
 };
 pub use diff::{render_file_diff, render_unified_diff};
 pub use editor::{
     Atom, Composer, ComposerRender, Editor, EditorLayout, LayoutCell, LayoutCellKind, LayoutRow,
-    MAX_HISTORY, MAX_UNDO, PASTE_MAX_CHARS, PASTE_MAX_NEWLINES, PasteBlock, paste_label,
+    MAX_HISTORY, MAX_UNDO, MentionAtom, PASTE_MAX_CHARS, PASTE_MAX_NEWLINES, PasteBlock,
+    paste_label,
 };
 pub use error::TuiError;
 pub use external_editor::{
@@ -70,6 +73,9 @@ pub use keymap_config::{
     keymap_report, parse_key, resolve_keymap,
 };
 pub use markdown::{MarkdownCache, render_markdown};
+pub use mentions::{
+    DmRoute, MentionEntry, MentionRow, MentionSection, TriggerState, resolve_dm_route,
+};
 pub use mouse::{MouseMode, MouseSettings, ResolvedMouse, resolve_mouse};
 pub use notify::{
     AppNotification, FocusState, NotificationCondition, NotificationContext,

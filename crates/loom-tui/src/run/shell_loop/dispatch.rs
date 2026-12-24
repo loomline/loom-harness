@@ -1,0 +1,527 @@
+//! Effect dispatch, tab lifecycle, and outcome routing for the shell runner.
+
+use std::collections::VecDeque;
+
+use loom_app_client::ClientError;
+
+use crate::app::{CloseTabChoice, Effect, Modal, OpenedSession, RpcOutcome, SessionTarget};
+use crate::error::TuiError;
+use crate::term::TerminalMode;
+
+use super::super::effects::{failure_outcome, open_session};
+use super::super::shell::{Tab, UnsubscribeTask, build_state_from_opened, execute_unsubscribe};
+use super::{EffectRequest, OutcomeEnvelope, Runner, ShellOutcome};
+
+impl Runner<'_> {
+    pub(super) fn handle_close_action(&mut self) -> Result<(), TuiError> {
+        if self.shell.tabs.is_empty() {
+            return Ok(());
+        }
+        let active = self.shell.active;
+        let tab = &mut self.shell.tabs[active];
+        if matches!(tab.state.modals.top(), Some(Modal::CloseTabConfirm { .. })) {
+            return Ok(());
+        }
+        if tab.state.session_busy() {
+            tab.state.modals.push(Modal::CloseTabConfirm {
+                selected: CloseTabChoice::CancelRunAndClose,
+            });
+            self.coalescer.request_immediate(self.start.elapsed());
+            return Ok(());
+        }
+        let tab_id = tab.id;
+        self.close_tab(tab_id, None)
+    }
+
+    pub(super) fn close_tab(
+        &mut self,
+        tab_id: u64,
+        choice: Option<CloseTabChoice>,
+    ) -> Result<(), TuiError> {
+        let Some(index) = self.shell.tab_index_by_id(tab_id) else {
+            return Ok(());
+        };
+        let busy = self.shell.tabs[index].state.session_busy();
+        let connection_id = self.shell.tabs[index].connection_id.clone();
+        let session_id = self.shell.tabs[index].state.session_id.clone();
+        self.shell.remove_tab(tab_id);
+        let (cancel, wait_on_busy) = match choice {
+            Some(CloseTabChoice::CancelRunAndClose) => (busy, true),
+            Some(CloseTabChoice::LeaveRunning) => (false, false),
+            None => (false, true),
+        };
+        self.spawn_unsubscribe(UnsubscribeTask {
+            connection_id,
+            session_id,
+            is_watcher: false,
+            wait_on_busy,
+            cancel,
+        });
+        self.coalescer.request_immediate(self.start.elapsed());
+        Ok(())
+    }
+
+    pub(super) fn request_open_in_new_tab(
+        &mut self,
+        origin_tab_id: u64,
+        connection_id: String,
+        target: SessionTarget,
+    ) -> Result<(), TuiError> {
+        if let SessionTarget::Resume(session_id) | SessionTarget::ReadOnly(session_id) = &target {
+            if matches!(target, SessionTarget::Resume(_)) {
+                self.shell.drop_watcher(&connection_id, session_id);
+            }
+            if self.shell.focus_session(&connection_id, session_id) {
+                self.coalescer.request_immediate(self.start.elapsed());
+                return Ok(());
+            }
+        }
+        if let Some(error) = self.shell.connection_effect_error(&connection_id) {
+            self.report_open_tab_error(origin_tab_id, error)?;
+            return Ok(());
+        }
+        self.spawn_open_tab(origin_tab_id, connection_id, target);
+        Ok(())
+    }
+
+    fn spawn_open_tab(&mut self, origin_tab_id: u64, connection_id: String, target: SessionTarget) {
+        let client = self.shell.connection_client(&connection_id);
+        let tx = self.shell_tx.clone();
+        let read_only = matches!(target, SessionTarget::ReadOnly(_));
+        self.pending_opens += 1;
+        self.open_tasks.spawn(async move {
+            let result = match client {
+                Some(client) => open_session(&client, &target).await,
+                None => Err(ClientError::Protocol(format!(
+                    "connection unavailable: {connection_id}"
+                ))),
+            };
+            let _ = tx.send(ShellOutcome::OpenTab {
+                origin_tab_id,
+                connection_id,
+                read_only,
+                result,
+            });
+        });
+    }
+
+    pub(super) fn spawn_unsubscribe(&mut self, task: UnsubscribeTask) {
+        let client = if self
+            .shell
+            .connection_effect_error(&task.connection_id)
+            .is_none()
+        {
+            self.shell.connection_client(&task.connection_id)
+        } else {
+            None
+        };
+        let tx = self.shell_tx.clone();
+        self.pending_unsubscribes += 1;
+        self.unsubscribe_tasks.spawn(async move {
+            let outcome = execute_unsubscribe(client.as_ref(), task).await;
+            let _ = tx.send(ShellOutcome::Unsubscribe(outcome));
+        });
+    }
+
+    pub(super) fn handle_rpc_outcome(&mut self, envelope: OutcomeEnvelope) -> Result<(), TuiError> {
+        let tab_id = envelope.tab_id;
+        let Some(index) = self.shell.tab_index_by_id(tab_id) else {
+            return Ok(());
+        };
+        let active = self.shell.active;
+        let was_switch = matches!(
+            &envelope.outcome,
+            RpcOutcome::Opened(_) | RpcOutcome::Reloaded(_)
+        );
+        let is_child_history = matches!(&envelope.outcome, RpcOutcome::ChildSessionHistory { .. });
+        let effects = {
+            let tab = &mut self.shell.tabs[index];
+            let mut effects = tab.state.apply_rpc(envelope.outcome);
+            if was_switch {
+                tab.pending_switches = tab.pending_switches.saturating_sub(1);
+                while let Some(params) = tab.buffered_events.pop_front() {
+                    effects.extend(tab.state.handle_session_event(&params));
+                }
+            }
+            if index != active && !is_child_history {
+                tab.unread = true;
+            }
+            effects
+        };
+        if was_switch {
+            let connection_id = self.shell.tabs[index].connection_id.clone();
+            let session_id = self.shell.tabs[index].state.session_id.clone();
+            self.shell.drop_watcher(&connection_id, &session_id);
+        }
+        self.shell.refresh_tab_bar();
+        self.dispatch_effects(tab_id, effects)?;
+        self.coalescer.request(self.start.elapsed());
+        Ok(())
+    }
+
+    pub(super) async fn handle_shell_outcome(
+        &mut self,
+        outcome: ShellOutcome,
+    ) -> Result<(), TuiError> {
+        match outcome {
+            ShellOutcome::OpenTab {
+                origin_tab_id,
+                connection_id,
+                read_only,
+                result,
+            } => {
+                self.pending_opens = self.pending_opens.saturating_sub(1);
+                match result {
+                    Ok(opened) => self.add_tab_from_opened(&connection_id, opened, read_only)?,
+                    Err(error) => self.report_open_tab_error(origin_tab_id, error)?,
+                }
+            }
+            ShellOutcome::Unsubscribe(outcome) => {
+                self.pending_unsubscribes = self.pending_unsubscribes.saturating_sub(1);
+                let keep_watching =
+                    outcome.wait_on_busy || !self.shell.tabs.is_empty() || self.pending_opens > 0;
+                self.shell.apply_unsubscribe_outcome(outcome, keep_watching);
+                self.coalescer.request(self.start.elapsed());
+            }
+            ShellOutcome::Reconnected(outcome) => self.handle_reconnected(outcome).await?,
+            ShellOutcome::Resubscribed(outcome) => self.handle_resubscribed(*outcome)?,
+        }
+        Ok(())
+    }
+
+    fn add_tab_from_opened(
+        &mut self,
+        connection_id: &str,
+        opened: OpenedSession,
+        read_only: bool,
+    ) -> Result<(), TuiError> {
+        let session_id = opened.session_id.clone();
+        self.shell.drop_watcher(connection_id, &session_id);
+        if let Some(index) = self.shell.tab_for_session(connection_id, &session_id) {
+            self.shell.set_active(index);
+            self.coalescer.request_immediate(self.start.elapsed());
+            return Ok(());
+        }
+        let Some(connection) = self.shell.connection(connection_id) else {
+            return Ok(());
+        };
+        let workspace = connection.workspace.clone();
+        let disconnected = !connection.connected;
+        let template_index = self.shell.active;
+        let mut state = {
+            let template = self.shell.tabs.get(template_index).map(|tab| &tab.state);
+            build_state_from_opened(
+                opened,
+                workspace,
+                &self.options,
+                self.mouse_settings,
+                self.options.notifications.clone(),
+                template,
+            )
+        };
+        if read_only {
+            state.read_only = true;
+        }
+        state.terminal_mode = self.session.mode();
+        let (width, height) = self.session.size()?;
+        state.set_viewport(width as usize, height as usize);
+        let tab_id = self.shell.next_tab_id();
+        let new_index = self.shell.tabs.len();
+        self.shell.tabs.push(Tab {
+            id: tab_id,
+            connection_id: connection_id.to_string(),
+            state,
+            unread: false,
+            disconnected,
+            resubscribing: false,
+            pending_switches: 0,
+            buffered_events: VecDeque::new(),
+            copy_requests: VecDeque::new(),
+        });
+        self.shell.set_active(new_index);
+        self.coalescer.request_immediate(self.start.elapsed());
+        Ok(())
+    }
+
+    fn report_open_tab_error(
+        &mut self,
+        origin_tab_id: u64,
+        error: ClientError,
+    ) -> Result<(), TuiError> {
+        let Some(index) = self.shell.tab_index_by_id(origin_tab_id) else {
+            return Ok(());
+        };
+        let active = self.shell.active;
+        let effects = self.shell.tabs[index]
+            .state
+            .apply_rpc(RpcOutcome::Opened(Err(error)));
+        if index != active {
+            self.shell.tabs[index].unread = true;
+        }
+        self.shell.refresh_tab_bar();
+        self.dispatch_effects(origin_tab_id, effects)?;
+        self.coalescer.request(self.start.elapsed());
+        Ok(())
+    }
+
+    pub(in crate::run) fn dispatch_effects(
+        &mut self,
+        tab_id: u64,
+        effects: Vec<Effect>,
+    ) -> Result<(), TuiError> {
+        for effect in effects {
+            let Some(index) = self.shell.tab_index_by_id(tab_id) else {
+                continue;
+            };
+            match effect {
+                Effect::Quit => {
+                    self.quit_requested = true;
+                }
+                Effect::OpenSessionInNewTab { target } => {
+                    let connection_id = self.shell.tabs[index].connection_id.clone();
+                    self.request_open_in_new_tab(tab_id, connection_id, target)?;
+                }
+                Effect::CloseTab { choice } => {
+                    self.close_tab(tab_id, Some(choice))?;
+                }
+                Effect::SetTerminalMode(mode) => self.apply_set_terminal_mode(tab_id, mode)?,
+                Effect::Suspend => {
+                    self.session.suspend()?;
+                    let (width, height) = self.session.size()?;
+                    for tab in &mut self.shell.tabs {
+                        tab.state.set_viewport(width as usize, height as usize);
+                    }
+                    self.coalescer.request_immediate(self.start.elapsed());
+                }
+                Effect::OpenExternalEditor => {
+                    self.open_external_editor(tab_id)?;
+                }
+                Effect::OpenSession { target } => {
+                    let connection_id = self.shell.tabs[index].connection_id.clone();
+                    if let SessionTarget::Resume(session_id) = &target {
+                        if let Some(existing) =
+                            self.shell.tab_for_session(&connection_id, session_id)
+                            && existing != index
+                        {
+                            self.shell.drop_watcher(&connection_id, session_id);
+                            self.shell.set_active(existing);
+                            self.coalescer.request_immediate(self.start.elapsed());
+                            continue;
+                        }
+                        self.shell.drop_watcher(&connection_id, session_id);
+                    }
+                    let session_id = self.shell.tabs[index].state.session_id.clone();
+                    self.shell.tabs[index].pending_switches += 1;
+                    self.send_effect(
+                        tab_id,
+                        connection_id,
+                        session_id,
+                        Effect::OpenSession { target },
+                    )?;
+                }
+                Effect::ReloadTranscript => {
+                    let connection_id = self.shell.tabs[index].connection_id.clone();
+                    let session_id = self.shell.tabs[index].state.session_id.clone();
+                    self.shell.drop_watcher(&connection_id, &session_id);
+                    self.shell.tabs[index].pending_switches += 1;
+                    self.send_effect(tab_id, connection_id, session_id, Effect::ReloadTranscript)?;
+                }
+                Effect::FileSearch { .. }
+                | Effect::FileSearchCancel { .. }
+                | Effect::LoadTriggers { .. } => {
+                    let connection_id = self.shell.tabs[index].connection_id.clone();
+                    let session_id = self.shell.tabs[index].state.session_id.clone();
+                    if let Some(error) = self.shell.tab_effect_error(tab_id, &connection_id) {
+                        let outcome = failure_outcome(effect, &session_id, error);
+                        self.outcome_tx
+                            .send(OutcomeEnvelope { tab_id, outcome })
+                            .map_err(|_| TuiError::terminal("effect worker stopped"))?;
+                    } else {
+                        self.spawn_search_effect(tab_id, &connection_id, effect);
+                    }
+                }
+                Effect::CopySelection(text) => {
+                    self.shell.tabs[index].copy_requests.push_back(text);
+                    self.coalescer.request_immediate(self.start.elapsed());
+                }
+                other => {
+                    let connection_id = self.shell.tabs[index].connection_id.clone();
+                    let session_id = self.shell.tabs[index].state.session_id.clone();
+                    self.send_effect(tab_id, connection_id, session_id, other)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_set_terminal_mode(&mut self, tab_id: u64, mode: TerminalMode) -> Result<(), TuiError> {
+        let blocked = match self.shell.active_tab() {
+            Some(tab) => {
+                !tab.state.modals.is_empty()
+                    || tab.state.running
+                    || tab.state.transcript.has_unfinalized_cells()
+            }
+            None => true,
+        };
+        let owner = self
+            .shell
+            .tab_index_by_id(tab_id)
+            .and_then(|index| self.shell.tabs.get_mut(index));
+        if blocked {
+            if let Some(tab) = owner {
+                tab.state.status_hint =
+                    Some("cannot switch display mode during a dialog or active turn".to_string());
+            }
+            self.coalescer.request_immediate(self.start.elapsed());
+            return Ok(());
+        }
+        match self.session.set_mode(mode) {
+            Ok(()) => {
+                let terminal_mode = self.session.mode();
+                for tab in &mut self.shell.tabs {
+                    tab.state.terminal_mode = terminal_mode;
+                    tab.state.clear_selection();
+                }
+                if let Some(tab) = self
+                    .shell
+                    .tab_index_by_id(tab_id)
+                    .and_then(|index| self.shell.tabs.get_mut(index))
+                {
+                    tab.state.status_hint = None;
+                }
+            }
+            Err(error) => {
+                if let Some(tab) = self
+                    .shell
+                    .tab_index_by_id(tab_id)
+                    .and_then(|index| self.shell.tabs.get_mut(index))
+                {
+                    tab.state.status_hint = Some(format!("failed to switch display mode: {error}"));
+                }
+            }
+        }
+        self.coalescer.request_immediate(self.start.elapsed());
+        Ok(())
+    }
+
+    fn open_external_editor(&mut self, tab_id: u64) -> Result<(), TuiError> {
+        let initial = match self.shell.tab_index_by_id(tab_id) {
+            Some(index) => self.shell.tabs[index].state.composer.expanded_text(),
+            None => return Ok(()),
+        };
+        self.session.restore()?;
+        let outcome = crate::external_editor::edit_text_from_env(&initial);
+        let reentered = self.session.reenter();
+        let size = self.session.size();
+        if let Ok((width, height)) = &size {
+            for tab in &mut self.shell.tabs {
+                tab.state.set_viewport(*width as usize, *height as usize);
+            }
+        }
+        reentered?;
+        size?;
+        let result = outcome.map_err(|error| format!("external editor: {error}"));
+        let effects = match self.shell.tab_index_by_id(tab_id) {
+            Some(index) => self.shell.tabs[index]
+                .state
+                .apply_external_editor_result(result),
+            None => Vec::new(),
+        };
+        if !effects.is_empty() {
+            self.dispatch_effects(tab_id, effects)?;
+        }
+        self.coalescer.request_immediate(self.start.elapsed());
+        Ok(())
+    }
+
+    fn send_effect(
+        &self,
+        tab_id: u64,
+        connection_id: String,
+        session_id: String,
+        effect: Effect,
+    ) -> Result<(), TuiError> {
+        if let Some(error) = self.shell.tab_effect_error(tab_id, &connection_id) {
+            let outcome = failure_outcome(effect, &session_id, error);
+            return self
+                .outcome_tx
+                .send(OutcomeEnvelope { tab_id, outcome })
+                .map_err(|_| TuiError::terminal("effect worker stopped"));
+        }
+        self.effect_tx
+            .send(EffectRequest {
+                tab_id,
+                connection_id,
+                session_id,
+                effect,
+            })
+            .map_err(|_| TuiError::terminal("effect worker stopped"))
+    }
+
+    fn spawn_search_effect(&mut self, tab_id: u64, connection_id: &str, effect: Effect) {
+        let connection_id = connection_id.to_string();
+        let client = self.shell.connection_client(&connection_id);
+        let tx = self.outcome_tx.clone();
+        match effect {
+            Effect::FileSearch { search_id, query } => {
+                self.search_tasks.spawn(async move {
+                    let result = match client {
+                        Some(client) => client.files_search(&search_id, &query, None).await,
+                        None => Err(ClientError::Protocol(format!(
+                            "connection unavailable: {connection_id}"
+                        ))),
+                    };
+                    let _ = tx.send(OutcomeEnvelope {
+                        tab_id,
+                        outcome: RpcOutcome::FileSearch {
+                            search_id,
+                            query,
+                            result,
+                        },
+                    });
+                });
+            }
+            Effect::FileSearchCancel { search_id } => {
+                self.search_tasks.spawn(async move {
+                    let result = match client {
+                        Some(client) => client.files_search_cancel(&search_id).await,
+                        None => Err(ClientError::Protocol(format!(
+                            "connection unavailable: {connection_id}"
+                        ))),
+                    };
+                    let _ = tx.send(OutcomeEnvelope {
+                        tab_id,
+                        outcome: RpcOutcome::FileSearchCancelled { search_id, result },
+                    });
+                });
+            }
+            Effect::LoadTriggers { session_id, query } => {
+                self.search_tasks.spawn(async move {
+                    let result = match client {
+                        Some(client) => {
+                            client
+                                .trigger_list(loom_app_client::TriggerListParams {
+                                    session_id: session_id.clone(),
+                                    prefix: Some("@".to_string()),
+                                    query: query.clone(),
+                                })
+                                .await
+                        }
+                        None => Err(ClientError::Protocol(format!(
+                            "connection unavailable: {connection_id}"
+                        ))),
+                    };
+                    let _ = tx.send(OutcomeEnvelope {
+                        tab_id,
+                        outcome: RpcOutcome::Triggers {
+                            session_id,
+                            query,
+                            result,
+                        },
+                    });
+                });
+            }
+            _ => {}
+        }
+    }
+}

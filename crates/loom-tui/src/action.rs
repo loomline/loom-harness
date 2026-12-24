@@ -40,6 +40,10 @@ pub enum Action {
     Help,
     /// Toggle the read-only side panel for the active tab.
     ToggleChildPanel,
+    /// Promote the child session shown in the side panel into a full tab.
+    PromoteSidePanel,
+    /// Jump to the next pending approval belonging to a child session.
+    JumpPendingApproval,
     /// Suspend the TUI and hand control back to the shell.
     Suspend,
     /// Toggle composer-local Vim modal editing.
@@ -86,6 +90,8 @@ pub enum Action {
     EnterSelectMode,
     /// Copy the current transcript selection to the clipboard.
     CopySelection,
+    /// Insert the current fullscreen transcript selection as a Markdown quote.
+    QuoteSelection,
     /// Open a new session in a new tab on the active connection.
     NewTab,
     /// Close the active tab, confirming first if its session is busy.
@@ -115,6 +121,8 @@ impl Action {
         Self::ToggleThinking,
         Self::Help,
         Self::ToggleChildPanel,
+        Self::PromoteSidePanel,
+        Self::JumpPendingApproval,
         Self::Suspend,
         Self::ToggleVim,
         Self::OpenExternalEditor,
@@ -138,6 +146,7 @@ impl Action {
         Self::FindPrevious,
         Self::EnterSelectMode,
         Self::CopySelection,
+        Self::QuoteSelection,
         Self::NewTab,
         Self::CloseTab,
         Self::NextTab,
@@ -163,6 +172,8 @@ impl Action {
             Self::ToggleThinking => "toggle_thinking",
             Self::Help => "help",
             Self::ToggleChildPanel => "toggle_child_panel",
+            Self::PromoteSidePanel => "promote_side_panel",
+            Self::JumpPendingApproval => "jump_pending_approval",
             Self::Suspend => "suspend",
             Self::ToggleVim => "toggle_vim",
             Self::OpenExternalEditor => "open_external_editor",
@@ -186,6 +197,7 @@ impl Action {
             Self::FindPrevious => "find_previous",
             Self::EnterSelectMode => "enter_select_mode",
             Self::CopySelection => "copy_selection",
+            Self::QuoteSelection => "quote_selection",
             Self::NewTab => "new_tab",
             Self::CloseTab => "close_tab",
             Self::NextTab => "next_tab",

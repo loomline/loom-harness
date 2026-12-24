@@ -35,10 +35,18 @@ pub(crate) fn footer_left_spans(state: &AppState, theme: &Theme) -> Vec<Span<'st
     if state.select_mode.is_active() {
         push_segment(
             &mut spans,
-            "select: arrows move · v select · y copy · Esc exit",
+            "select: arrows move · v select · y copy · q quote · Esc exit",
             theme.accent,
             theme,
         );
+    }
+    if let Some(label) = state.read_only_label() {
+        push_segment(&mut spans, label, theme.warning, theme);
+    }
+    if let Some(badge) =
+        super::subsessions::pending_approval_badge(state.child_pending_approval_count())
+    {
+        push_segment(&mut spans, &format!("! {badge}"), theme.warning, theme);
     }
     if let Some(hint) = state.status_hint.as_deref() {
         let hint = sanitize_inline(hint);

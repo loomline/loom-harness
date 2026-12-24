@@ -19,6 +19,8 @@ mod scene;
 mod search;
 mod selection;
 pub(crate) mod side_panel;
+mod subsession_modal;
+pub(crate) mod subsessions;
 mod tab_bar;
 mod tree;
 mod ui_descriptors;
@@ -67,6 +69,9 @@ pub fn render_frame(frame: &mut Frame<'_>, state: &mut AppState, theme: &Theme) 
         frame.render_widget(Paragraph::new(region.lines).style(base_style), region.area);
     }
     if let Some(region) = scene.toast {
+        frame.render_widget(Paragraph::new(region.lines).style(base_style), region.area);
+    }
+    if let Some(region) = scene.capsule {
         frame.render_widget(Paragraph::new(region.lines).style(base_style), region.area);
     }
     if let Some(region) = scene.tab_bar {

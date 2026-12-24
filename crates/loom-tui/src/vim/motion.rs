@@ -67,14 +67,14 @@ pub(crate) fn is_newline_atom(atom: &Atom) -> bool {
 fn is_space_atom(atom: &Atom) -> bool {
     match atom {
         Atom::Text(text) => text == "\n" || text.chars().all(char::is_whitespace),
-        Atom::Paste(_) => false,
+        Atom::Paste(_) | Atom::Mention { .. } => false,
     }
 }
 
 fn is_horizontal_space_atom(atom: &Atom) -> bool {
     match atom {
         Atom::Text(text) => text != "\n" && text.chars().all(char::is_whitespace),
-        Atom::Paste(_) => false,
+        Atom::Paste(_) | Atom::Mention { .. } => false,
     }
 }
 
@@ -84,7 +84,7 @@ pub(crate) fn atom_is_char(atom: &Atom, ch: char) -> bool {
             let mut chars = text.chars();
             chars.next() == Some(ch) && chars.next().is_none()
         }
-        Atom::Paste(_) => false,
+        Atom::Paste(_) | Atom::Mention { .. } => false,
     }
 }
 
@@ -104,6 +104,7 @@ fn word_class(atom: &Atom, big: bool) -> WordClass {
                 WordClass::Punct
             }
         }
+        Atom::Mention { .. } => WordClass::Word,
         Atom::Text(text) => {
             if text == "\n" || text.chars().all(char::is_whitespace) {
                 WordClass::Space

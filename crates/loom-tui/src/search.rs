@@ -295,6 +295,15 @@ pub(crate) fn cell_search_text(cell: &Cell) -> String {
                 .chain(meta.iter().map(String::as_str))
                 .chain(std::iter::once(text.as_str())),
         ),
+        CellKind::SubsessionCard { descriptor } => join_nonempty(
+            [
+                descriptor.label.as_str(),
+                descriptor.child_session_id.as_str(),
+                descriptor.description.as_str(),
+                descriptor.model.as_deref().unwrap_or_default(),
+            ]
+            .into_iter(),
+        ),
         CellKind::Notice { text, .. } => text.clone(),
         CellKind::Error { message } => message.clone(),
     }

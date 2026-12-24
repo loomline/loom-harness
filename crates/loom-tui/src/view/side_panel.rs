@@ -17,7 +17,8 @@ pub const SIDE_PANEL_MIN_VIEWPORT_WIDTH: u16 = 80;
 pub const SIDE_PANEL_MIN_WIDTH: u16 = 24;
 /// Maximum total width allocated to the side panel (separator included).
 pub const SIDE_PANEL_MAX_WIDTH: u16 = 60;
-const CLOSE_HINT: &str = "esc close";
+const CLOSE_HINT: &str = "Alt+Shift+O tab · esc close";
+const CLOSE_HINT_COMPACT: &str = "esc close";
 const SEPARATOR: &str = "│";
 
 /// Split the transcript region into main and optional side-panel areas.
@@ -159,7 +160,12 @@ fn header_line(session_id: &str, width: usize, theme: &Theme) -> Line<'static> {
     }
     let id = sanitize_text(session_id).replace('\n', " ");
     let title = format!("session {}", id.trim());
-    let hint_width = display_width(CLOSE_HINT);
+    let hint = if width >= display_width(&title) + display_width(CLOSE_HINT) + 2 {
+        CLOSE_HINT
+    } else {
+        CLOSE_HINT_COMPACT
+    };
+    let hint_width = display_width(hint);
     if width > hint_width + 8 {
         let title = truncate_to_width(&title, width - hint_width - 1).to_string();
         let used = display_width(&title);
@@ -167,7 +173,7 @@ fn header_line(session_id: &str, width: usize, theme: &Theme) -> Line<'static> {
         Line::from(vec![
             Span::styled(title, theme.accent),
             Span::raw(" ".repeat(gap)),
-            Span::styled(CLOSE_HINT.to_string(), theme.dim),
+            Span::styled(hint.to_string(), theme.dim),
         ])
     } else {
         let title = truncate_to_width(&title, width).to_string();

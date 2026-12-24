@@ -1,0 +1,536 @@
+//! Event loop for the multi-tab shell runner.
+
+mod dispatch;
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crossterm::event::EventStream as TermEventStream;
+use futures::StreamExt;
+use loom_app_client::{
+    AppClient, ClientError, ClientEvent, EventStream as ClientEventStream, ExtensionUiAction,
+    SessionSubscribeResult,
+};
+use tokio::sync::{RwLock, mpsc};
+use tokio::task::JoinSet;
+use tokio::time::{MissedTickBehavior, interval_at, sleep_until};
+
+use crate::action::Action;
+use crate::app::{Effect, OpenedSession, RpcOutcome, SessionTarget};
+use crate::error::TuiError;
+use crate::frame::FrameCoalescer;
+use crate::input::{KeyStroke, TermInput, convert_event};
+use crate::mouse::MouseSettings;
+use crate::term::TerminalSession;
+use crate::theme::Theme;
+
+use super::effects::execute_effect;
+use super::shell::{Shell, ShellEventResult, TabEffects, UnsubscribeOutcome};
+use super::{
+    FRAME_INTERVAL, RunOptions, TICK_INTERVAL, WORKER_SHUTDOWN_TIMEOUT, drain_copy_requests,
+};
+
+pub(super) struct EffectRequest {
+    pub(super) tab_id: u64,
+    pub(super) connection_id: String,
+    pub(super) session_id: String,
+    pub(super) effect: Effect,
+}
+
+pub(super) struct OutcomeEnvelope {
+    pub(super) tab_id: u64,
+    pub(super) outcome: RpcOutcome,
+}
+
+/// Fresh client and event stream delivered by a reconnect task.
+pub(crate) struct ReconnectedOutcome {
+    pub connection_id: String,
+    pub client: AppClient,
+    pub events: ClientEventStream,
+}
+
+/// Result of one resubscribe task.
+pub(crate) struct ResubscribeOutcome {
+    pub connection_id: String,
+    pub tab_id: u64,
+    pub session_id: String,
+    pub generation: u64,
+    pub result: Result<SessionSubscribeResult, ClientError>,
+}
+
+pub(crate) enum ShellOutcome {
+    OpenTab {
+        origin_tab_id: u64,
+        connection_id: String,
+        read_only: bool,
+        result: Result<OpenedSession, ClientError>,
+    },
+    Unsubscribe(UnsubscribeOutcome),
+    Reconnected(ReconnectedOutcome),
+    Resubscribed(Box<ResubscribeOutcome>),
+}
+
+async fn effect_worker(
+    clients: Arc<RwLock<HashMap<String, AppClient>>>,
+    mut rx: mpsc::UnboundedReceiver<EffectRequest>,
+    tx: mpsc::UnboundedSender<OutcomeEnvelope>,
+) {
+    while let Some(request) = rx.recv().await {
+        let client = clients.read().await.get(&request.connection_id).cloned();
+        let outcome = match client {
+            Some(client) => execute_effect(request.effect, &client, &request.session_id).await,
+            None => RpcOutcome::Error {
+                context: "effect",
+                error: ClientError::Protocol(format!(
+                    "connection unavailable: {}",
+                    request.connection_id
+                )),
+            },
+        };
+        if tx
+            .send(OutcomeEnvelope {
+                tab_id: request.tab_id,
+                outcome,
+            })
+            .is_err()
+        {
+            break;
+        }
+    }
+}
+
+pub(super) async fn forward_connection_events(
+    connection_id: String,
+    stream: &mut ClientEventStream,
+    tx: mpsc::UnboundedSender<(String, ClientEvent)>,
+) {
+    loop {
+        match stream.recv().await {
+            Some(event) => {
+                let disconnected = matches!(event, ClientEvent::Disconnected(_));
+                if tx.send((connection_id.clone(), event)).is_err() {
+                    break;
+                }
+                if disconnected {
+                    break;
+                }
+            }
+            None => {
+                let _ = tx.send((connection_id.clone(), ClientEvent::Disconnected(None)));
+                break;
+            }
+        }
+    }
+}
+
+async fn wait_for_frame(target: Option<tokio::time::Instant>) {
+    match target {
+        Some(target) => sleep_until(target).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// Run the shell event loop and shut down workers and forwarders on exit.
+pub(crate) async fn run_shell_loop(
+    session: &mut TerminalSession,
+    shell: Shell,
+    theme: &Theme,
+    options: RunOptions,
+    mouse_settings: MouseSettings,
+    streams: Vec<(String, ClientEventStream)>,
+) -> Result<(), TuiError> {
+    let (rpc_tx, rpc_rx) = mpsc::unbounded_channel::<OutcomeEnvelope>();
+    let (effect_tx, effect_rx) = mpsc::unbounded_channel::<EffectRequest>();
+    let (shell_tx, shell_rx) = mpsc::unbounded_channel::<ShellOutcome>();
+    let (event_tx, event_rx) = mpsc::unbounded_channel::<(String, ClientEvent)>();
+
+    let clients: Arc<RwLock<HashMap<String, AppClient>>> = Arc::new(RwLock::new(
+        shell
+            .connections
+            .iter()
+            .map(|connection| (connection.id.clone(), connection.client.clone()))
+            .collect(),
+    ));
+    let mut worker = tokio::spawn(effect_worker(clients.clone(), effect_rx, rpc_tx.clone()));
+
+    let mut forwarders = JoinSet::new();
+    for (connection_id, mut stream) in streams {
+        let tx = event_tx.clone();
+        forwarders.spawn(async move {
+            forward_connection_events(connection_id, &mut stream, tx).await;
+        });
+    }
+
+    let mut term_events = TermEventStream::new();
+    let mut runner = Runner {
+        session,
+        theme,
+        shell,
+        options,
+        mouse_settings,
+        effect_tx,
+        rpc_rx,
+        outcome_tx: rpc_tx,
+        shell_tx,
+        shell_rx,
+        event_tx,
+        event_rx,
+        events_open: true,
+        term_events: &mut term_events,
+        clients,
+        forwarders,
+        search_tasks: JoinSet::new(),
+        reconnect_tasks: JoinSet::new(),
+        subscribe_tasks: JoinSet::new(),
+        open_tasks: JoinSet::new(),
+        unsubscribe_tasks: JoinSet::new(),
+        coalescer: FrameCoalescer::new(FRAME_INTERVAL),
+        start: Instant::now(),
+        pending_opens: 0,
+        pending_unsubscribes: 0,
+        quit_requested: false,
+        disconnected: false,
+    };
+    runner.coalescer.request_immediate(Duration::ZERO);
+    let result = runner.run().await;
+
+    runner.shutdown_sessions().await;
+    abort_tasks(&mut runner.search_tasks).await;
+    abort_tasks(&mut runner.subscribe_tasks).await;
+    abort_tasks(&mut runner.reconnect_tasks).await;
+    abort_tasks(&mut runner.open_tasks).await;
+    abort_tasks(&mut runner.unsubscribe_tasks).await;
+    abort_tasks(&mut runner.forwarders).await;
+    drop(runner);
+
+    if tokio::time::timeout(WORKER_SHUTDOWN_TIMEOUT, &mut worker)
+        .await
+        .is_err()
+    {
+        worker.abort();
+        let _ = worker.await;
+    }
+    result
+}
+
+async fn abort_tasks(tasks: &mut JoinSet<()>) {
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+}
+
+fn duration_budget() -> Duration {
+    WORKER_SHUTDOWN_TIMEOUT
+}
+
+pub(super) async fn resolve_shutdown_requests(
+    clients: HashMap<String, AppClient>,
+    pending_ui: Vec<(String, String, String)>,
+    targets: Vec<(String, String)>,
+) {
+    let mut tasks: JoinSet<()> = JoinSet::new();
+    for (connection_id, session_id, request_id) in pending_ui {
+        let Some(client) = clients.get(&connection_id).cloned() else {
+            continue;
+        };
+        tasks.spawn(async move {
+            let _ = client
+                .extension_ui_resolve(
+                    &session_id,
+                    &request_id,
+                    ExtensionUiAction::Cancelled,
+                    BTreeMap::new(),
+                )
+                .await;
+        });
+    }
+    for (connection_id, session_id) in targets {
+        let Some(client) = clients.get(&connection_id).cloned() else {
+            continue;
+        };
+        tasks.spawn(async move {
+            let _ = client.session_unsubscribe(&session_id).await;
+        });
+    }
+    let deadline = duration_budget();
+    let _ = tokio::time::timeout(deadline, async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await;
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+}
+
+pub(super) struct Runner<'a> {
+    pub(super) session: &'a mut TerminalSession,
+    pub(super) theme: &'a Theme,
+    pub(super) shell: Shell,
+    pub(super) options: RunOptions,
+    pub(super) mouse_settings: MouseSettings,
+    pub(super) effect_tx: mpsc::UnboundedSender<EffectRequest>,
+    pub(super) rpc_rx: mpsc::UnboundedReceiver<OutcomeEnvelope>,
+    pub(super) outcome_tx: mpsc::UnboundedSender<OutcomeEnvelope>,
+    pub(super) shell_tx: mpsc::UnboundedSender<ShellOutcome>,
+    pub(super) shell_rx: mpsc::UnboundedReceiver<ShellOutcome>,
+    pub(super) event_tx: mpsc::UnboundedSender<(String, ClientEvent)>,
+    pub(super) event_rx: mpsc::UnboundedReceiver<(String, ClientEvent)>,
+    pub(super) events_open: bool,
+    pub(super) term_events: &'a mut TermEventStream,
+    pub(super) clients: Arc<RwLock<HashMap<String, AppClient>>>,
+    pub(super) forwarders: JoinSet<()>,
+    pub(super) search_tasks: JoinSet<()>,
+    pub(super) reconnect_tasks: JoinSet<()>,
+    pub(super) subscribe_tasks: JoinSet<()>,
+    pub(super) open_tasks: JoinSet<()>,
+    pub(super) unsubscribe_tasks: JoinSet<()>,
+    pub(super) coalescer: FrameCoalescer,
+    pub(super) start: Instant,
+    pub(super) pending_opens: usize,
+    pub(super) pending_unsubscribes: usize,
+    pub(super) quit_requested: bool,
+    pub(super) disconnected: bool,
+}
+
+impl Runner<'_> {
+    async fn run(&mut self) -> Result<(), TuiError> {
+        let mut ticker = interval_at(tokio::time::Instant::now() + TICK_INTERVAL, TICK_INTERVAL);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            let frame_target = self.coalescer.next_deadline().map(|deadline| {
+                let remaining = deadline.saturating_sub(self.start.elapsed());
+                tokio::time::Instant::now() + remaining
+            });
+
+            tokio::select! {
+                term = self.term_events.next() => {
+                    match term {
+                        Some(Ok(event)) => {
+                            if let Some(input) = convert_event(event) {
+                                self.handle_term(input)?;
+                                self.coalescer.request_immediate(self.start.elapsed());
+                            }
+                        }
+                        Some(Err(_)) | None => break Ok(()),
+                    }
+                }
+                event = self.event_rx.recv(), if self.events_open => {
+                    match event {
+                        Some((connection_id, event)) => self.handle_connection_event(connection_id, event).await?,
+                        None => self.events_open = false,
+                    }
+                }
+                outcome = self.rpc_rx.recv() => {
+                    match outcome {
+                        Some(outcome) => self.handle_rpc_outcome(outcome)?,
+                        None => break Err(TuiError::terminal("effect worker stopped")),
+                    }
+                }
+                outcome = self.shell_rx.recv() => {
+                    match outcome {
+                        Some(outcome) => self.handle_shell_outcome(outcome).await?,
+                        None => break Err(TuiError::terminal("shell task channel stopped")),
+                    }
+                }
+                Some(_) = self.search_tasks.join_next(), if !self.search_tasks.is_empty() => {}
+                _ = wait_for_frame(frame_target) => {}
+                _ = ticker.tick() => self.handle_tick()?,
+            }
+
+            self.shell.refresh_tab_bar();
+            if self.coalescer.take_due(self.start.elapsed()) {
+                let session = &mut *self.session;
+                let theme = self.theme;
+                if let Some(tab) = self.shell.active_tab_mut() {
+                    session.draw_state(&mut tab.state, theme)?;
+                }
+            }
+            self.emit_notifications()?;
+            self.flush_copy_requests()?;
+            if self.quit_requested || self.shell.tabs.iter().any(|tab| tab.state.quit) {
+                break Ok(());
+            }
+            if self.should_exit_after_close() {
+                break Ok(());
+            }
+            if self.disconnected {
+                break Err(TuiError::Client(ClientError::Disconnected));
+            }
+        }
+    }
+
+    fn should_exit_after_close(&self) -> bool {
+        self.shell.tabs.is_empty()
+            && self.pending_opens == 0
+            && self.pending_unsubscribes == 0
+            && !self.shell.has_watchers()
+    }
+
+    fn handle_term(&mut self, input: TermInput) -> Result<(), TuiError> {
+        match input {
+            TermInput::Key(key) => self.handle_key(key),
+            TermInput::Resize { width, height } => {
+                self.apply_term_all(TermInput::Resize { width, height })
+            }
+            TermInput::FocusGained => self.apply_term_all(TermInput::FocusGained),
+            TermInput::FocusLost => self.apply_term_all(TermInput::FocusLost),
+            TermInput::Paste(text) => self.apply_term_active(TermInput::Paste(text)),
+            TermInput::Mouse(mouse) => self.apply_term_active(TermInput::Mouse(mouse)),
+        }
+    }
+
+    fn apply_term_all(&mut self, input: TermInput) -> Result<(), TuiError> {
+        let mut batches = Vec::new();
+        for tab in &mut self.shell.tabs {
+            let effects = tab.state.handle_term(input.clone());
+            if !effects.is_empty() {
+                batches.push(TabEffects {
+                    tab_id: tab.id,
+                    effects,
+                });
+            }
+        }
+        for batch in batches {
+            self.dispatch_effects(batch.tab_id, batch.effects)?;
+        }
+        Ok(())
+    }
+
+    fn apply_term_active(&mut self, input: TermInput) -> Result<(), TuiError> {
+        let Some(tab) = self.shell.active_tab_mut() else {
+            return Ok(());
+        };
+        let tab_id = tab.id;
+        let effects = tab.state.handle_term(input);
+        self.dispatch_effects(tab_id, effects)
+    }
+
+    fn handle_key(&mut self, key: KeyStroke) -> Result<(), TuiError> {
+        let action = self
+            .shell
+            .active_tab()
+            .and_then(|tab| tab.state.shell_tab_action(key));
+        match action {
+            Some(Action::NewTab) => {
+                let Some(tab) = self.shell.active_tab() else {
+                    return Ok(());
+                };
+                let origin_tab_id = tab.id;
+                let connection_id = tab.connection_id.clone();
+                self.request_open_in_new_tab(
+                    origin_tab_id,
+                    connection_id,
+                    SessionTarget::New { model: None },
+                )?;
+            }
+            Some(Action::CloseTab) => self.handle_close_action()?,
+            Some(Action::NextTab) => {
+                self.shell.next_tab();
+            }
+            Some(Action::PreviousTab) => {
+                self.shell.previous_tab();
+            }
+            _ => {
+                let Some(tab) = self.shell.active_tab_mut() else {
+                    return Ok(());
+                };
+                let tab_id = tab.id;
+                let effects = tab.state.handle_term(TermInput::Key(key));
+                self.dispatch_effects(tab_id, effects)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply_shell_event_result(
+        &mut self,
+        routed: ShellEventResult,
+    ) -> Result<(), TuiError> {
+        for batch in routed.effects {
+            self.dispatch_effects(batch.tab_id, batch.effects)?;
+        }
+        for task in routed.unsubscribe_tasks {
+            self.spawn_unsubscribe(task);
+        }
+        if routed.changed {
+            self.coalescer.request(self.start.elapsed());
+        }
+        Ok(())
+    }
+
+    fn handle_tick(&mut self) -> Result<(), TuiError> {
+        let mut batches = Vec::new();
+        for tab in &mut self.shell.tabs {
+            let effects = tab.state.handle_tick();
+            if !effects.is_empty() {
+                batches.push(TabEffects {
+                    tab_id: tab.id,
+                    effects,
+                });
+            }
+        }
+        let search_due = !batches.is_empty();
+        for batch in batches {
+            self.dispatch_effects(batch.tab_id, batch.effects)?;
+        }
+        let tasks = self.shell.due_watcher_tasks();
+        for task in tasks {
+            self.spawn_unsubscribe(task);
+        }
+        let active_busy = self
+            .shell
+            .active_tab()
+            .is_some_and(|tab| tab.state.activity.is_busy());
+        if active_busy || search_due {
+            self.coalescer.request(self.start.elapsed());
+        }
+        Ok(())
+    }
+
+    /// Resolve pending extension UI requests and unsubscribe open sessions on
+    /// shutdown using the live clients for each connection.
+    async fn shutdown_sessions(&mut self) {
+        let targets = self.shell.session_cleanup_targets();
+        let mut pending_ui: Vec<(String, String, String)> = Vec::new();
+        for tab in &self.shell.tabs {
+            for (request_id, pending) in &tab.state.pending_extension_ui {
+                pending_ui.push((
+                    tab.connection_id.clone(),
+                    pending.session_id.clone(),
+                    request_id.clone(),
+                ));
+            }
+        }
+        let clients = self.clients.read().await.clone();
+        resolve_shutdown_requests(clients, pending_ui, targets).await;
+    }
+
+    fn emit_notifications(&mut self) -> Result<(), TuiError> {
+        let notifications: Vec<_> = self
+            .shell
+            .tabs
+            .iter_mut()
+            .flat_map(|tab| tab.state.take_notifications())
+            .collect();
+        for notification in notifications {
+            self.session
+                .notify(&notification.title, &notification.body)?;
+        }
+        Ok(())
+    }
+
+    fn flush_copy_requests(&mut self) -> Result<(), TuiError> {
+        let elapsed = self.start.elapsed();
+        let session = &mut *self.session;
+        let coalescer = &mut self.coalescer;
+        for tab in &mut self.shell.tabs {
+            drain_copy_requests(
+                &mut tab.state,
+                &mut tab.copy_requests,
+                coalescer,
+                elapsed,
+                |text| session.copy_to_clipboard(text),
+            )?;
+        }
+        Ok(())
+    }
+}

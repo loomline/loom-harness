@@ -1,0 +1,437 @@
+//! Generic subsession inspector modal state and key handling.
+//!
+//! Backs `CommandActionKind::InspectSubsessions` without hardcoding any domain
+//! slash command names (such as `/agents`).
+
+use crossterm::event::KeyCode;
+use loom_app_client::{
+    SessionListEntry, SubsessionDescriptor, SubsessionPhase, SubsessionState, TriggerItem,
+};
+
+use crate::action::Action;
+use crate::editor::Composer;
+use crate::input::KeyStroke;
+
+use super::effects::{Effect, SessionTarget};
+use super::modal_keys::{ModalKeyOutcome, move_selection, plain_char};
+
+/// One row displayed in the subsession inspector modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubsessionListItem {
+    /// Child session id.
+    pub session_id: String,
+    /// Optional human-readable label/role.
+    pub label: String,
+    /// Optional description/task summary.
+    pub description: String,
+    /// Subsession lifecycle state.
+    pub state: SubsessionState,
+    /// Optional pause reason (for example quota exhaustion).
+    pub pause_reason: Option<String>,
+    /// Coarse execution phase.
+    pub phase: SubsessionPhase,
+    /// Active model identifier, when reported.
+    pub model: Option<String>,
+    /// Elapsed or final duration in milliseconds, when reported.
+    pub duration_ms: Option<u64>,
+    /// Optional semantic color token.
+    pub color: Option<String>,
+    /// Number of pending approvals owned by this child session.
+    pub pending_approvals: usize,
+    /// Whether the host marks this child session as interactive.
+    pub interactive: bool,
+    /// Optional persisted message count from `session/list`.
+    pub message_count: Option<usize>,
+    /// Optional parent session id.
+    pub parent_session_id: Option<String>,
+}
+
+impl SubsessionListItem {
+    /// Construct from a live [`SubsessionDescriptor`].
+    pub fn from_descriptor(desc: &SubsessionDescriptor) -> Self {
+        Self {
+            session_id: desc.child_session_id.clone(),
+            label: if desc.label.trim().is_empty() {
+                desc.child_session_id.clone()
+            } else {
+                desc.label.clone()
+            },
+            description: desc.description.clone(),
+            state: desc.state,
+            pause_reason: desc.pause_reason.clone(),
+            phase: desc.phase,
+            model: desc.model.clone(),
+            duration_ms: desc.duration_ms,
+            color: desc.color.clone(),
+            pending_approvals: desc.pending_approvals,
+            interactive: desc.interactive,
+            message_count: None,
+            parent_session_id: Some(desc.parent_session_id.clone()),
+        }
+    }
+
+    /// True when this subsession can be opened read-only only (killed).
+    pub fn is_read_only(&self) -> bool {
+        self.state.is_killed()
+    }
+
+    /// True when this subsession can be stopped via `session/cancel`.
+    pub fn can_stop(&self) -> bool {
+        matches!(self.state, SubsessionState::Running)
+    }
+
+    /// Sort rank grouping active, idle/paused, error, then killed items.
+    pub fn sort_rank(&self) -> u8 {
+        match self.state {
+            SubsessionState::Running => 0,
+            SubsessionState::Idle => 1,
+            SubsessionState::Paused => 2,
+            SubsessionState::Failed | SubsessionState::TimedOut | SubsessionState::Interrupted => 3,
+            SubsessionState::Killed => 4,
+            _ => 5,
+        }
+    }
+}
+
+/// Whether the profile picker creates a new session or forks the current one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileAction {
+    /// Call `session/create` with `profile`.
+    Create,
+    /// Call `session/fork` with `profile`.
+    Fork,
+}
+
+/// Active view mode inside the subsession inspector modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubsessionsModalMode {
+    /// Browse, filter, inspect, open, stop, or jump to approvals.
+    List,
+    /// Choose a host-supplied profile (`TriggerKind::Profile`) to create or fork.
+    PickProfile {
+        action: ProfileAction,
+        selected: usize,
+    },
+}
+
+/// State owned by `Modal::Subsessions`.
+#[derive(Debug, Clone)]
+pub struct SubsessionsModalState {
+    /// Merged subsession rows (live descriptors + `session/list` entries).
+    pub entries: Vec<SubsessionListItem>,
+    /// Selectable profile definitions from `trigger/list` (`TriggerKind::Profile`).
+    pub profiles: Vec<TriggerItem>,
+    /// Selected index inside the filtered entry list.
+    pub selected: usize,
+    /// Active mode (`List` or `PickProfile`).
+    pub mode: SubsessionsModalMode,
+    /// Case-insensitive filter over label, id, description, and model.
+    pub filter: Composer,
+    /// Whether `session/list` or `trigger/list` is loading.
+    pub loading: bool,
+    /// Last load error, if any.
+    pub error: Option<String>,
+}
+
+impl SubsessionsModalState {
+    /// Create a modal seeded from currently tracked live subsessions and profiles.
+    pub fn new(live: &[SubsessionDescriptor], profiles: Vec<TriggerItem>, loading: bool) -> Self {
+        let mut entries: Vec<SubsessionListItem> = live
+            .iter()
+            .map(SubsessionListItem::from_descriptor)
+            .collect();
+        entries.sort_by_key(|item| {
+            (
+                item.sort_rank(),
+                item.label.clone(),
+                item.session_id.clone(),
+            )
+        });
+        Self {
+            entries,
+            profiles,
+            selected: 0,
+            mode: SubsessionsModalMode::List,
+            filter: Composer::new(),
+            loading,
+            error: None,
+        }
+    }
+
+    /// Return entries matching the active filter query.
+    pub fn filtered_entries(&self) -> Vec<&SubsessionListItem> {
+        let needle = self.filter.expanded_text().trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return self.entries.iter().collect();
+        }
+        self.entries
+            .iter()
+            .filter(|item| {
+                item.label.to_ascii_lowercase().contains(&needle)
+                    || item.session_id.to_ascii_lowercase().contains(&needle)
+                    || item.description.to_ascii_lowercase().contains(&needle)
+                    || item
+                        .model
+                        .as_deref()
+                        .is_some_and(|m| m.to_ascii_lowercase().contains(&needle))
+            })
+            .collect()
+    }
+
+    /// Currently selected entry, if any.
+    pub fn selected_entry(&self) -> Option<&SubsessionListItem> {
+        let filtered = self.filtered_entries();
+        filtered.get(self.selected).copied()
+    }
+
+    /// Merge persisted `session/list` entries with live `SubsessionDescriptor`s.
+    ///
+    /// Live descriptors win for state/phase/pending_approvals/model/duration;
+    /// persisted entries supply `message_count` and any cold child sessions.
+    pub fn merge_sessions(
+        &mut self,
+        sessions: &[SessionListEntry],
+        live: &[SubsessionDescriptor],
+        local_pending_counts: &dyn Fn(&str) -> usize,
+    ) {
+        let mut merged: Vec<SubsessionListItem> = Vec::new();
+        for desc in live {
+            let mut item = SubsessionListItem::from_descriptor(desc);
+            item.pending_approvals = item
+                .pending_approvals
+                .max(local_pending_counts(&desc.child_session_id));
+            merged.push(item);
+        }
+        for entry in sessions {
+            if let Some(existing) = merged
+                .iter_mut()
+                .find(|item| item.session_id == entry.session_id)
+            {
+                existing.message_count = Some(entry.message_count);
+                if existing.model.is_none() {
+                    existing.model = entry.model.clone();
+                }
+                if let Some(desc) = &entry.subsession {
+                    existing.pending_approvals = existing
+                        .pending_approvals
+                        .max(desc.pending_approvals)
+                        .max(local_pending_counts(&entry.session_id));
+                }
+                continue;
+            }
+            let item = if let Some(desc) = &entry.subsession {
+                let mut item = SubsessionListItem::from_descriptor(desc);
+                item.message_count = Some(entry.message_count);
+                item.pending_approvals = item
+                    .pending_approvals
+                    .max(local_pending_counts(&entry.session_id));
+                item
+            } else {
+                SubsessionListItem {
+                    session_id: entry.session_id.clone(),
+                    label: entry
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| entry.session_id.clone()),
+                    description: String::new(),
+                    state: SubsessionState::Idle,
+                    pause_reason: None,
+                    phase: SubsessionPhase::Finished,
+                    model: entry.model.clone(),
+                    duration_ms: None,
+                    color: None,
+                    pending_approvals: local_pending_counts(&entry.session_id),
+                    interactive: true,
+                    message_count: Some(entry.message_count),
+                    parent_session_id: entry
+                        .relationship
+                        .as_ref()
+                        .and_then(|rel| rel.parent_session_id.clone()),
+                }
+            };
+            merged.push(item);
+        }
+        merged.sort_by_key(|item| {
+            (
+                item.sort_rank(),
+                item.label.clone(),
+                item.session_id.clone(),
+            )
+        });
+        let prev_id = self.selected_entry().map(|item| item.session_id.clone());
+        self.entries = merged;
+        self.loading = false;
+        self.error = None;
+        let filtered = self.filtered_entries();
+        self.selected = prev_id
+            .and_then(|id| filtered.iter().position(|item| item.session_id == id))
+            .unwrap_or(0)
+            .min(filtered.len().saturating_sub(1));
+    }
+
+    /// Replace available profile options while keeping selection in range.
+    pub fn set_profiles(&mut self, profiles: Vec<TriggerItem>) {
+        self.profiles = profiles;
+        if let SubsessionsModalMode::PickProfile { selected, .. } = &mut self.mode {
+            *selected = (*selected).min(self.profiles.len().saturating_sub(1));
+        }
+    }
+
+    /// Update one live descriptor inside the open modal.
+    pub fn upsert_descriptor(&mut self, desc: &SubsessionDescriptor, local_pending: usize) {
+        let mut item = SubsessionListItem::from_descriptor(desc);
+        item.pending_approvals = item.pending_approvals.max(local_pending);
+        if let Some(existing) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.session_id == desc.child_session_id)
+        {
+            item.message_count = existing.message_count;
+            *existing = item;
+        } else {
+            self.entries.push(item);
+        }
+        self.entries.sort_by_key(|entry| {
+            (
+                entry.sort_rank(),
+                entry.label.clone(),
+                entry.session_id.clone(),
+            )
+        });
+    }
+}
+
+pub(crate) fn subsessions_modal_key(
+    state: &mut SubsessionsModalState,
+    key: KeyStroke,
+    action: Option<Action>,
+    width: usize,
+) -> ModalKeyOutcome {
+    match state.mode {
+        SubsessionsModalMode::PickProfile {
+            action: prof_action,
+            ref mut selected,
+        } => match action {
+            Some(Action::ModalCancel) => {
+                state.mode = SubsessionsModalMode::List;
+                ModalKeyOutcome::None
+            }
+            Some(Action::ModalUp) => {
+                *selected = move_selection(*selected, -1, state.profiles.len());
+                ModalKeyOutcome::None
+            }
+            Some(Action::ModalDown) => {
+                *selected = move_selection(*selected, 1, state.profiles.len());
+                ModalKeyOutcome::None
+            }
+            Some(Action::ModalConfirm) => {
+                let Some(profile) = state.profiles.get(*selected) else {
+                    return ModalKeyOutcome::None;
+                };
+                let profile_id = profile.id.clone();
+                match prof_action {
+                    ProfileAction::Create => {
+                        ModalKeyOutcome::CloseWith(Effect::OpenSessionInNewTab {
+                            target: SessionTarget::NewWithProfile {
+                                model: None,
+                                profile: profile_id,
+                            },
+                        })
+                    }
+                    ProfileAction::Fork => ModalKeyOutcome::CloseWith(Effect::ForkWithProfile {
+                        from_entry_id: None,
+                        profile: Some(profile_id),
+                    }),
+                }
+            }
+            _ => ModalKeyOutcome::None,
+        },
+        SubsessionsModalMode::List => {
+            let filter_empty = state.filter.is_empty();
+            match action {
+                Some(Action::ModalCancel) => ModalKeyOutcome::Close,
+                Some(Action::ModalUp) => {
+                    let len = state.filtered_entries().len();
+                    state.selected = move_selection(state.selected, -1, len);
+                    ModalKeyOutcome::None
+                }
+                Some(Action::ModalDown) => {
+                    let len = state.filtered_entries().len();
+                    state.selected = move_selection(state.selected, 1, len);
+                    ModalKeyOutcome::None
+                }
+                Some(Action::ModalConfirm) => {
+                    let Some(entry) = state.selected_entry() else {
+                        return ModalKeyOutcome::None;
+                    };
+                    let target = if entry.is_read_only() {
+                        SessionTarget::ReadOnly(entry.session_id.clone())
+                    } else {
+                        SessionTarget::Resume(entry.session_id.clone())
+                    };
+                    ModalKeyOutcome::CloseWith(Effect::OpenSessionInNewTab { target })
+                }
+                _ => {
+                    if filter_empty && let Some(ch) = plain_char(key) {
+                        match ch.to_ascii_lowercase() {
+                            'x' => {
+                                if let Some(entry) = state.selected_entry()
+                                    && entry.can_stop()
+                                {
+                                    return ModalKeyOutcome::Effect(Effect::CancelSession(
+                                        entry.session_id.clone(),
+                                    ));
+                                }
+                                return ModalKeyOutcome::None;
+                            }
+                            'a' => {
+                                if let Some(entry) = state.selected_entry()
+                                    && entry.pending_approvals > 0
+                                {
+                                    return ModalKeyOutcome::CloseWith(
+                                        Effect::JumpPendingApproval(Some(entry.session_id.clone())),
+                                    );
+                                }
+                                return ModalKeyOutcome::None;
+                            }
+                            'n' => {
+                                if state.profiles.is_empty() {
+                                    return ModalKeyOutcome::CloseWith(
+                                        Effect::OpenSessionInNewTab {
+                                            target: SessionTarget::New { model: None },
+                                        },
+                                    );
+                                }
+                                state.mode = SubsessionsModalMode::PickProfile {
+                                    action: ProfileAction::Create,
+                                    selected: 0,
+                                };
+                                return ModalKeyOutcome::None;
+                            }
+                            'f' => {
+                                if state.profiles.is_empty() {
+                                    return ModalKeyOutcome::CloseWith(Effect::ForkWithProfile {
+                                        from_entry_id: None,
+                                        profile: None,
+                                    });
+                                }
+                                state.mode = SubsessionsModalMode::PickProfile {
+                                    action: ProfileAction::Fork,
+                                    selected: 0,
+                                };
+                                return ModalKeyOutcome::None;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !matches!(key.code, KeyCode::Up | KeyCode::Down)
+                        && state.filter.handle_edit_key(key, width)
+                    {
+                        state.selected = 0;
+                    }
+                    ModalKeyOutcome::None
+                }
+            }
+        }
+    }
+}

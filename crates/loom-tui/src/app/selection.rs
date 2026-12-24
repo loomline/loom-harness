@@ -264,6 +264,28 @@ impl AppState {
         vec![Effect::CopySelection(text)]
     }
 
+    /// Insert the current fullscreen selection into the composer as a Markdown
+    /// blockquote (`> line\n`) and exit selection mode.
+    pub(crate) fn quote_selection(&mut self) -> Vec<Effect> {
+        if self.terminal_mode != TerminalMode::Fullscreen {
+            self.status_hint = Some(
+                "transcript selection is only available in fullscreen mode; use terminal selection"
+                    .to_string(),
+            );
+            return Vec::new();
+        }
+        let text = extract_text(&self.transcript, &self.selection);
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let quoted = format_markdown_quote(&text);
+        self.composer.insert_str(&quoted);
+        self.vim.note_non_vim_edit(self.composer.editor_mut());
+        self.exit_select_mode();
+        self.sync_palette();
+        self.sync_mentions()
+    }
+
     fn exit_select_mode(&mut self) {
         self.select_mode.exit();
         self.selection.clear();
@@ -288,12 +310,16 @@ impl AppState {
         if matches!(action, Some(Action::CopySelection)) {
             return DispatchOutcome::Handled(self.copy_selection());
         }
+        if matches!(action, Some(Action::QuoteSelection)) {
+            return DispatchOutcome::Handled(self.quote_selection());
+        }
         let blocked = key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         let effects = match key.code {
             KeyCode::Enter if !blocked => self.copy_selection(),
             KeyCode::Char('y') if !blocked => self.copy_selection(),
+            KeyCode::Char('q') if !blocked => self.quote_selection(),
             KeyCode::Char('v') if !blocked => {
                 self.toggle_select_anchor();
                 Vec::new()
@@ -414,6 +440,20 @@ impl AppState {
                 .scroll_to_cell_line(point.cell_id, point.line_index);
         }
     }
+}
+
+fn format_markdown_quote(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        if line.is_empty() {
+            out.push_str(">\n");
+        } else {
+            out.push_str("> ");
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
 }
 
 fn plain_escape(key: KeyStroke) -> bool {

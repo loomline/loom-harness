@@ -32,6 +32,7 @@ impl AppState {
             return Vec::new();
         }
         let search_effects = self.file_search.reset();
+        self.triggers.reset();
 
         let invocation = if self.attachments.is_empty() {
             parse_slash(&text)
@@ -45,6 +46,18 @@ impl AppState {
             self.attachments.clear();
             let mut effects = search_effects;
             effects.extend(self.dispatch_slash(&invocation.name, &invocation.arguments));
+            return effects;
+        }
+
+        if self.read_only {
+            let label = self.read_only_label().unwrap_or("read-only");
+            self.status_hint = Some(format!("session is {label}; prompt submission disabled"));
+            return search_effects;
+        }
+
+        if let Some(mut dm_effects) = self.try_route_dm_submit(follow_up) {
+            let mut effects = search_effects;
+            effects.append(&mut dm_effects);
             return effects;
         }
 
@@ -297,6 +310,8 @@ impl AppState {
                 }
             }
             CommandActionKind::Compact => vec![Effect::Compact],
+            CommandActionKind::InspectSubsessions => self.open_subsessions_modal(),
+            CommandActionKind::JumpPendingApproval => self.jump_pending_approval(None),
             _ => {
                 self.transcript
                     .push_error(format!("unsupported command action: /{name}"));
@@ -395,6 +410,8 @@ fn help_text(commands: &[SlashCommand]) -> String {
   Ctrl+Z         Undo input; suspend when input is empty\n\
   Ctrl+O         Toggle expanded tool output\n\
   Alt+O          Toggle side panel\n\
+  Alt+Shift+O    Promote side panel to tab\n\
+  Alt+A          Jump to pending child approval\n\
   Ctrl+T         Toggle thinking blocks\n\
   Ctrl+F         Search transcript (fullscreen)\n\
   Ctrl+N         New tab on the active connection\n\

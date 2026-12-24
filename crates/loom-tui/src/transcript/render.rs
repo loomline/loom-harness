@@ -78,6 +78,7 @@ pub(crate) fn render_cell(
         CellKind::CustomItem {
             header, meta, text, ..
         } => render_custom_item(header, meta, text, width, theme),
+        CellKind::SubsessionCard { descriptor } => render_subsession_card(descriptor, width, theme),
         CellKind::Notice { text, level } => render_notice(text, *level, width, theme),
         CellKind::Rendered {
             title, label, text, ..
@@ -394,6 +395,67 @@ fn render_custom_item(
     let body = sanitize_text(text);
     if !body.trim().is_empty() {
         out.extend(wrap_line(Line::from(Span::styled(body, theme.base)), width));
+    }
+    out
+}
+
+fn render_subsession_card(
+    descriptor: &loom_app_client::SubsessionDescriptor,
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let width = width.max(1);
+    let accent = crate::view::subsessions::map_semantic_color(descriptor.color.as_deref(), theme);
+    let label = if descriptor.label.trim().is_empty() {
+        descriptor.child_session_id.as_str()
+    } else {
+        descriptor.label.as_str()
+    };
+    let state_text = crate::view::subsessions::format_subsession_state(
+        descriptor.state,
+        descriptor.pause_reason.as_deref(),
+    );
+    let phase_text = crate::view::subsessions::format_subsession_phase(descriptor.phase);
+    let mut header_spans = vec![
+        Span::styled("┃ ".to_string(), accent),
+        Span::styled(sanitize_text(label).replace('\n', " "), accent),
+        Span::styled(" · ".to_string(), theme.dim),
+        Span::styled(
+            state_text,
+            crate::view::subsessions::state_style(descriptor.state, theme),
+        ),
+        Span::styled(format!(" [{phase_text}]"), theme.dim),
+    ];
+    if let Some(model) = descriptor.model.as_deref().filter(|m| !m.trim().is_empty()) {
+        header_spans.push(Span::styled(
+            format!(" · {}", sanitize_text(model).replace('\n', " ")),
+            theme.footer,
+        ));
+    }
+    if let Some(ms) = descriptor.duration_ms {
+        header_spans.push(Span::styled(
+            format!(" · {}", crate::view::subsessions::format_duration_ms(ms)),
+            theme.dim,
+        ));
+    }
+    if descriptor.pending_approvals > 0 {
+        let badge = if descriptor.pending_approvals == 1 {
+            " · ! 1 approval needed".to_string()
+        } else {
+            format!(" · ! {} approvals needed", descriptor.pending_approvals)
+        };
+        header_spans.push(Span::styled(badge, theme.warning));
+    }
+    let mut out = wrap_line(Line::from(header_spans), width);
+    let desc = sanitize_text(&descriptor.description).replace('\n', " ");
+    if !desc.trim().is_empty() {
+        out.extend(emit_prefixed(
+            vec![Span::styled(desc.trim().to_string(), theme.dim)],
+            "┃ ",
+            "┃ ",
+            accent,
+            width,
+        ));
     }
     out
 }

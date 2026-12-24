@@ -11,6 +11,7 @@ use crate::editor::Composer;
 
 use super::effects::{ForkChoice, SessionTarget};
 use super::extension_ui::ExtensionUiControlState;
+use super::subsession_modal::SubsessionsModalState;
 
 /// Rows moved by PageUp and PageDown inside scrollable modals.
 pub const MODAL_SCROLL_PAGE: usize = 10;
@@ -201,6 +202,9 @@ pub enum Modal {
         /// Currently highlighted close choice.
         selected: CloseTabChoice,
     },
+    /// Generic subsession inspector modal backing
+    /// `CommandActionKind::InspectSubsessions`.
+    Subsessions(SubsessionsModalState),
     /// Interactive custom UI document from an extension.
     ExtensionUi {
         /// Server-issued request identifier used to resolve the request.

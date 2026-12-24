@@ -1,5 +1,6 @@
 //! Transcript cell types and per-cell rendered-line caches.
 
+use loom_app_client::SubsessionDescriptor;
 use loom_protocol::ui_descriptors::UiRenderKind;
 use ratatui::text::Line;
 use serde_json::Value;
@@ -117,6 +118,12 @@ pub enum CellKind {
         text: String,
         /// Optional related child session id for the side panel.
         child_session_id: Option<String>,
+    },
+    /// Live-updating subsession status card rendered from
+    /// `SessionEvent::SubsessionUpdated`.
+    SubsessionCard {
+        /// Latest descriptor emitted for this child session.
+        descriptor: SubsessionDescriptor,
     },
     /// Lifecycle or warning notice line.
     Notice {

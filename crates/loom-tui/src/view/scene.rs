@@ -44,6 +44,8 @@ pub struct Scene {
     pub status: Option<SceneRegion>,
     /// Optional toast descriptor row.
     pub toast: Option<SceneRegion>,
+    /// Optional subsession / read-only / child-approval status capsule row.
+    pub capsule: Option<SceneRegion>,
     /// Optional shell tab bar row.
     pub tab_bar: Option<SceneRegion>,
     /// Transcript viewport and its rows.
@@ -162,6 +164,7 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
             ui_widget: None,
             status: None,
             toast: None,
+            capsule: None,
             tab_bar: None,
             transcript: empty_transcript_scene(Rect::new(area.x, area.y, 0, 0), state),
             side_panel: None,
@@ -219,6 +222,19 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
     };
     let status = take_descriptor_row(UiSlot::Status);
     let toast = take_descriptor_row(UiSlot::Toast);
+    let capsule = super::subsessions::status_capsule_line(state, body.width as usize, theme)
+        .and_then(|line| {
+            if body.height == 0 {
+                return None;
+            }
+            let rect = Rect::new(body.x, body.y, body.width, 1);
+            body.y = body.y.saturating_add(1);
+            body.height = body.height.saturating_sub(1);
+            Some(SceneRegion {
+                area: rect,
+                lines: vec![line],
+            })
+        });
     let layout = compute_layout_with_tab_bar(
         body,
         !state.attachments.is_empty(),
@@ -382,6 +398,7 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
         ui_widget,
         status,
         toast,
+        capsule,
         tab_bar,
         transcript,
         side_panel,
