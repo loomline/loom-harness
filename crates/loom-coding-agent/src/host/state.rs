@@ -456,6 +456,7 @@ impl CodingHostState {
                     resolved,
                     services.api_key_store().as_ref(),
                     Some(services.header_hook()),
+                    services.provider_factory(),
                 )
             }
         })

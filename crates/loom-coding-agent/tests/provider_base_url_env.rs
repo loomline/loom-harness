@@ -1,6 +1,7 @@
 use futures::StreamExt;
 use loom_coding_agent::config::{
-    Config, ProviderSettings, build_catalog, build_provider_with_env, resolve_model_with_env,
+    Config, ProviderBuildRequest, ProviderSettings, build_catalog, build_provider,
+    resolve_model_with_env,
 };
 use loom_core::{CancellationToken, Message, ModelEvent, ModelParams, ModelRequest};
 use wiremock::matchers::{method, path};
@@ -41,7 +42,8 @@ async fn loom_base_url_overrides_provider_settings_base_url() {
         _ => None,
     };
     let resolved = resolve_model_with_env(&config, &catalog, &env).unwrap();
-    let provider = build_provider_with_env(&config, &resolved, &env).unwrap();
+    let provider =
+        build_provider(&config, &resolved, ProviderBuildRequest::from_env_fn(&env)).unwrap();
     let request = ModelRequest {
         model: "gpt-4o".into(),
         system: None,

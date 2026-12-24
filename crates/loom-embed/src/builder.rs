@@ -19,7 +19,7 @@ use loom_layout::WorkspaceLayout;
 #[cfg(feature = "mcp")]
 use loom_mcp::OAuthTokenStore;
 use loom_protocol::WorkspaceInfo;
-use loom_providers::{ApiKeyStore, ModelCatalog};
+use loom_providers::{ApiKeyStore, ModelCatalog, ProviderFactory};
 use loom_resources::{ResourceLoader, ResourceSet};
 #[cfg(feature = "packages")]
 use loom_runtime::PackageValidator;
@@ -155,6 +155,7 @@ pub struct EmbeddingBuilder {
     config: Option<RuntimeConfig>,
     config_dir: Option<PathBuf>,
     provider: Option<Arc<dyn ModelProvider>>,
+    provider_factory: Option<Arc<ProviderFactory>>,
     model_catalog: Option<ModelCatalog>,
     resource_loader: Option<Arc<dyn ResourceLoader>>,
     session_store: Option<Arc<dyn SessionStore>>,
@@ -210,6 +211,7 @@ impl EmbeddingBuilder {
             config: None,
             config_dir: None,
             provider: None,
+            provider_factory: None,
             model_catalog: None,
             resource_loader: None,
             session_store: None,
@@ -303,6 +305,14 @@ impl EmbeddingBuilder {
 
     pub fn with_provider(mut self, provider: Arc<dyn ModelProvider>) -> Self {
         self.provider = Some(provider);
+        self
+    }
+
+    /// Installs a custom [`ProviderFactory`] for catalog defaults and provider
+    /// construction. Supplying an empty [`ProviderFactory::new`] disables all
+    /// built-in wire adapters.
+    pub fn with_provider_factory(mut self, factory: Arc<ProviderFactory>) -> Self {
+        self.provider_factory = Some(factory);
         self
     }
 
@@ -680,6 +690,9 @@ impl EmbeddingBuilder {
         if let Some(clock) = &self.clock {
             options = options.with_clock(clock.clone());
         }
+        if let Some(factory) = &self.provider_factory {
+            options = options.with_provider_factory(factory.clone());
+        }
         if let Some(catalog) = &self.model_catalog {
             options = options.with_model_catalog(catalog.clone());
         }
@@ -751,10 +764,12 @@ impl EmbeddingBuilder {
     }
 
     fn base_catalog(&self, options: &SessionOptions) -> ModelCatalog {
-        options
-            .model_catalog
-            .clone()
-            .unwrap_or_else(ModelCatalog::builtin)
+        options.model_catalog.clone().unwrap_or_else(|| {
+            options
+                .provider_factory
+                .as_ref()
+                .map_or_else(ModelCatalog::builtin, |factory| factory.builtin_catalog())
+        })
     }
 
     fn env_lookup(options: &SessionOptions) -> Arc<dyn ApiKeyStore> {
@@ -975,11 +990,17 @@ impl EmbeddingBuilder {
     }
 
     #[cfg(feature = "app-server")]
+    fn default_base_catalog(&self) -> ModelCatalog {
+        self.model_catalog.clone().unwrap_or_else(|| {
+            self.provider_factory
+                .as_ref()
+                .map_or_else(ModelCatalog::builtin, |factory| factory.builtin_catalog())
+        })
+    }
+
+    #[cfg(feature = "app-server")]
     fn effective_catalog(&self, config: &RuntimeConfig) -> Result<ModelCatalog, LoomError> {
-        let base = self
-            .model_catalog
-            .clone()
-            .unwrap_or_else(ModelCatalog::builtin);
+        let base = self.default_base_catalog();
         try_build_catalog_with_base(config, base)
     }
 
@@ -991,10 +1012,7 @@ impl EmbeddingBuilder {
     #[cfg(feature = "app-server")]
     pub fn server_config(&self) -> Result<ServerConfig, LoomError> {
         let config = self.effective_config();
-        let base = self
-            .model_catalog
-            .clone()
-            .unwrap_or_else(ModelCatalog::builtin);
+        let base = self.default_base_catalog();
         let summaries = if let Ok(catalog) = try_build_catalog_with_base(&config, base) {
             model_list_summaries(&catalog)
         } else {

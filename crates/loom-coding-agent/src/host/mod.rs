@@ -613,6 +613,7 @@ fn prepare_coding_host(
             mcp_connect_policy: loom_runtime::McpConnectPolicy::OnDemand,
             config_dir: None,
             clock: options.session.clock.clone(),
+            provider_factory: options.session.provider_factory.clone(),
             model_catalog: options.session.model_catalog.clone(),
             resource_loader: options
                 .session

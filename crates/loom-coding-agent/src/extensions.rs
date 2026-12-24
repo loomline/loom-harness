@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use loom_core::{LoomError, ModelProvider};
 use loom_ext_host::CompositeExtensionHost;
-use loom_providers::{ApiKeyStore, RequestHeaderHook};
+use loom_providers::{ApiKeyStore, ProviderFactory, RequestHeaderHook};
 
 use crate::config::{self, Config, ResolvedModel};
 
@@ -25,6 +25,7 @@ pub(crate) fn select_provider_lua(
     resolved: &ResolvedModel,
     api_key_store: &dyn ApiKeyStore,
     header_hook: Option<Arc<dyn RequestHeaderHook>>,
+    provider_factory: Arc<ProviderFactory>,
 ) -> Result<Arc<dyn ModelProvider>, LoomError> {
     if let Some(host) = extensions.as_ref()
         && let Some(entry) = host
@@ -37,10 +38,8 @@ pub(crate) fn select_provider_lua(
     config
         .disabled_builtins()
         .ensure_provider_enabled(&resolved.provider)?;
-    config::build_provider_with_api_key_store_and_header_hook(
-        config,
-        resolved,
-        api_key_store,
-        header_hook,
-    )
+    let request = config::ProviderBuildRequest::from_keys(api_key_store)
+        .with_header_hook(header_hook)
+        .with_factory(provider_factory);
+    config::build_provider(config, resolved, request)
 }

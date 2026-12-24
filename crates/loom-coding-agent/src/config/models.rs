@@ -8,12 +8,15 @@
 use std::sync::Arc;
 
 use loom_core::{LoomError, ModelProvider, ThinkingConfig};
-use loom_providers::{ApiKeyStore, ModelCatalog, RequestHeaderHook};
+use loom_providers::ModelCatalog;
 use loom_resources::ResourceFilterSet;
-use loom_runtime::{EnvKeys, ProviderBuildRequest};
+use loom_runtime::EnvKeys;
 
+pub use loom_providers::ProviderFactory;
 pub(crate) use loom_runtime::fallback_model_info;
-pub use loom_runtime::{RequestHeaderBridge, ResolvedModel, infer_provider_from_id};
+pub use loom_runtime::{
+    ProviderBuildRequest, RequestHeaderBridge, ResolvedModel, infer_provider_from_id,
+};
 
 use super::{Config, DEFAULT_MODEL};
 
@@ -82,70 +85,18 @@ pub fn resolved_thinking(config: &Config) -> Result<Option<ThinkingConfig>, Loom
     loom_runtime::resolved_thinking(&config.runtime_config())
 }
 
-struct FnApiKeyStore<'a>(&'a (dyn Fn(&str) -> Option<String> + Sync));
-
-impl ApiKeyStore for FnApiKeyStore<'_> {
-    fn get(&self, key: &str) -> Option<String> {
-        (self.0)(key)
-    }
-}
-
-/// Build a real provider from the resolved model using default config (no
-/// `[providers.<name>]` entries).
-pub fn build_provider(resolved: &ResolvedModel) -> Result<Arc<dyn ModelProvider>, LoomError> {
-    build_provider_with_env(&Config::default(), resolved, &|key| std::env::var(key).ok())
-}
-
-/// Build a provider using config-defined provider settings (base URL, API key
-/// env var, prompt caching) when one matches the resolved provider.
-pub fn build_provider_with_config(
+/// Build a provider from `config` and `resolved` using the supplied build
+/// request. Defaults `base_url_env_key` to `LOOM_BASE_URL` when unset.
+pub fn build_provider(
     config: &Config,
     resolved: &ResolvedModel,
-) -> Result<Arc<dyn ModelProvider>, LoomError> {
-    build_provider_with_env(config, resolved, &|key| std::env::var(key).ok())
-}
-
-/// Build a provider whose API keys resolve through an injected key store
-/// while environment variables still supply `LOOM_BASE_URL` overrides.
-pub fn build_provider_with_api_key_store(
-    config: &Config,
-    resolved: &ResolvedModel,
-    keys: &dyn ApiKeyStore,
-) -> Result<Arc<dyn ModelProvider>, LoomError> {
-    build_provider_with_api_key_store_and_header_hook(config, resolved, keys, None)
-}
-
-/// Provider builder with an injected key store and request header hook so
-/// session construction can attach extension-provided headers.
-pub fn build_provider_with_api_key_store_and_header_hook(
-    config: &Config,
-    resolved: &ResolvedModel,
-    keys: &dyn ApiKeyStore,
-    header_hook: Option<Arc<dyn RequestHeaderHook>>,
-) -> Result<Arc<dyn ModelProvider>, LoomError> {
-    build_runtime_provider(config, resolved, keys, &|key| keys.get(key), header_hook)
-}
-
-/// Testable provider constructor with an injected environment lookup.
-pub fn build_provider_with_env(
-    config: &Config,
-    resolved: &ResolvedModel,
-    env: &(dyn Fn(&str) -> Option<String> + Sync),
-) -> Result<Arc<dyn ModelProvider>, LoomError> {
-    let keys = FnApiKeyStore(env);
-    build_runtime_provider(config, resolved, &keys, env, None)
-}
-
-fn build_runtime_provider(
-    config: &Config,
-    resolved: &ResolvedModel,
-    keys: &dyn ApiKeyStore,
-    env: &dyn Fn(&str) -> Option<String>,
-    header_hook: Option<Arc<dyn RequestHeaderHook>>,
+    request: ProviderBuildRequest<'_>,
 ) -> Result<Arc<dyn ModelProvider>, LoomError> {
     let runtime = config.runtime_config();
-    let request = ProviderBuildRequest::new(keys, env)
-        .with_header_hook(header_hook)
-        .with_base_url_env_key("LOOM_BASE_URL");
+    let request = if request.base_url_env_key().is_none() {
+        request.with_base_url_env_key("LOOM_BASE_URL")
+    } else {
+        request
+    };
     loom_runtime::build_provider(&runtime, resolved, request)
 }

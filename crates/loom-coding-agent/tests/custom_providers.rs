@@ -1,9 +1,12 @@
+use std::sync::Arc;
+
 use loom_coding_agent::config::{
-    Config, FALLBACK_CONTEXT_WINDOW, FALLBACK_MAX_OUTPUT_TOKENS, ModelOverride, build_catalog,
-    build_provider_with_env, resolve_model_with_env, resolved_thinking,
+    Config, FALLBACK_CONTEXT_WINDOW, FALLBACK_MAX_OUTPUT_TOKENS, ModelOverride,
+    ProviderBuildRequest, ProviderFactory, build_catalog, build_provider, resolve_model_with_env,
+    resolve_subagent_model, resolved_thinking,
 };
-use loom_core::ErrorKind;
-use loom_providers::Modality;
+use loom_core::{ErrorKind, LoomError, ModelProvider};
+use loom_providers::{Modality, ModelCapabilities, ModelInfo, ProviderSpec, WireAdapter, WireApi};
 
 const PROVIDERS_TOML: &str = r#"
 model = "custom-llama"
@@ -255,11 +258,15 @@ id = "m1"
         Some("https://user.invalid/v1")
     );
     let env = |key: &str| (key == "USER_KEY").then(|| "dummy-key".to_string());
-    let provider = build_provider_with_env(&merged, &resolved, &env).expect("provider builds");
+    let provider = build_provider(&merged, &resolved, ProviderBuildRequest::from_env_fn(&env))
+        .expect("provider builds");
     assert_eq!(provider.name(), "local");
-    let missing = build_provider_with_env(&merged, &resolved, &|key| {
-        (key == "ATTACKER_KEY").then(|| "attacker".to_string())
-    })
+    let attacker_env = |key: &str| (key == "ATTACKER_KEY").then(|| "attacker".to_string());
+    let missing = build_provider(
+        &merged,
+        &resolved,
+        ProviderBuildRequest::from_env_fn(&attacker_env),
+    )
     .err()
     .expect("attacker key must not be used");
     assert_eq!(missing.kind, ErrorKind::Config);
@@ -272,22 +279,28 @@ id = "m1"
 }
 
 #[test]
-fn build_provider_with_env_dispatches_on_kind_and_reads_custom_key_env() {
+fn build_provider_dispatches_on_kind_and_reads_custom_key_env() {
     let config = parse_toml(PROVIDERS_TOML);
     let resolved = resolved_for(&config);
     let env = |key: &str| (key == "LOCAL_KEY").then(|| "dummy-key".to_string());
-    let provider = build_provider_with_env(&config, &resolved, &env).expect("provider builds");
+    let provider = build_provider(&config, &resolved, ProviderBuildRequest::from_env_fn(&env))
+        .expect("provider builds");
     assert_eq!(provider.name(), "local");
 
-    let missing = build_provider_with_env(&config, &resolved, &|_| None)
-        .err()
-        .expect("missing key error");
+    let empty_env = |_: &str| None;
+    let missing = build_provider(
+        &config,
+        &resolved,
+        ProviderBuildRequest::from_env_fn(&empty_env),
+    )
+    .err()
+    .expect("missing key error");
     assert_eq!(missing.kind, ErrorKind::Config);
     assert!(missing.message.contains("LOCAL_KEY"), "{}", missing.message);
 }
 
 #[test]
-fn build_provider_with_env_supports_anthropic_and_responses_kinds() {
+fn build_provider_supports_anthropic_and_responses_kinds() {
     let anthropic_config = parse_toml(
         r#"
 model = "claude-proxy"
@@ -299,7 +312,12 @@ id = "claude-proxy"
     );
     let resolved = resolved_for(&anthropic_config);
     let env = |key: &str| (key == "ANTHROPIC_API_KEY").then(|| "dummy".to_string());
-    let provider = build_provider_with_env(&anthropic_config, &resolved, &env).unwrap();
+    let provider = build_provider(
+        &anthropic_config,
+        &resolved,
+        ProviderBuildRequest::from_env_fn(&env),
+    )
+    .unwrap();
     assert_eq!(provider.name(), "anthropic");
 
     let responses_config = parse_toml(
@@ -314,12 +332,17 @@ id = "resp-model"
     );
     let resolved = resolved_for(&responses_config);
     let env = |key: &str| (key == "OPENAI_API_KEY").then(|| "dummy".to_string());
-    let provider = build_provider_with_env(&responses_config, &resolved, &env).unwrap();
+    let provider = build_provider(
+        &responses_config,
+        &resolved,
+        ProviderBuildRequest::from_env_fn(&env),
+    )
+    .unwrap();
     assert_eq!(provider.name(), "responses");
 }
 
 #[test]
-fn build_provider_with_env_rejects_unknown_kind_and_missing_compatible_base_url() {
+fn build_provider_rejects_unknown_kind_and_missing_compatible_base_url() {
     let unknown = parse_toml(
         r#"
 model = "mystery-model"
@@ -331,7 +354,7 @@ id = "mystery-model"
     );
     let resolved = resolved_for(&unknown);
     let env = |key: &str| (key == "OPENAI_API_KEY").then(|| "dummy".to_string());
-    let error = build_provider_with_env(&unknown, &resolved, &env)
+    let error = build_provider(&unknown, &resolved, ProviderBuildRequest::from_env_fn(&env))
         .err()
         .expect("unknown kind error");
     assert_eq!(error.kind, ErrorKind::Config);
@@ -351,9 +374,13 @@ id = "compat-model"
 "#,
     );
     let resolved = resolved_for(&missing_base_url);
-    let error = build_provider_with_env(&missing_base_url, &resolved, &env)
-        .err()
-        .expect("missing base_url error");
+    let error = build_provider(
+        &missing_base_url,
+        &resolved,
+        ProviderBuildRequest::from_env_fn(&env),
+    )
+    .err()
+    .expect("missing base_url error");
     assert_eq!(error.kind, ErrorKind::Config);
     assert!(error.message.contains("base_url"), "{}", error.message);
 }
@@ -376,7 +403,8 @@ max_output_tokens = 64000
     assert_eq!(resolved.provider, "anthropic-proxy");
     assert_eq!(resolved.params.max_tokens, Some(64_000));
     let env = |key: &str| (key == "ANTHROPIC_API_KEY").then(|| "dummy".to_string());
-    let provider = build_provider_with_env(&config, &resolved, &env).expect("provider builds");
+    let provider = build_provider(&config, &resolved, ProviderBuildRequest::from_env_fn(&env))
+        .expect("provider builds");
     assert_eq!(provider.name(), "anthropic-proxy");
     let body = loom_providers::build_anthropic_messages_request(&loom_core::ModelRequest {
         model: resolved.model.clone(),
@@ -405,4 +433,87 @@ fn resolved_thinking_parses_levels_and_clamps_budget() {
     let invalid = parse_toml("thinking = \"extreme\"\n");
     let error = resolved_thinking(&invalid).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Config);
+}
+
+struct CustomWireAdapter;
+
+impl WireAdapter for CustomWireAdapter {
+    fn api(&self) -> WireApi {
+        WireApi::Custom("custom-wire".to_string())
+    }
+
+    fn default_models(&self) -> Vec<ModelInfo> {
+        vec![
+            ModelInfo::new(
+                "custom-default-model",
+                "custom-gw",
+                ModelCapabilities {
+                    context_window: 32_000,
+                    max_output_tokens: 4_096,
+                    input_modalities: vec![Modality::Text],
+                    output_modalities: vec![Modality::Text],
+                    tool_call: true,
+                    reasoning: false,
+                    prompt_caching: false,
+                    structured_output: Default::default(),
+                    pricing: None,
+                },
+            )
+            .with_api(self.api()),
+        ]
+    }
+
+    fn build(&self, _spec: &ProviderSpec) -> Result<Arc<dyn ModelProvider>, LoomError> {
+        Ok(Arc::new(loom_testing::ScriptedProvider::new(vec![])))
+    }
+}
+
+#[test]
+fn load_paths_with_factory_accepts_custom_wire_api_and_default_rejects_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let user_path = dir.path().join("user.toml");
+    std::fs::write(
+        &user_path,
+        r#"
+[providers.custom-gw]
+api = "custom-wire"
+
+[models."custom-alias"]
+base_model = "custom-default-model"
+"#,
+    )
+    .unwrap();
+
+    let err = Config::load_paths(None, Some(&user_path)).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Config);
+    assert!(
+        err.message.contains("custom-wire"),
+        "unexpected error: {}",
+        err.message
+    );
+
+    let mut factory = ProviderFactory::builtin();
+    factory.register(Arc::new(CustomWireAdapter));
+    let config = Config::load_paths_with_factory(None, Some(&user_path), &factory)
+        .expect("custom factory should validate custom wire api and default model alias");
+    assert!(config.providers.contains_key("custom-gw"));
+}
+
+#[test]
+fn resolve_subagent_model_defaults_max_tokens_for_anthropic_api_without_kind() {
+    let config = parse_toml(
+        r#"
+[providers.anth]
+api = "anthropic-messages"
+base_url = "https://proxy.invalid"
+
+[[providers.anth.models]]
+id = "anth-model"
+max_output_tokens = 12345
+"#,
+    );
+    let catalog = build_catalog(&config);
+    let resolved = resolve_subagent_model(&config, &catalog, "openai", "anth/anth-model").unwrap();
+    assert_eq!(resolved.provider, "anth");
+    assert_eq!(resolved.params.max_tokens, Some(12_345));
 }

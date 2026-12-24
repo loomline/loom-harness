@@ -1,8 +1,8 @@
 use loom_core::LoomError;
-use loom_providers::{ModelCatalog, ModelInfo};
+use loom_providers::{ModelCatalog, ModelInfo, ProviderFactory, WireApi};
 use loom_subagent::{SubagentDefinition, SubagentRegistry};
 
-use super::{Config, ResolvedModel, build_catalog, resolved_thinking};
+use super::{Config, ResolvedModel, build_catalog_with_base, resolved_thinking};
 
 fn definition_config_error(name: &str, error: LoomError) -> LoomError {
     LoomError::config(format!(
@@ -68,13 +68,11 @@ pub fn resolve_subagent_model(
         )));
     }
     let mut params = config.params.clone();
-    let provider_kind = config
-        .providers
-        .get(&provider)
-        .map(|settings| settings.kind.trim())
-        .filter(|kind| !kind.is_empty())
-        .unwrap_or(provider.as_str());
-    if params.max_tokens.is_none() && provider_kind == "anthropic" {
+    let api = config.providers.get(&provider).map_or_else(
+        || WireApi::from_provider_kind(&provider),
+        |settings| settings.effective_api(&provider),
+    );
+    if params.max_tokens.is_none() && api == WireApi::AnthropicMessages {
         let max_output = info.effective_capabilities().max_output_tokens;
         if max_output > 0 {
             params.max_tokens = Some(u32::try_from(max_output).unwrap_or(u32::MAX));
@@ -145,8 +143,11 @@ pub fn validate_subagent_config(
 /// CLI flags can override it later), so bare model ids only check catalog
 /// existence; provider-ownership checks run when the session resolves its real
 /// parent provider via [`validate_subagent_config`].
-pub(crate) fn validate_loaded_config(config: &Config) -> Result<(), LoomError> {
-    let catalog = build_catalog(config);
+pub(crate) fn validate_loaded_config_with_factory(
+    config: &Config,
+    factory: &ProviderFactory,
+) -> Result<(), LoomError> {
+    let catalog = build_catalog_with_base(config, factory.builtin_catalog());
     config.subagent.validate()?;
     for (name, definition_config) in &config.subagents {
         let definition = definition_config.to_definition(name);

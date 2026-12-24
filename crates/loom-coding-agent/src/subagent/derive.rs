@@ -218,14 +218,16 @@ pub(crate) fn derive_child_context_with_scope(
                     resolver(&resolved)?
                 } else if let Some(services) = &parent.services {
                     let keys = services.api_key_store();
-                    crate::config::build_provider_with_api_key_store_and_header_hook(
+                    let request = crate::config::ProviderBuildRequest::from_keys(keys.as_ref())
+                        .with_header_hook(Some(services.header_hook()))
+                        .with_factory(services.provider_factory());
+                    crate::config::build_provider(&parent.config, &resolved, request)?
+                } else {
+                    crate::config::build_provider(
                         &parent.config,
                         &resolved,
-                        keys.as_ref(),
-                        Some(services.header_hook()),
+                        crate::config::ProviderBuildRequest::from_env(),
                     )?
-                } else {
-                    crate::config::build_provider_with_config(&parent.config, &resolved)?
                 };
                 let (params, model_info) = if same_target {
                     (
@@ -883,5 +885,122 @@ mod tests {
             !child.builtin_tool_names.contains("write"),
             "extension override must not be reclassified as built-in"
         );
+    }
+
+    struct DeriveCustomWireAdapter {
+        provider: Arc<dyn ModelProvider>,
+    }
+
+    impl loom_providers::WireAdapter for DeriveCustomWireAdapter {
+        fn api(&self) -> loom_providers::WireApi {
+            loom_providers::WireApi::Custom("derive-wire".to_string())
+        }
+
+        fn default_models(&self) -> Vec<ModelInfo> {
+            vec![
+                ModelInfo::new(
+                    "derive-model",
+                    "derive-gw",
+                    loom_providers::ModelCapabilities {
+                        context_window: 16_000,
+                        max_output_tokens: 2_048,
+                        input_modalities: vec![loom_providers::Modality::Text],
+                        output_modalities: vec![loom_providers::Modality::Text],
+                        tool_call: true,
+                        reasoning: false,
+                        prompt_caching: false,
+                        structured_output: Default::default(),
+                        pricing: None,
+                    },
+                )
+                .with_api(self.api()),
+            ]
+        }
+
+        fn build(
+            &self,
+            _spec: &loom_providers::ProviderSpec,
+        ) -> Result<Arc<dyn ModelProvider>, LoomError> {
+            Ok(Arc::clone(&self.provider))
+        }
+    }
+
+    #[test]
+    fn child_derivation_uses_custom_provider_factory_from_services() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let mut factory = loom_providers::ProviderFactory::builtin();
+        factory.register(Arc::new(DeriveCustomWireAdapter {
+            provider: Arc::new(ScriptedProvider::new(vec![])),
+        }));
+        let mut config = crate::config::Config {
+            model: Some("gpt-4o".to_string()),
+            provider: Some("openai".to_string()),
+            ..crate::config::Config::default()
+        };
+        config.providers.insert(
+            "derive-gw".to_string(),
+            crate::config::ProviderSettings {
+                api: Some("derive-wire".to_string()),
+                ..Default::default()
+            },
+        );
+        let services = crate::session::SessionServices::new(
+            &workspace,
+            crate::session::SessionOptions::new()
+                .with_provider_factory(Arc::new(factory))
+                .with_session_store(Arc::new(loom_testing::MemorySessionStore::new()))
+                .with_blob_store(Arc::new(loom_testing::MemoryBlobStore::new()))
+                .with_api_key_store(Arc::new(loom_providers::MemoryApiKeyStore::new())),
+        );
+        let store = services.session_store();
+        let root = store.create().unwrap();
+        let parent = SubagentContext {
+            workspace: workspace.clone(),
+            store,
+            services: Some(services),
+            provider: Arc::new(ScriptedProvider::new(vec![])),
+            provider_name: "openai".to_string(),
+            model: "gpt-4o".to_string(),
+            params: ModelParams::default(),
+            config,
+            session_id: root.id.clone(),
+            permission_snapshot: CodingPermissionSnapshot::new(
+                PermissionMode::new("bypass"),
+                Vec::new(),
+                PlanModeState::new(&workspace, &root.id),
+            ),
+            resources: Arc::new(ResourceSet::default()),
+            toolkit: Toolkit::new(
+                vec![Arc::new(ExtensionTool {
+                    name: "write",
+                    workspace: workspace.clone(),
+                }) as Arc<dyn Tool>],
+                Vec::new(),
+            ),
+            hooks: HookRegistry::new(),
+            middlewares: Vec::new(),
+            context_hook: None,
+            provider_resolver: None,
+            notifications: None,
+            budget: None,
+            extension_definitions: Vec::new(),
+            model_info: None,
+            builtin_tool_names: HashSet::new(),
+            extension_hooks: HookRegistry::new(),
+            extension_set: None,
+        };
+        let host = SubagentHost::new(parent.clone()).unwrap();
+        let definition = SubagentDefinition {
+            model: Some("derive-gw/derive-model".to_string()),
+            ..SubagentDefinition::default()
+        };
+        let child =
+            derive_child_context(&host, &parent, "child-derive", &definition, 1, None).unwrap();
+        assert_eq!(child.provider_name, "derive-gw");
+        assert_eq!(child.model, "derive-model");
+        assert_eq!(child.provider.name(), "scripted");
     }
 }

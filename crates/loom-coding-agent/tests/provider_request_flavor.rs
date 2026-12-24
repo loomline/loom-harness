@@ -1,6 +1,6 @@
 use futures::StreamExt;
 use loom_coding_agent::config::{
-    Config, build_catalog, build_provider_with_env, resolve_model_with_env,
+    Config, ProviderBuildRequest, build_catalog, build_provider, resolve_model_with_env,
 };
 use loom_core::{
     CancellationToken, Message, ModelEvent, ModelParams, ModelRequest, ThinkingConfig,
@@ -76,7 +76,12 @@ async fn configured_request_flavor_controls_openai_request_shape() {
     let config = config_for(&server.uri(), Some("openai"));
     let catalog = build_catalog(&config);
     let resolved = resolve_model_with_env(&config, &catalog, &env_for).unwrap();
-    let provider = build_provider_with_env(&config, &resolved, &env_for).unwrap();
+    let provider = build_provider(
+        &config,
+        &resolved,
+        ProviderBuildRequest::from_env_fn(&env_for),
+    )
+    .unwrap();
 
     let events: Vec<ModelEvent> = provider.stream(request()).collect().await;
     assert!(
@@ -102,7 +107,12 @@ async fn omitted_auto_request_flavor_keeps_base_url_inference() {
     let config = config_for(&server.uri(), None);
     let catalog = build_catalog(&config);
     let resolved = resolve_model_with_env(&config, &catalog, &env_for).unwrap();
-    let provider = build_provider_with_env(&config, &resolved, &env_for).unwrap();
+    let provider = build_provider(
+        &config,
+        &resolved,
+        ProviderBuildRequest::from_env_fn(&env_for),
+    )
+    .unwrap();
 
     let events: Vec<ModelEvent> = provider.stream(request()).collect().await;
     assert!(

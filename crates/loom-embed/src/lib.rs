@@ -55,6 +55,7 @@ pub use loom_mcp::OAuthTokenStore;
 pub use loom_protocol::{ModelSummary, WorkspaceInfo};
 pub use loom_providers::{
     ApiKeyStore, EnvApiKeyStore, MemoryApiKeyStore, ModelCapabilities, ModelCatalog, ModelInfo,
+    ProviderAuthSpec, ProviderConfig, ProviderFactory, ProviderSpec, WireAdapter, WireApi,
 };
 pub use loom_resources::{
     DEFAULT_SKILLS_METADATA_MAX_BYTES, DefaultResourceLoader, ResourceDiagnostic,
@@ -67,9 +68,10 @@ pub use loom_runtime::PackageValidator;
 pub use loom_runtime::SessionEventSink;
 pub use loom_runtime::{
     Clock, CommandHandler, DiagnosticSnapshot, InMemoryObservabilitySink, JsonlObservabilitySink,
-    RuntimeConfig, RuntimeHooks, RuntimeSession, SessionEventSink as EventSink, SessionOptions,
-    SessionPaths, SessionPlanState, SessionServices, SimplePlanState, SystemClock,
-    build_catalog_with_base, options_api_key_store,
+    ProviderBuildRequest, RuntimeConfig, RuntimeHooks, RuntimeSession,
+    SessionEventSink as EventSink, SessionOptions, SessionPaths, SessionPlanState, SessionServices,
+    SimplePlanState, SystemClock, build_catalog_with_base, options_api_key_store,
+    validate_providers_with_factory,
 };
 #[cfg(feature = "extensions")]
 pub use loom_runtime::{ExtensionHostSpec, RuntimeExtensionController};

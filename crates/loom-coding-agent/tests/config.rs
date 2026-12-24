@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use loom_coding_agent::config::{
     Config, DEFAULT_MODEL, FALLBACK_CONTEXT_WINDOW, FALLBACK_MAX_OUTPUT_TOKENS, ModelOverride,
-    build_catalog, build_provider, compaction_config, infer_provider_from_id,
+    ProviderBuildRequest, build_catalog, build_provider, compaction_config, infer_provider_from_id,
     resolve_model_with_env, resolved_permission_mode, resolved_thinking,
 };
 use loom_core::{
@@ -771,7 +771,11 @@ fn build_provider_unknown_provider_errors() {
             },
         ),
     };
-    let error = match build_provider(&resolved) {
+    let error = match build_provider(
+        &Config::default(),
+        &resolved,
+        ProviderBuildRequest::from_env(),
+    ) {
         Ok(_) => panic!("expected error for unknown provider"),
         Err(error) => error,
     };

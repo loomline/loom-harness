@@ -11,9 +11,8 @@ mod extensions;
 mod models;
 pub(crate) use models::fallback_model_info;
 pub use models::{
-    RequestHeaderBridge, ResolvedModel, build_catalog, build_catalog_with_base, build_provider,
-    build_provider_with_api_key_store, build_provider_with_api_key_store_and_header_hook,
-    build_provider_with_config, build_provider_with_env, infer_provider_from_id, resolve_model,
+    ProviderBuildRequest, ProviderFactory, RequestHeaderBridge, ResolvedModel, build_catalog,
+    build_catalog_with_base, build_provider, infer_provider_from_id, resolve_model,
     resolve_model_with_env, resolved_thinking, resource_filters, try_build_catalog,
     try_build_catalog_with_base,
 };
@@ -238,6 +237,16 @@ impl Config {
     /// Testable variant with explicit paths (None = skip that layer; files may
     /// not exist).
     pub fn load_paths(project: Option<&Path>, user: Option<&Path>) -> Result<Config, LoomError> {
+        Self::load_paths_with_factory(project, user, &ProviderFactory::builtin())
+    }
+
+    /// Variant of [`Self::load_paths`] validating configured providers and
+    /// catalog entries against an injected [`ProviderFactory`].
+    pub fn load_paths_with_factory(
+        project: Option<&Path>,
+        user: Option<&Path>,
+        factory: &ProviderFactory,
+    ) -> Result<Config, LoomError> {
         let config = loom_runtime::load_layered_toml(
             user,
             project,
@@ -245,11 +254,11 @@ impl Config {
             |base| base.trust_project,
             |base, project, _| base.merged_with(&project),
         )?;
-        loom_runtime::validate_providers(&config.runtime_config())?;
-        subagent::validate_loaded_config(&config)?;
+        loom_runtime::validate_providers_with_factory(&config.runtime_config(), factory)?;
+        subagent::validate_loaded_config_with_factory(&config, factory)?;
         crate::builtin_policy::validate_builtin_policy(&config)?;
         resource_filters(&config)?;
-        try_build_catalog(&config)?;
+        try_build_catalog_with_base(&config, factory.builtin_catalog())?;
         Ok(config)
     }
 

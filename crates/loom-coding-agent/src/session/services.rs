@@ -16,7 +16,9 @@ use loom_artifacts::BlobStore;
 use loom_core::{CancellationToken, HookRegistry, ModelProvider};
 use loom_layout::WorkspaceLayout;
 use loom_mcp::OAuthTokenStore;
-use loom_providers::{ApiKeyStore, EnvApiKeyStore, ModelCatalog, RequestHeaderHook};
+use loom_providers::{
+    ApiKeyStore, EnvApiKeyStore, ModelCatalog, ProviderFactory, RequestHeaderHook,
+};
 use loom_resources::{ResourceLoader, ResourceSet};
 use loom_runtime::{
     ExtensionHostSpec, RuntimeExtensionController, SessionServices as RuntimeSessionServices,
@@ -63,9 +65,12 @@ pub struct SessionOptions {
     pub mcp_oauth_store: Option<Arc<dyn OAuthTokenStore>>,
     pub config_dir: Option<PathBuf>,
     pub clock: Option<Arc<dyn Clock>>,
+    /// Optional provider factory overriding [`ProviderFactory::builtin`]. Also
+    /// supplies the default model catalog when `model_catalog` is `None`.
+    pub provider_factory: Option<Arc<ProviderFactory>>,
     /// Base model catalog before config provider models, overrides, and
-    /// virtual models are layered on top. Defaults to the provider builtin
-    /// catalog.
+    /// virtual models are layered on top. Defaults to the resolved provider
+    /// factory's `builtin_catalog()`.
     pub model_catalog: Option<ModelCatalog>,
     /// Base resource source. Package bundles, extension contributions,
     /// discovery hooks, and config filters are applied on top.
@@ -114,6 +119,11 @@ impl SessionOptions {
 
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = Some(clock);
+        self
+    }
+
+    pub fn with_provider_factory(mut self, factory: Arc<ProviderFactory>) -> Self {
+        self.provider_factory = Some(factory);
         self
     }
 
@@ -180,10 +190,12 @@ pub(crate) fn options_api_key_store(options: &SessionOptions) -> Arc<dyn ApiKeyS
 
 /// Builds the model catalog from a base catalog plus config layers.
 pub(crate) fn catalog_for_options(config: &Config, options: &SessionOptions) -> ModelCatalog {
-    let base = options
-        .model_catalog
-        .clone()
-        .unwrap_or_else(ModelCatalog::builtin);
+    let base = options.model_catalog.clone().unwrap_or_else(|| {
+        options
+            .provider_factory
+            .as_ref()
+            .map_or_else(ModelCatalog::builtin, |factory| factory.builtin_catalog())
+    });
     crate::config::build_catalog_with_base(config, base)
 }
 
@@ -210,6 +222,7 @@ impl SessionServices {
             mcp_oauth_store,
             config_dir,
             clock,
+            provider_factory,
             model_catalog,
             resource_loader,
             event_sink,
@@ -244,6 +257,7 @@ impl SessionServices {
             mcp_oauth_store,
             config_dir: None,
             clock,
+            provider_factory,
             model_catalog,
             resource_loader,
             event_sink,
@@ -341,6 +355,10 @@ impl SessionServices {
 
     pub fn clock(&self) -> Arc<dyn Clock> {
         self.inner.clock()
+    }
+
+    pub fn provider_factory(&self) -> Arc<ProviderFactory> {
+        self.inner.provider_factory()
     }
 
     pub fn base_model_catalog(&self) -> &ModelCatalog {
