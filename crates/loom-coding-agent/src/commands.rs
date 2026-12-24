@@ -26,6 +26,8 @@ pub(crate) const PLAN_DESCRIPTION: &str = "Show the plan or toggle plan mode";
 pub(crate) const EXT_DESCRIPTION: &str = "Manage extension packages";
 pub(crate) const TASKS_DESCRIPTION: &str = "List or stop background tasks";
 pub(crate) const AGENTS_DESCRIPTION: &str = "Inspect and manage subagents";
+pub(crate) const BOARD_DESCRIPTION: &str = "Inspect and post to collaboration boards";
+pub(crate) const ARTIFACTS_DESCRIPTION: &str = "Inspect named milestone artifacts";
 pub(crate) const MODEL_DESCRIPTION: &str = "Show or switch the model";
 pub(crate) const NEW_DESCRIPTION: &str = "Start a new session";
 pub(crate) const SESSIONS_DESCRIPTION: &str = "List, resume, rename, or delete sessions";
@@ -99,6 +101,22 @@ fn coding_commands() -> Vec<CodingCommand> {
             hint: Some("[list]"),
             output_action: CommandOutputAction::Display,
             action: action(CommandActionKind::InspectSubsessions),
+        },
+        CodingCommand {
+            name: "board",
+            description: BOARD_DESCRIPTION,
+            kind: CommandKind::Extension,
+            hint: Some("[board_id]"),
+            output_action: CommandOutputAction::Display,
+            action: action(CommandActionKind::InspectBoard),
+        },
+        CodingCommand {
+            name: "artifacts",
+            description: ARTIFACTS_DESCRIPTION,
+            kind: CommandKind::Extension,
+            hint: Some("[scope_id]"),
+            output_action: CommandOutputAction::Display,
+            action: action(CommandActionKind::InspectArtifacts),
         },
         CodingCommand {
             name: "model",

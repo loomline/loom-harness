@@ -4,6 +4,10 @@ use std::fmt::Write as _;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use loom_core::{CommitSeq, InteractionResolution, PendingInteraction};
+use loom_protocol::board::{
+    ArtifactListParams, ArtifactListResult, BoardListParams, BoardListResult, BoardMarkReadParams,
+    BoardMarkReadResult, BoardPostParams, BoardPostResult, BoardReadParams, BoardReadResult,
+};
 use loom_protocol::methods;
 use loom_protocol::params::{
     ArtifactReadParams, AttachmentAbortParams, AttachmentBeginParams, AttachmentChunkParams,
@@ -530,6 +534,51 @@ impl AppClient {
         params: ArtifactReadParams,
     ) -> Result<ArtifactReadResult, ClientError> {
         self.request_typed(methods::ARTIFACT_READ, Some(&params))
+            .await
+    }
+
+    /// Lists indexed named artifacts visible to `params.session_id`.
+    pub async fn artifact_list(
+        &self,
+        params: ArtifactListParams,
+    ) -> Result<ArtifactListResult, ClientError> {
+        self.request_typed(methods::ARTIFACT_LIST, Some(&params))
+            .await
+    }
+
+    /// Lists shared collaboration boards visible to `session_id`.
+    pub async fn board_list(&self, session_id: &str) -> Result<BoardListResult, ClientError> {
+        self.request_typed(
+            methods::BOARD_LIST,
+            Some(&BoardListParams {
+                session_id: session_id.to_string(),
+            }),
+        )
+        .await
+    }
+
+    /// Reads posts, unread cursor metadata, and mention adjacency for a board.
+    pub async fn board_read(
+        &self,
+        params: BoardReadParams,
+    ) -> Result<BoardReadResult, ClientError> {
+        self.request_typed(methods::BOARD_READ, Some(&params)).await
+    }
+
+    /// Appends a new post to a shared collaboration board.
+    pub async fn board_post(
+        &self,
+        params: BoardPostParams,
+    ) -> Result<BoardPostResult, ClientError> {
+        self.request_typed(methods::BOARD_POST, Some(&params)).await
+    }
+
+    /// Persists a member's read cursor for a shared collaboration board.
+    pub async fn board_mark_read(
+        &self,
+        params: BoardMarkReadParams,
+    ) -> Result<BoardMarkReadResult, ClientError> {
+        self.request_typed(methods::BOARD_MARK_READ, Some(&params))
             .await
     }
 

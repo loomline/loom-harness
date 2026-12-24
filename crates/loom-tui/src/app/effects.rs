@@ -9,13 +9,14 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use loom_app_client::{
-    AttachmentCommitResult, AttachmentRef, ClientError, CommandInfo, CommandListResult,
-    CommandRunResult, ExtensionListResult, ExtensionReloadResult, ExtensionUiAction,
-    ExtensionUiResolveResult, FileSearchCancelResult, FileSearchResult, InteractionResolution,
-    InteractionResolveResult, ModelListResult, ModelSummary, ServerCapabilities,
-    SessionDeleteResult, SessionForkResult, SessionHistoryResult, SessionListResult,
-    SessionLoadResult, SessionPromptResult, SessionSwitchLeafResult, SessionTreeResult, Snapshot,
-    TriggerListResult,
+    ArtifactListResult, ArtifactReadResult, AttachmentCommitResult, AttachmentRef, BoardListResult,
+    BoardMarkReadResult, BoardPostResult, BoardReadParams, BoardReadResult, ClientError,
+    CommandInfo, CommandListResult, CommandRunResult, ExtensionListResult, ExtensionReloadResult,
+    ExtensionUiAction, ExtensionUiResolveResult, FileSearchCancelResult, FileSearchResult,
+    InteractionResolution, InteractionResolveResult, ModelListResult, ModelSummary,
+    NamedArtifactEntry, ServerCapabilities, SessionDeleteResult, SessionForkResult,
+    SessionHistoryResult, SessionListResult, SessionLoadResult, SessionPromptResult,
+    SessionSwitchLeafResult, SessionTreeResult, Snapshot, TriggerListResult,
 };
 use loom_protocol::{PromptContent, StreamingBehavior};
 use serde_json::Value as JsonValue;
@@ -223,6 +224,40 @@ pub enum Effect {
         /// Optional query string filter.
         query: Option<String>,
     },
+    /// List collaboration boards visible to the active session via `board/list`.
+    LoadBoards,
+    /// Read posts, unread markers, and mention adjacency via `board/read`.
+    LoadBoardRead(BoardReadParams),
+    /// Append a post to a collaboration board via `board/post`.
+    BoardPost {
+        /// Target board id.
+        board_id: String,
+        /// Optional sender label.
+        sender: Option<String>,
+        /// Post body text.
+        body: String,
+        /// Optional parent post sequence number.
+        reply_to: Option<u64>,
+    },
+    /// Persist a member's read cursor via `board/mark_read`.
+    BoardMarkRead {
+        /// Target board id.
+        board_id: String,
+        /// Viewer member id.
+        member_id: String,
+        /// Latest read sequence number.
+        last_read_seq: u64,
+    },
+    /// List indexed named artifacts via `artifact/list`.
+    LoadArtifacts {
+        /// Optional scope filter.
+        scope_id: Option<String>,
+    },
+    /// Read preview bytes for a named artifact via `artifact/read`.
+    LoadArtifactPreview {
+        /// Artifact entry to preview.
+        entry: NamedArtifactEntry,
+    },
     /// Focus the pending child approval modal for an optional child session id.
     /// Handled synchronously by `AppState` when emitted from a modal.
     JumpPendingApproval(Option<String>),
@@ -376,6 +411,28 @@ pub enum RpcOutcome {
         query: Option<String>,
         /// Trigger groups or error.
         result: Result<TriggerListResult, ClientError>,
+    },
+    /// Result of [`Effect::LoadBoards`].
+    BoardList(Result<BoardListResult, ClientError>),
+    /// Result of [`Effect::LoadBoardRead`].
+    BoardRead(Result<BoardReadResult, ClientError>),
+    /// Result of [`Effect::BoardPost`].
+    BoardPosted(Result<BoardPostResult, ClientError>),
+    /// Result of [`Effect::BoardMarkRead`].
+    BoardMarkedRead {
+        /// Board whose cursor was updated.
+        board_id: String,
+        /// Mark-read result or error.
+        result: Result<BoardMarkReadResult, ClientError>,
+    },
+    /// Result of [`Effect::LoadArtifacts`].
+    ArtifactList(Result<ArtifactListResult, ClientError>),
+    /// Result of [`Effect::LoadArtifactPreview`].
+    ArtifactPreview {
+        /// Artifact id that was requested.
+        artifact_id: String,
+        /// Read result or error.
+        result: Result<ArtifactReadResult, ClientError>,
     },
     /// Result of [`Effect::LoadModels`].
     Models(Result<ModelListResult, ClientError>),

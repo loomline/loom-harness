@@ -154,10 +154,24 @@ async fn default_capabilities_match_previous_advertisement() {
     assert_eq!(served["ui_rich_documents"], true);
     assert_eq!(served["ui_resources"], true);
     let methods = served["methods"].as_array().expect("methods array");
+    let opt_in = [
+        loom_protocol::methods::BOARD_LIST,
+        loom_protocol::methods::BOARD_READ,
+        loom_protocol::methods::BOARD_POST,
+        loom_protocol::methods::BOARD_MARK_READ,
+        loom_protocol::methods::ARTIFACT_LIST,
+    ];
     for expected in loom_protocol::methods::ALL {
-        assert!(
-            methods.iter().any(|method| method == expected),
-            "missing default method {expected}"
-        );
+        if opt_in.contains(expected) {
+            assert!(
+                !methods.iter().any(|method| method == expected),
+                "opt-in method {expected} must be omitted by default"
+            );
+        } else {
+            assert!(
+                methods.iter().any(|method| method == expected),
+                "missing default method {expected}"
+            );
+        }
     }
 }

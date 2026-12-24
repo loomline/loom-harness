@@ -21,8 +21,8 @@ use loom_runtime::session::CommandHandler;
 use crate::builtin_policy::BuiltinDisableSet;
 use crate::builtins::{BUILTIN_GENERATION, MCP_COMMAND_DESCRIPTION, builtin_extension_infos};
 use crate::commands::{
-    AGENTS_DESCRIPTION, EXT_DESCRIPTION, INIT_DESCRIPTION, INIT_PROMPT, MODE_DESCRIPTION,
-    PLAN_DESCRIPTION, TASKS_DESCRIPTION,
+    AGENTS_DESCRIPTION, ARTIFACTS_DESCRIPTION, BOARD_DESCRIPTION, EXT_DESCRIPTION,
+    INIT_DESCRIPTION, INIT_PROMPT, MODE_DESCRIPTION, PLAN_DESCRIPTION, TASKS_DESCRIPTION,
 };
 use crate::ext_commands;
 
@@ -232,7 +232,39 @@ pub(crate) fn coding_command_handlers(
             Arc::new(AgentsCommandHandler::new(state.clone())),
         );
     }
+    if !disabled.is_command("board") {
+        handlers.insert("board".to_string(), Arc::new(BoardCommandHandler));
+    }
+    if !disabled.is_command("artifacts") {
+        handlers.insert("artifacts".to_string(), Arc::new(ArtifactsCommandHandler));
+    }
     handlers
+}
+
+pub(crate) struct BoardCommandHandler;
+
+#[async_trait]
+impl CommandHandler for BoardCommandHandler {
+    fn description(&self) -> &str {
+        BOARD_DESCRIPTION
+    }
+
+    async fn handle(&self, _args: &str) -> Result<String, LoomError> {
+        Ok("use the TUI board view or board/* app-server RPCs".to_string())
+    }
+}
+
+pub(crate) struct ArtifactsCommandHandler;
+
+#[async_trait]
+impl CommandHandler for ArtifactsCommandHandler {
+    fn description(&self) -> &str {
+        ARTIFACTS_DESCRIPTION
+    }
+
+    async fn handle(&self, _args: &str) -> Result<String, LoomError> {
+        Ok("use the TUI artifacts view or artifact/list app-server RPC".to_string())
+    }
 }
 
 pub(crate) struct AgentsCommandHandler {
@@ -375,8 +407,10 @@ pub(crate) async fn run_host_builtin_command(
     name: &str,
     args: &str,
 ) -> Result<Option<String>, LoomError> {
-    if !matches!(name, "init" | "mode" | "plan" | "ext" | "tasks" | "agents")
-        || disabled.is_command(name)
+    if !matches!(
+        name,
+        "init" | "mode" | "plan" | "ext" | "tasks" | "agents" | "board" | "artifacts"
+    ) || disabled.is_command(name)
     {
         return Ok(None);
     }
@@ -511,6 +545,8 @@ pub(crate) async fn run_host_builtin_command(
                 ));
             }
         }
+        "board" => "use the TUI board view or board/* app-server RPCs".to_string(),
+        "artifacts" => "use the TUI artifacts view or artifact/list app-server RPC".to_string(),
         _ => return Ok(None),
     };
     Ok(Some(output))

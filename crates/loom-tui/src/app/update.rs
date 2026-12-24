@@ -180,6 +180,9 @@ impl AppState {
             SessionEvent::SubsessionUpdated { descriptor } => {
                 self.apply_subsession_updated(descriptor.clone());
             }
+            SessionEvent::BoardPosted { board_id, post } => {
+                self.apply_board_posted_event(board_id, post);
+            }
             SessionEvent::Error { error, .. } => {
                 self.status_hint = Some(error.message.clone());
             }
@@ -347,6 +350,27 @@ impl AppState {
                 result,
             } => {
                 self.apply_triggers_outcome(&session_id, query.as_deref(), result);
+                Vec::new()
+            }
+            RpcOutcome::BoardList(result) => self.apply_board_list_outcome(result),
+            RpcOutcome::BoardRead(result) => {
+                self.apply_board_read_outcome(result);
+                Vec::new()
+            }
+            RpcOutcome::BoardPosted(result) => {
+                self.apply_board_post_outcome(result);
+                Vec::new()
+            }
+            RpcOutcome::BoardMarkedRead { board_id, result } => {
+                self.apply_board_mark_read_outcome(&board_id, result);
+                Vec::new()
+            }
+            RpcOutcome::ArtifactList(result) => self.apply_artifact_list_outcome(result),
+            RpcOutcome::ArtifactPreview {
+                artifact_id,
+                result,
+            } => {
+                self.apply_artifact_preview_outcome(&artifact_id, result);
                 Vec::new()
             }
             RpcOutcome::Models(Ok(result)) => {

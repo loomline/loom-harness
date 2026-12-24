@@ -37,6 +37,8 @@
 //! | `OpenExternalEditor` | restore terminal, run external editor, re-enter, apply result | none |
 //! | `Suspend` / `Quit` | terminal lifecycle owned by the runner | none |
 
+mod artifact_modal;
+mod board_modal;
 mod commands;
 mod dispatch;
 mod effects;
@@ -55,6 +57,10 @@ mod tree;
 mod ui_descriptors;
 mod update;
 
+pub use artifact_modal::{ARTIFACT_PREVIEW_BYTES, ArtifactModalState};
+pub use board_modal::{
+    BoardModalMode, BoardModalState, DEFAULT_BOARD_MEMBER_ID, DEFAULT_BOARD_READ_LIMIT,
+};
 pub use effects::{
     Activity, AttachmentChip, Effect, ForkChoice, OpenedSession, RpcOutcome, SessionTarget,
 };

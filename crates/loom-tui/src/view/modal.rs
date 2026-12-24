@@ -237,6 +237,10 @@ fn build_modal(
         Modal::Subsessions(state) => {
             super::subsession_modal::subsessions_modal_view(state, width, body_cap, theme)
         }
+        Modal::Board(state) => super::board_modal::board_modal_view(state, width, body_cap, theme),
+        Modal::Artifacts(state) => {
+            super::artifact_modal::artifact_modal_view(state, width, body_cap, theme)
+        }
         Modal::ExtensionUi {
             extension,
             document,

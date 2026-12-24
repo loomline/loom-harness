@@ -209,6 +209,8 @@ pub struct BackendCapabilities {
     pub extensions: bool,
     pub files_search: bool,
     pub triggers: bool,
+    pub boards: bool,
+    pub artifact_list: bool,
     pub attachments: bool,
     pub steering: bool,
     pub compaction_events: bool,
@@ -240,6 +242,8 @@ impl Default for BackendCapabilities {
             extensions: true,
             files_search: true,
             triggers: true,
+            boards: false,
+            artifact_list: false,
             attachments: true,
             steering: true,
             compaction_events: true,
@@ -329,6 +333,8 @@ impl BackendCapabilities {
             "extensions" => self.extensions,
             "files_search" => self.files_search,
             "triggers" => self.triggers,
+            "boards" => self.boards,
+            "artifact_list" => self.artifact_list,
             "attachments" => self.attachments,
             "steering" => self.steering,
             "compaction_events" => self.compaction_events,
@@ -367,6 +373,11 @@ impl BackendCapabilities {
             methods::EXTENSION_UI_RESOLVE => self.extension_ui_enabled(),
             methods::FILES_SEARCH | methods::FILES_SEARCH_CANCEL => self.files_search,
             methods::TRIGGER_LIST => self.triggers,
+            methods::BOARD_LIST
+            | methods::BOARD_READ
+            | methods::BOARD_POST
+            | methods::BOARD_MARK_READ => self.boards,
+            methods::ARTIFACT_LIST => self.artifact_list,
             methods::ATTACHMENT_BEGIN
             | methods::ATTACHMENT_CHUNK
             | methods::ATTACHMENT_COMMIT

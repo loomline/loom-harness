@@ -122,6 +122,10 @@ pub enum CommandActionKind {
     InspectSubsessions,
     /// Jump to or focus a pending approval interaction.
     JumpPendingApproval,
+    /// Open or focus the shared board view.
+    InspectBoard,
+    /// Open or focus the named artifact index view.
+    InspectArtifacts,
 }
 
 /// Optional generic UI action descriptor carried by a [`CommandInfo`].

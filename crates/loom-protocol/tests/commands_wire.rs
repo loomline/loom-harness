@@ -323,13 +323,18 @@ fn method_names_are_listed_for_feature_detection() {
         methods::FILES_SEARCH,
         methods::FILES_SEARCH_CANCEL,
         methods::TRIGGER_LIST,
+        methods::ARTIFACT_LIST,
+        methods::BOARD_LIST,
+        methods::BOARD_READ,
+        methods::BOARD_POST,
+        methods::BOARD_MARK_READ,
     ] {
         assert!(
             methods::ALL.contains(&method),
             "methods::ALL missing {method}"
         );
     }
-    assert_eq!(methods::ALL.len(), 37);
+    assert_eq!(methods::ALL.len(), 42);
 }
 
 #[test]

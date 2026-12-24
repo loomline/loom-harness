@@ -469,6 +469,7 @@ fn session_event_variants_and_samples_match_definitions() {
         ("ui_descriptors", vec![]),
         ("ui_resources", vec![]),
         ("subsession_updated", vec!["descriptor"]),
+        ("board_posted", vec!["board_id", "post"]),
         ("custom", vec![]),
     ];
     let variants = schema["definitions"]["SessionEvent"]["oneOf"]

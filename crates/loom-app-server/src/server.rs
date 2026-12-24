@@ -17,6 +17,7 @@ use tokio::sync::mpsc;
 
 use crate::attachments::Upload;
 use crate::backend::{BackendCapabilities, BackendFactory, MethodGate};
+use crate::board::{ArtifactListProvider, BoardProvider};
 use crate::extension_ui::{DEFAULT_EXTENSION_UI_TIMEOUT, ExtensionUiShared};
 use crate::handlers::{self, MethodHandler, MethodOutcome};
 use crate::ownership::SessionOwnershipRegistry;
@@ -83,6 +84,12 @@ pub struct ServerConfig {
     pub live_session_decorator: Option<LiveSessionDecorator>,
     /// Optional host provider supplying trigger/mention groups for `trigger/list`.
     pub trigger_provider: Option<TriggerProvider>,
+    /// Optional host provider backing `board/list`, `board/read`, `board/post`,
+    /// and `board/mark_read` when `capabilities.boards` is true.
+    pub board_provider: Option<Arc<dyn BoardProvider>>,
+    /// Optional host provider backing `artifact/list` when
+    /// `capabilities.artifact_list` is true.
+    pub artifact_list_provider: Option<Arc<dyn ArtifactListProvider>>,
     /// Capability gates registered together with custom method handlers.
     pub method_gates: std::collections::BTreeMap<String, MethodGate>,
     /// Server-level session ownership registry shared across connections.
@@ -112,6 +119,8 @@ impl ServerConfig {
             session_list_decorator: None,
             live_session_decorator: None,
             trigger_provider: None,
+            board_provider: None,
+            artifact_list_provider: None,
             method_gates: std::collections::BTreeMap::new(),
             ownership: Arc::new(SessionOwnershipRegistry::new()),
             interaction_timeout: None,
@@ -200,6 +209,18 @@ impl ServerConfig {
     /// Installs the host provider backing `trigger/list`.
     pub fn with_trigger_provider(mut self, provider: TriggerProvider) -> Self {
         self.trigger_provider = Some(provider);
+        self
+    }
+
+    /// Installs the host provider backing `board/*` RPCs.
+    pub fn with_board_provider(mut self, provider: Arc<dyn BoardProvider>) -> Self {
+        self.board_provider = Some(provider);
+        self
+    }
+
+    /// Installs the host provider backing `artifact/list`.
+    pub fn with_artifact_list_provider(mut self, provider: Arc<dyn ArtifactListProvider>) -> Self {
+        self.artifact_list_provider = Some(provider);
         self
     }
 
@@ -371,6 +392,19 @@ impl ConnectionState {
         if matches!(method, methods::FILES_SEARCH | methods::FILES_SEARCH_CANCEL)
             && self.config.workspace.is_none()
         {
+            return false;
+        }
+        if matches!(
+            method,
+            methods::BOARD_LIST
+                | methods::BOARD_READ
+                | methods::BOARD_POST
+                | methods::BOARD_MARK_READ
+        ) && self.config.board_provider.is_none()
+        {
+            return false;
+        }
+        if method == methods::ARTIFACT_LIST && self.config.artifact_list_provider.is_none() {
             return false;
         }
         if let Some(gate) = self.config.method_gates.get(method) {

@@ -83,9 +83,12 @@ async fn search_returns_ranked_relative_matches_and_indices() {
         .as_array()
         .expect("methods array");
     let advertised: Vec<&str> = advertised.iter().filter_map(Value::as_str).collect();
-    assert_eq!(advertised.len(), methods::ALL.len());
+    // Single-agent defaults omit the 5 opt-in board/artifact methods.
+    assert_eq!(advertised.len(), methods::ALL.len() - 5);
     assert!(advertised.contains(&methods::FILES_SEARCH));
     assert!(advertised.contains(&methods::FILES_SEARCH_CANCEL));
+    assert!(!advertised.contains(&methods::BOARD_LIST));
+    assert!(!advertised.contains(&methods::ARTIFACT_LIST));
 
     let result = client
         .call(

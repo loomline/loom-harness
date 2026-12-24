@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 use loom_app_client::methods;
 use loom_app_client::{AppClient, ClientError};
 
-use crate::app::{Effect, OpenedSession, RpcOutcome, SUBAGENT_HISTORY_LIMIT, SessionTarget};
+use crate::app::{
+    ARTIFACT_PREVIEW_BYTES, Effect, OpenedSession, RpcOutcome, SUBAGENT_HISTORY_LIMIT,
+    SessionTarget,
+};
 
 /// Open a session for [`SessionTarget`].
 ///
@@ -210,6 +213,62 @@ pub(crate) async fn execute_effect(
                 .await,
             query,
         },
+        Effect::LoadBoards => RpcOutcome::BoardList(client.board_list(session_id).await),
+        Effect::LoadBoardRead(params) => RpcOutcome::BoardRead(client.board_read(params).await),
+        Effect::BoardPost {
+            board_id,
+            sender,
+            body,
+            reply_to,
+        } => RpcOutcome::BoardPosted(
+            client
+                .board_post(loom_app_client::BoardPostParams {
+                    session_id: session_id.to_string(),
+                    board_id,
+                    sender,
+                    body,
+                    reply_to,
+                })
+                .await,
+        ),
+        Effect::BoardMarkRead {
+            board_id,
+            member_id,
+            last_read_seq,
+        } => RpcOutcome::BoardMarkedRead {
+            board_id: board_id.clone(),
+            result: client
+                .board_mark_read(loom_app_client::BoardMarkReadParams {
+                    session_id: session_id.to_string(),
+                    board_id,
+                    member_id,
+                    last_read_seq,
+                })
+                .await,
+        },
+        Effect::LoadArtifacts { scope_id } => RpcOutcome::ArtifactList(
+            client
+                .artifact_list(loom_app_client::ArtifactListParams {
+                    session_id: session_id.to_string(),
+                    scope_id,
+                    kind: None,
+                })
+                .await,
+        ),
+        Effect::LoadArtifactPreview { entry } => {
+            let artifact_id = entry.artifact_id.clone();
+            let result = client
+                .artifact_read(loom_app_client::ArtifactReadParams {
+                    artifact_ref: entry.artifact_ref(),
+                    offset: 0,
+                    limit: ARTIFACT_PREVIEW_BYTES,
+                })
+                .await;
+            RpcOutcome::ArtifactPreview {
+                artifact_id,
+                result,
+            }
+        }
         Effect::LoadModels => RpcOutcome::Models(client.model_list(Some(session_id)).await),
         Effect::ResolveInteraction {
             interaction_id,
@@ -365,6 +424,18 @@ pub(crate) fn failure_outcome(effect: Effect, session_id: &str, error: ClientErr
         Effect::LoadTriggers { session_id, query } => RpcOutcome::Triggers {
             session_id,
             query,
+            result: Err(error),
+        },
+        Effect::LoadBoards => RpcOutcome::BoardList(Err(error)),
+        Effect::LoadBoardRead(_) => RpcOutcome::BoardRead(Err(error)),
+        Effect::BoardPost { .. } => RpcOutcome::BoardPosted(Err(error)),
+        Effect::BoardMarkRead { board_id, .. } => RpcOutcome::BoardMarkedRead {
+            board_id,
+            result: Err(error),
+        },
+        Effect::LoadArtifacts { .. } => RpcOutcome::ArtifactList(Err(error)),
+        Effect::LoadArtifactPreview { entry } => RpcOutcome::ArtifactPreview {
+            artifact_id: entry.artifact_id,
             result: Err(error),
         },
         Effect::LoadModels => RpcOutcome::Models(Err(error)),

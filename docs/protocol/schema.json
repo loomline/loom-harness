@@ -45,6 +45,295 @@
       ],
       "type": "string"
     },
+    "ArtifactListParams": {
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "scope_id": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "ArtifactListResult": {
+      "properties": {
+        "artifacts": {
+          "items": {
+            "$ref": "#/definitions/NamedArtifactEntry"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "BoardAdjacencyEdgeDto": {
+      "properties": {
+        "count": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "from": {
+          "type": "string"
+        },
+        "to": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "from",
+        "to",
+        "count"
+      ],
+      "type": "object"
+    },
+    "BoardListParams": {
+      "properties": {
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "BoardListResult": {
+      "properties": {
+        "boards": {
+          "items": {
+            "$ref": "#/definitions/BoardSummary"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "BoardMarkReadParams": {
+      "properties": {
+        "board_id": {
+          "type": "string"
+        },
+        "last_read_seq": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "member_id": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "board_id",
+        "member_id",
+        "last_read_seq"
+      ],
+      "type": "object"
+    },
+    "BoardMarkReadResult": {
+      "properties": {
+        "last_read_seq": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "last_read_seq"
+      ],
+      "type": "object"
+    },
+    "BoardPostDto": {
+      "properties": {
+        "board_id": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string"
+        },
+        "created_at_ms": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mentions": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "post_id": {
+          "type": "string"
+        },
+        "recipients": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "reply_to": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sender": {
+          "type": "string"
+        },
+        "seq": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "seq",
+        "post_id",
+        "board_id",
+        "sender",
+        "body",
+        "created_at_ms"
+      ],
+      "type": "object"
+    },
+    "BoardPostParams": {
+      "properties": {
+        "board_id": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string"
+        },
+        "reply_to": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sender": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "board_id",
+        "body"
+      ],
+      "type": "object"
+    },
+    "BoardPostResult": {
+      "properties": {
+        "post": {
+          "$ref": "#/definitions/BoardPostDto"
+        }
+      },
+      "required": [
+        "post"
+      ],
+      "type": "object"
+    },
+    "BoardReadParams": {
+      "properties": {
+        "after_seq": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "board_id": {
+          "type": "string"
+        },
+        "limit": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "member_id": {
+          "type": "string"
+        },
+        "mention": {
+          "type": "string"
+        },
+        "query": {
+          "type": "string"
+        },
+        "sender": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "board_id"
+      ],
+      "type": "object"
+    },
+    "BoardReadResult": {
+      "properties": {
+        "adjacency": {
+          "items": {
+            "$ref": "#/definitions/BoardAdjacencyEdgeDto"
+          },
+          "type": "array"
+        },
+        "board_id": {
+          "type": "string"
+        },
+        "latest_seq": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "posts": {
+          "items": {
+            "$ref": "#/definitions/BoardPostDto"
+          },
+          "type": "array"
+        },
+        "unread_count": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unread_from_seq": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "board_id"
+      ],
+      "type": "object"
+    },
+    "BoardSummary": {
+      "properties": {
+        "board_id": {
+          "type": "string"
+        },
+        "latest_seq": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "scope_id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "unread_count": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "board_id",
+        "scope_id",
+        "title"
+      ],
+      "type": "object"
+    },
     "ClientInfo": {
       "properties": {
         "name": {
@@ -977,6 +1266,55 @@
       ],
       "type": "object"
     },
+    "NamedArtifactEntry": {
+      "properties": {
+        "artifact_id": {
+          "type": "string"
+        },
+        "author": {
+          "type": "string"
+        },
+        "byte_len": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "created_at_ms": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "media_type": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "scope_id": {
+          "type": "string"
+        },
+        "version": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "scope_id",
+        "name",
+        "kind",
+        "artifact_id",
+        "byte_len",
+        "media_type",
+        "version",
+        "created_at_ms"
+      ],
+      "type": "object"
+    },
     "NotificationMethod": {
       "enum": [
         "session/event",
@@ -1109,6 +1447,11 @@
         "attachment/commit",
         "attachment/abort",
         "artifact/read",
+        "artifact/list",
+        "board/list",
+        "board/read",
+        "board/post",
+        "board/mark_read",
         "command/list",
         "command/run",
         "extension/list",
@@ -1796,6 +2139,25 @@
           "required": [
             "type",
             "descriptor"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "board_id": {
+              "type": "string"
+            },
+            "post": {
+              "$ref": "#/definitions/BoardPostDto"
+            },
+            "type": {
+              "const": "board_posted"
+            }
+          },
+          "required": [
+            "type",
+            "board_id",
+            "post"
           ],
           "type": "object"
         },
@@ -2697,6 +3059,11 @@
     "attachment/commit",
     "attachment/abort",
     "artifact/read",
+    "artifact/list",
+    "board/list",
+    "board/read",
+    "board/post",
+    "board/mark_read",
     "command/list",
     "command/run",
     "extension/list",

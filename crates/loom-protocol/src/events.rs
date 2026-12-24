@@ -10,6 +10,7 @@ use loom_core::{
     Role, StopReason, ToolResult, Usage,
 };
 
+use crate::board::BoardPostDto;
 use crate::subsession::SubsessionDescriptor;
 
 /// Envelope of the single `session/event` notification. `seq` is the durable
@@ -312,6 +313,11 @@ pub enum SessionEvent {
     SubsessionUpdated {
         descriptor: SubsessionDescriptor,
     },
+    /// Live notification emitted when a post is appended to a shared board.
+    BoardPosted {
+        board_id: String,
+        post: BoardPostDto,
+    },
     /// Opaque host-defined event payload. Hosts use this for events with no
     /// dedicated protocol variant; clients that do not understand it ignore it
     /// while still advancing their durable cursor.
@@ -326,6 +332,9 @@ impl SessionEvent {
     /// envelope `seq` is the current durable log sequence and must not advance
     /// or count toward replay coverage.
     pub fn is_transient(&self) -> bool {
-        matches!(self, SessionEvent::ToolUpdate { .. })
+        matches!(
+            self,
+            SessionEvent::ToolUpdate { .. } | SessionEvent::BoardPosted { .. }
+        )
     }
 }

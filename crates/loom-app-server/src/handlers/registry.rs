@@ -459,6 +459,51 @@ fn builtin_registry() -> HashMap<String, Arc<MethodHandler>> {
                 .map(MethodOutcome::Result)
         },
     );
+    register(
+        &mut registry,
+        methods::BOARD_LIST,
+        |state, request| async move {
+            super::board::board_list(&state, &request)
+                .await
+                .map(MethodOutcome::Result)
+        },
+    );
+    register(
+        &mut registry,
+        methods::BOARD_READ,
+        |state, request| async move {
+            super::board::board_read(&state, &request)
+                .await
+                .map(MethodOutcome::Result)
+        },
+    );
+    register(
+        &mut registry,
+        methods::BOARD_POST,
+        |state, request| async move {
+            super::board::board_post(&state, &request)
+                .await
+                .map(MethodOutcome::Result)
+        },
+    );
+    register(
+        &mut registry,
+        methods::BOARD_MARK_READ,
+        |state, request| async move {
+            super::board::board_mark_read(&state, &request)
+                .await
+                .map(MethodOutcome::Result)
+        },
+    );
+    register(
+        &mut registry,
+        methods::ARTIFACT_LIST,
+        |state, request| async move {
+            super::board::artifact_list(&state, &request)
+                .await
+                .map(MethodOutcome::Result)
+        },
+    );
 
     registry
 }

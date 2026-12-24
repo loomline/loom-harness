@@ -1,4 +1,5 @@
 mod child_backend;
+mod collab;
 mod profile;
 mod registry;
 mod triggers;
@@ -25,6 +26,7 @@ use loom_session::SessionStore;
 use serde_json::json;
 
 pub use child_backend::{ChildCodingSessionBackend, ParentModelSwitchHandle};
+pub use collab::{CodingArtifactListProvider, CodingBoardProvider};
 pub use loom_runtime::model_list_summaries;
 pub use registry::{SubagentHostRegistry, install_child_approval_bubbling};
 pub use triggers::{lock_free_trigger_provider, trigger_groups_for_session};

@@ -13,6 +13,7 @@
 
 pub mod attachments;
 pub mod backend;
+pub mod board;
 pub mod broker;
 pub mod error;
 pub mod extension_ui;
@@ -31,6 +32,7 @@ pub use backend::{
     MethodGate, ModelSwitchHandle, ModelSwitchOutcome, PlanState, RememberedApproval,
     SessionBackend, SteerSink, WakeInput,
 };
+pub use board::{ArtifactListProvider, BoardProvider};
 pub use extension_ui::{
     DEFAULT_EXTENSION_UI_TIMEOUT, ExtensionUiBroker, ExtensionUiHandle, ExtensionUiRequest,
     ProtocolExtensionUiBroker, REASON_EXTENSION_UI_UNSUPPORTED, filter_descriptors_for_client,

@@ -18,6 +18,7 @@ loom-subagent = { path = "../loom-subagent" }
 loom-tui = { path = "../loom-tui" }
 loom-compaction = { path = "../loom-compaction" }
 loom-artifacts = { path = "../loom-artifacts" }
+loom-collab = { path = "../loom-collab" }
 loom-core = { path = "../loom-core" }
 loom-ext = { path = "../loom-ext" }
 loom-ext-host = { path = "../loom-ext-host" }
@@ -28,7 +29,7 @@ loom-policy = { path = "../loom-policy" }
 loom-protocol = { path = "../loom-protocol" }
 loom-providers = { path = "../loom-providers" }
 loom-resources = { path = "../loom-resources" }
-loom-runtime = { path = "../loom-runtime" }
+loom-runtime = { path = "../loom-runtime", features = ["collab"] }
 loom-session = { path = "../loom-session" }
 loom-tasks = { path = "../loom-tasks" }
 loom-tools = { path = "../loom-tools" }

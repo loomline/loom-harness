@@ -1,0 +1,319 @@
+//! Generic named artifact index modal state, key handling, and `AppState` helpers.
+//!
+//! Backs `CommandActionKind::InspectArtifacts` and previews selected content
+//! through the existing `artifact/read` RPC.
+
+use loom_app_client::{
+    ArtifactListParams, ArtifactListResult, ArtifactReadResult, ClientError, NamedArtifactEntry,
+    methods,
+};
+
+use crate::action::Action;
+use crate::input::KeyStroke;
+
+use super::effects::Effect;
+use super::modal_keys::{ModalKeyOutcome, move_selection, plain_char};
+use super::modals::{MODAL_SCROLL_PAGE, Modal};
+use super::state::AppState;
+
+/// Maximum bytes requested per artifact preview read.
+pub const ARTIFACT_PREVIEW_BYTES: usize = 32 * 1024;
+
+/// State owned by `Modal::Artifacts`.
+#[derive(Debug, Clone)]
+pub struct ArtifactModalState {
+    /// Optional scope filter supplied when opening the modal.
+    pub scope_id: Option<String>,
+    /// Artifacts returned by `artifact/list`.
+    pub artifacts: Vec<NamedArtifactEntry>,
+    /// Highlighted row in the artifact list.
+    pub selected: usize,
+    /// Decoded preview text for the selected artifact.
+    pub preview: Option<String>,
+    /// Artifact id matching `preview` to ignore stale async responses.
+    pub preview_artifact_id: Option<String>,
+    /// Top line offset inside the preview pane.
+    pub preview_scroll: usize,
+    /// Whether `preview` was truncated at [`ARTIFACT_PREVIEW_BYTES`].
+    pub preview_truncated: bool,
+    /// Whether an `artifact/read` preview call is in flight.
+    pub preview_loading: bool,
+    /// Whether `artifact/list` is in flight.
+    pub loading: bool,
+    /// Last RPC error displayed inline inside the modal.
+    pub error: Option<String>,
+}
+
+impl ArtifactModalState {
+    /// Create a new artifact inspector modal state.
+    pub fn new(scope_id: Option<String>, loading: bool) -> Self {
+        Self {
+            scope_id,
+            artifacts: Vec::new(),
+            selected: 0,
+            preview: None,
+            preview_artifact_id: None,
+            preview_scroll: 0,
+            preview_truncated: false,
+            preview_loading: false,
+            loading,
+            error: None,
+        }
+    }
+
+    /// Currently selected artifact entry, if any.
+    pub fn selected_entry(&self) -> Option<&NamedArtifactEntry> {
+        self.artifacts.get(self.selected)
+    }
+
+    /// Builds `ArtifactListParams` reflecting the active scope filter.
+    pub fn list_params(&self, session_id: &str) -> ArtifactListParams {
+        ArtifactListParams {
+            session_id: session_id.to_string(),
+            scope_id: self.scope_id.clone(),
+            kind: None,
+        }
+    }
+
+    /// Applies an `artifact/list` result and returns the selected entry when a
+    /// preview should be fetched.
+    pub fn apply_list(&mut self, artifacts: Vec<NamedArtifactEntry>) -> Option<NamedArtifactEntry> {
+        let prev_id = self.selected_entry().map(|entry| entry.id.clone());
+        self.artifacts = artifacts;
+        self.loading = false;
+        self.error = None;
+        self.selected = prev_id
+            .and_then(|id| self.artifacts.iter().position(|entry| entry.id == id))
+            .unwrap_or(0)
+            .min(self.artifacts.len().saturating_sub(1));
+        if let Some(entry) = self.selected_entry().cloned() {
+            if self.preview_artifact_id.as_deref() != Some(&entry.artifact_id) {
+                self.preview_loading = true;
+                self.preview_artifact_id = Some(entry.artifact_id.clone());
+                self.preview = None;
+                self.preview_scroll = 0;
+                self.preview_truncated = false;
+                return Some(entry);
+            }
+        } else {
+            self.preview = None;
+            self.preview_artifact_id = None;
+            self.preview_loading = false;
+            self.preview_truncated = false;
+        }
+        None
+    }
+
+    /// Applies an `artifact/read` preview result when it matches the active selection.
+    pub fn apply_preview(&mut self, artifact_id: &str, result: ArtifactReadResult) {
+        if self.preview_artifact_id.as_deref() != Some(artifact_id) {
+            return;
+        }
+        self.preview_loading = false;
+        self.preview_truncated = result.next_offset.is_some();
+        self.preview_scroll = 0;
+        self.error = None;
+        match decode_base64(&result.data_base64) {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(text) => self.preview = Some(text),
+                Err(_) => {
+                    self.preview = Some(format!("[binary artifact: {} bytes]", result.total_bytes));
+                }
+            },
+            Err(err) => {
+                self.preview = Some(format!("[failed to decode preview: {err}]"));
+            }
+        }
+    }
+}
+
+/// Decodes standard RFC 4648 base64 (with `=` padding) without pulling the
+/// `base64` crate into `loom-tui`'s dependency allowlist.
+fn decode_base64(input: &str) -> Result<Vec<u8>, &'static str> {
+    fn sextet(byte: u8) -> Result<u8, &'static str> {
+        match byte {
+            b'A'..=b'Z' => Ok(byte - b'A'),
+            b'a'..=b'z' => Ok(byte - b'a' + 26),
+            b'0'..=b'9' => Ok(byte - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err("invalid base64 character"),
+        }
+    }
+
+    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !bytes.len().is_multiple_of(4) {
+        return Err("invalid base64 length");
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
+        let is_last = idx + 1 == bytes.len() / 4;
+        let a = sextet(chunk[0])?;
+        let b = sextet(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' {
+                return Err("invalid base64 padding");
+            }
+            continue;
+        }
+        let c = sextet(chunk[2])?;
+        out.push((b << 4) | (c >> 2));
+        if chunk[3] == b'=' {
+            if !is_last {
+                return Err("invalid base64 padding");
+            }
+            continue;
+        }
+        let d = sextet(chunk[3])?;
+        out.push((c << 6) | d);
+    }
+    Ok(out)
+}
+
+fn preview_effect(state: &mut ArtifactModalState) -> Option<Effect> {
+    let entry = state.selected_entry()?.clone();
+    state.preview_loading = true;
+    state.preview_artifact_id = Some(entry.artifact_id.clone());
+    state.preview = None;
+    state.preview_scroll = 0;
+    state.preview_truncated = false;
+    Some(Effect::LoadArtifactPreview { entry })
+}
+
+pub(crate) fn artifact_modal_key(
+    state: &mut ArtifactModalState,
+    key: KeyStroke,
+    action: Option<Action>,
+) -> ModalKeyOutcome {
+    match action {
+        Some(Action::ModalCancel) => ModalKeyOutcome::Close,
+        Some(Action::ModalUp) => {
+            if state.artifacts.is_empty() {
+                return ModalKeyOutcome::None;
+            }
+            let next = move_selection(state.selected, -1, state.artifacts.len());
+            if next != state.selected {
+                state.selected = next;
+                return preview_effect(state)
+                    .map_or(ModalKeyOutcome::None, ModalKeyOutcome::Effect);
+            }
+            ModalKeyOutcome::None
+        }
+        Some(Action::ModalDown) => {
+            if state.artifacts.is_empty() {
+                return ModalKeyOutcome::None;
+            }
+            let next = move_selection(state.selected, 1, state.artifacts.len());
+            if next != state.selected {
+                state.selected = next;
+                return preview_effect(state)
+                    .map_or(ModalKeyOutcome::None, ModalKeyOutcome::Effect);
+            }
+            ModalKeyOutcome::None
+        }
+        Some(Action::ModalConfirm) => {
+            preview_effect(state).map_or(ModalKeyOutcome::None, ModalKeyOutcome::Effect)
+        }
+        Some(Action::ModalPageUp) => {
+            state.preview_scroll = state.preview_scroll.saturating_sub(MODAL_SCROLL_PAGE);
+            ModalKeyOutcome::None
+        }
+        Some(Action::ModalPageDown) => {
+            let max = state
+                .preview
+                .as_deref()
+                .map_or(0, |text| text.lines().count().saturating_sub(1));
+            state.preview_scroll = state
+                .preview_scroll
+                .saturating_add(MODAL_SCROLL_PAGE)
+                .min(max);
+            ModalKeyOutcome::None
+        }
+        _ => {
+            if matches!(plain_char(key), Some('r')) {
+                state.loading = true;
+                return ModalKeyOutcome::Effect(Effect::LoadArtifacts {
+                    scope_id: state.scope_id.clone(),
+                });
+            }
+            ModalKeyOutcome::None
+        }
+    }
+}
+
+impl AppState {
+    /// Opens the generic artifact modal backing `CommandActionKind::InspectArtifacts`.
+    pub(crate) fn open_artifact_modal(&mut self, scope_id: Option<String>) -> Vec<Effect> {
+        let supported = self.method_supported(methods::ARTIFACT_LIST);
+        let mut modal = ArtifactModalState::new(scope_id.clone(), supported);
+        if !supported {
+            modal.error = Some("artifact listing is not supported by this server".to_string());
+            self.modals.push(Modal::Artifacts(modal));
+            return Vec::new();
+        }
+        self.modals.push(Modal::Artifacts(modal));
+        vec![Effect::LoadArtifacts { scope_id }]
+    }
+
+    pub(crate) fn apply_artifact_list_outcome(
+        &mut self,
+        result: Result<ArtifactListResult, ClientError>,
+    ) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        match result {
+            Ok(list) => {
+                for modal in self.modals.iter_mut() {
+                    if let Modal::Artifacts(state) = modal
+                        && let Some(entry) = state.apply_list(list.artifacts.clone())
+                        && self.capabilities.supports_method(methods::ARTIFACT_READ)
+                    {
+                        effects.push(Effect::LoadArtifactPreview { entry });
+                    }
+                }
+            }
+            Err(error) => {
+                let message = error.to_string();
+                for modal in self.modals.iter_mut() {
+                    if let Modal::Artifacts(state) = modal {
+                        state.loading = false;
+                        state.error = Some(message.clone());
+                    }
+                }
+                self.report_error("list artifacts", &error);
+            }
+        }
+        effects
+    }
+
+    pub(crate) fn apply_artifact_preview_outcome(
+        &mut self,
+        artifact_id: &str,
+        result: Result<ArtifactReadResult, ClientError>,
+    ) {
+        match result {
+            Ok(read) => {
+                for modal in self.modals.iter_mut() {
+                    if let Modal::Artifacts(state) = modal {
+                        state.apply_preview(artifact_id, read.clone());
+                    }
+                }
+            }
+            Err(error) => {
+                let message = error.to_string();
+                for modal in self.modals.iter_mut() {
+                    if let Modal::Artifacts(state) = modal
+                        && state.preview_artifact_id.as_deref() == Some(artifact_id)
+                    {
+                        state.preview_loading = false;
+                        state.error = Some(message.clone());
+                    }
+                }
+                self.report_error("read artifact", &error);
+            }
+        }
+    }
+}

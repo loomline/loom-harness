@@ -47,7 +47,7 @@ fn form_document() -> UiDocument {
 #[test]
 fn methods_and_fixture_wire_shapes() {
     assert_eq!(PROTOCOL_VERSION, 1);
-    assert_eq!(methods::ALL.len(), 37);
+    assert_eq!(methods::ALL.len(), 42);
     assert_eq!(methods::SESSION_UNSUBSCRIBE, "session/unsubscribe");
     assert!(methods::ALL.contains(&methods::SESSION_UNSUBSCRIBE));
     assert_eq!(methods::EXTENSION_UI_RESOLVE, "extension/ui/resolve");

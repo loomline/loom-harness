@@ -19,6 +19,11 @@ pub use error::ClientError;
 pub use events::{ClientEvent, EventStream, TryRecvError};
 pub use interactions::PendingInteractions;
 
+pub use loom_protocol::board::{
+    ArtifactListParams, ArtifactListResult, BoardAdjacencyEdgeDto, BoardListParams,
+    BoardListResult, BoardMarkReadParams, BoardMarkReadResult, BoardPostDto, BoardPostParams,
+    BoardPostResult, BoardReadParams, BoardReadResult, BoardSummary, NamedArtifactEntry,
+};
 pub use loom_protocol::events::{
     ContextUsage, ExtensionStateLevel, ExtensionStateSnapshot, ExtensionStateStatus, MessageDelta,
     SessionEvent, SessionEventParams, SessionInfo, SessionPlanState, SessionUsageSummary,

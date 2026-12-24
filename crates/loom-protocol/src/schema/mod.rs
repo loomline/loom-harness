@@ -10,6 +10,7 @@ use crate::methods;
 use crate::params::{EXTENSION_API_VERSION, PROTOCOL_VERSION};
 use crate::results::SNAPSHOT_MESSAGE_LIMIT;
 
+mod board_defs;
 mod core_defs;
 mod event_defs;
 
@@ -112,6 +113,7 @@ fn error_kinds() -> Value {
 
 fn definitions() -> Value {
     let mut defs = Map::new();
+    board_defs::add_definitions(&mut defs);
     core_defs::add_definitions(&mut defs);
     event_defs::add_definitions(&mut defs);
     Value::Object(defs)

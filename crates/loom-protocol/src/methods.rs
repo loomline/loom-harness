@@ -34,6 +34,12 @@ pub const ATTACHMENT_COMMIT: &str = "attachment/commit";
 pub const ATTACHMENT_ABORT: &str = "attachment/abort";
 
 pub const ARTIFACT_READ: &str = "artifact/read";
+pub const ARTIFACT_LIST: &str = "artifact/list";
+
+pub const BOARD_LIST: &str = "board/list";
+pub const BOARD_READ: &str = "board/read";
+pub const BOARD_POST: &str = "board/post";
+pub const BOARD_MARK_READ: &str = "board/mark_read";
 
 pub const COMMAND_LIST: &str = "command/list";
 pub const COMMAND_RUN: &str = "command/run";
@@ -88,6 +94,11 @@ pub const ALL: &[&str] = &[
     ATTACHMENT_COMMIT,
     ATTACHMENT_ABORT,
     ARTIFACT_READ,
+    ARTIFACT_LIST,
+    BOARD_LIST,
+    BOARD_READ,
+    BOARD_POST,
+    BOARD_MARK_READ,
     COMMAND_LIST,
     COMMAND_RUN,
     EXTENSION_LIST,

@@ -40,12 +40,13 @@ pub mod width;
 
 pub use action::Action;
 pub use app::{
-    Activity, AppState, ApprovalChoice, AttachmentChip, CloseTabChoice, Effect,
-    ExtensionUiControlState, ForkChoice, Modal, ModalStack, OpenedSession, PickerMode,
-    ProfileAction, RpcOutcome, SUBAGENT_HISTORY_LIMIT, SessionTarget, SidePanelStatus,
-    SubagentSidePanel, SubsessionListItem, SubsessionsModalMode, SubsessionsModalState,
-    TabBarState, TabSummary, controls_from_document, extension_ui_prompt, extension_ui_values,
-    filter_models, filter_sessions, is_child_approval,
+    ARTIFACT_PREVIEW_BYTES, Activity, AppState, ApprovalChoice, ArtifactModalState, AttachmentChip,
+    BoardModalMode, BoardModalState, CloseTabChoice, DEFAULT_BOARD_MEMBER_ID,
+    DEFAULT_BOARD_READ_LIMIT, Effect, ExtensionUiControlState, ForkChoice, Modal, ModalStack,
+    OpenedSession, PickerMode, ProfileAction, RpcOutcome, SUBAGENT_HISTORY_LIMIT, SessionTarget,
+    SidePanelStatus, SubagentSidePanel, SubsessionListItem, SubsessionsModalMode,
+    SubsessionsModalState, TabBarState, TabSummary, controls_from_document, extension_ui_prompt,
+    extension_ui_values, filter_models, filter_sessions, is_child_approval,
 };
 pub use diff::{render_file_diff, render_unified_diff};
 pub use editor::{

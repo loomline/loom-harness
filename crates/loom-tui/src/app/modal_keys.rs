@@ -159,6 +159,8 @@ impl Modal {
             Self::Subsessions(state) => {
                 super::subsession_modal::subsessions_modal_key(state, key, action, width)
             }
+            Self::Board(state) => super::board_modal::board_modal_key(state, key, action, width),
+            Self::Artifacts(state) => super::artifact_modal::artifact_modal_key(state, key, action),
             Self::ExtensionUi {
                 request_id,
                 session_id,
@@ -224,6 +226,17 @@ impl Modal {
                 ) {
                     state.filter.insert_str(&single_line_paste(text));
                     state.selected = 0;
+                }
+            }
+            Self::Board(state) => {
+                if matches!(
+                    state.mode,
+                    super::board_modal::BoardModalMode::Search
+                        | super::board_modal::BoardModalMode::Compose
+                        | super::board_modal::BoardModalMode::FilterSender
+                        | super::board_modal::BoardModalMode::FilterMention
+                ) {
+                    state.input.insert_str(&single_line_paste(text));
                 }
             }
             Self::ExtensionUi {

@@ -636,9 +636,10 @@ Result:
   carry an optional generic `action: { kind, options? }` where `kind` is
   `pick_model`, `pick_session`, `pick_thinking` (with `options` such as
   thinking levels), `pick_fork`, `pick_tree`, `attach`, `show_usage`,
-  `new_session`, `rename_session`, `compact`, `inspect_subsessions`, or
-  `jump_pending_approval`; frontends implement only these
-  generic actions and otherwise run the command through `command/run`.
+  `new_session`, `rename_session`, `compact`, `inspect_subsessions`,
+  `jump_pending_approval`, `inspect_board`, or `inspect_artifacts`; frontends
+  implement only these generic actions and otherwise run the command through
+  `command/run`.
 - The coding-agent backend reports its built-in extension-registered commands
   through the same listing, for example `mcp` with kind `extension` and source
   `builtin`, and `/agents` with action `inspect_subsessions` (keeping `/tasks`
@@ -1414,6 +1415,56 @@ These are host-library knobs on `ServerConfig`, not wire fields:
   metadata and owned `SubsessionDescriptor`s are merged into `session/list`.
 - `trigger_provider` — optional lock-free provider backing `trigger/list`
   without acquiring `backend.lock()`.
+- `board_provider` — optional `BoardProvider` backing `board/list`,
+  `board/read`, `board/post`, and `board/mark_read` when
+  `BackendCapabilities::boards` is `true` (default `false`).
+- `artifact_list_provider` — optional `ArtifactListProvider` backing
+  `artifact/list` when `BackendCapabilities::artifact_list` is `true` (default
+  `false`).
+
+## Shared Boards and Named Artifact Index (Capability-Gated)
+
+Single-agent hosts keep `BackendCapabilities::boards = false` and
+`BackendCapabilities::artifact_list = false`, so the methods below are omitted
+from `initialize.capabilities.methods` and rejected with `-32601`
+(`method_not_found`).
+
+### `board/list`
+
+Params: `{"session_id": "<id>"}`.
+
+Result: `{"boards": [{"board_id": "...", "scope_id": "...", "title": "...", "latest_seq": 0, "unread_count": 0}]}`.
+
+### `board/read`
+
+Params: `{"session_id": "<id>", "board_id": "<id>", "member_id": "?", "sender": "?", "mention": "?", "query": "?", "after_seq": 0, "limit": 100}`.
+
+Result: `{"board_id": "<id>", "posts": [BoardPostDto], "unread_from_seq": 1, "unread_count": 1, "latest_seq": 1, "adjacency": [{"from": "...", "to": "...", "count": 1}]}`.
+
+### `board/post`
+
+Params: `{"session_id": "<id>", "board_id": "<id>", "sender": "?", "body": "...", "reply_to": 1}`.
+
+Result: `{"post": BoardPostDto}`.
+
+When a post succeeds, the server broadcasts a transient `session/event` with
+`{"type": "board_posted", "board_id": "<id>", "post": BoardPostDto}` to live
+subscribers of `session_id` without advancing the durable session journal
+sequence.
+
+### `board/mark_read`
+
+Params: `{"session_id": "<id>", "board_id": "<id>", "member_id": "<member>", "last_read_seq": 1}`.
+
+Result: `{"last_read_seq": 1}`.
+
+### `artifact/list`
+
+Params: `{"session_id": "<id>", "scope_id": "?", "kind": "?"}`.
+
+Result: `{"artifacts": [{"id": "...", "scope_id": "...", "name": "...", "kind": "...", "artifact_id": "<sha256>", "byte_len": 42, "media_type": "text/markdown", "version": 1, "author": "?", "created_at_ms": 0}]}`.
+
+Clients preview selected entries through the existing `artifact/read` RPC.
 
 The host binds the coding agent through the `SessionBackend` trait and
 `BackendFactory`: `SessionBackend` exposes `session_id`, `model`, `store`,

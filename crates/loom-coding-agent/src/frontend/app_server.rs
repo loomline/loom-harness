@@ -9,7 +9,10 @@ use loom_core::LoomError;
 use loom_protocol::WorkspaceInfo;
 use loom_session::{FileSessionStore, SessionStore};
 
-use crate::app_server::{SubagentHostRegistry, app_server_factory_with_registry};
+use crate::app_server::{
+    CodingArtifactListProvider, CodingBoardProvider, SubagentHostRegistry,
+    app_server_factory_with_registry,
+};
 use crate::artifacts::FileBlobStore;
 use crate::config::{self, Config};
 use crate::session::{SessionOptions, sessions_dir};
@@ -26,6 +29,16 @@ pub fn app_server_components(workspace: PathBuf, config: Config) -> (ServerConfi
     let journal_dir = sessions_dir.join("journal");
     let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(sessions_dir));
     let layout = config::workspace_layout(&workspace);
+    let blobs: Arc<dyn loom_artifacts::BlobStore> = Arc::new(FileBlobStore::for_layout(&layout));
+    let state_dir = layout.state_dir();
+    let board_provider = Arc::new(CodingBoardProvider::for_state_dir(
+        &state_dir,
+        store.clone(),
+    ));
+    let artifact_list_provider = Arc::new(CodingArtifactListProvider::for_state_dir(
+        &state_dir,
+        blobs.clone(),
+    ));
     let ownership = Arc::new(loom_app_server::SessionOwnershipRegistry::new());
     let registry = SubagentHostRegistry::new()
         .with_ownership(ownership.clone())
@@ -39,7 +52,13 @@ pub fn app_server_components(workspace: PathBuf, config: Config) -> (ServerConfi
                 }
             });
         });
-    let server_config = ServerConfig::new(Arc::new(FileBlobStore::for_layout(&layout)))
+    let capabilities = loom_app_server::BackendCapabilities {
+        boards: true,
+        artifact_list: true,
+        ..loom_app_server::BackendCapabilities::default()
+    };
+    let server_config = ServerConfig::new(blobs)
+        .with_capabilities(capabilities)
         .with_ownership(ownership)
         .with_journal_dir(journal_dir)
         .with_store(store)
@@ -48,7 +67,9 @@ pub fn app_server_components(workspace: PathBuf, config: Config) -> (ServerConfi
         .with_ignored_search_names([layout.state_dir_name()])
         .with_session_list_decorator(session_list_decorator)
         .with_live_session_decorator(registry.live_session_decorator())
-        .with_trigger_provider(registry.trigger_provider());
+        .with_trigger_provider(registry.trigger_provider())
+        .with_board_provider(board_provider)
+        .with_artifact_list_provider(artifact_list_provider);
     let factory = app_server_factory_with_registry(
         workspace,
         config,

@@ -1,3 +1,4 @@
+mod board;
 mod commands;
 mod control;
 mod files;

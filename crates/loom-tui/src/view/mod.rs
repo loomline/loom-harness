@@ -5,6 +5,8 @@
 //! [`render_frame`] maps that scene onto a ratatui frame. Terminal lifecycle,
 //! input, and RPC execution belong to the runner.
 
+mod artifact_modal;
+mod board_modal;
 mod chrome;
 mod composer;
 mod extension_ui;

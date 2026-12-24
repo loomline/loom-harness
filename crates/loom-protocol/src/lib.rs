@@ -2,6 +2,7 @@
 //! LF-only line codec, and the serializable params, results, and streaming
 //! event types. Contains no session, provider, or transport runtime logic.
 
+pub mod board;
 pub mod codec;
 pub mod error_codes;
 pub mod events;
@@ -15,6 +16,11 @@ pub mod triggers;
 pub mod ui;
 pub mod ui_descriptors;
 
+pub use board::{
+    ArtifactListParams, ArtifactListResult, BoardAdjacencyEdgeDto, BoardListParams,
+    BoardListResult, BoardMarkReadParams, BoardMarkReadResult, BoardPostDto, BoardPostParams,
+    BoardPostResult, BoardReadParams, BoardReadResult, BoardSummary, NamedArtifactEntry,
+};
 pub use codec::{
     DEFAULT_MAX_FRAME_BYTES, FrameError, is_blank, parse_frame_bytes, strip_line_ending,
 };

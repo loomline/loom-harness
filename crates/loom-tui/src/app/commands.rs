@@ -312,6 +312,14 @@ impl AppState {
             CommandActionKind::Compact => vec![Effect::Compact],
             CommandActionKind::InspectSubsessions => self.open_subsessions_modal(),
             CommandActionKind::JumpPendingApproval => self.jump_pending_approval(None),
+            CommandActionKind::InspectBoard => {
+                let board_id = (!trimmed.is_empty()).then(|| trimmed.to_string());
+                self.open_board_modal(board_id)
+            }
+            CommandActionKind::InspectArtifacts => {
+                let scope_id = (!trimmed.is_empty()).then(|| trimmed.to_string());
+                self.open_artifact_modal(scope_id)
+            }
             _ => {
                 self.transcript
                     .push_error(format!("unsupported command action: /{name}"));

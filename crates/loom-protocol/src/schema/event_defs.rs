@@ -354,6 +354,11 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                 &["descriptor"],
                 vec![("descriptor", reference("SubsessionDescriptor"))],
             ),
+            event_variant(
+                "board_posted",
+                &["board_id", "post"],
+                vec![("board_id", string()), ("post", reference("BoardPostDto"))],
+            ),
             event_variant("custom", &[], vec![("data", any())]),
         ]),
     );
