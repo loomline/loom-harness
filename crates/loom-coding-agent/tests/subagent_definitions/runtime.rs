@@ -160,10 +160,19 @@ async fn unknown_subagent_name_lists_available_definitions() {
         "{}",
         delegate.text
     );
+    #[cfg(not(feature = "scripting"))]
     assert!(
         delegate
             .text
             .contains("available: general-purpose, research, reviewer, self"),
+        "{}",
+        delegate.text
+    );
+    #[cfg(feature = "scripting")]
+    assert!(
+        delegate.text.contains(
+            "available: boost-challenger, boost-implementer, boost-verifier, general-purpose, research, reviewer, self, swarm-monitor, swarm-verifier, swarm-worker, teamwork-auditor, teamwork-challenger, teamwork-critic, teamwork-explorer, teamwork-orchestrator, teamwork-sentinel, teamwork-success-auditor, teamwork-worker"
+        ),
         "{}",
         delegate.text
     );

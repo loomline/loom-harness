@@ -109,7 +109,16 @@ fn expected_initial_tools() -> Vec<String> {
     .map(String::from)
     .collect();
     #[cfg(feature = "scripting")]
-    names.extend(["get_goal", "create_goal", "update_goal"].map(String::from));
+    names.extend(
+        [
+            "get_goal",
+            "create_goal",
+            "update_goal",
+            "swarm",
+            "teamwork",
+        ]
+        .map(String::from),
+    );
     names.push("tool_search".to_string());
     names
 }

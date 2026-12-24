@@ -786,6 +786,7 @@ loom.register_command({
 loom.register_tool({
   name = "swarm",
   description = "Coordinator-only swarm orchestration tool for managing named/numbered workers, public board briefs, @verifier ratio tracking, @monitor silence watchdog, model switching, and conflict-safe branch worker shutdown.",
+  scope = "main",
   execution_mode = "sequential",
   schema = {
     type = "object",

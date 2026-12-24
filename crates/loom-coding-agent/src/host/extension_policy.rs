@@ -1,9 +1,9 @@
 //! Coding-agent extension load policy for the runtime session seams.
 //!
 //! Supplies the optional bundled package directories (`loom-goal`,
-//! `loom-boost`), the source fingerprint used to decide reload previews,
-//! candidate package/subagent validation before a live swap, and post-reload
-//! provider reselection.
+//! `loom-boost`, `loom-swarm`, `loom-teamwork`), the source fingerprint used to
+//! decide reload previews, candidate package/subagent validation before a live
+//! swap, and post-reload provider reselection.
 
 use std::path::PathBuf;
 

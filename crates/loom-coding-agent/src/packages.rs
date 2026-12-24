@@ -5,7 +5,8 @@
 //! point, and resource/subagent loading live in `loom-packages` and
 //! `loom-runtime`; this module only supplies the coding agent's host
 //! capabilities, bundled package materialization (`loom-goal`, `loom-boost`,
-//! `loom-swarm`), and `LuaPackageValidator` injection when scripting is enabled.
+//! `loom-swarm`, `loom-teamwork`), and `LuaPackageValidator` injection when
+//! scripting is enabled.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -34,12 +35,15 @@ mod bundled_boost;
 mod bundled_goal;
 #[cfg(feature = "scripting")]
 mod bundled_swarm;
+#[cfg(feature = "scripting")]
+mod bundled_teamwork;
 
 #[cfg(feature = "scripting")]
 const BUNDLED_PACKAGES: &[&bundled::BundledPackageSpec] = &[
     &bundled_goal::SPEC,
     &bundled_boost::SPEC,
     &bundled_swarm::SPEC,
+    &bundled_teamwork::SPEC,
 ];
 
 #[cfg(feature = "scripting")]
@@ -47,6 +51,7 @@ const BUNDLED_PACKAGE_NAMES: &[&str] = &[
     bundled_goal::BUNDLED_GOAL_NAME,
     bundled_boost::BUNDLED_BOOST_NAME,
     bundled_swarm::BUNDLED_SWARM_NAME,
+    bundled_teamwork::BUNDLED_TEAMWORK_NAME,
 ];
 
 /// Installed package directories and the bundled resources they contribute.
@@ -202,8 +207,8 @@ pub(crate) fn discover_package_layer_with_base(
 }
 
 /// Like [`discover_package_layer_with_base`], with control over whether
-/// bundled packages (`loom-goal`, `loom-boost`, `loom-swarm`) are included for
-/// hosts that do not enable the default Lua host.
+/// bundled packages (`loom-goal`, `loom-boost`, `loom-swarm`, `loom-teamwork`)
+/// are included for hosts that do not enable the default Lua host.
 pub(crate) fn discover_package_layer_with_base_and_bundled(
     layout: &WorkspaceLayout,
     config: &Config,
@@ -381,6 +386,15 @@ mod tests {
             layer.resources.errors.iter().any(|error| {
                 let message = error.to_string();
                 message.contains("loom-swarm")
+                    && message.contains("user config directory is unavailable")
+            }),
+            "{:?}",
+            layer.resources.errors
+        );
+        assert!(
+            layer.resources.errors.iter().any(|error| {
+                let message = error.to_string();
+                message.contains("loom-teamwork")
                     && message.contains("user config directory is unavailable")
             }),
             "{:?}",

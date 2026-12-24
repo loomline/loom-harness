@@ -310,6 +310,12 @@ fn disabled_builtins_remove_tools_groups_commands_resources_and_default_subagent
 
     let mut config = test_config();
     config.trust_project = true;
+    #[cfg(feature = "scripting")]
+    for pkg in ["loom-boost", "loom-swarm", "loom-teamwork"] {
+        config
+            .extensions
+            .insert(pkg.to_string(), json!({ "enabled": false }));
+    }
     config.builtins.disabled = vec![
         "tool:bash".to_string(),
         "tool:tool_search".to_string(),
@@ -398,6 +404,12 @@ fn disabled_builtins_remove_tools_groups_commands_resources_and_default_subagent
 fn disabled_default_subagent_keeps_config_defined_subagents() {
     let (_dir, ws) = workspace();
     let mut config = test_config();
+    #[cfg(feature = "scripting")]
+    for pkg in ["loom-boost", "loom-swarm", "loom-teamwork"] {
+        config
+            .extensions
+            .insert(pkg.to_string(), json!({ "enabled": false }));
+    }
     config.builtins.disabled = vec![
         "subagent:general-purpose".to_string(),
         "subagent:research".to_string(),

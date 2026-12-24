@@ -680,7 +680,13 @@ async fn subagent_background_rebuild_and_shutdown_hooks_are_registered_and_activ
     let context = state.subagent().snapshot().expect("subagent context");
     assert_eq!(context.session_id, session_id);
     assert!(context.permission_snapshot.is_plan_mode());
+    #[cfg(not(feature = "scripting"))]
     assert!(context.extension_definitions.is_empty());
+    #[cfg(feature = "scripting")]
+    assert!(
+        !context.extension_definitions.is_empty(),
+        "bundled packages contribute subagent definitions when scripting is enabled"
+    );
     assert!(context.provider_resolver.is_some());
 
     host.session_mut().shutdown();

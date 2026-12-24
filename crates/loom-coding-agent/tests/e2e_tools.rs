@@ -161,10 +161,17 @@ async fn six_builtin_tools_end_to_end() {
         "context_read",
         "context_search",
     ];
-    // The bundled loom-goal package is enabled by default when scripting is
-    // compiled in and appends its main-scope goal tools after built-ins.
+    // The bundled packages (loom-goal, loom-swarm, loom-teamwork) are enabled
+    // by default when scripting is compiled in and append their main-scope
+    // orchestration tools after built-ins.
     #[cfg(feature = "scripting")]
-    expected_tools.extend(["get_goal", "create_goal", "update_goal"]);
+    expected_tools.extend([
+        "get_goal",
+        "create_goal",
+        "update_goal",
+        "swarm",
+        "teamwork",
+    ]);
     assert_eq!(tool_names, expected_tools);
 
     // Tool schemas travel in `request.tools` rather than duplicating full

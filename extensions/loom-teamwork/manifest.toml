@@ -1,0 +1,31 @@
+name = "loom-teamwork"
+version = "0.1.0"
+api_version = "1"
+entry = "main.lua"
+config_schema = "config.schema.json"
+description = "Two-phase multi-agent teamwork orchestration with exclusive file ownership, per-agent scratch directories, milestone gates, successor handoff, integrity modes, and templates"
+subagents = [
+  "agents/teamwork-sentinel.md",
+  "agents/teamwork-orchestrator.md",
+  "agents/teamwork-explorer.md",
+  "agents/teamwork-worker.md",
+  "agents/teamwork-critic.md",
+  "agents/teamwork-challenger.md",
+  "agents/teamwork-auditor.md",
+  "agents/teamwork-success-auditor.md",
+]
+requires = [
+  "command:register",
+  "tool:register",
+  "hook:register",
+  "event:subscribe",
+  "state:write",
+  "subagent:register",
+  "subagent:control",
+  "board:read",
+  "board:write",
+  "artifacts:read",
+  "artifacts:write",
+  "session:handoff",
+  "ui:request",
+]

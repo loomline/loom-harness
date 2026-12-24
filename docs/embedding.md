@@ -42,6 +42,10 @@ Both `loom-runtime` and `loom-embed` expose granular feature flags:
 - `packages`: enables `loom-packages` lockfile-driven package discovery and
   `PackageValidator`.
 - `mcp`: enables `loom-mcp` client lifecycle and `with_mcp_*` builder methods.
+- `collab`: enables `loom-runtime/collab` and `loom-collab`, unlocking
+  `with_collab(board, milestones)` and capability-gated board/artifact ABI
+  services (`board:read`, `board:write`, `artifacts:read`, `artifacts:write`,
+  `session:handoff`). Single-agent hosts omit `collab` completely.
 - `app-server`: enables `loom-app-server`, `RuntimeSessionBackend`,
   `app_server_factory`, UI broker bridging, and `serve_app_server`.
 - `scripting` (`loom-embed` only): implies `["extensions", "packages",
@@ -155,6 +159,8 @@ services resolve through `loom-runtime` defaults against the explicit paths.
 | `with_extension_host_spec(ExtensionHostSpec)` | Injects a custom `loom_runtime::ExtensionHostSpec` (`ExtensionHostOption::Custom`) | None |
 | `with_extension_controller(Arc<RuntimeExtensionController>)` | Attaches a prebuilt `loom_runtime::RuntimeExtensionController` (`extensions` feature) | None |
 | `with_composite_host(Arc<CompositeExtensionHost>)` | Attaches a microkernel `CompositeExtensionHost` (`extensions` feature); switches `Disabled` back to `Default` | None |
+| `with_subagent_runtime(Arc<SubagentRuntime>)` | Injects a host-constructed `loom_subagent::SubagentRuntime` for bounded delegation and permit-yielding nested runs | None (single-agent session with no delegation runtime) |
+| `with_collab(Arc<SharedBoardService>, Option<Arc<MilestoneArtifactStore>>)` | Attaches shared board and optional milestone artifact stores (`extensions` + `collab` features) wired into `ScopedServiceRouter` | None (single-agent hosts omit `collab` feature and builder call) |
 | `with_extension_features(iter)` / `with_extension_feature(name)` | Host-provided feature names advertised as `feature:<name>` tokens (`scripting` is added automatically when the default Lua factory is used) | Empty |
 | `with_custom_permission_modes(iter)` | Host-specific permission mode names accepted alongside `PermissionMode::BUILTIN_MODES` and advertised in `BackendCapabilities` | Empty |
 | `with_package_validator(Arc<dyn PackageValidator>)` | Package entry validator override (`packages` feature) | `LuaPackageValidator` with `scripting`, otherwise none |
@@ -183,6 +189,21 @@ from the resolved model's context window. Manual compaction through
 `compact_with_options_and_cancel` is available regardless of the automatic
 opt-in. Summarization uses `with_summarizer` when injected, otherwise
 `loom_runtime::ProviderSummarizer` over the session provider.
+
+### Single-agent opt-out, subagents, and collaboration
+
+`loom-embed` never forces multi-agent orchestration onto a single-agent host:
+
+- Omit `with_subagent_runtime(...)` to run without a `SubagentRuntime` or any
+  delegation tools. Pass a custom runtime to replace defaults, limits, or
+  launcher/runner hooks.
+- Omit the `collab` Cargo feature (or skip `with_collab(...)`) to leave
+  `loom-collab` out of the build and runtime service router. When `collab` and
+  `extensions` are both enabled, `with_collab(board, milestones)` registers
+  `board` and optional `artifacts` services behind `ScopedServiceRouter` and
+  exposes `loom_embed::loom_collab`.
+- App-server capabilities reflect what is attached: hosts without collaboration
+  stores do not advertise board/artifact RPC support.
 
 ### Extension hosts
 

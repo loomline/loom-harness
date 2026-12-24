@@ -323,6 +323,27 @@ pub const BUILTIN_POLICY: &[BuiltinPolicyEntry] = &[
     ),
     entry(
         BuiltinKind::Command,
+        "agents",
+        true,
+        true,
+        "builtin subagent definitions and live subsessions command",
+    ),
+    entry(
+        BuiltinKind::Command,
+        "board",
+        true,
+        true,
+        "builtin shared collaboration board command",
+    ),
+    entry(
+        BuiltinKind::Command,
+        "artifacts",
+        true,
+        true,
+        "builtin milestone artifact index command",
+    ),
+    entry(
+        BuiltinKind::Command,
         "model",
         true,
         true,

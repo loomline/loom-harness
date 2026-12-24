@@ -20,13 +20,13 @@ Cross-cutting target architecture, conflict resolutions (C1–C14), and the phas
 - [Approval & Permission](approval.md) — Implemented (confirmation suspensions, canonical `argument_digest` binding, scoped monotonic grants, `ApprovalAuditEvent`; `AutoReviewer` deferred).
 - [Model & Provider Layer](model-provider.md) — Implemented (three-axis `WireApi`/`ProviderId`/`(api, provider, model_id)` catalog, composable compat, `MediaMiddleware` separation; routing fallback deferred).
 - [Tools, Skills & MCP](tools-skills-mcp.md) — Implemented (`ToolCatalog` `catalog_generation` linked to `ContextEpoch` under C9, credential isolation, refresh retention; MCP 2026-07-28 deferred).
-- [Subagent Architecture](subagent.md) — Implemented (`ChildExecutionSpec`, `ScopedHandleReader`, reusable delegation tools, `subagent.*` hooks, restart reconciliation).
+- [Subagent Architecture](subagent.md) — Implemented (`SubagentDefinition` MD/YAML, permit-yielding runtime, `loom-collab`, `WorkflowExecutor`/`LuaWorkflowRunner`, capability-gated board/artifact RPCs, bundled orchestrators in `loom-coding-agent`).
 - [Background Tasks](background-tasks.md) — Implemented (optional `loom-tasks` crate with five-clock state machine, bounded output buffers, `S2` notifications, restart recovery).
 
 ## Repository layout
 
 ```
-crates/                Cargo workspace members (30 crates; edition 2024, resolver 3; version 0.1.0)
+crates/                Cargo workspace members (31 crates; edition 2024, resolver 3; version 0.1.0)
   loom-core/           Minimal loop and contracts library; no I/O, light deps only
     src/
       agent/           pi-style loop (mod.rs, loop_runner.rs), steering queue, AgentConfig/AgentBuilder, tool/permission gating, canonical info spans
@@ -60,11 +60,19 @@ crates/                Cargo workspace members (30 crates; edition 2024, resolve
                        optional user config dir, derived resource/package/blob paths; no I/O or env access)
   loom-artifacts/      Artifact, BlobStore, OutputBudgetConfig/apply_output_budget, OutputBudgetMiddleware;
                        file::FileBlobStore (`<state_dir>/blobs/<sha256>` via `for_layout`/`for_dir`)
+  loom-collab/         Optional collaboration primitives: BoardStore trait + JSONL per-scope board store
+                       (`<state_dir>/boards/<board_id>.jsonl`), `@name`/`@group`/`@all` mentions, read cursors,
+                       approval-gate helper, versioned milestone/progress artifact index over BlobStore, and
+                       HandoffDescriptor / SessionHandoffHandler (omitted entirely by single-agent hosts)
   loom-compaction/     CompactionHandler trait, CompactionMiddleware, token estimators, media token constants
   loom-structured/     run_structured<T> schema loop (final_answer tool + text fallback, 3 attempts)
-  loom-subagent/       SubagentRuntime bounded delegation, ChildSessionLauncher/ChildAgentRunner, ChildExecutionSpec,
-                       ScopedHandleReader (`blob:` + `entry:`), ChildReturnEnvelope (6K budget), reusable delegation
-                       tools, `subagent.*` hooks, restart reconciliation, host derivation (host.rs), notifications, settings
+  loom-subagent/       SubagentDefinition (Markdown + YAML frontmatter), host-parameterized discovery with
+                       `agents.json` manifests and dependency confinement, SubagentRuntime bounded permit-yielding
+                       delegation (`max_depth = 10`, `max_concurrent = 4`), ChildSessionLauncher/ChildAgentRunner,
+                       ChildExecutionSpec, ScopedHandleReader (`blob:` + `entry:`), ChildReturnEnvelope (6K budget),
+                       unified `send_message`, `stop_subagent`, `list_subagents`, `define_subagent`, `before_spawn`/
+                       `before_resume` hooks, `subagent.*` lifecycle hooks, restart reconciliation, host derivation
+                       (host.rs), notifications, settings, and language-agnostic WorkflowExecutor trait
   loom-tasks/          Optional generic detached background task registry: five-clock state machine, independent
                        cancellation, bounded head/tail buffers + artifact spill, S2 TaskNotifications, restart recovery,
                        zero shell/coding assumptions
@@ -82,16 +90,18 @@ crates/                Cargo workspace members (30 crates; edition 2024, resolve
                        optional PackageValidator delegation, consent
   loom-script/         Lua extension adapter on loom-ext: per-extension isolated OS thread + mlua VM
                        (isolated/: LuaRuntimeAdapter), built-in loom.json, hooks/middleware/tools/ecosystem
-                       APIs, behind `scripting`
+                       APIs, plus ephemeral LuaWorkflowRunner (`parallel()`/`pipeline()` backed by
+                       WorkflowExecutor) and lazy workflow discovery, behind `scripting`
   loom-ext-rpc/        Optional out-of-process JSON-RPC 2.0 extension host and bidirectional RpcRuntimeAdapter
                        (adapter/; language/fault isolation, not a sandbox; bounded abandoned ids/command
                        cancellation, capability/version negotiation)
   loom-acp/            Separate ACP adapter boundary over the app-server client (typed cwd, cursor recovery,
                        error/extension-UI mapping, approval-gated allow_always)
   loom-embed/          Harness-only Rust embedding facade over loom-runtime/app-server (EmbeddingBuilder
-                       incl. with_provider_factory, in_memory mode, EmbeddedSession, app-server composition;
-                       feature-gated extensions, packages, mcp, app-server, scripting; explicit state dir
-                       required on workspace builders; no loom-coding-agent dependency)
+                       incl. with_provider_factory, with_subagent_runtime, with_collab, in_memory mode,
+                       EmbeddedSession, app-server composition; feature-gated extensions, packages, mcp,
+                       collab, app-server, scripting; explicit state dir required on workspace builders;
+                       no loom-coding-agent dependency)
   loom-protocol/       Wire-only JSON-RPC 2.0 app-server protocol (envelope, LF codec, 36 built-in methods incl.
                        `session/read` and `session/continue` plus custom method registry/capability filtering,
                        `CONFLICT = -32009`, `execution`/`frame` on `session/event`, `Snapshot` canonical commit fields +
@@ -126,17 +136,20 @@ crates/                Cargo workspace members (30 crates; edition 2024, resolve
                        interactions, usage/totals, microcompact, branch summaries
   loom-coding-agent/   Reference CLI/library (`loom`): host configuration over loom_runtime::RuntimeSession through
                        src/host/** (config/hooks/commands/extension policy/plan/rebuild/state), built-in base tools
-                       (read/write/edit/bash/glob/grep), built-in extension metadata, packages/`loom ext`, MCP config
-                       paths, subagent worktrees, media/approval, TUI frontend (in-process app server), line REPL,
-                       headless --print, --app-server
-  loom-runtime/        Generic host foundations (feature-gated `extensions`, `packages`, `mcp`, `app-server`, `tasks`):
-                       explicit session paths, injectable services, layered TOML config loader, three-axis model
-                       catalog/provider assembly (`ProviderFactory`, `ProviderBuildRequest`,
+                       (read/write/edit/bash/glob/grep), built-in extension metadata, packages/`loom ext`, bundled
+                       orchestrator packages (`loom-goal`, `loom-boost`, `loom-swarm`, `loom-teamwork`; default
+                       `scripting` feature, individually disableable), `loom agents` CLI, MCP config paths,
+                       subagent worktrees with conflict-safe merge-back, media/approval, TUI frontend (in-process
+                       app server), line REPL, headless --print, --app-server
+  loom-runtime/        Generic host foundations (feature-gated `extensions`, `packages`, `mcp`, `collab`,
+                       `app-server`, `tasks`): explicit session paths, injectable services, layered TOML config
+                       loader, three-axis model catalog/provider assembly (`ProviderFactory`, `ProviderBuildRequest`,
                        `validate_providers_with_factory`, `SessionOptions::with_provider_factory`),
                        MediaMiddleware (`Artifact -> Base64`), context engineering (`S0`-`S3`,
                        C9 `catalog_generation`), atomic commit execution ports, observability sinks & `DiagnosticSnapshot`
                        (`observability.rs`), permission grants & audit observer, provider-backed summarizer, extension
-                       orchestration, MCP lifecycle, `tool_search`, host seams, RuntimeSession, and RuntimeSessionBackend
+                       orchestration, collaboration ABI services (board, milestones, subagent control, handoff),
+                       MCP lifecycle, `tool_search`, host seams, RuntimeSession, and RuntimeSessionBackend
   loom-secondary-host/ Offline secondary-host fixture crate: runtime sessions, host seams, fake extension host,
                        goal extension load smoke, manifest boundary assertions (no loom-coding-agent or
                        loom-script dependency; harness-only without scripting feature)
@@ -147,8 +160,9 @@ crates/                Cargo workspace members (30 crates; edition 2024, resolve
                        OAuth token stores incl memory/file, request timeouts, progress, tool adapters)
   loom-evals/          Offline eval scenario runner (`loom-eval` binary) with scripted responses, echo/fail test tools, TOML expectations
 evals/                 Shipped eval scenarios (*.toml)
-extensions/            Bundled extension packages (loom-goal: manifest/main.lua/config schema), test package
-                       loom-goal-tests, and non-workspace examples (extensions/examples/loom-hello, loom-codemode)
+extensions/            Bundled extension packages (loom-goal, loom-boost, loom-swarm, loom-teamwork), test
+                       package loom-goal-tests, and non-workspace examples (extensions/examples/loom-hello,
+                       loom-codemode)
 stubs/                 Lua API stubs (stubs/loom.lua)
 docs/protocol.md       User-facing app-server protocol reference
         protocol-schema.md / protocol/schema.json  Published protocol schema and snapshot/replay notes
@@ -199,11 +213,22 @@ frontends.
   deferred/MCP activation tail-appends without switching epochs, while active
   tool removal, schema change, or revocation bumps `catalog_generation` and
   opens a new `ContextEpoch`.
-- **Subagent & background task isolation**: `loom-subagent` uses
-  `ChildExecutionSpec` and `ScopedHandleReader` (`blob:` + `entry:`) with
-  default-deny non-transitive child grants. Optional `loom-tasks` manages
-  detached background tasks with five clocks, bounded head/tail buffers,
-  `S2` `TaskNotification` delivery, and zero shell/coding assumptions.
+- **Subagent, collaboration, and workflow isolation**: `loom-subagent` owns
+  Markdown + YAML `SubagentDefinition` discovery/overrides, permit-yielding
+  `SubagentRuntime` (`max_depth = 10`, `max_concurrent = 4`), `ChildExecutionSpec`,
+  `ScopedHandleReader` (`blob:` + `entry:`), unified `send_message` with
+  capability dominance, `before_spawn`/`before_resume` hooks, and the
+  language-agnostic `WorkflowExecutor` trait. Optional `loom-collab` owns
+  per-scope `BoardStore` logs (`<state_dir>/boards/<board_id>.jsonl`), mention
+  parsing, read cursors, approval gates, versioned milestone artifact indexing
+  over `BlobStore`, and `HandoffDescriptor`. `loom-script` runs declarative
+  `parallel()`/`pipeline()` workflows in an ephemeral `LuaWorkflowRunner` backed
+  by `WorkflowExecutor`. `loom-ext-host` supplies a lazy zero-OS-thread
+  `TimerService`. Coding-agent orchestrators (`loom-boost`, `loom-swarm`,
+  `loom-teamwork`) live strictly in `extensions/` as default-enabled,
+  individually disableable bundled packages. Optional `loom-tasks` manages
+  detached background tasks with five clocks, bounded head/tail buffers, `S2`
+  `TaskNotification` delivery, and zero shell/coding assumptions.
 - Workspace path derivation lives in `loom-layout::WorkspaceLayout`, which is
   pure data with no filesystem or environment access: `new(workspace_root,
   state_dir_name)` takes the explicit project state directory name,
