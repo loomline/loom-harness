@@ -9,7 +9,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use loom_core::{ErrorKind, LoomError};
 use loom_protocol::ExtensionStateSnapshot;
-use loom_protocol::results::{CommandInfo, ExtensionInfo, ModelSummary};
+use loom_protocol::results::{CommandInfo, CommandRunResult, ExtensionInfo, ModelSummary};
 use loom_protocol::ui_descriptors::{UiDescriptor, UiRenderDescriptor, UiResourceDeclaration};
 use serde_json::{Value, json};
 
@@ -79,7 +79,7 @@ pub trait CommandFacet: Send {
         _session_id: &str,
         name: &str,
         _arguments: &str,
-    ) -> Result<String, LoomError> {
+    ) -> Result<CommandRunResult, LoomError> {
         Err(LoomError::new(
             ErrorKind::NotFound,
             format!("unknown command: {name}"),

@@ -105,16 +105,40 @@ async fn secondary_host_configures_agents_skills_diagnostics_and_skill_prefix() 
     assert!(proto_cmds.iter().any(|c| c.name == "skill:manual"));
 
     // Bare /review runs the shadowing handler; /skill:review bypasses it.
+    let shadow_res = backend.run_command("s", "review", "").await.unwrap();
+    assert_eq!(shadow_res.output, "shadow-output");
+    assert_eq!(shadow_res.output_action, CommandOutputAction::Display);
     assert_eq!(
-        backend.run_command("s", "review", "").await.unwrap(),
-        "shadow-output"
+        shadow_res.command.as_ref().map(|c| c.name.as_str()),
+        Some("review")
     );
     let bypassed = backend.run_command("s", "skill:review", "").await.unwrap();
-    assert!(bypassed.contains("PROJECT REVIEW BODY"), "{bypassed}");
+    assert!(
+        bypassed.output.contains("PROJECT REVIEW BODY"),
+        "{}",
+        bypassed.output
+    );
+    assert_eq!(bypassed.output_action, CommandOutputAction::SubmitToModel);
+    assert_eq!(
+        bypassed.command.as_ref().map(|c| c.name.as_str()),
+        Some("skill:review")
+    );
+    assert!(
+        bypassed
+            .command
+            .as_ref()
+            .is_some_and(|c| c.aliases.is_empty()),
+        "shadowed skill must not claim bare alias: {:?}",
+        bypassed.command
+    );
 
-    // disable-model-invocation skill still works via /skill:<name>.
+    // disable-model-invocation skill still works via /skill:<name> and bare alias.
     let manual = backend.run_command("s", "skill:manual", "").await.unwrap();
-    assert!(manual.contains("MANUAL BODY"), "{manual}");
+    assert!(manual.output.contains("MANUAL BODY"), "{}", manual.output);
+    assert_eq!(
+        manual.command.as_ref().map(|c| c.aliases.as_slice()),
+        Some(&["manual".to_string()][..])
+    );
 
     // Diagnostics surface collision + metadata truncation in both session_info and resource_diagnostics.
     let diags = backend.resource_diagnostics();

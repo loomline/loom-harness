@@ -175,8 +175,8 @@ impl SessionBackend for TestBackend {
         _session_id: &str,
         name: &str,
         _arguments: &str,
-    ) -> Result<String, LoomError> {
-        match name {
+    ) -> Result<loom_protocol::results::CommandRunResult, LoomError> {
+        let output = match name {
             "ui" => {
                 let action = self
                     .shared
@@ -202,16 +202,16 @@ impl SessionBackend for TestBackend {
                                 document,
                             })
                             .await?;
-                        Ok(format!("shown {}", handle.request_id))
+                        format!("shown {}", handle.request_id)
                     }
                     PendingUiAction::Declare(declaration) => {
                         let uri = declaration.uri.clone();
                         broker.declare_ui_resource(declaration).await?;
-                        Ok(format!("declared {uri}"))
+                        format!("declared {uri}")
                     }
                     PendingUiAction::Withdraw(uri) => {
                         broker.withdraw_ui_resource(&uri).await?;
-                        Ok(format!("withdrawn {uri}"))
+                        format!("withdrawn {uri}")
                     }
                 }
             }
@@ -219,10 +219,11 @@ impl SessionBackend for TestBackend {
                 let mut info = self.shared.info.lock().unwrap();
                 info.model = Some("updated-model".to_string());
                 info.permission_mode = Some("plan".to_string());
-                Ok("mutated".to_string())
+                "mutated".to_string()
             }
-            _ => Ok("ok".to_string()),
-        }
+            _ => "ok".to_string(),
+        };
+        Ok(loom_protocol::results::CommandRunResult::display(output))
     }
 
     async fn set_model(&mut self, model: &str) -> Result<(), LoomError> {

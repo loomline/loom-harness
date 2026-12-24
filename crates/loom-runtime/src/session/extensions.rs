@@ -10,9 +10,7 @@ use loom_core::{AgentEndReason, ErrorKind, LoomError, NestedToolCallRecord};
 use loom_ext::abi::{AbiExecutionScope, BackgroundWorkSummary, SessionControlRequest};
 #[cfg(feature = "extensions")]
 use loom_ext::abi::{LifecycleEvent, SessionMutation, SessionStartReason};
-use loom_protocol::results::{
-    CommandInfo as ProtocolCommandInfo, CommandKind, CommandOutputAction, ExtensionInfo,
-};
+use loom_protocol::results::ExtensionInfo;
 #[cfg(feature = "extensions")]
 use loom_session::ExtensionStateSnapshot as SessionExtensionStateSnapshot;
 
@@ -61,16 +59,6 @@ fn protocol_wake_input(wake: loom_ext::abi::ExtensionWakeInput) -> WakeInput {
         input.queue_only()
     } else {
         input
-    }
-}
-
-#[cfg(feature = "extensions")]
-fn protocol_command_output_action(mode: loom_ext::abi::CommandOutputMode) -> CommandOutputAction {
-    match mode {
-        loom_ext::abi::CommandOutputMode::SubmitToModel => CommandOutputAction::SubmitToModel,
-        loom_ext::abi::CommandOutputMode::Display | loom_ext::abi::CommandOutputMode::Silent => {
-            CommandOutputAction::Display
-        }
     }
 }
 
@@ -241,96 +229,6 @@ impl RuntimeSession {
         (0, Vec::new())
     }
 
-    /// Commands, skills, templates, and host handlers shaped for protocol
-    /// `command/list`.
-    pub fn protocol_command_infos(&self) -> Vec<ProtocolCommandInfo> {
-        let mut commands = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        let mut push = |info: ProtocolCommandInfo| {
-            if seen.insert(info.name.clone()) {
-                commands.push(info);
-            }
-        };
-        #[cfg(feature = "extensions")]
-        if let Some(composite) = &self.composite_host {
-            for command in composite.contributions().commands() {
-                let spec = command.spec();
-                push(ProtocolCommandInfo {
-                    name: spec.name,
-                    description: spec.description.unwrap_or_default(),
-                    kind: CommandKind::Extension,
-                    source: None,
-                    argument_hint: spec.argument_hint,
-                    output_action: protocol_command_output_action(spec.output_mode),
-                    action: None,
-                    hidden: spec.hidden,
-                    overrides_local: spec.overrides_local,
-                });
-            }
-        }
-        for (name, handler) in &self.hook_config.command_handlers {
-            push(ProtocolCommandInfo {
-                name: name.clone(),
-                description: handler.description().to_string(),
-                kind: CommandKind::Extension,
-                source: None,
-                argument_hint: None,
-                output_action: CommandOutputAction::Display,
-                action: None,
-                hidden: false,
-                overrides_local: false,
-            });
-        }
-        #[cfg(feature = "mcp")]
-        if self.mcp.is_some() {
-            push(ProtocolCommandInfo {
-                name: "mcp".to_string(),
-                description: crate::mcp::MCP_COMMAND_DESCRIPTION.to_string(),
-                kind: CommandKind::Extension,
-                source: None,
-                argument_hint: None,
-                output_action: CommandOutputAction::Display,
-                action: None,
-                hidden: false,
-                overrides_local: false,
-            });
-        }
-        let resources = self.resource_snapshot.resources();
-        if self.hook_config.skills_config.enabled {
-            for skill in &resources.skills {
-                if skill.disable_slash_command {
-                    continue;
-                }
-                push(ProtocolCommandInfo {
-                    name: format!("skill:{}", skill.name),
-                    description: skill.description.clone(),
-                    kind: CommandKind::Skill,
-                    source: Some(format!("skills/{}", skill.name)),
-                    argument_hint: None,
-                    output_action: CommandOutputAction::SubmitToModel,
-                    action: None,
-                    hidden: false,
-                    overrides_local: false,
-                });
-            }
-        }
-        for template in &resources.templates {
-            push(ProtocolCommandInfo {
-                name: template.name.clone(),
-                description: template.description.clone().unwrap_or_default(),
-                kind: CommandKind::Template,
-                source: None,
-                argument_hint: None,
-                output_action: CommandOutputAction::SubmitToModel,
-                action: None,
-                hidden: false,
-                overrides_local: false,
-            });
-        }
-        commands.sort_by(|left, right| left.name.cmp(&right.name));
-        commands
-    }
-
     /// Effective byte budget for skill metadata rendering and truncation
     /// diagnostics.
     pub fn skills_metadata_budget(&self) -> Option<usize> {
@@ -340,10 +238,17 @@ impl RuntimeSession {
     }
 
     /// Combined, deduplicated, deterministically sorted resource diagnostics
-    /// (discovery diagnostics, unrepresented load errors, and metadata
-    /// truncation warnings).
+    /// (discovery diagnostics, unrepresented load errors, metadata truncation
+    /// warnings, and command registration diagnostics).
     pub fn resource_diagnostics(&self) -> Vec<loom_resources::ResourceDiagnostic> {
-        self.resource_snapshot().diagnostics.clone()
+        let mut diagnostics = self.resource_snapshot().diagnostics.clone();
+        let command_diagnostics = self.command_registry_diagnostics();
+        if !command_diagnostics.is_empty() {
+            diagnostics.extend(command_diagnostics);
+            loom_resources::sort_diagnostics(&mut diagnostics);
+            diagnostics.dedup();
+        }
+        diagnostics
     }
 
     /// Resource diagnostics shaped for wire protocol responses and

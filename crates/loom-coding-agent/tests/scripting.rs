@@ -739,14 +739,16 @@ async fn extension_resources_commands_and_metadata_flow_to_protocol() {
         backend
             .run_command(&session_id, "hello", "bob")
             .await
-            .unwrap(),
+            .unwrap()
+            .output,
         "hi bob"
     );
     assert_eq!(
         backend
             .run_command(&session_id, "summarize", "rust")
             .await
-            .unwrap(),
+            .unwrap()
+            .output,
         "Summarize rust in one line."
     );
     let error = backend

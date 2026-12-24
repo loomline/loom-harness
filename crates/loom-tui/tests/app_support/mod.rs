@@ -374,6 +374,7 @@ pub fn action_command(
         action: Some(action),
         hidden: false,
         overrides_local: true,
+        aliases: Vec::new(),
     }
 }
 
@@ -460,6 +461,7 @@ pub fn command(name: &str, description: &str, kind: CommandKind) -> CommandInfo 
         action: None,
         hidden: false,
         overrides_local: false,
+        aliases: Vec::new(),
     }
 }
 

@@ -678,3 +678,25 @@ loom.register_command{
         .unwrap();
     assert_eq!(user.content, vec![ContentBlock::text("prompt: world")]);
 }
+
+#[tokio::test]
+async fn slash_command_empty_submit_to_model_skips_model_turn() {
+    let (_dir, ws) = workspace();
+    write_workspace_resource(
+        &ws,
+        "prompts/blank.md",
+        "---\ndescription: Blank prompt\n---\n   \n",
+    );
+    let (mut session, provider) = session_with(&ws, trusted_config(), vec![]);
+    let mut out = Vec::new();
+    let outcome = run_headless(&mut session, "/blank", OutputFormat::Text, &mut out)
+        .await
+        .unwrap();
+    assert_eq!(outcome.end_reason, AgentEndReason::Completed);
+    assert_eq!(outcome.final_text, "");
+    assert!(out.is_empty());
+    assert!(
+        provider.requests().is_empty(),
+        "empty SubmitToModel output must skip model request"
+    );
+}

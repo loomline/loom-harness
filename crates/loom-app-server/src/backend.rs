@@ -9,7 +9,9 @@ use loom_core::{
     PendingInteraction, PermissionBroker, PermissionMode, PermissionRequest, UserInputBroker,
 };
 use loom_protocol::methods;
-use loom_protocol::results::{CommandInfo, ExtensionInfo, ModelSummary, ResourceDiagnosticInfo};
+use loom_protocol::results::{
+    CommandInfo, CommandRunResult, ExtensionInfo, ModelSummary, ResourceDiagnosticInfo,
+};
 use loom_protocol::subsession::SubsessionDescriptor;
 use loom_protocol::triggers::TriggerGroup;
 use loom_protocol::ui_descriptors::{UiDescriptor, UiRenderDescriptor, UiResourceDeclaration};
@@ -626,11 +628,18 @@ pub trait SessionBackend: Send {
         _session_id: &str,
         name: &str,
         _arguments: &str,
-    ) -> Result<String, LoomError> {
+    ) -> Result<CommandRunResult, LoomError> {
         Err(LoomError::new(
             ErrorKind::NotFound,
             format!("unknown command: {name}"),
         ))
+    }
+
+    /// Returns `true` once when the session's available command list changed
+    /// since the previous call, signalling the server to refresh cached
+    /// commands and emit a transient `commands_changed` notification.
+    fn take_commands_changed(&mut self) -> bool {
+        false
     }
 
     /// Loaded extensions for `extension/list`, with the host's reload
@@ -699,6 +708,11 @@ pub trait SessionBackend: Send {
 
     /// Optional slash-command listing and execution facet.
     fn command_facet(&self) -> Option<&dyn crate::facets::CommandFacet> {
+        None
+    }
+
+    /// Mutable access to the optional slash-command facet.
+    fn command_facet_mut(&mut self) -> Option<&mut dyn crate::facets::CommandFacet> {
         None
     }
 

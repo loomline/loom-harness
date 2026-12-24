@@ -303,7 +303,12 @@ async fn run_turn_task(
     if shared.is_deleted() {
         return;
     }
-    let commands = backend.list_commands(&shared.session_id).await;
+    let commands = if let Some(facet) = backend.command_facet_mut() {
+        facet.list_commands(&shared.session_id).await
+    } else {
+        backend.list_commands(&shared.session_id).await
+    };
+    let diagnostics = backend.resource_diagnostics();
     let extensions = if runtime.extensions_enabled {
         backend.list_extensions(&shared.session_id).await
     } else {
@@ -313,6 +318,7 @@ async fn run_turn_task(
     {
         let mut state = shared.state.lock().await;
         state.commands = Some(commands);
+        state.resource_diagnostics = Some(diagnostics);
         state.extensions = Some(extensions);
         state.models = Some(models);
     }
@@ -470,6 +476,17 @@ async fn run_turn_task(
     apply_context_info(&mut info, context_window, context_usage);
     let extension_updates = backend.take_extension_state_updates();
     let ui_updates = backend.take_ui_descriptor_updates();
+    let commands_changed = backend.take_commands_changed();
+    let refreshed_commands = if commands_changed {
+        let commands = if let Some(facet) = backend.command_facet_mut() {
+            facet.list_commands(&shared.session_id).await
+        } else {
+            backend.list_commands(&shared.session_id).await
+        };
+        Some((commands, backend.resource_diagnostics()))
+    } else {
+        None
+    };
     shared.sync_from_backend(backend.as_ref());
     let settled_reason = match &result {
         Ok(reason) => Some(reason.clone()),
@@ -497,6 +514,13 @@ async fn run_turn_task(
             state.active = None;
             state.follow_ups.clear();
         } else {
+            if let Some((commands, diagnostics)) = refreshed_commands {
+                state.commands = Some(commands);
+                state.resource_diagnostics = Some(diagnostics);
+                shared
+                    .emit_locked(&mut state, SessionEvent::CommandsChanged)
+                    .await;
+            }
             state.usage = usage;
             state.context_window = context_window;
             if info.name.is_none() {
@@ -535,7 +559,18 @@ async fn run_turn_task(
             backend.notify_settled(settled_reason, settled_error).await;
             let updates = backend.take_extension_state_updates();
             let ui_updates = backend.take_ui_descriptor_updates();
-            if !updates.is_empty() || ui_updates.is_some() {
+            let settled_commands_changed = backend.take_commands_changed();
+            let settled_commands = if settled_commands_changed {
+                let commands = if let Some(facet) = backend.command_facet_mut() {
+                    facet.list_commands(&shared.session_id).await
+                } else {
+                    backend.list_commands(&shared.session_id).await
+                };
+                Some((commands, backend.resource_diagnostics()))
+            } else {
+                None
+            };
+            if !updates.is_empty() || ui_updates.is_some() || settled_commands.is_some() {
                 let mut state = shared.state.lock().await;
                 emit_extension_state_updates_locked(&shared, &mut state, updates).await;
                 emit_ui_descriptor_updates_locked(
@@ -545,6 +580,13 @@ async fn run_turn_task(
                     ui_updates,
                 )
                 .await;
+                if let Some((commands, diagnostics)) = settled_commands {
+                    state.commands = Some(commands);
+                    state.resource_diagnostics = Some(diagnostics);
+                    shared
+                        .emit_locked(&mut state, SessionEvent::CommandsChanged)
+                        .await;
+                }
             }
         }
     }

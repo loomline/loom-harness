@@ -84,27 +84,14 @@ pub(crate) fn parse_slash_command(prompt: &str) -> Option<(&str, &str)> {
     Some((name, args))
 }
 
-pub(crate) fn is_submit_to_model_command(session: &CodingSession, name: &str) -> bool {
-    let commands = session.command_infos();
-    if let Some(command) = commands.iter().find(|command| command.name == name) {
-        return command.output_action == CommandOutputAction::SubmitToModel;
-    }
-    if name.contains(':') {
-        return false;
-    }
-    let prefixed = format!("skill:{name}");
-    commands.iter().any(|command| {
-        command.name == prefixed && command.output_action == CommandOutputAction::SubmitToModel
-    })
-}
-
 /// Run one headless turn and write its result to `out`.
 ///
 /// A prompt beginning with `/` runs the session command path first:
 /// `Display` commands (such as `/ext list`, `/mcp`, and display extension
 /// commands) print their output and exit without a model request.
 /// `SubmitToModel` commands (skills, prompt templates, `/init`, and
-/// `SubmitToModel` extension commands) expand and then run a model turn.
+/// `SubmitToModel` extension commands) expand and then run a model turn (empty
+/// `SubmitToModel` output completes without a model request).
 /// In text mode display command output is written raw (plus a trailing
 /// newline); in json mode one line
 /// `{"type":"command_result","name":"...","output":"..."}` is emitted.
@@ -122,12 +109,18 @@ pub async fn run_headless(
 ) -> Result<HeadlessOutcome, LoomError> {
     let session_id = session.session_id().to_string();
     let turn_prompt = if let Some((name, args)) = parse_slash_command(prompt) {
-        session.reload_extensions();
-        let submit_to_model = is_submit_to_model_command(session, name);
-        let output = session.run_command(name, args).await?;
-        if submit_to_model {
-            output
+        let outcome = session.run_command_outcome(name, args).await?;
+        if outcome.output_action == CommandOutputAction::SubmitToModel {
+            if outcome.output.trim().is_empty() {
+                return Ok(HeadlessOutcome {
+                    end_reason: AgentEndReason::Completed,
+                    final_text: String::new(),
+                    session_id,
+                });
+            }
+            outcome.output
         } else {
+            let output = outcome.output;
             match format {
                 OutputFormat::Text => {
                     out.write_all(output.as_bytes()).map_err(write_error)?;

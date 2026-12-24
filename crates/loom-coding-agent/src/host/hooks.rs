@@ -39,7 +39,7 @@ use crate::tools::{
     STOP_SUBAGENT_TOOL_NAME, SendMessageTool, StopSubagentTool, TimeoutTool,
 };
 
-use super::commands::coding_command_handlers;
+use super::commands::coding_command_specs;
 use super::extension_policy::CodingExtensionLoadPolicy;
 use super::plan::CodingPlanState;
 use super::rebuild::CodingRebuildHook;
@@ -525,7 +525,9 @@ pub(crate) fn build_runtime_hooks(
         );
         metadata
     });
-    hooks.command_handlers = coding_command_handlers(state, &disabled);
+    hooks = hooks
+        .with_mcp_command(false)
+        .with_command_specs(coding_command_specs(state, &disabled));
     hooks.env_keys = Some(EnvKeys::new("LOOM_MODEL", "LOOM_PROVIDER", "LOOM_BASE_URL"));
     hooks.background_input_hook = Some(Arc::new(CodingBackgroundInputHook {
         state: state.clone(),

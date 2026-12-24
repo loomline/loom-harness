@@ -90,46 +90,105 @@ impl AppState {
 
     fn dispatch_slash(&mut self, original_name: &str, arguments: &str) -> Vec<Effect> {
         let name = original_name.to_ascii_lowercase();
-        let visible = self
+        let is_local_name = matches!(
+            name.as_str(),
+            "display" | "keymap" | "vim" | "help" | "quit"
+        );
+        // Check merged visible commands first so local commands stay protected
+        // unless a server descriptor explicitly set `overrides_local: true`.
+        if let Some(command) = self
             .commands
-            .iter()
-            .find(|command| command.name.eq_ignore_ascii_case(&name))
-            .cloned();
-        if let Some(command) = visible {
-            if let Some(action) = command.action.clone() {
-                return self.dispatch_action(
-                    &command.name,
-                    &action,
-                    command.argument_hint.as_deref(),
-                    arguments,
-                );
-            }
-            if !command.local {
-                return vec![Effect::RunCommand {
-                    name: command.name,
-                    arguments: arguments.to_string(),
-                }];
-            }
-        } else if let Some(server) = self
-            .server_commands
             .iter()
             .find(|command| command.name.eq_ignore_ascii_case(&name))
             .cloned()
         {
-            if let Some(action) = server.action.clone() {
-                return self.dispatch_action(
-                    &server.name,
-                    &action,
-                    server.argument_hint.as_deref(),
-                    arguments,
-                );
+            if command.local {
+                return self.dispatch_local_slash(&name, original_name, arguments);
             }
+            return self.dispatch_server_command(command, arguments);
+        }
+        // Hidden server commands are omitted from `self.commands` but remain
+        // dispatchable by canonical name (still protecting local UI commands
+        // unless `overrides_local: true`).
+        if let Some(server) = self
+            .server_commands
+            .iter()
+            .find(|command| {
+                command.hidden
+                    && (!is_local_name || command.overrides_local)
+                    && command.name.eq_ignore_ascii_case(&name)
+            })
+            .cloned()
+        {
+            return self.dispatch_server_command(server, arguments);
+        }
+        // Surviving aliases on merged server commands (local-colliding aliases
+        // without `overrides_local` were already stripped by `merge_commands`).
+        if let Some(command) = self
+            .commands
+            .iter()
+            .find(|command| {
+                !command.local
+                    && command
+                        .aliases
+                        .iter()
+                        .any(|alias| alias.eq_ignore_ascii_case(&name))
+            })
+            .cloned()
+        {
+            return self.dispatch_server_command(command, arguments);
+        }
+        if let Some(server) = self
+            .server_commands
+            .iter()
+            .find(|command| {
+                command.hidden
+                    && (!is_local_name || command.overrides_local)
+                    && command
+                        .aliases
+                        .iter()
+                        .any(|alias| alias.eq_ignore_ascii_case(&name))
+            })
+            .cloned()
+        {
+            return self.dispatch_server_command(server, arguments);
+        }
+        if is_local_name {
+            return self.dispatch_local_slash(&name, original_name, arguments);
+        }
+        if self.method_supported(methods::COMMAND_RUN) {
             return vec![Effect::RunCommand {
-                name: server.name,
+                name: original_name.to_string(),
                 arguments: arguments.to_string(),
             }];
         }
-        match name.as_str() {
+        self.transcript
+            .push_error(format!("unknown command: /{original_name}"));
+        Vec::new()
+    }
+
+    fn dispatch_server_command(&mut self, command: SlashCommand, arguments: &str) -> Vec<Effect> {
+        if let Some(action) = command.action {
+            return self.dispatch_action(
+                &command.name,
+                &action,
+                command.argument_hint.as_deref(),
+                arguments,
+            );
+        }
+        vec![Effect::RunCommand {
+            name: command.name,
+            arguments: arguments.to_string(),
+        }]
+    }
+
+    fn dispatch_local_slash(
+        &mut self,
+        name: &str,
+        original_name: &str,
+        arguments: &str,
+    ) -> Vec<Effect> {
+        match name {
             "display" => {
                 let trimmed = arguments.trim();
                 let requested = if trimmed.is_empty() {

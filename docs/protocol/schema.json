@@ -374,8 +374,53 @@
       },
       "type": "object"
     },
+    "CommandAction": {
+      "properties": {
+        "kind": {
+          "$ref": "#/definitions/CommandActionKind"
+        },
+        "options": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "type": "object"
+    },
+    "CommandActionKind": {
+      "enum": [
+        "pick_model",
+        "pick_session",
+        "pick_thinking",
+        "pick_fork",
+        "pick_tree",
+        "attach",
+        "show_usage",
+        "new_session",
+        "rename_session",
+        "compact",
+        "inspect_subsessions",
+        "jump_pending_approval",
+        "inspect_board",
+        "inspect_artifacts"
+      ],
+      "type": "string"
+    },
     "CommandInfo": {
       "properties": {
+        "action": {
+          "$ref": "#/definitions/CommandAction"
+        },
+        "aliases": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "argument_hint": {
           "type": "string"
         },
@@ -438,6 +483,23 @@
         "submit_to_model"
       ],
       "type": "string"
+    },
+    "CommandRunResult": {
+      "properties": {
+        "command": {
+          "$ref": "#/definitions/CommandInfo"
+        },
+        "output": {
+          "type": "string"
+        },
+        "output_action": {
+          "$ref": "#/definitions/CommandOutputAction"
+        }
+      },
+      "required": [
+        "output"
+      ],
+      "type": "object"
     },
     "CompactionOutcome": {
       "enum": [
@@ -2158,6 +2220,17 @@
             "type",
             "board_id",
             "post"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "commands_changed"
+            }
+          },
+          "required": [
+            "type"
           ],
           "type": "object"
         },

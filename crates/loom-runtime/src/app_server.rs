@@ -13,7 +13,9 @@ use loom_core::{
     PermissionRequest, UserInputBroker,
 };
 use loom_policy::PermissionRule;
-use loom_protocol::results::{CommandInfo, ExtensionInfo, ModelSummary, ResourceDiagnosticInfo};
+use loom_protocol::results::{
+    CommandInfo, CommandRunResult, ExtensionInfo, ModelSummary, ResourceDiagnosticInfo,
+};
 use loom_protocol::{
     ContextUsage, ExtensionStateSnapshot, SessionInfo, SessionPlanState, SessionUsageSummary,
 };
@@ -520,7 +522,7 @@ impl SessionBackend for RuntimeSessionBackend {
     }
 
     async fn list_commands(&mut self, _session_id: &str) -> Result<Vec<CommandInfo>, LoomError> {
-        Ok(self.session.protocol_command_infos())
+        Ok(self.session.command_infos())
     }
 
     async fn run_command(
@@ -528,8 +530,12 @@ impl SessionBackend for RuntimeSessionBackend {
         _session_id: &str,
         name: &str,
         arguments: &str,
-    ) -> Result<String, LoomError> {
-        self.session.run_command(name, arguments).await
+    ) -> Result<CommandRunResult, LoomError> {
+        self.session.run_command_outcome(name, arguments).await
+    }
+
+    fn take_commands_changed(&mut self) -> bool {
+        self.session.take_commands_changed()
     }
 
     async fn list_extensions(

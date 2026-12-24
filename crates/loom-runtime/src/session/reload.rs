@@ -319,6 +319,7 @@ impl RuntimeSession {
                 self.skill_load_cache.clear();
             }
             self.last_extension_fingerprint = fingerprint;
+            self.sync_commands_changed();
             Ok(true)
         }
     }

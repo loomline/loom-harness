@@ -72,9 +72,10 @@ fn command_and_extension_results_roundtrip_with_wire_names() {
             action: None,
             hidden: false,
             overrides_local: false,
+            aliases: Vec::new(),
         },
         CommandInfo {
-            name: "rust-helper".into(),
+            name: "skill:rust-helper".into(),
             description: "Skill trigger".into(),
             kind: CommandKind::Skill,
             source: Some("skills/rust".into()),
@@ -83,6 +84,7 @@ fn command_and_extension_results_roundtrip_with_wire_names() {
             action: None,
             hidden: false,
             overrides_local: false,
+            aliases: vec!["rust-helper".into()],
         },
         CommandInfo {
             name: "init".into(),
@@ -94,6 +96,7 @@ fn command_and_extension_results_roundtrip_with_wire_names() {
             action: None,
             hidden: false,
             overrides_local: false,
+            aliases: Vec::new(),
         },
         CommandInfo {
             name: "help".into(),
@@ -105,6 +108,7 @@ fn command_and_extension_results_roundtrip_with_wire_names() {
             action: None,
             hidden: false,
             overrides_local: false,
+            aliases: Vec::new(),
         },
     ];
     let list = CommandListResult {
@@ -130,21 +134,50 @@ fn command_and_extension_results_roundtrip_with_wire_names() {
         vec!["display", "submit_to_model", "submit_to_model", "display"]
     );
     assert!(value["commands"][0].get("argument_hint").is_none());
+    assert!(value["commands"][0].get("aliases").is_none());
     assert!(value["commands"][2].get("source").is_none());
     assert!(value["commands"][0].get("hidden").is_none());
     assert!(value["commands"][0].get("overrides_local").is_none());
     assert_eq!(value["commands"][1]["argument_hint"], "<target>");
+    assert_eq!(value["commands"][1]["aliases"], json!(["rust-helper"]));
     let decoded: CommandListResult = serde_json::from_value(value).unwrap();
     assert_eq!(decoded, list);
 
+    // Older command/run responses carrying only `output` still deserialize
+    // cleanly with `command: None` and `output_action: Display`.
+    let legacy_run: CommandRunResult = serde_json::from_value(json!({"output": "done"})).unwrap();
+    assert_eq!(
+        legacy_run,
+        CommandRunResult {
+            output: "done".into(),
+            command: None,
+            output_action: CommandOutputAction::Display,
+        }
+    );
+
     let run = CommandRunResult {
-        output: "done".into(),
+        output: "expanded skill".into(),
+        command: Some(commands[1].clone()),
+        output_action: CommandOutputAction::SubmitToModel,
     };
     let value = serde_json::to_value(&run).unwrap();
-    assert_eq!(value, json!({"output": "done"}));
+    assert_eq!(value["output"], "expanded skill");
+    assert_eq!(value["output_action"], "submit_to_model");
+    assert_eq!(value["command"]["name"], "skill:rust-helper");
+    assert_eq!(value["command"]["aliases"], json!(["rust-helper"]));
     assert_eq!(
         serde_json::from_value::<CommandRunResult>(value).unwrap(),
         run
+    );
+
+    // CommandsChanged is a transient live-only event.
+    let changed = SessionEvent::CommandsChanged;
+    assert!(changed.is_transient());
+    let changed_value = serde_json::to_value(&changed).unwrap();
+    assert_eq!(changed_value, json!({"type": "commands_changed"}));
+    assert_eq!(
+        serde_json::from_value::<SessionEvent>(changed_value).unwrap(),
+        SessionEvent::CommandsChanged
     );
 
     let listing = ExtensionListResult {

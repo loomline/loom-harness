@@ -244,7 +244,8 @@ loom.register_command{
         backend
             .run_command(&session_id, "mcp", "list")
             .await
-            .unwrap(),
+            .unwrap()
+            .output,
         "lua-mcp:list"
     );
 }

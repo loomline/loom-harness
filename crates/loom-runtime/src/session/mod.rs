@@ -9,6 +9,7 @@
 
 pub mod activation;
 pub mod build;
+pub mod commands;
 pub mod compaction;
 pub mod extensions;
 pub(crate) mod extensions_load;
@@ -61,6 +62,11 @@ use crate::services::{SessionOptions, SessionServices};
 use build::{PromptCapture, session_scope, tool_names_from_definitions};
 
 pub use activation::{TOOLKIT_ACTIVATION_KEY, TOOLKIT_METADATA_NAMESPACE};
+pub use commands::{
+    CommandContext, CommandExecution, CommandExecutionOutcome, CommandRegistry, CommandSpec,
+    ResolvedCommandCatalog, RuntimeCommandHandler, StatelessCommandAdapter,
+    is_reserved_skill_prefix,
+};
 pub use compaction::{
     RuntimeCompactionHandler, latest_relevant_usage, latest_relevant_usage_and_delta,
     should_compact_for_threshold,
@@ -171,6 +177,8 @@ pub struct RuntimeSession {
     pub(crate) last_extension_fingerprint: Option<u64>,
     pub(crate) last_hook_audit_seq: Arc<Mutex<u64>>,
     pub(crate) obs_context_observer_installed: bool,
+    pub(crate) commands_changed: bool,
+    pub(crate) last_command_list: Vec<loom_protocol::results::CommandInfo>,
     pub(crate) shutdown_called: bool,
 }
 
@@ -570,6 +578,8 @@ impl RuntimeSession {
             last_extension_fingerprint,
             last_hook_audit_seq: Arc::new(Mutex::new(0)),
             obs_context_observer_installed,
+            commands_changed: false,
+            last_command_list: Vec::new(),
             shutdown_called: false,
         };
         if !initial_entries {
@@ -579,6 +589,7 @@ impl RuntimeSession {
             session.activated_tools = tools;
         }
         session.rebuild_agent()?;
+        session.last_command_list = session.command_infos();
         if initial_entries {
             let definitions = session.toolkit.active_definitions();
             append_initial_entries(

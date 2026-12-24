@@ -31,6 +31,8 @@ pub struct SlashCommand {
     pub hidden: bool,
     /// Whether a server descriptor may replace a client-local command.
     pub overrides_local: bool,
+    /// Optional non-canonical aliases that resolve to this command.
+    pub aliases: Vec<String>,
     /// True for client-local UI controls.
     pub local: bool,
 }
@@ -48,6 +50,7 @@ impl SlashCommand {
             action: None,
             hidden: false,
             overrides_local: false,
+            aliases: Vec::new(),
             local: false,
         }
     }
@@ -77,6 +80,7 @@ impl SlashCommand {
         command.action = info.action.clone();
         command.hidden = info.hidden;
         command.overrides_local = info.overrides_local;
+        command.aliases = info.aliases.clone();
         command
     }
 }
@@ -105,10 +109,25 @@ pub fn merge_commands(
     builtins: Vec<SlashCommand>,
     server: impl IntoIterator<Item = SlashCommand>,
 ) -> Vec<SlashCommand> {
+    let local_names: Vec<String> = builtins
+        .iter()
+        .filter(|command| command.local)
+        .map(|command| command.name.to_ascii_lowercase())
+        .collect();
     let mut merged = builtins;
-    for command in server {
+    for mut command in server {
+        if !command.overrides_local && !command.aliases.is_empty() {
+            command.aliases.retain(|alias| {
+                !local_names
+                    .iter()
+                    .any(|local| local.eq_ignore_ascii_case(alias))
+            });
+        }
         if command.hidden {
-            merged.retain(|existing| !existing.name.eq_ignore_ascii_case(&command.name));
+            merged.retain(|existing| {
+                !existing.name.eq_ignore_ascii_case(&command.name)
+                    || (existing.local && !command.overrides_local)
+            });
             continue;
         }
         match merged
@@ -230,10 +249,22 @@ impl SlashPalette {
         let mut substring = Vec::new();
         for command in &self.commands {
             let name = command.name.to_lowercase();
-            if name.starts_with(&needle) {
+            let prefix_match = name.starts_with(&needle)
+                || command
+                    .aliases
+                    .iter()
+                    .any(|alias| alias.to_lowercase().starts_with(&needle));
+            if prefix_match {
                 prefix.push(command.clone());
-            } else if name.contains(&needle) {
-                substring.push(command.clone());
+            } else {
+                let substring_match = name.contains(&needle)
+                    || command
+                        .aliases
+                        .iter()
+                        .any(|alias| alias.to_lowercase().contains(&needle));
+                if substring_match {
+                    substring.push(command.clone());
+                }
             }
         }
         prefix.extend(substring);

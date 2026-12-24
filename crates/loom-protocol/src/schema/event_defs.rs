@@ -359,12 +359,42 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                 &["board_id", "post"],
                 vec![("board_id", string()), ("post", reference("BoardPostDto"))],
             ),
+            event_variant("commands_changed", &[], vec![]),
             event_variant("custom", &[], vec![("data", any())]),
         ]),
     );
     add(
         "CommandOutputAction",
         enum_strings(&["display", "submit_to_model"]),
+    );
+    add(
+        "CommandActionKind",
+        enum_strings(&[
+            "pick_model",
+            "pick_session",
+            "pick_thinking",
+            "pick_fork",
+            "pick_tree",
+            "attach",
+            "show_usage",
+            "new_session",
+            "rename_session",
+            "compact",
+            "inspect_subsessions",
+            "jump_pending_approval",
+            "inspect_board",
+            "inspect_artifacts",
+        ]),
+    );
+    add(
+        "CommandAction",
+        object(
+            &["kind"],
+            vec![
+                ("kind", reference("CommandActionKind")),
+                ("options", array(string())),
+            ],
+        ),
     );
     add(
         "CommandInfo",
@@ -380,8 +410,21 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                 ("source", string()),
                 ("argument_hint", string()),
                 ("output_action", reference("CommandOutputAction")),
+                ("action", reference("CommandAction")),
                 ("hidden", boolean()),
                 ("overrides_local", boolean()),
+                ("aliases", array(string())),
+            ],
+        ),
+    );
+    add(
+        "CommandRunResult",
+        object(
+            &["output"],
+            vec![
+                ("output", string()),
+                ("command", reference("CommandInfo")),
+                ("output_action", reference("CommandOutputAction")),
             ],
         ),
     );

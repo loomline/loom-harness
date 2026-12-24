@@ -470,6 +470,7 @@ fn session_event_variants_and_samples_match_definitions() {
         ("ui_resources", vec![]),
         ("subsession_updated", vec!["descriptor"]),
         ("board_posted", vec!["board_id", "post"]),
+        ("commands_changed", vec![]),
         ("custom", vec![]),
     ];
     let variants = schema["definitions"]["SessionEvent"]["oneOf"]
@@ -542,11 +543,12 @@ fn session_event_variants_and_samples_match_definitions() {
         event_params(SessionEvent::UiResources {
             ui_resources: vec![sample_resource()],
         }),
+        event_params(SessionEvent::CommandsChanged),
     ];
     for sample in &samples {
         validate_definition(&schema, "SessionEventParams", sample);
     }
-    let descriptor_event = &samples[samples.len() - 2];
+    let descriptor_event = &samples[samples.len() - 3];
     assert_eq!(descriptor_event["event"]["type"], "ui_descriptors");
     assert_eq!(
         descriptor_event["event"]["descriptors"][0]["slot"],
@@ -556,34 +558,59 @@ fn session_event_variants_and_samples_match_definitions() {
         descriptor_event["event"]["render_descriptors"][0]["kind"],
         "entry"
     );
-    let resource_event = samples.last().unwrap();
+    let resource_event = &samples[samples.len() - 2];
     assert_eq!(resource_event["event"]["type"], "ui_resources");
     assert_eq!(
         resource_event["event"]["ui_resources"][0]["uri"],
         "ui://ext/dashboard"
     );
+    let commands_changed_event = samples.last().unwrap();
+    assert_eq!(commands_changed_event["event"]["type"], "commands_changed");
 }
 
 #[test]
 fn command_descriptor_output_action_fields_match_schema() {
-    use loom_protocol::results::{CommandInfo, CommandKind, CommandOutputAction};
+    use loom_protocol::results::{
+        CommandAction, CommandActionKind, CommandInfo, CommandKind, CommandOutputAction,
+        CommandRunResult,
+    };
     let schema = protocol_schema();
     let command = CommandInfo {
-        name: "review".into(),
+        name: "skill:review".into(),
         description: "Review code".into(),
-        kind: CommandKind::Template,
+        kind: CommandKind::Skill,
         source: Some("skills/review".into()),
         argument_hint: Some("[path]".into()),
         output_action: CommandOutputAction::SubmitToModel,
-        action: None,
+        action: Some(CommandAction::with_options(
+            CommandActionKind::PickThinking,
+            ["low", "high"],
+        )),
         hidden: true,
         overrides_local: true,
+        aliases: vec!["review".into()],
     };
     let value = serde_json::to_value(&command).unwrap();
     assert_eq!(value["output_action"], "submit_to_model");
     assert_eq!(value["hidden"], true);
     assert_eq!(value["overrides_local"], true);
+    assert_eq!(value["aliases"], json!(["review"]));
     validate_definition(&schema, "CommandInfo", &value);
+    validate_definition(
+        &schema,
+        "CommandRunResult",
+        &serde_json::to_value(CommandRunResult {
+            output: "expanded".into(),
+            command: Some(command.clone()),
+            output_action: CommandOutputAction::SubmitToModel,
+        })
+        .unwrap(),
+    );
+    validate_definition(
+        &schema,
+        "SessionEvent",
+        &serde_json::to_value(loom_protocol::SessionEvent::CommandsChanged).unwrap(),
+    );
     validate_definition(
         &schema,
         "CommandListResult",

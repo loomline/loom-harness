@@ -142,11 +142,11 @@ async fn builtin_mcp_command_flows_through_app_server_command_methods() {
     assert_eq!(mcp.kind, CommandKind::Extension);
     assert_eq!(mcp.source.as_deref(), Some("builtin"));
 
-    let output = backend
+    let result = backend
         .run_command(&session_id, "mcp", "list")
         .await
         .unwrap();
-    assert!(output.contains("mcp.json"), "{output}");
+    assert!(result.output.contains("mcp.json"), "{}", result.output);
 
     let (_, extensions) = backend.list_extensions(&session_id).await.unwrap();
     assert!(

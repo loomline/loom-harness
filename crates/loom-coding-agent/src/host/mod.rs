@@ -968,57 +968,36 @@ impl CodingHostSession {
         session.run_wake_turn(input, cancel, on_event).await
     }
 
-    /// Run a command through extension commands, coding built-in handlers,
-    /// `/mcp`, skills, and templates. External extension commands win over
-    /// same-named coding built-ins.
-    pub async fn run_command(&mut self, name: &str, args: &str) -> Result<String, LoomError> {
-        let session = self.backend.session_mut();
-        session.reload_extensions();
-        if let Some(skill_name) = name.strip_prefix("skill:") {
-            return commands::run_skill_prefix_command(session, skill_name, args).await;
-        }
-        if let Some(output) =
-            commands::run_extension_only_command(session, &self.state, name, args).await?
-        {
-            return Ok(output);
-        }
-        let disabled = self.state.disabled_builtins();
-        if let Some(output) =
-            commands::run_host_builtin_command(session, &self.state, &disabled, name, args).await?
-        {
-            return Ok(output);
-        }
-        if session.skills_config().enabled
-            && let Some(skill) = session.resources().skill(name)
-            && !skill.disable_slash_command
-        {
-            return session.expand_skill_for_command(skill, args).await;
-        }
-        if let Some(template) = session.resources().template(name) {
-            return Ok(template.render_args(args));
-        }
-        Err(LoomError::new(
-            loom_core::ErrorKind::NotFound,
-            format!("unknown command: {name}"),
-        ))
-    }
-
-    /// Run only an external extension command or the built-in `/mcp` command,
-    /// returning `Ok(None)` when neither defines `name`.
-    pub async fn run_extension_command(
+    /// Run a command through the unified runtime [`loom_runtime::CommandRegistry`],
+    /// returning the full [`loom_protocol::results::CommandRunResult`].
+    pub async fn run_command_outcome(
         &mut self,
         name: &str,
         args: &str,
-    ) -> Result<Option<String>, LoomError> {
-        let session = self.backend.session_mut();
-        session.reload_extensions();
-        commands::run_extension_only_command(session, &self.state, name, args).await
+    ) -> Result<loom_protocol::results::CommandRunResult, LoomError> {
+        self.backend
+            .session_mut()
+            .run_command_outcome(name, args)
+            .await
+    }
+
+    /// Run a command through the unified runtime [`loom_runtime::CommandRegistry`]
+    /// and return its output text.
+    pub async fn run_command(&mut self, name: &str, args: &str) -> Result<String, LoomError> {
+        self.run_command_outcome(name, args)
+            .await
+            .map(|result| result.output)
+    }
+
+    /// Look up a command descriptor by canonical name or registered alias.
+    pub fn resolve_command_info(&self, name: &str) -> Option<loom_protocol::results::CommandInfo> {
+        self.backend.session().resolve_command_info(name)
     }
 
     /// Protocol command listing for extensions, coding built-ins, skills, and
     /// templates.
     pub fn command_infos(&self) -> Vec<loom_protocol::results::CommandInfo> {
-        commands::host_command_infos(self.backend.session(), &self.state)
+        self.backend.session().command_infos()
     }
 
     /// Loaded built-in and extension metadata and generation.

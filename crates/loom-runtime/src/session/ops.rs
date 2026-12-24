@@ -1,7 +1,6 @@
 //! Session operations: model switching, commands, reload, branching,
 //! compaction, and metadata.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use loom_compaction::CompactionHandler;
@@ -9,8 +8,7 @@ use loom_core::{
     CancellationToken, CompactionTrigger, ErrorKind, LoomError, PermissionBroker, PermissionMode,
 };
 #[cfg(feature = "extensions")]
-use loom_ext::abi::{CommandContext, LifecycleEvent, SessionMutation};
-use loom_protocol::results::CommandInfo;
+use loom_ext::abi::{LifecycleEvent, SessionMutation};
 use loom_session::{
     EntryId, EntryKind, SessionEntry, SessionTree, add_session_label, clear_session_name,
     fork_with_summary_with_budget, remove_session_label, remove_session_metadata, session_labels,
@@ -202,115 +200,6 @@ impl RuntimeSession {
         self.reload_extensions_internal()
     }
 
-    /// Commands contributed by the composite extension host.
-    pub fn extension_commands(&self) -> Vec<CommandInfo> {
-        #[cfg_attr(not(feature = "extensions"), allow(unused_mut))]
-        let mut commands = Vec::new();
-        #[cfg(feature = "extensions")]
-        if let Some(composite) = &self.composite_host {
-            for command in composite.contributions().commands() {
-                let spec = command.spec();
-                commands.push(CommandInfo {
-                    name: spec.name,
-                    description: spec.description.unwrap_or_default(),
-                    kind: loom_protocol::results::CommandKind::Extension,
-                    source: None,
-                    argument_hint: spec.argument_hint,
-                    output_action: match spec.output_mode {
-                        loom_ext::abi::CommandOutputMode::SubmitToModel => {
-                            loom_protocol::results::CommandOutputAction::SubmitToModel
-                        }
-                        loom_ext::abi::CommandOutputMode::Display
-                        | loom_ext::abi::CommandOutputMode::Silent => {
-                            loom_protocol::results::CommandOutputAction::Display
-                        }
-                    },
-                    action: None,
-                    hidden: spec.hidden,
-                    overrides_local: spec.overrides_local,
-                });
-            }
-        }
-        commands
-    }
-
-    /// Available commands: extension commands, then host command handlers,
-    /// then resource skills (`skill:<name>`) and templates. Later duplicates
-    /// are skipped so the first (highest precedence) registration owns the name.
-    pub fn command_infos(&self) -> Vec<CommandInfo> {
-        use loom_protocol::results::{CommandKind, CommandOutputAction};
-        let mut commands = Vec::new();
-        let mut seen = HashSet::new();
-        let mut push = |info: CommandInfo| {
-            if seen.insert(info.name.clone()) {
-                commands.push(info);
-            }
-        };
-        for command in self.extension_commands() {
-            push(command);
-        }
-        for (name, handler) in &self.hook_config.command_handlers {
-            push(CommandInfo {
-                name: name.clone(),
-                description: handler.description().to_string(),
-                kind: CommandKind::Extension,
-                source: None,
-                argument_hint: None,
-                output_action: CommandOutputAction::Display,
-                action: None,
-                hidden: false,
-                overrides_local: false,
-            });
-        }
-        #[cfg(feature = "mcp")]
-        if self.mcp.is_some() {
-            push(CommandInfo {
-                name: "mcp".to_string(),
-                description: crate::mcp::MCP_COMMAND_DESCRIPTION.to_string(),
-                kind: CommandKind::Extension,
-                source: None,
-                argument_hint: None,
-                output_action: CommandOutputAction::Display,
-                action: None,
-                hidden: false,
-                overrides_local: false,
-            });
-        }
-        let resources = self.resource_snapshot.resources();
-        if self.hook_config.skills_config.enabled {
-            for skill in &resources.skills {
-                if skill.disable_slash_command {
-                    continue;
-                }
-                push(CommandInfo {
-                    name: format!("skill:{}", skill.name),
-                    description: skill.description.clone(),
-                    kind: CommandKind::Skill,
-                    source: Some(format!("skills/{}", skill.name)),
-                    argument_hint: None,
-                    output_action: CommandOutputAction::SubmitToModel,
-                    action: None,
-                    hidden: false,
-                    overrides_local: false,
-                });
-            }
-        }
-        for template in &resources.templates {
-            push(CommandInfo {
-                name: template.name.clone(),
-                description: template.description.clone().unwrap_or_default(),
-                kind: CommandKind::Template,
-                source: None,
-                argument_hint: None,
-                output_action: CommandOutputAction::SubmitToModel,
-                action: None,
-                hidden: false,
-                overrides_local: false,
-            });
-        }
-        commands
-    }
-
     /// Drain extension load/runtime errors and newly observed resource errors.
     pub fn take_extension_errors(&mut self) -> Vec<String> {
         let mut errors = std::mem::take(&mut self.extension_errors);
@@ -333,81 +222,6 @@ impl RuntimeSession {
         errors
     }
 
-    /// Run an extension command, host command handler, built-in `/mcp`, skill
-    /// body, or prompt template. Drains queued extension session controls
-    /// before returning. Unknown names return `ErrorKind::NotFound`.
-    pub async fn run_command(&mut self, name: &str, args: &str) -> Result<String, LoomError> {
-        self.reload_extensions();
-        let result = self.run_command_inner(name, args).await;
-        self.process_controls_keep_result(result).await
-    }
-
-    async fn run_command_inner(&mut self, name: &str, args: &str) -> Result<String, LoomError> {
-        let resources = self.resource_snapshot.resources();
-        if let Some(skill_name) = name.strip_prefix("skill:") {
-            if !self.hook_config.skills_config.enabled {
-                return Err(LoomError::new(
-                    ErrorKind::NotFound,
-                    format!("unknown skill: {skill_name}"),
-                ));
-            }
-            return match resources.skill(skill_name) {
-                Some(skill) if !skill.disable_slash_command => {
-                    self.expand_skill_for_command(skill, args).await
-                }
-                Some(_) => Err(LoomError::new(
-                    ErrorKind::InvalidRequest,
-                    format!("skill `{skill_name}` has disable-slash-command set"),
-                )),
-                None => Err(LoomError::new(
-                    ErrorKind::NotFound,
-                    format!("unknown skill: {skill_name}"),
-                )),
-            };
-        }
-        #[cfg(feature = "extensions")]
-        if let Some(composite) = self.composite_host.clone() {
-            let matching = composite
-                .contributions()
-                .commands()
-                .find(|command| command.spec().name == name)
-                .cloned();
-            if let Some(command) = matching {
-                let scope = self.main_scope();
-                let outcome = command
-                    .execute(
-                        args,
-                        CommandContext {
-                            scope,
-                            cancel: CancellationToken::new(),
-                        },
-                    )
-                    .await?;
-                return Ok(outcome.output.unwrap_or_default());
-            }
-        }
-        if let Some(handler) = self.hook_config.command_handlers.get(name) {
-            return handler.handle(args).await;
-        }
-        #[cfg(feature = "mcp")]
-        if name == "mcp" && self.mcp.is_some() {
-            return Ok(self.handle_mcp_command(args).await?.output);
-        }
-        if self.hook_config.skills_config.enabled
-            && let Some(skill) = resources.skill(name)
-            && !skill.disable_slash_command
-        {
-            return self.expand_skill_for_command(skill, args).await;
-        }
-        if let Some(template) = resources.template(name) {
-            return Ok(template.render_args(args));
-        }
-        Err(LoomError::new(
-            ErrorKind::NotFound,
-            format!("unknown command: {name}"),
-        ))
-    }
-
     /// Handle `/mcp [list|add|remove|disable|enable|reload]` for this session
     /// and rebuild the agent when the tool set changes.
     #[cfg(feature = "mcp")]
@@ -424,6 +238,7 @@ impl RuntimeSession {
         let outcome = manager.handle_command(arg).await?;
         if outcome.changed {
             self.rebuild_agent()?;
+            self.sync_commands_changed();
         }
         Ok(outcome)
     }

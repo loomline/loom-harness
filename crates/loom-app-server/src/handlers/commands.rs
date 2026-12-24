@@ -1,19 +1,21 @@
 use std::sync::Arc;
 
 use loom_core::LoomError;
+use loom_protocol::SessionEvent;
 use loom_protocol::error_codes;
 use loom_protocol::jsonrpc::{Request, RpcError};
 use loom_protocol::params::{
     CommandListParams, CommandRunParams, ExtensionListParams, ExtensionReloadParams,
 };
 use loom_protocol::results::{
-    CommandListResult, CommandRunResult, ExtensionListResult, ExtensionReloadResult,
+    CommandInfo, CommandListResult, CommandRunResult, ExtensionListResult, ExtensionReloadResult,
 };
 use serde_json::Value;
 
 use super::control::ensure_idle;
 use super::session::load_or_get;
 use super::{parse_params, to_value};
+use crate::backend::SessionBackend;
 use crate::error::map_loom_error;
 use crate::runtime::{
     apply_context_info, emit_extension_state_updates_locked, emit_ui_descriptor_updates_locked,
@@ -25,6 +27,30 @@ fn map_backend_error(error: LoomError) -> RpcError {
     map_loom_error(error, error_codes::INTERNAL_ERROR)
 }
 
+async fn backend_list_commands(
+    backend: &mut dyn SessionBackend,
+    session_id: &str,
+) -> Result<Vec<CommandInfo>, LoomError> {
+    if let Some(facet) = backend.command_facet_mut() {
+        facet.list_commands(session_id).await
+    } else {
+        backend.list_commands(session_id).await
+    }
+}
+
+async fn backend_run_command(
+    backend: &mut dyn SessionBackend,
+    session_id: &str,
+    name: &str,
+    arguments: &str,
+) -> Result<CommandRunResult, LoomError> {
+    if let Some(facet) = backend.command_facet_mut() {
+        facet.run_command(session_id, name, arguments).await
+    } else {
+        backend.run_command(session_id, name, arguments).await
+    }
+}
+
 pub(super) async fn command_list(
     state: &Arc<ConnectionState>,
     request: &Request,
@@ -33,7 +59,7 @@ pub(super) async fn command_list(
     let runtime = load_or_get(state, &params.session_id).await?;
     let session_id = runtime.shared.session_id.clone();
     let (result, diagnostics) = if let Ok(mut backend) = runtime.backend.try_lock() {
-        let result = backend.list_commands(&session_id).await;
+        let result = backend_list_commands(backend.as_mut(), &session_id).await;
         let diagnostics = backend.resource_diagnostics();
         drop(backend);
         let mut runtime_state = runtime.shared.state.lock().await;
@@ -52,7 +78,7 @@ pub(super) async fn command_list(
             Some(result) => (result, cached_diagnostics.unwrap_or_default()),
             None => {
                 let mut backend = runtime.backend.lock().await;
-                let result = backend.list_commands(&session_id).await;
+                let result = backend_list_commands(backend.as_mut(), &session_id).await;
                 let diagnostics = backend.resource_diagnostics();
                 drop(backend);
                 let mut runtime_state = runtime.shared.state.lock().await;
@@ -88,10 +114,38 @@ pub(super) async fn command_run(
     let session_id = runtime.shared.session_id.clone();
     let mut backend = runtime.backend.lock().await;
     ensure_idle(&runtime, "cannot run a command while a turn is running").await?;
-    let output = backend
-        .run_command(&session_id, &params.name, &params.arguments)
-        .await
-        .map_err(map_backend_error)?;
+    let run_result = backend_run_command(
+        backend.as_mut(),
+        &session_id,
+        &params.name,
+        &params.arguments,
+    )
+    .await;
+    let commands_changed = backend.take_commands_changed();
+    let result = match run_result {
+        Ok(result) => result,
+        Err(error) => {
+            if commands_changed {
+                let commands = backend_list_commands(backend.as_mut(), &session_id).await;
+                let diagnostics = backend.resource_diagnostics();
+                drop(backend);
+                let mut runtime_state = runtime.shared.state.lock().await;
+                runtime_state.commands = Some(commands);
+                runtime_state.resource_diagnostics = Some(diagnostics);
+                if !runtime.shared.is_deleted() && !runtime.shared.is_deleting() {
+                    runtime
+                        .shared
+                        .emit_locked(&mut runtime_state, SessionEvent::CommandsChanged)
+                        .await;
+                }
+            } else {
+                drop(backend);
+            }
+            return Err(map_backend_error(error));
+        }
+    };
+    let commands = backend_list_commands(backend.as_mut(), &session_id).await;
+    let diagnostics = backend.resource_diagnostics();
     let context_usage = backend.context_usage();
     let context_window = backend.context_window();
     let mut info = backend.session_info();
@@ -99,9 +153,11 @@ pub(super) async fn command_run(
     let extension_updates = backend.take_extension_state_updates();
     let ui_updates = backend.take_ui_descriptor_updates();
     drop(backend);
-    let value = to_value(CommandRunResult { output })?;
+    let value = to_value(result)?;
     {
         let mut runtime_state = runtime.shared.state.lock().await;
+        runtime_state.commands = Some(commands);
+        runtime_state.resource_diagnostics = Some(diagnostics);
         emit_extension_state_updates_locked(&runtime.shared, &mut runtime_state, extension_updates)
             .await;
         emit_ui_descriptor_updates_locked(
@@ -126,6 +182,12 @@ pub(super) async fn command_run(
                 .shared
                 .update_info_locked(&mut runtime_state, info)
                 .await;
+            if commands_changed {
+                runtime
+                    .shared
+                    .emit_locked(&mut runtime_state, SessionEvent::CommandsChanged)
+                    .await;
+            }
         }
         if let Some(key) = params.client_request_id {
             runtime_state.idempotency.insert(key, value.clone());
@@ -178,7 +240,8 @@ pub(super) async fn extension_reload(
     ensure_idle(&runtime, "cannot reload extensions while a turn is running").await?;
     let reloaded = backend.reload_extensions();
     let diagnostics = backend.resource_diagnostics();
-    let commands = backend.list_commands(&session_id).await;
+    let commands = backend_list_commands(backend.as_mut(), &session_id).await;
+    let commands_changed = backend.take_commands_changed();
     let extensions = backend.list_extensions(&session_id).await;
     let models = backend.models();
     let context_usage = backend.context_usage();
@@ -246,6 +309,12 @@ pub(super) async fn extension_reload(
                 runtime.extension_ui.as_ref(),
             )
             .await;
+        }
+        if commands_changed && !runtime.shared.is_deleted() && !runtime.shared.is_deleting() {
+            runtime
+                .shared
+                .emit_locked(&mut runtime_state, SessionEvent::CommandsChanged)
+                .await;
         }
     }
     to_value(ExtensionReloadResult {

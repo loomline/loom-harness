@@ -77,11 +77,14 @@ pub use loom_resources::{
 pub use loom_runtime::PackageValidator;
 pub use loom_runtime::SessionEventSink;
 pub use loom_runtime::{
-    Clock, CommandHandler, DiagnosticSnapshot, InMemoryObservabilitySink, JsonlObservabilitySink,
-    ProviderBuildRequest, RuntimeConfig, RuntimeHooks, RuntimeSession,
-    SessionEventSink as EventSink, SessionOptions, SessionPaths, SessionPlanState, SessionServices,
-    SimplePlanState, SkillsRuntimeConfig, SystemClock, build_catalog_with_base, build_skill_tool,
-    build_skill_tool_from_handle, options_api_key_store, validate_providers_with_factory,
+    Clock, CommandContext, CommandExecution, CommandExecutionOutcome, CommandHandler,
+    CommandRegistry, CommandSpec, DiagnosticSnapshot, InMemoryObservabilitySink,
+    JsonlObservabilitySink, ProviderBuildRequest, ResolvedCommandCatalog, RuntimeCommandHandler,
+    RuntimeConfig, RuntimeHooks, RuntimeSession, SessionEventSink as EventSink, SessionOptions,
+    SessionPaths, SessionPlanState, SessionServices, SimplePlanState, SkillsRuntimeConfig,
+    StatelessCommandAdapter, SystemClock, build_catalog_with_base, build_skill_tool,
+    build_skill_tool_from_handle, is_reserved_skill_prefix, options_api_key_store,
+    validate_providers_with_factory,
 };
 #[cfg(feature = "extensions")]
 pub use loom_runtime::{

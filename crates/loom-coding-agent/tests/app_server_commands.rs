@@ -131,6 +131,7 @@ async fn command_methods_match_repl_resolution_over_app_server() {
     assert_eq!(skill["kind"], "skill");
     assert_eq!(skill["description"], "Review changes");
     assert_eq!(skill["output_action"], "submit_to_model");
+    assert_eq!(skill["aliases"], json!(["review"]));
     let template = entry("summarize");
     assert_eq!(template["kind"], "template");
     assert_eq!(template["description"], "Summarize a topic");
@@ -333,6 +334,9 @@ async fn command_methods_match_repl_resolution_over_app_server() {
             json!({"session_id": session_id, "name": "review", "arguments": "src/lib.rs"}),
         )
         .await;
+    assert_eq!(skill_result["output_action"], "submit_to_model");
+    assert_eq!(skill_result["command"]["name"], "skill:review");
+    assert_eq!(skill_result["command"]["aliases"], json!(["review"]));
     let skill_output = skill_result["output"].as_str().expect("skill output");
     assert!(skill_output.contains("Skill directory:"), "{skill_output}");
     assert!(

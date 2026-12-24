@@ -202,10 +202,10 @@ fn prepared_parts_expose_coding_runtime_configuration_and_mcp_paths() {
     assert!(parts.hooks.extension_load_policy.is_some());
     assert!(!parts.hooks.rebuild_hooks.is_empty());
     assert!(parts.hooks.shutdown_hook.is_some());
-    for command in ["init", "mode", "plan", "ext"] {
+    for command in ["init", "mode", "plan", "ext", "mcp", "model", "compact"] {
         assert!(
-            parts.hooks.command_handlers.contains_key(command),
-            "missing command handler `{command}`"
+            parts.hooks.command_specs.contains_key(command),
+            "missing command spec `{command}`"
         );
     }
     let group_names: Vec<String> = parts

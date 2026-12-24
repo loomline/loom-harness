@@ -17,6 +17,7 @@ use loom_core::{
     PermissionMode, PermissionRequest, PromptSection, RequestProjector, Tool, ToolDefinition,
     ToolGroup,
 };
+use loom_protocol::results::CommandInfo;
 use loom_resources::{
     ResourceFilterSet, ResourceSet, ResourceSnapshotHandle, SkillBodyReader, SkillIndexRenderer,
     SkillLoadCache,
@@ -39,6 +40,7 @@ use crate::permission::PermissionOverlay;
 use crate::prompt::PromptParts;
 use crate::tools::{ContextToolsConfig, HandleAccessPolicy, ToolOverlayPolicy, ToolSearchIndex};
 
+use super::commands::CommandSpec;
 use super::seams::{
     BackgroundInputHook, ExtensionLoadPolicy, ModelConfigValidator, RebuildHook, SessionSwitchHook,
     ShutdownHook,
@@ -238,7 +240,14 @@ pub struct RuntimeHooks {
     pub host_ui_descriptors: Option<HostUiDescriptorsProvider>,
     /// Host-provided extension feature names advertised as `feature:<name>`.
     pub extension_features: Vec<String>,
+    /// Rich command registrations (`RuntimeCommandHandler` or `ActionOnly`)
+    /// resolved through [`crate::CommandRegistry`].
+    pub command_specs: BTreeMap<String, CommandSpec>,
     pub command_handlers: BTreeMap<String, Arc<dyn CommandHandler>>,
+    /// Whether the runtime automatically registers the built-in `/mcp` command
+    /// when MCP is configured. Set to `false` when the host registers or
+    /// disables `/mcp` explicitly.
+    pub register_mcp_command: bool,
     /// Explicit compaction handler for the middleware; wins over the generic
     /// session-backed summarizer handler.
     pub compaction_handler: Option<Arc<dyn CompactionHandler>>,
@@ -349,7 +358,9 @@ impl Default for RuntimeHooks {
             scope_metadata_provider: None,
             host_ui_descriptors: None,
             extension_features: Vec::new(),
+            command_specs: BTreeMap::new(),
             command_handlers: BTreeMap::new(),
+            register_mcp_command: true,
             compaction_handler: None,
             session_compaction: false,
             env_keys: None,
@@ -537,6 +548,35 @@ impl RuntimeHooks {
         handler: Arc<dyn CommandHandler>,
     ) -> Self {
         self.command_handlers.insert(name.into(), handler);
+        self
+    }
+
+    /// Register one rich [`CommandSpec`] (stateful handler or frontend-only
+    /// action descriptor).
+    pub fn with_command_spec(mut self, spec: CommandSpec) -> Self {
+        self.command_specs
+            .insert(spec.descriptor.name.clone(), spec);
+        self
+    }
+
+    /// Register multiple [`CommandSpec`] entries.
+    pub fn with_command_specs(mut self, specs: impl IntoIterator<Item = CommandSpec>) -> Self {
+        for spec in specs {
+            self.command_specs
+                .insert(spec.descriptor.name.clone(), spec);
+        }
+        self
+    }
+
+    /// Register a frontend-only UI action command descriptor.
+    pub fn with_action_command(self, descriptor: CommandInfo) -> Self {
+        self.with_command_spec(CommandSpec::action_only(descriptor))
+    }
+
+    /// Enable or disable automatic registration of the runtime's default `/mcp`
+    /// command when MCP is configured.
+    pub fn with_mcp_command(mut self, enabled: bool) -> Self {
+        self.register_mcp_command = enabled;
         self
     }
 

@@ -53,6 +53,7 @@ fn collab_app() -> AppState {
             action: Some(CommandAction::new(CommandActionKind::InspectBoard)),
             hidden: false,
             overrides_local: true,
+            aliases: Vec::new(),
         },
         CommandInfo {
             name: "artifacts".to_string(),
@@ -64,6 +65,7 @@ fn collab_app() -> AppState {
             action: Some(CommandAction::new(CommandActionKind::InspectArtifacts)),
             hidden: false,
             overrides_local: true,
+            aliases: Vec::new(),
         },
     ]);
     app

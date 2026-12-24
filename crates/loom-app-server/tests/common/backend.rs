@@ -8,7 +8,7 @@ use loom_core::{
     PermissionBroker, PermissionDecision, PermissionMode, PermissionRequest, StopReason,
     ToolResult, Usage, UserInputBroker,
 };
-use loom_protocol::results::{CommandInfo, ExtensionInfo};
+use loom_protocol::results::{CommandInfo, CommandRunResult, ExtensionInfo};
 use loom_protocol::ui_descriptors::{UiDescriptor, UiRenderDescriptor, UiResourceDeclaration};
 use loom_protocol::{ContextUsage, SessionInfo, SessionPlanState, SessionUsageSummary};
 use loom_session::{
@@ -54,7 +54,8 @@ pub struct SharedHooks {
     pub compact_gate: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
     pub usage_summary: Mutex<Option<SessionUsageSummary>>,
     pub commands: Mutex<Vec<CommandInfo>>,
-    pub command_results: Mutex<VecDeque<Result<String, LoomError>>>,
+    pub commands_changed: Mutex<bool>,
+    pub command_results: Mutex<VecDeque<Result<CommandRunResult, LoomError>>>,
     pub command_runs: Mutex<Vec<(String, String, String)>>,
     pub extensions: Mutex<(u64, Vec<ExtensionInfo>)>,
     pub extension_reload_result: Mutex<bool>,
@@ -501,7 +502,7 @@ impl SessionBackend for TestBackend {
         session_id: &str,
         name: &str,
         arguments: &str,
-    ) -> Result<String, LoomError> {
+    ) -> Result<CommandRunResult, LoomError> {
         self.hooks.command_runs.lock().unwrap().push((
             session_id.to_string(),
             name.to_string(),
@@ -514,14 +515,19 @@ impl SessionBackend for TestBackend {
         )
         .await
         {
-            return result;
+            return result.map(CommandRunResult::display);
         }
         self.hooks
             .command_results
             .lock()
             .unwrap()
             .pop_front()
-            .unwrap_or_else(|| Ok(format!("ran {name} {arguments}")))
+            .unwrap_or_else(|| Ok(CommandRunResult::display(format!("ran {name} {arguments}"))))
+    }
+
+    fn take_commands_changed(&mut self) -> bool {
+        let mut flag = self.hooks.commands_changed.lock().unwrap();
+        std::mem::replace(&mut *flag, false)
     }
 
     async fn list_extensions(

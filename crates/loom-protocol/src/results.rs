@@ -187,6 +187,11 @@ pub struct CommandInfo {
     /// this server descriptor.
     #[serde(default, skip_serializing_if = "is_false")]
     pub overrides_local: bool,
+    /// Optional non-canonical aliases (for example `<name>` for `skill:<name>`)
+    /// that resolve to this command when they do not collide with another
+    /// command.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
 }
 
 /// Severity of a resource discovery or loading diagnostic.
@@ -226,6 +231,37 @@ pub struct CommandListResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandRunResult {
     pub output: String,
+    /// Canonical descriptor of the command that ran, when resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<CommandInfo>,
+    /// Effective client action for `output` (`display` or `submit_to_model`).
+    #[serde(default)]
+    pub output_action: CommandOutputAction,
+}
+
+impl CommandRunResult {
+    /// Construct a display-only command result with no canonical descriptor.
+    pub fn display(output: impl Into<String>) -> Self {
+        Self {
+            output: output.into(),
+            command: None,
+            output_action: CommandOutputAction::Display,
+        }
+    }
+
+    /// Construct a command result carrying its canonical descriptor and
+    /// effective output action.
+    pub fn new(
+        output: impl Into<String>,
+        command: Option<CommandInfo>,
+        output_action: CommandOutputAction,
+    ) -> Self {
+        Self {
+            output: output.into(),
+            command,
+            output_action,
+        }
+    }
 }
 
 /// One loaded extension (or a failed extension load) on the session host.

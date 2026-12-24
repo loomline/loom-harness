@@ -105,13 +105,16 @@ async fn backend_forwards_session_controls_and_events() {
     let commands = backend.list_commands("session-1").await.unwrap();
     assert_eq!(commands.len(), 1);
     assert_eq!(commands[0].name, "echo");
+    let run = backend
+        .run_command("session-1", "echo", "hi")
+        .await
+        .unwrap();
+    assert_eq!(run.output, "host:hi");
     assert_eq!(
-        backend
-            .run_command("session-1", "echo", "hi")
-            .await
-            .unwrap(),
-        "host:hi"
+        run.output_action,
+        loom_protocol::results::CommandOutputAction::Display
     );
+    assert_eq!(run.command.as_ref().map(|c| c.name.as_str()), Some("echo"));
     let unknown = backend
         .run_command("session-1", "missing", "")
         .await

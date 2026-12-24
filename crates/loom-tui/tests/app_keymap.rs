@@ -103,7 +103,13 @@ fn palette_decline_alt_enter_falls_through_to_composer_follow_up() {
     assert!(state.palette.is_active());
     // Alt+Enter is not a palette binding; composer FollowUp still submits the
     // slash command text after the palette handler declines.
-    assert!(press(&mut state, alt_enter()).is_empty());
+    assert_eq!(
+        press(&mut state, alt_enter()),
+        vec![Effect::RunCommand {
+            name: "mo".to_string(),
+            arguments: String::new(),
+        }]
+    );
     assert_eq!(state.composer.expanded_text(), "");
     assert!(!state.palette.is_active());
     state.running = false;

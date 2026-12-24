@@ -394,7 +394,11 @@ async fn backend_reload_extensions_refreshes_resources_and_installed_packages() 
     let session_id = backend.session_id();
 
     assert_eq!(
-        backend.run_command(&session_id, "live", "x").await.unwrap(),
+        backend
+            .run_command(&session_id, "live", "x")
+            .await
+            .unwrap()
+            .output,
         "Live x v1."
     );
     assert!(
@@ -406,7 +410,11 @@ async fn backend_reload_extensions_refreshes_resources_and_installed_packages() 
     assert!(backend.reload_extensions());
     assert!(!backend.reload_extensions());
     assert_eq!(
-        backend.run_command(&session_id, "live", "x").await.unwrap(),
+        backend
+            .run_command(&session_id, "live", "x")
+            .await
+            .unwrap()
+            .output,
         "Live x v2."
     );
 
@@ -414,7 +422,11 @@ async fn backend_reload_extensions_refreshes_resources_and_installed_packages() 
     // command, so edits are visible without an explicit extension/reload.
     write_backend_file(&prompt_path, "---\ndescription: Live\n---\nLive $1 v3.\n");
     assert_eq!(
-        backend.run_command(&session_id, "live", "x").await.unwrap(),
+        backend
+            .run_command(&session_id, "live", "x")
+            .await
+            .unwrap()
+            .output,
         "Live x v3."
     );
 
@@ -456,7 +468,8 @@ async fn backend_reload_extensions_refreshes_resources_and_installed_packages() 
         backend
             .run_command(&session_id, "packed", "a")
             .await
-            .unwrap(),
+            .unwrap()
+            .output,
         "Packed a."
     );
     let commands = backend.list_commands(&session_id).await.unwrap();

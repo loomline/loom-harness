@@ -402,7 +402,7 @@ fn search_clears_on_session_switch_and_reload_and_ignores_old_outcomes() {
     let effects = state.apply_rpc(RpcOutcome::Reloaded(Ok(SessionLoadResult {
         snapshot: reloaded,
     })));
-    assert!(effects.is_empty());
+    assert_eq!(effects, vec![Effect::RefreshCommands]);
     assert!(!state.search.is_active());
     assert_eq!(state.search.query(), "");
     assert_eq!(state.search.match_count(), 0);

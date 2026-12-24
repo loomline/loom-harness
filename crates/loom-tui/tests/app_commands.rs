@@ -158,6 +158,7 @@ fn coding_domain_commands_require_server_listing() {
         "/ext reload",
     ] {
         let mut state = new_state();
+        state.set_capabilities(loom_app_client::ServerCapabilities::default());
         assert!(run_slash(&mut state, line).is_empty(), "{line}");
         let text = render(&mut state);
         assert!(text.contains("unknown command:"), "{line}: {text}");
@@ -435,15 +436,29 @@ fn help_lists_commands_including_server_commands() {
 }
 
 #[test]
-fn unknown_command_reports_error() {
-    let mut state = new_state();
-    assert!(run_slash(&mut state, "/does-not-exist").is_empty());
-    assert!(
-        render(&mut state).contains("unknown command: /does-not-exist"),
-        "{}",
-        render(&mut state)
+fn unknown_command_forwards_when_command_run_supported_and_reports_error_otherwise() {
+    // When server advertises `command/run`, unmatched slash commands forward
+    // preserving original case so the server resolves them authoritatively.
+    let mut supported = new_state();
+    assert_eq!(
+        run_slash(&mut supported, "/DoesNotExist arg1"),
+        vec![Effect::RunCommand {
+            name: "DoesNotExist".to_string(),
+            arguments: "arg1".to_string(),
+        }]
     );
-    assert!(state.composer.is_empty());
+    assert!(supported.composer.is_empty());
+
+    // When `command/run` is not advertised, report local unknown-command error.
+    let mut unsupported = new_state();
+    unsupported.set_capabilities(loom_app_client::ServerCapabilities::default());
+    assert!(run_slash(&mut unsupported, "/DoesNotExist").is_empty());
+    assert!(
+        render(&mut unsupported).contains("unknown command: /DoesNotExist"),
+        "{}",
+        render(&mut unsupported)
+    );
+    assert!(unsupported.composer.is_empty());
 }
 
 #[test]
@@ -479,9 +494,61 @@ fn server_commands_are_dispatched_case_insensitively_and_override_local_names() 
     // A server descriptor with overrides_local=false does not replace a local
     // command; clearing the server list returns to local-only UI controls.
     state.set_commands(Vec::new());
+    state.set_capabilities(loom_app_client::ServerCapabilities::default());
     assert_eq!(state.commands.len(), builtin_commands().len());
     assert!(run_slash(&mut state, "/model gpt-4o").is_empty());
     assert!(render(&mut state).contains("unknown command: /model"));
+}
+
+#[test]
+fn server_alias_dispatch_protects_local_commands_and_resolves_canonical_name() {
+    let mut state = new_state();
+    let mut help_cmd = command("ns:help", "Server help", CommandKind::Skill);
+    help_cmd.aliases = vec!["help".to_string()];
+    let mut review_cmd = command("ns:review", "Review code", CommandKind::Skill);
+    review_cmd.aliases = vec!["review".to_string()];
+    state.set_commands(vec![help_cmd, review_cmd]);
+
+    // `/help` stays local and opens the Help modal; `/ns:help` runs on server.
+    assert!(run_slash(&mut state, "/help").is_empty());
+    assert!(matches!(
+        state.modals.top(),
+        Some(Modal::Info { title, .. }) if title == "Help"
+    ));
+    press(&mut state, key(KeyCode::Esc));
+
+    assert_eq!(
+        run_slash(&mut state, "/ns:help topic"),
+        vec![Effect::RunCommand {
+            name: "ns:help".to_string(),
+            arguments: "topic".to_string(),
+        }]
+    );
+
+    // Non-colliding alias resolves to canonical server name.
+    assert_eq!(
+        run_slash(&mut state, "/REVIEW src/lib.rs"),
+        vec![Effect::RunCommand {
+            name: "ns:review".to_string(),
+            arguments: "src/lib.rs".to_string(),
+        }]
+    );
+}
+
+#[test]
+fn hidden_server_command_without_overrides_local_does_not_hijack_local_quit() {
+    let mut state = new_state();
+    let mut hidden_quit = command("quit", "Hidden server quit", CommandKind::Extension);
+    hidden_quit.hidden = true;
+    hidden_quit.overrides_local = false;
+    state.set_commands(vec![hidden_quit]);
+
+    assert!(
+        state.commands.iter().any(|c| c.name == "quit" && c.local),
+        "local quit must remain visible when server descriptor has overrides_local=false"
+    );
+    assert_eq!(run_slash(&mut state, "/quit"), vec![Effect::Quit]);
+    assert!(state.quit);
 }
 
 #[test]

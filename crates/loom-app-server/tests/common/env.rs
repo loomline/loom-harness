@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use loom_app_server::{ApprovalRecorder, BackendFactory, BackendRequest, ServerConfig, serve};
 use loom_core::{AgentInput, LoomError};
-use loom_protocol::results::{CommandInfo, ExtensionInfo};
+use loom_protocol::results::{CommandInfo, CommandRunResult, ExtensionInfo};
 use loom_protocol::ui_descriptors::{UiDescriptor, UiRenderDescriptor, UiResourceDeclaration};
 use loom_protocol::{ContextUsage, SessionInfo, SessionUsageSummary};
 use loom_session::{FileSessionStore, SessionStore};
@@ -42,6 +42,7 @@ impl TestEnv {
             compact_gate: Mutex::new(None),
             usage_summary: Mutex::new(None),
             commands: Mutex::new(Vec::new()),
+            commands_changed: Mutex::new(false),
             command_results: Mutex::new(VecDeque::new()),
             command_runs: Mutex::new(Vec::new()),
             extensions: Mutex::new((0, Vec::new())),
@@ -134,7 +135,19 @@ impl TestEnv {
         *self.hooks.commands.lock().unwrap() = commands;
     }
 
+    pub fn set_commands_changed(&self, changed: bool) {
+        *self.hooks.commands_changed.lock().unwrap() = changed;
+    }
+
     pub fn push_command_result(&self, result: Result<String, LoomError>) {
+        self.hooks
+            .command_results
+            .lock()
+            .unwrap()
+            .push_back(result.map(CommandRunResult::display));
+    }
+
+    pub fn push_command_run_result(&self, result: Result<CommandRunResult, LoomError>) {
         self.hooks.command_results.lock().unwrap().push_back(result);
     }
 

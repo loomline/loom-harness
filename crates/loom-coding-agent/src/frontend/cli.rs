@@ -311,7 +311,13 @@ async fn run_print(workspace: PathBuf, parsed: CliArgs, prompt: String) -> i32 {
         };
         match probe {
             Ok(probe_session) => {
-                if headless::is_submit_to_model_command(&probe_session, name) {
+                let requires_model = probe_session
+                    .resolve_command_info(name)
+                    .is_some_and(|info| {
+                        info.output_action
+                            == loom_protocol::results::CommandOutputAction::SubmitToModel
+                    });
+                if requires_model {
                     if parsed.session.is_none() {
                         let _ = probe_session.store().delete(probe_session.session_id());
                     }

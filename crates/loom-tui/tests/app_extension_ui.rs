@@ -795,7 +795,12 @@ fn reload_cancels_pending_requests_for_current_session() {
     let effects = state.apply_rpc(RpcOutcome::Reloaded(Ok(SessionLoadResult {
         snapshot: snapshot(),
     })));
-    let (session_id, request_id, _) = cancelled(effects);
+    assert!(effects.contains(&Effect::RefreshCommands));
+    let resolve_effects: Vec<Effect> = effects
+        .into_iter()
+        .filter(|effect| !matches!(effect, Effect::RefreshCommands))
+        .collect();
+    let (session_id, request_id, _) = cancelled(resolve_effects);
     assert_eq!(session_id, SESSION);
     assert_eq!(request_id, REQUEST);
     assert!(state.modals.is_empty());

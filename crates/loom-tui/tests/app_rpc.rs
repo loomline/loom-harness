@@ -179,7 +179,7 @@ fn reloaded_replaces_transcript_metadata_and_reopens_pending() {
     snap.pending_interactions = vec![approval("int-r")];
 
     let effects = state.apply_rpc(RpcOutcome::Reloaded(Ok(load_result(snap))));
-    assert!(effects.is_empty());
+    assert_eq!(effects, vec![Effect::RefreshCommands]);
     let text = render(&mut state);
     assert!(text.contains("reloaded text"), "{text}");
     assert!(!text.contains("old text"), "{text}");
@@ -550,9 +550,7 @@ fn command_run_success_pushes_notice_or_fallback() {
     let mut state = new_state();
     let effects = state.apply_rpc(RpcOutcome::CommandRun {
         name: "deploy".to_string(),
-        result: Ok(CommandRunResult {
-            output: "deployed ok".to_string(),
-        }),
+        result: Ok(CommandRunResult::display("deployed ok")),
     });
     assert_eq!(
         effects,
@@ -563,9 +561,7 @@ fn command_run_success_pushes_notice_or_fallback() {
     let mut state = new_state();
     let effects = state.apply_rpc(RpcOutcome::CommandRun {
         name: "deploy".to_string(),
-        result: Ok(CommandRunResult {
-            output: String::new(),
-        }),
+        result: Ok(CommandRunResult::display("")),
     });
     assert_eq!(
         effects,
@@ -578,9 +574,7 @@ fn command_run_success_pushes_notice_or_fallback() {
     no_cmd_list.set_capabilities(ServerCapabilities::default());
     let effects = no_cmd_list.apply_rpc(RpcOutcome::CommandRun {
         name: "deploy".to_string(),
-        result: Ok(CommandRunResult {
-            output: "ok".to_string(),
-        }),
+        result: Ok(CommandRunResult::display("ok")),
     });
     assert_eq!(effects, vec![Effect::RefreshSnapshot]);
 }
@@ -596,17 +590,16 @@ fn command_run_error_is_reported_with_slash_name() {
 }
 
 #[test]
-fn command_run_skill_and_template_submit_prompt_while_extension_shows_notice() {
+fn command_run_output_action_drives_submit_to_model_vs_display() {
+    // Even without cached command descriptors, `CommandRunResult.output_action`
+    // directly drives SubmitToModel vs Display.
     let mut state = new_state();
-    state.set_commands(vec![
-        command("review", "Review the change", CommandKind::Skill),
-        command("brief", "Write a brief", CommandKind::Template),
-        command("deploy", "Deploy the app", CommandKind::Extension),
-    ]);
     let effects = state.apply_rpc(RpcOutcome::CommandRun {
         name: "review".to_string(),
         result: Ok(CommandRunResult {
             output: "Please review the latest diff".to_string(),
+            command: Some(command("review", "Review the change", CommandKind::Skill)),
+            output_action: CommandOutputAction::SubmitToModel,
         }),
     });
     assert_eq!(
@@ -619,11 +612,24 @@ fn command_run_skill_and_template_submit_prompt_while_extension_shows_notice() {
         }]
     );
 
+    // Empty/whitespace SubmitToModel output is skipped rather than submitted.
+    let empty_submit = state.apply_rpc(RpcOutcome::CommandRun {
+        name: "review".to_string(),
+        result: Ok(CommandRunResult {
+            output: "   \n ".to_string(),
+            command: None,
+            output_action: CommandOutputAction::SubmitToModel,
+        }),
+    });
+    assert!(empty_submit.is_empty());
+
     state.running = true;
     let effects = state.apply_rpc(RpcOutcome::CommandRun {
         name: "brief".to_string(),
         result: Ok(CommandRunResult {
             output: "Summarize today's changes".to_string(),
+            command: Some(command("brief", "Write a brief", CommandKind::Template)),
+            output_action: CommandOutputAction::SubmitToModel,
         }),
     });
     assert_eq!(
@@ -640,6 +646,8 @@ fn command_run_skill_and_template_submit_prompt_while_extension_shows_notice() {
         name: "deploy".to_string(),
         result: Ok(CommandRunResult {
             output: "deployed ok".to_string(),
+            command: Some(command("deploy", "Deploy the app", CommandKind::Extension)),
+            output_action: CommandOutputAction::Display,
         }),
     });
     assert_eq!(
@@ -655,7 +663,7 @@ fn hidden_submit_to_model_command_submits_output_to_model() {
     let mut hidden_prompt = command("secret", "Hidden prompt command", CommandKind::Extension);
     hidden_prompt.output_action = CommandOutputAction::SubmitToModel;
     hidden_prompt.hidden = true;
-    state.set_commands(vec![hidden_prompt]);
+    state.set_commands(vec![hidden_prompt.clone()]);
 
     assert!(
         !state.commands.iter().any(|cmd| cmd.name == "secret"),
@@ -666,6 +674,8 @@ fn hidden_submit_to_model_command_submits_output_to_model() {
         name: "SECRET".to_string(),
         result: Ok(CommandRunResult {
             output: "Generated prompt body".to_string(),
+            command: Some(hidden_prompt),
+            output_action: CommandOutputAction::SubmitToModel,
         }),
     });
     assert_eq!(
@@ -678,6 +688,22 @@ fn hidden_submit_to_model_command_submits_output_to_model() {
         }]
     );
     assert!(!render(&mut state).contains("Generated prompt body"));
+}
+
+#[test]
+fn commands_changed_event_triggers_refresh_commands_without_advancing_cursor() {
+    let mut state = new_state();
+    let before_seq = state.cursor().unwrap().seq;
+    let effects = state.handle_session_event(&event(before_seq, SessionEvent::CommandsChanged));
+    assert_eq!(effects, vec![Effect::RefreshCommands]);
+    assert_eq!(state.cursor().unwrap().seq, before_seq);
+
+    // Without advertised `command/list`, CommandsChanged does not emit RefreshCommands.
+    let mut unsupported = new_state();
+    unsupported.set_capabilities(ServerCapabilities::default());
+    let effects =
+        unsupported.handle_session_event(&event(before_seq, SessionEvent::CommandsChanged));
+    assert!(effects.is_empty());
 }
 
 #[test]

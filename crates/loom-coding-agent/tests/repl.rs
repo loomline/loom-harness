@@ -761,6 +761,17 @@ async fn command_quit_unknown_and_whitespace() {
         CommandAction::Quit => panic!("unknown command must not quit"),
         CommandAction::Input(_) => panic!("unknown command must not run a turn"),
     }
+
+    // Unknown explicit `/skill:<name>` returns structured NotFound consistently
+    // with TUI and headless.
+    let missing_skill = handle_command(&mut session, "/skill:nonexistent")
+        .await
+        .unwrap_err();
+    assert_eq!(missing_skill.kind, loom_core::ErrorKind::NotFound);
+    assert!(
+        missing_skill.message.contains("unknown skill: nonexistent"),
+        "{missing_skill}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -837,6 +848,41 @@ async fn repl_executes_turn_and_renders_text() {
         .unwrap();
     let output = out.contents();
     assert!(output.contains("hi there"), "{output}");
+}
+
+#[tokio::test]
+async fn repl_bare_ext_reports_extensions_and_disabled_ext_rejects_subcommands() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = session_in(&dir, vec![]);
+    let out = SharedBuf::new();
+    let lines = stream::iter(vec!["/ext".to_string(), "/quit".to_string()]);
+    run_repl_with_lines(session, lines, out.clone())
+        .await
+        .unwrap();
+    let output = out.contents();
+    assert!(
+        output.contains("generation:"),
+        "bare /ext in REPL should report extensions instead of only usage: {output}"
+    );
+    assert!(output.contains("/ext list"), "{output}");
+
+    // When `command:ext` is disabled, `/ext list` must not bypass into `run_ext_interactive`.
+    let dir2 = tempfile::tempdir().unwrap();
+    let mut disabled_config = test_config();
+    disabled_config.builtins.disabled = vec!["command:ext".to_string()];
+    let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
+    let session2 =
+        CodingSession::new_with_provider(dir2.path(), disabled_config, provider).unwrap();
+    let out2 = SharedBuf::new();
+    let lines2 = stream::iter(vec!["/ext list".to_string(), "/quit".to_string()]);
+    run_repl_with_lines(session2, lines2, out2.clone())
+        .await
+        .unwrap();
+    let output2 = out2.contents();
+    assert!(
+        output2.contains("unknown command: /ext"),
+        "disabled command:ext must reject /ext list in REPL: {output2}"
+    );
 }
 
 #[cfg(feature = "scripting")]

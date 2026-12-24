@@ -218,7 +218,9 @@ impl RuntimeSession {
     /// `self.resources`, returning the previous snapshot.
     pub fn swap_resource_snapshot(&mut self, next: Arc<ResourceSnapshot>) -> Arc<ResourceSnapshot> {
         self.resources = Arc::clone(&next.resources);
-        self.resource_snapshot.swap(next)
+        let prev = self.resource_snapshot.swap(next);
+        self.sync_commands_changed();
+        prev
     }
 
     /// Build a candidate next-generation [`ResourceSnapshot`] from `resources`

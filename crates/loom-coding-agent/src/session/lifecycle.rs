@@ -24,31 +24,15 @@ impl CodingSession {
         result
     }
 
-    /// Reload extensions if changed, then run a registered command through the
-    /// merged registry: external Lua/package commands win over built-in ones.
-    /// `Ok(None)` if no extension defines `name`.
-    pub async fn run_extension_command(
-        &mut self,
-        name: &str,
-        args: &str,
-    ) -> Result<Option<String>, LoomError> {
-        // A user-issued command is explicit user input: it clears the
-        // post-interrupt automatic-input gate and the consecutive extension
-        // turn cap before the command runs.
-        self.host.session().note_user_prompt();
-        let result = self.host.run_extension_command(name, args).await;
-        let result = self
-            .host
-            .session_mut()
-            .process_controls_keep_result(result)
-            .await;
-        self.sync_config();
-        result
-    }
-
-    /// Protocol command listing for extension commands, skills, and templates.
+    /// Protocol command listing for extension commands, coding built-ins,
+    /// skills, and templates.
     pub fn command_infos(&self) -> Vec<loom_protocol::results::CommandInfo> {
         self.host.command_infos()
+    }
+
+    /// Look up a command descriptor by canonical name or registered alias.
+    pub fn resolve_command_info(&self, name: &str) -> Option<loom_protocol::results::CommandInfo> {
+        self.host.resolve_command_info(name)
     }
 
     /// Active runtime skills configuration for this session.
@@ -74,19 +58,24 @@ impl CodingSession {
         self.host.extension_infos()
     }
 
-    /// Run an extension command or render a prompt template, mapping unknown
-    /// names to `ErrorKind::NotFound`.
-    pub async fn run_command(&mut self, name: &str, args: &str) -> Result<String, LoomError> {
-        // Every user-issued slash command counts as explicit user input.
-        self.host.session().note_user_prompt();
-        let result = self.host.run_command(name, args).await;
-        let result = self
-            .host
-            .session_mut()
-            .process_controls_keep_result(result)
-            .await;
+    /// Run a command through the unified command registry and return its full
+    /// [`loom_protocol::results::CommandRunResult`].
+    pub async fn run_command_outcome(
+        &mut self,
+        name: &str,
+        args: &str,
+    ) -> Result<loom_protocol::results::CommandRunResult, LoomError> {
+        let result = self.host.run_command_outcome(name, args).await;
         self.sync_config();
         result
+    }
+
+    /// Run a command through the unified command registry, mapping unknown
+    /// names to `ErrorKind::NotFound`.
+    pub async fn run_command(&mut self, name: &str, args: &str) -> Result<String, LoomError> {
+        self.run_command_outcome(name, args)
+            .await
+            .map(|result| result.output)
     }
 
     pub fn switch_model(&mut self, model: &str) -> Result<(), LoomError> {

@@ -97,6 +97,7 @@ fn inspect_command() -> CommandInfo {
         action: Some(CommandAction::new(CommandActionKind::InspectSubsessions)),
         hidden: false,
         overrides_local: false,
+        aliases: Vec::new(),
     }
 }
 
@@ -111,6 +112,7 @@ fn jump_command() -> CommandInfo {
         action: Some(CommandAction::new(CommandActionKind::JumpPendingApproval)),
         hidden: false,
         overrides_local: false,
+        aliases: Vec::new(),
     }
 }
 

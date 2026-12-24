@@ -2,7 +2,10 @@ mod common;
 
 use common::{RunBehavior, TestEnv, create_session, prompt_params, spawn_server};
 use loom_core::{ErrorKind, LoomError};
-use loom_protocol::results::{CommandInfo, CommandKind, CommandOutputAction, ExtensionInfo};
+use loom_protocol::SessionEvent;
+use loom_protocol::results::{
+    CommandInfo, CommandKind, CommandOutputAction, CommandRunResult, ExtensionInfo,
+};
 use serde_json::json;
 
 fn sample_commands() -> Vec<CommandInfo> {
@@ -17,6 +20,7 @@ fn sample_commands() -> Vec<CommandInfo> {
             action: None,
             hidden: false,
             overrides_local: false,
+            aliases: Vec::new(),
         },
         CommandInfo {
             name: "init".into(),
@@ -28,6 +32,7 @@ fn sample_commands() -> Vec<CommandInfo> {
             action: None,
             hidden: false,
             overrides_local: false,
+            aliases: Vec::new(),
         },
         CommandInfo {
             name: "rust-skill".into(),
@@ -39,6 +44,7 @@ fn sample_commands() -> Vec<CommandInfo> {
             action: None,
             hidden: false,
             overrides_local: false,
+            aliases: vec!["rust".into()],
         },
     ]
 }
@@ -106,7 +112,10 @@ async fn command_run_returns_output_and_records_arguments() {
             json!({"session_id": session_id, "name": "review", "arguments": "--staged"}),
         )
         .await;
-    assert_eq!(result, json!({"output": "ran review --staged"}));
+    assert_eq!(
+        result,
+        json!({"output": "ran review --staged", "output_action": "display"})
+    );
     assert_eq!(
         env.command_runs(),
         vec![(
@@ -415,4 +424,120 @@ async fn extension_reload_calls_backend_and_requires_idle_session() {
     assert_eq!(missing["code"], -32002);
     let bad = client.call_err("extension/reload", json!({})).await;
     assert_eq!(bad["code"], -32602);
+}
+
+#[tokio::test]
+async fn command_run_returns_descriptor_and_output_action_and_emits_transient_commands_changed() {
+    let env = TestEnv::new(vec![]);
+    let commands = sample_commands();
+    env.set_commands(commands.clone());
+    env.push_command_run_result(Ok(CommandRunResult {
+        output: "expanded skill body".into(),
+        command: Some(commands[2].clone()),
+        output_action: CommandOutputAction::SubmitToModel,
+    }));
+    env.set_commands_changed(true);
+
+    let (mut client, _handle) = spawn_server(&env);
+    client.initialize().await;
+    let session_id = create_session(&mut client).await;
+
+    let run = client
+        .call(
+            "command/run",
+            json!({"session_id": session_id, "name": "rust", "arguments": "src"}),
+        )
+        .await;
+    assert_eq!(run["output"], "expanded skill body");
+    assert_eq!(run["output_action"], "submit_to_model");
+    assert_eq!(run["command"]["name"], "rust-skill");
+    assert_eq!(run["command"]["aliases"], json!(["rust"]));
+
+    // CommandsChanged is transient: seq stays at 0 (durable cursor did not advance).
+    let event = client.next_event().await;
+    assert_eq!(event.event, SessionEvent::CommandsChanged);
+    assert_eq!(event.seq, 0);
+
+    // extension/reload also emits transient CommandsChanged when backend flags a change.
+    env.set_extension_reload_result(true);
+    env.set_commands_changed(true);
+    let reloaded = client
+        .call("extension/reload", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(reloaded["reloaded"], true);
+    let event = client.next_event().await;
+    assert_eq!(event.event, SessionEvent::CommandsChanged);
+    assert_eq!(event.seq, 0);
+
+    // Turn completion emits transient CommandsChanged when backend flags a change.
+    env.push_behavior(RunBehavior::Script(vec![
+        loom_core::AgentEvent::AgentStart,
+        loom_core::AgentEvent::AgentEnd {
+            reason: loom_core::AgentEndReason::Completed,
+        },
+    ]));
+    env.set_commands_changed(true);
+    client
+        .call(
+            "session/prompt",
+            prompt_params(&session_id, "trigger turn", "follow_up"),
+        )
+        .await;
+    let events = client
+        .events_until(|params| matches!(params.event, SessionEvent::CommandsChanged))
+        .await;
+    let changed = events.last().expect("commands_changed event");
+    assert_eq!(changed.event, SessionEvent::CommandsChanged);
+    let max_durable_seq = events
+        .iter()
+        .filter(|params| !params.event.is_transient())
+        .map(|params| params.seq)
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        changed.seq, max_durable_seq,
+        "transient CommandsChanged must carry current durable seq without advancing it"
+    );
+}
+
+#[tokio::test]
+async fn command_run_error_still_refreshes_commands_and_emits_commands_changed_when_flagged() {
+    let env = TestEnv::new(vec![]);
+    let commands = sample_commands();
+    env.set_commands(vec![commands[0].clone()]);
+
+    let (mut client, _handle) = spawn_server(&env);
+    client.initialize().await;
+    let session_id = create_session(&mut client).await;
+
+    // Seed initial cached commands.
+    let initial = client
+        .call("command/list", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(initial["commands"].as_array().unwrap().len(), 1);
+
+    // Simulate a pre-command reload adding commands before command/run returns NotFound.
+    env.set_commands(commands.clone());
+    env.set_commands_changed(true);
+    env.push_command_run_result(Err(LoomError::new(
+        ErrorKind::NotFound,
+        "unknown command: nope",
+    )));
+
+    let err = client
+        .call_err(
+            "command/run",
+            json!({"session_id": session_id, "name": "nope", "arguments": ""}),
+        )
+        .await;
+    assert_eq!(err["code"], -32002);
+
+    let event = client.next_event().await;
+    assert_eq!(event.event, SessionEvent::CommandsChanged);
+    assert_eq!(event.seq, 0);
+
+    let refreshed = client
+        .call("command/list", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(refreshed["commands"].as_array().unwrap().len(), 3);
 }

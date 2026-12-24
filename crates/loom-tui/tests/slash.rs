@@ -42,12 +42,14 @@ fn command_constructors_and_protocol_conversion() {
         action: None,
         hidden: false,
         overrides_local: false,
+        aliases: vec!["rev".to_string()],
     };
     let converted = SlashCommand::from_info(&info);
     assert_eq!(converted.name, "review");
     assert_eq!(converted.description, "Review changes");
     assert_eq!(converted.output_action, CommandOutputAction::SubmitToModel);
     assert_eq!(converted.kind, CommandKind::Skill);
+    assert_eq!(converted.aliases, vec!["rev"]);
 }
 
 #[test]
@@ -61,6 +63,7 @@ fn merge_adds_replaces_overrides_and_hides_as_declared() {
     overriding.overrides_local = true;
     let mut hidden = SlashCommand::server("quit", "", CommandKind::Extension);
     hidden.hidden = true;
+    hidden.overrides_local = true;
     let server = vec![
         SlashCommand::server("model", "Server model picker", CommandKind::Extension),
         overriding,
@@ -311,4 +314,77 @@ fn parse_slash_variants() {
             arguments: "bar".to_string()
         })
     );
+}
+
+#[test]
+fn merge_strips_local_colliding_aliases_without_overrides_local_while_preserving_canonical() {
+    let mut colliding = SlashCommand::server("ns:help", "Server help tool", CommandKind::Skill);
+    colliding.aliases = vec!["help".to_string(), "helper".to_string()];
+    let mut overriding =
+        SlashCommand::server("ns:quit", "Server quit override", CommandKind::Extension);
+    overriding.overrides_local = true;
+    overriding.aliases = vec!["quit".to_string()];
+
+    let merged = merge_commands(builtin_commands(), vec![colliding, overriding]);
+    let local_help = merged.iter().find(|c| c.name == "help").unwrap();
+    assert!(local_help.local);
+    let server_help = merged.iter().find(|c| c.name == "ns:help").unwrap();
+    assert_eq!(
+        server_help.aliases,
+        vec!["helper"],
+        "local-colliding alias must be stripped while non-colliding alias survives"
+    );
+    let server_quit = merged.iter().find(|c| c.name == "ns:quit").unwrap();
+    assert_eq!(
+        server_quit.aliases,
+        vec!["quit"],
+        "overrides_local keeps the alias intact"
+    );
+}
+
+#[test]
+fn hidden_server_command_without_overrides_local_preserves_local_builtin() {
+    let mut hidden_quit =
+        SlashCommand::server("quit", "Hidden server quit", CommandKind::Extension);
+    hidden_quit.hidden = true;
+    hidden_quit.overrides_local = false;
+
+    let merged = merge_commands(builtin_commands(), vec![hidden_quit]);
+    let local_quit = merged
+        .iter()
+        .find(|c| c.name == "quit")
+        .expect("local quit must not be removed by hidden overrides_local=false server command");
+    assert!(local_quit.local);
+}
+
+#[test]
+fn palette_discovers_commands_by_canonical_name_and_surviving_aliases() {
+    let mut review = SlashCommand::server("ns:review", "Review code", CommandKind::Skill);
+    review.aliases = vec!["review".to_string()];
+    let mut help_ns = SlashCommand::server("ns:help", "Domain help", CommandKind::Skill);
+    help_ns.aliases = vec!["help".to_string()];
+
+    let merged = merge_commands(builtin_commands(), vec![review, help_ns]);
+    let mut palette = SlashPalette::new();
+    palette.set_commands(merged);
+
+    // Prefix match on surviving alias finds canonical command.
+    palette.update_from_input("/rev");
+    assert_eq!(names(palette.matches()), ["ns:review"]);
+    assert_eq!(palette.complete().as_deref(), Some("/ns:review "));
+
+    // Prefix match on canonical name also finds it once (no duplicates).
+    palette.update_from_input("/ns:rev");
+    assert_eq!(names(palette.matches()), ["ns:review"]);
+
+    // Substring match on surviving alias finds it.
+    palette.update_from_input("/view");
+    assert_eq!(names(palette.matches()), ["ns:review"]);
+
+    // Stripped local-colliding alias keeps local `help` first, while `ns:help`
+    // remains discoverable as a substring/canonical match.
+    palette.update_from_input("/help");
+    assert_eq!(palette.matches()[0].name, "help");
+    assert!(palette.matches()[0].local);
+    assert!(palette.matches().iter().any(|cmd| cmd.name == "ns:help"));
 }

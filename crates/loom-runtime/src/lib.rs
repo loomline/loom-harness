@@ -145,13 +145,15 @@ pub use services::{
     UserInputSlot, options_api_key_store, session_services,
 };
 pub use session::{
-    CommandHandler, CommandHandlerFn, ContextUsage, ContinuationPolicy, HostUiDescriptorsProvider,
-    PromptAssembler, PromptContext, ReadSnapshot, RecoveryMode, ResumeReport,
-    RuntimeCompactionHandler, RuntimeHooks, RuntimeSession, ScopeMetadataProvider, SessionHooks,
-    SessionPlanState, SessionStatus, SimplePlanState, SkillsRuntimeConfig, SteerHandle,
-    SuspensionResumePlan, TOOLKIT_ACTIVATION_KEY, TOOLKIT_METADATA_NAMESPACE, build_skill_tool,
-    build_skill_tool_from_handle, latest_relevant_usage, latest_relevant_usage_and_delta,
-    should_compact_for_threshold,
+    CommandContext, CommandExecution, CommandExecutionOutcome, CommandHandler, CommandHandlerFn,
+    CommandRegistry, CommandSpec, ContextUsage, ContinuationPolicy, HostUiDescriptorsProvider,
+    PromptAssembler, PromptContext, ReadSnapshot, RecoveryMode, ResolvedCommandCatalog,
+    ResumeReport, RuntimeCommandHandler, RuntimeCompactionHandler, RuntimeHooks, RuntimeSession,
+    ScopeMetadataProvider, SessionHooks, SessionPlanState, SessionStatus, SimplePlanState,
+    SkillsRuntimeConfig, StatelessCommandAdapter, SteerHandle, SuspensionResumePlan,
+    TOOLKIT_ACTIVATION_KEY, TOOLKIT_METADATA_NAMESPACE, build_skill_tool,
+    build_skill_tool_from_handle, is_reserved_skill_prefix, latest_relevant_usage,
+    latest_relevant_usage_and_delta, should_compact_for_threshold,
 };
 pub use summarizer::{ProviderSummarizer, render_transcript};
 pub use tools::{

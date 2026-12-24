@@ -17,7 +17,9 @@ use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, LoomError, ModelProvider,
     PermissionBroker, UserInputBroker,
 };
-use loom_protocol::results::{CommandInfo, ExtensionInfo, ModelSummary, ResourceDiagnosticInfo};
+use loom_protocol::results::{
+    CommandInfo, CommandRunResult, ExtensionInfo, ModelSummary, ResourceDiagnosticInfo,
+};
 use loom_protocol::subsession::SubsessionDescriptor;
 use loom_protocol::triggers::TriggerGroup;
 use loom_protocol::ui_descriptors::{UiDescriptor, UiRenderDescriptor, UiSlot};
@@ -539,8 +541,12 @@ impl SessionBackend for CodingSessionBackend {
         _session_id: &str,
         name: &str,
         arguments: &str,
-    ) -> Result<String, LoomError> {
-        self.session.run_command(name, arguments).await
+    ) -> Result<CommandRunResult, LoomError> {
+        self.session.run_command_outcome(name, arguments).await
+    }
+
+    fn take_commands_changed(&mut self) -> bool {
+        self.session.runtime_backend_mut().take_commands_changed()
     }
 
     async fn list_extensions(

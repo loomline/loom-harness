@@ -203,7 +203,7 @@ fn gap_and_epoch_resync_preserve_local_ui_and_reconcile_queue() {
     let effects = state.apply_rpc(RpcOutcome::Reloaded(Ok(SessionLoadResult {
         snapshot: resync,
     })));
-    assert!(effects.is_empty());
+    assert_eq!(effects, vec![Effect::RefreshCommands]);
 
     // Local UI state is preserved across resync.
     assert_eq!(state.composer.expanded_text(), "unfinished draft");

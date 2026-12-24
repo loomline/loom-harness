@@ -201,8 +201,6 @@ pub async fn handle_command(
             }
             None => CommandAction::Output("nothing to compact".to_string()),
         },
-        "mode" => CommandAction::Output(session.run_command("mode", arg).await?),
-        "plan" => CommandAction::Output(session.run_command("plan", arg).await?),
         "thinking" => {
             if arg.is_empty() {
                 let level = session.thinking_level().unwrap_or("unset");
@@ -223,57 +221,31 @@ pub async fn handle_command(
             let report = session.cost_report()?;
             CommandAction::Output(format_cost_report(&report))
         }
-        "init" => CommandAction::Input(INIT_PROMPT.to_string()),
-        "mcp" => CommandAction::Output(session.run_command("mcp", arg).await?),
-        "ext" => CommandAction::Output(session.run_command("ext", arg).await?),
-        other => {
-            if let Some(skill_name) = other.strip_prefix("skill:") {
-                if !session.skills_config().enabled {
-                    return Err(LoomError::new(
-                        ErrorKind::NotFound,
-                        format!("unknown skill: {skill_name}"),
-                    ));
-                }
-                match session.resources().skill(skill_name).cloned() {
-                    Some(skill) if !skill.disable_slash_command => {
-                        CommandAction::Input(session.expand_skill_for_command(&skill, arg).await?)
+        other => match session.run_command_outcome(other, arg).await {
+            Ok(outcome) => {
+                if outcome.output_action
+                    == loom_protocol::results::CommandOutputAction::SubmitToModel
+                {
+                    if outcome.output.trim().is_empty() {
+                        CommandAction::Output(String::new())
+                    } else {
+                        CommandAction::Input(outcome.output)
                     }
-                    Some(_) => {
-                        return Err(LoomError::new(
-                            ErrorKind::InvalidRequest,
-                            format!("skill `{skill_name}` has disable-slash-command set"),
-                        ));
-                    }
-                    None => CommandAction::Output(format!("unknown skill: {skill_name}")),
-                }
-            } else if let Some(output) = session.run_extension_command(other, arg).await? {
-                let submit_to_model = session
-                    .command_infos()
-                    .into_iter()
-                    .find(|command| command.name == other)
-                    .is_some_and(|command| {
-                        command.output_action
-                            == loom_protocol::results::CommandOutputAction::SubmitToModel
-                    });
-                if submit_to_model {
-                    CommandAction::Input(output)
                 } else {
-                    CommandAction::Output(output)
+                    CommandAction::Output(outcome.output)
                 }
-            } else if session.skills_config().enabled
-                && let Some(skill) = session.resources().skill(other).cloned()
-                && !skill.disable_slash_command
-            {
-                CommandAction::Input(session.expand_skill_for_command(&skill, arg).await?)
-            } else if let Some(template) = session.resources().template(other) {
-                CommandAction::Input(template.render_args(arg))
-            } else {
+            }
+            Err(error) if error.kind == ErrorKind::NotFound => {
+                if loom_runtime::is_reserved_skill_prefix(other) {
+                    return Err(error);
+                }
                 CommandAction::Output(format!(
                     "unknown command: /{other}; commands: {}; prompt templates are also available as /<name> [args]",
                     command_names()
                 ))
             }
-        }
+            Err(error) => return Err(error),
+        },
     };
     Ok(action)
 }
@@ -477,8 +449,12 @@ pub async fn run_repl_with_lines_mode<W: Write>(
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("/ext")
-            && (rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace()))
+            && rest.starts_with(char::is_whitespace)
+            && !rest.trim().is_empty()
             && !rest.trim().eq_ignore_ascii_case("reload")
+            && session
+                .resolve_command_info("ext")
+                .is_some_and(|info| info.source.as_deref() == Some("builtin"))
         {
             if let Err(error) =
                 run_ext_interactive(&mut session, rest.trim(), &mut lines, &out).await

@@ -183,6 +183,11 @@ impl AppState {
             SessionEvent::BoardPosted { board_id, post } => {
                 self.apply_board_posted_event(board_id, post);
             }
+            SessionEvent::CommandsChanged => {
+                if self.method_supported(methods::COMMAND_LIST) {
+                    search_effects.push(Effect::RefreshCommands);
+                }
+            }
             SessionEvent::Error { error, .. } => {
                 self.status_hint = Some(error.message.clone());
             }
@@ -456,41 +461,27 @@ impl AppState {
             },
             RpcOutcome::CommandRun { name, result } => {
                 match result {
-                    Ok(output) => {
-                        // Hidden server commands are omitted from `self.commands`
-                        // by `merge_commands`, so fall back to `server_commands`.
-                        let action = self
-                            .commands
-                            .iter()
-                            .find(|command| command.name.eq_ignore_ascii_case(&name))
-                            .or_else(|| {
-                                self.server_commands
-                                    .iter()
-                                    .find(|command| command.name.eq_ignore_ascii_case(&name))
-                            })
-                            .map(|command| command.output_action);
-                        // Commands with an explicit SubmitToModel action return
-                        // prompt text: send it as a user turn. Everything else
-                        // displays output locally.
-                        if action == Some(CommandOutputAction::SubmitToModel)
-                            && !output.output.trim().is_empty()
-                        {
-                            let behavior = if self.running {
-                                StreamingBehavior::Steer
-                            } else {
-                                StreamingBehavior::FollowUp
-                            };
-                            return vec![Effect::Prompt {
-                                content: vec![PromptContent::Text {
-                                    text: output.output,
-                                }],
-                                behavior,
-                            }];
+                    Ok(outcome) => {
+                        if outcome.output_action == CommandOutputAction::SubmitToModel {
+                            if !outcome.output.trim().is_empty() {
+                                let behavior = if self.running {
+                                    StreamingBehavior::Steer
+                                } else {
+                                    StreamingBehavior::FollowUp
+                                };
+                                return vec![Effect::Prompt {
+                                    content: vec![PromptContent::Text {
+                                        text: outcome.output,
+                                    }],
+                                    behavior,
+                                }];
+                            }
+                            return Vec::new();
                         }
-                        let text = if output.output.is_empty() {
+                        let text = if outcome.output.is_empty() {
                             "command completed".to_string()
                         } else {
-                            output.output
+                            outcome.output
                         };
                         self.transcript.push_notice(text, NoticeLevel::Dim);
                         // Server commands may mutate session metadata (permission
@@ -740,12 +731,15 @@ impl AppState {
         };
         self.reconcile_interaction_queue(snapshot);
         self.notify_pending_interactions();
+        if self.method_supported(methods::COMMAND_LIST) {
+            effects.push(Effect::RefreshCommands);
+        }
         effects
     }
 
     pub(crate) fn apply_reloaded(&mut self, snapshot: &Snapshot) -> Vec<Effect> {
         let outgoing_session = self.session_id.clone();
-        let effects = self.cancel_pending_extension_ui(&outgoing_session);
+        let mut effects = self.cancel_pending_extension_ui(&outgoing_session);
         self.session_id = snapshot.session_id.clone();
         self.hydrate_ui_descriptor_maps(snapshot);
         let renderers = self.transcript.tool_renderers().clone();
@@ -797,6 +791,9 @@ impl AppState {
         self.pending_resync = false;
         self.seed_child_approvals_from_snapshot(&snapshot.pending_interactions);
         self.notify_pending_interactions();
+        if self.method_supported(methods::COMMAND_LIST) {
+            effects.push(Effect::RefreshCommands);
+        }
         effects
     }
 
