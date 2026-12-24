@@ -4,8 +4,8 @@
 //! The actual package validation, lockfile-driven discovery, capability fixed
 //! point, and resource/subagent loading live in `loom-packages` and
 //! `loom-runtime`; this module only supplies the coding agent's host
-//! capabilities, bundled `loom-goal` materialization, and `LuaPackageValidator`
-//! injection when scripting is enabled.
+//! capabilities, bundled package materialization (`loom-goal`, `loom-boost`),
+//! and `LuaPackageValidator` injection when scripting is enabled.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -27,7 +27,21 @@ use crate::config::Config;
 use crate::session::config_dir;
 
 #[cfg(feature = "scripting")]
+mod bundled;
+#[cfg(feature = "scripting")]
+mod bundled_boost;
+#[cfg(feature = "scripting")]
 mod bundled_goal;
+
+#[cfg(feature = "scripting")]
+const BUNDLED_PACKAGES: &[&bundled::BundledPackageSpec] =
+    &[&bundled_goal::SPEC, &bundled_boost::SPEC];
+
+#[cfg(feature = "scripting")]
+const BUNDLED_PACKAGE_NAMES: &[&str] = &[
+    bundled_goal::BUNDLED_GOAL_NAME,
+    bundled_boost::BUNDLED_BOOST_NAME,
+];
 
 /// Installed package directories and the bundled resources they contribute.
 #[derive(Debug, Clone, Default)]
@@ -53,17 +67,32 @@ pub(crate) fn host_capabilities(resources: &ResourceSet) -> HostCapabilities {
     capabilities
 }
 
-/// Deterministic directory of the embedded bundled goal package when the
-/// session materializes it; `None` without the `scripting` feature.
-pub(crate) fn bundled_goal_package_dir(config_dir: &Path) -> Option<PathBuf> {
+/// Deterministic directories of embedded bundled packages materialized under
+/// `config_dir`; empty without the `scripting` feature.
+pub(crate) fn bundled_package_dirs(config_dir: &Path) -> Vec<PathBuf> {
     #[cfg(feature = "scripting")]
     {
-        Some(bundled_goal::target_dir(config_dir))
+        BUNDLED_PACKAGES
+            .iter()
+            .map(|spec| bundled::target_dir(config_dir, spec))
+            .collect()
     }
     #[cfg(not(feature = "scripting"))]
     {
         let _ = config_dir;
-        None
+        Vec::new()
+    }
+}
+
+/// Names of embedded bundled packages managed by `loom-coding-agent`.
+pub(crate) fn bundled_package_names() -> &'static [&'static str] {
+    #[cfg(feature = "scripting")]
+    {
+        BUNDLED_PACKAGE_NAMES
+    }
+    #[cfg(not(feature = "scripting"))]
+    {
+        &[]
     }
 }
 
@@ -124,19 +153,20 @@ fn layer_contains_package(layer: &RuntimePackageLayer, name: &str) -> bool {
 }
 
 #[cfg(feature = "scripting")]
-fn materialize_bundled_goal(
+fn materialize_bundled_package_spec(
     layout: &WorkspaceLayout,
+    spec: &bundled::BundledPackageSpec,
     extra_dirs: &mut Vec<PathBuf>,
     errors: &mut Vec<ResourceError>,
 ) {
     match layout.config_dir() {
-        Some(config_dir) => match bundled_goal::materialize(config_dir) {
+        Some(config_dir) => match bundled::materialize(config_dir, spec) {
             Ok(dir) => extra_dirs.push(dir),
             Err(error) => errors.push(ResourceError::new(
-                bundled_goal::target_dir(config_dir),
+                bundled::target_dir(config_dir, spec),
                 format!(
                     "bundled package `{}` could not be materialized: {error}",
-                    bundled_goal::BUNDLED_GOAL_NAME
+                    spec.name
                 ),
             )),
         },
@@ -144,7 +174,7 @@ fn materialize_bundled_goal(
             layout.state_dir(),
             format!(
                 "bundled package `{}` could not be materialized: user config directory is unavailable",
-                bundled_goal::BUNDLED_GOAL_NAME
+                spec.name
             ),
         )),
     }
@@ -165,47 +195,66 @@ pub(crate) fn discover_package_layer_with_base(
     )
 }
 
-/// Like [`discover_package_layer_with_base`], with control over whether the
-/// bundled `loom-goal` package is included for hosts that do not enable the
-/// default Lua host.
+/// Like [`discover_package_layer_with_base`], with control over whether
+/// bundled packages (`loom-goal`, `loom-boost`) are included for hosts that
+/// do not enable the default Lua host.
 pub(crate) fn discover_package_layer_with_base_and_bundled(
     layout: &WorkspaceLayout,
     config: &Config,
     base: &ResourceSet,
-    include_bundled_goal: bool,
+    include_bundled: bool,
 ) -> PackageLayer {
     #[cfg(feature = "scripting")]
     let mut extra_errors = Vec::new();
     #[cfg(not(feature = "scripting"))]
     let extra_errors = Vec::new();
     #[cfg(feature = "scripting")]
-    {
-        let bundled_enabled = include_bundled_goal && config.extensions_host_enabled();
-        if bundled_enabled {
-            let installed_goal =
-                discover_installed_packages_with_diagnostics(layout, config.trust_project)
-                    .0
-                    .iter()
-                    .any(|package| package.manifest.name == bundled_goal::BUNDLED_GOAL_NAME);
-            if installed_goal {
-                let first =
-                    discover_package_layer(layout, package_layer_options(config, base, Vec::new()));
-                if layer_contains_package(&first, bundled_goal::BUNDLED_GOAL_NAME) {
-                    return convert_layer(first, extra_errors);
-                }
-            }
-        }
-    }
-    #[cfg(feature = "scripting")]
     let mut extra_dirs = Vec::new();
     #[cfg(not(feature = "scripting"))]
     let extra_dirs = Vec::new();
     #[cfg(feature = "scripting")]
-    if include_bundled_goal && config.extensions_host_enabled() {
-        materialize_bundled_goal(layout, &mut extra_dirs, &mut extra_errors);
+    if include_bundled && config.extensions_host_enabled() {
+        let enabled_specs: Vec<&bundled::BundledPackageSpec> = BUNDLED_PACKAGES
+            .iter()
+            .copied()
+            .filter(|spec| config.extension_enabled(spec.name, spec.name))
+            .collect();
+        if !enabled_specs.is_empty() {
+            let installed =
+                discover_installed_packages_with_diagnostics(layout, config.trust_project).0;
+            let has_override = enabled_specs
+                .iter()
+                .any(|spec| installed.iter().any(|pkg| pkg.manifest.name == spec.name));
+            let accepted_overrides: Vec<&str> = if has_override {
+                let first =
+                    discover_package_layer(layout, package_layer_options(config, base, Vec::new()));
+                let accepted: Vec<&str> = enabled_specs
+                    .iter()
+                    .copied()
+                    .filter(|spec| layer_contains_package(&first, spec.name))
+                    .map(|spec| spec.name)
+                    .collect();
+                if accepted.len() == enabled_specs.len() {
+                    return convert_layer(first, extra_errors);
+                }
+                accepted
+            } else {
+                Vec::new()
+            };
+            for spec in enabled_specs {
+                if !accepted_overrides.contains(&spec.name) {
+                    materialize_bundled_package_spec(
+                        layout,
+                        spec,
+                        &mut extra_dirs,
+                        &mut extra_errors,
+                    );
+                }
+            }
+        }
     }
     #[cfg(not(feature = "scripting"))]
-    let _ = include_bundled_goal;
+    let _ = include_bundled;
     let layer = discover_package_layer(layout, package_layer_options(config, base, extra_dirs));
     convert_layer(layer, extra_errors)
 }
@@ -313,5 +362,30 @@ mod tests {
             "{:?}",
             layer.resources.errors
         );
+        assert!(
+            layer.resources.errors.iter().any(|error| {
+                let message = error.to_string();
+                message.contains("loom-boost")
+                    && message.contains("user config directory is unavailable")
+            }),
+            "{:?}",
+            layer.resources.errors
+        );
+    }
+
+    #[test]
+    fn host_capabilities_include_slice5_orchestrator_capabilities() {
+        let caps = host_capabilities(&ResourceSet::default());
+        for token in [
+            "subagent:control",
+            "board:read",
+            "board:write",
+            "timer:schedule",
+            "artifacts:read",
+            "artifacts:write",
+            "session:handoff",
+        ] {
+            assert!(caps.supports(token), "missing capability `{token}`");
+        }
     }
 }

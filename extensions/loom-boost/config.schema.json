@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "max_rounds": { "type": "integer", "minimum": 1, "default": 2 },
+    "implementer": { "type": "string", "minLength": 1, "default": "boost-implementer" },
+    "challenger": { "type": "string", "minLength": 1, "default": "boost-challenger" },
+    "verifier": { "type": "string", "minLength": 1, "default": "boost-verifier" },
+    "challenge_perspectives": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "fail_fast": { "type": "boolean", "default": false }
+  },
+  "additionalProperties": false
+}

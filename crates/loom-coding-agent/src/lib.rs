@@ -26,6 +26,7 @@ pub use session_build::{SESSIONS_SUBDIR, sessions_dir};
 pub mod subagent;
 pub mod tasks;
 pub mod tools;
+pub mod workflows;
 
 pub use app_server::{
     CodingSessionBackend, app_server_factory, app_server_factory_with_options, model_list_summaries,

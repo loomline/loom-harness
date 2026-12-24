@@ -1,0 +1,19 @@
+name = "loom-boost"
+version = "0.1.0"
+api_version = "1"
+entry = "main.lua"
+config_schema = "config.schema.json"
+description = "Configurable implement -> challenge/fix -> independent verify multi-round workflow and role definitions"
+subagents = [
+  "agents/boost-implementer.md",
+  "agents/boost-challenger.md",
+  "agents/boost-verifier.md",
+]
+workflows = [
+  "workflows/boost.lua",
+]
+requires = [
+  "command:register",
+  "state:write",
+  "subagent:register",
+]

@@ -456,7 +456,7 @@ impl AbiManifest {
         validate_relative_path_entries(
             "subagents",
             &self.subagents,
-            Some(("`.json` or `.toml`", &["json", "toml"])),
+            Some(("`.md`, `.json`, or `.toml`", &["md", "json", "toml"])),
         )?;
         validate_relative_path_entries(
             "workflows",

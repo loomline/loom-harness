@@ -290,7 +290,7 @@ fn abi_manifest_rejects_invalid_fields() {
         ),
         (
             "invalid subagent extension",
-            "name = \"foo\"\nversion = \"1.0.0\"\nsubagents = [\"agents/helper.md\"]",
+            "name = \"foo\"\nversion = \"1.0.0\"\nsubagents = [\"agents/helper.txt\"]",
         ),
         (
             "invalid resource filter",
@@ -920,7 +920,7 @@ order = -5
 skills = ["skills/alpha/SKILL.md"]
 prompts = ["prompts/review.md"]
 themes = ["themes/dark.toml"]
-subagents = ["agents/helper.toml", "agents/scout.json"]
+subagents = ["agents/helper.toml", "agents/scout.json", "agents/reviewer.md"]
 resource_filters = ["+package:skills/alpha", "!prompts/hidden"]
 
 [metadata]
@@ -941,7 +941,11 @@ max_api_version = "{ABI_API_VERSION}"
     assert_eq!(manifest.themes, vec!["themes/dark.toml"]);
     assert_eq!(
         manifest.subagents,
-        vec!["agents/helper.toml", "agents/scout.json"]
+        vec![
+            "agents/helper.toml",
+            "agents/scout.json",
+            "agents/reviewer.md"
+        ]
     );
     assert_eq!(
         manifest.resource_filters,

@@ -1,8 +1,9 @@
 //! Coding-agent extension load policy for the runtime session seams.
 //!
-//! Supplies the optional bundled `loom-goal` package directory, the source
-//! fingerprint used to decide reload previews, candidate package/subagent
-//! validation before a live swap, and post-reload provider reselection.
+//! Supplies the optional bundled package directories (`loom-goal`,
+//! `loom-boost`), the source fingerprint used to decide reload previews,
+//! candidate package/subagent validation before a live swap, and post-reload
+//! provider reselection.
 
 use std::path::PathBuf;
 
@@ -62,27 +63,29 @@ impl ExtensionLoadPolicy for CodingExtensionLoadPolicy {
     fn package_dirs(&self) -> Vec<PathBuf> {
         let base = self.base_resources();
         let layer = self.package_layer(&base);
-        let Some(target) = packages::bundled_goal_package_dir(self.state.config_dir()) else {
+        let targets = packages::bundled_package_dirs(self.state.config_dir());
+        if targets.is_empty() {
             return Vec::new();
-        };
+        }
         layer
             .dirs
             .into_iter()
-            .filter(|dir| *dir == target)
+            .filter(|dir| targets.contains(dir))
             .collect()
     }
 
     fn package_diagnostics(&self) -> Vec<ResourceError> {
         let base = self.base_resources();
         let layer = self.package_layer(&base);
-        let target = packages::bundled_goal_package_dir(self.state.config_dir());
+        let targets = packages::bundled_package_dirs(self.state.config_dir());
+        let names = packages::bundled_package_names();
         layer
             .resources
             .errors
             .into_iter()
             .filter(|error| {
-                error.message.contains("loom-goal")
-                    || target.as_ref().is_some_and(|target| error.path == *target)
+                names.iter().any(|name| error.message.contains(name))
+                    || targets.contains(&error.path)
             })
             .collect()
     }

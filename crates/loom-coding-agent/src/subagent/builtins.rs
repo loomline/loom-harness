@@ -16,7 +16,10 @@ pub fn builtin_subagent_definitions() -> Vec<SubagentDefinition> {
             .with_description(
                 "General-purpose delegated agent for bounded implementation, analysis, or verification tasks.",
             )
-            .with_prompt("Complete the delegated task and return a concise final answer.")
+            .with_prompt(
+                "Complete the delegated task thoroughly within scope. Report concrete changes, evidence, and a concise final answer.",
+            )
+            .with_color("accent")
             .with_enabled(true)
             .with_subagent(true)
             .with_main_agent(false),
@@ -25,8 +28,9 @@ pub fn builtin_subagent_definitions() -> Vec<SubagentDefinition> {
                 "Read-only research agent for inspecting files, searching code, and answering questions without modifying state.",
             )
             .with_prompt(
-                "Investigate the delegated question using read-only tools and return concise evidence-backed findings.",
+                "Investigate the delegated question using read-only tools only. Cite exact file paths and evidence in a concise final answer.",
             )
+            .with_color("info")
             .with_read_only(true)
             .with_inject_context_files(false)
             .with_enabled(true)
@@ -36,6 +40,7 @@ pub fn builtin_subagent_definitions() -> Vec<SubagentDefinition> {
             .with_description(
                 "Caller-clone agent inheriting the immediate parent's narrowed prompt, model, thinking level, and tools with a fresh transcript.",
             )
+            .with_color("tool")
             .with_enabled(true)
             .with_subagent(true)
             .with_main_agent(false),
