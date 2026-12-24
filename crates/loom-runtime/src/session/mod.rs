@@ -35,7 +35,7 @@ use loom_core::{
 };
 use loom_policy::PermissionRule;
 use loom_providers::{ModelCatalog, ModelInfo};
-use loom_resources::ResourceSet;
+use loom_resources::{ResourceLoadRequest, ResourceSet, ResourceSnapshot, ResourceSnapshotHandle};
 use loom_session::{
     BranchId, DEFAULT_BRANCH_ID, DurabilityLevel, EntryKind, ModelUsageTotals,
     PromptSnapshotRecord, Session, SessionStore, WriterLease, latest_prompt_snapshot, latest_usage,
@@ -78,7 +78,7 @@ pub use seams::{
     BackgroundInputHook, ExtensionLoadPolicy, ModelConfigValidator, RebuildHook, RebuildView,
     SessionSwitchHook, ShutdownHook, ShutdownHookFn,
 };
-pub use skills::{SkillsRuntimeConfig, build_skill_tool};
+pub use skills::{SkillsRuntimeConfig, build_skill_tool, build_skill_tool_from_handle};
 pub use steer::{DeliveredSteer, SteerHandle, SteerOrigin, SteerRouter};
 
 /// Point-in-time context usage for the active session path.
@@ -117,7 +117,9 @@ pub struct RuntimeSession {
     pub(crate) branch_id: BranchId,
     pub(crate) session_id: String,
     pub(crate) resources: Arc<ResourceSet>,
+    pub(crate) resource_snapshot: ResourceSnapshotHandle,
     pub(crate) skill_load_cache: Arc<dyn loom_resources::SkillLoadCache>,
+    pub(crate) skill_cache_observer: Arc<skills::SkillCacheInvalidationObserver>,
     pub(crate) skill_index_renderer: Arc<dyn loom_resources::SkillIndexRenderer>,
     pub(crate) toolkit: Toolkit,
     pub(crate) agent: Agent,
@@ -186,11 +188,10 @@ impl RuntimeSession {
         let services = SessionServices::new(paths, options);
         let (config, resolved, permission_mode, permission_rules, catalog) =
             prepare_construction(&config, resolved_model, &services, &hooks)?;
-        let resources = Arc::new(services.load_base_resources_with_filters_and_skills(
-            config.trust_project,
-            &hooks.resource_filters,
-            hooks.skills_config.enabled,
-        ));
+        let resource_request = ResourceLoadRequest::new(services.layout(), config.trust_project)
+            .with_filters(&hooks.resource_filters)
+            .with_load_skills(hooks.skills_config.enabled);
+        let resources = Arc::new(services.load_base_resources_request(&resource_request)?);
         let raw_store = services.session_store();
         let session = raw_store.create()?;
         let session_id = session.id;
@@ -448,6 +449,26 @@ impl RuntimeSession {
         if let Some(clock) = hooks.projector_clock.clone() {
             projector = projector.with_clock(clock);
         }
+        let skill_load_cache: Arc<dyn loom_resources::SkillLoadCache> = hooks
+            .skill_load_cache
+            .clone()
+            .unwrap_or_else(|| Arc::new(loom_resources::BoundedSkillLoadCache::new()));
+        let skill_index_renderer: Arc<dyn loom_resources::SkillIndexRenderer> = hooks
+            .skill_index_renderer
+            .clone()
+            .unwrap_or_else(|| Arc::new(loom_resources::DefaultSkillIndexRenderer));
+        let initial_budget = hooks
+            .skills_metadata_max_bytes
+            .unwrap_or(resources.metadata_budget_bytes);
+        let resource_snapshot =
+            ResourceSnapshotHandle::new(Arc::new(ResourceSnapshot::from_resources(
+                1,
+                1,
+                Arc::clone(&resources),
+                skill_index_renderer.as_ref(),
+                initial_budget,
+                hooks.skills_config.enabled,
+            )));
         let request_projector = Arc::new(projector);
         request_projector.set_defer_observer_notify(true);
         if let Some(observer) = services.context_report_observer() {
@@ -456,6 +477,11 @@ impl RuntimeSession {
         if let Some(observer) = &hooks.context_report_observer {
             request_projector.add_observer(Arc::clone(observer));
         }
+        let skill_cache_observer = Arc::new(skills::SkillCacheInvalidationObserver::new(
+            Arc::clone(&skill_load_cache),
+        ));
+        request_projector
+            .add_observer(Arc::clone(&skill_cache_observer) as Arc<dyn ContextReportObserver>);
         let obs_context_observer_installed = services.observability_sink().is_some();
         if obs_context_observer_installed {
             request_projector.add_observer(Arc::new(
@@ -469,14 +495,6 @@ impl RuntimeSession {
         let anti_loop = Arc::new(Mutex::new(hooks.anti_loop));
         let permission_broker = hooks.permission_broker.clone();
         let plan_state = hooks.plan_state.clone();
-        let skill_load_cache: Arc<dyn loom_resources::SkillLoadCache> = hooks
-            .skill_load_cache
-            .clone()
-            .unwrap_or_else(|| Arc::new(loom_resources::BoundedSkillLoadCache::new()));
-        let skill_index_renderer: Arc<dyn loom_resources::SkillIndexRenderer> = hooks
-            .skill_index_renderer
-            .clone()
-            .unwrap_or_else(|| Arc::new(loom_resources::DefaultSkillIndexRenderer));
         let hook_config = hooks;
         let user_input_slot = services.user_input_slot().unwrap_or_default();
         #[cfg(feature = "tasks")]
@@ -500,7 +518,9 @@ impl RuntimeSession {
             branch_id,
             session_id,
             resources,
+            resource_snapshot,
             skill_load_cache,
+            skill_cache_observer,
             skill_index_renderer,
             toolkit: Toolkit::new(Vec::new(), Vec::new()),
             agent,
@@ -818,9 +838,22 @@ impl RuntimeSession {
     }
 
     /// Replace the [`ContextReportObserver`] attached to the runtime request
-    /// projector.
+    /// projector atomically while preserving the stateful skill-cache and
+    /// observability observers.
     pub fn set_context_report_observer(&self, observer: Option<Arc<dyn ContextReportObserver>>) {
-        self.request_projector.set_observer(observer);
+        let mut observers: Vec<Arc<dyn ContextReportObserver>> = Vec::with_capacity(3);
+        if let Some(observer) = observer {
+            observers.push(observer);
+        }
+        observers.push(Arc::clone(&self.skill_cache_observer) as Arc<dyn ContextReportObserver>);
+        if self.obs_context_observer_installed {
+            observers.push(Arc::new(
+                crate::observability::ObservabilityContextObserver::new(
+                    self.services.observability_sink_slot(),
+                ),
+            ));
+        }
+        self.request_projector.set_observers(observers);
     }
 
     /// Current [`S3BudgetConfig`] applied to ephemeral S3 items before

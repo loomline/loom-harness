@@ -16,10 +16,15 @@ use crate::bundle::{BundleManifestOptions, build_bundle_manifest};
 use crate::cache::{BoundedSkillLoadCache, SkillCacheKey, SkillLoadCache};
 use crate::model::SKILL_PATH_GUIDANCE;
 use crate::resources::ResourceSet;
+use crate::snapshot::ResourceSnapshotHandle;
+
+const SKILL_TOOL_DESCRIPTION: &str = "Load the full body of an available skill by name. Refer to the Skills section in the system prompt for available skills and directories.";
+const EMPTY_SKILL_TOOL_DESCRIPTION: &str =
+    "Load the full body of an available skill by name. No model-invocable skills are available.";
 
 #[derive(Clone)]
 pub struct SkillTool {
-    set: Arc<ResourceSet>,
+    snapshot: ResourceSnapshotHandle,
     description: String,
     parameters: Value,
     deduplicate: bool,
@@ -33,6 +38,7 @@ pub struct SkillTool {
 impl fmt::Debug for SkillTool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SkillTool")
+            .field("snapshot_generation", &self.snapshot.generation())
             .field("deduplicate", &self.deduplicate)
             .field("max_body_bytes", &self.max_body_bytes)
             .field("max_file_bytes", &self.max_file_bytes)
@@ -43,44 +49,61 @@ impl fmt::Debug for SkillTool {
     }
 }
 
+fn skill_tool_parameters() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "name": {
+                "type": "string",
+                "description": "Skill name"
+            },
+            "args": {
+                "type": "string",
+                "description": "Optional arguments for the skill"
+            },
+            "offset": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Optional UTF-8 byte offset into the expanded skill body for paging"
+            },
+            "refresh": {
+                "type": "boolean",
+                "description": "Bypass the session deduplication cache and reload the skill page"
+            }
+        },
+        "required": ["name"]
+    })
+}
+
 impl SkillTool {
     pub fn new(set: Arc<ResourceSet>) -> Self {
         let description = if set.has_model_invocable_skills() {
-            String::from(
-                "Load the full body of an available skill by name. Refer to the Skills section in the system prompt for available skills and directories.",
-            )
+            SKILL_TOOL_DESCRIPTION.to_string()
         } else {
-            String::from(
-                "Load the full body of an available skill by name. No model-invocable skills are available.",
-            )
+            EMPTY_SKILL_TOOL_DESCRIPTION.to_string()
         };
-        let parameters = json!({
-            "type": "object",
-            "properties": {
-                "name": {
-                    "type": "string",
-                    "description": "Skill name"
-                },
-                "args": {
-                    "type": "string",
-                    "description": "Optional arguments for the skill"
-                },
-                "offset": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "description": "Optional UTF-8 byte offset into the expanded skill body for paging"
-                },
-                "refresh": {
-                    "type": "boolean",
-                    "description": "Bypass the session deduplication cache and reload the skill page"
-                }
-            },
-            "required": ["name"]
-        });
-        Self {
-            set,
+        Self::with_snapshot_and_description(
+            ResourceSnapshotHandle::from_resource_set(set),
             description,
-            parameters,
+        )
+    }
+
+    /// Construct a [`SkillTool`] bound to a live [`ResourceSnapshotHandle`].
+    ///
+    /// Uses an immutable description so `Tool::description()` stays constant
+    /// across atomic snapshot swaps while lookups observe the latest snapshot.
+    pub fn from_snapshot_handle(handle: ResourceSnapshotHandle) -> Self {
+        Self::with_snapshot_and_description(handle, SKILL_TOOL_DESCRIPTION.to_string())
+    }
+
+    fn with_snapshot_and_description(
+        snapshot: ResourceSnapshotHandle,
+        description: String,
+    ) -> Self {
+        Self {
+            snapshot,
+            description,
+            parameters: skill_tool_parameters(),
             deduplicate: true,
             max_body_bytes: DEFAULT_SKILL_BODY_MAX_BYTES,
             max_file_bytes: DEFAULT_MAX_SKILL_FILE_BYTES,
@@ -88,6 +111,11 @@ impl SkillTool {
             cache: Arc::new(BoundedSkillLoadCache::new()),
             body_reader: None,
         }
+    }
+
+    /// Access the live [`ResourceSnapshotHandle`] read on each execution.
+    pub fn snapshot_handle(&self) -> &ResourceSnapshotHandle {
+        &self.snapshot
     }
 
     /// Inject a shared or custom [`SkillLoadCache`] implementation.
@@ -184,7 +212,8 @@ impl Tool for SkillTool {
             Ok(args) => args,
             Err(err) => return err,
         };
-        let Some(skill) = self.set.skill(&args.name) else {
+        let snapshot = self.snapshot.current();
+        let Some(skill) = snapshot.resources.skill(&args.name) else {
             return ToolResult::error(format!("unknown skill: {}", args.name));
         };
         if skill.disable_model_invocation {

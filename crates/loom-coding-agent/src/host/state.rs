@@ -685,7 +685,7 @@ impl CodingHostState {
             .with_protected_paths(crate::permission::coding_protected_paths(Some(
                 self.inner.services.config_dir(),
             ))),
-            resources: Arc::new(session.resources().clone()),
+            resources_snapshot: session.resource_snapshot_handle(),
             toolkit: session.toolkit().clone(),
             hooks: self.builtin_shared_hooks(),
             middlewares: extension_middlewares,
@@ -745,8 +745,11 @@ impl CodingHostState {
                 .map(|(tool, _)| loom_core::ToolDefinition::from(&tool.spec()))
                 .collect();
             let skills_body = if view.toolkit.origin_of("skill").is_some() {
-                view.resources
-                    .skills_metadata_body_with_budget(config.resolved_skills_metadata_max_bytes())
+                view.resource_snapshot
+                    .current()
+                    .rendered_model_index
+                    .body
+                    .clone()
             } else {
                 None
             };
@@ -778,7 +781,7 @@ impl CodingHostState {
             .with_protected_paths(crate::permission::coding_protected_paths(Some(
                 self.inner.services.config_dir(),
             ))),
-            resources: Arc::new(view.resources.clone()),
+            resources_snapshot: view.resource_snapshot.clone(),
             toolkit,
             hooks: self.builtin_shared_hooks(),
             middlewares: extension_middlewares,

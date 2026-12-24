@@ -295,8 +295,9 @@ impl RuntimeSession {
                 overrides_local: false,
             });
         }
+        let resources = self.resource_snapshot.resources();
         if self.hook_config.skills_config.enabled {
-            for skill in &self.resources.skills {
+            for skill in &resources.skills {
                 if skill.disable_slash_command {
                     continue;
                 }
@@ -313,7 +314,7 @@ impl RuntimeSession {
                 });
             }
         }
-        for template in &self.resources.templates {
+        for template in &resources.templates {
             push(ProtocolCommandInfo {
                 name: template.name.clone(),
                 description: template.description.clone().unwrap_or_default(),
@@ -335,50 +336,14 @@ impl RuntimeSession {
     pub fn skills_metadata_budget(&self) -> Option<usize> {
         self.hook_config
             .skills_metadata_max_bytes
-            .unwrap_or(self.resources.metadata_budget_bytes)
+            .unwrap_or(self.resource_snapshot.resources().metadata_budget_bytes)
     }
 
     /// Combined, deduplicated, deterministically sorted resource diagnostics
     /// (discovery diagnostics, unrepresented load errors, and metadata
     /// truncation warnings).
     pub fn resource_diagnostics(&self) -> Vec<loom_resources::ResourceDiagnostic> {
-        use loom_resources::{
-            ResourceDiagnostic, ResourceDiagnosticCode, ResourceDiagnosticSeverity,
-            sort_diagnostics,
-        };
-        let mut diagnostics = self.resources.diagnostics.clone();
-        for error in &self.resources.errors {
-            let already_present = diagnostics
-                .iter()
-                .any(|diag| diag.path == error.path && diag.message == error.message);
-            if !already_present {
-                diagnostics.push(ResourceDiagnostic {
-                    code: ResourceDiagnosticCode::Other,
-                    severity: ResourceDiagnosticSeverity::Error,
-                    kind: None,
-                    name: None,
-                    path: error.path.clone(),
-                    replaced_path: None,
-                    message: error.message.clone(),
-                });
-            }
-        }
-        if self.hook_config.skills_config.enabled {
-            let budget = self.skills_metadata_budget();
-            let render = self.render_skills_metadata();
-            if (render.omitted_count > 0 || render.degraded_count > 0)
-                && let Some(max_bytes) = budget
-            {
-                diagnostics.push(ResourceDiagnostic::metadata_budget_exceeded(
-                    render.degraded_count,
-                    render.omitted_count,
-                    max_bytes,
-                ));
-            }
-        }
-        sort_diagnostics(&mut diagnostics);
-        diagnostics.dedup();
-        diagnostics
+        self.resource_snapshot().diagnostics.clone()
     }
 
     /// Resource diagnostics shaped for wire protocol responses and

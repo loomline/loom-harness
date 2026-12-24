@@ -206,6 +206,11 @@ impl RuntimeRequestProjector {
         }
     }
 
+    /// Atomically replace the full observer list under a single lock.
+    pub fn set_observers(&self, observers: Vec<Arc<dyn ContextReportObserver>>) {
+        *self.observers.lock().unwrap_or_else(|e| e.into_inner()) = observers;
+    }
+
     pub fn set_max_context_images(&self, max_images: usize) {
         self.max_context_images.store(max_images, Ordering::SeqCst);
     }

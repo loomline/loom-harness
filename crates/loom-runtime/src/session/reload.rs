@@ -16,7 +16,7 @@ use loom_ext::abi::{
     AdapterPreview, ExtensionContributionSet, HostCapabilities, SessionStartReason,
 };
 #[cfg(feature = "extensions")]
-use loom_resources::ResourceSet;
+use loom_resources::{ResourceLoadRequest, ResourceSet};
 #[cfg(feature = "extensions")]
 use loom_subagent::SubagentDefinition;
 
@@ -49,12 +49,14 @@ pub(crate) struct SessionReloadInputs {
 
 impl RuntimeSession {
     #[cfg(feature = "extensions")]
-    fn session_reload_inputs(&self, extra_capabilities: &[String]) -> SessionReloadInputs {
-        let base = self.services.load_base_resources_with_filters_and_skills(
-            self.config.trust_project,
-            &self.hook_config.resource_filters,
-            self.hook_config.skills_config.enabled,
-        );
+    fn session_reload_inputs(
+        &self,
+        extra_capabilities: &[String],
+    ) -> Result<SessionReloadInputs, LoomError> {
+        let request = ResourceLoadRequest::new(self.services.layout(), self.config.trust_project)
+            .with_filters(&self.hook_config.resource_filters)
+            .with_load_skills(self.hook_config.skills_config.enabled);
+        let base = self.services.load_base_resources_request(&request)?;
         let capabilities = self.session_host_capabilities(&base, extra_capabilities);
         #[cfg(feature = "packages")]
         let (package_dirs, package_resources, package_subagents) = {
@@ -73,13 +75,13 @@ impl RuntimeSession {
         #[cfg(not(feature = "packages"))]
         let (package_dirs, package_resources, package_subagents) =
             (Vec::new(), ResourceSet::default(), Vec::new());
-        SessionReloadInputs {
+        Ok(SessionReloadInputs {
             base,
             package_dirs,
             package_resources,
             package_subagents,
             capabilities,
-        }
+        })
     }
 
     #[cfg(feature = "extensions")]
@@ -146,7 +148,7 @@ impl RuntimeSession {
                 .map(|provider| provider.name.clone())
                 .collect();
 
-            let inputs = self.session_reload_inputs(&extra_capabilities);
+            let inputs = self.session_reload_inputs(&extra_capabilities)?;
             let mut reloaded = false;
             if let Some(spec) = self.extension_spec.clone()
                 && spec.has_discovery()
@@ -246,8 +248,10 @@ impl RuntimeSession {
                 Some(&contributions),
             );
             append_policy_diagnostics(&mut merged, &self.hook_config);
+            let current_snapshot = self.resource_snapshot.current();
+            let resources_changed = merged != *current_snapshot.resources;
             let subagents_changed = next_subagents != self.package_subagents;
-            if !reloaded && merged == *self.resources && !subagents_changed && !catalog_changed {
+            if !reloaded && !resources_changed && !subagents_changed && !catalog_changed {
                 return Ok(false);
             }
             if reloaded {
@@ -294,23 +298,25 @@ impl RuntimeSession {
             } else {
                 None
             };
-            let previous_resources = Arc::clone(&self.resources);
+            let candidate_snapshot =
+                resources_changed.then(|| self.build_next_resource_snapshot(Arc::new(merged)));
             let previous_subagents = std::mem::replace(&mut self.package_subagents, next_subagents);
             let previous_provider = Arc::clone(&self.provider);
             let previous_catalog = std::mem::replace(&mut self.catalog, candidate_catalog);
             let previous_resolved = std::mem::replace(&mut self.resolved, candidate_resolved);
-            self.resources = Arc::new(merged);
             if let Some(provider) = candidate_provider {
                 self.provider = provider;
             }
-            if let Err(error) = self.rebuild_agent() {
-                self.resources = previous_resources;
+            if let Err(error) = self.rebuild_agent_with_candidate_snapshot(candidate_snapshot) {
                 self.package_subagents = previous_subagents;
                 self.provider = previous_provider;
                 self.catalog = previous_catalog;
                 self.resolved = previous_resolved;
                 self.refresh_extension_scope();
                 return Err(error);
+            }
+            if resources_changed {
+                self.skill_load_cache.clear();
             }
             self.last_extension_fingerprint = fingerprint;
             Ok(true)

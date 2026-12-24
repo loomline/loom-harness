@@ -466,7 +466,7 @@ pub(crate) fn derive_child_context_with_scope(
         config: parent.config.clone(),
         session_id: child_session_id.to_string(),
         permission_snapshot,
-        resources: parent.resources.clone(),
+        resources_snapshot: parent.resources_snapshot.clone(),
         toolkit: child_toolkit,
         builtin_tool_names,
         // `hooks` carries only stateless shared hooks; the workspace-bound

@@ -150,7 +150,8 @@ pub use session::{
     RuntimeCompactionHandler, RuntimeHooks, RuntimeSession, ScopeMetadataProvider, SessionHooks,
     SessionPlanState, SessionStatus, SimplePlanState, SkillsRuntimeConfig, SteerHandle,
     SuspensionResumePlan, TOOLKIT_ACTIVATION_KEY, TOOLKIT_METADATA_NAMESPACE, build_skill_tool,
-    latest_relevant_usage, latest_relevant_usage_and_delta, should_compact_for_threshold,
+    build_skill_tool_from_handle, latest_relevant_usage, latest_relevant_usage_and_delta,
+    should_compact_for_threshold,
 };
 pub use summarizer::{ProviderSummarizer, render_transcript};
 pub use tools::{

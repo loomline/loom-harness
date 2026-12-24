@@ -21,7 +21,7 @@ use loom_core::{
     PromptSection, Toolkit,
 };
 use loom_mcp::McpServerConfig;
-use loom_resources::ResourceSet;
+use loom_resources::{ResourceSet, ResourceSnapshotHandle};
 use loom_session::SessionStore;
 use loom_subagent::{
     ChildApprovalCleanupHook, ChildServiceGrants, DiscoveryReport, LoadedDefinition, ResolvedRule,
@@ -75,7 +75,7 @@ pub struct SubagentContext {
     pub config: Config,
     pub session_id: String,
     pub permission_snapshot: CodingPermissionSnapshot,
-    pub resources: Arc<ResourceSet>,
+    pub resources_snapshot: ResourceSnapshotHandle,
     pub toolkit: Toolkit,
     /// Shared hooks excluding the workspace-bound context hook, which children
     /// rebuild for their own workspace from `context_hook`.
@@ -117,6 +117,11 @@ pub struct SubagentContext {
 }
 
 impl SubagentContext {
+    /// Current merged [`ResourceSet`] from the live [`ResourceSnapshotHandle`].
+    pub fn resources(&self) -> Arc<ResourceSet> {
+        self.resources_snapshot.resources()
+    }
+
     /// Build the hook chain for a child run: this context's workspace-bound
     /// context hook first, then the stateless shared hooks in order.
     pub(crate) fn hooks_for_child_run(&self) -> HookRegistry {

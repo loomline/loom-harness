@@ -17,7 +17,7 @@ use loom_core::{
 use loom_ext::abi::{AdapterPreview, BackgroundWorkSummary, ExtensionContributionSet};
 use loom_policy::PermissionRule;
 use loom_providers::ModelCatalog;
-use loom_resources::{ResourceError, ResourceSet};
+use loom_resources::{ResourceError, ResourceSet, ResourceSnapshotHandle};
 use loom_session::SessionStore;
 
 use crate::catalog::ResolvedModel;
@@ -113,6 +113,7 @@ pub struct RebuildView<'a> {
     pub permission_mode: &'a loom_core::PermissionMode,
     pub permission_rules: &'a [PermissionRule],
     pub resources: &'a ResourceSet,
+    pub resource_snapshot: &'a ResourceSnapshotHandle,
     pub tools: &'a [Arc<dyn Tool>],
     pub toolkit: &'a Toolkit,
     pub tool_origins: &'a HashMap<String, ToolOrigin>,

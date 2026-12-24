@@ -298,7 +298,9 @@ fn make_host(
         )
         .with_workspace_root(ws.to_path_buf())
         .with_protected_paths(coding_protected_paths(None)),
-        resources: Arc::new(ResourceSet::default()),
+        resources_snapshot: loom_resources::ResourceSnapshotHandle::from_resource_set(Arc::new(
+            ResourceSet::default(),
+        )),
         toolkit: Toolkit::new(Vec::new(), Vec::new()),
         hooks: HookRegistry::new(),
         middlewares: Vec::new(),

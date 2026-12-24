@@ -386,10 +386,11 @@ impl SubagentHost {
             }
             loom_core::SystemPrompt { sections }
         } else {
+            let resources = context.resources();
             let mut built = crate::prompt::build_system_prompt_sections_with_trust(
                 &child_workspace,
                 &definitions,
-                &context.resources,
+                &resources,
                 context.config.trust_project,
             );
             if !inject_context_files {

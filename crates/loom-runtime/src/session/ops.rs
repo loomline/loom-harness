@@ -276,8 +276,9 @@ impl RuntimeSession {
                 overrides_local: false,
             });
         }
+        let resources = self.resource_snapshot.resources();
         if self.hook_config.skills_config.enabled {
-            for skill in &self.resources.skills {
+            for skill in &resources.skills {
                 if skill.disable_slash_command {
                     continue;
                 }
@@ -294,7 +295,7 @@ impl RuntimeSession {
                 });
             }
         }
-        for template in &self.resources.templates {
+        for template in &resources.templates {
             push(CommandInfo {
                 name: template.name.clone(),
                 description: template.description.clone().unwrap_or_default(),
@@ -322,7 +323,8 @@ impl RuntimeSession {
                 ));
             }
         }
-        for error in &self.resources.errors {
+        let resources = self.resource_snapshot.resources();
+        for error in &resources.errors {
             let message = error.to_string();
             if self.reported_resource_errors.insert(message.clone()) {
                 errors.push(message);
@@ -341,6 +343,7 @@ impl RuntimeSession {
     }
 
     async fn run_command_inner(&mut self, name: &str, args: &str) -> Result<String, LoomError> {
+        let resources = self.resource_snapshot.resources();
         if let Some(skill_name) = name.strip_prefix("skill:") {
             if !self.hook_config.skills_config.enabled {
                 return Err(LoomError::new(
@@ -348,7 +351,7 @@ impl RuntimeSession {
                     format!("unknown skill: {skill_name}"),
                 ));
             }
-            return match self.resources.skill(skill_name) {
+            return match resources.skill(skill_name) {
                 Some(skill) if !skill.disable_slash_command => {
                     self.expand_skill_for_command(skill, args).await
                 }
@@ -391,12 +394,12 @@ impl RuntimeSession {
             return Ok(self.handle_mcp_command(args).await?.output);
         }
         if self.hook_config.skills_config.enabled
-            && let Some(skill) = self.resources.skill(name)
+            && let Some(skill) = resources.skill(name)
             && !skill.disable_slash_command
         {
             return self.expand_skill_for_command(skill, args).await;
         }
-        if let Some(template) = self.resources.template(name) {
+        if let Some(template) = resources.template(name) {
             return Ok(template.render_args(args));
         }
         Err(LoomError::new(

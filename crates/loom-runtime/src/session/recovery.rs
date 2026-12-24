@@ -270,11 +270,21 @@ impl RuntimeSession {
         } else {
             loaded.branch_id.clone()
         };
-        let resources = Arc::new(services.load_base_resources_with_filters_and_skills(
-            config.trust_project,
-            &hooks.resource_filters,
-            hooks.skills_config.enabled,
-        ));
+        let resource_request =
+            loom_resources::ResourceLoadRequest::new(services.layout(), config.trust_project)
+                .with_filters(&hooks.resource_filters)
+                .with_load_skills(hooks.skills_config.enabled);
+        let resources = Arc::new(
+            match services.load_base_resources_request(&resource_request) {
+                Ok(loaded) => loaded,
+                Err(error) => {
+                    if let Some(lease) = lease {
+                        let _ = raw_store.release_writer(&lease);
+                    }
+                    return Err(error);
+                }
+            },
+        );
         let workspace = services.workspace().to_path_buf();
         let lease_for_cleanup = lease.clone();
         match Self::assemble(

@@ -791,3 +791,281 @@ mod extension_skill_capability_and_override_tests {
         assert_eq!(blocks_text(&output.content), "FROM-EXTENSION-SKILL-TOOL");
     }
 }
+
+#[tokio::test]
+async fn microcompaction_clears_skill_load_cache_and_subsequent_frozen_replays_preserve_it() {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    use loom_runtime::{ContextReport, ContextReportObserver, EpochSwitchReason};
+    use loom_session::MicroCompactionConfig;
+
+    let env = TestEnv::new();
+    let long_body = format!("MICROCOMPACT FULL BODY {}", "x".repeat(400));
+    write_skill(
+        &env.config_dir.join("skills"),
+        "deploy",
+        "Deploy release artifacts",
+        &long_body,
+    );
+
+    let mut config = custom_provider_config("openai", "anthropic", &["model-a"]);
+    config.model = Some("model-a".to_string());
+    config.permission_mode = Some("bypass".to_string());
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        // Turn 1: initial full load.
+        tool_call_turn("call-1", "skill", json!({"name": "deploy"})),
+        assistant_text("loaded turn 1"),
+        // Turn 2: same epoch, no idle TTL elapsed -> deduplicated.
+        tool_call_turn("call-2", "skill", json!({"name": "deploy"})),
+        assistant_text("deduped turn 2"),
+        // Turn 3: clock advanced past idle TTL -> microcompaction clears cache -> full load.
+        tool_call_turn("call-3", "skill", json!({"name": "deploy"})),
+        assistant_text("reloaded turn 3"),
+        // Turn 4: same microcompact epoch (frozen overrides replayed) -> deduplicated again.
+        tool_call_turn("call-4", "skill", json!({"name": "deploy"})),
+        assistant_text("deduped turn 4"),
+    ]));
+
+    let clock_now = Arc::new(Mutex::new(Instant::now()));
+    let clock_reader = Arc::clone(&clock_now);
+    let hooks = RuntimeHooks::new()
+        .with_microcompact_config(MicroCompactionConfig {
+            keep_turns: 0,
+            keep_batches: 0,
+            max_tool_result_chars: 16,
+            min_savings_tokens: 1,
+            protect_errors: true,
+        })
+        .with_idle_cache_ttl(Some(Duration::from_secs(60)))
+        .with_projector_clock(Arc::new(move || *clock_reader.lock().unwrap()));
+
+    let mut session = env.start(config, "model-a", Some(provider.clone()), hooks);
+
+    struct RecordingObserver(Arc<Mutex<Vec<ContextReport>>>);
+    impl ContextReportObserver for RecordingObserver {
+        fn on_report(&self, report: &ContextReport) {
+            self.0.lock().unwrap().push(report.clone());
+        }
+    }
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    // Replacing the host observer must preserve internal skill-cache invalidation.
+    session.set_context_report_observer(Some(Arc::new(RecordingObserver(Arc::clone(&reports)))));
+
+    // Turn 1: full skill body returned.
+    assert_eq!(
+        session
+            .run_turn("turn 1", CancellationToken::new(), &mut |_| {})
+            .await
+            .unwrap(),
+        AgentEndReason::Completed
+    );
+    let requests = provider.requests();
+    let turn1_tool = blocks_text(&requests[1].messages.last().unwrap().content);
+    assert!(
+        turn1_tool.contains("MICROCOMPACT FULL BODY"),
+        "{turn1_tool}"
+    );
+
+    // Turn 2: deduplicated within the same epoch.
+    assert_eq!(
+        session
+            .run_turn("turn 2", CancellationToken::new(), &mut |_| {})
+            .await
+            .unwrap(),
+        AgentEndReason::Completed
+    );
+    let requests = provider.requests();
+    let turn2_tool = blocks_text(&requests[3].messages.last().unwrap().content);
+    assert!(
+        turn2_tool.contains("already loaded in this session"),
+        "expected dedup before microcompaction: {turn2_tool}"
+    );
+
+    // Advance projector clock past idle_cache_ttl so Turn 3 triggers Microcompact.
+    *clock_now.lock().unwrap() += Duration::from_secs(120);
+    assert_eq!(
+        session
+            .run_turn("turn 3", CancellationToken::new(), &mut |_| {})
+            .await
+            .unwrap(),
+        AgentEndReason::Completed
+    );
+    let observed = reports.lock().unwrap().clone();
+    assert!(
+        observed.iter().any(|report| {
+            report.epoch_switch_reason == Some(EpochSwitchReason::Microcompact)
+                && report.microcompacted_count > 0
+        }),
+        "expected a Microcompact report with microcompacted_count > 0: {observed:?}"
+    );
+    let requests = provider.requests();
+    let turn3_tool = blocks_text(&requests[5].messages.last().unwrap().content);
+    assert!(
+        turn3_tool.contains("MICROCOMPACT FULL BODY"),
+        "microcompaction must automatically invalidate SkillLoadCache: {turn3_tool}"
+    );
+
+    // Turn 4: still inside the same Microcompact epoch (frozen overrides replayed
+    // with microcompacted_count > 0 and epoch_switch_reason == None); cache must NOT
+    // be cleared again so the newly reloaded skill deduplicates cleanly.
+    assert_eq!(
+        session
+            .run_turn("turn 4", CancellationToken::new(), &mut |_| {})
+            .await
+            .unwrap(),
+        AgentEndReason::Completed
+    );
+    let requests = provider.requests();
+    let turn4_tool = blocks_text(&requests[7].messages.last().unwrap().content);
+    assert!(
+        turn4_tool.contains("already loaded in this session"),
+        "frozen override replay must not clear SkillLoadCache: {turn4_tool}"
+    );
+}
+
+#[tokio::test]
+async fn compaction_end_event_clears_skill_load_cache_with_custom_identity_projector() {
+    use std::sync::atomic::AtomicBool;
+
+    use loom_core::{
+        CompactionOutcome, CompactionTrigger, IdentityRequestProjector, Middleware, ModelCallNext,
+        ModelRequest, ModelStream,
+    };
+
+    struct EmitCompactionEndOnce(AtomicBool);
+
+    #[async_trait]
+    impl Middleware for EmitCompactionEndOnce {
+        async fn model_call(&self, request: ModelRequest, next: ModelCallNext) -> ModelStream {
+            use futures::StreamExt;
+
+            let emit = !self.0.swap(true, Ordering::SeqCst);
+            let inner = next(request).await;
+            if !emit {
+                return inner;
+            }
+            let event = ModelEvent::CompactionEnd {
+                trigger: CompactionTrigger::Manual,
+                outcome: CompactionOutcome::Compacted,
+                error: None,
+            };
+            Box::pin(futures::stream::once(async move { event }).chain(inner))
+        }
+    }
+
+    let env = TestEnv::new();
+    write_skill(
+        &env.config_dir.join("skills"),
+        "deploy",
+        "Deploy release artifacts",
+        "COMPACTION BACKSTOP BODY",
+    );
+
+    let mut config = custom_provider_config("openai", "anthropic", &["model-a"]);
+    config.model = Some("model-a".to_string());
+    config.permission_mode = Some("bypass".to_string());
+
+    let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("compacted")]));
+    let hooks = RuntimeHooks::new()
+        .with_request_projector(Arc::new(IdentityRequestProjector))
+        .with_extra_middleware(Arc::new(EmitCompactionEndOnce(AtomicBool::new(false))));
+    let mut session = env.start(config, "model-a", Some(provider), hooks);
+
+    let tool = session
+        .tools()
+        .iter()
+        .find(|t| t.name() == "skill")
+        .cloned()
+        .expect("SkillTool must be registered");
+    let first = tool
+        .execute(json!({"name": "deploy"}), ToolContext::default())
+        .await;
+    assert!(blocks_text(&first.content).contains("COMPACTION BACKSTOP BODY"));
+    assert_eq!(session.skill_load_cache().len(), 1);
+
+    assert_eq!(
+        session
+            .run_turn(
+                "trigger compaction event",
+                CancellationToken::new(),
+                &mut |_| {}
+            )
+            .await
+            .unwrap(),
+        AgentEndReason::Completed
+    );
+    assert_eq!(
+        session.skill_load_cache().len(),
+        0,
+        "AgentEvent::CompactionEnd(Compacted) must clear SkillLoadCache even with custom projector"
+    );
+}
+
+#[tokio::test]
+async fn live_resource_snapshot_swap_updates_auto_registered_skill_tool() {
+    use loom_resources::{
+        DefaultSkillIndexRenderer, ResourceSet, ResourceSnapshot, SkillOrigin, SkillOriginScope,
+    };
+
+    let env = TestEnv::new();
+    write_skill(
+        &env.config_dir.join("skills"),
+        "alpha",
+        "Initial skill",
+        "ALPHA ORIGINAL BODY",
+    );
+
+    let mut config = custom_provider_config("openai", "anthropic", &["model-a"]);
+    config.model = Some("model-a".to_string());
+    config.permission_mode = Some("bypass".to_string());
+
+    let session = env.start(
+        config,
+        "model-a",
+        Some(Arc::new(ScriptedProvider::new(vec![]))),
+        RuntimeHooks::new(),
+    );
+    assert_eq!(session.resource_snapshot().generation, 1);
+
+    let tool = session
+        .tools()
+        .iter()
+        .find(|t| t.name() == "skill")
+        .cloned()
+        .expect("SkillTool must be auto-registered");
+
+    let handle = session.resource_snapshot_handle();
+    let next_set = Arc::new(ResourceSet {
+        skills: vec![Skill::inline(
+            "beta",
+            "Reloaded skill",
+            "BETA LIVE BODY",
+            SkillOrigin::inline(SkillOriginScope::User, "beta"),
+        )],
+        ..ResourceSet::default()
+    });
+    let next_snapshot = Arc::new(ResourceSnapshot::from_resources(
+        2,
+        2,
+        next_set,
+        &DefaultSkillIndexRenderer,
+        None,
+        true,
+    ));
+    handle.swap(next_snapshot);
+    assert_eq!(session.resource_snapshot().generation, 2);
+
+    let beta = tool
+        .execute(json!({"name": "beta"}), ToolContext::default())
+        .await;
+    assert!(!beta.is_error, "{:?}", beta.content);
+    assert!(blocks_text(&beta.content).contains("BETA LIVE BODY"));
+
+    let alpha = tool
+        .execute(json!({"name": "alpha"}), ToolContext::default())
+        .await;
+    assert!(alpha.is_error);
+    assert_eq!(blocks_text(&alpha.content), "unknown skill: alpha");
+}

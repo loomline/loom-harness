@@ -56,7 +56,9 @@ fn host_for(
             Vec::new(),
             PlanModeState::new(workspace, &root.id),
         ),
-        resources: Arc::new(ResourceSet::default()),
+        resources_snapshot: loom_resources::ResourceSnapshotHandle::from_resource_set(Arc::new(
+            ResourceSet::default(),
+        )),
         toolkit: Toolkit::new(Vec::new(), Vec::new()),
         hooks: HookRegistry::new(),
         middlewares: Vec::new(),
@@ -722,7 +724,9 @@ async fn steer_child_rejects_input_after_loop_before_tail_persistence() {
             Vec::new(),
             PlanModeState::new(&workspace, &parent.id),
         ),
-        resources: Arc::new(ResourceSet::default()),
+        resources_snapshot: loom_resources::ResourceSnapshotHandle::from_resource_set(Arc::new(
+            ResourceSet::default(),
+        )),
         toolkit: Toolkit::new(
             vec![Arc::new(crate::tools::ReadTool::new(workspace.clone()))
                 as Arc<dyn loom_core::Tool>],

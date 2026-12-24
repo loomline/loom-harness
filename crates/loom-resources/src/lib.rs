@@ -13,6 +13,7 @@ mod model;
 mod options;
 mod resolve;
 mod resources;
+mod snapshot;
 mod tool;
 mod validate;
 
@@ -63,5 +64,6 @@ pub use resources::{
     ResourceLoadOptions, ResourceLoader, ResourceSet, SkillDirSpec, SkillsMetadataRender, Theme,
     load_resources, load_resources_with_options,
 };
+pub use snapshot::{ResourceLoadRequest, ResourceSnapshot, ResourceSnapshotHandle};
 pub use tool::SkillTool;
 pub use validate::{MAX_SKILL_DESCRIPTION_LEN, MAX_SKILL_NAME_LEN, normalize_skill_description};

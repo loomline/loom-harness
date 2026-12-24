@@ -773,6 +773,13 @@ impl SessionServices {
         )
     }
 
+    pub fn load_base_resources_request(
+        &self,
+        request: &loom_resources::ResourceLoadRequest<'_>,
+    ) -> Result<ResourceSet, loom_core::LoomError> {
+        self.resource_loader.load_request(request)
+    }
+
     pub fn event_sink(&self) -> Option<Arc<dyn SessionEventSink>> {
         self.event_sink.clone()
     }

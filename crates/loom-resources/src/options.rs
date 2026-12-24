@@ -44,6 +44,8 @@ pub struct ResourceLoadOptions {
     pub metadata_budget_bytes: Option<usize>,
     pub filters: ResourceFilterSet,
     pub load_skills: bool,
+    pub load_prompts: bool,
+    pub load_themes: bool,
 }
 
 impl Default for ResourceLoadOptions {
@@ -55,6 +57,8 @@ impl Default for ResourceLoadOptions {
             metadata_budget_bytes: Some(DEFAULT_SKILLS_METADATA_MAX_BYTES),
             filters: ResourceFilterSet::default(),
             load_skills: true,
+            load_prompts: true,
+            load_themes: true,
         }
     }
 }
@@ -99,6 +103,16 @@ impl ResourceLoadOptions {
 
     pub fn with_load_skills(mut self, load: bool) -> Self {
         self.load_skills = load;
+        self
+    }
+
+    pub fn with_load_prompts(mut self, load: bool) -> Self {
+        self.load_prompts = load;
+        self
+    }
+
+    pub fn with_load_themes(mut self, load: bool) -> Self {
+        self.load_themes = load;
         self
     }
 }

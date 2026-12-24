@@ -703,3 +703,87 @@ async fn secondary_host_disables_skills_against_non_empty_disk_and_extension_fix
     assert!(!system.contains("hook-guide"), "{system}");
     assert!(!request.tools.iter().any(|t| t.name == "skill"));
 }
+
+struct FailingRequestResourceLoader;
+
+impl loom_embed::ResourceLoader for FailingRequestResourceLoader {
+    fn load(
+        &self,
+        _layout: &loom_layout::WorkspaceLayout,
+        _project_trusted: bool,
+    ) -> loom_embed::ResourceSet {
+        loom_embed::ResourceSet::default()
+    }
+
+    fn load_request(
+        &self,
+        _request: &loom_embed::ResourceLoadRequest<'_>,
+    ) -> Result<loom_embed::ResourceSet, LoomError> {
+        Err(LoomError::new(
+            loom_embed::ErrorKind::Config,
+            "secondary host manifest load failed",
+        ))
+    }
+}
+
+#[tokio::test]
+async fn secondary_host_exposes_resource_snapshot_and_surfaces_fallible_loader_errors() {
+    let fixture = NonEmptySkillsFixture::create(false).await;
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
+    let session = fixture.builder(provider.clone()).build_session().unwrap();
+
+    let snapshot = session.resource_snapshot();
+    assert_eq!(snapshot.generation, 1);
+    assert!(snapshot.has_model_invocable_skills);
+    assert_eq!(snapshot.model_index_digest.len(), 64);
+
+    // Swapping the session's live ResourceSnapshotHandle immediately updates
+    // the auto-registered SkillTool without rebuilding the session.
+    let tool = session
+        .session()
+        .tools()
+        .iter()
+        .find(|t| t.name() == "skill")
+        .cloned()
+        .expect("SkillTool must be registered");
+    let handle = session.resource_snapshot_handle();
+    let replacement = Arc::new(loom_embed::ResourceSet {
+        skills: vec![Skill::inline(
+            "swapped-guide",
+            "Swapped secondary skill",
+            "SWAPPED BODY",
+            loom_embed::SkillOrigin::inline(loom_embed::SkillOriginScope::User, "swapped-guide"),
+        )],
+        ..loom_embed::ResourceSet::default()
+    });
+    handle.swap(Arc::new(loom_embed::ResourceSnapshot::from_resources(
+        2,
+        2,
+        replacement,
+        &loom_embed::DefaultSkillIndexRenderer,
+        None,
+        true,
+    )));
+    assert_eq!(session.resource_snapshot().generation, 2);
+
+    let swapped_out = tool
+        .execute(json!({"name": "swapped-guide"}), ToolContext::default())
+        .await;
+    assert!(!swapped_out.is_error, "{:?}", swapped_out.content);
+    assert!(blocks_text(&swapped_out.content).contains("SWAPPED BODY"));
+
+    // Custom fallible ResourceLoader::load_request propagates errors through build_session.
+    let err = match fixture
+        .builder(provider)
+        .with_resource_loader(Arc::new(FailingRequestResourceLoader))
+        .build_session()
+    {
+        Ok(_) => panic!("fallible load_request error must fail build_session"),
+        Err(err) => err,
+    };
+    assert_eq!(err.kind, loom_embed::ErrorKind::Config);
+    assert!(
+        err.message.contains("secondary host manifest load failed"),
+        "{err}"
+    );
+}

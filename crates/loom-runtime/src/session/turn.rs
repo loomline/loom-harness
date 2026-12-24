@@ -707,6 +707,12 @@ impl RuntimeSession {
                         }
                         pending_calls.retain(|(id, _)| !result_ids.contains(id));
                     }
+                    AgentEvent::CompactionEnd {
+                        outcome: loom_core::CompactionOutcome::Compacted,
+                        ..
+                    } => {
+                        self.skill_load_cache.clear();
+                    }
                     AgentEvent::AgentEnd { reason } => {
                         end_reason = Some(reason.clone());
                     }

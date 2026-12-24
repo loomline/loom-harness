@@ -1,17 +1,18 @@
 //! Skills runtime configuration, strategy seams, and `SkillTool` / S0 index
 //! assembly helpers for [`RuntimeSession`](super::RuntimeSession).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use loom_compaction::CompactionHandler;
 use loom_core::{CancellationToken, CompactionTrigger, LoomError, Message, PromptSection, Tool};
 use loom_resources::{
     BundleManifestOptions, DEFAULT_MAX_SKILL_FILE_BYTES, DEFAULT_SKILL_BODY_MAX_BYTES, ResourceSet,
-    Skill, SkillBodyReader, SkillLoadCache, SkillTool, SkillsMetadataRender,
-    VerifiedSkillBodyReader,
+    ResourceSnapshot, ResourceSnapshotHandle, Skill, SkillBodyReader, SkillLoadCache, SkillTool,
+    SkillsMetadataRender, VerifiedSkillBodyReader,
 };
 
+use crate::context::{ContextReport, ContextReportObserver, EpochSwitchReason};
 use crate::prompt::PromptParts;
 
 use super::RuntimeSession;
@@ -99,15 +100,16 @@ impl SkillsRuntimeConfig {
     }
 }
 
-/// Construct a [`SkillTool`] wired with the runtime's [`SkillsRuntimeConfig`],
-/// shared [`SkillLoadCache`], and optional [`SkillBodyReader`] strategy.
-pub fn build_skill_tool(
-    resources: Arc<ResourceSet>,
+/// Construct a [`SkillTool`] wired with a live [`ResourceSnapshotHandle`],
+/// the runtime's [`SkillsRuntimeConfig`], shared [`SkillLoadCache`], and
+/// optional [`SkillBodyReader`] strategy.
+pub fn build_skill_tool_from_handle(
+    snapshot: ResourceSnapshotHandle,
     config: &SkillsRuntimeConfig,
     cache: Arc<dyn SkillLoadCache>,
     body_reader: Option<Arc<dyn SkillBodyReader>>,
 ) -> SkillTool {
-    let mut tool = SkillTool::new(resources)
+    let mut tool = SkillTool::from_snapshot_handle(snapshot)
         .with_cache(cache)
         .with_max_body_bytes(config.body_page_bytes)
         .with_bundle_options(config.bundle_options)
@@ -119,12 +121,33 @@ pub fn build_skill_tool(
     tool
 }
 
+/// Construct a [`SkillTool`] wired with a standalone [`ResourceSet`], the
+/// runtime's [`SkillsRuntimeConfig`], shared [`SkillLoadCache`], and optional
+/// [`SkillBodyReader`] strategy.
+pub fn build_skill_tool(
+    resources: Arc<ResourceSet>,
+    config: &SkillsRuntimeConfig,
+    cache: Arc<dyn SkillLoadCache>,
+    body_reader: Option<Arc<dyn SkillBodyReader>>,
+) -> SkillTool {
+    build_skill_tool_from_handle(
+        ResourceSnapshotHandle::from_resource_set(resources),
+        config,
+        cache,
+        body_reader,
+    )
+}
+
 /// Auto-register the built-in `"skill"` tool when skills and auto-registration
-/// are enabled, at least one model-invocable skill exists, and host base tools
-/// did not already supply a tool named `"skill"`.
+/// are enabled, at least one model-invocable skill exists in the candidate
+/// snapshot, and host base tools did not already supply a tool named `"skill"`.
+///
+/// The registered [`SkillTool`] always binds to the live session
+/// `live_snapshot` handle so future snapshot swaps take effect immediately.
 pub(crate) fn maybe_auto_register_skill_tool(
     base_tools: &mut Vec<Arc<dyn Tool>>,
-    resources: &Arc<ResourceSet>,
+    live_snapshot: &ResourceSnapshotHandle,
+    candidate_has_model_invocable_skills: bool,
     config: &SkillsRuntimeConfig,
     cache: &Arc<dyn SkillLoadCache>,
     body_reader: Option<&Arc<dyn SkillBodyReader>>,
@@ -132,14 +155,14 @@ pub(crate) fn maybe_auto_register_skill_tool(
     if !config.enabled || !config.auto_register_tool {
         return;
     }
-    if !resources.has_model_invocable_skills() {
+    if !candidate_has_model_invocable_skills {
         return;
     }
     if base_tools.iter().any(|tool| tool.name() == "skill") {
         return;
     }
-    base_tools.push(Arc::new(build_skill_tool(
-        Arc::clone(resources),
+    base_tools.push(Arc::new(build_skill_tool_from_handle(
+        live_snapshot.clone(),
         config,
         Arc::clone(cache),
         body_reader.cloned(),
@@ -180,21 +203,53 @@ impl RuntimeSession {
         &self.skill_load_cache
     }
 
+    /// Current immutable [`ResourceSnapshot`] for this session.
+    pub fn resource_snapshot(&self) -> Arc<ResourceSnapshot> {
+        self.resource_snapshot.current()
+    }
+
+    /// Live [`ResourceSnapshotHandle`] shared with `SkillTool` and host
+    /// consumers so atomic snapshot swaps take effect immediately.
+    pub fn resource_snapshot_handle(&self) -> ResourceSnapshotHandle {
+        self.resource_snapshot.clone()
+    }
+
+    /// Atomically replace the active [`ResourceSnapshot`] and synchronize
+    /// `self.resources`, returning the previous snapshot.
+    pub fn swap_resource_snapshot(&mut self, next: Arc<ResourceSnapshot>) -> Arc<ResourceSnapshot> {
+        self.resources = Arc::clone(&next.resources);
+        self.resource_snapshot.swap(next)
+    }
+
+    /// Build a candidate next-generation [`ResourceSnapshot`] from `resources`
+    /// without mutating the live [`ResourceSnapshotHandle`].
+    #[cfg_attr(not(feature = "extensions"), allow(dead_code))]
+    pub(crate) fn build_next_resource_snapshot(
+        &self,
+        resources: Arc<ResourceSet>,
+    ) -> Arc<ResourceSnapshot> {
+        let current = self.resource_snapshot.current();
+        let next_generation = current.generation.saturating_add(1);
+        let next_command_generation = current.command_generation.saturating_add(1);
+        let budget = self
+            .hook_config
+            .skills_metadata_max_bytes
+            .unwrap_or(resources.metadata_budget_bytes);
+        Arc::new(ResourceSnapshot::from_resources(
+            next_generation,
+            next_command_generation,
+            resources,
+            self.skill_index_renderer.as_ref(),
+            budget,
+            self.hook_config.skills_config.enabled,
+        ))
+    }
+
     /// Render the session's S0 skill metadata index using the configured
     /// [`loom_resources::SkillIndexRenderer`] and effective metadata budget.
     /// Returns an empty render when skills are disabled.
     pub fn render_skills_metadata(&self) -> SkillsMetadataRender {
-        if !self.hook_config.skills_config.enabled {
-            return SkillsMetadataRender {
-                body: None,
-                included_count: 0,
-                degraded_count: 0,
-                omitted_count: 0,
-                total_bytes: 0,
-            };
-        }
-        self.skill_index_renderer
-            .render(&self.resources.skills, self.skills_metadata_budget())
+        self.resource_snapshot().rendered_model_index.clone()
     }
 
     /// Expand a skill for slash-command invocation using the session's
@@ -212,6 +267,53 @@ impl RuntimeSession {
                     VerifiedSkillBodyReader::new(self.hook_config.skills_config.max_file_bytes);
                 skill.expand_with_reader(args, &reader).await
             }
+        }
+    }
+}
+
+/// [`ContextReportObserver`] that automatically clears the session's
+/// [`SkillLoadCache`] whenever context projection compacts, microcompacts,
+/// switches branches, or erases earlier tool outputs from model visibility.
+pub(crate) struct SkillCacheInvalidationObserver {
+    cache: Arc<dyn SkillLoadCache>,
+    last_observed: Mutex<(Option<u64>, usize)>,
+}
+
+impl SkillCacheInvalidationObserver {
+    pub(crate) fn new(cache: Arc<dyn SkillLoadCache>) -> Self {
+        Self {
+            cache,
+            last_observed: Mutex::new((None, 0)),
+        }
+    }
+}
+
+impl ContextReportObserver for SkillCacheInvalidationObserver {
+    fn on_report(&self, report: &ContextReport) {
+        let mut guard = self.last_observed.lock().unwrap_or_else(|e| e.into_inner());
+        let (last_epoch, last_microcompacted) = *guard;
+
+        let reason_invalidates = matches!(
+            report.epoch_switch_reason,
+            Some(
+                EpochSwitchReason::DurableCompaction
+                    | EpochSwitchReason::Microcompact
+                    | EpochSwitchReason::BranchSwitch
+                    | EpochSwitchReason::SecurityErasure
+            )
+        );
+        // Microcompaction can also apply at the start of a non-Microcompact
+        // epoch or expand intra-epoch overrides; avoid clearing on unchanged
+        // frozen override replays within the same epoch.
+        let new_microcompaction = report.microcompacted_count > 0
+            && (last_epoch != Some(report.context_epoch)
+                || report.microcompacted_count > last_microcompacted);
+
+        *guard = (Some(report.context_epoch), report.microcompacted_count);
+        drop(guard);
+
+        if reason_invalidates || new_microcompaction {
+            self.cache.clear();
         }
     }
 }

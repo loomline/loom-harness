@@ -386,7 +386,22 @@ impl RuntimeSession {
     }
 
     pub fn rebuild_agent(&mut self) -> Result<(), LoomError> {
+        self.rebuild_agent_with_candidate_snapshot(None)
+    }
+
+    pub(crate) fn rebuild_agent_with_candidate_snapshot(
+        &mut self,
+        candidate_snapshot: Option<Arc<loom_resources::ResourceSnapshot>>,
+    ) -> Result<(), LoomError> {
         self.refresh_extension_scope();
+        let effective_snapshot = candidate_snapshot
+            .clone()
+            .unwrap_or_else(|| self.resource_snapshot.current());
+        let effective_resources = &effective_snapshot.resources;
+        let candidate_handle = match &candidate_snapshot {
+            Some(snapshot) => loom_resources::ResourceSnapshotHandle::new(Arc::clone(snapshot)),
+            None => self.resource_snapshot.clone(),
+        };
         // Hosts may activate groups or individual tools directly on the shared
         // toolkit between rebuilds; carry those activations into the candidate
         // toolkit without mutating session state until rebuild hooks accept
@@ -441,7 +456,8 @@ impl RuntimeSession {
         }
         let mut base_tools = match &self.hook_config.base_tools_provider {
             Some(provider) => provider(&super::ToolBuildContext {
-                resources: &self.resources,
+                resources: effective_resources.as_ref(),
+                resource_snapshot: &self.resource_snapshot,
                 config: &self.config,
                 resolved: &self.resolved,
                 store: &self.store,
@@ -462,7 +478,8 @@ impl RuntimeSession {
         if !external_provides_skill {
             super::skills::maybe_auto_register_skill_tool(
                 &mut base_tools,
-                &self.resources,
+                &self.resource_snapshot,
+                effective_snapshot.has_model_invocable_skills,
                 &self.hook_config.skills_config,
                 &self.skill_load_cache,
                 self.hook_config.skill_body_reader.as_ref(),
@@ -565,7 +582,7 @@ impl RuntimeSession {
             .is_some_and(|plan| plan.is_active());
         let has_skill_tool = toolkit.origin_of("skill").is_some();
         let skills_metadata_body = if self.hook_config.skills_config.enabled && has_skill_tool {
-            self.render_skills_metadata().body
+            effective_snapshot.rendered_model_index.body.clone()
         } else {
             None
         };
@@ -574,7 +591,7 @@ impl RuntimeSession {
                 let context = PromptContext {
                     workspace: &self.workspace,
                     config: &self.config,
-                    resources: &self.resources,
+                    resources: effective_resources.as_ref(),
                     context: &context_sections,
                     tools: &definitions,
                     plan_active,
@@ -671,7 +688,8 @@ impl RuntimeSession {
             store: &self.store,
             permission_mode: &self.permission_mode,
             permission_rules: &self.permission_rules,
-            resources: &self.resources,
+            resources: effective_resources.as_ref(),
+            resource_snapshot: &candidate_handle,
             tools: &tools,
             toolkit: &toolkit,
             tool_origins: &tool_origins,
@@ -694,6 +712,11 @@ impl RuntimeSession {
             }
         }
 
+        if let Some(next_snapshot) = candidate_snapshot {
+            self.swap_resource_snapshot(next_snapshot);
+        } else {
+            self.resources = Arc::clone(effective_resources);
+        }
         self.services.set_header_hooks(&merged_hooks);
         self.request_projector
             .set_max_context_images(self.config.media.resolved_max_context_images());
@@ -761,6 +784,7 @@ impl RuntimeSession {
             permission_mode: &self.permission_mode,
             permission_rules: &self.permission_rules,
             resources: &self.resources,
+            resource_snapshot: &self.resource_snapshot,
             tools: &self.tools,
             toolkit: &self.toolkit,
             tool_origins: &self.tool_origins,

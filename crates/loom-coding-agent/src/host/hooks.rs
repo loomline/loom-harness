@@ -235,7 +235,7 @@ fn delegate_description_for(
     candidate.model = context.resolved.model.clone();
     candidate.params = context.resolved.params.clone();
     candidate.model_info = Some(context.resolved.info.clone());
-    candidate.resources = Arc::new(context.resources.clone());
+    candidate.resources_snapshot = context.resource_snapshot.clone();
     candidate.extension_definitions = state.merged_extension_definitions(context.composite_host);
     let catalog = match &candidate.services {
         Some(services) => services.build_model_catalog(&candidate.config),
@@ -280,7 +280,6 @@ fn base_tools(
     user_input_slot: &UserInputSlot,
     delegate_description: Option<String>,
 ) -> Vec<Arc<dyn Tool>> {
-    let base_resources = context.resources;
     let disabled = config.disabled_builtins();
     let plan: PlanModeState = state.plan();
     let task_registry = Arc::clone(state.task_registry());
@@ -363,10 +362,10 @@ fn base_tools(
     }
     if context.skills_config.enabled
         && !disabled.is_tool("skill")
-        && base_resources.has_model_invocable_skills()
+        && context.resources.has_model_invocable_skills()
     {
-        tools.push(Arc::new(loom_runtime::build_skill_tool(
-            Arc::new(base_resources.clone()),
+        tools.push(Arc::new(loom_runtime::build_skill_tool_from_handle(
+            context.resource_snapshot.clone(),
             context.skills_config,
             Arc::clone(context.skill_load_cache),
             context.skill_body_reader.cloned(),

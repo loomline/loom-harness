@@ -44,7 +44,9 @@ fn make_host_context(
             Vec::new(),
             PlanModeState::new(workspace, "parent"),
         ),
-        resources: Arc::new(ResourceSet::default()),
+        resources_snapshot: loom_resources::ResourceSnapshotHandle::from_resource_set(Arc::new(
+            ResourceSet::default(),
+        )),
         toolkit: Toolkit::new(
             vec![Arc::new(loom_coding_agent::tools::ReadTool::new(
                 workspace.to_path_buf(),

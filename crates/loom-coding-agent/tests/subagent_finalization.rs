@@ -378,7 +378,9 @@ async fn child_events_are_forwarded_after_persistence_exactly_once() {
             Vec::new(),
             PlanModeState::new(&workspace, &parent.id),
         ),
-        resources: Arc::new(ResourceSet::default()),
+        resources_snapshot: loom_resources::ResourceSnapshotHandle::from_resource_set(Arc::new(
+            ResourceSet::default(),
+        )),
         toolkit: Toolkit::new(
             vec![
                 Arc::new(loom_coding_agent::tools::ReadTool::new(workspace.clone()))
@@ -838,7 +840,9 @@ fn fail_store_host(
             Vec::new(),
             PlanModeState::new(workspace, &parent.id),
         ),
-        resources: Arc::new(ResourceSet::default()),
+        resources_snapshot: loom_resources::ResourceSnapshotHandle::from_resource_set(Arc::new(
+            ResourceSet::default(),
+        )),
         toolkit: Toolkit::new(
             vec![Arc::new(loom_coding_agent::tools::ReadTool::new(
                 workspace.to_path_buf(),

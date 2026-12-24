@@ -654,7 +654,9 @@ fn host_context(
             Vec::new(),
             PlanModeState::new(workspace, parent_id),
         ),
-        resources: Arc::new(ResourceSet::default()),
+        resources_snapshot: loom_resources::ResourceSnapshotHandle::from_resource_set(Arc::new(
+            ResourceSet::default(),
+        )),
         toolkit: Toolkit::new(Vec::new(), Vec::new()),
         hooks: HookRegistry::new(),
         middlewares: Vec::new(),

@@ -66,8 +66,9 @@ pub use loom_resources::{
     DEFAULT_SKILL_BODY_MAX_BYTES, DEFAULT_SKILL_BUNDLE_MAX_BYTES,
     DEFAULT_SKILLS_METADATA_MAX_BYTES, DefaultResourceLoader, DefaultSkillIndexRenderer,
     FileIntegrity, InlineSkillInput, ResourceDiagnostic, ResourceDiagnosticCode,
-    ResourceDiagnosticSeverity, ResourceLoadOptions, ResourceLoader, ResourceSet, ResourceSource,
-    Skill, SkillBodyProvider, SkillBodyReader, SkillBodySource, SkillBuilder, SkillCacheKey,
+    ResourceDiagnosticSeverity, ResourceLoadOptions, ResourceLoadRequest, ResourceLoader,
+    ResourceSet, ResourceSnapshot, ResourceSnapshotHandle, ResourceSource, Skill,
+    SkillBodyProvider, SkillBodyReader, SkillBodySource, SkillBuilder, SkillCacheKey,
     SkillDefinition, SkillDirSpec, SkillIndexRenderer, SkillLoadCache, SkillOrigin,
     SkillOriginScope, SkillSourceLocation, SkillTool, SkillTrust, SkillsMetadataRender, Theme,
     VerifiedSkillBodyReader, load_resources_with_options,
@@ -80,7 +81,7 @@ pub use loom_runtime::{
     ProviderBuildRequest, RuntimeConfig, RuntimeHooks, RuntimeSession,
     SessionEventSink as EventSink, SessionOptions, SessionPaths, SessionPlanState, SessionServices,
     SimplePlanState, SkillsRuntimeConfig, SystemClock, build_catalog_with_base, build_skill_tool,
-    options_api_key_store, validate_providers_with_factory,
+    build_skill_tool_from_handle, options_api_key_store, validate_providers_with_factory,
 };
 #[cfg(feature = "extensions")]
 pub use loom_runtime::{

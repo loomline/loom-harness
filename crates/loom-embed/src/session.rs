@@ -7,7 +7,9 @@ use std::sync::Arc;
 use loom_artifacts::BlobStore;
 use loom_core::{AgentEndReason, AgentEvent, AgentInput, CancellationToken, LoomError};
 use loom_providers::{ModelCatalog, ModelInfo};
-use loom_resources::{ResourceSet, SkillLoadCache, SkillsMetadataRender};
+use loom_resources::{
+    ResourceSet, ResourceSnapshot, ResourceSnapshotHandle, SkillLoadCache, SkillsMetadataRender,
+};
 use loom_runtime::{Clock, RuntimeConfig, RuntimeSession, SessionServices};
 use loom_session::SessionStore;
 
@@ -51,6 +53,18 @@ impl EmbeddedSession {
 
     pub fn resources(&self) -> &ResourceSet {
         self.session.resources()
+    }
+
+    pub fn resource_snapshot(&self) -> Arc<ResourceSnapshot> {
+        self.session.resource_snapshot()
+    }
+
+    pub fn resource_snapshot_handle(&self) -> ResourceSnapshotHandle {
+        self.session.resource_snapshot_handle()
+    }
+
+    pub fn swap_resource_snapshot(&mut self, next: Arc<ResourceSnapshot>) -> Arc<ResourceSnapshot> {
+        self.session.swap_resource_snapshot(next)
     }
 
     pub fn skill_load_cache(&self) -> &Arc<dyn SkillLoadCache> {

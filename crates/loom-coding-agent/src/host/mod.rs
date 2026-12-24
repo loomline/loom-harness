@@ -506,7 +506,9 @@ fn prepare_coding_host(
             )
             .with_workspace_root(workspace.clone())
             .with_protected_paths(crate::permission::coding_protected_paths(Some(&config_dir))),
-            resources: Arc::new(base_resources.clone()),
+            resources_snapshot: loom_resources::ResourceSnapshotHandle::from_resource_set(
+                Arc::new(base_resources.clone()),
+            ),
             toolkit: loom_core::Toolkit::new(Vec::new(), Vec::new()),
             hooks: loom_core::HookRegistry::new(),
             middlewares: Vec::new(),

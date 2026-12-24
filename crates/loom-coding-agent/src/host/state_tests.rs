@@ -42,7 +42,9 @@ fn weak_middlewares_do_not_form_arc_cycle_with_coding_host_state() {
             plan.clone(),
         )
         .with_workspace_root(workspace.clone()),
-        resources: Arc::new(loom_resources::ResourceSet::default()),
+        resources_snapshot: loom_resources::ResourceSnapshotHandle::from_resource_set(Arc::new(
+            loom_resources::ResourceSet::default(),
+        )),
         toolkit: loom_core::Toolkit::new(Vec::new(), Vec::new()),
         hooks: HookRegistry::new(),
         middlewares: Vec::new(),

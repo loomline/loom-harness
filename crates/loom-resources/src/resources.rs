@@ -3,6 +3,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use loom_core::LoomError;
 use loom_layout::WorkspaceLayout;
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +18,7 @@ pub use crate::options::{
 use crate::resolve::{
     resolve_skill_candidates, resolve_template_candidates, resolve_theme_candidates,
 };
+use crate::snapshot::ResourceLoadRequest;
 pub(crate) use crate::validate::{
     parse_theme_content, validate_resource_token_name, validate_theme_name,
 };
@@ -254,15 +256,19 @@ impl ResourceSet {
         self.skills.is_empty() && self.templates.is_empty() && self.themes.is_empty()
     }
 
-    /// Clear loaded skills, strip all [`ResourceKind::Skill`] diagnostics, and
-    /// remove any [`ResourceError`] entries whose `(path, message)` matched a
-    /// stripped skill diagnostic so callers synthesizing diagnostics from
-    /// remaining errors never resurrect stripped skill errors.
-    pub fn strip_skills(&mut self) {
-        self.skills.clear();
+    /// Clear all loaded entries of `kind`, strip all diagnostics for `kind`,
+    /// and remove any [`ResourceError`] entries whose `(path, message)` matched
+    /// a stripped diagnostic so callers synthesizing diagnostics from remaining
+    /// errors never resurrect stripped entries.
+    pub fn strip_kind(&mut self, kind: ResourceKind) {
+        match kind {
+            ResourceKind::Skill => self.skills.clear(),
+            ResourceKind::Prompt => self.templates.clear(),
+            ResourceKind::Theme => self.themes.clear(),
+        }
         let mut stripped_errors: HashSet<(PathBuf, String)> = HashSet::new();
         self.diagnostics.retain(|diag| {
-            if diag.kind == Some(ResourceKind::Skill) {
+            if diag.kind == Some(kind) {
                 stripped_errors.insert((diag.path.clone(), diag.message.clone()));
                 false
             } else {
@@ -273,6 +279,24 @@ impl ResourceSet {
             self.errors
                 .retain(|err| !stripped_errors.contains(&(err.path.clone(), err.message.clone())));
         }
+    }
+
+    /// Clear loaded skills, strip all [`ResourceKind::Skill`] diagnostics, and
+    /// remove matching [`ResourceError`] entries.
+    pub fn strip_skills(&mut self) {
+        self.strip_kind(ResourceKind::Skill);
+    }
+
+    /// Clear loaded prompt templates, strip all [`ResourceKind::Prompt`]
+    /// diagnostics, and remove matching [`ResourceError`] entries.
+    pub fn strip_prompts(&mut self) {
+        self.strip_kind(ResourceKind::Prompt);
+    }
+
+    /// Clear loaded themes, strip all [`ResourceKind::Theme`] diagnostics, and
+    /// remove matching [`ResourceError`] entries.
+    pub fn strip_themes(&mut self) {
+        self.strip_kind(ResourceKind::Theme);
     }
 }
 
@@ -343,6 +367,24 @@ pub trait ResourceLoader: Send + Sync {
         }
         set
     }
+
+    /// Fallible resource load entry point receiving an explicit
+    /// [`ResourceLoadRequest`].
+    fn load_request(&self, request: &ResourceLoadRequest<'_>) -> Result<ResourceSet, LoomError> {
+        let mut set = self.load_with_filters_and_skills(
+            request.layout,
+            request.project_trusted,
+            request.filters,
+            request.load_skills,
+        );
+        if !request.load_prompts {
+            set.strip_prompts();
+        }
+        if !request.load_themes {
+            set.strip_themes();
+        }
+        Ok(set)
+    }
 }
 
 /// Default loader backed by filesystem discovery in
@@ -400,6 +442,25 @@ impl ResourceLoader for DefaultResourceLoader {
             };
         }
         load_resources_with_options(layout, project_trusted, &effective)
+    }
+
+    fn load_request(&self, request: &ResourceLoadRequest<'_>) -> Result<ResourceSet, LoomError> {
+        let mut effective = self.options.clone();
+        effective.load_skills = effective.load_skills && request.load_skills;
+        effective.load_prompts = effective.load_prompts && request.load_prompts;
+        effective.load_themes = effective.load_themes && request.load_themes;
+        if !request.filters.is_empty() {
+            effective.filters = if effective.filters.is_empty() {
+                request.filters.clone()
+            } else {
+                effective.filters.extended_with(request.filters)
+            };
+        }
+        Ok(load_resources_with_options(
+            request.layout,
+            request.project_trusted,
+            &effective,
+        ))
     }
 }
 
@@ -608,39 +669,45 @@ pub fn load_resources_with_options(
         }
     }
 
-    if let Some(dir) = layout.user_prompts_dir() {
-        load_templates(
-            &dir,
-            ResourceSource::User,
-            &mut template_candidates,
-            &mut errors,
-            &mut diagnostics,
-        );
+    if options.load_prompts {
+        if let Some(dir) = layout.user_prompts_dir() {
+            load_templates(
+                &dir,
+                ResourceSource::User,
+                &mut template_candidates,
+                &mut errors,
+                &mut diagnostics,
+            );
+        }
+        if project_trusted {
+            load_templates(
+                &layout.prompts_dir(),
+                ResourceSource::Project,
+                &mut template_candidates,
+                &mut errors,
+                &mut diagnostics,
+            );
+        }
     }
-    if let Some(dir) = layout.user_themes_dir() {
-        load_themes(
-            &dir,
-            ResourceSource::User,
-            &mut theme_candidates,
-            &mut errors,
-            &mut diagnostics,
-        );
-    }
-    if project_trusted {
-        load_templates(
-            &layout.prompts_dir(),
-            ResourceSource::Project,
-            &mut template_candidates,
-            &mut errors,
-            &mut diagnostics,
-        );
-        load_themes(
-            &layout.themes_dir(),
-            ResourceSource::Project,
-            &mut theme_candidates,
-            &mut errors,
-            &mut diagnostics,
-        );
+    if options.load_themes {
+        if let Some(dir) = layout.user_themes_dir() {
+            load_themes(
+                &dir,
+                ResourceSource::User,
+                &mut theme_candidates,
+                &mut errors,
+                &mut diagnostics,
+            );
+        }
+        if project_trusted {
+            load_themes(
+                &layout.themes_dir(),
+                ResourceSource::Project,
+                &mut theme_candidates,
+                &mut errors,
+                &mut diagnostics,
+            );
+        }
     }
 
     let skills = resolve_skill_candidates(skill_candidates, &options.filters, &mut diagnostics);

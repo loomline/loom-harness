@@ -122,7 +122,9 @@ async fn child_worktree_keeps_extension_tools_when_every_builtin_is_overridden()
             Vec::new(),
             PlanModeState::new(&workspace, &root.id),
         ),
-        resources: Arc::new(ResourceSet::default()),
+        resources_snapshot: loom_resources::ResourceSnapshotHandle::from_resource_set(Arc::new(
+            ResourceSet::default(),
+        )),
         toolkit: Toolkit::new(tools, Vec::new()),
         hooks: HookRegistry::new(),
         middlewares: Vec::new(),
@@ -254,7 +256,9 @@ fn child_derivation_uses_custom_provider_factory_from_services() {
             Vec::new(),
             PlanModeState::new(&workspace, &root.id),
         ),
-        resources: Arc::new(ResourceSet::default()),
+        resources_snapshot: loom_resources::ResourceSnapshotHandle::from_resource_set(Arc::new(
+            ResourceSet::default(),
+        )),
         toolkit: Toolkit::new(
             vec![Arc::new(ExtensionTool {
                 name: "write",
@@ -284,4 +288,86 @@ fn child_derivation_uses_custom_provider_factory_from_services() {
     assert_eq!(child.provider_name, "derive-gw");
     assert_eq!(child.model, "derive-model");
     assert_eq!(child.provider.name(), "scripted");
+}
+
+#[test]
+fn subagent_context_reads_live_resource_snapshot_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let store: Arc<dyn loom_session::SessionStore> =
+        Arc::new(loom_testing::MemorySessionStore::new());
+    let root = store.create().unwrap();
+    let config = crate::config::Config {
+        model: Some("gpt-4o".to_string()),
+        provider: Some("openai".to_string()),
+        ..crate::config::Config::default()
+    };
+    let handle =
+        loom_resources::ResourceSnapshotHandle::from_resource_set(Arc::new(ResourceSet::default()));
+    let parent = SubagentContext {
+        workspace: workspace.clone(),
+        store,
+        services: None,
+        provider: Arc::new(ScriptedProvider::new(vec![])),
+        provider_name: "openai".to_string(),
+        model: "gpt-4o".to_string(),
+        params: ModelParams::default(),
+        config,
+        session_id: root.id.clone(),
+        permission_snapshot: CodingPermissionSnapshot::new(
+            PermissionMode::new("bypass"),
+            Vec::new(),
+            PlanModeState::new(&workspace, &root.id),
+        ),
+        resources_snapshot: handle.clone(),
+        toolkit: Toolkit::new(Vec::new(), Vec::new()),
+        hooks: HookRegistry::new(),
+        middlewares: Vec::new(),
+        context_hook: None,
+        provider_resolver: None,
+        notifications: None,
+        budget: None,
+        extension_definitions: Vec::new(),
+        model_info: None,
+        builtin_tool_names: HashSet::new(),
+        extension_hooks: HookRegistry::new(),
+        extension_set: None,
+        mcp_servers_snapshot: None,
+        user_mcp_servers: None,
+        parent_prompt_sections: None,
+        resolved_rules: Vec::new(),
+    };
+    let host = SubagentHost::new(parent.clone()).unwrap();
+    let child = derive_child_context(
+        &host,
+        &parent,
+        "child-live-snap",
+        &SubagentDefinition::named("general-purpose"),
+        1,
+        None,
+    )
+    .unwrap();
+    assert!(parent.resources().skill("reloaded").is_none());
+    assert!(child.resources().skill("reloaded").is_none());
+
+    let next_set = Arc::new(ResourceSet {
+        skills: vec![loom_resources::Skill::inline(
+            "reloaded",
+            "Reloaded skill",
+            "Body",
+            loom_resources::SkillOrigin::inline(loom_resources::SkillOriginScope::User, "reloaded"),
+        )],
+        ..ResourceSet::default()
+    });
+    handle.swap(Arc::new(loom_resources::ResourceSnapshot::from_resources(
+        2,
+        2,
+        next_set,
+        &loom_resources::DefaultSkillIndexRenderer,
+        None,
+        true,
+    )));
+    assert!(parent.resources().skill("reloaded").is_some());
+    assert!(child.resources().skill("reloaded").is_some());
 }

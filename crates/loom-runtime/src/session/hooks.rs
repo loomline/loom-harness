@@ -18,7 +18,8 @@ use loom_core::{
     ToolGroup,
 };
 use loom_resources::{
-    ResourceFilterSet, ResourceSet, SkillBodyReader, SkillIndexRenderer, SkillLoadCache,
+    ResourceFilterSet, ResourceSet, ResourceSnapshotHandle, SkillBodyReader, SkillIndexRenderer,
+    SkillLoadCache,
 };
 use loom_session::{MicroCompactionConfig, SessionStore};
 use loom_subagent::RolloutBudget;
@@ -70,6 +71,7 @@ pub type PromptAssembler = Arc<dyn Fn(&PromptContext<'_>) -> PromptParts + Send 
 /// Host-visible inputs available while rebuilding base tools.
 pub struct ToolBuildContext<'a> {
     pub resources: &'a ResourceSet,
+    pub resource_snapshot: &'a ResourceSnapshotHandle,
     pub config: &'a RuntimeConfig,
     pub resolved: &'a ResolvedModel,
     pub store: &'a Arc<dyn SessionStore>,
