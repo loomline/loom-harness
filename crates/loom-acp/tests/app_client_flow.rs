@@ -297,10 +297,7 @@ async fn tool_calls_and_permission_requests_map_over_acp() {
                     .iter()
                     .map(|option| option["optionId"].as_str().expect("optionId"))
                     .collect();
-                assert_eq!(
-                    option_ids,
-                    vec!["allow_once", "reject_once", "reject_always"]
-                );
+                assert_eq!(option_ids, vec!["allow_once", "reject_once"]);
                 permission_tool_call = Some(params["toolCall"]["toolCallId"].clone());
                 stack
                     .client
@@ -443,7 +440,7 @@ async fn allow_always_is_offered_with_recorder_and_records_approval() {
                     .collect();
                 assert_eq!(
                     option_ids,
-                    vec!["allow_once", "allow_always", "reject_once", "reject_always"]
+                    vec!["allow_once", "allow_always", "reject_once"]
                 );
                 stack
                     .client

@@ -1,6 +1,7 @@
+use loom_core::CommitSeq;
 use loom_protocol::{
-    SessionEventParams, SessionResumeParams, SessionSubscribeParams, SessionSubscribeResult,
-    Snapshot,
+    ActiveBackgroundWork, SessionEventParams, SessionResumeParams, SessionSubscribeParams,
+    SessionSubscribeResult, Snapshot,
 };
 
 /// Result of offering a session event to a [`SessionCursor`].
@@ -42,15 +43,44 @@ pub struct SessionCursor {
     pub session_id: String,
     pub log_epoch: u64,
     pub seq: u64,
+    /// Canonical session-log commit sequence from the latest adopted snapshot.
+    pub commit_seq: CommitSeq,
+    /// Writer fencing epoch from the latest adopted snapshot.
+    pub writer_epoch: u64,
+    /// Active branch identifier from the latest adopted snapshot.
+    pub branch_id: Option<String>,
+    /// Current head (leaf) entry id from the latest adopted snapshot.
+    pub head: Option<String>,
+    /// Active background work counts from the latest adopted snapshot.
+    pub active_work: Option<ActiveBackgroundWork>,
 }
 
 impl SessionCursor {
+    /// Creates a cursor positioned at `(log_epoch, seq)` without snapshot metadata.
+    pub fn new(session_id: impl Into<String>, log_epoch: u64, seq: u64) -> Self {
+        Self {
+            session_id: session_id.into(),
+            log_epoch,
+            seq,
+            commit_seq: CommitSeq::default(),
+            writer_epoch: 0,
+            branch_id: None,
+            head: None,
+            active_work: None,
+        }
+    }
+
     /// Seeds a cursor from a loaded snapshot.
     pub fn from_snapshot(snapshot: &Snapshot) -> Self {
         Self {
             session_id: snapshot.session_id.clone(),
             log_epoch: snapshot.log_epoch,
             seq: snapshot.seq,
+            commit_seq: snapshot.commit_seq,
+            writer_epoch: snapshot.writer_epoch,
+            branch_id: snapshot.branch_id.clone(),
+            head: snapshot.head.clone(),
+            active_work: snapshot.active_work,
         }
     }
 
@@ -61,6 +91,11 @@ impl SessionCursor {
         self.session_id = snapshot.session_id.clone();
         self.log_epoch = snapshot.log_epoch;
         self.seq = snapshot.seq;
+        self.commit_seq = snapshot.commit_seq;
+        self.writer_epoch = snapshot.writer_epoch;
+        self.branch_id = snapshot.branch_id.clone();
+        self.head = snapshot.head.clone();
+        self.active_work = snapshot.active_work;
     }
 
     /// Replaces the cursor from an authoritative subscribe/resume result.

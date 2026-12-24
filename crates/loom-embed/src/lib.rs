@@ -40,7 +40,7 @@ pub use ui_bridge::{ExtUiBrokerAdapter, ext_document_to_wire};
 #[cfg(feature = "app-server")]
 pub use loom_app_server::{
     BackendCapabilities, BackendFactory, BackendRequest,
-    ExtensionUiBroker as HostExtensionUiBroker, ServerConfig, WakeInput,
+    ExtensionUiBroker as HostExtensionUiBroker, ServerConfig, SessionOwnershipRegistry, WakeInput,
 };
 pub use loom_artifacts::BlobStore;
 pub use loom_core::{

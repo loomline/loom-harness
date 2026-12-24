@@ -3,10 +3,10 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use loom_app_client::{
-    ActiveTurn, CommandInfo, ContextUsage, ExtensionStateSnapshot, ExtensionStateStatus,
-    ModelSummary, PendingInteraction, PendingInteractions, ServerCapabilities, SessionCursor,
-    SessionInfo, SessionStatus, SessionUsageSummary, Snapshot, UiDescriptor, UiRenderDescriptor,
-    UiRenderKind,
+    ActiveBackgroundWork, ActiveTurn, CommandInfo, ContextUsage, ExtensionStateSnapshot,
+    ExtensionStateStatus, ModelSummary, PendingInteraction, PendingInteractions,
+    ServerCapabilities, SessionCursor, SessionInfo, SessionStatus, SessionUsageSummary, Snapshot,
+    UiDescriptor, UiRenderDescriptor, UiRenderKind,
 };
 use loom_app_client::{ContentBlock, Message, Role};
 
@@ -98,6 +98,8 @@ pub struct AppState {
     pub modals: ModalStack,
     /// Pending tool approvals and user-input questions.
     pub pending: PendingInteractions,
+    /// FIFO queue of pending interactions waiting behind the active modal.
+    pub interaction_queue: VecDeque<PendingInteraction>,
     /// Pending extension custom UI requests keyed by request id.
     pub(crate) pending_extension_ui: BTreeMap<String, PendingExtensionUi>,
     /// Models available from `model/list`.
@@ -121,6 +123,8 @@ pub struct AppState {
     pub running: bool,
     /// Active turn reported by the snapshot or `turn_start`.
     pub active_turn: Option<ActiveTurn>,
+    /// Active detached background work counts reported by snapshots.
+    pub active_work: Option<ActiveBackgroundWork>,
     /// Tool-output and thinking visibility options.
     pub options: RenderOptions,
     /// Tick counter incremented by the animation timer.
@@ -149,6 +153,8 @@ pub struct AppState {
     pub(crate) agent_run: u64,
     /// Last contiguous event cursor for the current session log epoch.
     pub(crate) cursor: Option<SessionCursor>,
+    /// Set when a seq gap or epoch change triggers a resync reload.
+    pub(crate) pending_resync: bool,
     /// Visible transcript rows recorded by the last fullscreen scene.
     pub(crate) transcript_view: SelectionViewport,
     /// Rendered side panel area recorded by the last scene, cleared when hidden.
@@ -224,6 +230,7 @@ impl AppState {
             search_resume: None,
             modals: ModalStack::new(),
             pending: PendingInteractions::from_snapshot(snapshot),
+            interaction_queue: VecDeque::new(),
             pending_extension_ui: BTreeMap::new(),
             models: Vec::new(),
             commands,
@@ -239,6 +246,7 @@ impl AppState {
             },
             running,
             active_turn: snapshot.active_turn.clone(),
+            active_work: snapshot.active_work,
             options: RenderOptions::default(),
             spinner_tick: 0,
             quit: false,
@@ -254,19 +262,25 @@ impl AppState {
             notification_queue: VecDeque::new(),
             agent_run: 0,
             cursor: Some(SessionCursor::from_snapshot(snapshot)),
+            pending_resync: false,
             transcript_view: SelectionViewport::default(),
             side_panel_view: None,
             last_click: None,
             background: false,
             tab_bar: None,
         };
-        state.ensure_pending_modals();
+        state.seed_interaction_queue(&snapshot.pending_interactions);
         state
     }
 
     /// Replace negotiated server capabilities.
     pub fn set_capabilities(&mut self, capabilities: ServerCapabilities) {
         self.capabilities = capabilities;
+    }
+
+    /// Current durable event cursor and snapshot metadata, if initialized.
+    pub fn cursor(&self) -> Option<&SessionCursor> {
+        self.cursor.as_ref()
     }
 
     /// Whether the server advertised support for `method`.
@@ -493,25 +507,136 @@ impl AppState {
         self.file_search.on_tick(self.spinner_tick)
     }
 
-    /// Open modals for every pending interaction that lacks one, in pending
-    /// map order (sorted by interaction id for determinism).
-    pub(crate) fn ensure_pending_modals(&mut self) {
-        let missing: Vec<PendingInteraction> = self
-            .pending
+    /// Queue position `(1-based current, total)` for the active or queued
+    /// interaction id when present.
+    pub fn interaction_queue_position(&self, interaction_id: &str) -> Option<(usize, usize)> {
+        let active = self.modals.active_interaction_id();
+        let total = usize::from(active.is_some()) + self.interaction_queue.len();
+        if active == Some(interaction_id) {
+            return Some((1, total.max(1)));
+        }
+        let offset = usize::from(active.is_some());
+        self.interaction_queue
             .iter()
-            .filter(|interaction| !self.modals.has_interaction(&interaction.id))
-            .cloned()
-            .collect();
-        for interaction in missing {
-            self.modals.push(modal_for_interaction(&interaction));
+            .position(|item| item.id == interaction_id)
+            .map(|index| (offset + index + 1, total))
+    }
+
+    /// Seed the FIFO interaction queue from a snapshot slice, deduplicating by id,
+    /// and open the first interaction if no interaction modal is active.
+    pub(crate) fn seed_interaction_queue(&mut self, interactions: &[PendingInteraction]) {
+        self.interaction_queue.clear();
+        for interaction in interactions {
+            self.enqueue_interaction(interaction);
         }
     }
 
-    /// Open a modal for one interaction unless a modal for it is already open.
-    pub(crate) fn ensure_interaction_modal(&mut self, interaction: &PendingInteraction) {
-        if !self.modals.has_interaction(&interaction.id) {
+    /// Enqueue a pending interaction in FIFO order deduplicated by id.
+    ///
+    /// Opens its modal immediately when no interaction modal is active;
+    /// otherwise keeps it queued behind the active modal.
+    pub(crate) fn enqueue_interaction(&mut self, interaction: &PendingInteraction) {
+        if let Some(modal) = self.modals.interaction_modal_mut(&interaction.id) {
+            if let Some(slot) = modal.interaction_mut() {
+                *slot = interaction.clone();
+            }
+            return;
+        }
+        if let Some(existing) = self
+            .interaction_queue
+            .iter_mut()
+            .find(|item| item.id == interaction.id)
+        {
+            *existing = interaction.clone();
+            return;
+        }
+        if self.modals.active_interaction_id().is_some() {
+            self.interaction_queue.push_back(interaction.clone());
+        } else {
             self.modals.push(modal_for_interaction(interaction));
         }
+    }
+
+    /// Re-insert an interaction whose RPC resolution failed so it is shown
+    /// immediately (when no other interaction modal is active) or placed at
+    /// the front of the queue.
+    pub(crate) fn requeue_interaction_front(&mut self, interaction: &PendingInteraction) {
+        if self.modals.has_interaction(&interaction.id) {
+            return;
+        }
+        self.interaction_queue
+            .retain(|item| item.id != interaction.id);
+        if self.modals.active_interaction_id().is_some() {
+            self.interaction_queue.push_front(interaction.clone());
+        } else {
+            self.modals.push(modal_for_interaction(interaction));
+        }
+    }
+
+    /// Remove an interaction from both the modal stack and the waiting queue,
+    /// then advance the queue so the next pending interaction opens.
+    pub(crate) fn remove_interaction_from_ui(&mut self, interaction_id: &str) {
+        self.modals.remove_interaction(interaction_id);
+        self.interaction_queue
+            .retain(|item| item.id != interaction_id);
+        self.advance_interaction_queue();
+    }
+
+    /// Pop and display the next queued pending interaction when no interaction
+    /// modal is currently active.
+    pub(crate) fn advance_interaction_queue(&mut self) {
+        if self.modals.active_interaction_id().is_some() {
+            return;
+        }
+        while let Some(next) = self.interaction_queue.pop_front() {
+            if self.pending.get(&next.id).is_some() {
+                self.modals.push(modal_for_interaction(&next));
+                break;
+            }
+        }
+    }
+
+    /// Reconcile the active modal and waiting queue against an authoritative
+    /// snapshot while preserving the active modal (and any local selection or
+    /// feedback draft) when that interaction is still pending on the server.
+    pub(crate) fn reconcile_interaction_queue(&mut self, snapshot: &Snapshot) {
+        self.pending = PendingInteractions::from_snapshot(snapshot);
+        if let Some(active_id) = self.modals.active_interaction_id().map(str::to_string) {
+            if let Some(updated) = self.pending.get(&active_id).cloned() {
+                if let Some(modal) = self.modals.interaction_modal_mut(&active_id)
+                    && let Some(slot) = modal.interaction_mut()
+                {
+                    *slot = updated;
+                }
+            } else {
+                self.modals.remove_interaction(&active_id);
+            }
+        }
+        let mut retained = VecDeque::new();
+        for queued in self.interaction_queue.drain(..) {
+            if let Some(updated) = self.pending.get(&queued.id).cloned() {
+                if self.modals.has_interaction(&updated.id) {
+                    continue;
+                }
+                if !retained
+                    .iter()
+                    .any(|item: &PendingInteraction| item.id == updated.id)
+                {
+                    retained.push_back(updated);
+                }
+            }
+        }
+        self.interaction_queue = retained;
+        for interaction in &snapshot.pending_interactions {
+            self.enqueue_interaction(interaction);
+        }
+        self.advance_interaction_queue();
+    }
+
+    /// Open a modal for one interaction or enqueue it if another interaction
+    /// modal is already active.
+    pub(crate) fn ensure_interaction_modal(&mut self, interaction: &PendingInteraction) {
+        self.enqueue_interaction(interaction);
     }
 
     /// Record that the tab's connection was lost and is being reconnected.

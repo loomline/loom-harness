@@ -156,13 +156,29 @@ pub(crate) async fn execute_effect(
         Effect::LoadModels => RpcOutcome::Models(client.model_list(Some(session_id)).await),
         Effect::ResolveInteraction {
             interaction_id,
+            session_id: target_session_id,
+            invocation_id,
+            operation_id,
+            attempt,
+            argument_digest,
             resolution,
-        } => RpcOutcome::Resolved {
-            interaction_id: interaction_id.clone(),
-            result: client
-                .interaction_resolve(session_id, &interaction_id, resolution)
-                .await,
-        },
+        } => {
+            let effective_session = target_session_id.unwrap_or_else(|| session_id.to_string());
+            RpcOutcome::Resolved {
+                interaction_id: interaction_id.clone(),
+                result: client
+                    .interaction_resolve_params(loom_app_client::InteractionResolveParams {
+                        session_id: effective_session,
+                        interaction_id,
+                        resolution,
+                        invocation_id,
+                        operation_id,
+                        attempt,
+                        argument_digest,
+                    })
+                    .await,
+            }
+        }
         Effect::ExtensionUiResolve {
             session_id: target,
             request_id,

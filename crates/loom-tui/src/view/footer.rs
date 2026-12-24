@@ -1,6 +1,6 @@
 //! Footer status line composition.
 
-use loom_app_client::ExtensionStateLevel;
+use loom_app_client::{ActiveBackgroundWork, ExtensionStateLevel};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
@@ -97,6 +97,9 @@ pub(crate) fn footer_right_spans(state: &AppState, theme: &Theme) -> Vec<Span<'s
     if let Some(cost) = state.usage.as_ref().and_then(|usage| usage.cost_usd) {
         push_segment(&mut spans, &format_cost(cost), theme.footer, theme);
     }
+    if let Some(label) = state.active_work.as_ref().and_then(format_active_work) {
+        push_segment(&mut spans, &label, theme.status, theme);
+    }
     if state.activity.is_busy()
         && let Some(label) = activity_label(state.activity)
     {
@@ -121,6 +124,27 @@ pub(crate) fn footer_right_spans(state: &AppState, theme: &Theme) -> Vec<Span<'s
         push_segment(&mut spans, "↓ new output", theme.warning, theme);
     }
     spans
+}
+
+fn format_active_work(work: &ActiveBackgroundWork) -> Option<String> {
+    let mut parts = Vec::new();
+    if work.background_tasks > 0 {
+        let noun = if work.background_tasks == 1 {
+            "task"
+        } else {
+            "tasks"
+        };
+        parts.push(format!("{} {noun}", work.background_tasks));
+    }
+    if work.subagents > 0 {
+        let noun = if work.subagents == 1 {
+            "agent"
+        } else {
+            "agents"
+        };
+        parts.push(format!("{} {noun}", work.subagents));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 /// Generic footer metadata supplied through `SessionInfo.metadata["footer"]`.

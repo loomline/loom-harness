@@ -95,13 +95,11 @@ extension UI requests before emitting them.
 - No ACP session listing, model selection, slash commands, interactive
   extension UI, or client filesystem/terminal callbacks. Extension UI
   documents degrade to plain text and are cancelled.
-- Standard permission option ids are used (`allow_once`/`reject_once`/
-  `reject_always`, plus `allow_always` only when the backend supports
-  remembered approvals); app-server approval rules are not exposed as custom
-  ACP options. `AppClientBackend` defaults to omitting `allow_always` because
-  the app-server protocol does not yet advertise an approval-recorder
-  capability; hosts that know the backend records approvals call
-  `AppClientBackend::with_always_allow(true)`.
+- Standard permission option ids are used (`allow_once`/`reject_once`, plus
+  `allow_always` only when the server advertises `approval_recorder` or the
+  host opts in via `AppClientBackend::with_always_allow(true)`); unbacked
+  `reject_always` is never advertised, and app-server approval rules are not
+  exposed as custom ACP options.
 - `session/prompt` fails if the same session already has an active prompt
   subscription; the server serializes same-session prompts before dispatch.
 - A client error response to `session/request_permission` resolves the

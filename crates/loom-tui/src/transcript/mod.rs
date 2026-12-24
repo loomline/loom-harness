@@ -502,6 +502,24 @@ impl Transcript {
         self.top
     }
 
+    /// Restore a scrolled-up viewport offset after a resync transcript rebuild.
+    ///
+    /// Leaves follow-tail mode disabled so the next render clamps to the new
+    /// document bounds instead of jumping back to the tail.
+    pub(crate) fn restore_scroll_offset(
+        &mut self,
+        top: usize,
+        width: usize,
+        height: usize,
+        unseen_output: bool,
+    ) {
+        self.follow = false;
+        self.top = top;
+        self.unseen_output = unseen_output;
+        self.viewport.width = width;
+        self.viewport.height = height;
+    }
+
     /// Total document rows from the last render.
     pub fn viewport_total(&self) -> usize {
         self.viewport.total

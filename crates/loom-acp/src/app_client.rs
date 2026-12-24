@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use loom_app_client::{
     AppClient, ClientConfig, ClientError, ClientEvent, CursorAdvance, EventStream,
-    ExtensionUiAction, ExtensionUiShowParams, ExtensionUiUpdateParams, PromptContent,
-    SessionCursor, SessionEventParams, SessionIdResult, StreamingBehavior, error_codes,
+    ExtensionUiAction, ExtensionUiShowParams, ExtensionUiUpdateParams, InteractionResolveParams,
+    PromptContent, SessionCursor, SessionEventParams, SessionIdResult, StreamingBehavior,
+    error_codes,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
@@ -44,10 +45,19 @@ enum PromptEvent {
     ExtensionUiClose,
 }
 
+#[derive(Debug, Clone)]
+struct InteractionCorrelation {
+    session_id: String,
+    invocation_id: Option<String>,
+    operation_id: Option<String>,
+    attempt: Option<u32>,
+    argument_digest: Option<String>,
+}
+
 struct RouterShared {
     subscriptions: Mutex<HashMap<String, mpsc::UnboundedSender<PromptEvent>>>,
     ui_sessions: Mutex<HashMap<String, String>>,
-    interaction_sessions: Mutex<HashMap<String, String>>,
+    interactions: Mutex<HashMap<String, InteractionCorrelation>>,
     cursors: Mutex<HashMap<String, SessionCursor>>,
     sessions: Mutex<HashSet<String>>,
     disconnected: AtomicBool,
@@ -58,7 +68,7 @@ impl RouterShared {
         Self {
             subscriptions: Mutex::new(HashMap::new()),
             ui_sessions: Mutex::new(HashMap::new()),
-            interaction_sessions: Mutex::new(HashMap::new()),
+            interactions: Mutex::new(HashMap::new()),
             cursors: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashSet::new()),
             disconnected: AtomicBool::new(false),
@@ -106,7 +116,7 @@ impl RouterShared {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
-        self.interaction_sessions
+        self.interactions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
@@ -307,16 +317,25 @@ async fn route_events(mut events: EventStream, shared: Arc<RouterShared>, client
                             .clone()
                             .unwrap_or_else(|| session_id.clone());
                         shared
-                            .interaction_sessions
+                            .interactions
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .insert(interaction.id.clone(), target_session);
+                            .insert(
+                                interaction.id.clone(),
+                                InteractionCorrelation {
+                                    session_id: target_session,
+                                    invocation_id: interaction.invocation_id.clone(),
+                                    operation_id: interaction.operation_id.clone(),
+                                    attempt: interaction.attempt,
+                                    argument_digest: interaction.argument_digest.clone(),
+                                },
+                            );
                     }
                     loom_app_client::SessionEvent::InteractionResolved {
                         interaction_id, ..
                     } => {
                         shared
-                            .interaction_sessions
+                            .interactions
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
                             .remove(interaction_id);
@@ -633,9 +652,14 @@ impl AcpBackend for AppClientBackend {
                     }
                     loom_app_client::InteractionResolution::approved_always()
                 }
-                "reject_once" | "reject_always" => loom_app_client::InteractionResolution::denied(
-                    Some("rejected by client".to_string()),
-                ),
+                "reject_once" => loom_app_client::InteractionResolution::denied(Some(
+                    "rejected by client".to_string(),
+                )),
+                "reject_always" => {
+                    return Err(AcpError::invalid_params(
+                        "reject_always is not supported by this backend",
+                    ));
+                }
                 other => loom_app_client::InteractionResolution::denied(Some(format!(
                     "unsupported permission option: {other}"
                 ))),
@@ -644,20 +668,28 @@ impl AcpBackend for AppClientBackend {
                 Some("permission request cancelled".to_string()),
             ),
         };
-        let session_id = self
+        let correlation = self
             .shared
-            .interaction_sessions
+            .interactions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(interaction_id)
             .cloned()
             .ok_or_else(|| {
                 AcpError::invalid_params(format!(
-                    "unknown session for pending interaction: {interaction_id}"
+                    "unknown pending interaction correlation: {interaction_id}"
                 ))
             })?;
         self.client
-            .interaction_resolve(&session_id, interaction_id, resolution)
+            .interaction_resolve_params(InteractionResolveParams {
+                session_id: correlation.session_id,
+                interaction_id: interaction_id.to_string(),
+                resolution,
+                invocation_id: correlation.invocation_id,
+                operation_id: correlation.operation_id,
+                attempt: correlation.attempt,
+                argument_digest: correlation.argument_digest,
+            })
             .await
             .map_err(map_client_error)?;
         Ok(())

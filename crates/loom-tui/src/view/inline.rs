@@ -274,7 +274,14 @@ pub(crate) fn compose_inline_live(
             .render(file_palette.area, &mut buffer);
     }
     if let Some(modal) = state.modals.top()
-        && let Some(modal_scene) = compose_modal(area, modal, theme)
+        && let Some(modal_scene) = compose_modal(
+            area,
+            modal,
+            modal
+                .interaction()
+                .and_then(|interaction| state.interaction_queue_position(&interaction.id)),
+            theme,
+        )
     {
         modal_cursor = modal_scene.cursor;
         Clear.render(modal_scene.area, &mut buffer);

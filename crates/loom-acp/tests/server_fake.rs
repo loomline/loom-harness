@@ -338,7 +338,7 @@ async fn permission_request_roundtrip_maps_client_outcome() {
             let params = request.params.as_ref().expect("params");
             assert_eq!(params["sessionId"], session_id);
             assert_eq!(params["toolCall"]["toolCallId"], "call-1");
-            assert_eq!(params["options"].as_array().unwrap().len(), 4);
+            assert_eq!(params["options"].as_array().unwrap().len(), 3);
             assert_eq!(params["options"][0]["optionId"], "allow_once");
             request.id
         }

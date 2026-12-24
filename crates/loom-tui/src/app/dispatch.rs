@@ -92,8 +92,15 @@ impl AppState {
                 DispatchOutcome::Handled(Vec::new())
             }
             ModalKeyOutcome::CloseWith(effect) => {
-                if let Some(modal) = self.modals.pop() {
+                let closed_interaction = if let Some(modal) = self.modals.pop() {
+                    let was_interaction = modal.interaction().is_some();
                     self.cleanup_closed_modal(&modal);
+                    was_interaction
+                } else {
+                    false
+                };
+                if closed_interaction {
+                    self.advance_interaction_queue();
                 }
                 DispatchOutcome::Handled(vec![effect])
             }

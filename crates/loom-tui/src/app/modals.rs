@@ -104,6 +104,8 @@ pub enum Modal {
         interaction: PendingInteraction,
         /// Currently highlighted choice.
         selected: ApprovalChoice,
+        /// Optional deny-with-feedback editor when active.
+        feedback: Option<Composer>,
     },
     /// Free-form question prompt for a pending user-input interaction.
     AskUser {
@@ -230,6 +232,16 @@ impl Modal {
             _ => None,
         }
     }
+
+    /// Mutably borrow the pending interaction carried by approval and user-input modals.
+    pub(crate) fn interaction_mut(&mut self) -> Option<&mut PendingInteraction> {
+        match self {
+            Self::Approval { interaction, .. } | Self::AskUser { interaction, .. } => {
+                Some(interaction)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Build the modal shown for one pending interaction.
@@ -238,6 +250,7 @@ pub fn modal_for_interaction(interaction: &PendingInteraction) -> Modal {
         InteractionKind::ToolApproval { .. } => Modal::Approval {
             interaction: interaction.clone(),
             selected: ApprovalChoice::Approve,
+            feedback: None,
         },
         InteractionKind::UserInput { options, .. } => Modal::AskUser {
             interaction: interaction.clone(),
@@ -328,6 +341,24 @@ impl ModalStack {
                 .interaction()
                 .is_none_or(|interaction| interaction.id != interaction_id)
         });
+    }
+
+    /// Active interaction id on the modal stack (topmost first).
+    pub(crate) fn active_interaction_id(&self) -> Option<&str> {
+        self.modals.iter().rev().find_map(|modal| {
+            modal
+                .interaction()
+                .map(|interaction| interaction.id.as_str())
+        })
+    }
+
+    /// Mutably borrow the modal bound to the given interaction id.
+    pub(crate) fn interaction_modal_mut(&mut self, interaction_id: &str) -> Option<&mut Modal> {
+        self.modals.iter_mut().find(|modal| {
+            modal
+                .interaction()
+                .is_some_and(|interaction| interaction.id == interaction_id)
+        })
     }
 
     /// Whether an extension UI modal is open for the given request id.

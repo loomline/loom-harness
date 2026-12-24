@@ -87,6 +87,11 @@ fn close_resolved(
 ) -> ModalKeyOutcome {
     ModalKeyOutcome::CloseWith(Effect::ResolveInteraction {
         interaction_id: interaction.id.clone(),
+        session_id: interaction.session_id.clone(),
+        invocation_id: interaction.invocation_id.clone(),
+        operation_id: interaction.operation_id.clone(),
+        attempt: interaction.attempt,
+        argument_digest: interaction.argument_digest.clone(),
         resolution,
     })
 }
@@ -102,7 +107,8 @@ impl Modal {
             Self::Approval {
                 interaction,
                 selected,
-            } => approval_key(interaction, selected, key, action),
+                feedback,
+            } => approval_key(interaction, selected, feedback, key, action, width),
             Self::AskUser {
                 interaction,
                 composer,
@@ -175,6 +181,12 @@ impl Modal {
     /// Route pasted text to the topmost modal's text input, when it has one.
     pub(crate) fn handle_paste(&mut self, text: &str) {
         match self {
+            Self::Approval {
+                feedback: Some(composer),
+                ..
+            } => {
+                composer.insert_str(&single_line_paste(text));
+            }
             Self::AskUser {
                 composer,
                 selected_option,
@@ -213,9 +225,40 @@ impl Modal {
 fn approval_key(
     interaction: &PendingInteraction,
     selected: &mut ApprovalChoice,
+    feedback: &mut Option<Composer>,
     key: KeyStroke,
     action: Option<Action>,
+    width: usize,
 ) -> ModalKeyOutcome {
+    if let Some(composer) = feedback.as_mut() {
+        match action {
+            Some(Action::ModalCancel) => {
+                *feedback = None;
+                return ModalKeyOutcome::None;
+            }
+            Some(Action::ModalConfirm) => {
+                let text = composer.expanded_text();
+                let trimmed = text.trim();
+                let reason = if trimmed.is_empty() {
+                    "denied by user".to_string()
+                } else {
+                    trimmed.to_string()
+                };
+                return close_resolved(
+                    interaction,
+                    InteractionResolution::Denied {
+                        reason: Some(reason),
+                    },
+                );
+            }
+            Some(Action::Cancel | Action::Submit | Action::FollowUp) => {
+                return ModalKeyOutcome::None;
+            }
+            Some(_) | None => {}
+        }
+        handle_single_line_key(composer, key, width);
+        return ModalKeyOutcome::None;
+    }
     match action {
         Some(Action::ModalPrev) => {
             *selected = selected.prev();
@@ -257,6 +300,11 @@ fn approval_key(
                         reason: Some("denied by user".to_string()),
                     },
                 );
+            }
+            'f' => {
+                *selected = ApprovalChoice::Deny;
+                *feedback = Some(Composer::new());
+                return ModalKeyOutcome::None;
             }
             _ => {}
         }

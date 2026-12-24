@@ -22,7 +22,7 @@ expression: text
   │ … (6 more lines)                                                         │
   │                                                                          │
   │ [ Approve ]  [ Always allow ]  [ Deny ]                                  │
-┌─│ y approve · a always · n deny · ←/→ select · Enter confirm · Esc deny    │─┐
+┌─│ y approve · a always · n deny · f feedback · ←/→ select · Enter/Esc      │─┐
 │ └──────────────────────────────────────────────────────────────────────────┘ │
 └──────────────────────────────────────────────────────────────────────────────┘
 demo · claude-sonnet · default · thinking: off          ctx 100/1k 10% · $0.0123

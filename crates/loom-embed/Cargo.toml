@@ -75,3 +75,8 @@ required-features = ["scripting", "extensions"]
 name = "cross_runtime_conformance"
 path = "tests/cross_runtime_conformance.rs"
 required-features = ["extensions", "scripting"]
+
+[[test]]
+name = "multi_client_reconnect"
+path = "tests/multi_client_reconnect.rs"
+required-features = ["app-server"]

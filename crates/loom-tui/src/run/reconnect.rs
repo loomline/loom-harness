@@ -303,8 +303,7 @@ impl Shell {
                 // The subscribe snapshot is authoritative for the cursor and
                 // transcript regardless of whether the server also replayed
                 // events; adopt it before applying buffered live events.
-                let mut effects = tab.state.apply_reloaded(&result.snapshot);
-                effects.extend(tab.state.file_search.reset());
+                let mut effects = tab.state.apply_resync(&result.snapshot);
                 while let Some(params) = tab.buffered_events.pop_front() {
                     effects.extend(tab.state.handle_session_event(&params));
                 }

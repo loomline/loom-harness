@@ -56,6 +56,7 @@ impl AppState {
         if let Some(cursor) = self.cursor.as_mut() {
             let advance = cursor.advance(params);
             if advance.needs_snapshot() {
+                self.pending_resync = true;
                 return vec![Effect::ReloadTranscript];
             }
             match advance {
@@ -160,8 +161,7 @@ impl AppState {
             }
             SessionEvent::InteractionResolved { interaction_id, .. } => {
                 self.pending.apply(event);
-                self.modals.remove_interaction(interaction_id);
-                self.ensure_pending_modals();
+                self.remove_interaction_from_ui(interaction_id);
             }
             SessionEvent::Error { error, .. } => {
                 self.status_hint = Some(error.message.clone());
@@ -237,6 +237,10 @@ impl AppState {
                 // A stale reload from a session the user already switched away
                 // from must not replace the current transcript.
                 if result.snapshot.session_id == self.session_id {
+                    if self.pending_resync {
+                        self.pending_resync = false;
+                        return self.apply_resync(&result.snapshot);
+                    }
                     let mut effects = self.apply_reloaded(&result.snapshot);
                     effects.extend(self.file_search.reset());
                     return effects;
@@ -244,6 +248,7 @@ impl AppState {
                 Vec::new()
             }
             RpcOutcome::Reloaded(Err(error)) => {
+                self.pending_resync = false;
                 self.report_error("reload session", &error);
                 Vec::new()
             }
@@ -253,6 +258,7 @@ impl AppState {
                     self.info = snapshot.info.clone();
                     self.usage = snapshot.usage.clone();
                     self.context = snapshot.info.context.clone();
+                    self.active_work = snapshot.active_work;
                     self.set_extension_states(&snapshot.extension_states);
                     self.set_ui_descriptors(
                         &snapshot.ui_descriptors,
@@ -371,7 +377,7 @@ impl AppState {
                     self.report_error("resolve interaction", &error);
                     let interaction = self.pending.get(&interaction_id).cloned();
                     if let Some(interaction) = interaction {
-                        self.ensure_interaction_modal(&interaction);
+                        self.requeue_interaction_front(&interaction);
                     }
                     Vec::new()
                 }
@@ -555,12 +561,15 @@ impl AppState {
         self.fork_choices = fork_choices_from_snapshot(snapshot, &item_renderers);
         self.running = snapshot.status == SessionStatus::Running;
         self.active_turn = snapshot.active_turn.clone();
+        self.active_work = snapshot.active_work;
         self.activity = if self.running {
             Activity::Working
         } else {
             Activity::Idle
         };
         self.modals.clear();
+        self.interaction_queue.clear();
+        self.pending_resync = false;
         self.attachments.clear();
         self.composer.set_text("");
         self.vim.after_submit();
@@ -571,7 +580,81 @@ impl AppState {
         self.capabilities = opened.capabilities;
         self.set_commands(opened.commands);
         self.set_models(opened.models);
-        self.ensure_pending_modals();
+        self.seed_interaction_queue(&snapshot.pending_interactions);
+        self.notify_pending_interactions();
+        effects
+    }
+
+    /// Adopt an authoritative snapshot after a sequence gap or log epoch
+    /// change while preserving local client UI state (composer draft & cursor,
+    /// scrolled-up transcript offset, active search/palette, and any still-
+    /// pending active interaction modal).
+    pub(crate) fn apply_resync(&mut self, snapshot: &Snapshot) -> Vec<Effect> {
+        let same_session = snapshot.session_id == self.session_id;
+        let saved_scroll = (same_session && !self.transcript.is_following()).then(|| {
+            (
+                self.transcript.viewport_offset(),
+                self.transcript.viewport_width(),
+                self.transcript.viewport_height(),
+                self.transcript.has_unseen_output(),
+            )
+        });
+        let had_active_search = same_session && self.search.is_active();
+        let outgoing_session = self.session_id.clone();
+        let mut effects = if same_session {
+            Vec::new()
+        } else {
+            self.cancel_pending_extension_ui(&outgoing_session)
+        };
+        self.session_id = snapshot.session_id.clone();
+        self.hydrate_ui_descriptor_maps(snapshot);
+        let renderers = self.transcript.tool_renderers().clone();
+        let item_renderers = self.transcript.item_renderers().clone();
+        self.transcript = crate::transcript::Transcript::from_snapshot_with_render_descriptors(
+            snapshot,
+            self.ui_render_descriptors.clone(),
+        )
+        .with_tool_renderers(renderers)
+        .with_item_renderers(item_renderers);
+        if let Some((top, width, height, unseen)) = saved_scroll {
+            self.transcript
+                .restore_scroll_offset(top, width, height, unseen);
+        }
+        if !same_session {
+            self.side_panel = None;
+            self.search.reset();
+            self.search_resume = None;
+            self.clear_selection();
+            self.modals.clear();
+            self.interaction_queue.clear();
+            self.palette.reset();
+            effects.extend(self.file_search.reset());
+        } else if had_active_search {
+            effects.extend(self.search_refresh_preserving());
+        }
+        self.info = snapshot.info.clone();
+        self.usage = snapshot.usage.clone();
+        self.context = snapshot.info.context.clone();
+        self.set_extension_states(&snapshot.extension_states);
+        match self.cursor.as_mut() {
+            Some(cursor) if cursor.session_id == snapshot.session_id => {
+                cursor.adopt_snapshot(snapshot);
+            }
+            _ => self.cursor = Some(SessionCursor::from_snapshot(snapshot)),
+        }
+        self.history_cursor = snapshot.history_cursor.clone();
+        self.history_loading = false;
+        let item_renderers = self.transcript.item_renderers().clone();
+        self.fork_choices = fork_choices_from_snapshot(snapshot, &item_renderers);
+        self.running = snapshot.status == SessionStatus::Running;
+        self.active_turn = snapshot.active_turn.clone();
+        self.active_work = snapshot.active_work;
+        self.activity = if self.running {
+            Activity::Working
+        } else {
+            Activity::Idle
+        };
+        self.reconcile_interaction_queue(snapshot);
         self.notify_pending_interactions();
         effects
     }
@@ -610,13 +693,16 @@ impl AppState {
         self.fork_choices = fork_choices_from_snapshot(snapshot, &item_renderers);
         self.running = snapshot.status == SessionStatus::Running;
         self.active_turn = snapshot.active_turn.clone();
+        self.active_work = snapshot.active_work;
         self.activity = if self.running {
             Activity::Working
         } else {
             Activity::Idle
         };
         self.modals.clear();
-        self.ensure_pending_modals();
+        self.interaction_queue.clear();
+        self.pending_resync = false;
+        self.seed_interaction_queue(&snapshot.pending_interactions);
         self.notify_pending_interactions();
         effects
     }

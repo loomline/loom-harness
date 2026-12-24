@@ -1,6 +1,6 @@
 //! Centered modal dialog composition and modal geometry.
 
-use loom_app_client::{InteractionKind, PendingInteraction};
+use loom_app_client::{ApprovalReason, GrantScope, InteractionKind, PendingInteraction};
 use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -75,7 +75,12 @@ pub(crate) struct ModalScene {
 }
 
 /// Compose the topmost modal centered over `area`.
-pub(crate) fn compose_modal(area: Rect, modal: &Modal, theme: &Theme) -> Option<ModalScene> {
+pub(crate) fn compose_modal(
+    area: Rect,
+    modal: &Modal,
+    queue_position: Option<(usize, usize)>,
+    theme: &Theme,
+) -> Option<ModalScene> {
     let width = modal_width(area);
     let max_height = modal_max_height(area);
     if width == 0 || max_height == 0 {
@@ -86,7 +91,7 @@ pub(crate) fn compose_modal(area: Rect, modal: &Modal, theme: &Theme) -> Option<
     let hints_reserve = usize::from(max_inner >= 2);
     let body_cap = (max_inner as usize).saturating_sub(hints_reserve);
 
-    let view = build_modal(modal, content_width, body_cap, theme);
+    let view = build_modal(modal, queue_position, content_width, body_cap, theme);
     let mut body: Vec<Line<'static>> = view.lines;
     body.truncate(body_cap);
     let hint_line = (hints_reserve == 1 && !view.hints.is_empty()).then(|| {
@@ -134,7 +139,13 @@ pub(crate) fn compose_modal(area: Rect, modal: &Modal, theme: &Theme) -> Option<
     })
 }
 
-fn build_modal(modal: &Modal, width: usize, body_cap: usize, theme: &Theme) -> ModalView {
+fn build_modal(
+    modal: &Modal,
+    queue_position: Option<(usize, usize)>,
+    width: usize,
+    body_cap: usize,
+    theme: &Theme,
+) -> ModalView {
     let picker_area = pickers::PickerArea {
         width,
         body_cap,
@@ -144,7 +155,16 @@ fn build_modal(modal: &Modal, width: usize, body_cap: usize, theme: &Theme) -> M
         Modal::Approval {
             interaction,
             selected,
-        } => approval_view(interaction, *selected, width, body_cap, theme),
+            feedback,
+        } => approval_view(
+            interaction,
+            *selected,
+            feedback.as_ref(),
+            queue_position,
+            width,
+            body_cap,
+            theme,
+        ),
         Modal::AskUser {
             interaction,
             composer,
@@ -153,6 +173,7 @@ fn build_modal(modal: &Modal, width: usize, body_cap: usize, theme: &Theme) -> M
             interaction,
             composer,
             *selected_option,
+            queue_position,
             width,
             body_cap,
             theme,
@@ -246,27 +267,80 @@ fn wrap_text_line(text: &str, width: usize, style: Style) -> Vec<Line<'static>> 
         .collect()
 }
 
-const HINTS_APPROVAL: &str =
-    "y approve · a always · n deny · ←/→ select · Enter confirm · Esc deny";
+const HINTS_APPROVAL: &str = "y approve · a always · n deny · f feedback · ←/→ select · Enter/Esc";
+const HINTS_APPROVAL_FEEDBACK: &str = "Enter deny with feedback · Esc back";
 const HINTS_ASK_USER: &str =
     "↑/↓ choose · type for free text · Enter submit · Alt+Enter newline · Esc cancel";
 const HINTS_PLAN: &str = "↑/↓ PgUp/PgDn scroll · Esc close";
 const HINTS_INFO: &str = "↑/↓ PgUp/PgDn scroll · Esc/Enter close";
 const HINTS_CLOSE_TAB: &str = "↑/↓ ←/→ choose · Enter confirm · Esc keep tab open";
 
+fn title_with_queue(base: &str, queue_position: Option<(usize, usize)>) -> String {
+    match queue_position {
+        Some((current, total)) if total > 1 => format!("{base} ({current}/{total})"),
+        _ => base.to_string(),
+    }
+}
+
+fn format_approval_reason(reason: &ApprovalReason) -> String {
+    match reason {
+        ApprovalReason::PolicyRule { rule_id, source } => {
+            format!("policy rule {rule_id} ({source})")
+        }
+        ApprovalReason::DangerousCommand { detail } => format!("dangerous command: {detail}"),
+        ApprovalReason::WorkdirOutsideWorkspace { workdir } => {
+            format!("workdir outside workspace: {workdir}")
+        }
+        ApprovalReason::ProtectedPath { path } => format!("protected path: {path}"),
+        ApprovalReason::HookAsk { source } => format!("hook ask ({source})"),
+        ApprovalReason::ToolRequested => "tool requested confirmation".to_string(),
+        ApprovalReason::HostPolicy => "host policy".to_string(),
+    }
+}
+
+fn format_grant_scope(scope: &GrantScope) -> String {
+    match scope {
+        GrantScope::Once => "once".to_string(),
+        GrantScope::Session { key } => format!("session ({key})"),
+        GrantScope::RuleAmendment { rule } => format!("rule: {rule}"),
+        GrantScope::Persistent { rule, destination } => {
+            format!("persistent ({destination}): {rule}")
+        }
+        GrantScope::Deny { rule: Some(rule) } => format!("deny: {rule}"),
+        GrantScope::Deny { rule: None } => "deny".to_string(),
+    }
+}
+
+fn format_remaining_timeout(ms: u64) -> String {
+    if ms >= 1_000 && ms.is_multiple_of(1_000) {
+        format!("{}s", ms / 1_000)
+    } else if ms >= 1_000 {
+        format!("{:.1}s", ms as f64 / 1_000.0)
+    } else {
+        format!("{ms}ms")
+    }
+}
+
 fn approval_view(
     interaction: &PendingInteraction,
     selected: ApprovalChoice,
+    feedback: Option<&Composer>,
+    queue_position: Option<(usize, usize)>,
     width: usize,
     body_cap: usize,
     theme: &Theme,
 ) -> ModalView {
-    let title = "Approve tool call".to_string();
+    let title = title_with_queue("Approve tool call", queue_position);
+    let hints = if feedback.is_some() {
+        HINTS_APPROVAL_FEEDBACK
+    } else {
+        HINTS_APPROVAL
+    };
     if body_cap == 0 {
         return ModalView {
             title,
             lines: Vec::new(),
-            hints: HINTS_APPROVAL,
+            hints,
             cursor: None,
         };
     }
@@ -280,7 +354,7 @@ fn approval_view(
         return ModalView {
             title,
             lines: Vec::new(),
-            hints: HINTS_APPROVAL,
+            hints,
             cursor: None,
         };
     };
@@ -291,15 +365,49 @@ fn approval_view(
         Span::styled(sanitize_inline(tool_name), theme.accent),
     ]);
     header.extend(wrap_line(tool_line, width.max(1)));
-    if let Some(reason) = reason.as_deref() {
-        let reason = reason.trim();
-        if !reason.is_empty() {
+    let structured_reason = interaction.reason.as_ref().map(format_approval_reason);
+    let legacy_reason = reason.as_deref().map(str::trim).filter(|r| !r.is_empty());
+    if let Some(text) = structured_reason {
+        header.extend(wrap_text_line(
+            &format!("reason: {}", sanitize_inline(&text)),
+            width,
+            theme.warning,
+        ));
+    } else if let Some(text) = legacy_reason {
+        header.extend(wrap_text_line(
+            &format!("reason: {}", sanitize_inline(text)),
+            width,
+            theme.warning,
+        ));
+    }
+    if let Some(timeout_ms) = interaction.remaining_timeout_ms {
+        header.extend(wrap_text_line(
+            &format!("timeout: {}", format_remaining_timeout(timeout_ms)),
+            width,
+            theme.dim,
+        ));
+    }
+    if !interaction.suggestions.is_empty() {
+        header.push(line_with_style("suggestions:".to_string(), theme.dim));
+        for suggestion in &interaction.suggestions {
             header.extend(wrap_text_line(
-                &format!("reason: {}", sanitize_inline(reason)),
+                &format!("  - {}", sanitize_inline(suggestion)),
                 width,
-                theme.warning,
+                theme.base,
             ));
         }
+    }
+    if !interaction.scope_options.is_empty() {
+        let scopes: Vec<String> = interaction
+            .scope_options
+            .iter()
+            .map(format_grant_scope)
+            .collect();
+        header.extend(wrap_text_line(
+            &format!("scopes: {}", sanitize_inline(&scopes.join(", "))),
+            width,
+            theme.dim,
+        ));
     }
     let pretty = serde_json::to_string_pretty(arguments).unwrap_or_else(|_| "null".to_string());
     let json_lines: Vec<&str> = pretty.lines().collect();
@@ -314,27 +422,50 @@ fn approval_view(
         ));
     }
 
-    let choices = [
-        (ApprovalChoice::Approve, "[ Approve ]"),
-        (ApprovalChoice::ApproveAlways, "[ Always allow ]"),
-        (ApprovalChoice::Deny, "[ Deny ]"),
-    ];
-    let mut button_spans = Vec::new();
-    for (index, (choice, label)) in choices.into_iter().enumerate() {
-        if index > 0 {
-            button_spans.push(Span::raw("  "));
+    let mut footer_lines = Vec::new();
+    let mut cursor = None;
+    if let Some(composer) = feedback {
+        let rendered = composer.render(width, theme);
+        let (offset, rows) = composer_window(
+            rendered.lines.len(),
+            rendered.cursor_row as usize,
+            2.min(body_cap.saturating_sub(1)).max(1),
+        );
+        footer_lines.push(line_with_style("deny feedback:".to_string(), theme.warning));
+        let composer_start = footer_lines.len();
+        for line in rendered.lines.iter().skip(offset).take(rows) {
+            footer_lines.push(line.clone());
         }
-        let style = if choice == selected {
-            theme.selection
-        } else {
-            theme.base
-        };
-        button_spans.push(Span::styled(label, style));
+        let cursor_row = rendered.cursor_row as usize;
+        if cursor_row >= offset && cursor_row < offset + rows {
+            cursor = Some(CursorSpec {
+                row: composer_start + (cursor_row - offset),
+                col: rendered.cursor_col as usize,
+            });
+        }
+    } else {
+        let choices = [
+            (ApprovalChoice::Approve, "[ Approve ]"),
+            (ApprovalChoice::ApproveAlways, "[ Always allow ]"),
+            (ApprovalChoice::Deny, "[ Deny ]"),
+        ];
+        let mut button_spans = Vec::new();
+        for (index, (choice, label)) in choices.into_iter().enumerate() {
+            if index > 0 {
+                button_spans.push(Span::raw("  "));
+            }
+            let style = if choice == selected {
+                theme.selection
+            } else {
+                theme.base
+            };
+            button_spans.push(Span::styled(label, style));
+        }
+        footer_lines = wrap_line(Line::from(button_spans), width.max(1));
     }
-    let button_lines = wrap_line(Line::from(button_spans), width.max(1));
 
-    let button_rows = button_lines.len().min(body_cap);
-    let remaining = body_cap - button_rows;
+    let footer_rows = footer_lines.len().min(body_cap);
+    let remaining = body_cap - footer_rows;
     let header_budget = if remaining >= 2 {
         remaining - 1
     } else {
@@ -348,16 +479,20 @@ fn approval_view(
         }
     }
     let mut lines = header;
-    if !lines.is_empty() && lines.len() + button_rows < body_cap {
+    let spacer = usize::from(!lines.is_empty() && lines.len() + footer_rows < body_cap);
+    if spacer == 1 {
         lines.push(Line::default());
     }
-    lines.extend(button_lines.into_iter().take(button_rows));
+    if let Some(ref mut spec) = cursor {
+        spec.row += lines.len();
+    }
+    lines.extend(footer_lines.into_iter().take(footer_rows));
     lines.truncate(body_cap);
     ModalView {
         title,
         lines,
-        hints: HINTS_APPROVAL,
-        cursor: None,
+        hints,
+        cursor,
     }
 }
 
@@ -399,11 +534,12 @@ fn ask_user_view(
     interaction: &PendingInteraction,
     composer: &Composer,
     selected_option: Option<usize>,
+    queue_position: Option<(usize, usize)>,
     width: usize,
     body_cap: usize,
     theme: &Theme,
 ) -> ModalView {
-    let title = "Input requested".to_string();
+    let title = title_with_queue("Input requested", queue_position);
     let mut lines = Vec::new();
     let mut cursor = None;
     if body_cap == 0 {

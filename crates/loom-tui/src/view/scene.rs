@@ -350,7 +350,14 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
     }
     let mut modal_cursor = None;
     if let Some(modal) = state.modals.top()
-        && let Some(modal_scene) = compose_modal(area, modal, theme)
+        && let Some(modal_scene) = compose_modal(
+            area,
+            modal,
+            modal
+                .interaction()
+                .and_then(|interaction| state.interaction_queue_position(&interaction.id)),
+            theme,
+        )
     {
         modal_cursor = modal_scene.cursor;
         overlays.push(SceneOverlay {

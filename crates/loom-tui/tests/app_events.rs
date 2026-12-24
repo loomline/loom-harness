@@ -447,7 +447,7 @@ fn interaction_pending_and_resolved_update_pending_and_modals() {
 }
 
 #[test]
-fn resolving_one_interaction_keeps_other_modals() {
+fn resolving_one_interaction_advances_queued_modal() {
     let mut state = new_state();
     state.handle_session_event(&event(
         11,
@@ -461,9 +461,10 @@ fn resolving_one_interaction_keeps_other_modals() {
             interaction: user_input("int-b", "which file?"),
         },
     ));
-    assert_eq!(state.modals.len(), 2);
+    assert_eq!(state.modals.len(), 1);
     assert!(state.modals.has_interaction("int-a"));
-    assert!(state.modals.has_interaction("int-b"));
+    assert_eq!(state.interaction_queue.len(), 1);
+    assert_eq!(state.interaction_queue[0].id, "int-b");
 
     state.handle_session_event(&event(
         13,
@@ -475,6 +476,7 @@ fn resolving_one_interaction_keeps_other_modals() {
     assert_eq!(state.pending.len(), 1);
     assert_eq!(state.modals.len(), 1);
     assert!(state.modals.has_interaction("int-b"));
+    assert!(state.interaction_queue.is_empty());
 }
 
 #[test]
@@ -537,23 +539,15 @@ fn client_disconnect_is_reported_with_and_without_detail() {
 }
 
 #[test]
-fn snapshot_pending_interactions_open_modals_in_id_order() {
+fn snapshot_pending_interactions_queue_in_fifo_order() {
     let mut snap = snapshot();
     snap.pending_interactions = vec![approval("int-z"), approval("int-a")];
     let state = state_with(&snap);
-    assert_eq!(state.modals.len(), 2);
-    let ids: Vec<Option<String>> = state
-        .modals
-        .iter()
-        .map(|modal| {
-            modal
-                .interaction()
-                .map(|interaction| interaction.id.clone())
-        })
-        .collect();
-    assert_eq!(
-        ids,
-        vec![Some("int-a".to_string()), Some("int-z".to_string())]
-    );
+    assert_eq!(state.modals.len(), 1);
+    assert!(state.modals.has_interaction("int-z"));
+    assert_eq!(state.interaction_queue.len(), 1);
+    assert_eq!(state.interaction_queue[0].id, "int-a");
+    assert_eq!(state.interaction_queue_position("int-z"), Some((1, 2)));
+    assert_eq!(state.interaction_queue_position("int-a"), Some((2, 2)));
     assert!(matches!(state.modals.top(), Some(Modal::Approval { .. })));
 }

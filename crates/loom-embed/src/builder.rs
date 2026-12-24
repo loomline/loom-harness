@@ -196,6 +196,8 @@ pub struct EmbeddingBuilder {
     server_capabilities: Option<BackendCapabilities>,
     #[cfg(feature = "app-server")]
     server_config_hook: Option<ServerConfigHook>,
+    #[cfg(feature = "app-server")]
+    ownership: Option<Arc<loom_app_server::SessionOwnershipRegistry>>,
 }
 
 impl EmbeddingBuilder {
@@ -248,6 +250,8 @@ impl EmbeddingBuilder {
             server_capabilities: None,
             #[cfg(feature = "app-server")]
             server_config_hook: None,
+            #[cfg(feature = "app-server")]
+            ownership: None,
         }
     }
 
@@ -563,6 +567,17 @@ impl EmbeddingBuilder {
     #[cfg(feature = "app-server")]
     pub fn with_server_capabilities(mut self, capabilities: BackendCapabilities) -> Self {
         self.server_capabilities = Some(capabilities);
+        self
+    }
+
+    /// Shares a server-level [`loom_app_server::SessionOwnershipRegistry`]
+    /// across multiple embedded app-server connections.
+    #[cfg(feature = "app-server")]
+    pub fn with_ownership(
+        mut self,
+        ownership: Arc<loom_app_server::SessionOwnershipRegistry>,
+    ) -> Self {
+        self.ownership = Some(ownership);
         self
     }
 
@@ -934,6 +949,9 @@ impl EmbeddingBuilder {
         }
         if let Some(version) = &self.server_version {
             config.server_version = version.clone();
+        }
+        if let Some(ownership) = &self.ownership {
+            config = config.with_ownership(ownership.clone());
         }
         if let Some(hook) = &self.server_config_hook {
             config = hook(config);

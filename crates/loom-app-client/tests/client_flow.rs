@@ -527,11 +527,11 @@ async fn client_flow_against_real_server() {
     }
     assert_eq!(replay_cursor.seq, subscribed.snapshot.seq);
 
-    let resume_from = SessionCursor {
-        session_id: session_id.clone(),
-        log_epoch: initial_snapshot.log_epoch,
-        seq: cursor.seq - 2,
-    };
+    let resume_from = SessionCursor::new(
+        session_id.clone(),
+        initial_snapshot.log_epoch,
+        cursor.seq - 2,
+    );
     let resumed = client.session_resume(&resume_from).await.expect("resume");
     assert!(resumed.replayed);
     assert_eq!(resumed.snapshot.seq, cursor.seq);

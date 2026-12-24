@@ -2,10 +2,12 @@
 
 use std::collections::HashMap;
 
-use loom_app_client::{AppClient, MessageDelta, SessionEvent, ToolUpdate, UiDocument, UiNode};
+use loom_app_client::{
+    AppClient, InteractionResolveParams, MessageDelta, SessionEvent, ToolUpdate, UiDocument, UiNode,
+};
 use loom_core::{
-    AgentEndReason, ContentBlock as CoreContentBlock, InteractionKind, InteractionResolution, Role,
-    StopReason, ToolResult,
+    AgentEndReason, ApprovalReason, ContentBlock as CoreContentBlock, InteractionKind,
+    InteractionResolution, Role, StopReason, ToolResult,
 };
 use serde_json::json;
 
@@ -276,35 +278,38 @@ impl EventMapper {
                         reason,
                         ..
                     } => {
-                        let title = match reason {
-                            Some(reason) if !reason.is_empty() => {
-                                format!("{tool_name} ({reason})")
-                            }
-                            _ => tool_name,
-                        };
+                        let title = format_permission_title(
+                            &tool_name,
+                            reason.as_deref(),
+                            interaction.reason.as_ref(),
+                            &interaction.suggestions,
+                        );
                         events(AcpEvent::PermissionRequest {
                             interaction_id: interaction.id,
                             tool_call: PermissionToolCall::new(call_id, title, Some(arguments)),
-                            options: RequestPermissionParams::options(self.allow_always),
+                            options: RequestPermissionParams::options_with_suggestions(
+                                self.allow_always,
+                                &interaction.suggestions,
+                            ),
                         });
                     }
                     InteractionKind::UserInput { .. } => {
                         // ACP permission requests cannot carry free-form input;
                         // deny fail-closed so the prompt does not stall.
                         if let Some(client) = self.client.clone() {
-                            let interaction_id = interaction.id;
-                            let session_id = interaction.session_id.unwrap_or_default();
+                            let params = InteractionResolveParams {
+                                session_id: interaction.session_id.unwrap_or_default(),
+                                interaction_id: interaction.id,
+                                resolution: InteractionResolution::denied(Some(
+                                    "interactive user input is not supported over ACP".to_string(),
+                                )),
+                                invocation_id: interaction.invocation_id,
+                                operation_id: interaction.operation_id,
+                                attempt: interaction.attempt,
+                                argument_digest: interaction.argument_digest,
+                            };
                             tokio::spawn(async move {
-                                let _ = client
-                                    .interaction_resolve(
-                                        &session_id,
-                                        &interaction_id,
-                                        InteractionResolution::denied(Some(
-                                            "interactive user input is not supported over ACP"
-                                                .to_string(),
-                                        )),
-                                    )
-                                    .await;
+                                let _ = client.interaction_resolve_params(params).await;
                             });
                         }
                     }
@@ -352,6 +357,44 @@ impl EventMapper {
         self.target_turn
             .as_deref()
             .is_none_or(|target| target == turn_id)
+    }
+}
+
+fn format_approval_reason(reason: &ApprovalReason) -> String {
+    match reason {
+        ApprovalReason::PolicyRule { rule_id, source } => {
+            format!("policy rule {rule_id} ({source})")
+        }
+        ApprovalReason::DangerousCommand { detail } => format!("dangerous command: {detail}"),
+        ApprovalReason::WorkdirOutsideWorkspace { workdir } => {
+            format!("workdir outside workspace: {workdir}")
+        }
+        ApprovalReason::ProtectedPath { path } => format!("protected path: {path}"),
+        ApprovalReason::HookAsk { source } => format!("hook ask ({source})"),
+        ApprovalReason::ToolRequested => "tool requested confirmation".to_string(),
+        ApprovalReason::HostPolicy => "host policy".to_string(),
+    }
+}
+
+fn format_permission_title(
+    tool_name: &str,
+    legacy_reason: Option<&str>,
+    structured_reason: Option<&ApprovalReason>,
+    suggestions: &[String],
+) -> String {
+    let mut details = Vec::new();
+    if let Some(reason) = structured_reason {
+        details.push(format_approval_reason(reason));
+    } else if let Some(reason) = legacy_reason.map(str::trim).filter(|r| !r.is_empty()) {
+        details.push(reason.to_string());
+    }
+    if !suggestions.is_empty() {
+        details.push(format!("suggestions: {}", suggestions.join("; ")));
+    }
+    if details.is_empty() {
+        tool_name.to_string()
+    } else {
+        format!("{tool_name} ({})", details.join("; "))
     }
 }
 
@@ -638,7 +681,7 @@ mod tests {
                 assert_eq!(interaction_id, "int-1");
                 assert_eq!(tool_call.tool_call_id, "call-1");
                 assert_eq!(tool_call.title, "shell");
-                assert_eq!(options.len(), 4);
+                assert_eq!(options.len(), 3);
             }
             other => panic!("unexpected: {other:?}"),
         }
@@ -849,7 +892,7 @@ mod tests {
                 .iter()
                 .map(|option| option.option_id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["allow_once", "reject_once", "reject_always"]
+            vec!["allow_once", "reject_once"]
         );
 
         let document: UiDocument = serde_json::from_value(json!({

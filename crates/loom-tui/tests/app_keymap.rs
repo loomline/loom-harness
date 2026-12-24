@@ -8,6 +8,11 @@ use loom_tui::{Action, Context, Effect, KeyStroke, Modal, app::modal_for_interac
 fn resolution_effect(id: &str, resolution: InteractionResolution) -> Effect {
     Effect::ResolveInteraction {
         interaction_id: id.to_string(),
+        session_id: None,
+        invocation_id: None,
+        operation_id: None,
+        attempt: None,
+        argument_digest: None,
         resolution,
     }
 }

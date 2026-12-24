@@ -185,6 +185,16 @@ pub enum Effect {
     ResolveInteraction {
         /// Pending interaction id.
         interaction_id: String,
+        /// Authoritative session id that owns the interaction, when known.
+        session_id: Option<String>,
+        /// Authoritative invocation id bound to the pending interaction.
+        invocation_id: Option<String>,
+        /// Authoritative operation id bound to the pending interaction.
+        operation_id: Option<String>,
+        /// Authoritative operation attempt number.
+        attempt: Option<u32>,
+        /// Canonical argument digest bound to the pending interaction.
+        argument_digest: Option<String>,
         /// Resolution to submit.
         resolution: InteractionResolution,
     },

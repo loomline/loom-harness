@@ -9,6 +9,11 @@ use loom_tui::{ApprovalChoice, Effect, KeyStroke, Modal, ModalStack};
 fn resolved(id: &str, resolution: InteractionResolution) -> Effect {
     Effect::ResolveInteraction {
         interaction_id: id.to_string(),
+        session_id: None,
+        invocation_id: None,
+        operation_id: None,
+        attempt: None,
+        argument_digest: None,
         resolution,
     }
 }
@@ -111,6 +116,7 @@ fn modal_for_interaction_builds_matching_modal() {
         Modal::Approval {
             interaction,
             selected,
+            ..
         } => {
             assert_eq!(interaction.id, "a");
             assert_eq!(*selected, ApprovalChoice::Approve);
@@ -468,6 +474,7 @@ fn paste_ignored_by_approval_modal() {
         Some(Modal::Approval {
             interaction,
             selected,
+            ..
         }) => {
             assert_eq!(interaction.id, "int-1");
             assert_eq!(*selected, ApprovalChoice::Approve);

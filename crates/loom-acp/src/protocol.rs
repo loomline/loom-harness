@@ -470,19 +470,33 @@ pub struct RequestPermissionParams {
 }
 
 impl RequestPermissionParams {
-    /// Builds the permission options offered to the ACP client. `allow_always`
-    /// is only offered when the backend can record a remembered approval;
-    /// choosing an option the backend cannot honor would stall the turn.
+    /// Builds the honest permission options offered to the ACP client.
+    /// `allow_always` is offered only when the backend advertises remembered-
+    /// approval capability; unbacked `reject_always` is never advertised.
     pub fn options(allow_always: bool) -> Vec<PermissionOption> {
+        Self::options_with_suggestions(allow_always, &[])
+    }
+
+    /// Builds permission options and appends scope suggestion previews to
+    /// `allow_always` when present.
+    pub fn options_with_suggestions(
+        allow_always: bool,
+        suggestions: &[String],
+    ) -> Vec<PermissionOption> {
         let mut options = vec![PermissionOption::new(
             "allow_once",
             "Allow once",
             PermissionOptionKind::AllowOnce,
         )];
         if allow_always {
+            let label = if suggestions.is_empty() {
+                "Allow always".to_string()
+            } else {
+                format!("Allow always ({})", suggestions.join("; "))
+            };
             options.push(PermissionOption::new(
                 "allow_always",
-                "Allow always",
+                label,
                 PermissionOptionKind::AllowAlways,
             ));
         }
@@ -491,16 +505,11 @@ impl RequestPermissionParams {
             "Reject",
             PermissionOptionKind::RejectOnce,
         ));
-        options.push(PermissionOption::new(
-            "reject_always",
-            "Reject always",
-            PermissionOptionKind::RejectAlways,
-        ));
         options
     }
 
     pub fn default_options() -> Vec<PermissionOption> {
-        Self::options(true)
+        Self::options(false)
     }
 }
 

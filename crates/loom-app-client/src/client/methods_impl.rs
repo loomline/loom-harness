@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use loom_core::InteractionResolution;
+use loom_core::{CommitSeq, InteractionResolution, PendingInteraction};
 use loom_protocol::methods;
 use loom_protocol::params::{
     ArtifactReadParams, AttachmentAbortParams, AttachmentBeginParams, AttachmentChunkParams,
@@ -167,12 +167,25 @@ impl AppClient {
         content: Vec<PromptContent>,
         streaming_behavior: StreamingBehavior,
     ) -> Result<SessionPromptResult, ClientError> {
+        self.session_prompt_with_options(session_id, content, streaming_behavior, None, None)
+            .await
+    }
+
+    /// Sends a prompt with optional idempotency key and optimistic revision check.
+    pub async fn session_prompt_with_options(
+        &self,
+        session_id: &str,
+        content: Vec<PromptContent>,
+        streaming_behavior: StreamingBehavior,
+        client_request_id: Option<String>,
+        expected_revision: Option<CommitSeq>,
+    ) -> Result<SessionPromptResult, ClientError> {
         let params = SessionPromptParams {
             session_id: session_id.to_string(),
             content,
             streaming_behavior,
-            client_request_id: None,
-            expected_revision: None,
+            client_request_id,
+            expected_revision,
         };
         self.request_typed(methods::SESSION_PROMPT, Some(&params))
             .await
@@ -389,18 +402,50 @@ impl AppClient {
         interaction_id: &str,
         resolution: InteractionResolution,
     ) -> Result<InteractionResolveResult, ClientError> {
-        self.request_typed(
-            methods::INTERACTION_RESOLVE,
-            Some(&InteractionResolveParams {
-                session_id: session_id.to_string(),
-                interaction_id: interaction_id.to_string(),
-                resolution,
-                invocation_id: None,
-                operation_id: None,
-                attempt: None,
-                argument_digest: None,
-            }),
-        )
+        self.interaction_resolve_params(InteractionResolveParams {
+            session_id: session_id.to_string(),
+            interaction_id: interaction_id.to_string(),
+            resolution,
+            invocation_id: None,
+            operation_id: None,
+            attempt: None,
+            argument_digest: None,
+        })
+        .await
+    }
+
+    /// Resolves a pending interaction using caller-supplied authoritative params.
+    pub async fn interaction_resolve_params(
+        &self,
+        params: InteractionResolveParams,
+    ) -> Result<InteractionResolveResult, ClientError> {
+        self.request_typed(methods::INTERACTION_RESOLVE, Some(&params))
+            .await
+    }
+
+    /// Resolves a pending interaction forwarding its authoritative
+    /// `session_id`, `invocation_id`, `operation_id`, `attempt`, and
+    /// `argument_digest`. Fails closed if `interaction.session_id` is absent.
+    pub async fn interaction_resolve_for(
+        &self,
+        interaction: &PendingInteraction,
+        resolution: InteractionResolution,
+    ) -> Result<InteractionResolveResult, ClientError> {
+        let session_id = interaction.session_id.clone().ok_or_else(|| {
+            ClientError::Protocol(format!(
+                "pending interaction '{}' is missing authoritative session_id",
+                interaction.id
+            ))
+        })?;
+        self.interaction_resolve_params(InteractionResolveParams {
+            session_id,
+            interaction_id: interaction.id.clone(),
+            resolution,
+            invocation_id: interaction.invocation_id.clone(),
+            operation_id: interaction.operation_id.clone(),
+            attempt: interaction.attempt,
+            argument_digest: interaction.argument_digest.clone(),
+        })
         .await
     }
 
