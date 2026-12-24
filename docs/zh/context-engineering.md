@@ -216,7 +216,7 @@ pub struct ProjectionLedger {
 
 #### Anthropic：三断点布局与合并尾部 `"user"` 消息
 
-`AnthropicProvider` 维护 **3 个 ephemeral `cache_control` 断点**：
+`AnthropicMessagesProvider` 维护 **3 个 ephemeral `cache_control` 断点**：
 1. `tools` 数组的最后一项；
 2. `system` 系统提示块；
 3. **`S1+S2`（`request.messages`）**中最后一个允许的内容块。
@@ -446,7 +446,7 @@ pub enum ResultCompactability {
 
 ### 报文级离线前缀缓存模拟器（`loom-testing`）
 
-模拟器不满足于检查抽象的 `ModelRequest` 结构体，而是直接校验 `AnthropicProvider`、`OpenAiProvider` 与 `OpenAiResponsesProvider` **真正编码出来的 JSON 报文**：
+模拟器不满足于检查抽象的 `ModelRequest` 结构体，而是直接校验 `AnthropicMessagesProvider`、`OpenAiChatProvider` 与 `OpenAiResponsesProvider` **真正编码出来的 JSON 报文**：
 - 验证 Anthropic 3 个 `cache_control` 断点的精确位置——确保合并尾部 `"user"` 消息时零断点落在 `S3` 上；
 - 验证同一会话跨 `microcompact` 与持久化压缩 Epoch 时，OpenAI `prompt_cache_key` 保持稳定；
 - 在覆盖 `S0` 稳定、`S3` 变更、粘性工具激活、计划编辑、轻压缩 Epoch 与持久化压缩 Epoch 的 40 步受控轨迹上，以 **`>= 90%` 热前缀缓存命中率**为目标进行断言。

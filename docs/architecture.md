@@ -88,10 +88,10 @@ crates/                Cargo workspace members (30 crates; edition 2024, resolve
                        cancellation, capability/version negotiation)
   loom-acp/            Separate ACP adapter boundary over the app-server client (typed cwd, cursor recovery,
                        error/extension-UI mapping, approval-gated allow_always)
-  loom-embed/          Harness-only Rust embedding facade over loom-runtime/app-server (EmbeddingBuilder,
-                       in_memory mode, EmbeddedSession, app-server composition; feature-gated extensions,
-                       packages, mcp, app-server, scripting; explicit state dir required on workspace
-                       builders; no loom-coding-agent dependency)
+  loom-embed/          Harness-only Rust embedding facade over loom-runtime/app-server (EmbeddingBuilder
+                       incl. with_provider_factory, in_memory mode, EmbeddedSession, app-server composition;
+                       feature-gated extensions, packages, mcp, app-server, scripting; explicit state dir
+                       required on workspace builders; no loom-coding-agent dependency)
   loom-protocol/       Wire-only JSON-RPC 2.0 app-server protocol (envelope, LF codec, 36 built-in methods incl.
                        `session/read` and `session/continue` plus custom method registry/capability filtering,
                        `CONFLICT = -32009`, `execution`/`frame` on `session/event`, `Snapshot` canonical commit fields +
@@ -112,9 +112,15 @@ crates/                Cargo workspace members (30 crates; edition 2024, resolve
                        loom-protocol/loom-app-client, never loom-core)
                        (lib.rs, term.rs, input.rs, theme.rs, frame.rs, width.rs, editor.rs, markdown.rs, highlight.rs,
                        diff.rs, tool.rs, slash.rs, search.rs, selection.rs, mouse.rs, app/, view/, transcript/, run/)
-  loom-providers/      Anthropic/OpenAI Chat/OpenAI Responses adapters (single-attempt classified errors, SSE, debug spans),
-                       auth/OAuth/API-key stores, catalog overlays/virtual models, selection/header hooks, token counters,
-                       media matrix/capability gating, Retry-After parsing, pricing
+  loom-providers/      Provider factory & wire adapters (`spec.rs`, `factory.rs`, `transport.rs`, `provider_core.rs`,
+                       `catalog/{mod,overlay}.rs`, `anthropic/{adapter,count_tokens,mod,models,provider,request,stream}.rs`,
+                       `openai/{mod,models}.rs`, `openai/chat/{adapter,compat,mod,provider,request,stream}.rs`,
+                       `openai/responses/{adapter,mod,provider,request,stream/{mod,events}}.rs`):
+                       `ProviderFactory`/`WireAdapter`, `ProviderConfig`/`ProviderSpec`/`ProviderAuthSpec`,
+                       `AnthropicMessagesProvider`, `OpenAiChatProvider` + `OpenAiChatCompat`,
+                       `OpenAiResponsesProvider` (single-attempt classified errors, shared SSE transport, debug spans),
+                       auth/OAuth/API-key stores, catalog overlays/virtual models, selection/header hooks,
+                       token counters, media matrix/capability gating, Retry-After parsing, pricing
   loom-session/        JSONL schema v2 store (create/load/list/append/fork/delete) + migration, projection, compaction v2,
                        metadata (names/labels/bookmarks) and ExtensionContent entries, context media budget, prompt snapshots,
                        interactions, usage/totals, microcompact, branch summaries
@@ -125,7 +131,9 @@ crates/                Cargo workspace members (30 crates; edition 2024, resolve
                        headless --print, --app-server
   loom-runtime/        Generic host foundations (feature-gated `extensions`, `packages`, `mcp`, `app-server`, `tasks`):
                        explicit session paths, injectable services, layered TOML config loader, three-axis model
-                       catalog/provider assembly, MediaMiddleware (`Artifact -> Base64`), context engineering (`S0`-`S3`,
+                       catalog/provider assembly (`ProviderFactory`, `ProviderBuildRequest`,
+                       `validate_providers_with_factory`, `SessionOptions::with_provider_factory`),
+                       MediaMiddleware (`Artifact -> Base64`), context engineering (`S0`-`S3`,
                        C9 `catalog_generation`), atomic commit execution ports, observability sinks & `DiagnosticSnapshot`
                        (`observability.rs`), permission grants & audit observer, provider-backed summarizer, extension
                        orchestration, MCP lifecycle, `tool_search`, host seams, RuntimeSession, and RuntimeSessionBackend
@@ -867,40 +875,63 @@ frontends.
   like approvals, and app-server's `ProtocolPermissionBroker` serves both
   permission and user-input requests over `interaction_pending` /
   `interaction/resolve`.
-- Providers (`loom-providers`) make one attempt per request and classify
-  failures, attach HTTP status under `details.http_status`, support Anthropic
-  and OpenAI Chat/Responses streaming SSE, media capability gating, model
-  catalog/pricing, `ProviderAuth` (`ApiKey` or `OAuth` with `CredentialStore`
-  and OAuth token refresh), conditional catalog refresh
+- Providers (`loom-providers`) are constructed through `ProviderFactory` and
+  protocol-keyed `WireAdapter` implementations registered under canonical
+  `WireApi` keys (`anthropic-messages`, `openai-chat`, `openai-responses`, plus
+  host-registered custom APIs). `ProviderConfig` carries `provider`, `api`,
+  optional `base_url`, and an open `options` map for wire-specific settings
+  (`prompt_cache`, `compat`); `ProviderSpec` adds `Option<ProviderAuthSpec>`,
+  headers, client, capabilities/catalog, idle timeout, and header hooks. All
+  built-in adapters are stateless, embed shared `ProviderCore` (unifying
+  `provider_name` identity across all 5 sites: `name()`, emitted
+  `Message.provider`, `outbound_blocks` foreign-thinking filtering,
+  `ProviderRequestContext.provider` header hooks, and `effective_capabilities`
+  catalog lookup, while keeping fixed wire `error_label` prefixes for
+  HTTP/stream errors), and share `transport.rs` for SSE streaming, auth,
+  headers, and idle timeouts.
+  `ModelCatalog::builtin()` delegates to `ProviderFactory::builtin().builtin_catalog()`.
+  Providers make one attempt per request and classify failures, attach HTTP
+  status under `details.http_status`, support `AnthropicMessagesProvider`,
+  `OpenAiChatProvider`, and `OpenAiResponsesProvider` streaming SSE, media
+  capability gating, model catalog/pricing, `ProviderAuth` (`ApiKey` or `OAuth`
+  with `CredentialStore` and OAuth token refresh), conditional catalog refresh
   (`refresh_from_url` with ETag/Last-Modified and 304 handling), and token
-  counters (`TokenCounter`/`HeuristicTokenCounter`, plus Anthropic
-  `count_tokens`). `Retry-After` parsing lives in `loom-providers::retry_after`.
-  Anthropic clamps thinking below `max_tokens`, omits `temperature` with
-  thinking, and round-trips `redacted_thinking`; OpenAI adapters derive
-  reasoning effort from the thinking budget and subtract `cache_write_tokens`
-  from inclusive input usage. OpenAI Responses requests are stateless
-  (`store: false`, `include: ["reasoning.encrypted_content"]`, reasoning
-  summary `auto`) and replay stored reasoning items from `Thinking.signature`;
-  OpenAI Chat records the reasoning field name in the thinking signature and
-  replays it, and exposes configurable `request_flavor` (`auto`, `openai`,
-  `openai-compatible`, `deepseek`): the official OpenAI flavor uses the
-  `developer` role with thinking enabled and `max_completion_tokens`, compatible
-  custom base URLs keep `system`/`max_tokens`, and `deepseek` requests replay
-  `reasoning_content`; `[providers.<name>].request_flavor` selects it explicitly
-  and unknown names fail config validation. Streaming block indices match final
-  content order,
-  incomplete Responses never execute tool calls, and cancellation interrupts
-  header/OAuth refresh and error-body reads.
+  counters (`TokenCounter`/`HeuristicTokenCounter`, plus
+  `AnthropicMessagesProvider::count_tokens`). `Retry-After` parsing lives in
+  `loom-providers::retry_after`. Anthropic clamps thinking below `max_tokens`,
+  omits `temperature` with thinking, and round-trips `redacted_thinking`;
+  OpenAI adapters derive reasoning effort from the thinking budget and
+  subtract `cache_write_tokens` from inclusive input usage. OpenAI Responses
+  requests are stateless (`store: false`, `include:
+  ["reasoning.encrypted_content"]`, reasoning summary `auto`) and replay stored
+  reasoning items from `Thinking.signature`; `OpenAiChatProvider` records the
+  reasoning field name in the thinking signature and replays it, and uses
+  composable `OpenAiChatCompat` switches (with `request_flavor` presets `auto`,
+  `openai`, `openai-compatible`, `deepseek` kept as shorthand; explicit
+  `compat` wins over `request_flavor`, which wins over lazy `base_url`
+  inference, and unknown preset names fail config validation). The official
+  OpenAI flavor uses the `developer` role with thinking enabled and
+  `max_completion_tokens`, compatible custom base URLs keep
+  `system`/`max_tokens`, and `deepseek` requests replay `reasoning_content`.
+  Streaming block indices match final content order, incomplete Responses never
+  execute tool calls, and cancellation interrupts header/OAuth refresh and
+  error-body reads.
 - Model configuration is layered: `[providers.<name>]` defines custom backends
   with `kind` `anthropic`, `openai`, `openai-compatible`, or
-  `openai-responses`, optional `base_url`, `api_key_env`, `prompt_cache`,
-  `request_flavor`, and
+  `openai-responses` (or explicit `api` mapped through `WireApi`), optional
+  `base_url`, `api_key_env`, `prompt_cache`, `compat`/`request_flavor`, and
   model capability/pricing entries that join the catalog; `[models.<id>]`
-  overrides built-ins. `thinking` levels map `off`/`low` (1024)/`medium`
-  (4096)/`high` (8192) and clamp the budget below `max_tokens`; prompt caching
-  for Anthropic follows explicit `prompt_cache` (provider then top-level
-  config) and otherwise the model's catalog `prompt_caching` capability; OpenAI
-  kinds do not consume the flag. `/cost` and app-server snapshot `usage` price
+  overrides built-ins. `loom-runtime` validates providers through
+  `validate_providers_with_factory`, builds them through `ProviderBuildRequest`
+  and `build_provider`, and accepts custom factories via
+  `SessionOptions::with_provider_factory` (surfaced by
+  `loom_embed::EmbeddingBuilder::with_provider_factory`). `thinking` levels map
+  `off`/`low` (1024)/`medium` (4096)/`high` (8192) and clamp the budget below
+  `max_tokens`; `max_tokens` defaulting checks effective `WireApi::AnthropicMessages`
+  rather than `kind == "anthropic"`. Prompt caching for Anthropic follows
+  explicit `prompt_cache` (provider then top-level config) and otherwise the
+  model's catalog `prompt_caching` capability; OpenAI kinds do not consume the
+  flag. `/cost` and app-server snapshot `usage` price
   `loom_session::usage_totals` via catalog pricing.
 - App-server protocol invariants: strict JSON-RPC 2.0 with snake_case fields
   over LF-only line framing (4 MiB default frame limit, no batches); domain

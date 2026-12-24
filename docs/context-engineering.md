@@ -216,7 +216,7 @@ The ledger lives purely **in memory** rather than inside the JSONL session log. 
 
 #### Anthropic: Three Breakpoints and Merged Trailing `"user"` Messages
 
-`AnthropicProvider` sets **3 ephemeral `cache_control` breakpoints**:
+`AnthropicMessagesProvider` sets **3 ephemeral `cache_control` breakpoints**:
 1. The last entry in `tools`.
 2. The `system` prompt block.
 3. The final allowed content block of **`S1+S2` (`request.messages`)**.
@@ -446,7 +446,7 @@ Every model call emits a structured, metadata-only `ContextReport` (via tracing,
 
 ### Wire-Level Offline Prefix Cache Simulator (`loom-testing`)
 
-Rather than asserting only against abstract `ModelRequest` structs, the deterministic simulator in `loom-testing` inspects **actual provider-encoded wire JSON** from `AnthropicProvider`, `OpenAiProvider`, and `OpenAiResponsesProvider`:
+Rather than asserting only against abstract `ModelRequest` structs, the deterministic simulator in `loom-testing` inspects **actual provider-encoded wire JSON** from `AnthropicMessagesProvider`, `OpenAiChatProvider`, and `OpenAiResponsesProvider`:
 - Confirms all 3 Anthropic `cache_control` breakpoint positions — including zero breakpoints landing on `S3` inside merged trailing `"user"` messages.
 - Confirms OpenAI `prompt_cache_key` continuity across microcompact and compaction epochs within the same session.
 - Exercises `S0` stability, `S3` mutations, sticky deferred tool activation, plan edits, microcompact epochs, and durable compaction epochs, targeting **`>= 90%` warm prefix cache hit ratio** across a controlled 40-step trajectory.

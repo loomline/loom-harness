@@ -138,7 +138,8 @@ services resolve through `loom-runtime` defaults against the explicit paths.
 | `with_config_dir(Path)` | Explicit user config/resource/package/MCP/extension root used by the workspace layout | None; user-scope paths are disabled instead of guessing `$HOME` |
 | `with_hooks(RuntimeHooks)` | Host seams: tools/groups/base-tools provider, tool policy, prompt parts/assembler, context-file policy, hooks/middleware, permission overlay/broker, plan state, command handlers, compaction opt-in/handler, extension provider/host/features/package dirs/resource filters/policy, env keys, background-input hook, model/config validator, extension load policy/preview, rebuild/session-switch/shutdown hooks, capability tools, summarizer budget | `RuntimeHooks::default()` (empty host seams; automatic session compaction is off) |
 | `with_provider(Arc<dyn ModelProvider>)` | Model provider override | Built from `RuntimeConfig` providers and the injected API key store |
-| `with_model_catalog(ModelCatalog)` | Base model catalog before `RuntimeConfig` provider models, `models` overrides, and virtual models | `ModelCatalog::builtin()` |
+| `with_provider_factory(Arc<ProviderFactory>)` | Wire-adapter factory used for provider construction, validation, and default builtin catalog | `ProviderFactory::builtin()` |
+| `with_model_catalog(ModelCatalog)` | Base model catalog before `RuntimeConfig` provider models, `models` overrides, and virtual models | `provider_factory.builtin_catalog()` (`ModelCatalog::builtin()` when no custom factory is set) |
 | `with_resource_loader(Arc<dyn ResourceLoader>)` | Base resource source | `DefaultResourceLoader` (disk discovery) |
 | `with_session_store(Arc<dyn SessionStore>)` | Session persistence and app-server fallback store | `FileSessionStore` under `<workspace>/<state_dir>/sessions` |
 | `with_blob_store(Arc<dyn BlobStore>)` | Artifact/blob storage and app-server blob store | `FileBlobStore` under `<workspace>/<state_dir>/blobs` |
@@ -223,7 +224,18 @@ switch/ephemeral reset paths as factory hosts. Hosts that compose
 `SessionOptions::with_user_input_slot`; preloaded hosts and hook providers come
 from `RuntimeHooks`.
 
-### Model catalog
+### Model catalog and provider factory
+
+`with_provider_factory` supplies a custom `ProviderFactory` registered with
+`WireAdapter` implementations keyed by canonical `WireApi` values. The factory
+is forwarded to `SessionOptions::with_provider_factory`, used to validate
+configured providers via `validate_providers_with_factory`, and supplies the
+default base catalog via `ProviderFactory::builtin_catalog()` when
+`with_model_catalog` is unset. `loom_embed` re-exports `ProviderFactory`,
+`WireAdapter`, `ProviderConfig`, `ProviderSpec`, `ProviderAuthSpec`,
+`ProviderBuildRequest`, and `validate_providers_with_factory` so embedders can
+register, replace, or disable wire adapters without depending on
+`loom-coding-agent`.
 
 `with_model_catalog` replaces the builtin catalog as the base. `RuntimeConfig`
 provider models, `models` overrides, and virtual models are layered on top

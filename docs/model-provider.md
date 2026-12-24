@@ -50,9 +50,13 @@ This section records what already exists so the proposal can be read as a delta.
 - `ModelEvent` is block-indexed (`TextDelta`, `ThinkingDelta`, `SignatureDelta`, `ToolCallStart`, `ToolCallArgsDelta`, `BlockEnd`) and ends in one `Message` or `Error`.
 - `LoomError` classifies into `ErrorKind`; retryable kinds are `RateLimit`, `Upstream`, `Network`, and `Timeout`. `RetryMiddleware` is the sole retry owner; a provider makes one attempt.
 
-**Adapters** ([`crates/loom-providers/src/lib.rs`](../crates/loom-providers/src/lib.rs)):
+**Adapters and factory** ([`crates/loom-providers/src/lib.rs`](../crates/loom-providers/src/lib.rs)):
 
-- Three adapters: Anthropic Messages, OpenAI Chat Completions, and OpenAI Responses. Shared modules cover request building, SSE decoding, params mapping, error classification, retry-after parsing, auth/API-key stores, header hooks, media limits, token counters, catalog/overlay/selection, and pricing estimation.
+- Modular layout: `spec.rs`, `factory.rs`, `transport.rs`, `provider_core.rs`, `catalog/{mod,overlay}.rs`, `anthropic/{adapter,count_tokens,mod,models,provider,request,stream}.rs`, `openai/{mod,models}.rs`, `openai/chat/{adapter,compat,mod,provider,request,stream}.rs`, and `openai/responses/{adapter,mod,provider,request,stream/{mod,events}}.rs`.
+- `ProviderFactory` maps canonical `WireApi` keys (`anthropic-messages`, `openai-chat`, `openai-responses`, or host-registered custom APIs) to stateless `WireAdapter` builders. `ModelCatalog::builtin()` delegates to `ProviderFactory::builtin().builtin_catalog()`.
+- `ProviderConfig` carries `provider`, `api`, optional `base_url`, and an open `options` map for wire-specific settings (`prompt_cache`, `compat`). `ProviderSpec` bundles `ProviderConfig` with `Option<ProviderAuthSpec>` (`Standard` or `Custom`), headers, HTTP client, capabilities/catalog, stream idle timeout, and header hooks.
+- Shared `ProviderCore` unifies `provider_name` identity across all 5 sites (`name()`, emitted `Message.provider`, `outbound_blocks` foreign-thinking filtering, `ProviderRequestContext.provider` header hooks, and `effective_capabilities` catalog lookup) while keeping fixed wire `error_label` prefixes for HTTP/stream errors. Shared `transport.rs` centralizes SSE streaming, request auth/header application, error classification, and idle timeouts.
+- Three built-in providers: `AnthropicMessagesProvider`, `OpenAiChatProvider` (configured via composable `OpenAiChatCompat` switches, with `request_flavor` presets as shorthand), and `OpenAiResponsesProvider`. Shared modules cover request building, SSE decoding, params mapping, error classification, retry-after parsing, auth/API-key stores, header hooks, media limits, token counters, catalog/overlay/selection, and pricing estimation.
 - Anthropic inserts up to three ephemeral `cache_control` breakpoints (last tool, system, last allowed S0–S2 block), clamps thinking budgets, omits temperature with thinking, and keeps dense block indices when skipping unsupported blocks.
 - OpenAI Chat derives `reasoning_effort`, supports three reasoning delta field names for replay, promotes tool-result media into a following user message, and normalizes inclusive OpenAI prompt tokens to exclusive input plus cache counters.
 - OpenAI Responses sends `store: false`, maps system to `instructions`, replays reasoning items via encrypted content, passes `prompt_cache_key` through, and treats `.done`/completed state as authoritative.
@@ -60,9 +64,11 @@ This section records what already exists so the proposal can be read as a delta.
 
 **Runtime and hosts**:
 
-- [`loom-runtime/src/provider.rs`](../crates/loom-runtime/src/provider.rs) resolves providers: extension contribution with the same name, then `provider_policy`, then config `build_provider`. `prompt_cache` resolves provider > global > catalog. API keys come from injected stores; `LOOM_BASE_URL` is a host-injected env key.
-- [`loom-runtime/src/catalog.rs`](../crates/loom-runtime/src/catalog.rs) builds the effective catalog from an injected base plus `[providers.<name>.models]` and `[models.<id>]`, resolves model/provider precedence, and clamps thinking.
-- [`loom-runtime/src/session/selection.rs`](../crates/loom-runtime/src/session/selection.rs) runs `model_select` then `thinking_select`, validates against the catalog, and rebuilds the provider on `switch_model`.
+- [`loom-runtime/src/provider.rs`](../crates/loom-runtime/src/provider.rs) builds providers via `ProviderFactory` and `ProviderBuildRequest` (with `KeySource` separating `ApiKeyStore` and closure lookup for strict env isolation): extension contribution with the same name, then `provider_policy`, then config `build_provider`. `SessionOptions::with_provider_factory` injects a custom factory; `prompt_cache` resolves provider > global > catalog. Unconfigured builtin providers honor `base_url_env_key`, and compat stays unset when omitted so `OpenAiChatProvider` infers lazily from its default base URL.
+- [`loom-runtime/src/catalog.rs`](../crates/loom-runtime/src/catalog.rs) validates providers via `validate_providers_with_factory`, builds the effective catalog from an injected base plus `[providers.<name>.models]` and `[models.<id>]`, resolves model/provider precedence, defaults `max_tokens` by checking effective `WireApi::AnthropicMessages`, and clamps thinking.
+- [`loom-runtime/src/session/selection.rs`](../crates/loom-runtime/src/session/selection.rs) runs `model_select` then `thinking_select`, validates against the catalog, defaults `max_tokens` via `WireApi::AnthropicMessages`, and rebuilds the provider on `switch_model`.
+- `loom-embed` exposes `EmbeddingBuilder::with_provider_factory` and re-exports `ProviderFactory`, `WireAdapter`, `ProviderConfig`, `ProviderSpec`, `ProviderAuthSpec`, `ProviderBuildRequest`, and `validate_providers_with_factory`.
+- `loom-coding-agent` unifies provider construction behind `config::build_provider(config, resolved, request)`, validates config via `Config::load_paths_with_factory`, and threads `services.provider_factory()` through subagent derivation.
 - `loom-protocol` exposes `model/list` with four fields (`id`, `provider`, `context_window`, `max_output_tokens`), `session/set_model`, and `session/set_thinking`.
 - Extensions register providers through `provider:register` and `ProviderContribution`; Lua exposes `loom.register_provider`, `loom.model.complete`, and header/request hooks.
 
@@ -70,16 +76,16 @@ This section records what already exists so the proposal can be read as a delta.
 
 1. Catalog keys are model ids only; protocol variants collide.
 2. Extension `catalog_models` are not merged into the effective catalog.
-3. `refresh_from_url` and `AnthropicProvider::count_tokens` are library-only, not wired into the runtime.
+3. `refresh_from_url` and `AnthropicMessagesProvider::count_tokens` are library-only, not wired into the runtime.
 4. OAuth/credential stores exist as library capability; provider construction never selects OAuth, and there is no 401 refresh path outside the token's own expiry check.
-5. `OpenAiRequestFlavor` is too coarse for long-tail compatible gateways.
+5. `OpenAiChatCompat` ships as composable switches on `OpenAiChatProvider`, while legacy `request_flavor` presets remain supported in config for shorthand.
 6. Token/media estimator constants are duplicated between `loom-providers` and `loom-compaction`.
 7. Media gating is applied by `loom-coding-agent`, not by the provider request boundary, and not from effective model capabilities.
 8. `response_schema` is silently ignored on Anthropic instead of selecting the structured-output strategy from capability.
 9. `ModelRequest` carries `cancel` directly instead of an attempt context with deadline/trace.
 10. The model/provider layer has no optional routing or fallback seam; selection is evaluated once before a call.
 11. Context and middleware reports (cache hits, attempt reports) are tracing-only; the protocol exposes little beyond usage totals.
-12. Provider auth is header injection only; request-signing providers (SigV4, ADC) cannot be expressed.
+12. `[providers]` TOML config does not yet expose auth/headers/timeout fields, and request-signing providers (SigV4, ADC) require programmatic `ProviderAuthSpec::Custom` wiring.
 
 ---
 

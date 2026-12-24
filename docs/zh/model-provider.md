@@ -50,9 +50,13 @@ ModelCatalog 条目  能力、定价、推理等级、缓存、结构化输出
 - `ModelEvent` 按 block 索引（`TextDelta`、`ThinkingDelta`、`SignatureDelta`、`ToolCallStart`、`ToolCallArgsDelta`、`BlockEnd`），并以唯一的 `Message` 或 `Error` 结束。
 - `LoomError` 按 `ErrorKind` 分类，可重试类为 `RateLimit`、`Upstream`、`Network`、`Timeout`。`RetryMiddleware` 是唯一重试拥有者；提供方只做一次尝试。
 
-**适配器**（[`crates/loom-providers/src/lib.rs`](../../crates/loom-providers/src/lib.rs)）：
+**适配器与工厂**（[`crates/loom-providers/src/lib.rs`](../../crates/loom-providers/src/lib.rs)）：
 
-- 三个适配器：Anthropic Messages、OpenAI Chat Completions、OpenAI Responses。共享模块覆盖请求构造、SSE 解码、参数映射、错误分类、retry-after 解析、鉴权/API-key 存储、header 钩子、媒体限额、token 计数、目录/覆盖层/选择与定价估算。
+- 模块布局：`spec.rs`、`factory.rs`、`transport.rs`、`provider_core.rs`、`catalog/{mod,overlay}.rs`、`anthropic/{adapter,count_tokens,mod,models,provider,request,stream}.rs`、`openai/{mod,models}.rs`、`openai/chat/{adapter,compat,mod,provider,request,stream}.rs`、`openai/responses/{adapter,mod,provider,request,stream/{mod,events}}.rs`。
+- `ProviderFactory` 以规范 `WireApi` 键（`anthropic-messages`、`openai-chat`、`openai-responses` 或宿主注册的自定义协议）映射到无状态的 `WireAdapter` 构造器。`ModelCatalog::builtin()` 委托给 `ProviderFactory::builtin().builtin_catalog()`。
+- `ProviderConfig` 携带 `provider`、`api`、可选 `base_url` 以及用于协议专有选项的开放 `options` map（`prompt_cache`、`compat`）。`ProviderSpec` 汇总 `ProviderConfig`、`Option<ProviderAuthSpec>`（`Standard` 或 `Custom`）、headers、HTTP client、能力/目录、流空闲超时与 header 钩子。
+- 共享 `ProviderCore` 在全部 5 处身份位置（`name()`、输出 `Message.provider`、`outbound_blocks` 外部 thinking 过滤、`ProviderRequestContext.provider` header 钩子与 `effective_capabilities` 目录查找）统一 `provider_name`，同时为 HTTP/流报错保留固定的协议 `error_label` 前缀。共享 `transport.rs` 集中处理 SSE 流式传输、鉴权/header 应用、错误分类与空闲超时。
+- 三个内置提供方：`AnthropicMessagesProvider`、`OpenAiChatProvider`（由可组合的 `OpenAiChatCompat` 开关配置，`request_flavor` 预设作为简写保留）与 `OpenAiResponsesProvider`。共享模块覆盖请求构造、SSE 解码、参数映射、错误分类、retry-after 解析、鉴权/API-key 存储、header 钩子、媒体限额、token 计数、目录/覆盖层/选择与定价估算。
 - Anthropic 插入最多三个 ephemeral `cache_control` 断点（最后一个 tool、system、S0–S2 最后一个允许的 block），对 thinking 预算做 clamp，开启 thinking 时省略 temperature，跳过不支持的 block 时保持 dense index。
 - OpenAI Chat 推导 `reasoning_effort`，支持三种 reasoning delta 字段名回放，把 tool result 媒体提升到后续 user 消息，并把 inclusive 的 OpenAI prompt token 归一化为 exclusive input 加缓存计数。
 - OpenAI Responses 发送 `store: false`，把 system 映射为 `instructions`，通过加密内容回放 reasoning item，透传 `prompt_cache_key`，并把 `.done`/completed 状态视为权威。
@@ -60,9 +64,11 @@ ModelCatalog 条目  能力、定价、推理等级、缓存、结构化输出
 
 **运行时与宿主**：
 
-- [`loom-runtime/src/provider.rs`](../../crates/loom-runtime/src/provider.rs) 解析提供方：同名扩展 contribution，其次 `provider_policy`，最后配置 `build_provider`。`prompt_cache` 按 provider > 全局 > 目录解析。API key 来自注入存储；`LOOM_BASE_URL` 是宿主注入的环境键。
-- [`loom-runtime/src/catalog.rs`](../../crates/loom-runtime/src/catalog.rs) 以注入的基础目录加上 `[providers.<name>.models]` 和 `[models.<id>]` 构建有效目录，解析 model/provider 优先级，并对 thinking 做 clamp。
-- [`loom-runtime/src/session/selection.rs`](../../crates/loom-runtime/src/session/selection.rs) 先运行 `model_select` 再运行 `thinking_select`，对目录校验，并在 `switch_model` 时重建 provider。
+- [`loom-runtime/src/provider.rs`](../../crates/loom-runtime/src/provider.rs) 通过 `ProviderFactory` 与 `ProviderBuildRequest`（内置 `KeySource` 区分 `ApiKeyStore` 与闭包查找以保持严格的环境变量隔离）构造提供方：同名扩展 contribution，其次 `provider_policy`，最后配置 `build_provider`。`SessionOptions::with_provider_factory` 支持注入自定义工厂；`prompt_cache` 按 provider > 全局 > 目录解析。未在配置中显式声明的内置提供方也会遵守 `base_url_env_key`；未显式设置 compat 时保持为 `None`，由 `OpenAiChatProvider` 按默认 base URL 延迟推断。
+- [`loom-runtime/src/catalog.rs`](../../crates/loom-runtime/src/catalog.rs) 通过 `validate_providers_with_factory` 校验提供方，以注入的基础目录加上 `[providers.<name>.models]` 和 `[models.<id>]` 构建有效目录，解析 model/provider 优先级，按有效 `WireApi::AnthropicMessages` 默认化 `max_tokens`，并对 thinking 做 clamp。
+- [`loom-runtime/src/session/selection.rs`](../../crates/loom-runtime/src/session/selection.rs) 先运行 `model_select` 再运行 `thinking_select`，对目录校验，按 `WireApi::AnthropicMessages` 默认化 `max_tokens`，并在 `switch_model` 时重建 provider。
+- `loom-embed` 暴露 `EmbeddingBuilder::with_provider_factory`，并重新导出 `ProviderFactory`、`WireAdapter`、`ProviderConfig`、`ProviderSpec`、`ProviderAuthSpec`、`ProviderBuildRequest` 与 `validate_providers_with_factory`。
+- `loom-coding-agent` 将提供方构造统一到 `config::build_provider(config, resolved, request)`，通过 `Config::load_paths_with_factory` 校验配置，并在子代理派生时透传 `services.provider_factory()`。
 - `loom-protocol` 的 `model/list` 只暴露四个字段（`id`、`provider`、`context_window`、`max_output_tokens`），另有 `session/set_model`、`session/set_thinking`。
 - 扩展通过 `provider:register` 与 `ProviderContribution` 注册提供方；Lua 暴露 `loom.register_provider`、`loom.model.complete` 以及 header/request 钩子。
 
@@ -70,16 +76,16 @@ ModelCatalog 条目  能力、定价、推理等级、缓存、结构化输出
 
 1. 目录仅以模型 id 为键；协议变体互相冲突。
 2. 扩展的 `catalog_models` 未合入有效目录。
-3. `refresh_from_url` 与 `AnthropicProvider::count_tokens` 仅在库内可用，未接入运行时。
+3. `refresh_from_url` 与 `AnthropicMessagesProvider::count_tokens` 仅在库内可用，未接入运行时。
 4. OAuth/凭据存储只是库能力；provider 构造路径从不选用 OAuth，除 token 自身过期检查外没有 401 刷新路径。
-5. `OpenAiRequestFlavor` 对兼容网关长尾过于粗糙。
+5. `OpenAiChatCompat` 已作为可组合开关在 `OpenAiChatProvider` 上落地；旧版 `request_flavor` 预设作为配置简写保留。
 6. token/媒体估算常量在 `loom-providers` 与 `loom-compaction` 中重复。
 7. 媒体门控由 `loom-coding-agent` 施加，而非提供方请求边界，也未按 effective 模型能力判断。
 8. Anthropic 上 `response_schema` 被静默忽略，而不是按能力选择结构化输出策略。
 9. `ModelRequest` 直接携带 `cancel`，而不是带 deadline/trace 的 attempt 上下文。
 10. 模型/提供方层没有可选路由或 fallback 缝；选择只在调用前评估一次。
 11. 上下文与中间件报告（缓存命中、attempt 报告）只走 tracing；协议侧除 usage 汇总外暴露很少。
-12. 提供方鉴权只有 header 注入；无法表达请求签名类提供方（SigV4、ADC）。
+12. `[providers]` TOML 配置尚未暴露 auth/headers/timeout 字段；请求签名类提供方（SigV4、ADC）目前需通过编程方式传入 `ProviderAuthSpec::Custom`。
 
 ---
 
