@@ -54,23 +54,23 @@ pub fn build_system_prompt_sections_with_trust(
     resources: &ResourceSet,
     trust_project: bool,
 ) -> SystemPrompt {
+    let skills_body = resources
+        .skills_metadata_body_with_budget(Some(loom_resources::DEFAULT_SKILLS_METADATA_MAX_BYTES));
     build_system_prompt_sections_inner(
         workspace,
         tools,
-        resources,
         trust_project,
         &crate::session::config_dir(workspace),
-        Some(loom_resources::DEFAULT_SKILLS_METADATA_MAX_BYTES),
+        skills_body.as_deref(),
     )
 }
 
 fn build_system_prompt_sections_inner(
     workspace: &Path,
     _tools: &[ToolDefinition],
-    resources: &ResourceSet,
     trust_project: bool,
     config_dir: &Path,
-    skills_metadata_max_bytes: Option<usize>,
+    skills_metadata_body: Option<&str>,
 ) -> SystemPrompt {
     let workspace_path = std::fs::canonicalize(workspace)
         .or_else(|_| std::path::absolute(workspace))
@@ -87,7 +87,7 @@ fn build_system_prompt_sections_inner(
             "Workspace",
             workspace_path.display().to_string(),
         ));
-    if let Some(skills) = resources.skills_metadata_body_with_budget(skills_metadata_max_bytes) {
+    if let Some(skills) = skills_metadata_body {
         parts = parts.with_instruction(PromptSection::new("skills", "Skills", skills));
     }
     parts = parts.with_guidelines(default_guidelines_section());
@@ -174,20 +174,18 @@ pub fn build_system_prompt(
     build_system_prompt_sections(workspace, tools, resources).render()
 }
 
-pub(crate) fn system_prompt_for_with_trust_and_config_dir_and_budget(
+pub(crate) fn system_prompt_for_with_trust_and_config_dir_and_skills_body(
     workspace: &Path,
     definitions: &[ToolDefinition],
-    resources: &ResourceSet,
     trust_project: bool,
     config_dir: &Path,
-    skills_metadata_max_bytes: Option<usize>,
+    skills_metadata_body: Option<&str>,
 ) -> SystemPrompt {
     build_system_prompt_sections_inner(
         workspace,
         definitions,
-        resources,
         trust_project,
         config_dir,
-        skills_metadata_max_bytes,
+        skills_metadata_body,
     )
 }

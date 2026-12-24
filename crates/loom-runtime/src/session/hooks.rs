@@ -17,7 +17,9 @@ use loom_core::{
     PermissionMode, PermissionRequest, PromptSection, RequestProjector, Tool, ToolDefinition,
     ToolGroup,
 };
-use loom_resources::{ResourceFilterSet, ResourceSet};
+use loom_resources::{
+    ResourceFilterSet, ResourceSet, SkillBodyReader, SkillIndexRenderer, SkillLoadCache,
+};
 use loom_session::{MicroCompactionConfig, SessionStore};
 use loom_subagent::RolloutBudget;
 
@@ -40,6 +42,7 @@ use super::seams::{
     BackgroundInputHook, ExtensionLoadPolicy, ModelConfigValidator, RebuildHook, SessionSwitchHook,
     ShutdownHook,
 };
+use super::skills::SkillsRuntimeConfig;
 
 /// Host-visible inputs to prompt assembly, evaluated on initial build and on
 /// every agent rebuild (model switch, plan change, extension reload).
@@ -50,6 +53,15 @@ pub struct PromptContext<'a> {
     pub context: &'a [PromptSection],
     pub tools: &'a [ToolDefinition],
     pub plan_active: bool,
+    pub skills_config: &'a SkillsRuntimeConfig,
+    /// Pre-rendered S0 skill metadata index body (`Some(...)` only when skills
+    /// are enabled, a `"skill"` tool is registered in the effective toolkit,
+    /// and the configured [`SkillIndexRenderer`] produces a non-empty body).
+    /// Custom `prompt_assembler` implementations should consume this field
+    /// directly instead of re-rendering from `resources` so tool filtering,
+    /// `skills_config.enabled`, byte budgets, and custom renderers stay
+    /// consistent.
+    pub skills_metadata_body: Option<&'a str>,
 }
 
 /// Callback producing host prompt parts from the current session state.
@@ -61,6 +73,9 @@ pub struct ToolBuildContext<'a> {
     pub config: &'a RuntimeConfig,
     pub resolved: &'a ResolvedModel,
     pub store: &'a Arc<dyn SessionStore>,
+    pub skills_config: &'a SkillsRuntimeConfig,
+    pub skill_load_cache: &'a Arc<dyn SkillLoadCache>,
+    pub skill_body_reader: Option<&'a Arc<dyn SkillBodyReader>>,
     #[cfg(feature = "extensions")]
     pub extension_controller: Option<&'a Arc<RuntimeExtensionController>>,
     #[cfg(feature = "extensions")]
@@ -255,6 +270,18 @@ pub struct RuntimeHooks {
     /// truncation diagnostics. `None` uses the default cap; `Some(None)`
     /// disables truncation; `Some(Some(n))` caps metadata to `n` bytes.
     pub skills_metadata_max_bytes: Option<Option<usize>>,
+    /// Runtime configuration controlling skill loading, `SkillTool`
+    /// auto-registration, S0 `# Skills` prompt injection, and body limits.
+    pub skills_config: SkillsRuntimeConfig,
+    /// Optional custom S0 skill metadata index renderer overriding
+    /// [`loom_resources::DefaultSkillIndexRenderer`].
+    pub skill_index_renderer: Option<Arc<dyn SkillIndexRenderer>>,
+    /// Optional custom skill body reader overriding
+    /// [`loom_resources::VerifiedSkillBodyReader`].
+    pub skill_body_reader: Option<Arc<dyn SkillBodyReader>>,
+    /// Optional custom or shared session skill load deduplication cache
+    /// overriding [`loom_resources::BoundedSkillLoadCache`].
+    pub skill_load_cache: Option<Arc<dyn SkillLoadCache>>,
     /// Host rollout budget charged by compaction and branch-summary
     /// summarizer calls.
     pub summarizer_budget: Option<Arc<RolloutBudget>>,
@@ -334,6 +361,10 @@ impl Default for RuntimeHooks {
             resource_filters: ResourceFilterSet::default(),
             resource_policy: None,
             skills_metadata_max_bytes: None,
+            skills_config: SkillsRuntimeConfig::enabled(),
+            skill_index_renderer: None,
+            skill_body_reader: None,
+            skill_load_cache: None,
             summarizer_budget: None,
             session_switch_hook: None,
             request_projector: None,
@@ -601,6 +632,38 @@ impl RuntimeHooks {
     /// `None` disables truncation; `Some(n)` caps rendered metadata at `n` bytes.
     pub fn with_skills_metadata_max_bytes(mut self, max_bytes: Option<usize>) -> Self {
         self.skills_metadata_max_bytes = Some(max_bytes);
+        self
+    }
+
+    /// Configure skills runtime behavior (discovery, `SkillTool` registration,
+    /// S0 `# Skills` prompt injection, body paging, and deduplication).
+    pub fn with_skills_config(mut self, config: SkillsRuntimeConfig) -> Self {
+        self.skills_config = config;
+        self
+    }
+
+    /// Completely disable skills for this session.
+    pub fn without_skills(mut self) -> Self {
+        self.skills_config = SkillsRuntimeConfig::disabled();
+        self
+    }
+
+    /// Replace the default S0 [`SkillIndexRenderer`] strategy.
+    pub fn with_skill_index_renderer(mut self, renderer: Arc<dyn SkillIndexRenderer>) -> Self {
+        self.skill_index_renderer = Some(renderer);
+        self
+    }
+
+    /// Replace the default [`SkillBodyReader`] strategy used by `SkillTool`
+    /// and `/skill:<name>` expansion.
+    pub fn with_skill_body_reader(mut self, reader: Arc<dyn SkillBodyReader>) -> Self {
+        self.skill_body_reader = Some(reader);
+        self
+    }
+
+    /// Replace the default session [`SkillLoadCache`] strategy.
+    pub fn with_skill_load_cache(mut self, cache: Arc<dyn SkillLoadCache>) -> Self {
+        self.skill_load_cache = Some(cache);
         self
     }
 

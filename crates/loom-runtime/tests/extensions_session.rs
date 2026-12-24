@@ -181,6 +181,7 @@ fn merge_resource_sets_overrides_by_name_and_sorts() {
         body: "old".to_string(),
         source: ResourceSource::User,
         path: PathBuf::from("/tmp/t1.md"),
+        filter_scope: None,
     });
 
     let mut source = ResourceSet::default();
@@ -196,6 +197,7 @@ fn merge_resource_sets_overrides_by_name_and_sorts() {
         body: "new".to_string(),
         source: ResourceSource::Extension,
         path: PathBuf::from("/tmp/t1-new.md"),
+        filter_scope: None,
     });
 
     merge_resource_sets(&mut target, &source);

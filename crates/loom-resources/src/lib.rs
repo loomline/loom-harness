@@ -1,5 +1,6 @@
 mod body;
 mod builder;
+mod builder_fields;
 mod bundle;
 mod bundled;
 mod cache;
@@ -23,8 +24,9 @@ pub use body::{
 pub use builder::{
     BuiltSkill, DiskSkillNameRule, InlineSkillInput, MAX_SKILL_COMPATIBILITY_LEN,
     MAX_SKILL_EXTRA_BYTES, MAX_SKILL_EXTRA_KEYS, MAX_SKILL_FRONTMATTER_BYTES,
-    MAX_SKILL_METADATA_BYTES, MAX_SKILL_METADATA_ENTRIES, SkillBuildError, SkillBuilder,
-    WARN_SKILL_BODY_BYTES, WARN_SKILL_BODY_LINES, compute_frontmatter_digest,
+    MAX_SKILL_METADATA_BYTES, MAX_SKILL_METADATA_ENTRIES, MAX_VIRTUAL_RESOURCE_BYTES,
+    MAX_VIRTUAL_RESOURCE_ENTRIES, SkillBuildError, SkillBuilder, WARN_SKILL_BODY_BYTES,
+    WARN_SKILL_BODY_LINES, compute_frontmatter_digest,
 };
 pub use bundle::{
     ALLOWED_BUNDLE_SUBDIRS, BundleManifestOptions, BundleManifestRender,
@@ -48,6 +50,7 @@ pub use filter::{
     ResourceFilterError, ResourceFilterRule, ResourceFilterSet, ResourceKind, ResourceScope,
     scope_for_source, wildcard_match,
 };
+pub use index::{DefaultSkillIndexRenderer, SkillIndexRenderer};
 pub use model::{
     FileIntegrity, ResourceSource, Skill, SkillBodyProvider, SkillBodySource, SkillDefinition,
     SkillOrigin, SkillOriginScope, SkillSourceLocation, SkillTrust,

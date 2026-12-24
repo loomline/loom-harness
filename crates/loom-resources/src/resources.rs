@@ -28,9 +28,16 @@ pub struct PromptTemplate {
     pub body: String,
     pub source: ResourceSource,
     pub path: PathBuf,
+    pub filter_scope: Option<ResourceScope>,
 }
 
 impl PromptTemplate {
+    /// Effective filter scope used by [`crate::ResourceFilterSet`], falling
+    /// back to [`crate::scope_for_source`] when no explicit scope was stamped.
+    pub fn effective_filter_scope(&self) -> ResourceScope {
+        self.filter_scope
+            .unwrap_or_else(|| crate::filter::scope_for_source(self.source))
+    }
     /// Replace `{{key}}` occurrences using `values`; placeholders without a
     /// matching key are left untouched so callers can layer rendering.
     pub fn render(&self, values: &BTreeMap<String, String>) -> String {
@@ -139,6 +146,17 @@ pub struct Theme {
     pub data: serde_json::Value,
     pub source: ResourceSource,
     pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_scope: Option<ResourceScope>,
+}
+
+impl Theme {
+    /// Effective filter scope used by [`crate::ResourceFilterSet`], falling
+    /// back to [`crate::scope_for_source`] when no explicit scope was stamped.
+    pub fn effective_filter_scope(&self) -> ResourceScope {
+        self.filter_scope
+            .unwrap_or_else(|| crate::filter::scope_for_source(self.source))
+    }
 }
 
 impl ResourceError {
@@ -235,6 +253,27 @@ impl ResourceSet {
     pub fn is_empty(&self) -> bool {
         self.skills.is_empty() && self.templates.is_empty() && self.themes.is_empty()
     }
+
+    /// Clear loaded skills, strip all [`ResourceKind::Skill`] diagnostics, and
+    /// remove any [`ResourceError`] entries whose `(path, message)` matched a
+    /// stripped skill diagnostic so callers synthesizing diagnostics from
+    /// remaining errors never resurrect stripped skill errors.
+    pub fn strip_skills(&mut self) {
+        self.skills.clear();
+        let mut stripped_errors: HashSet<(PathBuf, String)> = HashSet::new();
+        self.diagnostics.retain(|diag| {
+            if diag.kind == Some(ResourceKind::Skill) {
+                stripped_errors.insert((diag.path.clone(), diag.message.clone()));
+                false
+            } else {
+                true
+            }
+        });
+        if !stripped_errors.is_empty() {
+            self.errors
+                .retain(|err| !stripped_errors.contains(&(err.path.clone(), err.message.clone())));
+        }
+    }
 }
 
 pub(crate) fn push_parse_error(
@@ -288,6 +327,22 @@ pub trait ResourceLoader: Send + Sync {
         }
         set
     }
+
+    /// Load resources with `filters` and an explicit toggle controlling
+    /// whether skill discovery runs.
+    fn load_with_filters_and_skills(
+        &self,
+        layout: &WorkspaceLayout,
+        project_trusted: bool,
+        filters: &ResourceFilterSet,
+        load_skills: bool,
+    ) -> ResourceSet {
+        let mut set = self.load_with_filters(layout, project_trusted, filters);
+        if !load_skills {
+            set.strip_skills();
+        }
+        set
+    }
 }
 
 /// Default loader backed by filesystem discovery in
@@ -322,15 +377,28 @@ impl ResourceLoader for DefaultResourceLoader {
         project_trusted: bool,
         filters: &ResourceFilterSet,
     ) -> ResourceSet {
-        if filters.is_empty() {
+        self.load_with_filters_and_skills(layout, project_trusted, filters, true)
+    }
+
+    fn load_with_filters_and_skills(
+        &self,
+        layout: &WorkspaceLayout,
+        project_trusted: bool,
+        filters: &ResourceFilterSet,
+        load_skills: bool,
+    ) -> ResourceSet {
+        if filters.is_empty() && (load_skills || !self.options.load_skills) {
             return load_resources_with_options(layout, project_trusted, &self.options);
         }
         let mut effective = self.options.clone();
-        effective.filters = if effective.filters.is_empty() {
-            filters.clone()
-        } else {
-            effective.filters.extended_with(filters)
-        };
+        effective.load_skills = effective.load_skills && load_skills;
+        if !filters.is_empty() {
+            effective.filters = if effective.filters.is_empty() {
+                filters.clone()
+            } else {
+                effective.filters.extended_with(filters)
+            };
+        }
         load_resources_with_options(layout, project_trusted, &effective)
     }
 }
@@ -370,171 +438,173 @@ pub fn load_resources_with_options(
     let mut errors = Vec::new();
     let mut diagnostics = Vec::new();
 
-    let mut skill_roots: Vec<SkillDirSpec> = Vec::new();
-    // 1. Builtin extra dirs
-    for spec in &options.extra_skill_dirs {
-        if spec.origin_scope == SkillOriginScope::Builtin {
-            skill_roots.push(spec.clone());
+    if options.load_skills {
+        let mut skill_roots: Vec<SkillDirSpec> = Vec::new();
+        // 1. Builtin extra dirs
+        for spec in &options.extra_skill_dirs {
+            if spec.origin_scope == SkillOriginScope::Builtin {
+                skill_roots.push(spec.clone());
+            }
         }
-    }
-    // 2. User tier: ~/.agents/skills < <config_dir>/skills < user extra dirs
-    if options.include_agents_skills
-        && let Some(dir) = &options.user_agents_skills_dir
-    {
-        skill_roots.push(SkillDirSpec::new(dir.clone(), ResourceSource::User, false));
-    }
-    if let Some(dir) = layout.user_skills_dir() {
-        skill_roots.push(SkillDirSpec::new(dir, ResourceSource::User, false));
-    }
-    for spec in &options.extra_skill_dirs {
-        if spec.origin_scope == SkillOriginScope::User && !spec.requires_trust {
-            skill_roots.push(spec.clone());
+        // 2. User tier: ~/.agents/skills < <config_dir>/skills < user extra dirs
+        if options.include_agents_skills
+            && let Some(dir) = &options.user_agents_skills_dir
+        {
+            skill_roots.push(SkillDirSpec::new(dir.clone(), ResourceSource::User, false));
         }
-    }
-    // 3. UserPackage extra dirs
-    for spec in &options.extra_skill_dirs {
-        if spec.origin_scope == SkillOriginScope::UserPackage {
-            skill_roots.push(spec.clone());
+        if let Some(dir) = layout.user_skills_dir() {
+            skill_roots.push(SkillDirSpec::new(dir, ResourceSource::User, false));
         }
-    }
-    // 4. Project tier: .agents/skills < <state_dir>/skills < project extra dirs
-    if options.include_agents_skills {
+        for spec in &options.extra_skill_dirs {
+            if spec.origin_scope == SkillOriginScope::User && !spec.requires_trust {
+                skill_roots.push(spec.clone());
+            }
+        }
+        // 3. UserPackage extra dirs
+        for spec in &options.extra_skill_dirs {
+            if spec.origin_scope == SkillOriginScope::UserPackage {
+                skill_roots.push(spec.clone());
+            }
+        }
+        // 4. Project tier: .agents/skills < <state_dir>/skills < project extra dirs
+        if options.include_agents_skills {
+            skill_roots.push(SkillDirSpec::new(
+                layout.workspace_root().join(".agents").join("skills"),
+                ResourceSource::Project,
+                true,
+            ));
+        }
         skill_roots.push(SkillDirSpec::new(
-            layout.workspace_root().join(".agents").join("skills"),
+            layout.skills_dir(),
             ResourceSource::Project,
             true,
         ));
-    }
-    skill_roots.push(SkillDirSpec::new(
-        layout.skills_dir(),
-        ResourceSource::Project,
-        true,
-    ));
-    for spec in &options.extra_skill_dirs {
-        if spec.origin_scope == SkillOriginScope::Project
-            || (spec.origin_scope == SkillOriginScope::User && spec.requires_trust)
-        {
-            skill_roots.push(spec.clone());
-        }
-    }
-    // 5. ProjectPackage extra dirs
-    for spec in &options.extra_skill_dirs {
-        if spec.origin_scope == SkillOriginScope::ProjectPackage {
-            skill_roots.push(spec.clone());
-        }
-    }
-    // 6. Extension / Custom extra dirs
-    for spec in &options.extra_skill_dirs {
-        if matches!(
-            spec.origin_scope,
-            SkillOriginScope::Extension | SkillOriginScope::Custom
-        ) {
-            skill_roots.push(spec.clone());
-        }
-    }
-
-    // Trust-gate BEFORE canonicalization and dedup so an untrusted project
-    // root sharing a path with a user root never suppresses the user root.
-    let mut trusted_roots = Vec::with_capacity(skill_roots.len());
-    for spec in skill_roots {
-        if spec.requires_trust && !project_trusted {
-            if fs::symlink_metadata(&spec.path).is_ok() {
-                diagnostics.push(ResourceDiagnostic::untrusted_skipped(
-                    &spec.path,
-                    format!("skipped untrusted skill directory {}", spec.path.display()),
-                ));
+        for spec in &options.extra_skill_dirs {
+            if spec.origin_scope == SkillOriginScope::Project
+                || (spec.origin_scope == SkillOriginScope::User && spec.requires_trust)
+            {
+                skill_roots.push(spec.clone());
             }
-            continue;
         }
-        trusted_roots.push(spec);
-    }
+        // 5. ProjectPackage extra dirs
+        for spec in &options.extra_skill_dirs {
+            if spec.origin_scope == SkillOriginScope::ProjectPackage {
+                skill_roots.push(spec.clone());
+            }
+        }
+        // 6. Extension / Custom extra dirs
+        for spec in &options.extra_skill_dirs {
+            if matches!(
+                spec.origin_scope,
+                SkillOriginScope::Extension | SkillOriginScope::Custom
+            ) {
+                skill_roots.push(spec.clone());
+            }
+        }
 
-    // Reject symlinked roots before loading and deduplicate canonical roots
-    // keeping the highest-precedence spec (iterate highest -> lowest, then
-    // reverse back to ascending load order).
-    enum ResolvedRoot {
-        Directory {
-            canonical_path: PathBuf,
-            origin_scope: SkillOriginScope,
-        },
-        Symlink {
-            path: PathBuf,
-        },
-        Error {
-            path: PathBuf,
-            message: String,
-        },
-    }
-
-    let mut seen_canonical_roots: HashSet<PathBuf> = HashSet::new();
-    let mut seen_rejected_paths: HashSet<PathBuf> = HashSet::new();
-    let mut resolved_roots: Vec<ResolvedRoot> = Vec::with_capacity(trusted_roots.len());
-    for spec in trusted_roots.into_iter().rev() {
-        match fs::symlink_metadata(&spec.path) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                if seen_rejected_paths.insert(spec.path.clone()) {
-                    resolved_roots.push(ResolvedRoot::Symlink { path: spec.path });
+        // Trust-gate BEFORE canonicalization and dedup so an untrusted project
+        // root sharing a path with a user root never suppresses the user root.
+        let mut trusted_roots = Vec::with_capacity(skill_roots.len());
+        for spec in skill_roots {
+            if spec.requires_trust && !project_trusted {
+                if fs::symlink_metadata(&spec.path).is_ok() {
+                    diagnostics.push(ResourceDiagnostic::untrusted_skipped(
+                        &spec.path,
+                        format!("skipped untrusted skill directory {}", spec.path.display()),
+                    ));
                 }
+                continue;
             }
-            Ok(_) => match fs::canonicalize(&spec.path) {
-                Ok(canonical) => {
-                    if seen_canonical_roots.insert(canonical.clone()) {
-                        resolved_roots.push(ResolvedRoot::Directory {
-                            canonical_path: canonical,
-                            origin_scope: spec.origin_scope,
-                        });
+            trusted_roots.push(spec);
+        }
+
+        // Reject symlinked roots before loading and deduplicate canonical roots
+        // keeping the highest-precedence spec (iterate highest -> lowest, then
+        // reverse back to ascending load order).
+        enum ResolvedRoot {
+            Directory {
+                canonical_path: PathBuf,
+                origin_scope: SkillOriginScope,
+            },
+            Symlink {
+                path: PathBuf,
+            },
+            Error {
+                path: PathBuf,
+                message: String,
+            },
+        }
+
+        let mut seen_canonical_roots: HashSet<PathBuf> = HashSet::new();
+        let mut seen_rejected_paths: HashSet<PathBuf> = HashSet::new();
+        let mut resolved_roots: Vec<ResolvedRoot> = Vec::with_capacity(trusted_roots.len());
+        for spec in trusted_roots.into_iter().rev() {
+            match fs::symlink_metadata(&spec.path) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    if seen_rejected_paths.insert(spec.path.clone()) {
+                        resolved_roots.push(ResolvedRoot::Symlink { path: spec.path });
                     }
                 }
+                Ok(_) => match fs::canonicalize(&spec.path) {
+                    Ok(canonical) => {
+                        if seen_canonical_roots.insert(canonical.clone()) {
+                            resolved_roots.push(ResolvedRoot::Directory {
+                                canonical_path: canonical,
+                                origin_scope: spec.origin_scope,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        if seen_rejected_paths.insert(spec.path.clone()) {
+                            resolved_roots.push(ResolvedRoot::Error {
+                                path: spec.path,
+                                message: format!("failed to resolve directory: {err}"),
+                            });
+                        }
+                    }
+                },
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(err) => {
                     if seen_rejected_paths.insert(spec.path.clone()) {
                         resolved_roots.push(ResolvedRoot::Error {
                             path: spec.path,
-                            message: format!("failed to resolve directory: {err}"),
+                            message: format!("failed to read metadata: {err}"),
                         });
                     }
                 }
-            },
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => {
-                if seen_rejected_paths.insert(spec.path.clone()) {
-                    resolved_roots.push(ResolvedRoot::Error {
-                        path: spec.path,
-                        message: format!("failed to read metadata: {err}"),
-                    });
-                }
             }
         }
-    }
-    resolved_roots.reverse();
+        resolved_roots.reverse();
 
-    for root in resolved_roots {
-        match root {
-            ResolvedRoot::Directory {
-                canonical_path,
-                origin_scope,
-            } => load_skills(
-                &canonical_path,
-                origin_scope,
-                &mut skill_candidates,
-                &mut errors,
-                &mut diagnostics,
-            ),
-            ResolvedRoot::Symlink { path } => push_diagnostic_error(
-                &mut errors,
-                &mut diagnostics,
-                Some(ResourceKind::Skill),
-                None,
-                path,
-                "symbolic links are not allowed in resource directories",
-            ),
-            ResolvedRoot::Error { path, message } => push_diagnostic_error(
-                &mut errors,
-                &mut diagnostics,
-                Some(ResourceKind::Skill),
-                None,
-                path,
-                message,
-            ),
+        for root in resolved_roots {
+            match root {
+                ResolvedRoot::Directory {
+                    canonical_path,
+                    origin_scope,
+                } => load_skills(
+                    &canonical_path,
+                    origin_scope,
+                    &mut skill_candidates,
+                    &mut errors,
+                    &mut diagnostics,
+                ),
+                ResolvedRoot::Symlink { path } => push_diagnostic_error(
+                    &mut errors,
+                    &mut diagnostics,
+                    Some(ResourceKind::Skill),
+                    None,
+                    path,
+                    "symbolic links are not allowed in resource directories",
+                ),
+                ResolvedRoot::Error { path, message } => push_diagnostic_error(
+                    &mut errors,
+                    &mut diagnostics,
+                    Some(ResourceKind::Skill),
+                    None,
+                    path,
+                    message,
+                ),
+            }
         }
     }
 
@@ -912,6 +982,7 @@ fn load_templates(
             body: parsed.body,
             source,
             path,
+            filter_scope: None,
         });
     }
 }

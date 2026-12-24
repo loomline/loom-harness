@@ -276,18 +276,23 @@ impl RuntimeSession {
                 overrides_local: false,
             });
         }
-        for skill in &self.resources.skills {
-            push(CommandInfo {
-                name: format!("skill:{}", skill.name),
-                description: skill.description.clone(),
-                kind: CommandKind::Skill,
-                source: Some(format!("skills/{}", skill.name)),
-                argument_hint: None,
-                output_action: CommandOutputAction::SubmitToModel,
-                action: None,
-                hidden: false,
-                overrides_local: false,
-            });
+        if self.hook_config.skills_config.enabled {
+            for skill in &self.resources.skills {
+                if skill.disable_slash_command {
+                    continue;
+                }
+                push(CommandInfo {
+                    name: format!("skill:{}", skill.name),
+                    description: skill.description.clone(),
+                    kind: CommandKind::Skill,
+                    source: Some(format!("skills/{}", skill.name)),
+                    argument_hint: None,
+                    output_action: CommandOutputAction::SubmitToModel,
+                    action: None,
+                    hidden: false,
+                    overrides_local: false,
+                });
+            }
         }
         for template in &self.resources.templates {
             push(CommandInfo {
@@ -337,8 +342,20 @@ impl RuntimeSession {
 
     async fn run_command_inner(&mut self, name: &str, args: &str) -> Result<String, LoomError> {
         if let Some(skill_name) = name.strip_prefix("skill:") {
+            if !self.hook_config.skills_config.enabled {
+                return Err(LoomError::new(
+                    ErrorKind::NotFound,
+                    format!("unknown skill: {skill_name}"),
+                ));
+            }
             return match self.resources.skill(skill_name) {
-                Some(skill) => skill.expand_async(args).await,
+                Some(skill) if !skill.disable_slash_command => {
+                    self.expand_skill_for_command(skill, args).await
+                }
+                Some(_) => Err(LoomError::new(
+                    ErrorKind::InvalidRequest,
+                    format!("skill `{skill_name}` has disable-slash-command set"),
+                )),
                 None => Err(LoomError::new(
                     ErrorKind::NotFound,
                     format!("unknown skill: {skill_name}"),
@@ -373,8 +390,11 @@ impl RuntimeSession {
         if name == "mcp" && self.mcp.is_some() {
             return Ok(self.handle_mcp_command(args).await?.output);
         }
-        if let Some(skill) = self.resources.skill(name) {
-            return skill.expand_async(args).await;
+        if self.hook_config.skills_config.enabled
+            && let Some(skill) = self.resources.skill(name)
+            && !skill.disable_slash_command
+        {
+            return self.expand_skill_for_command(skill, args).await;
         }
         if let Some(template) = self.resources.template(name) {
             return Ok(template.render_args(args));
@@ -486,6 +506,7 @@ impl RuntimeSession {
         if replaced.is_none() {
             return Ok(None);
         }
+        self.skill_load_cache.clear();
         let latest = self.load_session()?;
         let entry = latest
             .current_path()?
@@ -537,6 +558,7 @@ impl RuntimeSession {
         }
         if !summarize {
             let outcome = switch_leaf(self.store.as_ref(), &self.session_id, entry_id)?;
+            self.skill_load_cache.clear();
             self.reset_context_epoch(EpochSwitchReason::BranchSwitch);
             self.restore_activation_from_store_and_rebuild()?;
             #[cfg(feature = "extensions")]
@@ -577,6 +599,7 @@ impl RuntimeSession {
             summarizer.as_ref(),
         )
         .await?;
+        self.skill_load_cache.clear();
         self.reset_context_epoch(EpochSwitchReason::BranchSwitch);
         self.restore_activation_from_store_and_rebuild()?;
         #[cfg(feature = "extensions")]
@@ -646,6 +669,7 @@ impl RuntimeSession {
             summarizer.as_ref(),
         )
         .await?;
+        self.skill_load_cache.clear();
         self.reset_context_epoch(EpochSwitchReason::BranchSwitch);
         self.restore_activation_from_store_and_rebuild()?;
         #[cfg(feature = "extensions")]

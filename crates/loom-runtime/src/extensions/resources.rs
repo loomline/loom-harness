@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 #[cfg(feature = "extensions")]
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(feature = "extensions")]
+use std::sync::Mutex;
 
 #[cfg(feature = "extensions")]
 use loom_ext::abi::{
@@ -29,7 +31,7 @@ use loom_resources::{
 pub type ResourcePolicyFn = Arc<dyn Fn(&mut ResourceSet) + Send + Sync>;
 
 /// Inputs for merging base, package, and extension resources.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ResourceMergeOptions {
     /// Host base resources (disk discovery or an injected resource loader).
     pub base_resources: ResourceSet,
@@ -42,6 +44,22 @@ pub struct ResourceMergeOptions {
     pub filters: ResourceFilterSet,
     /// Optional host policy callback run last.
     pub policy: Option<ResourcePolicyFn>,
+    /// Whether skills from base, package, extension, and discovery hook
+    /// sources are retained. Defaults to `true`.
+    pub skills_enabled: bool,
+}
+
+impl Default for ResourceMergeOptions {
+    fn default() -> Self {
+        Self {
+            base_resources: ResourceSet::default(),
+            package_resources: ResourceSet::default(),
+            discovery_context: None,
+            filters: ResourceFilterSet::default(),
+            policy: None,
+            skills_enabled: true,
+        }
+    }
 }
 
 impl ResourceMergeOptions {
@@ -72,6 +90,11 @@ impl ResourceMergeOptions {
         policy: impl Fn(&mut ResourceSet) + Send + Sync + 'static,
     ) -> Self {
         self.policy = Some(Arc::new(policy));
+        self
+    }
+
+    pub fn with_skills_enabled(mut self, enabled: bool) -> Self {
+        self.skills_enabled = enabled;
         self
     }
 }
@@ -107,10 +130,15 @@ pub fn merge_resource_sets(target: &mut ResourceSet, source: &ResourceSet) {
 }
 
 #[cfg(feature = "extensions")]
+type SharedHookDiagnostics = Arc<Mutex<(Vec<ResourceError>, Vec<ResourceDiagnostic>)>>;
+
+#[cfg(feature = "extensions")]
 struct AbiDiscoveryHookAdapter {
     extension_id: String,
     hook: Arc<dyn AbiResourceDiscoveryHook>,
     scope: AbiExecutionScope,
+    skills_enabled: bool,
+    hook_diagnostics: SharedHookDiagnostics,
 }
 
 #[cfg(feature = "extensions")]
@@ -129,14 +157,107 @@ impl ResourceDiscoveryHook for AbiDiscoveryHookAdapter {
             loom_core::LoomError::new(loom_core::ErrorKind::Internal, err.to_string())
         })?;
         let value = self.hook.discover(payload, &self.scope).await?;
-        decode_discovered_resources(value)
+        let (discovered, errors, diagnostics) =
+            decode_discovered_resources(&self.extension_id, value, self.skills_enabled)?;
+        if !errors.is_empty() || !diagnostics.is_empty() {
+            let mut guard = self
+                .hook_diagnostics
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.0.extend(errors);
+            guard.1.extend(diagnostics);
+        }
+        Ok(discovered)
     }
 }
 
 #[cfg(feature = "extensions")]
+fn record_hook_parse_error(
+    extension_id: &str,
+    kind: ResKind,
+    name: Option<String>,
+    message: String,
+    errors: &mut Vec<ResourceError>,
+    diagnostics: &mut Vec<ResourceDiagnostic>,
+) {
+    let path = PathBuf::from(extension_id);
+    errors.push(ResourceError::new(path.clone(), message.clone()));
+    diagnostics.push(ResourceDiagnostic::parse_error(kind, name, path, message));
+}
+
+#[cfg(feature = "extensions")]
+fn coerce_skill_entry_fields(
+    skill_map: &mut serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    skill_map
+        .entry("description".to_string())
+        .or_insert_with(|| serde_json::Value::String(String::new()));
+
+    if let Some(meta_val) = skill_map.get_mut("metadata") {
+        match meta_val {
+            serde_json::Value::Null => {
+                skill_map.remove("metadata");
+            }
+            serde_json::Value::Object(meta_map) => {
+                for (key, val) in meta_map.iter_mut() {
+                    match val {
+                        serde_json::Value::String(_) => {}
+                        serde_json::Value::Number(n) => {
+                            *val = serde_json::Value::String(n.to_string());
+                        }
+                        serde_json::Value::Bool(b) => {
+                            *val = serde_json::Value::String(b.to_string());
+                        }
+                        serde_json::Value::Null => {
+                            return Err(format!(
+                                "frontmatter field `metadata.{key}` must be a string, number, or boolean (null is not allowed)"
+                            ));
+                        }
+                        serde_json::Value::Object(_) => {
+                            return Err(format!(
+                                "frontmatter field `metadata.{key}` must be a scalar (nested mappings are not allowed)"
+                            ));
+                        }
+                        serde_json::Value::Array(_) => {
+                            return Err(format!(
+                                "frontmatter field `metadata.{key}` must be a scalar (sequences are not allowed)"
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {
+                return Err("frontmatter field `metadata` must be a mapping".to_string());
+            }
+        }
+    }
+
+    for key in ["allowed-tools", "allowed_tools"] {
+        if let Some(serde_json::Value::String(text)) = skill_map.get(key) {
+            let items: Vec<serde_json::Value> = text
+                .split_whitespace()
+                .map(|item| serde_json::Value::String(item.to_string()))
+                .collect();
+            skill_map.insert(key.to_string(), serde_json::Value::Array(items));
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(feature = "extensions")]
 fn decode_discovered_resources(
+    extension_id: &str,
     value: serde_json::Value,
-) -> Result<DiscoveredResources, loom_core::LoomError> {
+    skills_enabled: bool,
+) -> Result<
+    (
+        DiscoveredResources,
+        Vec<ResourceError>,
+        Vec<ResourceDiagnostic>,
+    ),
+    loom_core::LoomError,
+> {
     use loom_resources::{PromptContribution, SkillContribution, ThemeContribution};
     let serde_json::Value::Object(mut map) = value else {
         return Err(loom_core::LoomError::new(
@@ -145,7 +266,10 @@ fn decode_discovered_resources(
         ));
     };
     let mut out = DiscoveredResources::default();
-    if let Some(raw_skills) = map.remove("skills") {
+    let mut errors = Vec::new();
+    let mut diagnostics = Vec::new();
+
+    if skills_enabled && let Some(raw_skills) = map.remove("skills") {
         let items = raw_skills.as_array().ok_or_else(|| {
             loom_core::LoomError::new(
                 loom_core::ErrorKind::InvalidRequest,
@@ -154,42 +278,117 @@ fn decode_discovered_resources(
         })?;
         for item in items {
             let mut obj = item.clone();
-            if let Some(skill_map) = obj.as_object_mut() {
-                skill_map
-                    .entry("description".to_string())
-                    .or_insert_with(|| serde_json::Value::String(String::new()));
+            let Some(skill_map) = obj.as_object_mut() else {
+                record_hook_parse_error(
+                    extension_id,
+                    ResKind::Skill,
+                    None,
+                    "invalid skill contribution: expected object".to_string(),
+                    &mut errors,
+                    &mut diagnostics,
+                );
+                continue;
+            };
+            let entry_name = skill_map
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            if let Err(reason) = coerce_skill_entry_fields(skill_map) {
+                let label = entry_name.as_deref().unwrap_or("<unnamed>");
+                let message = format!("invalid skill contribution `{label}`: {reason}");
+                record_hook_parse_error(
+                    extension_id,
+                    ResKind::Skill,
+                    entry_name,
+                    message,
+                    &mut errors,
+                    &mut diagnostics,
+                );
+                continue;
             }
-            let skill: SkillContribution = serde_json::from_value(obj).map_err(|err| {
-                loom_core::LoomError::new(
-                    loom_core::ErrorKind::InvalidRequest,
-                    format!("invalid resource discovery hook response: {err}"),
-                )
-            })?;
-            out.skills.push(skill);
+            match serde_json::from_value::<SkillContribution>(obj) {
+                Ok(skill) => out.skills.push(skill),
+                Err(err) => {
+                    let label = entry_name.as_deref().unwrap_or("<unnamed>");
+                    let message = format!("invalid skill contribution `{label}`: {err}");
+                    record_hook_parse_error(
+                        extension_id,
+                        ResKind::Skill,
+                        entry_name,
+                        message,
+                        &mut errors,
+                        &mut diagnostics,
+                    );
+                }
+            }
         }
     }
+
     for key in ["templates", "prompts"] {
         if let Some(raw_prompts) = map.remove(key) {
-            let items: Vec<PromptContribution> =
-                serde_json::from_value(raw_prompts).map_err(|err| {
-                    loom_core::LoomError::new(
-                        loom_core::ErrorKind::InvalidRequest,
-                        format!("invalid resource discovery hook response: {err}"),
-                    )
-                })?;
-            out.templates.extend(items);
+            let items = raw_prompts.as_array().ok_or_else(|| {
+                loom_core::LoomError::new(
+                    loom_core::ErrorKind::InvalidRequest,
+                    format!("invalid resource discovery hook response: `{key}` must be an array"),
+                )
+            })?;
+            for item in items {
+                let entry_name = item
+                    .as_object()
+                    .and_then(|m| m.get("name"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
+                match serde_json::from_value::<PromptContribution>(item.clone()) {
+                    Ok(prompt) => out.templates.push(prompt),
+                    Err(err) => {
+                        let label = entry_name.as_deref().unwrap_or("<unnamed>");
+                        let message = format!("invalid prompt contribution `{label}`: {err}");
+                        record_hook_parse_error(
+                            extension_id,
+                            ResKind::Prompt,
+                            entry_name,
+                            message,
+                            &mut errors,
+                            &mut diagnostics,
+                        );
+                    }
+                }
+            }
         }
     }
+
     if let Some(raw_themes) = map.remove("themes") {
-        let items: Vec<ThemeContribution> = serde_json::from_value(raw_themes).map_err(|err| {
+        let items = raw_themes.as_array().ok_or_else(|| {
             loom_core::LoomError::new(
                 loom_core::ErrorKind::InvalidRequest,
-                format!("invalid resource discovery hook response: {err}"),
+                "invalid resource discovery hook response: `themes` must be an array",
             )
         })?;
-        out.themes.extend(items);
+        for item in items {
+            let entry_name = item
+                .as_object()
+                .and_then(|m| m.get("name"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            match serde_json::from_value::<ThemeContribution>(item.clone()) {
+                Ok(theme) => out.themes.push(theme),
+                Err(err) => {
+                    let label = entry_name.as_deref().unwrap_or("<unnamed>");
+                    let message = format!("invalid theme contribution `{label}`: {err}");
+                    record_hook_parse_error(
+                        extension_id,
+                        ResKind::Theme,
+                        entry_name,
+                        message,
+                        &mut errors,
+                        &mut diagnostics,
+                    );
+                }
+            }
+        }
     }
-    Ok(out)
+
+    Ok((out, errors, diagnostics))
 }
 
 #[cfg(feature = "extensions")]
@@ -200,12 +399,14 @@ struct CollectedExtensionResources {
     errors: Vec<ResourceError>,
     diagnostics: Vec<ResourceDiagnostic>,
     hooks: Vec<Arc<dyn ResourceDiscoveryHook>>,
+    hook_diagnostics: SharedHookDiagnostics,
 }
 
 #[cfg(feature = "extensions")]
 fn collect_resource_contribution(
     extension_id: &str,
     resource: ResourceContribution,
+    skills_enabled: bool,
     out: &mut CollectedExtensionResources,
 ) {
     let source = ResourceSource::Extension;
@@ -216,6 +417,9 @@ fn collect_resource_contribution(
         .map(str::to_string);
     match resource.kind {
         ResourceKind::Skill => {
+            if !skills_enabled {
+                return;
+            }
             // Extension-registered skills always route through SkillBuilder
             // with host-stamped inline provenance (never fabricating fake
             // filesystem paths or trusting extension-supplied paths).
@@ -257,6 +461,7 @@ fn collect_resource_contribution(
                 body: resource.content.unwrap_or_default(),
                 source,
                 path,
+                filter_scope: None,
             });
         }
         ResourceKind::Theme => {
@@ -275,6 +480,7 @@ fn collect_resource_contribution(
                 data,
                 source,
                 path,
+                filter_scope: None,
             });
         }
         ResourceKind::Custom(_) => {}
@@ -285,7 +491,9 @@ fn collect_resource_contribution(
 fn collect_contributed_resources(
     contributions: &ExtensionContributionSet,
     scope: AbiExecutionScope,
+    skills_enabled: bool,
 ) -> CollectedExtensionResources {
+    let hook_diagnostics: SharedHookDiagnostics = Arc::new(Mutex::new((Vec::new(), Vec::new())));
     let mut out = CollectedExtensionResources {
         skills: Vec::new(),
         templates: Vec::new(),
@@ -293,16 +501,24 @@ fn collect_contributed_resources(
         errors: Vec::new(),
         diagnostics: Vec::new(),
         hooks: Vec::new(),
+        hook_diagnostics: Arc::clone(&hook_diagnostics),
     };
     for entry in &contributions.entries {
         for resource in &entry.resources {
-            collect_resource_contribution(&entry.extension_id, resource.clone(), &mut out);
+            collect_resource_contribution(
+                &entry.extension_id,
+                resource.clone(),
+                skills_enabled,
+                &mut out,
+            );
         }
         for hook in &entry.resource_discovery_hooks {
             out.hooks.push(Arc::new(AbiDiscoveryHookAdapter {
                 extension_id: entry.extension_id.clone(),
                 hook: Arc::clone(hook),
                 scope: scope.clone(),
+                skills_enabled,
+                hook_diagnostics: Arc::clone(&hook_diagnostics),
             }) as Arc<dyn ResourceDiscoveryHook>);
         }
     }
@@ -336,32 +552,41 @@ pub async fn merge_resources_with_scope(
         discovery_context,
         filters,
         policy,
+        skills_enabled,
     } = options;
 
-    let mut skill_candidates = base_resources.skills;
+    let mut skill_candidates = if skills_enabled {
+        base_resources.skills
+    } else {
+        Vec::new()
+    };
     let mut template_candidates = base_resources.templates;
     let mut theme_candidates = base_resources.themes;
     let mut errors = base_resources.errors;
     let mut diagnostics = base_resources.diagnostics;
     let metadata_budget_bytes = base_resources.metadata_budget_bytes;
 
-    skill_candidates.extend(package_resources.skills);
+    if skills_enabled {
+        skill_candidates.extend(package_resources.skills);
+    }
     template_candidates.extend(package_resources.templates);
     theme_candidates.extend(package_resources.themes);
     errors.extend(package_resources.errors);
     diagnostics.extend(package_resources.diagnostics);
 
-    let hooks = match contributions {
+    let (hooks, hook_diagnostics) = match contributions {
         Some(contributions) => {
-            let collected = collect_contributed_resources(contributions, scope);
-            skill_candidates.extend(collected.skills);
+            let collected = collect_contributed_resources(contributions, scope, skills_enabled);
+            if skills_enabled {
+                skill_candidates.extend(collected.skills);
+            }
             template_candidates.extend(collected.templates);
             theme_candidates.extend(collected.themes);
             errors.extend(collected.errors);
             diagnostics.extend(collected.diagnostics);
-            collected.hooks
+            (collected.hooks, Some(collected.hook_diagnostics))
         }
-        None => Vec::new(),
+        None => (Vec::new(), None),
     };
 
     let mut merged = match discovery_context {
@@ -374,7 +599,14 @@ pub async fn merge_resources_with_scope(
                 diagnostics,
                 metadata_budget_bytes,
             };
-            apply_discovery_hooks(combined, &hooks, &context, &filters).await
+            let mut merged = apply_discovery_hooks(combined, &hooks, &context, &filters).await;
+            if let Some(hook_diags) = hook_diagnostics {
+                let mut guard = hook_diags.lock().unwrap_or_else(|e| e.into_inner());
+                merged.errors.append(&mut guard.0);
+                merged.diagnostics.append(&mut guard.1);
+                sort_diagnostics(&mut merged.diagnostics);
+            }
+            merged
         }
         None => {
             let skills = resolve_skill_candidates(skill_candidates, &filters, &mut diagnostics);
@@ -392,6 +624,9 @@ pub async fn merge_resources_with_scope(
             }
         }
     };
+    if !skills_enabled {
+        merged.strip_skills();
+    }
     if let Some(policy) = policy {
         policy(&mut merged);
     }
@@ -411,16 +646,23 @@ pub async fn merge_resources(
         discovery_context,
         filters,
         policy,
+        skills_enabled,
     } = options;
 
-    let mut skill_candidates = base_resources.skills;
+    let mut skill_candidates = if skills_enabled {
+        base_resources.skills
+    } else {
+        Vec::new()
+    };
     let mut template_candidates = base_resources.templates;
     let mut theme_candidates = base_resources.themes;
     let mut errors = base_resources.errors;
     let mut diagnostics = base_resources.diagnostics;
     let metadata_budget_bytes = base_resources.metadata_budget_bytes;
 
-    skill_candidates.extend(package_resources.skills);
+    if skills_enabled {
+        skill_candidates.extend(package_resources.skills);
+    }
     template_candidates.extend(package_resources.templates);
     theme_candidates.extend(package_resources.themes);
     errors.extend(package_resources.errors);
@@ -454,6 +696,9 @@ pub async fn merge_resources(
             }
         }
     };
+    if !skills_enabled {
+        merged.strip_skills();
+    }
     if let Some(policy) = policy {
         policy(&mut merged);
     }

@@ -973,13 +973,7 @@ impl CodingHostSession {
         let session = self.backend.session_mut();
         session.reload_extensions();
         if let Some(skill_name) = name.strip_prefix("skill:") {
-            return match session.resources().skill(skill_name) {
-                Some(skill) => skill.expand_async(args).await,
-                None => Err(LoomError::new(
-                    loom_core::ErrorKind::NotFound,
-                    format!("unknown skill: {skill_name}"),
-                )),
-            };
+            return commands::run_skill_prefix_command(session, skill_name, args).await;
         }
         if let Some(output) =
             commands::run_extension_only_command(session, &self.state, name, args).await?
@@ -992,8 +986,11 @@ impl CodingHostSession {
         {
             return Ok(output);
         }
-        if let Some(skill) = session.resources().skill(name) {
-            return skill.expand_async(args).await;
+        if session.skills_config().enabled
+            && let Some(skill) = session.resources().skill(name)
+            && !skill.disable_slash_command
+        {
+            return session.expand_skill_for_command(skill, args).await;
         }
         if let Some(template) = session.resources().template(name) {
             return Ok(template.render_args(args));

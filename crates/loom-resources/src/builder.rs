@@ -3,70 +3,30 @@
 //! registrations.
 
 use std::collections::BTreeMap;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
-use serde_yaml_ng::Value as YamlValue;
-
+use crate::builder_fields::{
+    KNOWN_JSON_METADATA_KEYS, canonicalize_json, collect_warnings, merge_json_virtual_resources,
+    normalize_allowed_tools, parse_json_allowed_tools, parse_json_bool, parse_json_metadata_map,
+    parse_json_optional_string, parse_optional_compatibility, parse_optional_license,
+    validate_extra_map, validate_metadata_map, validate_virtual_resources,
+};
+pub use crate::builder_fields::{
+    MAX_SKILL_COMPATIBILITY_LEN, MAX_SKILL_EXTRA_BYTES, MAX_SKILL_EXTRA_KEYS,
+    MAX_SKILL_METADATA_BYTES, MAX_SKILL_METADATA_ENTRIES, MAX_VIRTUAL_RESOURCE_BYTES,
+    MAX_VIRTUAL_RESOURCE_ENTRIES, WARN_SKILL_BODY_BYTES, WARN_SKILL_BODY_LINES,
+    compute_frontmatter_digest,
+};
+pub(crate) use crate::builder_fields::{sha256_hex, validate_yaml_frontmatter};
 use crate::diagnostics::ResourceDiagnostic;
 use crate::frontmatter::{ParsedFrontmatter, parse_yaml_mapping, strip_line_ending};
 use crate::model::{FileIntegrity, Skill, SkillBodySource, SkillOrigin};
-use crate::validate::{
-    parse_allowed_tools, required_field, validate_skill_description, validate_skill_name,
-};
+use crate::validate::{validate_skill_description, validate_skill_name};
 
 /// Maximum permitted byte size of a `SKILL.md` YAML frontmatter block (64 KiB).
 pub const MAX_SKILL_FRONTMATTER_BYTES: usize = 64 * 1024;
-
-/// Advisory warning threshold for skill body byte length (does not reject).
-pub const WARN_SKILL_BODY_BYTES: usize = 24_000;
-
-/// Advisory warning threshold for skill body line count (does not reject).
-pub const WARN_SKILL_BODY_LINES: usize = 500;
-
-/// Maximum character length permitted for trimmed `compatibility` frontmatter.
-pub const MAX_SKILL_COMPATIBILITY_LEN: usize = 500;
-
-/// Maximum entries permitted in `metadata` frontmatter map.
-pub const MAX_SKILL_METADATA_ENTRIES: usize = 64;
-
-/// Maximum total serialized byte size of `metadata` frontmatter map (8 KiB).
-pub const MAX_SKILL_METADATA_BYTES: usize = 8 * 1024;
-
-/// Maximum unknown top-level frontmatter keys retained in `extra`.
-pub const MAX_SKILL_EXTRA_KEYS: usize = 32;
-
-/// Maximum serialized byte size of unknown frontmatter fields in `extra` (8 KiB).
-pub const MAX_SKILL_EXTRA_BYTES: usize = 8 * 1024;
-
-const KNOWN_FRONTMATTER_KEYS: &[&str] = &[
-    "name",
-    "description",
-    "license",
-    "compatibility",
-    "metadata",
-    "allowed-tools",
-    "disable-model-invocation",
-    "disable-slash-command",
-];
-
-const KNOWN_JSON_METADATA_KEYS: &[&str] = &[
-    "name",
-    "description",
-    "license",
-    "compatibility",
-    "metadata",
-    "allowed-tools",
-    "allowed_tools",
-    "disable-model-invocation",
-    "disable_model_invocation",
-    "disable-slash-command",
-    "disable_slash_command",
-    "virtual_resources",
-    "virtual-resources",
-];
 
 /// Naming contract for disk-backed skills.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,7 +74,7 @@ pub struct SkillBuildError {
 }
 
 impl SkillBuildError {
-    fn parse(name: Option<String>, path: PathBuf, message: impl Into<String>) -> Self {
+    pub(crate) fn parse(name: Option<String>, path: PathBuf, message: impl Into<String>) -> Self {
         Self {
             name,
             path,
@@ -123,7 +83,7 @@ impl SkillBuildError {
         }
     }
 
-    fn io(path: PathBuf, message: impl Into<String>) -> Self {
+    pub(crate) fn io(path: PathBuf, message: impl Into<String>) -> Self {
         Self {
             name: None,
             path,
@@ -137,9 +97,10 @@ impl SkillBuildError {
 pub struct SkillBuilder;
 
 impl SkillBuilder {
-    /// Stream-read a disk skill file: reads frontmatter line-by-line up to
-    /// [`MAX_SKILL_FRONTMATTER_BYTES`] and stream-counts body bytes and lines
-    /// without buffering the body in memory.
+    /// Stream-read a disk skill file: canonicalizes `skill_md` and
+    /// `bundle_root` (rejecting symlinks and confinement escapes), reads
+    /// frontmatter line-by-line up to [`MAX_SKILL_FRONTMATTER_BYTES`], and
+    /// stream-counts body bytes and lines without buffering the body in memory.
     pub fn from_file(
         skill_md: PathBuf,
         bundle_root: Option<PathBuf>,
@@ -148,7 +109,9 @@ impl SkillBuilder {
         integrity: Option<FileIntegrity>,
     ) -> Result<BuiltSkill, SkillBuildError> {
         let diag_path = origin.diagnostic_path();
-        let scanned = scan_skill_file(&skill_md, &diag_path)?;
+        let (canonical_md, canonical_root) =
+            canonicalize_skill_paths(&skill_md, bundle_root.as_deref(), &diag_path)?;
+        let scanned = scan_skill_file(&canonical_md, &diag_path)?;
         let validated = validate_yaml_frontmatter(&scanned.frontmatter, &name_rule, &diag_path)?;
 
         let warnings = collect_warnings(
@@ -172,8 +135,8 @@ impl SkillBuilder {
             disable_slash_command: validated.disable_slash_command,
             origin,
             body_source: SkillBodySource::File {
-                skill_md,
-                bundle_root,
+                skill_md: canonical_md,
+                bundle_root: canonical_root,
                 frontmatter_digest: validated.frontmatter_digest,
                 integrity,
             },
@@ -205,7 +168,16 @@ impl SkillBuilder {
         validate_metadata_map(&input.metadata).map_err(|msg| {
             SkillBuildError::parse(Some(input.name.clone()), diag_path.clone(), msg)
         })?;
-        let extra = validate_extra_map(input.extra).map_err(|msg| {
+        let canonical_extra: BTreeMap<String, serde_json::Value> = input
+            .extra
+            .into_iter()
+            .map(|(k, v)| (k, canonicalize_json(v)))
+            .collect();
+        let extra = validate_extra_map(canonical_extra).map_err(|msg| {
+            SkillBuildError::parse(Some(input.name.clone()), diag_path.clone(), msg)
+        })?;
+        let allowed_tools = normalize_allowed_tools(input.allowed_tools);
+        validate_virtual_resources(&input.virtual_resources).map_err(|msg| {
             SkillBuildError::parse(Some(input.name.clone()), diag_path.clone(), msg)
         })?;
 
@@ -225,7 +197,7 @@ impl SkillBuilder {
             license,
             compatibility,
             metadata: input.metadata,
-            allowed_tools: input.allowed_tools,
+            allowed_tools,
             extra,
             disable_model_invocation: input.disable_model_invocation,
             disable_slash_command: input.disable_slash_command,
@@ -312,30 +284,8 @@ impl SkillBuilder {
         let allowed_tools = parse_json_allowed_tools(&obj)
             .map_err(|msg| SkillBuildError::parse(Some(name.clone()), diag_path.clone(), msg))?;
 
-        let mut merged_virtual = virtual_resources;
-        if let Some(raw_vr) = obj
-            .get("virtual_resources")
-            .or_else(|| obj.get("virtual-resources"))
-            && !raw_vr.is_null()
-        {
-            let Some(vr_map) = raw_vr.as_object() else {
-                return Err(SkillBuildError::parse(
-                    Some(name),
-                    diag_path,
-                    "skill `virtual_resources` must be an object mapping paths to strings",
-                ));
-            };
-            for (k, v) in vr_map {
-                let Some(text) = v.as_str() else {
-                    return Err(SkillBuildError::parse(
-                        Some(name),
-                        diag_path,
-                        format!("skill `virtual_resources.{k}` must be a string"),
-                    ));
-                };
-                merged_virtual.insert(k.clone(), text.to_string());
-            }
-        }
+        let merged_virtual = merge_json_virtual_resources(&obj, virtual_resources)
+            .map_err(|msg| SkillBuildError::parse(Some(name.clone()), diag_path.clone(), msg))?;
 
         let mut extra = BTreeMap::new();
         for (k, v) in &obj {
@@ -378,88 +328,73 @@ impl SkillBuilder {
     }
 }
 
-pub(crate) struct ValidatedFrontmatter {
-    pub(crate) name: String,
-    pub(crate) description: String,
-    pub(crate) license: Option<String>,
-    pub(crate) compatibility: Option<String>,
-    pub(crate) metadata: BTreeMap<String, String>,
-    pub(crate) allowed_tools: Option<Vec<String>>,
-    pub(crate) extra: BTreeMap<String, serde_json::Value>,
-    pub(crate) disable_model_invocation: bool,
-    pub(crate) disable_slash_command: bool,
-    pub(crate) frontmatter_digest: String,
-}
-
-pub(crate) fn validate_yaml_frontmatter(
-    fields: &ParsedFrontmatter,
-    name_rule: &DiskSkillNameRule,
+fn canonicalize_skill_paths(
+    skill_md: &Path,
+    bundle_root: Option<&Path>,
     diag_path: &Path,
-) -> Result<ValidatedFrontmatter, SkillBuildError> {
-    let explicit_name = fields
-        .get_str("name")
-        .map_err(|msg| SkillBuildError::parse(None, diag_path.to_path_buf(), msg))?;
-    let name = resolve_disk_name(explicit_name, name_rule)
-        .map_err(|(n, msg)| SkillBuildError::parse(n, diag_path.to_path_buf(), msg))?;
+) -> Result<(PathBuf, Option<PathBuf>), SkillBuildError> {
+    let md_meta = fs::symlink_metadata(skill_md).map_err(|err| {
+        SkillBuildError::io(
+            diag_path.to_path_buf(),
+            format!("failed to read file: {err}"),
+        )
+    })?;
+    if md_meta.file_type().is_symlink() {
+        return Err(SkillBuildError::io(
+            diag_path.to_path_buf(),
+            "skill file must not be a symbolic link",
+        ));
+    }
+    if !md_meta.is_file() {
+        return Err(SkillBuildError::io(
+            diag_path.to_path_buf(),
+            "skill file is not a regular file",
+        ));
+    }
+    let canonical_md = fs::canonicalize(skill_md).map_err(|err| {
+        SkillBuildError::io(
+            diag_path.to_path_buf(),
+            format!("failed to resolve file path: {err}"),
+        )
+    })?;
 
-    let description = required_field(fields, "description")
-        .and_then(|value| validate_skill_description(&value).map(|()| value))
-        .map_err(|msg| SkillBuildError::parse(Some(name.clone()), diag_path.to_path_buf(), msg))?;
+    let canonical_root = if let Some(root) = bundle_root {
+        let root_meta = fs::symlink_metadata(root).map_err(|err| {
+            SkillBuildError::io(
+                diag_path.to_path_buf(),
+                format!("failed to read bundle directory metadata: {err}"),
+            )
+        })?;
+        if root_meta.file_type().is_symlink() {
+            return Err(SkillBuildError::io(
+                diag_path.to_path_buf(),
+                "skill bundle directory must not be a symbolic link",
+            ));
+        }
+        if !root_meta.is_dir() {
+            return Err(SkillBuildError::io(
+                diag_path.to_path_buf(),
+                "skill bundle directory is not a directory",
+            ));
+        }
+        let resolved_root = fs::canonicalize(root).map_err(|err| {
+            SkillBuildError::io(
+                diag_path.to_path_buf(),
+                format!("failed to resolve bundle directory: {err}"),
+            )
+        })?;
+        if !canonical_md.starts_with(&resolved_root) {
+            return Err(SkillBuildError::io(
+                diag_path.to_path_buf(),
+                "skill file escapes its bundle directory",
+            ));
+        }
+        Some(resolved_root)
+    } else {
+        None
+    };
 
-    let disable_model_invocation = fields
-        .get_bool("disable-model-invocation")
-        .map_err(|msg| SkillBuildError::parse(Some(name.clone()), diag_path.to_path_buf(), msg))?
-        .unwrap_or(false);
-    let disable_slash_command = fields
-        .get_bool("disable-slash-command")
-        .map_err(|msg| SkillBuildError::parse(Some(name.clone()), diag_path.to_path_buf(), msg))?
-        .unwrap_or(false);
-
-    let license =
-        parse_optional_license(fields.get_str("license").map_err(|msg| {
-            SkillBuildError::parse(Some(name.clone()), diag_path.to_path_buf(), msg)
-        })?)
-        .map_err(|msg| SkillBuildError::parse(Some(name.clone()), diag_path.to_path_buf(), msg))?;
-
-    let compatibility =
-        parse_optional_compatibility(fields.get_str("compatibility").map_err(|msg| {
-            SkillBuildError::parse(Some(name.clone()), diag_path.to_path_buf(), msg)
-        })?)
-        .map_err(|msg| SkillBuildError::parse(Some(name.clone()), diag_path.to_path_buf(), msg))?;
-
-    let metadata = parse_yaml_metadata(fields)
-        .map_err(|msg| SkillBuildError::parse(Some(name.clone()), diag_path.to_path_buf(), msg))?;
-
-    let allowed_tools = parse_allowed_tools(fields)
-        .map_err(|msg| SkillBuildError::parse(Some(name.clone()), diag_path.to_path_buf(), msg))?;
-
-    let extra = parse_yaml_extra(fields)
-        .map_err(|msg| SkillBuildError::parse(Some(name.clone()), diag_path.to_path_buf(), msg))?;
-
-    let frontmatter_digest = compute_frontmatter_digest(
-        &name,
-        &description,
-        license.as_deref(),
-        compatibility.as_deref(),
-        &metadata,
-        allowed_tools.as_deref(),
-        &extra,
-        disable_model_invocation,
-        disable_slash_command,
-    );
-
-    Ok(ValidatedFrontmatter {
-        name,
-        description,
-        license,
-        compatibility,
-        metadata,
-        allowed_tools,
-        extra,
-        disable_model_invocation,
-        disable_slash_command,
-        frontmatter_digest,
-    })
+    Ok((canonical_md, canonical_root))
 }
 
 struct ScannedSkillFile {
@@ -518,14 +453,7 @@ fn scan_skill_file(skill_md: &Path, diag_path: &Path) -> Result<ScannedSkillFile
     let mut line_buf = Vec::new();
 
     match read_line_bounded(&mut reader, &mut line_buf, MAX_SKILL_FRONTMATTER_BYTES + 16) {
-        Ok(BoundedLine::Eof) => {
-            return Err(SkillBuildError::parse(
-                None,
-                diag_path.to_path_buf(),
-                "missing frontmatter",
-            ));
-        }
-        Ok(BoundedLine::Exceeded) => {
+        Ok(BoundedLine::Eof | BoundedLine::Exceeded) => {
             return Err(SkillBuildError::parse(
                 None,
                 diag_path.to_path_buf(),
@@ -655,415 +583,4 @@ fn count_str_body(body: &str) -> (usize, usize) {
     }
     let lines = body.lines().count();
     (bytes, lines)
-}
-
-fn resolve_disk_name(
-    explicit: Option<String>,
-    rule: &DiskSkillNameRule,
-) -> Result<String, (Option<String>, String)> {
-    match rule {
-        DiskSkillNameRule::DirectoryMatch(dir_name) => match explicit {
-            Some(explicit_name) => {
-                validate_skill_name(&explicit_name)
-                    .map_err(|msg| (Some(explicit_name.clone()), msg))?;
-                if explicit_name != *dir_name {
-                    return Err((
-                        Some(explicit_name.clone()),
-                        format!(
-                            "skill name `{explicit_name}` does not match directory name `{dir_name}`"
-                        ),
-                    ));
-                }
-                Ok(explicit_name)
-            }
-            None => {
-                validate_skill_name(dir_name).map_err(|msg| (Some(dir_name.clone()), msg))?;
-                Ok(dir_name.clone())
-            }
-        },
-        DiskSkillNameRule::FileStemDefault(stem) => {
-            let name = explicit.unwrap_or_else(|| stem.clone());
-            validate_skill_name(&name).map_err(|msg| (Some(name.clone()), msg))?;
-            Ok(name)
-        }
-    }
-}
-
-fn parse_optional_license(raw: Option<String>) -> Result<Option<String>, String> {
-    match raw {
-        None => Ok(None),
-        Some(value) => {
-            let trimmed = value.trim();
-            if trimmed.is_empty() {
-                Err("frontmatter field `license` must not be empty".to_string())
-            } else {
-                Ok(Some(trimmed.to_string()))
-            }
-        }
-    }
-}
-
-fn parse_optional_compatibility(raw: Option<String>) -> Result<Option<String>, String> {
-    match raw {
-        None => Ok(None),
-        Some(value) => {
-            let trimmed = value.trim();
-            if trimmed.is_empty() {
-                return Err("frontmatter field `compatibility` must not be empty".to_string());
-            }
-            if trimmed.chars().count() > MAX_SKILL_COMPATIBILITY_LEN {
-                return Err(format!(
-                    "frontmatter field `compatibility` must be at most {MAX_SKILL_COMPATIBILITY_LEN} characters"
-                ));
-            }
-            Ok(Some(trimmed.to_string()))
-        }
-    }
-}
-
-fn parse_yaml_metadata(fields: &ParsedFrontmatter) -> Result<BTreeMap<String, String>, String> {
-    match fields.get("metadata") {
-        None | Some(YamlValue::Null) => Ok(BTreeMap::new()),
-        Some(YamlValue::Mapping(map)) => {
-            if map.len() > MAX_SKILL_METADATA_ENTRIES {
-                return Err(format!(
-                    "frontmatter field `metadata` exceeds maximum of {MAX_SKILL_METADATA_ENTRIES} entries"
-                ));
-            }
-            let mut out = BTreeMap::new();
-            for (k, v) in map {
-                let YamlValue::String(key) = k else {
-                    return Err("frontmatter field `metadata` keys must be strings".to_string());
-                };
-                if key.trim().is_empty() {
-                    return Err("frontmatter field `metadata` keys must not be empty".to_string());
-                }
-                let val_str = match v {
-                    YamlValue::String(s) => s.clone(),
-                    YamlValue::Number(n) => n.to_string(),
-                    YamlValue::Bool(b) => b.to_string(),
-                    YamlValue::Null => {
-                        return Err(format!(
-                            "frontmatter field `metadata.{key}` must be a string, number, or boolean (null is not allowed)"
-                        ));
-                    }
-                    YamlValue::Mapping(_) => {
-                        return Err(format!(
-                            "frontmatter field `metadata.{key}` must be a scalar (nested mappings are not allowed)"
-                        ));
-                    }
-                    YamlValue::Sequence(_) => {
-                        return Err(format!(
-                            "frontmatter field `metadata.{key}` must be a scalar (sequences are not allowed)"
-                        ));
-                    }
-                    YamlValue::Tagged(_) => {
-                        return Err(format!(
-                            "frontmatter field `metadata.{key}` must be a plain scalar"
-                        ));
-                    }
-                };
-                out.insert(key.clone(), val_str);
-            }
-            validate_metadata_map(&out)?;
-            Ok(out)
-        }
-        Some(_) => Err("frontmatter field `metadata` must be a mapping".to_string()),
-    }
-}
-
-fn validate_metadata_map(metadata: &BTreeMap<String, String>) -> Result<(), String> {
-    if metadata.len() > MAX_SKILL_METADATA_ENTRIES {
-        return Err(format!(
-            "frontmatter field `metadata` exceeds maximum of {MAX_SKILL_METADATA_ENTRIES} entries"
-        ));
-    }
-    let serialized = serde_json::to_vec(metadata)
-        .map_err(|err| format!("failed to serialize `metadata`: {err}"))?;
-    if serialized.len() > MAX_SKILL_METADATA_BYTES {
-        return Err(format!(
-            "frontmatter field `metadata` exceeds maximum size of {MAX_SKILL_METADATA_BYTES} bytes"
-        ));
-    }
-    Ok(())
-}
-
-fn parse_yaml_extra(
-    fields: &ParsedFrontmatter,
-) -> Result<BTreeMap<String, serde_json::Value>, String> {
-    let mut extra = BTreeMap::new();
-    for (k, v) in fields.mapping() {
-        let YamlValue::String(key) = k else {
-            return Err("frontmatter keys must be strings".to_string());
-        };
-        if KNOWN_FRONTMATTER_KEYS.contains(&key.as_str()) {
-            continue;
-        }
-        let json_val = yaml_to_json(v)?;
-        extra.insert(key.clone(), json_val);
-    }
-    validate_extra_map(extra)
-}
-
-fn validate_extra_map(
-    extra: BTreeMap<String, serde_json::Value>,
-) -> Result<BTreeMap<String, serde_json::Value>, String> {
-    if extra.len() > MAX_SKILL_EXTRA_KEYS {
-        return Err(format!(
-            "frontmatter unknown fields exceed maximum of {MAX_SKILL_EXTRA_KEYS} keys"
-        ));
-    }
-    if !extra.is_empty() {
-        let serialized = serde_json::to_vec(&extra)
-            .map_err(|err| format!("failed to serialize unknown frontmatter fields: {err}"))?;
-        if serialized.len() > MAX_SKILL_EXTRA_BYTES {
-            return Err(format!(
-                "frontmatter unknown fields exceed maximum size of {MAX_SKILL_EXTRA_BYTES} bytes"
-            ));
-        }
-    }
-    Ok(extra)
-}
-
-fn yaml_to_json(value: &YamlValue) -> Result<serde_json::Value, String> {
-    match value {
-        YamlValue::Null => Ok(serde_json::Value::Null),
-        YamlValue::Bool(b) => Ok(serde_json::Value::Bool(*b)),
-        YamlValue::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Ok(serde_json::Value::Number(i.into()))
-            } else if let Some(u) = n.as_u64() {
-                Ok(serde_json::Value::Number(u.into()))
-            } else if let Some(f) = n.as_f64() {
-                serde_json::Number::from_f64(f)
-                    .map(serde_json::Value::Number)
-                    .ok_or_else(|| "non-finite number in frontmatter".to_string())
-            } else {
-                Err("unsupported number in frontmatter".to_string())
-            }
-        }
-        YamlValue::String(s) => Ok(serde_json::Value::String(s.clone())),
-        YamlValue::Sequence(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                out.push(yaml_to_json(item)?);
-            }
-            Ok(serde_json::Value::Array(out))
-        }
-        YamlValue::Mapping(map) => {
-            let mut sorted = BTreeMap::new();
-            for (k, v) in map {
-                let YamlValue::String(key) = k else {
-                    return Err("nested frontmatter mapping keys must be strings".to_string());
-                };
-                sorted.insert(key.clone(), yaml_to_json(v)?);
-            }
-            let mut obj = serde_json::Map::with_capacity(sorted.len());
-            for (k, v) in sorted {
-                obj.insert(k, v);
-            }
-            Ok(serde_json::Value::Object(obj))
-        }
-        YamlValue::Tagged(_) => Err("YAML tags are not supported in frontmatter".to_string()),
-    }
-}
-
-fn canonicalize_json(value: serde_json::Value) -> serde_json::Value {
-    match value {
-        serde_json::Value::Object(map) => {
-            let mut sorted = BTreeMap::new();
-            for (k, v) in map {
-                sorted.insert(k, canonicalize_json(v));
-            }
-            let mut out = serde_json::Map::with_capacity(sorted.len());
-            for (k, v) in sorted {
-                out.insert(k, v);
-            }
-            serde_json::Value::Object(out)
-        }
-        serde_json::Value::Array(items) => {
-            serde_json::Value::Array(items.into_iter().map(canonicalize_json).collect())
-        }
-        other => other,
-    }
-}
-
-fn parse_json_bool(
-    obj: &serde_json::Map<String, serde_json::Value>,
-    kebab_key: &str,
-    snake_key: &str,
-) -> Result<bool, String> {
-    let val = obj.get(kebab_key).or_else(|| obj.get(snake_key));
-    match val {
-        None => Ok(false),
-        Some(serde_json::Value::Bool(b)) => Ok(*b),
-        Some(_) => Err(format!("frontmatter field `{kebab_key}` must be a boolean")),
-    }
-}
-
-fn parse_json_optional_string(
-    obj: &serde_json::Map<String, serde_json::Value>,
-    key: &str,
-) -> Result<Option<String>, String> {
-    match obj.get(key) {
-        None | Some(serde_json::Value::Null) => Ok(None),
-        Some(serde_json::Value::String(s)) => Ok(Some(s.clone())),
-        Some(_) => Err(format!("frontmatter field `{key}` must be a string")),
-    }
-}
-
-fn parse_json_metadata_map(
-    obj: &serde_json::Map<String, serde_json::Value>,
-) -> Result<BTreeMap<String, String>, String> {
-    match obj.get("metadata") {
-        None | Some(serde_json::Value::Null) => Ok(BTreeMap::new()),
-        Some(serde_json::Value::Object(map)) => {
-            if map.len() > MAX_SKILL_METADATA_ENTRIES {
-                return Err(format!(
-                    "frontmatter field `metadata` exceeds maximum of {MAX_SKILL_METADATA_ENTRIES} entries"
-                ));
-            }
-            let mut out = BTreeMap::new();
-            for (key, value) in map {
-                if key.trim().is_empty() {
-                    return Err("frontmatter field `metadata` keys must not be empty".to_string());
-                }
-                let val_str = match value {
-                    serde_json::Value::String(s) => s.clone(),
-                    serde_json::Value::Number(n) => n.to_string(),
-                    serde_json::Value::Bool(b) => b.to_string(),
-                    serde_json::Value::Null => {
-                        return Err(format!(
-                            "frontmatter field `metadata.{key}` must be a string, number, or boolean (null is not allowed)"
-                        ));
-                    }
-                    serde_json::Value::Object(_) => {
-                        return Err(format!(
-                            "frontmatter field `metadata.{key}` must be a scalar (nested mappings are not allowed)"
-                        ));
-                    }
-                    serde_json::Value::Array(_) => {
-                        return Err(format!(
-                            "frontmatter field `metadata.{key}` must be a scalar (sequences are not allowed)"
-                        ));
-                    }
-                };
-                out.insert(key.clone(), val_str);
-            }
-            validate_metadata_map(&out)?;
-            Ok(out)
-        }
-        Some(_) => Err("frontmatter field `metadata` must be a mapping".to_string()),
-    }
-}
-
-fn parse_json_allowed_tools(
-    obj: &serde_json::Map<String, serde_json::Value>,
-) -> Result<Option<Vec<String>>, String> {
-    let val = obj
-        .get("allowed-tools")
-        .or_else(|| obj.get("allowed_tools"));
-    match val {
-        None | Some(serde_json::Value::Null) => Ok(None),
-        Some(serde_json::Value::String(text)) => {
-            let items: Vec<String> = text.split_whitespace().map(str::to_string).collect();
-            Ok(if items.is_empty() { None } else { Some(items) })
-        }
-        Some(serde_json::Value::Array(values)) => {
-            let mut items = Vec::with_capacity(values.len());
-            for item in values {
-                let Some(text) = item.as_str() else {
-                    return Err(
-                        "frontmatter field `allowed-tools` must be a string or list of strings"
-                            .to_string(),
-                    );
-                };
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    items.push(trimmed.to_string());
-                }
-            }
-            Ok(if items.is_empty() { None } else { Some(items) })
-        }
-        Some(_) => {
-            Err("frontmatter field `allowed-tools` must be a string or list of strings".to_string())
-        }
-    }
-}
-
-fn collect_warnings(
-    name: &str,
-    diag_path: &Path,
-    disable_model_invocation: bool,
-    disable_slash_command: bool,
-    body_bytes: usize,
-    body_lines: usize,
-) -> Vec<ResourceDiagnostic> {
-    let mut warnings = Vec::new();
-    if disable_model_invocation && disable_slash_command {
-        warnings.push(ResourceDiagnostic::no_entry_point(name, diag_path));
-    }
-    if body_bytes > WARN_SKILL_BODY_BYTES || body_lines > WARN_SKILL_BODY_LINES {
-        warnings.push(ResourceDiagnostic::body_too_large(
-            name, diag_path, body_bytes, body_lines,
-        ));
-    }
-    warnings
-}
-
-#[derive(Serialize)]
-struct CanonicalFrontmatterSnapshot<'a> {
-    name: &'a str,
-    description: &'a str,
-    license: Option<&'a str>,
-    compatibility: Option<&'a str>,
-    metadata: &'a BTreeMap<String, String>,
-    allowed_tools: Option<&'a [String]>,
-    extra: &'a BTreeMap<String, serde_json::Value>,
-    disable_model_invocation: bool,
-    disable_slash_command: bool,
-}
-
-/// Compute a deterministic SHA-256 hex digest over canonical JSON of all
-/// snapshot-visible skill metadata and invocation fields.
-#[allow(clippy::too_many_arguments)]
-pub fn compute_frontmatter_digest(
-    name: &str,
-    description: &str,
-    license: Option<&str>,
-    compatibility: Option<&str>,
-    metadata: &BTreeMap<String, String>,
-    allowed_tools: Option<&[String]>,
-    extra: &BTreeMap<String, serde_json::Value>,
-    disable_model_invocation: bool,
-    disable_slash_command: bool,
-) -> String {
-    let canonical_extra: BTreeMap<String, serde_json::Value> = extra
-        .iter()
-        .map(|(k, v)| (k.clone(), canonicalize_json(v.clone())))
-        .collect();
-    let payload = CanonicalFrontmatterSnapshot {
-        name,
-        description,
-        license,
-        compatibility,
-        metadata,
-        allowed_tools,
-        extra: &canonical_extra,
-        disable_model_invocation,
-        disable_slash_command,
-    };
-    let bytes = serde_json::to_vec(&payload).expect("canonical frontmatter snapshot serializes");
-    sha256_hex(&bytes)
-}
-
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
-    let mut out = String::with_capacity(digest.as_ref().len() * 2);
-    for &byte in digest.as_ref() {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    out
 }

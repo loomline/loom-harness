@@ -51,6 +51,24 @@ impl CodingSession {
         self.host.command_infos()
     }
 
+    /// Active runtime skills configuration for this session.
+    pub fn skills_config(&self) -> &loom_runtime::SkillsRuntimeConfig {
+        self.host.session().skills_config()
+    }
+
+    /// Expand a skill for slash-command invocation using the session's
+    /// configured [`loom_resources::SkillBodyReader`] and file-size cap.
+    pub async fn expand_skill_for_command(
+        &self,
+        skill: &loom_resources::Skill,
+        args: &str,
+    ) -> Result<String, LoomError> {
+        self.host
+            .session()
+            .expand_skill_for_command(skill, args)
+            .await
+    }
+
     /// Loaded extension metadata and generation for `extension/list`.
     pub fn extension_infos(&self) -> (u64, Vec<loom_protocol::results::ExtensionInfo>) {
         self.host.extension_infos()

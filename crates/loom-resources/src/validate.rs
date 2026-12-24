@@ -178,5 +178,6 @@ pub(crate) fn parse_theme_content(
         data: value,
         source,
         path: path.to_path_buf(),
+        filter_scope: None,
     })
 }

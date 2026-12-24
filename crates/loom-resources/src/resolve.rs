@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use crate::diagnostics::ResourceDiagnostic;
-use crate::filter::{ResourceFilterSet, ResourceKind, scope_for_source};
+use crate::filter::{ResourceFilterSet, ResourceKind};
 use crate::model::Skill;
 use crate::resources::{PromptTemplate, Theme};
 
@@ -60,7 +60,7 @@ pub fn resolve_template_candidates(
 ) -> Vec<PromptTemplate> {
     let mut winners: BTreeMap<String, PromptTemplate> = BTreeMap::new();
     for template in candidates {
-        let scope = scope_for_source(template.source);
+        let scope = template.effective_filter_scope();
         if !filter.allows(ResourceKind::Prompt, &template.name, scope) {
             continue;
         }
@@ -87,7 +87,7 @@ pub fn resolve_theme_candidates(
 ) -> Vec<Theme> {
     let mut winners: BTreeMap<String, Theme> = BTreeMap::new();
     for theme in candidates {
-        let scope = scope_for_source(theme.source);
+        let scope = theme.effective_filter_scope();
         if !filter.allows(ResourceKind::Theme, &theme.name, scope) {
             continue;
         }

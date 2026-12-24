@@ -228,10 +228,23 @@ pub async fn handle_command(
         "ext" => CommandAction::Output(session.run_command("ext", arg).await?),
         other => {
             if let Some(skill_name) = other.strip_prefix("skill:") {
-                if let Some(skill) = session.resources().skill(skill_name) {
-                    CommandAction::Input(skill.expand_async(arg).await?)
-                } else {
-                    CommandAction::Output(format!("unknown skill: {skill_name}"))
+                if !session.skills_config().enabled {
+                    return Err(LoomError::new(
+                        ErrorKind::NotFound,
+                        format!("unknown skill: {skill_name}"),
+                    ));
+                }
+                match session.resources().skill(skill_name).cloned() {
+                    Some(skill) if !skill.disable_slash_command => {
+                        CommandAction::Input(session.expand_skill_for_command(&skill, arg).await?)
+                    }
+                    Some(_) => {
+                        return Err(LoomError::new(
+                            ErrorKind::InvalidRequest,
+                            format!("skill `{skill_name}` has disable-slash-command set"),
+                        ));
+                    }
+                    None => CommandAction::Output(format!("unknown skill: {skill_name}")),
                 }
             } else if let Some(output) = session.run_extension_command(other, arg).await? {
                 let submit_to_model = session
@@ -247,8 +260,11 @@ pub async fn handle_command(
                 } else {
                     CommandAction::Output(output)
                 }
-            } else if let Some(skill) = session.resources().skill(other) {
-                CommandAction::Input(skill.expand_async(arg).await?)
+            } else if session.skills_config().enabled
+                && let Some(skill) = session.resources().skill(other).cloned()
+                && !skill.disable_slash_command
+            {
+                CommandAction::Input(session.expand_skill_for_command(&skill, arg).await?)
             } else if let Some(template) = session.resources().template(other) {
                 CommandAction::Input(template.render_args(arg))
             } else {

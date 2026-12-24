@@ -375,6 +375,26 @@ fn verify_skill_file_path(
         ));
     }
 
+    let canonical_md = fs::canonicalize(skill_md).map_err(|err| {
+        LoomError::new(
+            ErrorKind::Internal,
+            format!(
+                "failed to resolve skill `{skill_name}` file {}: {err}",
+                skill_md.display()
+            ),
+        )
+    })?;
+    if canonical_md != skill_md {
+        return Err(LoomError::new(
+            ErrorKind::Config,
+            format!(
+                "skill `{skill_name}` path {} resolved to unexpected canonical path {} (possible ancestor symbolic link swap)",
+                skill_md.display(),
+                canonical_md.display()
+            ),
+        ));
+    }
+
     if let Some(root) = bundle_root {
         let canonical_root = fs::canonicalize(root).map_err(|err| {
             LoomError::new(
@@ -385,15 +405,16 @@ fn verify_skill_file_path(
                 ),
             )
         })?;
-        let canonical_md = fs::canonicalize(skill_md).map_err(|err| {
-            LoomError::new(
-                ErrorKind::Internal,
+        if canonical_root != root {
+            return Err(LoomError::new(
+                ErrorKind::Config,
                 format!(
-                    "failed to resolve skill `{skill_name}` file {}: {err}",
-                    skill_md.display()
+                    "skill `{skill_name}` directory {} resolved to unexpected canonical path {} (possible ancestor symbolic link swap)",
+                    root.display(),
+                    canonical_root.display()
                 ),
-            )
-        })?;
+            ));
+        }
         if !canonical_md.starts_with(&canonical_root) {
             return Err(LoomError::new(
                 ErrorKind::Config,
@@ -506,7 +527,7 @@ pub fn expand_skill_args(body: &str, args: &str) -> String {
             }
             b'`' => {
                 let run_len = count_run(bytes, i, b'`');
-                if let Some(close_end) = find_closing_backtick_run(bytes, i + run_len, run_len) {
+                if let Some(close_end) = find_closing_backtick_run(body, i + run_len, run_len) {
                     out.push_str(&body[i..close_end]);
                     i = close_end;
                 } else {
@@ -616,16 +637,35 @@ fn is_closing_fence(line: &str, fence_char: u8, min_len: usize) -> bool {
         .all(|&b| b == b' ' || b == b'\t')
 }
 
-fn find_closing_backtick_run(bytes: &[u8], mut pos: usize, target_len: usize) -> Option<usize> {
+fn find_closing_backtick_run(body: &str, mut pos: usize, target_len: usize) -> Option<usize> {
+    let bytes = body.as_bytes();
     while pos < bytes.len() {
-        if bytes[pos] == b'`' {
-            let run = count_run(bytes, pos, b'`');
-            if run == target_len {
-                return Some(pos + run);
+        match bytes[pos] {
+            b'\n' => {
+                pos += 1;
+                if pos >= bytes.len() {
+                    return None;
+                }
+                let line_end = next_line_end(bytes, pos);
+                let stripped = strip_line_ending(&body[pos..line_end]);
+                // Inline code spans never cross paragraph boundaries (blank
+                // lines) or fenced code block delimiters.
+                if stripped.bytes().all(|b| b == b' ' || b == b'\t')
+                    || parse_opening_fence(body, pos).is_some()
+                {
+                    return None;
+                }
             }
-            pos += run;
-        } else {
-            pos += 1;
+            b'`' => {
+                let run = count_run(bytes, pos, b'`');
+                if run == target_len {
+                    return Some(pos + run);
+                }
+                pos += run;
+            }
+            _ => {
+                pos += 1;
+            }
         }
     }
     None

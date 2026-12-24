@@ -5,6 +5,31 @@ use crate::model::{SKILL_PATH_GUIDANCE, Skill};
 use crate::options::SkillsMetadataRender;
 use crate::validate::normalize_skill_description;
 
+/// Strategy trait for rendering the S0 skill metadata index.
+///
+/// Secondary hosts may supply a custom implementation to override formatting,
+/// filtering, or degradation policy without modifying the runtime loop.
+pub trait SkillIndexRenderer: Send + Sync {
+    fn render(&self, skills: &[Skill], max_bytes: Option<usize>) -> SkillsMetadataRender;
+}
+
+/// Default deterministic S0 skill metadata index renderer delegating to
+/// two-phase fair degradation (`full -> name-only -> omitted`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DefaultSkillIndexRenderer;
+
+impl DefaultSkillIndexRenderer {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl SkillIndexRenderer for DefaultSkillIndexRenderer {
+    fn render(&self, skills: &[Skill], max_bytes: Option<usize>) -> SkillsMetadataRender {
+        render_skills_metadata(skills, max_bytes)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EntryState {
     Full,
@@ -220,16 +245,27 @@ pub(crate) fn render_skills_metadata(
     let mut layout = compute_layout(&entries);
 
     if let Some(budget) = max_bytes {
-        // Phase 1: degrade `full -> name-only` picking maximum byte savings,
-        // tie-breaking by ascending name (earlier index in sorted `entries`).
+        // First pass: degrade `full -> name-only` picking maximum true byte
+        // savings (including dropping `SKILL_PATH_GUIDANCE` when degrading the
+        // sole remaining full directory-backed entry), tie-breaking by
+        // ascending name (earlier index in sorted `entries`).
+        let guidance_bonus = SKILL_PATH_GUIDANCE.len() + 2;
         while layout.total_bytes > budget {
+            let full_dir_count = entries
+                .iter()
+                .filter(|entry| entry.state == EntryState::Full && entry.has_directory)
+                .count();
+            let candidate_savings = |entry: &IndexEntry| {
+                entry.degradation_savings()
+                    + usize::from(entry.has_directory && full_dir_count == 1) * guidance_bonus
+            };
             let next = entries
                 .iter()
                 .enumerate()
                 .filter(|(_, entry)| entry.state == EntryState::Full)
                 .max_by(|(idx_a, a), (idx_b, b)| {
-                    a.degradation_savings()
-                        .cmp(&b.degradation_savings())
+                    candidate_savings(a)
+                        .cmp(&candidate_savings(b))
                         .then_with(|| idx_b.cmp(idx_a))
                 })
                 .map(|(idx, _)| idx);
@@ -453,5 +489,51 @@ mod tests {
         let body_two = omit_two.body.unwrap();
         assert!(!body_two.contains("- aaaa"), "{body_two}");
         assert!(body_two.lines().any(|l| l == "- bbbb"), "{body_two}");
+    }
+
+    #[test]
+    fn default_skill_index_renderer_matches_render_skills_metadata() {
+        let skills = vec![
+            disk_skill("alpha", "First skill"),
+            inline_skill("beta", "Second skill"),
+        ];
+        let renderer: &dyn SkillIndexRenderer = &DefaultSkillIndexRenderer;
+        assert_eq!(
+            renderer.render(&skills, None),
+            render_skills_metadata(&skills, None)
+        );
+        assert_eq!(
+            renderer.render(&skills, Some(80)),
+            render_skills_metadata(&skills, Some(80))
+        );
+        assert_eq!(
+            renderer.render(&skills, Some(0)),
+            render_skills_metadata(&skills, Some(0))
+        );
+    }
+
+    #[test]
+    fn degrades_last_directory_skill_first_when_dropping_guidance_saves_more_bytes() {
+        // `disk-short` saves only 36 bytes on its own line, but because it is
+        // the sole Full directory-backed entry, degrading it also drops
+        // `SKILL_PATH_GUIDANCE` (+127 bytes), saving 163 bytes total vs 47
+        // bytes for `inline-med`. Under a 160-byte budget, degrading
+        // `disk-short` alone fits (155 bytes) while keeping `inline-med` full.
+        let skills = vec![
+            disk_skill("disk-short", "hi"),
+            inline_skill("inline-med", &"m".repeat(45)),
+        ];
+        let rendered = render_skills_metadata(&skills, Some(160));
+        assert_eq!(rendered.included_count, 2);
+        assert_eq!(rendered.degraded_count, 1);
+        assert_eq!(rendered.omitted_count, 0);
+        assert!(rendered.total_bytes <= 160, "{}", rendered.total_bytes);
+        let body = rendered.body.expect("rendered body");
+        assert!(!body.contains(SKILL_PATH_GUIDANCE), "{body}");
+        assert!(body.lines().any(|l| l == "- disk-short"), "{body}");
+        assert!(
+            body.contains(&format!("- inline-med: {}", "m".repeat(45))),
+            "{body}"
+        );
     }
 }

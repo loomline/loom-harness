@@ -346,6 +346,7 @@ fn template_render_handles_unclosed_placeholder() {
         body: "start {{unclosed".to_string(),
         source: ResourceSource::User,
         path: PathBuf::from("raw.md"),
+        filter_scope: None,
     };
     let values = BTreeMap::new();
     assert_eq!(template.render(&values), "start {{unclosed");
@@ -359,6 +360,7 @@ fn template_render_args_substitutes_positionals_and_defaults() {
         body: "Hello $1 and ${2} from ${3:-the team}: ${4:-fallback}".to_string(),
         source: ResourceSource::User,
         path: PathBuf::from("greet.md"),
+        filter_scope: None,
     };
 
     assert_eq!(
@@ -387,6 +389,7 @@ fn template_render_args_preserves_unknown_placeholders_and_text() {
         body: "keep $0 ${0} $ ${x} {{name}} and $1!".to_string(),
         source: ResourceSource::User,
         path: PathBuf::from("raw.md"),
+        filter_scope: None,
     };
     assert_eq!(
         template.render_args("arg"),
@@ -399,6 +402,7 @@ fn template_render_args_preserves_unknown_placeholders_and_text() {
         body: "a ${1 b $".to_string(),
         source: ResourceSource::User,
         path: PathBuf::from("unclosed.md"),
+        filter_scope: None,
     };
     assert_eq!(unclosed.render_args("x"), "a ${1 b $");
 }
@@ -411,6 +415,7 @@ fn template_render_args_supports_braced_multi_digit_and_single_digit_bare() {
         body: "${10} ${11:-default} ${12:-fallback} [$10] [$1] $10".to_string(),
         source: ResourceSource::User,
         path: PathBuf::from("multi.md"),
+        filter_scope: None,
     };
     let args = "a b c d e f g h i tenth eleventh";
     assert_eq!(
@@ -424,6 +429,7 @@ fn template_render_args_supports_braced_multi_digit_and_single_digit_bare() {
         body: "[${10}] [${11:-default}] [$10] [$1] $10".to_string(),
         source: ResourceSource::User,
         path: PathBuf::from("missing.md"),
+        filter_scope: None,
     };
     assert_eq!(
         missing.render_args("only"),
@@ -436,6 +442,7 @@ fn template_render_args_supports_braced_multi_digit_and_single_digit_bare() {
         body: "keep ${999999999999999999999999999999} and ${10}".to_string(),
         source: ResourceSource::User,
         path: PathBuf::from("huge.md"),
+        filter_scope: None,
     };
     assert_eq!(
         huge.render_args(

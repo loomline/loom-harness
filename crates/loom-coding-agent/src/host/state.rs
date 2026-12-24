@@ -650,13 +650,19 @@ impl CodingHostState {
                 .iter()
                 .map(|tool| loom_core::ToolDefinition::from(&tool.spec()))
                 .collect();
-            let prompt = crate::prompt::system_prompt_for_with_trust_and_config_dir_and_budget(
+            let skills_body = if session.skills_config().enabled
+                && session.toolkit().origin_of("skill").is_some()
+            {
+                session.render_skills_metadata().body
+            } else {
+                None
+            };
+            let prompt = crate::prompt::system_prompt_for_with_trust_and_config_dir_and_skills_body(
                 &self.inner.workspace,
                 &definitions,
-                session.resources(),
                 config.trust_project,
                 self.inner.services.config_dir(),
-                config.resolved_skills_metadata_max_bytes(),
+                skills_body.as_deref(),
             );
             Some(prompt.sections)
         };
@@ -738,13 +744,18 @@ impl CodingHostState {
                 .iter()
                 .map(|(tool, _)| loom_core::ToolDefinition::from(&tool.spec()))
                 .collect();
-            let prompt = crate::prompt::system_prompt_for_with_trust_and_config_dir_and_budget(
+            let skills_body = if view.toolkit.origin_of("skill").is_some() {
+                view.resources
+                    .skills_metadata_body_with_budget(config.resolved_skills_metadata_max_bytes())
+            } else {
+                None
+            };
+            let prompt = crate::prompt::system_prompt_for_with_trust_and_config_dir_and_skills_body(
                 &self.inner.workspace,
                 &definitions,
-                view.resources,
                 config.trust_project,
                 self.inner.services.config_dir(),
-                config.resolved_skills_metadata_max_bytes(),
+                skills_body.as_deref(),
             );
             Some(prompt.sections)
         };

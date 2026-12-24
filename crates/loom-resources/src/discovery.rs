@@ -262,6 +262,7 @@ fn collect_templates(
             body: contribution.body,
             source: ResourceSource::Extension,
             path: extension_path(),
+            filter_scope: None,
         });
     }
 }
@@ -315,6 +316,7 @@ fn collect_themes(
             data: contribution.data,
             source: ResourceSource::Extension,
             path: extension_path(),
+            filter_scope: None,
         });
     }
 }

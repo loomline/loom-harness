@@ -92,6 +92,7 @@ fn hooks_run_in_order_and_later_contributions_override() {
             body: "base".to_string(),
             source: ResourceSource::Project,
             path: PathBuf::from("/virtual/same.md"),
+            filter_scope: None,
         }],
         themes: vec![Theme {
             name: "same".to_string(),
@@ -99,6 +100,7 @@ fn hooks_run_in_order_and_later_contributions_override() {
             data: json!({"from": "base"}),
             source: ResourceSource::User,
             path: PathBuf::from("/virtual/same.json"),
+            filter_scope: None,
         }],
         errors: Vec::new(),
         diagnostics: Vec::new(),
@@ -371,6 +373,7 @@ fn filter_applies_to_base_and_extension_contributions_by_source_scope() {
                 body: "drop".to_string(),
                 source: ResourceSource::Project,
                 path: PathBuf::from("/p/drop.md"),
+                filter_scope: None,
             },
             PromptTemplate {
                 name: "proj-keep-prompt".to_string(),
@@ -378,6 +381,7 @@ fn filter_applies_to_base_and_extension_contributions_by_source_scope() {
                 body: "keep".to_string(),
                 source: ResourceSource::Project,
                 path: PathBuf::from("/p/keep.md"),
+                filter_scope: None,
             },
         ],
         themes: vec![Theme {
@@ -386,6 +390,7 @@ fn filter_applies_to_base_and_extension_contributions_by_source_scope() {
             data: json!({"x": 1}),
             source: ResourceSource::User,
             path: PathBuf::from("/u/theme.json"),
+            filter_scope: None,
         }],
         errors: vec![ResourceError::new("/base", "kept")],
         diagnostics: Vec::new(),

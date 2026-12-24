@@ -28,6 +28,7 @@ fn template(name: &str, source: ResourceSource) -> PromptTemplate {
         body: format!("{name} body"),
         source,
         path: PathBuf::from(format!("/virtual/{name}.md")),
+        filter_scope: None,
     }
 }
 
@@ -38,6 +39,7 @@ fn theme(name: &str, source: ResourceSource) -> Theme {
         data: json!({"x": 1}),
         source,
         path: PathBuf::from(format!("/virtual/{name}.json")),
+        filter_scope: None,
     }
 }
 
@@ -303,4 +305,145 @@ fn scope_mapping_and_apply_filter_all_resource_kinds() {
     package_filter.apply(&mut bundled_set, ResourceScope::Bundled);
     let remaining: Vec<&str> = bundled_set.themes.iter().map(|t| t.name.as_str()).collect();
     assert_eq!(remaining, vec!["bundled-ok"]);
+}
+
+#[test]
+fn package_and_bundled_templates_and_themes_preserve_filter_scope_across_apply_and_resolve() {
+    use loom_resources::{
+        load_package_resources_with_origin, resolve_template_candidates, resolve_theme_candidates,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let pkg_dir = dir.path().join("pkg");
+    let builtin_dir = dir.path().join("builtin");
+    std::fs::create_dir_all(pkg_dir.join("prompts")).unwrap();
+    std::fs::create_dir_all(pkg_dir.join("themes")).unwrap();
+    std::fs::create_dir_all(builtin_dir.join("prompts")).unwrap();
+    std::fs::create_dir_all(builtin_dir.join("themes")).unwrap();
+
+    std::fs::write(pkg_dir.join("prompts/pkg-prompt.md"), "Package prompt").unwrap();
+    std::fs::write(
+        pkg_dir.join("themes/pkg-theme.json"),
+        r#"{"name":"pkg-theme","accent":"blue"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        builtin_dir.join("prompts/builtin-prompt.md"),
+        "Builtin prompt",
+    )
+    .unwrap();
+    std::fs::write(
+        builtin_dir.join("themes/builtin-theme.json"),
+        r#"{"name":"builtin-theme","accent":"green"}"#,
+    )
+    .unwrap();
+
+    let pkg_set = load_package_resources_with_origin(
+        &pkg_dir,
+        &[],
+        &["prompts/pkg-prompt.md".to_string()],
+        &["themes/pkg-theme.json".to_string()],
+        SkillOriginScope::UserPackage,
+        Some("demo-pkg"),
+    );
+    let builtin_set = load_package_resources_with_origin(
+        &builtin_dir,
+        &[],
+        &["prompts/builtin-prompt.md".to_string()],
+        &["themes/builtin-theme.json".to_string()],
+        SkillOriginScope::Builtin,
+        Some("builtin-pkg"),
+    );
+
+    assert_eq!(
+        pkg_set.templates[0].effective_filter_scope(),
+        ResourceScope::Package
+    );
+    assert_eq!(
+        pkg_set.themes[0].effective_filter_scope(),
+        ResourceScope::Package
+    );
+    assert_eq!(
+        builtin_set.templates[0].effective_filter_scope(),
+        ResourceScope::Bundled
+    );
+    assert_eq!(
+        builtin_set.themes[0].effective_filter_scope(),
+        ResourceScope::Bundled
+    );
+
+    let user_prompt = template("user-prompt", ResourceSource::User);
+    let user_theme = theme("user-theme", ResourceSource::User);
+
+    // `-package:*` and `-bundled:*` exclude package/bundled templates and themes while preserving user resources.
+    let drop_pkg_and_bundled = parse(&["-package:*", "-bundled:*"]);
+    let mut combined = ResourceSet {
+        templates: vec![
+            user_prompt.clone(),
+            pkg_set.templates[0].clone(),
+            builtin_set.templates[0].clone(),
+        ],
+        themes: vec![
+            user_theme.clone(),
+            pkg_set.themes[0].clone(),
+            builtin_set.themes[0].clone(),
+        ],
+        ..ResourceSet::default()
+    };
+    drop_pkg_and_bundled.apply(&mut combined, ResourceScope::All);
+    assert_eq!(
+        combined
+            .templates
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["user-prompt"]
+    );
+    assert_eq!(
+        combined
+            .themes
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["user-theme"]
+    );
+
+    // `+user:prompts/only-*` allowlists ONLY `User` prompts, leaving `Package` and `Bundled` prompts unaffected.
+    let user_allowlist = parse(&["+user:prompts/only-*"]);
+    let mut diags = Vec::new();
+    let resolved_templates = resolve_template_candidates(
+        vec![
+            template("only-keep", ResourceSource::User),
+            template("user-drop", ResourceSource::User),
+            pkg_set.templates[0].clone(),
+            builtin_set.templates[0].clone(),
+        ],
+        &user_allowlist,
+        &mut diags,
+    );
+    assert_eq!(
+        resolved_templates
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["builtin-prompt", "only-keep", "pkg-prompt"]
+    );
+
+    // `resolve_theme_candidates` also honors stamped `Package` / `Bundled` scopes.
+    let resolved_themes = resolve_theme_candidates(
+        vec![
+            user_theme,
+            pkg_set.themes[0].clone(),
+            builtin_set.themes[0].clone(),
+        ],
+        &drop_pkg_and_bundled,
+        &mut diags,
+    );
+    assert_eq!(
+        resolved_themes
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["user-theme"]
+    );
 }

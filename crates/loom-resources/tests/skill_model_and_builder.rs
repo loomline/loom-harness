@@ -634,3 +634,206 @@ fn scoped_filters_match_package_and_bundled_origins_end_to_end() {
     let names: Vec<&str> = set.skills.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, vec!["user-skill", "proj-skill"]);
 }
+
+#[test]
+fn virtual_resources_rejects_malicious_keys_and_enforces_entry_and_byte_caps() {
+    use loom_resources::{
+        InlineSkillInput, MAX_VIRTUAL_RESOURCE_BYTES, MAX_VIRTUAL_RESOURCE_ENTRIES, SkillBuilder,
+    };
+
+    assert_eq!(MAX_VIRTUAL_RESOURCE_ENTRIES, 64);
+    assert_eq!(MAX_VIRTUAL_RESOURCE_BYTES, 64 * 1024);
+
+    let bad_keys = [
+        "",
+        "   ",
+        "/etc/passwd",
+        "\\windows\\system32",
+        "..",
+        "../secret.md",
+        "references/../secret.md",
+        "references\\..\\secret.md",
+        ".",
+        "references/bad\nname.md",
+        "references/bad\rname.md",
+        "references/bad\0name.md",
+        "references/bad\tname.md",
+    ];
+
+    for bad_key in bad_keys {
+        let mut vr = BTreeMap::new();
+        vr.insert(bad_key.to_string(), "content".to_string());
+
+        let inline_res = SkillBuilder::from_inline(
+            InlineSkillInput {
+                name: "bad-vr".to_string(),
+                description: "Bad virtual resource".to_string(),
+                body: "body".to_string(),
+                virtual_resources: vr.clone(),
+                ..InlineSkillInput::default()
+            },
+            SkillOrigin::inline(SkillOriginScope::Extension, "ext"),
+        );
+        assert!(
+            inline_res.is_err(),
+            "from_inline must reject virtual_resources key {bad_key:?}"
+        );
+
+        let struct_res = SkillBuilder::from_structured_metadata(
+            "bad-vr".to_string(),
+            "body".to_string(),
+            json!({
+                "description": "Bad virtual resource",
+                "virtual_resources": { bad_key: "content" }
+            }),
+            BTreeMap::new(),
+            SkillOrigin::inline(SkillOriginScope::Extension, "ext"),
+        );
+        assert!(
+            struct_res.is_err(),
+            "from_structured_metadata must reject virtual_resources key {bad_key:?}"
+        );
+    }
+
+    // Too many entries (> MAX_VIRTUAL_RESOURCE_ENTRIES) rejected in both paths.
+    let mut too_many = BTreeMap::new();
+    for i in 0..=MAX_VIRTUAL_RESOURCE_ENTRIES {
+        too_many.insert(format!("references/file-{i}.md"), "x".to_string());
+    }
+    assert!(
+        SkillBuilder::from_inline(
+            InlineSkillInput {
+                name: "many-vr".to_string(),
+                description: "Too many".to_string(),
+                body: "body".to_string(),
+                virtual_resources: too_many.clone(),
+                ..InlineSkillInput::default()
+            },
+            SkillOrigin::inline(SkillOriginScope::Extension, "ext"),
+        )
+        .is_err()
+    );
+    assert!(
+        SkillBuilder::from_structured_metadata(
+            "many-vr".to_string(),
+            "body".to_string(),
+            json!({"description": "Too many"}),
+            too_many,
+            SkillOrigin::inline(SkillOriginScope::Extension, "ext"),
+        )
+        .is_err()
+    );
+
+    // Total bytes exceeding MAX_VIRTUAL_RESOURCE_BYTES rejected in both paths.
+    let mut too_big = BTreeMap::new();
+    too_big.insert(
+        "references/big.md".to_string(),
+        "a".repeat(MAX_VIRTUAL_RESOURCE_BYTES),
+    );
+    assert!(
+        SkillBuilder::from_inline(
+            InlineSkillInput {
+                name: "big-vr".to_string(),
+                description: "Too big".to_string(),
+                body: "body".to_string(),
+                virtual_resources: too_big.clone(),
+                ..InlineSkillInput::default()
+            },
+            SkillOrigin::inline(SkillOriginScope::Extension, "ext"),
+        )
+        .is_err()
+    );
+    assert!(
+        SkillBuilder::from_structured_metadata(
+            "big-vr".to_string(),
+            "body".to_string(),
+            json!({"description": "Too big"}),
+            too_big,
+            SkillOrigin::inline(SkillOriginScope::Extension, "ext"),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn from_inline_matches_frontmatter_metadata_extra_and_allowed_tools_normalization() {
+    use loom_resources::{InlineSkillInput, SkillBuilder};
+
+    // Blank metadata key must be rejected just like YAML/JSON paths.
+    let mut blank_meta = BTreeMap::new();
+    blank_meta.insert("   ".to_string(), "val".to_string());
+    assert!(
+        SkillBuilder::from_inline(
+            InlineSkillInput {
+                name: "blank-meta".to_string(),
+                description: "Desc".to_string(),
+                body: "body".to_string(),
+                metadata: blank_meta,
+                ..InlineSkillInput::default()
+            },
+            SkillOrigin::inline(SkillOriginScope::User, "blank-meta"),
+        )
+        .is_err()
+    );
+
+    // `allowed_tools` entries are trimmed, empty strings dropped, and all-empty collapses to None.
+    let built_trimmed = SkillBuilder::from_inline(
+        InlineSkillInput {
+            name: "norm-tools".to_string(),
+            description: "Desc".to_string(),
+            body: "body".to_string(),
+            allowed_tools: Some(vec![
+                "  read  ".to_string(),
+                "   ".to_string(),
+                "".to_string(),
+                "grep".to_string(),
+            ]),
+            ..InlineSkillInput::default()
+        },
+        SkillOrigin::inline(SkillOriginScope::User, "norm-tools"),
+    )
+    .unwrap();
+    assert_eq!(
+        built_trimmed.skill.allowed_tools,
+        Some(vec!["read".to_string(), "grep".to_string()])
+    );
+
+    let built_empty = SkillBuilder::from_inline(
+        InlineSkillInput {
+            name: "empty-tools".to_string(),
+            description: "Desc".to_string(),
+            body: "body".to_string(),
+            allowed_tools: Some(vec!["   ".to_string(), "".to_string()]),
+            ..InlineSkillInput::default()
+        },
+        SkillOrigin::inline(SkillOriginScope::User, "empty-tools"),
+    )
+    .unwrap();
+    assert_eq!(built_empty.skill.allowed_tools, None);
+
+    // Nested JSON objects in `input.extra` are canonicalized deterministically.
+    let mut obj_a = serde_json::Map::new();
+    obj_a.insert("z".to_string(), json!(1));
+    obj_a.insert("a".to_string(), json!(2));
+    let mut extra_a = BTreeMap::new();
+    extra_a.insert("nested".to_string(), serde_json::Value::Object(obj_a));
+
+    let built_a = SkillBuilder::from_inline(
+        InlineSkillInput {
+            name: "extra-canon".to_string(),
+            description: "Desc".to_string(),
+            body: "body".to_string(),
+            extra: extra_a,
+            ..InlineSkillInput::default()
+        },
+        SkillOrigin::inline(SkillOriginScope::User, "extra-canon"),
+    )
+    .unwrap();
+    let keys: Vec<&str> = built_a.skill.extra["nested"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(keys, vec!["a", "z"]);
+}

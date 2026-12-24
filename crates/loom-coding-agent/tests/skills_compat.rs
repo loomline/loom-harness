@@ -2,9 +2,11 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use loom_coding_agent::config::{Config, ResourcesSettings};
+use loom_coding_agent::config::{BuiltinsSettings, Config, ResourcesSettings};
 use loom_coding_agent::frontend::repl::{CommandAction, handle_command};
 use loom_coding_agent::session::{CodingSession, SessionOptions};
+use loom_core::ErrorKind;
+use loom_subagent::SubagentDefinition;
 use loom_testing::ScriptedProvider;
 use tempfile::tempdir;
 
@@ -458,4 +460,303 @@ fn skills_metadata_max_bytes_merge_only_narrows_and_never_widens_to_unbounded() 
         merge(Some(0), Some(default_cap + 8192)).resolved_skills_metadata_max_bytes(),
         Some(default_cap + 8192)
     );
+}
+
+#[tokio::test]
+async fn skill_load_cache_survives_model_switch_rebuild_in_coding_session() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    let config_dir = dir.path().join("config");
+    fs::create_dir_all(&workspace).unwrap();
+
+    write_file(
+        &config_dir.join("skills/release/SKILL.md"),
+        "---\nname: release\ndescription: Release verification steps\n---\nRUN FULL RELEASE CHECKLIST\n",
+    );
+
+    let config = Config {
+        model: Some("claude-sonnet-4-5".to_string()),
+        provider: Some("anthropic".to_string()),
+        resources: ResourcesSettings {
+            include_agents_skills: Some(false),
+            ..Default::default()
+        },
+        ..Config::default()
+    };
+
+    let mut session = CodingSession::new_with_options(
+        &workspace,
+        config,
+        Arc::new(ScriptedProvider::new(vec![])),
+        SessionOptions::new()
+            .with_config_dir(&config_dir)
+            .without_extensions(),
+    )
+    .unwrap();
+
+    let first_tool = session
+        .tools()
+        .iter()
+        .find(|t| t.name() == "skill")
+        .cloned()
+        .expect("SkillTool must be registered");
+    let first = first_tool
+        .execute(
+            serde_json::json!({"name": "release"}),
+            loom_core::ToolContext::default(),
+        )
+        .await;
+    assert!(!first.is_error);
+    let first_text: String = first
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            loom_core::ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        first_text.contains("RUN FULL RELEASE CHECKLIST"),
+        "{first_text}"
+    );
+
+    // Switching models rebuilds the agent and base tools (producing a fresh
+    // SkillTool wrapper); the underlying session SkillLoadCache must remain
+    // intact rather than being wiped on rebuild.
+    session.switch_model("gpt-4o-mini").unwrap();
+
+    let second_tool = session
+        .tools()
+        .iter()
+        .find(|t| t.name() == "skill")
+        .cloned()
+        .expect("SkillTool must remain registered after model switch");
+    assert!(
+        !Arc::ptr_eq(&first_tool, &second_tool),
+        "switch_model must rebuild base tools"
+    );
+    let second = second_tool
+        .execute(
+            serde_json::json!({"name": "release"}),
+            loom_core::ToolContext::default(),
+        )
+        .await;
+    assert!(!second.is_error);
+    let second_text: String = second
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            loom_core::ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        second_text.contains("already loaded in this session"),
+        "expected deduplicated response after rebuild_agent, got: {second_text}"
+    );
+}
+
+#[tokio::test]
+async fn coding_session_omits_s0_skills_when_skill_tool_disabled_by_builtins_or_profile() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    let config_dir = dir.path().join("config");
+    fs::create_dir_all(&workspace).unwrap();
+
+    write_file(
+        &config_dir.join("skills/deploy/SKILL.md"),
+        "---\nname: deploy\ndescription: Deploy release artifacts\n---\nDEPLOY BODY\n",
+    );
+
+    // Case 1: `[builtins] disabled = ["tool:skill"]` removes SkillTool and S0 `# Skills`.
+    let disabled_config = Config {
+        model: Some("claude-sonnet-4-5".to_string()),
+        provider: Some("anthropic".to_string()),
+        builtins: BuiltinsSettings {
+            disabled: vec!["tool:skill".to_string()],
+        },
+        resources: ResourcesSettings {
+            include_agents_skills: Some(false),
+            ..Default::default()
+        },
+        ..Config::default()
+    };
+    let disabled_provider = Arc::new(ScriptedProvider::new(vec![vec![
+        loom_core::ModelEvent::Message(loom_core::Message::assistant_text("ok")),
+    ]]));
+    let mut disabled_session = CodingSession::new_with_options(
+        &workspace,
+        disabled_config,
+        disabled_provider.clone(),
+        SessionOptions::new()
+            .with_config_dir(&config_dir)
+            .without_extensions(),
+    )
+    .unwrap();
+    assert!(disabled_session.toolkit().origin_of("skill").is_none());
+    disabled_session
+        .run_turn("hello", loom_core::CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap();
+    let req = &disabled_provider.requests()[0];
+    let system = req.system.as_deref().unwrap_or_default();
+    assert!(
+        !system.contains("# Skills"),
+        "S0 must omit # Skills when tool:skill is disabled: {system}"
+    );
+    assert!(!req.tools.iter().any(|t| t.name == "skill"));
+
+    // Case 2 & 3: `--agent` profile stripping `"skill"` via `disallowed_tools` or `tools`.
+    let normal_config = Config {
+        model: Some("claude-sonnet-4-5".to_string()),
+        provider: Some("anthropic".to_string()),
+        resources: ResourcesSettings {
+            include_agents_skills: Some(false),
+            ..Default::default()
+        },
+        ..Config::default()
+    };
+    let profile_provider = Arc::new(ScriptedProvider::new(vec![
+        vec![loom_core::ModelEvent::Message(
+            loom_core::Message::assistant_text("ok-disallowed"),
+        )],
+        vec![loom_core::ModelEvent::Message(
+            loom_core::Message::assistant_text("ok-allowlist"),
+        )],
+    ]));
+    let mut session = CodingSession::new_with_options(
+        &workspace,
+        normal_config,
+        profile_provider.clone(),
+        SessionOptions::new()
+            .with_config_dir(&config_dir)
+            .without_extensions(),
+    )
+    .unwrap();
+    assert!(session.toolkit().origin_of("skill").is_some());
+
+    let mut disallow_profile = SubagentDefinition::named("no-skill");
+    disallow_profile.disallowed_tools = vec!["skill".to_string()];
+    session.apply_profile(&disallow_profile, false).unwrap();
+    assert!(session.toolkit().origin_of("skill").is_none());
+    session
+        .run_turn(
+            "check disallow",
+            loom_core::CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    let req_disallow = &profile_provider.requests()[0];
+    let system_disallow = req_disallow.system.as_deref().unwrap_or_default();
+    assert!(
+        !system_disallow.contains("# Skills"),
+        "S0 must omit # Skills when profile disallows skill: {system_disallow}"
+    );
+
+    let mut allowlist_profile = SubagentDefinition::named("read-only-tools");
+    allowlist_profile.tools = Some(vec!["read".to_string()]);
+    session.apply_profile(&allowlist_profile, false).unwrap();
+    assert!(session.toolkit().origin_of("skill").is_none());
+    session
+        .run_turn(
+            "check allowlist",
+            loom_core::CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    let req_allowlist = &profile_provider.requests()[1];
+    let system_allowlist = req_allowlist.system.as_deref().unwrap_or_default();
+    assert!(
+        !system_allowlist.contains("# Skills"),
+        "S0 must omit # Skills when profile tool allowlist omits skill: {system_allowlist}"
+    );
+}
+
+#[tokio::test]
+async fn coding_session_enforces_disable_slash_command_across_command_infos_run_command_and_repl() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    let config_dir = dir.path().join("config");
+    fs::create_dir_all(&workspace).unwrap();
+
+    write_file(
+        &config_dir.join("skills/model-only/SKILL.md"),
+        "---\nname: model-only\ndescription: Model only skill\ndisable-slash-command: true\n---\nMODEL ONLY BODY\n",
+    );
+    write_file(
+        &config_dir.join("skills/slash-ok/SKILL.md"),
+        "---\nname: slash-ok\ndescription: Slash allowed skill\n---\nSLASH OK BODY $1\n",
+    );
+
+    let config = Config {
+        model: Some("claude-sonnet-4-5".to_string()),
+        provider: Some("anthropic".to_string()),
+        resources: ResourcesSettings {
+            include_agents_skills: Some(false),
+            ..Default::default()
+        },
+        ..Config::default()
+    };
+
+    let mut session = CodingSession::new_with_options(
+        &workspace,
+        config,
+        Arc::new(ScriptedProvider::new(vec![])),
+        SessionOptions::new()
+            .with_config_dir(&config_dir)
+            .without_extensions(),
+    )
+    .unwrap();
+
+    // 1. command_infos omits disable-slash-command skills while keeping normal ones.
+    let infos = session.command_infos();
+    assert!(
+        !infos.iter().any(|info| info.name == "skill:model-only"),
+        "command_infos must omit disable-slash-command skills: {infos:?}"
+    );
+    assert!(infos.iter().any(|info| info.name == "skill:slash-ok"));
+
+    // 2. run_command rejects both `skill:<name>` and bare `<name>` for disable-slash-command.
+    let prefix_err = session
+        .run_command("skill:model-only", "")
+        .await
+        .unwrap_err();
+    assert_eq!(prefix_err.kind, ErrorKind::InvalidRequest);
+    assert!(
+        prefix_err.message.contains("disable-slash-command"),
+        "{prefix_err}"
+    );
+
+    let bare_err = session.run_command("model-only", "").await.unwrap_err();
+    assert_eq!(bare_err.kind, ErrorKind::NotFound);
+
+    let ok_out = session.run_command("skill:slash-ok", "arg1").await.unwrap();
+    assert!(ok_out.contains("SLASH OK BODY arg1"), "{ok_out}");
+
+    // 3. REPL handle_command enforces disable-slash-command for both `/skill:<name>` and `/<name>`.
+    let repl_prefix_err = handle_command(&mut session, "/skill:model-only")
+        .await
+        .unwrap_err();
+    assert_eq!(repl_prefix_err.kind, ErrorKind::InvalidRequest);
+    assert!(
+        repl_prefix_err.message.contains("disable-slash-command"),
+        "{repl_prefix_err}"
+    );
+
+    match handle_command(&mut session, "/model-only").await.unwrap() {
+        CommandAction::Output(msg) => assert!(msg.contains("unknown command"), "{msg}"),
+        other => panic!("expected unknown command output for disabled slash skill, got {other:?}"),
+    }
+
+    match handle_command(&mut session, "/skill:slash-ok arg2")
+        .await
+        .unwrap()
+    {
+        CommandAction::Input(text) => assert!(text.contains("SLASH OK BODY arg2"), "{text}"),
+        other => panic!("expected Input action for enabled slash skill, got {other:?}"),
+    }
 }

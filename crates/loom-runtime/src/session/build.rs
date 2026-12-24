@@ -321,10 +321,14 @@ impl RuntimeSession {
         }
         if !self.config.is_middleware_disabled("compaction") {
             if let Some(handler) = &self.hook_config.compaction_handler {
+                let wrapped = Arc::new(super::skills::CacheClearingCompactionHandler::new(
+                    Arc::clone(handler),
+                    Arc::clone(&self.skill_load_cache),
+                ));
                 layers.push(MiddlewareLayer::new(
                     MiddlewareSlot::Compaction,
                     "compaction",
-                    Arc::new(CompactionMiddleware::new(Arc::clone(handler))),
+                    Arc::new(CompactionMiddleware::new(wrapped)),
                 ));
             } else if self.hook_config.session_compaction {
                 let summarizer = self.services.summarizer(
@@ -344,10 +348,14 @@ impl RuntimeSession {
                     )
                     .with_middlewares(resolver),
                 );
+                let wrapped = Arc::new(super::skills::CacheClearingCompactionHandler::new(
+                    handler,
+                    Arc::clone(&self.skill_load_cache),
+                ));
                 layers.push(MiddlewareLayer::new(
                     MiddlewareSlot::Compaction,
                     "compaction",
-                    Arc::new(CompactionMiddleware::new(handler)),
+                    Arc::new(CompactionMiddleware::new(wrapped)),
                 ));
             }
         }
@@ -437,6 +445,9 @@ impl RuntimeSession {
                 config: &self.config,
                 resolved: &self.resolved,
                 store: &self.store,
+                skills_config: &self.hook_config.skills_config,
+                skill_load_cache: &self.skill_load_cache,
+                skill_body_reader: self.hook_config.skill_body_reader.as_ref(),
                 #[cfg(feature = "extensions")]
                 extension_controller: self.extension_controller.as_ref(),
                 #[cfg(feature = "extensions")]
@@ -444,6 +455,19 @@ impl RuntimeSession {
             }),
             None => self.hook_config.base_tools.clone(),
         };
+        let external_provides_skill = external_tools.iter().any(|(tool, origin)| {
+            tool.name() == "skill"
+                && (*origin == ToolOrigin::Builtin || tool_policy.allow_external("skill", origin))
+        });
+        if !external_provides_skill {
+            super::skills::maybe_auto_register_skill_tool(
+                &mut base_tools,
+                &self.resources,
+                &self.hook_config.skills_config,
+                &self.skill_load_cache,
+                self.hook_config.skill_body_reader.as_ref(),
+            );
+        }
         if self.hook_config.context_tools.enable_context_read
             && !base_tools.iter().any(|tool| tool.name() == "context_read")
         {
@@ -539,6 +563,12 @@ impl RuntimeSession {
             .plan_state
             .as_ref()
             .is_some_and(|plan| plan.is_active());
+        let has_skill_tool = toolkit.origin_of("skill").is_some();
+        let skills_metadata_body = if self.hook_config.skills_config.enabled && has_skill_tool {
+            self.render_skills_metadata().body
+        } else {
+            None
+        };
         let mut parts: PromptParts = match &self.hook_config.prompt_assembler {
             Some(assembler) => {
                 let context = PromptContext {
@@ -548,11 +578,19 @@ impl RuntimeSession {
                     context: &context_sections,
                     tools: &definitions,
                     plan_active,
+                    skills_config: &self.hook_config.skills_config,
+                    skills_metadata_body: skills_metadata_body.as_deref(),
                 };
                 assembler(&context)
             }
             None => self.hook_config.prompt_parts.clone(),
         };
+        if self.hook_config.prompt_assembler.is_none()
+            && self.hook_config.skills_config.auto_inject_prompt
+            && let Some(skills_body) = skills_metadata_body
+        {
+            super::skills::inject_skills_section(&mut parts, skills_body);
+        }
         for section in context_sections {
             if !parts
                 .context

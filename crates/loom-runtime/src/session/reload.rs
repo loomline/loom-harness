@@ -50,9 +50,10 @@ pub(crate) struct SessionReloadInputs {
 impl RuntimeSession {
     #[cfg(feature = "extensions")]
     fn session_reload_inputs(&self, extra_capabilities: &[String]) -> SessionReloadInputs {
-        let base = self.services.load_base_resources_with_filters(
+        let base = self.services.load_base_resources_with_filters_and_skills(
             self.config.trust_project,
             &self.hook_config.resource_filters,
+            self.hook_config.skills_config.enabled,
         );
         let capabilities = self.session_host_capabilities(&base, extra_capabilities);
         #[cfg(feature = "packages")]
@@ -65,8 +66,9 @@ impl RuntimeSession {
                 self.services.package_validator(),
                 extra_package_dirs(&self.hook_config),
                 &self.hook_config.resource_filters,
+                self.hook_config.skills_config.enabled,
             );
-            (layer.dirs, layer.resources, layer.subagents)
+            (layer.dirs, layer.raw_resources, layer.subagents)
         };
         #[cfg(not(feature = "packages"))]
         let (package_dirs, package_resources, package_subagents) =
@@ -87,6 +89,7 @@ impl RuntimeSession {
         extra_capabilities: &[String],
     ) -> HostCapabilities {
         host_capabilities(
+            &self.config,
             resources,
             &self.hook_config,
             self.services.extension_features(),

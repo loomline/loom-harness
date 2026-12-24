@@ -19,7 +19,7 @@ use loom_packages::{
     inspect_package_with_validator, verify_and_intersect_capabilities,
 };
 use loom_resources::{
-    ResourceFilterSet, ResourceScope, ResourceSet, ResourceSource, SkillOriginScope,
+    ResourceFilterSet, ResourceSet, ResourceSource, SkillOriginScope,
     load_package_resources_with_origin, resolve_skill_candidates, resolve_template_candidates,
     resolve_theme_candidates, sort_diagnostics,
 };
@@ -61,6 +61,10 @@ pub struct PackageLayer {
     pub dirs: Vec<PathBuf>,
     /// Merged skills, prompt templates, and themes from accepted packages.
     pub resources: ResourceSet,
+    /// Un-collapsed candidates and per-package load diagnostics/errors from
+    /// accepted packages before cross-package override resolution, used by
+    /// single-pass resolution in [`super::resources::merge_resources`].
+    pub raw_resources: ResourceSet,
     /// Subagent definitions contributed by accepted packages.
     pub subagents: Vec<SubagentDefinition>,
     /// Rejected packages and load errors for host display.
@@ -83,6 +87,9 @@ pub struct PackageLayerOptions {
     /// Optional resource filters applied to package candidates before
     /// precedence override resolution.
     pub filters: ResourceFilterSet,
+    /// Whether package skills are loaded and added to the capability pool.
+    /// Defaults to `true`.
+    pub skills_enabled: bool,
 }
 
 impl Default for PackageLayerOptions {
@@ -94,6 +101,7 @@ impl Default for PackageLayerOptions {
             host_capabilities: HostCapabilities::standard(),
             validator: None,
             filters: ResourceFilterSet::default(),
+            skills_enabled: true,
         }
     }
 }
@@ -105,6 +113,7 @@ impl fmt::Debug for PackageLayerOptions {
             .field("extra_package_dirs", &self.extra_package_dirs)
             .field("host_capabilities", &self.host_capabilities)
             .field("has_validator", &self.validator.is_some())
+            .field("skills_enabled", &self.skills_enabled)
             .finish_non_exhaustive()
     }
 }
@@ -144,6 +153,11 @@ impl PackageLayerOptions {
 
     pub fn with_filters(mut self, filters: ResourceFilterSet) -> Self {
         self.filters = filters;
+        self
+    }
+
+    pub fn with_skills_enabled(mut self, enabled: bool) -> Self {
+        self.skills_enabled = enabled;
         self
     }
 }
@@ -491,10 +505,18 @@ fn validate_package_static(
         .map_err(|error| error.to_string())
 }
 
-fn load_package_resources(package: &InstalledPackage) -> (ResourceSet, Vec<PackageDiagnostic>) {
+fn load_package_resources(
+    package: &InstalledPackage,
+    skills_enabled: bool,
+) -> (ResourceSet, Vec<PackageDiagnostic>) {
+    let skill_paths: &[String] = if skills_enabled {
+        &package.manifest.skills
+    } else {
+        &[]
+    };
     let mut resources = load_package_resources_with_origin(
         &package.dir,
-        &package.manifest.skills,
+        skill_paths,
         &package.manifest.prompts,
         &package.manifest.themes,
         package.origin_scope,
@@ -512,7 +534,7 @@ fn load_package_resources(package: &InstalledPackage) -> (ResourceSet, Vec<Packa
     if !package.manifest.resource_filters.is_empty() {
         match ResourceFilterSet::parse(package.manifest.resource_filters.iter().map(String::as_str))
         {
-            Ok(filters) => filters.apply(&mut resources, ResourceScope::Package),
+            Ok(filters) => filters.apply(&mut resources, package.origin_scope.filter_scope()),
             Err(error) => diagnostics.push(PackageDiagnostic {
                 package: Some(package.manifest.name.clone()),
                 path: package.dir.clone(),
@@ -632,7 +654,8 @@ pub fn discover_package_layer(
     for (index, package) in discovered.into_iter().enumerate() {
         match validate_package_static(&package, options.validator.as_deref()) {
             Ok(()) => {
-                let (resources, resource_diagnostics) = load_package_resources(&package);
+                let (resources, resource_diagnostics) =
+                    load_package_resources(&package, options.skills_enabled);
                 let (subagents, subagent_diagnostics) = load_package_subagents(&package);
                 candidates.push(Candidate {
                     index,
@@ -716,6 +739,13 @@ pub fn discover_package_layer(
         layer.diagnostics.extend(candidate.resource_diagnostics);
         layer.diagnostics.extend(candidate.subagent_diagnostics);
     }
+    layer.raw_resources.skills = skill_candidates.clone();
+    layer.raw_resources.templates = template_candidates.clone();
+    layer.raw_resources.themes = theme_candidates.clone();
+    layer.raw_resources.errors = layer.resources.errors.clone();
+    layer.raw_resources.diagnostics = layer.resources.diagnostics.clone();
+    sort_diagnostics(&mut layer.raw_resources.diagnostics);
+
     layer.resources.skills = resolve_skill_candidates(
         skill_candidates,
         &options.filters,
@@ -736,6 +766,9 @@ pub fn discover_package_layer(
 }
 
 fn capability_pool(options: &PackageLayerOptions, accepted: &[Candidate]) -> HostCapabilities {
+    if !options.skills_enabled {
+        return options.host_capabilities.clone();
+    }
     let mut pool = options.base_resources.clone();
     for candidate in accepted {
         merge_resource_sets(&mut pool, &candidate.resources);

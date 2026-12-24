@@ -149,6 +149,7 @@ impl ResourceLoader for StaticLoader {
                 body: "prompt $1".to_string(),
                 source: ResourceSource::User,
                 path: config_dir.join("prompts/injected.md"),
+                filter_scope: None,
             }],
             themes: vec![Theme {
                 name: "injected-theme".to_string(),
@@ -156,6 +157,7 @@ impl ResourceLoader for StaticLoader {
                 data: json!({"accent": "#123456"}),
                 source: ResourceSource::User,
                 path: config_dir.join("themes/injected.json"),
+                filter_scope: None,
             }],
             errors: Vec::new(),
             diagnostics: Vec::new(),

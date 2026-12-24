@@ -160,12 +160,32 @@ fn build_directory_bundle_manifest(
             ),
         )
     })?;
+    if canonical_root != root {
+        return Err(LoomError::new(
+            ErrorKind::Config,
+            format!(
+                "skill `{skill_name}` bundle directory {} resolved to unexpected canonical path {} (possible ancestor symbolic link swap)",
+                root.display(),
+                canonical_root.display()
+            ),
+        ));
+    }
 
     let expected_bundle = integrity.and_then(|info| info.bundle_files.as_ref());
     let mut discovered: Vec<String> = Vec::new();
+    let mut verified_files: HashSet<String> = HashSet::new();
     let mut warnings: Vec<String> = Vec::new();
 
-    if opts.max_depth >= 1 {
+    if opts.max_depth >= 1 || expected_bundle.is_some() {
+        let mut walk_ctx = BundleWalkContext {
+            skill_name,
+            max_depth: opts.max_depth,
+            canonical_root: &canonical_root,
+            expected_bundle,
+            discovered: &mut discovered,
+            verified_files: &mut verified_files,
+            warnings: &mut warnings,
+        };
         for &subdir in ALLOWED_BUNDLE_SUBDIRS {
             let subdir_path = root.join(subdir);
             let meta = match fs::symlink_metadata(&subdir_path) {
@@ -182,7 +202,15 @@ fn build_directory_bundle_manifest(
                 }
             };
             if meta.file_type().is_symlink() {
-                warnings.push(format!(
+                if expected_bundle.is_some() {
+                    return Err(LoomError::new(
+                        ErrorKind::Config,
+                        format!(
+                            "integrity check failed for skill `{skill_name}`: bundle subdirectory `{subdir}` is a symbolic link"
+                        ),
+                    ));
+                }
+                walk_ctx.warnings.push(format!(
                     "skipped symlinked bundle subdirectory `{subdir}` in skill `{skill_name}`"
                 ));
                 continue;
@@ -191,33 +219,26 @@ fn build_directory_bundle_manifest(
                 continue;
             }
             verify_confined(skill_name, &subdir_path, &canonical_root)?;
-            if opts.max_depth >= 2 {
-                walk_bundle_dir(
-                    skill_name,
-                    &subdir_path,
-                    subdir,
-                    1,
-                    opts.max_depth,
-                    &canonical_root,
-                    expected_bundle,
-                    &mut discovered,
-                    &mut warnings,
-                )?;
+            if opts.max_depth >= 2 || expected_bundle.is_some() {
+                walk_bundle_dir(&mut walk_ctx, &subdir_path, subdir, 1)?;
             }
         }
     }
 
     if let Some(expected_map) = expected_bundle {
-        verify_no_missing_expected_bundle_files(
-            skill_name,
-            expected_map,
-            &discovered,
-            opts.max_depth,
-        )?;
+        verify_no_missing_expected_bundle_files(skill_name, expected_map, &verified_files)?;
     }
 
     if discovered.is_empty() {
-        return Ok(None);
+        if warnings.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(BundleManifestRender {
+            body: String::new(),
+            included_entries: 0,
+            omitted_entries: 0,
+            warnings,
+        }));
     }
 
     discovered.sort();
@@ -229,24 +250,29 @@ fn build_directory_bundle_manifest(
     )))
 }
 
-#[allow(clippy::too_many_arguments)]
+struct BundleWalkContext<'a> {
+    skill_name: &'a str,
+    max_depth: usize,
+    canonical_root: &'a Path,
+    expected_bundle: Option<&'a BTreeMap<String, String>>,
+    discovered: &'a mut Vec<String>,
+    verified_files: &'a mut HashSet<String>,
+    warnings: &'a mut Vec<String>,
+}
+
 fn walk_bundle_dir(
-    skill_name: &str,
+    ctx: &mut BundleWalkContext<'_>,
     dir_path: &Path,
     rel_prefix: &str,
     current_depth: usize,
-    max_depth: usize,
-    canonical_root: &Path,
-    expected_bundle: Option<&BTreeMap<String, String>>,
-    discovered: &mut Vec<String>,
-    warnings: &mut Vec<String>,
 ) -> Result<(), LoomError> {
     let read_dir = fs::read_dir(dir_path).map_err(|err| {
         LoomError::new(
             ErrorKind::Internal,
             format!(
-                "failed to read bundle directory {} for skill `{skill_name}`: {err}",
-                dir_path.display()
+                "failed to read bundle directory {} for skill `{}`: {err}",
+                dir_path.display(),
+                ctx.skill_name
             ),
         )
     })?;
@@ -257,8 +283,9 @@ fn walk_bundle_dir(
             LoomError::new(
                 ErrorKind::Internal,
                 format!(
-                    "failed to read bundle directory entry in {} for skill `{skill_name}`: {err}",
-                    dir_path.display()
+                    "failed to read bundle directory entry in {} for skill `{}`: {err}",
+                    dir_path.display(),
+                    ctx.skill_name
                 ),
             )
         })?;
@@ -269,8 +296,18 @@ fn walk_bundle_dir(
     let next_depth = current_depth + 1;
     for (file_name, entry_path) in entries {
         let Some(name_str) = file_name.to_str() else {
-            warnings.push(format!(
-                "skipped non-UTF-8 bundle entry in `{rel_prefix}` for skill `{skill_name}`"
+            if ctx.expected_bundle.is_some() {
+                return Err(LoomError::new(
+                    ErrorKind::Config,
+                    format!(
+                        "integrity check failed for skill `{}`: non-UTF-8 bundle entry in `{rel_prefix}`",
+                        ctx.skill_name
+                    ),
+                ));
+            }
+            ctx.warnings.push(format!(
+                "skipped non-UTF-8 bundle entry in `{rel_prefix}` for skill `{}`",
+                ctx.skill_name
             ));
             continue;
         };
@@ -279,38 +316,42 @@ fn walk_bundle_dir(
             LoomError::new(
                 ErrorKind::Internal,
                 format!(
-                    "failed to read metadata for bundle entry {} in skill `{skill_name}`: {err}",
-                    entry_path.display()
+                    "failed to read metadata for bundle entry {} in skill `{}`: {err}",
+                    entry_path.display(),
+                    ctx.skill_name
                 ),
             )
         })?;
         if meta.file_type().is_symlink() {
-            warnings.push(format!(
-                "skipped symlinked bundle entry `{rel_path}` in skill `{skill_name}`"
+            if ctx.expected_bundle.is_some() {
+                return Err(LoomError::new(
+                    ErrorKind::Config,
+                    format!(
+                        "integrity check failed for skill `{}`: bundle entry `{rel_path}` is a symbolic link",
+                        ctx.skill_name
+                    ),
+                ));
+            }
+            ctx.warnings.push(format!(
+                "skipped symlinked bundle entry `{rel_path}` in skill `{}`",
+                ctx.skill_name
             ));
             continue;
         }
-        verify_confined(skill_name, &entry_path, canonical_root)?;
+        verify_confined(ctx.skill_name, &entry_path, ctx.canonical_root)?;
 
         if meta.is_dir() {
-            if next_depth < max_depth {
-                walk_bundle_dir(
-                    skill_name,
-                    &entry_path,
-                    &rel_path,
-                    next_depth,
-                    max_depth,
-                    canonical_root,
-                    expected_bundle,
-                    discovered,
-                    warnings,
-                )?;
+            if next_depth < ctx.max_depth || ctx.expected_bundle.is_some() {
+                walk_bundle_dir(ctx, &entry_path, &rel_path, next_depth)?;
             }
         } else if meta.is_file() {
-            if let Some(expected_map) = expected_bundle {
-                verify_bundle_file_integrity(skill_name, &entry_path, &rel_path, expected_map)?;
+            if let Some(expected_map) = ctx.expected_bundle {
+                verify_bundle_file_integrity(ctx.skill_name, &entry_path, &rel_path, expected_map)?;
+                ctx.verified_files.insert(rel_path.clone());
             }
-            discovered.push(rel_path);
+            if next_depth <= ctx.max_depth {
+                ctx.discovered.push(rel_path);
+            }
         }
     }
 
@@ -374,10 +415,8 @@ fn verify_bundle_file_integrity(
 fn verify_no_missing_expected_bundle_files(
     skill_name: &str,
     expected_map: &BTreeMap<String, String>,
-    discovered: &[String],
-    max_depth: usize,
+    verified_files: &HashSet<String>,
 ) -> Result<(), LoomError> {
-    let discovered_set: HashSet<&str> = discovered.iter().map(String::as_str).collect();
     for expected_rel in expected_map.keys() {
         let Some((top, _)) = expected_rel.split_once('/') else {
             continue;
@@ -385,8 +424,7 @@ fn verify_no_missing_expected_bundle_files(
         if !ALLOWED_BUNDLE_SUBDIRS.contains(&top) {
             continue;
         }
-        let depth = expected_rel.split('/').count();
-        if depth <= max_depth && !discovered_set.contains(expected_rel.as_str()) {
+        if !verified_files.contains(expected_rel.as_str()) {
             return Err(LoomError::new(
                 ErrorKind::Config,
                 format!(

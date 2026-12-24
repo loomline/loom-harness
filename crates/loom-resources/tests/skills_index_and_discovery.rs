@@ -13,12 +13,14 @@ use futures::executor::block_on;
 use loom_core::{ErrorKind, LoomError};
 use loom_layout::WorkspaceLayout;
 use loom_resources::{
-    DEFAULT_SKILLS_METADATA_MAX_BYTES, DiscoveredResources, MAX_SKILL_DESCRIPTION_LEN,
-    PromptContribution, ResourceDiagnosticCode, ResourceDiscoveryContext, ResourceDiscoveryHook,
-    ResourceFilterSet, ResourceKind, ResourceLoadOptions, ResourceScope, ResourceSet,
-    ResourceSource, Skill, SkillContribution, SkillDirSpec, SkillOrigin, SkillOriginScope,
-    ThemeContribution, apply_discovery_hooks, load_package_resources_with_themes, load_resources,
-    load_resources_with_options, normalize_skill_description,
+    DEFAULT_SKILLS_METADATA_MAX_BYTES, DefaultResourceLoader, DefaultSkillIndexRenderer,
+    DiscoveredResources, MAX_SKILL_DESCRIPTION_LEN, PromptContribution, ResourceDiagnosticCode,
+    ResourceDiscoveryContext, ResourceDiscoveryHook, ResourceFilterSet, ResourceKind,
+    ResourceLoadOptions, ResourceLoader, ResourceScope, ResourceSet, ResourceSource, Skill,
+    SkillContribution, SkillDirSpec, SkillIndexRenderer, SkillOrigin, SkillOriginScope,
+    SkillsMetadataRender, ThemeContribution, apply_discovery_hooks,
+    load_package_resources_with_themes, load_resources, load_resources_with_options,
+    normalize_skill_description,
 };
 use serde_json::json;
 use tempfile::tempdir;
@@ -507,4 +509,118 @@ fn every_error_emits_matching_structured_diagnostic_across_all_loaders() {
             );
         }
     }
+}
+
+struct CompactListRenderer;
+
+impl SkillIndexRenderer for CompactListRenderer {
+    fn render(&self, skills: &[Skill], _max_bytes: Option<usize>) -> SkillsMetadataRender {
+        let names: Vec<&str> = skills
+            .iter()
+            .filter(|s| !s.disable_model_invocation)
+            .map(|s| s.name.as_str())
+            .collect();
+        if names.is_empty() {
+            return SkillsMetadataRender {
+                body: None,
+                included_count: 0,
+                degraded_count: 0,
+                omitted_count: 0,
+                total_bytes: 0,
+            };
+        }
+        let body = format!("CUSTOM: {}", names.join(", "));
+        let total_bytes = body.len();
+        SkillsMetadataRender {
+            body: Some(body),
+            included_count: names.len(),
+            degraded_count: 0,
+            omitted_count: 0,
+            total_bytes,
+        }
+    }
+}
+
+#[test]
+fn skill_index_renderer_strategy_supports_default_and_custom_implementations() {
+    let skills = vec![
+        Skill::inline(
+            "alpha",
+            "Alpha description",
+            "alpha body",
+            SkillOrigin::inline(SkillOriginScope::User, "alpha"),
+        ),
+        Skill::inline(
+            "hidden",
+            "Hidden description",
+            "hidden body",
+            SkillOrigin::inline(SkillOriginScope::User, "hidden"),
+        ),
+    ];
+    let mut skills = skills;
+    skills[1].disable_model_invocation = true;
+
+    let default_renderer: Arc<dyn SkillIndexRenderer> = Arc::new(DefaultSkillIndexRenderer::new());
+    let default_render = default_renderer.render(&skills, None);
+    assert_eq!(default_render.included_count, 1);
+    assert!(
+        default_render
+            .body
+            .as_deref()
+            .unwrap()
+            .contains("- alpha: Alpha description")
+    );
+
+    let custom_renderer: Arc<dyn SkillIndexRenderer> = Arc::new(CompactListRenderer);
+    let custom_render = custom_renderer.render(&skills, Some(10));
+    assert_eq!(custom_render.body.as_deref(), Some("CUSTOM: alpha"));
+    assert_eq!(custom_render.included_count, 1);
+}
+
+#[test]
+fn load_skills_false_skips_disk_skill_scanning_while_loading_templates_and_themes() {
+    let dir = tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    let cfg = dir.path().join("cfg");
+    fs::create_dir_all(&ws).unwrap();
+
+    // Write both a valid skill and an intentionally malformed SKILL.md that
+    // would produce a parse error if scanned.
+    write_skill(&cfg.join("skills"), "valid", "valid", "Valid skill", "body");
+    write_file(
+        &cfg.join("skills/broken/SKILL.md"),
+        "---\nname: [not valid yaml\n---\nbody\n",
+    );
+    write_file(&cfg.join("prompts/hello.md"), "Hello prompt");
+    write_file(
+        &cfg.join("themes/nord.json"),
+        r#"{"name": "nord", "accent": "blue"}"#,
+    );
+
+    let layout = WorkspaceLayout::new(&ws, ".state").with_config_dir(&cfg);
+    let loader = DefaultResourceLoader::new();
+
+    // Baseline with skills enabled: valid skill loads and broken SKILL.md errors.
+    let enabled =
+        loader.load_with_filters_and_skills(&layout, true, &ResourceFilterSet::default(), true);
+    assert_eq!(enabled.skills.len(), 1);
+    assert!(!enabled.errors.is_empty());
+
+    // With load_skills = false: zero skills, zero skill errors/diagnostics,
+    // and templates/themes still load cleanly.
+    let disabled =
+        loader.load_with_filters_and_skills(&layout, true, &ResourceFilterSet::default(), false);
+    assert!(disabled.skills.is_empty());
+    assert!(
+        disabled.errors.is_empty(),
+        "broken SKILL.md must not be parsed when load_skills=false: {:?}",
+        disabled.errors
+    );
+    assert!(
+        disabled.diagnostics.is_empty(),
+        "no skill diagnostics expected when load_skills=false: {:?}",
+        disabled.diagnostics
+    );
+    assert_eq!(disabled.templates.len(), 1);
+    assert_eq!(disabled.themes.len(), 1);
 }

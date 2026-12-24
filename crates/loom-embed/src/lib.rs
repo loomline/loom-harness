@@ -62,11 +62,15 @@ pub use loom_providers::{
     ProviderAuthSpec, ProviderConfig, ProviderFactory, ProviderSpec, WireAdapter, WireApi,
 };
 pub use loom_resources::{
-    DEFAULT_SKILLS_METADATA_MAX_BYTES, DefaultResourceLoader, FileIntegrity, InlineSkillInput,
-    ResourceDiagnostic, ResourceDiagnosticCode, ResourceDiagnosticSeverity, ResourceLoadOptions,
-    ResourceLoader, ResourceSet, ResourceSource, Skill, SkillBodyProvider, SkillBodySource,
-    SkillBuilder, SkillDefinition, SkillDirSpec, SkillOrigin, SkillOriginScope,
-    SkillSourceLocation, SkillTrust, SkillsMetadataRender, Theme, load_resources_with_options,
+    BoundedSkillLoadCache, BundleManifestOptions, DEFAULT_MAX_SKILL_FILE_BYTES,
+    DEFAULT_SKILL_BODY_MAX_BYTES, DEFAULT_SKILL_BUNDLE_MAX_BYTES,
+    DEFAULT_SKILLS_METADATA_MAX_BYTES, DefaultResourceLoader, DefaultSkillIndexRenderer,
+    FileIntegrity, InlineSkillInput, ResourceDiagnostic, ResourceDiagnosticCode,
+    ResourceDiagnosticSeverity, ResourceLoadOptions, ResourceLoader, ResourceSet, ResourceSource,
+    Skill, SkillBodyProvider, SkillBodyReader, SkillBodySource, SkillBuilder, SkillCacheKey,
+    SkillDefinition, SkillDirSpec, SkillIndexRenderer, SkillLoadCache, SkillOrigin,
+    SkillOriginScope, SkillSourceLocation, SkillTool, SkillTrust, SkillsMetadataRender, Theme,
+    VerifiedSkillBodyReader, load_resources_with_options,
 };
 #[cfg(feature = "packages")]
 pub use loom_runtime::PackageValidator;
@@ -75,8 +79,8 @@ pub use loom_runtime::{
     Clock, CommandHandler, DiagnosticSnapshot, InMemoryObservabilitySink, JsonlObservabilitySink,
     ProviderBuildRequest, RuntimeConfig, RuntimeHooks, RuntimeSession,
     SessionEventSink as EventSink, SessionOptions, SessionPaths, SessionPlanState, SessionServices,
-    SimplePlanState, SystemClock, build_catalog_with_base, options_api_key_store,
-    validate_providers_with_factory,
+    SimplePlanState, SkillsRuntimeConfig, SystemClock, build_catalog_with_base, build_skill_tool,
+    options_api_key_store, validate_providers_with_factory,
 };
 #[cfg(feature = "extensions")]
 pub use loom_runtime::{

@@ -19,6 +19,7 @@ pub mod recovery;
 pub mod reload;
 pub mod seams;
 mod selection;
+pub mod skills;
 pub mod steer;
 pub mod turn;
 
@@ -77,6 +78,7 @@ pub use seams::{
     BackgroundInputHook, ExtensionLoadPolicy, ModelConfigValidator, RebuildHook, RebuildView,
     SessionSwitchHook, ShutdownHook, ShutdownHookFn,
 };
+pub use skills::{SkillsRuntimeConfig, build_skill_tool};
 pub use steer::{DeliveredSteer, SteerHandle, SteerOrigin, SteerRouter};
 
 /// Point-in-time context usage for the active session path.
@@ -115,6 +117,8 @@ pub struct RuntimeSession {
     pub(crate) branch_id: BranchId,
     pub(crate) session_id: String,
     pub(crate) resources: Arc<ResourceSet>,
+    pub(crate) skill_load_cache: Arc<dyn loom_resources::SkillLoadCache>,
+    pub(crate) skill_index_renderer: Arc<dyn loom_resources::SkillIndexRenderer>,
     pub(crate) toolkit: Toolkit,
     pub(crate) agent: Agent,
     pub(crate) system_prompt: SystemPrompt,
@@ -182,10 +186,11 @@ impl RuntimeSession {
         let services = SessionServices::new(paths, options);
         let (config, resolved, permission_mode, permission_rules, catalog) =
             prepare_construction(&config, resolved_model, &services, &hooks)?;
-        let resources = Arc::new(
-            services
-                .load_base_resources_with_filters(config.trust_project, &hooks.resource_filters),
-        );
+        let resources = Arc::new(services.load_base_resources_with_filters_and_skills(
+            config.trust_project,
+            &hooks.resource_filters,
+            hooks.skills_config.enabled,
+        ));
         let raw_store = services.session_store();
         let session = raw_store.create()?;
         let session_id = session.id;
@@ -464,6 +469,14 @@ impl RuntimeSession {
         let anti_loop = Arc::new(Mutex::new(hooks.anti_loop));
         let permission_broker = hooks.permission_broker.clone();
         let plan_state = hooks.plan_state.clone();
+        let skill_load_cache: Arc<dyn loom_resources::SkillLoadCache> = hooks
+            .skill_load_cache
+            .clone()
+            .unwrap_or_else(|| Arc::new(loom_resources::BoundedSkillLoadCache::new()));
+        let skill_index_renderer: Arc<dyn loom_resources::SkillIndexRenderer> = hooks
+            .skill_index_renderer
+            .clone()
+            .unwrap_or_else(|| Arc::new(loom_resources::DefaultSkillIndexRenderer));
         let hook_config = hooks;
         let user_input_slot = services.user_input_slot().unwrap_or_default();
         #[cfg(feature = "tasks")]
@@ -487,6 +500,8 @@ impl RuntimeSession {
             branch_id,
             session_id,
             resources,
+            skill_load_cache,
+            skill_index_renderer,
             toolkit: Toolkit::new(Vec::new(), Vec::new()),
             agent,
             system_prompt: SystemPrompt::default(),

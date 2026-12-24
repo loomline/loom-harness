@@ -16,7 +16,9 @@ use loom_layout::WorkspaceLayout;
 use loom_mcp::OAuthTokenStore;
 use loom_protocol::WorkspaceInfo;
 use loom_providers::{ApiKeyStore, ModelCatalog, ProviderFactory};
-use loom_resources::{ResourceLoader, ResourceSet};
+use loom_resources::{
+    ResourceLoader, ResourceSet, SkillBodyReader, SkillIndexRenderer, SkillLoadCache,
+};
 #[cfg(feature = "packages")]
 use loom_runtime::PackageValidator;
 #[cfg(feature = "app-server")]
@@ -26,7 +28,8 @@ use loom_runtime::catalog::{EnvKeys, resolve_model};
 use loom_runtime::{McpConfig, McpConnectPolicy, McpSettings};
 use loom_runtime::{
     ResolvedModel, RuntimeConfig, RuntimeHooks, RuntimeSession, SessionEventSink, SessionOptions,
-    SessionPaths, SessionServices, options_api_key_store, try_build_catalog_with_base,
+    SessionPaths, SessionServices, SkillsRuntimeConfig, options_api_key_store,
+    try_build_catalog_with_base,
 };
 use loom_session::{SessionStore, Summarizer};
 
@@ -417,6 +420,39 @@ impl EmbeddingBuilder {
     /// built from this builder.
     pub fn with_hooks(mut self, hooks: RuntimeHooks) -> Self {
         self.hooks = hooks;
+        self
+    }
+
+    /// Completely disables skills (disk discovery, `SkillTool`, S0 `# Skills`,
+    /// `/skill:*` commands, and skill metadata diagnostics).
+    pub fn without_skills(mut self) -> Self {
+        self.hooks = self.hooks.without_skills();
+        self
+    }
+
+    /// Configures skills runtime behavior (auto-registration, S0 prompt
+    /// injection, body paging/file caps, bundle manifest limits, deduplication).
+    pub fn with_skills_config(mut self, config: SkillsRuntimeConfig) -> Self {
+        self.hooks = self.hooks.with_skills_config(config);
+        self
+    }
+
+    /// Replaces the default S0 [`SkillIndexRenderer`] strategy.
+    pub fn with_skill_index_renderer(mut self, renderer: Arc<dyn SkillIndexRenderer>) -> Self {
+        self.hooks = self.hooks.with_skill_index_renderer(renderer);
+        self
+    }
+
+    /// Replaces the default [`SkillBodyReader`] strategy used by `SkillTool`
+    /// and `/skill:<name>` expansion.
+    pub fn with_skill_body_reader(mut self, reader: Arc<dyn SkillBodyReader>) -> Self {
+        self.hooks = self.hooks.with_skill_body_reader(reader);
+        self
+    }
+
+    /// Replaces the default session [`SkillLoadCache`] strategy.
+    pub fn with_skill_load_cache(mut self, cache: Arc<dyn SkillLoadCache>) -> Self {
+        self.hooks = self.hooks.with_skill_load_cache(cache);
         self
     }
 

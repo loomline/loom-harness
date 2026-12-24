@@ -244,10 +244,9 @@ impl ResourceFilterSet {
     }
 
     /// Retains only allowed skills, prompt templates, and themes. When `scope`
-    /// is [`ResourceScope::All`], each skill is checked against its own
-    /// [`crate::SkillOrigin::filter_scope`] (preserving `Package` and `Bundled`
-    /// scopes) and templates/themes against their source scope; otherwise
-    /// `scope` is used for every resource in the set.
+    /// is [`ResourceScope::All`], each resource is checked against its own
+    /// effective filter scope (preserving `Package` and `Bundled` scopes);
+    /// otherwise `scope` is used for every resource in the set.
     pub fn apply(&self, resources: &mut ResourceSet, scope: ResourceScope) {
         resources.skills.retain(|skill| {
             let effective = if scope == ResourceScope::All {
@@ -258,21 +257,21 @@ impl ResourceFilterSet {
             self.allows(ResourceKind::Skill, &skill.name, effective)
         });
         resources.templates.retain(|template| {
-            let effective = effective_scope(scope, template.source);
+            let effective = if scope == ResourceScope::All {
+                template.effective_filter_scope()
+            } else {
+                scope
+            };
             self.allows(ResourceKind::Prompt, &template.name, effective)
         });
         resources.themes.retain(|theme| {
-            let effective = effective_scope(scope, theme.source);
+            let effective = if scope == ResourceScope::All {
+                theme.effective_filter_scope()
+            } else {
+                scope
+            };
             self.allows(ResourceKind::Theme, &theme.name, effective)
         });
-    }
-}
-
-fn effective_scope(scope: ResourceScope, source: ResourceSource) -> ResourceScope {
-    if scope == ResourceScope::All {
-        scope_for_source(source)
-    } else {
-        scope
     }
 }
 

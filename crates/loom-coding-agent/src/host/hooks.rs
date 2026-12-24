@@ -16,7 +16,7 @@ use loom_core::{
 };
 use loom_ext::abi::BackgroundWorkSummary;
 use loom_providers::ModelCatalog;
-use loom_resources::{ResourceSet, SkillTool};
+use loom_resources::ResourceSet;
 use loom_runtime::session::{
     BackgroundInputHook, ModelConfigValidator, PromptContext, ShutdownHook, ToolBuildContext,
 };
@@ -276,10 +276,11 @@ fn delegate_description_for(
 fn base_tools(
     state: &CodingHostState,
     config: &Config,
-    base_resources: &ResourceSet,
+    context: &ToolBuildContext<'_>,
     user_input_slot: &UserInputSlot,
     delegate_description: Option<String>,
 ) -> Vec<Arc<dyn Tool>> {
+    let base_resources = context.resources;
     let disabled = config.disabled_builtins();
     let plan: PlanModeState = state.plan();
     let task_registry = Arc::clone(state.task_registry());
@@ -360,8 +361,16 @@ fn base_tools(
     if !disabled.is_tool(DEFINE_SUBAGENT_TOOL_NAME) {
         tools.push(Arc::new(DefineSubagentTool::new(subagent_tool_host)));
     }
-    if !disabled.is_tool("skill") && base_resources.has_model_invocable_skills() {
-        tools.push(Arc::new(SkillTool::new(Arc::new(base_resources.clone()))));
+    if context.skills_config.enabled
+        && !disabled.is_tool("skill")
+        && base_resources.has_model_invocable_skills()
+    {
+        tools.push(Arc::new(loom_runtime::build_skill_tool(
+            Arc::new(base_resources.clone()),
+            context.skills_config,
+            Arc::clone(context.skill_load_cache),
+            context.skill_body_reader.cloned(),
+        )));
     }
     if config.tools.default_timeout_ms.is_some() || !config.tools.timeouts.is_empty() {
         tools = tools
@@ -419,7 +428,7 @@ pub(crate) fn build_runtime_hooks(
         base_tools(
             &provider_state,
             &provider_config,
-            context.resources,
+            context,
             &provider_slot,
             description,
         )
@@ -435,13 +444,12 @@ pub(crate) fn build_runtime_hooks(
     let prompt_state = state.clone();
     hooks.skills_metadata_max_bytes = Some(skills_metadata_max_bytes);
     hooks.prompt_assembler = Some(Arc::new(move |context: &PromptContext<'_>| {
-        let mut prompt = crate::prompt::system_prompt_for_with_trust_and_config_dir_and_budget(
+        let mut prompt = crate::prompt::system_prompt_for_with_trust_and_config_dir_and_skills_body(
             context.workspace,
             context.tools,
-            context.resources,
             trust_project,
             &assembler_config_dir,
-            skills_metadata_max_bytes,
+            context.skills_metadata_body,
         );
         if let Some(profile) = prompt_state.profile() {
             if profile.exclude_default_components {

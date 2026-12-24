@@ -53,6 +53,7 @@ pub(crate) fn model_catalog_json(catalog: &loom_providers::ModelCatalog) -> serd
 
 #[cfg(feature = "extensions")]
 pub(crate) fn host_capabilities(
+    config: &crate::config::RuntimeConfig,
     resources: &ResourceSet,
     hooks: &super::RuntimeHooks,
     features: &[String],
@@ -70,14 +71,28 @@ pub(crate) fn host_capabilities(
     let base = default_host_capabilities();
     #[cfg(not(feature = "extensions"))]
     let base = HostCapabilities::standard();
+    let skills_enabled = hooks.skills_config.enabled;
+    let auto_skill_tool = skills_enabled
+        && hooks.skills_config.auto_register_tool
+        && resources.has_model_invocable_skills()
+        && !config.is_tool_disabled("skill")
+        && !hooks.tool_policy.is_disabled("skill");
     base.with_modes(modes)
-        .with_skills(resources.skills.iter().map(|skill| skill.name.clone()))
+        .with_skills(
+            resources
+                .skills
+                .iter()
+                .filter(|_| skills_enabled)
+                .map(|skill| skill.name.clone()),
+        )
         .with_tools(
             hooks
                 .base_tools
                 .iter()
                 .map(|tool| tool.name().to_string())
-                .chain(hooks.capability_tools.iter().cloned()),
+                .chain(hooks.capability_tools.iter().cloned())
+                .chain(auto_skill_tool.then(|| "skill".to_string()))
+                .filter(|name| skills_enabled || name != "skill"),
         )
         .with_features(
             features
@@ -107,6 +122,7 @@ pub(crate) fn extra_package_dirs(hooks: &super::RuntimeHooks) -> Vec<PathBuf> {
 }
 
 #[cfg(all(feature = "extensions", feature = "packages"))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn discover_package_layer_for(
     layout: &WorkspaceLayout,
     config: &crate::config::RuntimeConfig,
@@ -115,11 +131,13 @@ pub(crate) fn discover_package_layer_for(
     validator: Option<Arc<dyn PackageValidator>>,
     extra_dirs: Vec<PathBuf>,
     filters: &loom_resources::ResourceFilterSet,
+    skills_enabled: bool,
 ) -> PackageLayer {
     let mut options = PackageLayerOptions::new(config.trust_project)
         .with_base_resources(base.clone())
         .with_host_capabilities(capabilities)
-        .with_filters(filters.clone());
+        .with_filters(filters.clone())
+        .with_skills_enabled(skills_enabled);
     if !extra_dirs.is_empty() {
         options = options.with_extra_package_dirs(extra_dirs);
     }
@@ -128,10 +146,9 @@ pub(crate) fn discover_package_layer_for(
     }
     let mut layer = discover_package_layer(layout, options);
     for diagnostic in layer.diagnostics.drain(..) {
-        layer
-            .resources
-            .errors
-            .push(ResourceError::new(diagnostic.path, diagnostic.message));
+        let error = ResourceError::new(diagnostic.path, diagnostic.message);
+        layer.resources.errors.push(error.clone());
+        layer.raw_resources.errors.push(error);
     }
     layer
 }
@@ -193,13 +210,16 @@ pub(crate) fn merge_session_resources(inputs: ResourceMergeInputs<'_>) -> Resour
         && package_resources.themes.is_empty()
         && package_resources.errors.is_empty()
         && package_resources.diagnostics.is_empty();
-    let has_post_processing = !hooks.resource_filters.is_empty() || hooks.resource_policy.is_some();
+    let has_post_processing = !hooks.resource_filters.is_empty()
+        || hooks.resource_policy.is_some()
+        || !hooks.skills_config.enabled;
     if contributions.is_none() && layer_empty && !has_post_processing {
         return base;
     }
     let mut options = ResourceMergeOptions::new(base)
         .with_package_resources(package_resources)
-        .with_discovery_context(resource_discovery_context(workspace, config, config_dir));
+        .with_discovery_context(resource_discovery_context(workspace, config, config_dir))
+        .with_skills_enabled(hooks.skills_config.enabled);
     options.filters = hooks.resource_filters.clone();
     options.policy = hooks.resource_policy.clone();
     #[cfg(feature = "extensions")]
@@ -247,8 +267,9 @@ fn discover_packages(
             inputs.services.package_validator(),
             extra_package_dirs(inputs.hooks),
             &inputs.hooks.resource_filters,
+            inputs.hooks.skills_config.enabled,
         );
-        (layer.dirs, layer.resources, layer.subagents)
+        (layer.dirs, layer.raw_resources, layer.subagents)
     }
     #[cfg(not(feature = "packages"))]
     {
@@ -299,6 +320,7 @@ pub(crate) fn load_session_extensions(
     {
         let Some(spec) = inputs.services.extension_host_spec().cloned() else {
             let capabilities = host_capabilities(
+                inputs.config,
                 &inputs.resources,
                 inputs.hooks,
                 inputs.services.extension_features(),
@@ -328,6 +350,7 @@ pub(crate) fn load_session_extensions(
             });
         };
         let capabilities = host_capabilities(
+            inputs.config,
             &inputs.resources,
             inputs.hooks,
             inputs.services.extension_features(),

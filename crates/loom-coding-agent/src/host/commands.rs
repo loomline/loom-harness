@@ -596,18 +596,23 @@ pub(crate) fn host_command_infos(
         }
     }
     let resources = session.resources();
-    for skill in &resources.skills {
-        commands.push(ProtocolCommandInfo {
-            name: format!("skill:{}", skill.name),
-            description: skill.description.clone(),
-            kind: CommandKind::Skill,
-            source: Some(format!("skills/{}", skill.name)),
-            argument_hint: None,
-            output_action: CommandOutputAction::SubmitToModel,
-            action: None,
-            hidden: false,
-            overrides_local: false,
-        });
+    if session.skills_config().enabled {
+        for skill in &resources.skills {
+            if skill.disable_slash_command {
+                continue;
+            }
+            commands.push(ProtocolCommandInfo {
+                name: format!("skill:{}", skill.name),
+                description: skill.description.clone(),
+                kind: CommandKind::Skill,
+                source: Some(format!("skills/{}", skill.name)),
+                argument_hint: None,
+                output_action: CommandOutputAction::SubmitToModel,
+                action: None,
+                hidden: false,
+                overrides_local: false,
+            });
+        }
     }
     for template in &resources.templates {
         commands.push(ProtocolCommandInfo {
@@ -674,4 +679,33 @@ pub(crate) async fn run_extension_only_command(
         return Ok(Some(outcome.output));
     }
     Ok(None)
+}
+
+/// Expand an explicit `skill:<name>` slash command through the runtime
+/// session, enforcing `skills_config.enabled`, `disable_slash_command`, and
+/// the session's `SkillBodyReader` / `max_file_bytes`.
+pub(crate) async fn run_skill_prefix_command(
+    session: &RuntimeSession,
+    skill_name: &str,
+    args: &str,
+) -> Result<String, LoomError> {
+    if !session.skills_config().enabled {
+        return Err(LoomError::new(
+            ErrorKind::NotFound,
+            format!("unknown skill: {skill_name}"),
+        ));
+    }
+    match session.resources().skill(skill_name) {
+        Some(skill) if !skill.disable_slash_command => {
+            session.expand_skill_for_command(skill, args).await
+        }
+        Some(_) => Err(LoomError::new(
+            ErrorKind::InvalidRequest,
+            format!("skill `{skill_name}` has disable-slash-command set"),
+        )),
+        None => Err(LoomError::new(
+            ErrorKind::NotFound,
+            format!("unknown skill: {skill_name}"),
+        )),
+    }
 }

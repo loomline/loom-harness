@@ -301,6 +301,7 @@ impl RuntimeSession {
         if let Some(lease) = old_lease {
             let _ = self.raw_store.release_writer(&lease);
         }
+        self.skill_load_cache.clear();
         self.steer_router.reset();
         self.reset_context_epoch(EpochSwitchReason::ExplicitReset);
         self.set_last_trigger("user");

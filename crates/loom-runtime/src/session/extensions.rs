@@ -295,18 +295,23 @@ impl RuntimeSession {
                 overrides_local: false,
             });
         }
-        for skill in &self.resources.skills {
-            push(ProtocolCommandInfo {
-                name: format!("skill:{}", skill.name),
-                description: skill.description.clone(),
-                kind: CommandKind::Skill,
-                source: Some(format!("skills/{}", skill.name)),
-                argument_hint: None,
-                output_action: CommandOutputAction::SubmitToModel,
-                action: None,
-                hidden: false,
-                overrides_local: false,
-            });
+        if self.hook_config.skills_config.enabled {
+            for skill in &self.resources.skills {
+                if skill.disable_slash_command {
+                    continue;
+                }
+                push(ProtocolCommandInfo {
+                    name: format!("skill:{}", skill.name),
+                    description: skill.description.clone(),
+                    kind: CommandKind::Skill,
+                    source: Some(format!("skills/{}", skill.name)),
+                    argument_hint: None,
+                    output_action: CommandOutputAction::SubmitToModel,
+                    action: None,
+                    hidden: false,
+                    overrides_local: false,
+                });
+            }
         }
         for template in &self.resources.templates {
             push(ProtocolCommandInfo {
@@ -358,16 +363,18 @@ impl RuntimeSession {
                 });
             }
         }
-        let budget = self.skills_metadata_budget();
-        let render = self.resources.render_skills_metadata(budget);
-        if (render.omitted_count > 0 || render.degraded_count > 0)
-            && let Some(max_bytes) = budget
-        {
-            diagnostics.push(ResourceDiagnostic::metadata_budget_exceeded(
-                render.degraded_count,
-                render.omitted_count,
-                max_bytes,
-            ));
+        if self.hook_config.skills_config.enabled {
+            let budget = self.skills_metadata_budget();
+            let render = self.render_skills_metadata();
+            if (render.omitted_count > 0 || render.degraded_count > 0)
+                && let Some(max_bytes) = budget
+            {
+                diagnostics.push(ResourceDiagnostic::metadata_budget_exceeded(
+                    render.degraded_count,
+                    render.omitted_count,
+                    max_bytes,
+                ));
+            }
         }
         sort_diagnostics(&mut diagnostics);
         diagnostics.dedup();
@@ -866,6 +873,28 @@ impl RuntimeSession {
 
     fn apply_switch_session(&mut self, session_id: &str) -> Result<(), LoomError> {
         let old_id = self.session_id.clone();
+        let target_session = self.store.load(session_id)?;
+        let new_branch_id = if target_session.branch_id.is_empty() {
+            loom_session::DEFAULT_BRANCH_ID.to_string()
+        } else {
+            target_session.branch_id
+        };
+        let old_branch_id = self.branch_id.clone();
+        let old_lease = self
+            .writer_lease
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let new_lease = if session_id == old_id {
+            old_lease.clone()
+        } else {
+            super::recovery::acquire_session_lease(
+                self.raw_store.as_ref(),
+                session_id,
+                self.services.acquire_writer_lease(),
+                false,
+            )?
+        };
         let old_trigger = self.last_trigger();
         let old_groups = self.activated_groups.clone();
         let old_toolkit = self.toolkit.clone();
@@ -873,6 +902,8 @@ impl RuntimeSession {
             hook.before_switch(&old_id, session_id);
         }
         self.session_id = session_id.to_string();
+        self.branch_id = new_branch_id;
+        *self.writer_lease.lock().unwrap_or_else(|e| e.into_inner()) = new_lease.clone();
         *self
             .session_id_shared
             .lock()
@@ -881,6 +912,13 @@ impl RuntimeSession {
         self.activated_groups.clear();
         if let Err(error) = self.rebuild_agent() {
             self.session_id = old_id.clone();
+            self.branch_id = old_branch_id;
+            *self.writer_lease.lock().unwrap_or_else(|e| e.into_inner()) = old_lease;
+            if session_id != old_id
+                && let Some(lease) = new_lease
+            {
+                let _ = self.raw_store.release_writer(&lease);
+            }
             *self
                 .session_id_shared
                 .lock()
@@ -894,6 +932,11 @@ impl RuntimeSession {
             let _ = self.rebuild_agent();
             self.refresh_extension_scope();
             return Err(error);
+        }
+        if session_id != old_id
+            && let Some(lease) = old_lease
+        {
+            let _ = self.raw_store.release_writer(&lease);
         }
         #[cfg(feature = "extensions")]
         {
@@ -924,6 +967,7 @@ impl RuntimeSession {
                 });
             }
         }
+        self.skill_load_cache.clear();
         self.steer_router.reset();
         self.sync_extension_runtime_context();
         self.refresh_extension_scope();

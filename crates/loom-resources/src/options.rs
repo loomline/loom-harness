@@ -43,6 +43,7 @@ pub struct ResourceLoadOptions {
     pub user_agents_skills_dir: Option<PathBuf>,
     pub metadata_budget_bytes: Option<usize>,
     pub filters: ResourceFilterSet,
+    pub load_skills: bool,
 }
 
 impl Default for ResourceLoadOptions {
@@ -53,6 +54,7 @@ impl Default for ResourceLoadOptions {
             user_agents_skills_dir: None,
             metadata_budget_bytes: Some(DEFAULT_SKILLS_METADATA_MAX_BYTES),
             filters: ResourceFilterSet::default(),
+            load_skills: true,
         }
     }
 }
@@ -92,6 +94,11 @@ impl ResourceLoadOptions {
 
     pub fn with_filters(mut self, filters: ResourceFilterSet) -> Self {
         self.filters = filters;
+        self
+    }
+
+    pub fn with_load_skills(mut self, load: bool) -> Self {
+        self.load_skills = load;
         self
     }
 }

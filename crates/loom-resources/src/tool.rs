@@ -203,7 +203,12 @@ impl Tool for SkillTool {
             Err(err) => return ToolResult::error(err.to_string()),
         };
 
-        let expanded = expand_skill_args(&body, args.args.as_deref().unwrap_or(""));
+        let raw_args = args.args.as_deref().unwrap_or("");
+        let has_args = !raw_args.trim().is_empty();
+        let expanded = expand_skill_args(&body, raw_args);
+        if self.max_body_bytes == 0 && !expanded.is_empty() {
+            return ToolResult::error("skill page budget is 0 bytes; cannot return skill body");
+        }
         let expanded_digest = sha256_hex(expanded.as_bytes());
         let requested_offset = args.offset.unwrap_or(0);
         let page = paginate_utf8(&expanded, requested_offset, self.max_body_bytes);
@@ -235,7 +240,7 @@ impl Tool for SkillTool {
         // truncation always preserves the paging footer on the very last line:
         // (1) directory header (directory-backed skills only)
         // (2) body page slice
-        // (3) bounded bundle manifest (offset == 0 only)
+        // (3) bounded bundle manifest and warnings (offset == 0 only)
         // (4) paging footer (very last line when paged or offset > 0)
         let mut output = String::new();
         if let Some(dir) = skill.filesystem_directory() {
@@ -246,18 +251,41 @@ impl Tool for SkillTool {
             ));
         }
         output.push_str(page.slice);
-        if let Some(manifest) = bundle_manifest
-            && !manifest.body.is_empty()
-        {
-            if !output.is_empty() {
-                output.push_str("\n\n");
+        if let Some(manifest) = bundle_manifest {
+            for warning in &manifest.warnings {
+                tracing::warn!(
+                    skill = %skill.name,
+                    warning = %warning,
+                    "skill bundle manifest warning"
+                );
             }
-            output.push_str("Bundle resources:\n");
-            output.push_str(&manifest.body);
+            if !manifest.body.is_empty() {
+                if !output.is_empty() {
+                    output.push_str("\n\n");
+                }
+                output.push_str("Bundle resources:\n");
+                output.push_str(&manifest.body);
+            }
+            if !manifest.warnings.is_empty() {
+                if !output.is_empty() {
+                    output.push_str("\n\n");
+                }
+                let count = manifest.warnings.len();
+                if count == 1 {
+                    output.push_str(&format!("Bundle warning: {}", manifest.warnings[0]));
+                } else {
+                    output.push_str(&format!(
+                        "Bundle warnings ({count}): {} (+{} more)",
+                        manifest.warnings[0],
+                        count - 1
+                    ));
+                }
+            }
         }
         if let Some(next) = page.next_offset {
+            let args_hint = if has_args { "; pass the same args" } else { "" };
             output.push_str(&format!(
-                "\n\n[skill page: bytes {}..{} of {}; next_offset={next}; sha256:{short_digest}; call skill(name=\"{}\", offset={next}) for next page]",
+                "\n\n[skill page: bytes {}..{} of {}; next_offset={next}; sha256:{short_digest}; call skill(name=\"{}\", offset={next}) for next page{args_hint}]",
                 page.snapped_offset, page.end_offset, page.total_bytes, skill.name
             ));
         } else if page.snapped_offset > 0 {

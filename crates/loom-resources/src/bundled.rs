@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::builder::{DiskSkillNameRule, SkillBuilder};
 use crate::diagnostics::{ResourceDiagnostic, sort_diagnostics};
-use crate::filter::{ResourceFilterSet, ResourceKind};
+use crate::filter::{ResourceFilterSet, ResourceKind, ResourceScope};
 use crate::frontmatter::parse_markdown;
 use crate::model::{ResourceSource, Skill, SkillOrigin, SkillOriginScope};
 use crate::resolve::{
@@ -67,6 +67,7 @@ pub fn load_package_resources_with_origin(
     provider_id: Option<&str>,
 ) -> ResourceSet {
     let source = origin_scope.resource_source();
+    let filter_scope = origin_scope.filter_scope();
     let skill_ctx = PackageSkillContext {
         package_dir,
         origin_scope,
@@ -92,6 +93,7 @@ pub fn load_package_resources_with_origin(
             package_dir,
             relative,
             source,
+            filter_scope,
             &mut template_candidates,
             &mut errors,
             &mut diagnostics,
@@ -102,6 +104,7 @@ pub fn load_package_resources_with_origin(
             package_dir,
             relative,
             source,
+            filter_scope,
             &mut theme_candidates,
             &mut errors,
             &mut diagnostics,
@@ -624,6 +627,7 @@ fn load_bundled_prompt(
     package_dir: &Path,
     relative: &str,
     source: ResourceSource,
+    filter_scope: ResourceScope,
     templates: &mut Vec<PromptTemplate>,
     errors: &mut Vec<ResourceError>,
     diagnostics: &mut Vec<ResourceDiagnostic>,
@@ -727,6 +731,7 @@ fn load_bundled_prompt(
         body: parsed.body,
         source,
         path,
+        filter_scope: Some(filter_scope),
     });
 }
 
@@ -734,6 +739,7 @@ fn load_bundled_theme(
     package_dir: &Path,
     relative: &str,
     source: ResourceSource,
+    filter_scope: ResourceScope,
     themes: &mut Vec<Theme>,
     errors: &mut Vec<ResourceError>,
     diagnostics: &mut Vec<ResourceDiagnostic>,
@@ -781,7 +787,10 @@ fn load_bundled_theme(
         }
     };
     match parse_theme_content(&path, source, &content, is_toml) {
-        Ok(theme) => themes.push(theme),
+        Ok(mut theme) => {
+            theme.filter_scope = Some(filter_scope);
+            themes.push(theme);
+        }
         Err(message) => {
             push_parse_error(
                 errors,

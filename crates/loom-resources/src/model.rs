@@ -11,7 +11,7 @@ use loom_core::LoomError;
 use serde::{Deserialize, Serialize};
 
 use crate::body::{
-    DEFAULT_MAX_SKILL_FILE_BYTES, expand_skill_args, read_verified_skill_body,
+    DEFAULT_MAX_SKILL_FILE_BYTES, SkillBodyReader, expand_skill_args, read_verified_skill_body,
     read_verified_skill_body_sync,
 };
 use crate::builder::compute_frontmatter_digest;
@@ -447,6 +447,17 @@ impl Skill {
     /// propagating read errors.
     pub async fn expand_async(&self, args: &str) -> Result<String, LoomError> {
         let body = self.read_body().await?;
+        Ok(self.format_expanded(&body, args))
+    }
+
+    /// Expand this skill asynchronously using an explicit [`SkillBodyReader`]
+    /// strategy and propagating read errors.
+    pub async fn expand_with_reader(
+        &self,
+        args: &str,
+        reader: &dyn SkillBodyReader,
+    ) -> Result<String, LoomError> {
+        let body = reader.read_verified_body(self).await?;
         Ok(self.format_expanded(&body, args))
     }
 
