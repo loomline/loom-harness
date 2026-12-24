@@ -1,5 +1,7 @@
 use loom_core::{CancellationToken, ContentBlock, Message, ModelParams, ModelRequest, ToolChoice};
-use loom_providers::{build_anthropic_request, build_openai_request, build_responses_request};
+use loom_providers::{
+    build_anthropic_messages_request, build_openai_request, build_responses_request,
+};
 use serde_json::{Value, json};
 
 fn conversation(
@@ -43,13 +45,13 @@ fn conversation(
 }
 
 fn anthropic_same_and_foreign() -> (Value, Value) {
-    let same = build_anthropic_request(&conversation(
+    let same = build_anthropic_messages_request(&conversation(
         Some("anthropic"),
         Some("claude-sonnet-4-5"),
         Some(("signed thought", Some("sig_123"))),
     ))
     .unwrap();
-    let foreign = build_anthropic_request(&conversation(
+    let foreign = build_anthropic_messages_request(&conversation(
         Some("openai"),
         Some("gpt-4o"),
         Some(("signed thought", Some("sig_123"))),
@@ -89,7 +91,7 @@ fn anthropic_keeps_same_source_thinking_and_drops_foreign_thinking() {
 
 #[test]
 fn anthropic_legacy_message_without_source_keeps_thinking() {
-    let legacy = build_anthropic_request(&conversation(
+    let legacy = build_anthropic_messages_request(&conversation(
         None,
         None,
         Some(("legacy thought", Some("sig_legacy"))),
@@ -191,7 +193,7 @@ fn openai_request_bodies_ignore_thinking_for_metadata_and_legacy_messages() {
 #[test]
 fn tool_choice_none_is_supported_by_all_adapters_for_handoff() {
     for body in [
-        build_anthropic_request(&request_with_choice(ToolChoice::None)).unwrap(),
+        build_anthropic_messages_request(&request_with_choice(ToolChoice::None)).unwrap(),
         build_openai_request(&request_with_choice(ToolChoice::None)).unwrap(),
         build_responses_request(&request_with_choice(ToolChoice::None)).unwrap(),
     ] {

@@ -27,7 +27,8 @@ use loom_embed::{
 };
 use loom_evals::run_paths;
 use loom_providers::{
-    Modality, build_anthropic_request_with_cache, build_openai_request, build_responses_request,
+    Modality, build_anthropic_messages_request_with_cache, build_openai_request,
+    build_responses_request,
 };
 use loom_runtime::PermissionOverlayFn;
 use loom_testing::{
@@ -500,7 +501,7 @@ fn cross_provider_wire_prompt_cache_hit_ratio_exceeds_ninety_percent() {
 
     let anthropic: Vec<Value> = requests
         .iter()
-        .map(|req| build_anthropic_request_with_cache(req, true).unwrap())
+        .map(|req| build_anthropic_messages_request_with_cache(req, true).unwrap())
         .collect();
     let openai_chat: Vec<Value> = requests
         .iter()

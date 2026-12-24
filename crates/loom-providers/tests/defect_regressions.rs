@@ -9,8 +9,8 @@ use loom_core::{
     RetryMiddleware, Role, StopReason, ToolDefinition,
 };
 use loom_providers::{
-    AnthropicProvider, OpenAiProvider, OpenAiResponsesProvider, build_anthropic_request,
-    build_anthropic_request_with_cache,
+    AnthropicMessagesProvider, OpenAiProvider, OpenAiResponsesProvider,
+    build_anthropic_messages_request, build_anthropic_messages_request_with_cache,
 };
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path};
@@ -38,7 +38,7 @@ async fn stream_anthropic(server: &MockServer, sse: &str) -> Vec<ModelEvent> {
         .respond_with(sse_template(sse))
         .mount(server)
         .await;
-    let provider = AnthropicProvider::new("test-key").with_base_url(server.uri());
+    let provider = AnthropicMessagesProvider::new("test-key").with_base_url(server.uri());
     provider
         .stream(request("claude-sonnet-4-5", vec![Message::user("hello")]))
         .collect()
@@ -245,7 +245,7 @@ async fn retry_middleware_does_not_retry_streamed_invalid_request_error() {
         .respond_with(sse_template(sse))
         .mount(&server)
         .await;
-    let provider = Arc::new(AnthropicProvider::new("test-key").with_base_url(server.uri()));
+    let provider = Arc::new(AnthropicMessagesProvider::new("test-key").with_base_url(server.uri()));
     let terminal_provider = provider.clone();
     let terminal = move |req: ModelRequest| -> BoxFuture<'static, ModelStream> {
         let provider = terminal_provider.clone();
@@ -294,7 +294,7 @@ fn anthropic_filters_empty_text_and_omits_empty_tool_result_text() {
             }]),
         ],
     );
-    let body = build_anthropic_request(&req).unwrap();
+    let body = build_anthropic_messages_request(&req).unwrap();
     let messages = body["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 2, "{messages:?}");
     assert_eq!(
@@ -342,7 +342,7 @@ fn anthropic_merges_consecutive_tool_messages_with_media_after_all_results() {
             }]),
         ],
     );
-    let body = build_anthropic_request(&req).unwrap();
+    let body = build_anthropic_messages_request(&req).unwrap();
     let messages = body["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 2, "{messages:?}");
     let content = messages[1]["content"].as_array().unwrap();
@@ -417,7 +417,7 @@ fn anthropic_prompt_cache_breaks_on_last_allowed_user_block_and_last_tool() {
         ],
     );
     req.tools = tools;
-    let body = build_anthropic_request_with_cache(&req, true).unwrap();
+    let body = build_anthropic_messages_request_with_cache(&req, true).unwrap();
     let messages = body["messages"].as_array().unwrap();
     // The trailing assistant message has no cacheable user/system blocks, so
     // the breakpoint walks back to the last allowed block of the user message
@@ -456,7 +456,7 @@ fn anthropic_prompt_cache_tool_result_block_is_allowed() {
             }]),
         ],
     );
-    let body = build_anthropic_request_with_cache(&req, true).unwrap();
+    let body = build_anthropic_messages_request_with_cache(&req, true).unwrap();
     let messages = body["messages"].as_array().unwrap();
     assert_eq!(
         messages[1]["content"][0]["cache_control"],

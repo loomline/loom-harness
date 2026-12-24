@@ -378,7 +378,7 @@ max_output_tokens = 64000
     let env = |key: &str| (key == "ANTHROPIC_API_KEY").then(|| "dummy".to_string());
     let provider = build_provider_with_env(&config, &resolved, &env).expect("provider builds");
     assert_eq!(provider.name(), "anthropic");
-    let body = loom_providers::build_anthropic_request(&loom_core::ModelRequest {
+    let body = loom_providers::build_anthropic_messages_request(&loom_core::ModelRequest {
         model: resolved.model.clone(),
         system: None,
         messages: vec![loom_core::Message::user("hi")],

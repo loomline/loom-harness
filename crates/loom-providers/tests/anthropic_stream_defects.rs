@@ -2,7 +2,7 @@ use futures::StreamExt;
 use loom_core::{
     CancellationToken, ContentBlock, Message, ModelEvent, ModelParams, ModelProvider, ModelRequest,
 };
-use loom_providers::AnthropicProvider;
+use loom_providers::AnthropicMessagesProvider;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -29,7 +29,7 @@ async fn stream_anthropic(sse: &str) -> Vec<ModelEvent> {
         .respond_with(sse_template(sse))
         .mount(&server)
         .await;
-    let provider = AnthropicProvider::new("test-key").with_base_url(server.uri());
+    let provider = AnthropicMessagesProvider::new("test-key").with_base_url(server.uri());
     provider
         .stream(request("claude-sonnet-4-5"))
         .collect()

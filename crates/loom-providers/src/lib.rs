@@ -4,7 +4,6 @@
 //! subscriber and any exporter.
 
 pub mod anthropic;
-mod anthropic_request;
 pub mod auth;
 pub mod catalog;
 pub mod compat;
@@ -30,8 +29,9 @@ mod shared;
 pub(crate) mod transport;
 
 pub use anthropic::{
-    AnthropicProvider, build_anthropic_request, build_anthropic_request_with_cache,
-    build_anthropic_request_with_capabilities,
+    AnthropicMessagesAdapter, AnthropicMessagesProvider, build_anthropic_messages_request,
+    build_anthropic_messages_request_with_cache,
+    build_anthropic_messages_request_with_capabilities,
 };
 pub use auth::{
     ApiKeyStore, AuthMode, AuthProvider, AuthStyle, ChainedApiKeyStore, CredentialStore,

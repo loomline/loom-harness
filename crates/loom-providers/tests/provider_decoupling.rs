@@ -13,9 +13,9 @@ use loom_core::{
     ToolDefinition,
 };
 use loom_providers::{
-    AnthropicProvider, AuthProvider, MaxTokensField, Modality, ModelCapabilities, ModelCatalog,
-    ModelInfo, OpenAiCompat, OpenAiProvider, OpenAiResponsesProvider, RequestParts,
-    StructuredOutputSupport, WireApi, build_anthropic_request_with_capabilities,
+    AnthropicMessagesProvider, AuthProvider, MaxTokensField, Modality, ModelCapabilities,
+    ModelCatalog, ModelInfo, OpenAiCompat, OpenAiProvider, OpenAiResponsesProvider, RequestParts,
+    StructuredOutputSupport, WireApi, build_anthropic_messages_request_with_capabilities,
     build_openai_request_with_compat, build_openai_request_with_options,
     build_responses_request_with_capabilities,
 };
@@ -154,21 +154,21 @@ fn structured_output_is_capability_driven_across_adapters() {
     }));
 
     // Anthropic: Native emits output_format, Tool/None omit it.
-    let a_tool = build_anthropic_request_with_capabilities(
+    let a_tool = build_anthropic_messages_request_with_capabilities(
         &req,
         false,
         Some(&text_only_caps(StructuredOutputSupport::Tool)),
     )
     .unwrap();
     assert!(a_tool.get("output_format").is_none());
-    let a_none = build_anthropic_request_with_capabilities(
+    let a_none = build_anthropic_messages_request_with_capabilities(
         &req,
         false,
         Some(&text_only_caps(StructuredOutputSupport::None)),
     )
     .unwrap();
     assert!(a_none.get("output_format").is_none());
-    let a_native = build_anthropic_request_with_capabilities(
+    let a_native = build_anthropic_messages_request_with_capabilities(
         &req,
         false,
         Some(&text_only_caps(StructuredOutputSupport::Native)),
@@ -535,7 +535,7 @@ async fn stream_idle_timeout_emits_timeout_error_across_adapters() {
     let timeout = Duration::from_millis(80);
     let providers: Vec<Box<dyn ModelProvider>> = vec![
         Box::new(
-            AnthropicProvider::new("k")
+            AnthropicMessagesProvider::new("k")
                 .with_base_url(&base_url)
                 .with_stream_idle_timeout(timeout),
         ),
@@ -670,7 +670,7 @@ fn offline_wire_cache_simulator_exceeds_ninety_percent_warm_hit_ratio() {
 
     let anthropic: Vec<Value> = requests
         .iter()
-        .map(|req| build_anthropic_request_with_capabilities(req, true, None).unwrap())
+        .map(|req| build_anthropic_messages_request_with_capabilities(req, true, None).unwrap())
         .collect();
     let openai_chat: Vec<Value> = requests
         .iter()

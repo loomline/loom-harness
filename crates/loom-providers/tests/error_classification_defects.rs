@@ -3,7 +3,7 @@ use loom_core::{
     CancellationToken, ErrorKind, LoomError, Message, ModelEvent, ModelParams, ModelProvider,
     ModelRequest,
 };
-use loom_providers::{AnthropicProvider, OpenAiProvider};
+use loom_providers::{AnthropicMessagesProvider, OpenAiProvider};
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -30,7 +30,7 @@ async fn stream_anthropic(server: &MockServer, sse: &str) -> Vec<ModelEvent> {
         .respond_with(sse_template(sse))
         .mount(server)
         .await;
-    let provider = AnthropicProvider::new("test-key").with_base_url(server.uri());
+    let provider = AnthropicMessagesProvider::new("test-key").with_base_url(server.uri());
     provider
         .stream(request("claude-sonnet-4-5"))
         .collect()
@@ -53,7 +53,7 @@ async fn http_anthropic_error(server: &MockServer, status: u16, body: Value) -> 
         .respond_with(ResponseTemplate::new(status).set_body_json(body))
         .mount(server)
         .await;
-    let provider = AnthropicProvider::new("test-key").with_base_url(server.uri());
+    let provider = AnthropicMessagesProvider::new("test-key").with_base_url(server.uri());
     let events: Vec<ModelEvent> = provider
         .stream(request("claude-sonnet-4-5"))
         .collect()

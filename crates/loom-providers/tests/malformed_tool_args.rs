@@ -4,8 +4,8 @@ use loom_core::{
     StopReason,
 };
 use loom_providers::{
-    AnthropicProvider, OpenAiProvider, OpenAiResponsesProvider, build_anthropic_request,
-    build_openai_request, build_responses_request,
+    AnthropicMessagesProvider, OpenAiProvider, OpenAiResponsesProvider,
+    build_anthropic_messages_request, build_openai_request, build_responses_request,
 };
 use serde_json::json;
 use wiremock::matchers::{method, path};
@@ -70,7 +70,7 @@ async fn anthropic_malformed_tool_arguments_become_structured_error_block() {
         .respond_with(sse_template(body))
         .mount(&server)
         .await;
-    let provider = AnthropicProvider::new("test-key").with_base_url(server.uri());
+    let provider = AnthropicMessagesProvider::new("test-key").with_base_url(server.uri());
     let events: Vec<ModelEvent> = provider
         .stream(stream_request("claude-sonnet-4-5"))
         .collect()
@@ -137,7 +137,7 @@ fn outbound_providers_coerce_non_object_tool_args_and_skip_empty_signatures_and_
         ..Default::default()
     };
 
-    let anthropic = build_anthropic_request(&request).unwrap();
+    let anthropic = build_anthropic_messages_request(&request).unwrap();
     let content = anthropic["messages"][1]["content"].as_array().unwrap();
     assert_eq!(
         content.len(),

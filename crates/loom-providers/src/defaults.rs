@@ -1,64 +1,9 @@
 //! Provider-owned default model catalogs. Each adapter declares the models it
 //! ships with; `ModelCatalog::builtin()` composes these definitions.
 
-use crate::anthropic::AnthropicProvider;
-use crate::catalog::{
-    ModelInfo, ModelPricing, WireApi, anthropic_capabilities, openai_capabilities,
-};
+use crate::catalog::{ModelInfo, ModelPricing, WireApi, openai_capabilities};
 use crate::openai::OpenAiProvider;
 use crate::openai_responses::OpenAiResponsesProvider;
-
-impl AnthropicProvider {
-    pub fn default_models() -> Vec<ModelInfo> {
-        vec![
-            ModelInfo::new(
-                "claude-sonnet-4-5",
-                "anthropic",
-                anthropic_capabilities(
-                    200_000,
-                    64_000,
-                    ModelPricing {
-                        input_per_million: Some(3.0),
-                        output_per_million: Some(15.0),
-                        cache_read_per_million: Some(0.3),
-                        cache_write_per_million: Some(3.75),
-                    },
-                ),
-            )
-            .with_api(WireApi::AnthropicMessages),
-            ModelInfo::new(
-                "claude-haiku-4-5",
-                "anthropic",
-                anthropic_capabilities(
-                    200_000,
-                    64_000,
-                    ModelPricing {
-                        input_per_million: Some(1.0),
-                        output_per_million: Some(5.0),
-                        cache_read_per_million: Some(0.1),
-                        cache_write_per_million: Some(1.25),
-                    },
-                ),
-            )
-            .with_api(WireApi::AnthropicMessages),
-            ModelInfo::new(
-                "claude-opus-4-1",
-                "anthropic",
-                anthropic_capabilities(
-                    200_000,
-                    32_000,
-                    ModelPricing {
-                        input_per_million: Some(15.0),
-                        output_per_million: Some(75.0),
-                        cache_read_per_million: Some(1.5),
-                        cache_write_per_million: Some(18.75),
-                    },
-                ),
-            )
-            .with_api(WireApi::AnthropicMessages),
-        ]
-    }
-}
 
 fn openai_default_models(provider: &str, api: WireApi) -> Vec<ModelInfo> {
     vec![

@@ -3,7 +3,7 @@ use loom_core::{
     CancellationToken, ErrorKind, ErrorPhase, LoomError, Message, ModelEvent, ModelParams,
     ModelProvider, ModelRequest,
 };
-use loom_providers::{AnthropicProvider, OpenAiProvider};
+use loom_providers::{AnthropicMessagesProvider, OpenAiProvider};
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -55,7 +55,7 @@ async fn anthropic_error_for(
         .respond_with(template)
         .mount(&server)
         .await;
-    let provider = AnthropicProvider::new("test-key").with_base_url(server.uri());
+    let provider = AnthropicMessagesProvider::new("test-key").with_base_url(server.uri());
     let events: Vec<ModelEvent> = provider
         .stream(anthropic_request("claude-sonnet-4-5"))
         .collect()
@@ -195,8 +195,8 @@ async fn transport_error_is_network_retryable_with_transport_phase() {
     let port = listener.local_addr().unwrap().port();
     drop(listener);
 
-    let provider =
-        AnthropicProvider::new("test-key").with_base_url(format!("http://127.0.0.1:{port}"));
+    let provider = AnthropicMessagesProvider::new("test-key")
+        .with_base_url(format!("http://127.0.0.1:{port}"));
     let events: Vec<ModelEvent> = provider
         .stream(anthropic_request("claude-sonnet-4-5"))
         .collect()
@@ -220,7 +220,7 @@ async fn malformed_sse_json_is_non_retryable_stream_protocol_error() {
         .respond_with(sse_template("data: {not json\n\n"))
         .mount(&server)
         .await;
-    let provider = AnthropicProvider::new("test-key").with_base_url(server.uri());
+    let provider = AnthropicMessagesProvider::new("test-key").with_base_url(server.uri());
     let events: Vec<ModelEvent> = provider
         .stream(anthropic_request("claude-sonnet-4-5"))
         .collect()
@@ -267,7 +267,7 @@ async fn truncated_stream_is_non_retryable_stream_protocol_error() {
         .respond_with(sse_template(body))
         .mount(&server)
         .await;
-    let provider = AnthropicProvider::new("test-key").with_base_url(server.uri());
+    let provider = AnthropicMessagesProvider::new("test-key").with_base_url(server.uri());
     let events: Vec<ModelEvent> = provider
         .stream(anthropic_request("claude-sonnet-4-5"))
         .collect()
@@ -338,7 +338,7 @@ async fn stream_error_frames_classify_rate_limits() {
         .respond_with(sse_template(body))
         .mount(&server)
         .await;
-    let provider = AnthropicProvider::new("test-key").with_base_url(server.uri());
+    let provider = AnthropicMessagesProvider::new("test-key").with_base_url(server.uri());
     let events: Vec<ModelEvent> = provider
         .stream(anthropic_request("claude-sonnet-4-5"))
         .collect()

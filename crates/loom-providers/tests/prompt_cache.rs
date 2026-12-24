@@ -4,8 +4,8 @@ use loom_core::{
     ToolDefinition,
 };
 use loom_providers::{
-    AnthropicProvider, build_anthropic_request, build_anthropic_request_with_cache,
-    build_openai_request, build_responses_request,
+    AnthropicMessagesProvider, build_anthropic_messages_request,
+    build_anthropic_messages_request_with_cache, build_openai_request, build_responses_request,
 };
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path};
@@ -61,7 +61,7 @@ fn cache_breakpoint_count(value: &Value) -> usize {
 #[test]
 fn anthropic_prompt_cache_adds_system_and_last_message_breakpoints() {
     let req = sample_request();
-    let body = build_anthropic_request_with_cache(&req, true).unwrap();
+    let body = build_anthropic_messages_request_with_cache(&req, true).unwrap();
 
     assert_eq!(
         body["system"],
@@ -100,7 +100,7 @@ fn anthropic_prompt_cache_adds_system_and_last_message_breakpoints() {
 
     // Tool definitions stay structurally identical apart from the trailing
     // cache breakpoint placed on the last tool definition.
-    let plain = build_anthropic_request(&req).unwrap();
+    let plain = build_anthropic_messages_request(&req).unwrap();
     assert_eq!(body["tools"][0]["name"], plain["tools"][0]["name"]);
     assert_eq!(
         body["tools"][0]["cache_control"],
@@ -116,8 +116,8 @@ fn anthropic_prompt_cache_adds_system_and_last_message_breakpoints() {
 #[test]
 fn anthropic_prompt_cache_disabled_preserves_exact_request_shape() {
     let req = sample_request();
-    let default_body = build_anthropic_request(&req).unwrap();
-    let explicit_false = build_anthropic_request_with_cache(&req, false).unwrap();
+    let default_body = build_anthropic_messages_request(&req).unwrap();
+    let explicit_false = build_anthropic_messages_request_with_cache(&req, false).unwrap();
     assert_eq!(explicit_false, default_body);
     assert_eq!(default_body["system"], "cached system prompt");
     assert_eq!(cache_breakpoint_count(&default_body), 0);
@@ -125,7 +125,7 @@ fn anthropic_prompt_cache_disabled_preserves_exact_request_shape() {
 
 #[test]
 fn anthropic_prompt_cache_skips_missing_or_empty_parts() {
-    let body = build_anthropic_request_with_cache(
+    let body = build_anthropic_messages_request_with_cache(
         &request_with_system(None, vec![Message::user("hi")], vec![]),
         true,
     )
@@ -137,7 +137,7 @@ fn anthropic_prompt_cache_skips_missing_or_empty_parts() {
     );
     assert_eq!(cache_breakpoint_count(&body), 1);
 
-    let body = build_anthropic_request_with_cache(
+    let body = build_anthropic_messages_request_with_cache(
         &request_with_system(Some("only system"), vec![], vec![]),
         true,
     )
@@ -149,11 +149,14 @@ fn anthropic_prompt_cache_skips_missing_or_empty_parts() {
     assert_eq!(body["messages"], json!([]));
     assert_eq!(cache_breakpoint_count(&body), 1);
 
-    let body = build_anthropic_request_with_cache(&request_with_system(None, vec![], vec![]), true)
-        .unwrap();
+    let body = build_anthropic_messages_request_with_cache(
+        &request_with_system(None, vec![], vec![]),
+        true,
+    )
+    .unwrap();
     assert_eq!(cache_breakpoint_count(&body), 0);
 
-    let body = build_anthropic_request_with_cache(
+    let body = build_anthropic_messages_request_with_cache(
         &request_with_system(Some("only system"), vec![Message::user("")], vec![]),
         true,
     )
@@ -187,7 +190,7 @@ data: {"type":"message_stop"}
         vec![],
     );
 
-    let plain = AnthropicProvider::from_api_key("test-key").with_base_url(server.uri());
+    let plain = AnthropicMessagesProvider::from_api_key("test-key").with_base_url(server.uri());
     let plain_events: Vec<_> = plain.stream(req.clone()).collect().await;
     assert!(
         plain_events
@@ -195,7 +198,7 @@ data: {"type":"message_stop"}
             .any(|event| matches!(event, loom_core::ModelEvent::Message(_)))
     );
 
-    let cached = AnthropicProvider::from_api_key("test-key")
+    let cached = AnthropicMessagesProvider::from_api_key("test-key")
         .with_base_url(server.uri())
         .with_prompt_cache(true);
     let cached_events: Vec<_> = cached.stream(req).collect().await;
@@ -237,7 +240,7 @@ fn anthropic_prompt_cache_anchors_s2_user_before_merging_s3_ephemeral_tail() {
     );
     req.ephemeral_tail = vec![Message::user("s3 dynamic goal reminder")];
 
-    let body = build_anthropic_request_with_cache(&req, true).unwrap();
+    let body = build_anthropic_messages_request_with_cache(&req, true).unwrap();
     let messages = body["messages"].as_array().unwrap();
     // Consecutive S2 user + S3 user merge into a single Anthropic user message.
     assert_eq!(messages.len(), 1, "{messages:?}");
@@ -282,7 +285,7 @@ fn anthropic_prompt_cache_anchors_s2_tool_result_before_merging_s3_ephemeral_tai
     );
     req.ephemeral_tail = vec![Message::user("s3 reminder after tool result")];
 
-    let body = build_anthropic_request_with_cache(&req, true).unwrap();
+    let body = build_anthropic_messages_request_with_cache(&req, true).unwrap();
     let messages = body["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 3, "{messages:?}");
     assert_eq!(messages[2]["role"], "user");
@@ -314,7 +317,7 @@ fn anthropic_prompt_cache_anchors_earlier_s2_user_when_s2_ends_with_assistant() 
     );
     req.ephemeral_tail = vec![Message::user("trailing s3 reminder")];
 
-    let body = build_anthropic_request_with_cache(&req, true).unwrap();
+    let body = build_anthropic_messages_request_with_cache(&req, true).unwrap();
     let messages = body["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 3, "{messages:?}");
     assert_eq!(messages[0]["role"], "user");

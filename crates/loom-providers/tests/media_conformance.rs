@@ -4,8 +4,9 @@ use loom_core::{
 };
 use loom_providers::{
     ANTHROPIC_MEDIA_LIMITS, MediaLimits, Modality, ModelCapabilities, ModelCatalog,
-    OPENAI_MEDIA_LIMITS, build_anthropic_request, build_openai_request, build_responses_request,
-    media_kind_to_modality, validate_request_capabilities, validate_request_media,
+    OPENAI_MEDIA_LIMITS, build_anthropic_messages_request, build_openai_request,
+    build_responses_request, media_kind_to_modality, validate_request_capabilities,
+    validate_request_media,
 };
 use serde_json::json;
 
@@ -71,7 +72,7 @@ fn anthropic_maps_image_base64_and_url() {
             url("https://example.com/a.jpg"),
         ),
     ]);
-    let body = build_anthropic_request(&req).unwrap();
+    let body = build_anthropic_messages_request(&req).unwrap();
     assert_eq!(
         body["messages"][0]["content"],
         json!([
@@ -123,7 +124,7 @@ fn providers_trim_ascii_whitespace_from_base64_media_payloads() {
         media(MediaKind::File, "application/pdf", base64("\nJVBERg==  ")),
     ]);
 
-    let anthropic = build_anthropic_request(&req).unwrap();
+    let anthropic = build_anthropic_messages_request(&req).unwrap();
     assert_eq!(
         anthropic["messages"][0]["content"],
         json!([
@@ -170,7 +171,7 @@ fn anthropic_maps_pdf_document_base64_and_rejects_url_and_other_media() {
         "application/pdf",
         base64("JVBERg=="),
     )]);
-    let body = build_anthropic_request(&req).unwrap();
+    let body = build_anthropic_messages_request(&req).unwrap();
     assert_eq!(
         body["messages"][0]["content"],
         json!([{
@@ -192,7 +193,7 @@ fn anthropic_maps_pdf_document_base64_and_rejects_url_and_other_media() {
     ];
     for block in cases {
         let req = text_request(vec![block]);
-        let err = build_anthropic_request(&req).unwrap_err();
+        let err = build_anthropic_messages_request(&req).unwrap_err();
         assert_eq!(err.kind, ErrorKind::UnsupportedMedia, "error: {err:?}");
         assert_eq!(err.phase, Some(ErrorPhase::Setup));
     }
@@ -227,7 +228,7 @@ fn anthropic_nested_tool_result_image_is_preserved_inline() {
             false,
         )]),
     ]);
-    let body = build_anthropic_request(&req).unwrap();
+    let body = build_anthropic_messages_request(&req).unwrap();
     let messages = body["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 2);
     assert_eq!(
@@ -265,7 +266,7 @@ fn anthropic_error_tool_result_splits_media_after_tool_results() {
             tool_result("call_2", vec![ContentBlock::text("ok")], false),
         ]),
     ]);
-    let body = build_anthropic_request(&req).unwrap();
+    let body = build_anthropic_messages_request(&req).unwrap();
     let messages = body["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 2);
     let content = messages[1]["content"].as_array().unwrap();

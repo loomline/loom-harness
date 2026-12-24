@@ -1,5 +1,7 @@
 use loom_core::{CancellationToken, Message, ModelParams, ModelRequest, ToolChoice};
-use loom_providers::{build_anthropic_request, build_openai_request, build_responses_request};
+use loom_providers::{
+    build_anthropic_messages_request, build_openai_request, build_responses_request,
+};
 use serde_json::{Map, json};
 
 fn request(params: ModelParams) -> ModelRequest {
@@ -37,7 +39,7 @@ fn anthropic_params_map_to_standard_fields_and_tool_choice() {
         ),
     ];
     for (choice, expected) in cases {
-        let body = build_anthropic_request(&request(params_with(choice))).unwrap();
+        let body = build_anthropic_messages_request(&request(params_with(choice))).unwrap();
         assert_eq!(body["top_p"], 0.9);
         assert_eq!(body["stop_sequences"], json!(["END", "STOP"]));
         assert_eq!(body["tool_choice"], expected);
@@ -105,7 +107,7 @@ fn extra_fields_are_merged_last_and_override_standard_fields() {
         ..Default::default()
     };
 
-    let anthropic = build_anthropic_request(&request(params.clone())).unwrap();
+    let anthropic = build_anthropic_messages_request(&request(params.clone())).unwrap();
     let openai = build_openai_request(&request(params.clone())).unwrap();
     let responses = build_responses_request(&request(params)).unwrap();
 
@@ -125,7 +127,7 @@ fn extra_fields_are_merged_last_and_override_standard_fields() {
         ..Default::default()
     };
     for body in [
-        build_anthropic_request(&request(params.clone())).unwrap(),
+        build_anthropic_messages_request(&request(params.clone())).unwrap(),
         build_openai_request(&request(params.clone())).unwrap(),
         build_responses_request(&request(params)).unwrap(),
     ] {

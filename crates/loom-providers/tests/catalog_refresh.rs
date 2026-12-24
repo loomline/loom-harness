@@ -2,7 +2,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use loom_core::ErrorKind;
 use loom_providers::{
-    AnthropicProvider, CatalogCacheState, CatalogDocument, CatalogMergeStats,
+    AnthropicMessagesProvider, CatalogCacheState, CatalogDocument, CatalogMergeStats,
     CatalogRefreshOutcome, Modality, ModelCapabilities, ModelCatalog, ModelInfo, OpenAiProvider,
     OpenAiResponsesProvider,
 };
@@ -32,7 +32,7 @@ fn now_ms() -> u64 {
 
 #[test]
 fn builtin_catalog_is_composed_from_provider_owned_defaults() {
-    let anthropic = AnthropicProvider::default_models();
+    let anthropic = AnthropicMessagesProvider::default_models();
     let openai = OpenAiProvider::default_models();
     let responses = OpenAiResponsesProvider::default_models();
     assert_eq!(

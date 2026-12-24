@@ -7,9 +7,9 @@ use loom_core::{
     ModelRequest, Role, StopReason, ThinkingConfig, Usage,
 };
 use loom_providers::{
-    AnthropicProvider, CatalogCacheState, CatalogRefreshOutcome, MemoryCredentialStore,
+    AnthropicMessagesProvider, CatalogCacheState, CatalogRefreshOutcome, MemoryCredentialStore,
     ModelCapabilities, ModelCatalog, ModelInfo, OAuthConfig, OAuthToken, OpenAiProvider,
-    OpenAiResponsesProvider, ProviderAuth, build_anthropic_request, build_openai_request,
+    OpenAiResponsesProvider, ProviderAuth, build_anthropic_messages_request, build_openai_request,
     build_responses_request,
 };
 use serde_json::json;
@@ -126,7 +126,7 @@ fn anthropic_clamps_thinking_budget_below_effective_max_tokens() {
             ..Default::default()
         },
     );
-    let body = build_anthropic_request(&req).unwrap();
+    let body = build_anthropic_messages_request(&req).unwrap();
     assert_eq!(body["max_tokens"], 4096);
     let budget = body["thinking"]["budget_tokens"].as_u64().unwrap();
     assert!(budget < 4096, "budget {budget} must stay below max_tokens");
@@ -149,7 +149,7 @@ fn anthropic_small_max_tokens_keeps_thinking_valid() {
             ..Default::default()
         },
     );
-    let body = build_anthropic_request(&req).unwrap();
+    let body = build_anthropic_messages_request(&req).unwrap();
     assert_eq!(body["max_tokens"], 1500);
     assert!(
         body.get("thinking").is_none(),
@@ -167,7 +167,7 @@ fn anthropic_small_max_tokens_keeps_thinking_valid() {
             ..Default::default()
         },
     );
-    let body = build_anthropic_request(&req).unwrap();
+    let body = build_anthropic_messages_request(&req).unwrap();
     let budget = body["thinking"]["budget_tokens"].as_u64().unwrap();
     assert!((1024..3000).contains(&budget), "budget {budget}");
 }
@@ -186,7 +186,7 @@ fn anthropic_omits_temperature_when_thinking_enabled() {
             ..Default::default()
         },
     );
-    let body = build_anthropic_request(&req).unwrap();
+    let body = build_anthropic_messages_request(&req).unwrap();
     assert!(
         body.get("temperature").is_none(),
         "temperature is incompatible with extended thinking: {body}"
@@ -207,7 +207,7 @@ fn anthropic_omits_top_p_when_thinking_enabled() {
             ..Default::default()
         },
     );
-    let body = build_anthropic_request(&req).unwrap();
+    let body = build_anthropic_messages_request(&req).unwrap();
     assert!(
         body.get("top_p").is_none(),
         "top_p is incompatible with extended thinking: {body}"
@@ -220,7 +220,7 @@ fn anthropic_omits_top_p_when_thinking_enabled() {
             ..Default::default()
         },
     );
-    let body = build_anthropic_request(&req).unwrap();
+    let body = build_anthropic_messages_request(&req).unwrap();
     assert_eq!(body["top_p"], 0.9);
 }
 
@@ -541,7 +541,7 @@ async fn cancel_interrupts_oauth_refresh_during_header_resolution() {
         OAuthConfig::new(format!("{}/oauth/token", server.uri()), "client-id"),
         store,
     );
-    let provider = AnthropicProvider::from_api_key("ignored")
+    let provider = AnthropicMessagesProvider::from_api_key("ignored")
         .with_auth(auth)
         .with_base_url(server.uri());
     let request = stream_request("claude-sonnet-4-5");
@@ -573,7 +573,8 @@ async fn cancel_interrupts_provider_error_body_read() {
         let _ = stream.write_all(b"error");
         let _ = stream.flush();
     });
-    let provider = AnthropicProvider::new("test-key").with_base_url(format!("http://{addr}"));
+    let provider =
+        AnthropicMessagesProvider::new("test-key").with_base_url(format!("http://{addr}"));
     let request = stream_request("claude-sonnet-4-5");
     let cancel = request.attempt.cancel.clone();
     let task = tokio::spawn(async move { provider.stream(request).collect::<Vec<_>>().await });
@@ -613,7 +614,7 @@ async fn cancel_interrupts_count_tokens_header_resolution() {
         OAuthConfig::new(format!("{}/oauth/token", server.uri()), "client-id"),
         store,
     );
-    let provider = AnthropicProvider::from_api_key("ignored")
+    let provider = AnthropicMessagesProvider::from_api_key("ignored")
         .with_auth(auth)
         .with_base_url(server.uri());
     let req = stream_request("claude-sonnet-4-5");
@@ -710,7 +711,7 @@ data: {"type":"message_stop"}
         .respond_with(sse_template(sse))
         .mount(&server)
         .await;
-    let provider = AnthropicProvider::new("test-key").with_base_url(server.uri());
+    let provider = AnthropicMessagesProvider::new("test-key").with_base_url(server.uri());
     let events: Vec<ModelEvent> = provider
         .stream(stream_request("claude-sonnet-4-5"))
         .collect()
@@ -734,7 +735,7 @@ data: {"type":"message_stop"}
     // Round-trip requests target the same model so thinking blocks are not
     // treated as foreign-source handoff content.
     round_trip.model = "claude-sonnet-4-5".into();
-    let body = build_anthropic_request(&round_trip).unwrap();
+    let body = build_anthropic_messages_request(&round_trip).unwrap();
     let assistant = body["messages"][1]["content"].as_array().unwrap();
     assert!(
         assistant

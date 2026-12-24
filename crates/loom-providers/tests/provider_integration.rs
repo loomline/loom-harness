@@ -4,8 +4,9 @@ use loom_core::{
     ModelParams, ModelProvider, ModelRequest, Role, Usage,
 };
 use loom_providers::{
-    ANTHROPIC_MAX_IMAGE_BYTES, AnthropicProvider, Modality, ModelCapabilities, ModelCatalog,
-    ModelInfo, ModelPricing, OPENAI_MAX_IMAGE_BYTES, OpenAiProvider, validate_request_images,
+    ANTHROPIC_MAX_IMAGE_BYTES, AnthropicMessagesProvider, Modality, ModelCapabilities,
+    ModelCatalog, ModelInfo, ModelPricing, OPENAI_MAX_IMAGE_BYTES, OpenAiProvider,
+    validate_request_images,
 };
 use serde_json::json;
 use wiremock::matchers::{method, path};
@@ -354,7 +355,7 @@ async fn providers_reject_invalid_image_without_network() {
         attempt: loom_core::ModelAttemptContext::from_cancel(CancellationToken::new()),
         ..Default::default()
     };
-    let anthropic = AnthropicProvider::new("test-key").with_base_url("http://127.0.0.1:9");
+    let anthropic = AnthropicMessagesProvider::new("test-key").with_base_url("http://127.0.0.1:9");
     let event = anthropic.stream(request.clone()).next().await.unwrap();
     match event {
         ModelEvent::Error(error) => {
@@ -402,7 +403,7 @@ async fn http_400_context_overflow_maps_to_context_overflow() {
         .mount(&server)
         .await;
 
-    let provider = AnthropicProvider::new("test-key").with_base_url(server.uri());
+    let provider = AnthropicMessagesProvider::new("test-key").with_base_url(server.uri());
     let events: Vec<ModelEvent> = provider
         .stream(text_request("claude-sonnet-4-5"))
         .collect()
@@ -454,7 +455,7 @@ async fn normal_http_400_stays_invalid_request() {
         .mount(&server)
         .await;
 
-    let provider = AnthropicProvider::new("test-key").with_base_url(server.uri());
+    let provider = AnthropicMessagesProvider::new("test-key").with_base_url(server.uri());
     let events: Vec<ModelEvent> = provider
         .stream(text_request("claude-sonnet-4-5"))
         .collect()
@@ -497,7 +498,7 @@ async fn sse_error_frames_classify_context_overflow() {
         .respond_with(sse_template(sse))
         .mount(&server)
         .await;
-    let provider = AnthropicProvider::new("test-key").with_base_url(server.uri());
+    let provider = AnthropicMessagesProvider::new("test-key").with_base_url(server.uri());
     let events: Vec<ModelEvent> = provider
         .stream(text_request("claude-sonnet-4-5"))
         .collect()

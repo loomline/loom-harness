@@ -1,5 +1,5 @@
 use loom_core::{CancellationToken, Message, ModelParams, ModelRequest};
-use loom_providers::AnthropicProvider;
+use loom_providers::AnthropicMessagesProvider;
 use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -12,7 +12,7 @@ async fn count_tokens_request_drops_generation_only_fields() {
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"input_tokens": 7})))
         .mount(&server)
         .await;
-    let provider = AnthropicProvider::from_api_key("test-key").with_base_url(server.uri());
+    let provider = AnthropicMessagesProvider::from_api_key("test-key").with_base_url(server.uri());
     let request = ModelRequest {
         model: "claude-sonnet-4-5".into(),
         system: Some("system".into()),

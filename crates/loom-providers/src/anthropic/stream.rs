@@ -1,198 +1,14 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::time::Duration;
 
-use loom_core::{
-    ContentBlock, LoomError, Message, ModelEvent, ModelProvider, ModelRequest, ModelStream, Role,
-    StopReason, Usage,
-};
+use loom_core::{ContentBlock, LoomError, Message, ModelEvent, Role, StopReason, Usage};
 use serde_json::{Value, json};
 
-use crate::anthropic_request::build_anthropic_request_for_provider;
-pub use crate::anthropic_request::{
-    build_anthropic_request, build_anthropic_request_with_cache,
-    build_anthropic_request_with_capabilities,
-};
-use crate::auth::{AuthProvider, AuthStyle, ProviderAuth};
-use crate::catalog::{ModelCapabilities, ModelCatalog, WireApi};
-use crate::hooks::RequestHeaderHook;
-use crate::images::ANTHROPIC_MEDIA_LIMITS;
-use crate::provider_core::ProviderCore;
+use super::REDACTED_THINKING_TEXT;
 use crate::shared::{
     StreamErrorMeta, build_tool_call_block, json_status, provider_error_from_message,
     stream_protocol_error,
 };
-use crate::transport::{StreamDecoder, stream_sse};
-
-pub(crate) const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
-const DEFAULT_PROVIDER_NAME: &str = "anthropic";
-pub(crate) const ANTHROPIC_VERSION: &str = "2023-06-01";
-/// Marker text used to carry Anthropic `redacted_thinking` opaque payloads in
-/// `ContentBlock::Thinking`; the opaque data travels in the signature field.
-pub(crate) const REDACTED_THINKING_TEXT: &str = "[Reasoning redacted]";
-
-#[derive(Clone)]
-pub struct AnthropicProvider {
-    pub(crate) core: ProviderCore,
-    pub(crate) prompt_cache: bool,
-}
-
-impl AnthropicProvider {
-    pub fn new(api_key: impl Into<String>) -> Self {
-        Self::from_api_key(api_key)
-    }
-
-    pub fn from_api_key(api_key: impl Into<String>) -> Self {
-        Self::from_core(ProviderCore::from_api_key(
-            DEFAULT_PROVIDER_NAME,
-            DEFAULT_BASE_URL,
-            api_key,
-        ))
-    }
-
-    pub(crate) fn from_core(core: ProviderCore) -> Self {
-        Self {
-            core,
-            prompt_cache: false,
-        }
-    }
-
-    pub fn from_env() -> Result<Self, LoomError> {
-        match std::env::var("ANTHROPIC_API_KEY") {
-            Ok(api_key) if !api_key.trim().is_empty() => Ok(Self::from_api_key(api_key)),
-            _ => Err(LoomError::config(
-                "ANTHROPIC_API_KEY is not set or is empty",
-            )),
-        }
-    }
-
-    pub fn with_provider_name(mut self, name: impl Into<String>) -> Self {
-        self.core = self.core.with_provider_name(name);
-        self
-    }
-
-    /// Replace the provider authentication (API key or OAuth). An auth-level
-    /// base URL, when set, overrides the provider base URL.
-    pub fn with_auth(mut self, auth: ProviderAuth) -> Self {
-        self.core = self.core.with_auth(auth);
-        self
-    }
-
-    /// Plug in a custom request-signing [`AuthProvider`] (SigV4, ADC, HMAC).
-    pub fn with_auth_provider(mut self, provider: Arc<dyn AuthProvider>) -> Self {
-        self.core = self.core.with_auth_provider(provider);
-        self
-    }
-
-    /// Add a custom request header; overrides colliding auth/default headers.
-    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.core = self.core.with_header(name, value);
-        self
-    }
-
-    /// Add multiple custom request headers.
-    pub fn with_headers(mut self, headers: impl IntoIterator<Item = (String, String)>) -> Self {
-        self.core = self.core.with_headers(headers);
-        self
-    }
-
-    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
-        self.core = self.core.with_base_url(base_url);
-        self
-    }
-
-    pub fn with_client(mut self, client: reqwest::Client) -> Self {
-        self.core = self.core.with_client(client);
-        self
-    }
-
-    /// Opt into up to three ephemeral prompt caching breakpoints: the last tool
-    /// definition, the rendered system prompt, and the last allowed content
-    /// block of S1+S2 (`request.messages`, anchored before `ephemeral_tail`).
-    /// Defaults to off so request bodies stay byte-for-byte stable unless a
-    /// caller explicitly enables caching.
-    pub fn with_prompt_cache(mut self, prompt_cache: bool) -> Self {
-        self.prompt_cache = prompt_cache;
-        self
-    }
-
-    /// Attach effective model capabilities for request-boundary media and
-    /// structured-output gating.
-    pub fn with_model_capabilities(mut self, capabilities: ModelCapabilities) -> Self {
-        self.core = self.core.with_model_capabilities(capabilities);
-        self
-    }
-
-    /// Attach a catalog used to resolve effective model capabilities at
-    /// request time.
-    pub fn with_catalog(mut self, catalog: ModelCatalog) -> Self {
-        self.core = self.core.with_catalog(catalog);
-        self
-    }
-
-    /// Configure an idle timeout enforced while awaiting each SSE chunk.
-    pub fn with_stream_idle_timeout(mut self, timeout: Duration) -> Self {
-        self.core = self.core.with_stream_idle_timeout(timeout);
-        self
-    }
-
-    pub fn stream_idle_timeout(&self) -> Option<Duration> {
-        self.core.stream_idle_timeout()
-    }
-
-    pub fn base_url(&self) -> &str {
-        self.core.base_url()
-    }
-
-    pub fn with_header_hook(mut self, hook: Arc<dyn RequestHeaderHook>) -> Self {
-        self.core = self.core.with_header_hook(hook);
-        self
-    }
-
-    pub fn with_header_hooks(
-        mut self,
-        hooks: impl IntoIterator<Item = Arc<dyn RequestHeaderHook>>,
-    ) -> Self {
-        self.core = self.core.with_header_hooks(hooks);
-        self
-    }
-}
-
-impl ModelProvider for AnthropicProvider {
-    fn name(&self) -> &str {
-        self.core.provider_name()
-    }
-
-    fn stream(&self, request: ModelRequest) -> ModelStream {
-        let config = self.core.transport_config(
-            &WireApi::AnthropicMessages,
-            &request.model,
-            "/v1/messages",
-            DEFAULT_PROVIDER_NAME,
-            AuthStyle::XApiKey,
-            vec![
-                ("anthropic-version", ANTHROPIC_VERSION),
-                ("content-type", "application/json"),
-            ],
-            ANTHROPIC_MEDIA_LIMITS,
-        );
-        let provider_name = config.provider_name.clone();
-        let prompt_cache = self.prompt_cache;
-        let body_provider = provider_name.clone();
-        stream_sse(
-            config,
-            request,
-            move |req, caps| {
-                build_anthropic_request_for_provider(req, prompt_cache, caps, &body_provider)
-            },
-            move |req| AnthropicState {
-                provider: provider_name,
-                model: req.model.clone(),
-                ..Default::default()
-            },
-        )
-    }
-}
+use crate::transport::StreamDecoder;
 
 #[derive(Debug, Default)]
 struct AnthropicUsageState {
@@ -242,7 +58,7 @@ impl AnthropicUsageState {
 }
 
 #[derive(Debug)]
-enum BlockState {
+enum AnthropicBlockState {
     Text {
         text: String,
     },
@@ -261,15 +77,15 @@ enum BlockState {
 }
 
 #[derive(Debug, Default)]
-struct AnthropicState {
+pub(super) struct AnthropicState {
     /// Dense content blocks in final message order.
-    blocks: Vec<BlockState>,
+    blocks: Vec<AnthropicBlockState>,
     /// Provider content-block indices mapped to dense content indices.
     provider_indices: BTreeMap<usize, usize>,
     usage: AnthropicUsageState,
     stop_reason: Option<StopReason>,
-    provider: String,
-    model: String,
+    pub(super) provider: String,
+    pub(super) model: String,
 }
 
 impl StreamDecoder for AnthropicState {
@@ -283,6 +99,14 @@ impl StreamDecoder for AnthropicState {
 }
 
 impl AnthropicState {
+    pub(super) fn new(provider: String, model: String) -> Self {
+        Self {
+            provider,
+            model,
+            ..Default::default()
+        }
+    }
+
     fn event_index(value: &Value) -> usize {
         value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize
     }
@@ -294,7 +118,7 @@ impl AnthropicState {
     /// Register a supported block and return its dense content index. Dropped
     /// block types never take an index, so stream indices stay aligned with
     /// the terminal message content.
-    fn insert_block(&mut self, provider_index: usize, block: BlockState) -> usize {
+    fn insert_block(&mut self, provider_index: usize, block: AnthropicBlockState) -> usize {
         if let Some(&dense) = self.provider_indices.get(&provider_index) {
             self.blocks[dense] = block;
             return dense;
@@ -355,7 +179,8 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string();
-                    let dense = state.insert_block(index, BlockState::Text { text: text.clone() });
+                    let dense =
+                        state.insert_block(index, AnthropicBlockState::Text { text: text.clone() });
                     if !text.is_empty() {
                         events.push(ModelEvent::TextDelta {
                             index: dense,
@@ -376,7 +201,7 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                         .to_string();
                     let dense = state.insert_block(
                         index,
-                        BlockState::Thinking {
+                        AnthropicBlockState::Thinking {
                             thinking: thinking.clone(),
                             signature,
                         },
@@ -397,7 +222,7 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                     if !data.is_empty() {
                         state.insert_block(
                             index,
-                            BlockState::Thinking {
+                            AnthropicBlockState::Thinking {
                                 thinking: REDACTED_THINKING_TEXT.to_string(),
                                 signature: data,
                             },
@@ -418,7 +243,7 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                     let initial = block.get("input").filter(|input| !input.is_null()).cloned();
                     let dense = state.insert_block(
                         index,
-                        BlockState::ToolUse {
+                        AnthropicBlockState::ToolUse {
                             id: id.clone(),
                             name: name.clone(),
                             json: String::new(),
@@ -446,7 +271,9 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
             match delta_type {
                 "text_delta" => {
                     let text = delta.get("text").and_then(Value::as_str).unwrap_or("");
-                    if let Some(BlockState::Text { text: acc }) = state.blocks.get_mut(dense) {
+                    if let Some(AnthropicBlockState::Text { text: acc }) =
+                        state.blocks.get_mut(dense)
+                    {
                         acc.push_str(text);
                         events.push(ModelEvent::TextDelta {
                             index: dense,
@@ -456,7 +283,7 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                 }
                 "thinking_delta" => {
                     let thinking = delta.get("thinking").and_then(Value::as_str).unwrap_or("");
-                    if let Some(BlockState::Thinking { thinking: acc, .. }) =
+                    if let Some(AnthropicBlockState::Thinking { thinking: acc, .. }) =
                         state.blocks.get_mut(dense)
                     {
                         acc.push_str(thinking);
@@ -468,7 +295,7 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                 }
                 "signature_delta" => {
                     let signature = delta.get("signature").and_then(Value::as_str).unwrap_or("");
-                    if let Some(BlockState::Thinking { signature: acc, .. }) =
+                    if let Some(AnthropicBlockState::Thinking { signature: acc, .. }) =
                         state.blocks.get_mut(dense)
                     {
                         acc.push_str(signature);
@@ -485,7 +312,8 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                         .get("partial_json")
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    if let Some(BlockState::ToolUse { json: acc, .. }) = state.blocks.get_mut(dense)
+                    if let Some(AnthropicBlockState::ToolUse { json: acc, .. }) =
+                        state.blocks.get_mut(dense)
                     {
                         acc.push_str(partial);
                         events.push(ModelEvent::ToolCallArgsDelta {
@@ -536,10 +364,10 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
             let mut content = Vec::new();
             for block in &state.blocks {
                 match block {
-                    BlockState::Text { text } => {
+                    AnthropicBlockState::Text { text } => {
                         content.push(ContentBlock::Text { text: text.clone() })
                     }
-                    BlockState::Thinking {
+                    AnthropicBlockState::Thinking {
                         thinking,
                         signature,
                     } => content.push(ContentBlock::Thinking {
@@ -550,7 +378,7 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                             Some(signature.clone())
                         },
                     }),
-                    BlockState::ToolUse {
+                    AnthropicBlockState::ToolUse {
                         id,
                         name,
                         json,

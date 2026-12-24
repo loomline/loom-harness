@@ -3,7 +3,7 @@ use loom_core::{
     CancellationToken, ContentBlock, Message, ModelEvent, ModelParams, ModelProvider, ModelRequest,
     StopReason, Usage,
 };
-use loom_providers::{AnthropicProvider, OpenAiProvider};
+use loom_providers::{AnthropicMessagesProvider, OpenAiProvider};
 use serde_json::{Value, json};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -101,7 +101,7 @@ data: {"type":"message_stop"}
         .mount(&server)
         .await;
 
-    let provider = AnthropicProvider::new("test-key").with_base_url(server.uri());
+    let provider = AnthropicMessagesProvider::new("test-key").with_base_url(server.uri());
     let events: Vec<ModelEvent> = provider
         .stream(anthropic_request("claude-sonnet-4-5"))
         .collect()
@@ -331,7 +331,7 @@ async fn pre_cancelled_anthropic_request_yields_no_events() {
         .mount(&server)
         .await;
 
-    let provider = AnthropicProvider::new("test-key").with_base_url(server.uri());
+    let provider = AnthropicMessagesProvider::new("test-key").with_base_url(server.uri());
     let request = anthropic_request("claude-sonnet-4-5");
     request.attempt.cancel.cancel();
     let events: Vec<ModelEvent> = provider.stream(request).collect().await;

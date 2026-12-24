@@ -2,7 +2,7 @@ use loom_core::{
     CancellationToken, ContentBlock, Message, ModelParams, ModelRequest, Role, ThinkingConfig,
     ToolDefinition,
 };
-use loom_providers::{build_anthropic_request, build_openai_request};
+use loom_providers::{build_anthropic_messages_request, build_openai_request};
 use serde_json::json;
 
 fn request(
@@ -107,7 +107,7 @@ fn anthropic_request_mapping_full() {
         ..Default::default()
     };
     let req = request_with_system(Some("system one\n\nsystem two"), messages, tools, params);
-    let body = build_anthropic_request(&req).unwrap();
+    let body = build_anthropic_messages_request(&req).unwrap();
 
     assert_eq!(body["model"], "test-model");
     assert_eq!(body["max_tokens"], 4096);
@@ -227,7 +227,7 @@ fn anthropic_images_params_and_empty_message_dropping() {
         response_schema: None,
         ..Default::default()
     };
-    let body = build_anthropic_request(&request(messages, vec![], params)).unwrap();
+    let body = build_anthropic_messages_request(&request(messages, vec![], params)).unwrap();
 
     assert_eq!(body["max_tokens"], 1234);
     assert!(body.get("temperature").is_none());
@@ -265,13 +265,14 @@ fn anthropic_thinking_budget_override_and_no_system_when_empty() {
         ..Default::default()
     };
     let body =
-        build_anthropic_request(&request(vec![Message::user("hi")], vec![], params)).unwrap();
+        build_anthropic_messages_request(&request(vec![Message::user("hi")], vec![], params))
+            .unwrap();
     assert_eq!(
         body["thinking"],
         json!({"type": "enabled", "budget_tokens": 2048})
     );
 
-    let body = build_anthropic_request(&request_with_system(
+    let body = build_anthropic_messages_request(&request_with_system(
         Some(""),
         vec![Message::system("legacy system"), Message::user("hi")],
         vec![],
@@ -471,7 +472,7 @@ fn openai_request_optional_params_and_plain_user_and_no_tools() {
 
 #[test]
 fn anthropic_system_only_from_request_system_and_legacy_system_messages_ignored() {
-    let body = build_anthropic_request(&request_with_system(
+    let body = build_anthropic_messages_request(&request_with_system(
         Some("canonical system"),
         vec![
             Message::system("legacy one"),
@@ -491,7 +492,7 @@ fn anthropic_system_only_from_request_system_and_legacy_system_messages_ignored(
     );
 
     // With no request.system, legacy Role::System entries are dropped entirely.
-    let body = build_anthropic_request(&request_with_system(
+    let body = build_anthropic_messages_request(&request_with_system(
         None,
         vec![Message::system("legacy only"), Message::user("hello")],
         vec![],
@@ -535,7 +536,8 @@ fn anthropic_hint_renders_as_text_and_custom_is_skipped() {
             synthetic: false,
         }]),
     ];
-    let body = build_anthropic_request(&request(messages, vec![], ModelParams::default())).unwrap();
+    let body = build_anthropic_messages_request(&request(messages, vec![], ModelParams::default()))
+        .unwrap();
 
     let messages = body["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 3);
@@ -695,13 +697,13 @@ fn openai_request_without_response_schema_has_no_response_format() {
 #[test]
 fn anthropic_request_ignores_response_schema() {
     let schema = json!({"type": "object", "properties": {"answer": {"type": "integer"}}});
-    let base = build_anthropic_request(&request(
+    let base = build_anthropic_messages_request(&request(
         vec![Message::user("hello")],
         vec![],
         ModelParams::default(),
     ))
     .unwrap();
-    let with_schema = build_anthropic_request(&request(
+    let with_schema = build_anthropic_messages_request(&request(
         vec![Message::user("hello")],
         vec![],
         ModelParams {

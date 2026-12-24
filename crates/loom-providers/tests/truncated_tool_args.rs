@@ -3,7 +3,7 @@ use loom_core::{
     CancellationToken, ContentBlock, Message, ModelEvent, ModelParams, ModelProvider, ModelRequest,
     StopReason,
 };
-use loom_providers::{AnthropicProvider, OpenAiProvider, OpenAiResponsesProvider};
+use loom_providers::{AnthropicMessagesProvider, OpenAiProvider, OpenAiResponsesProvider};
 use serde_json::Value;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -84,7 +84,7 @@ async fn anthropic_truncated_tool_arguments_become_max_tokens_message() {
         .respond_with(sse_template(body))
         .mount(&server)
         .await;
-    let provider = AnthropicProvider::new("test-key").with_base_url(server.uri());
+    let provider = AnthropicMessagesProvider::new("test-key").with_base_url(server.uri());
     let events: Vec<ModelEvent> = provider
         .stream(stream_request("claude-sonnet-4-5"))
         .collect()

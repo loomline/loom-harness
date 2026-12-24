@@ -3,7 +3,7 @@ use loom_core::{
     ModelEvent, ModelParams, ModelProvider, ModelRequest, Role,
 };
 use loom_providers::{
-    AUDIO_TOKEN_ESTIMATE, AnthropicProvider, CHARS_PER_TOKEN_ESTIMATE, FILE_TOKEN_ESTIMATE,
+    AUDIO_TOKEN_ESTIMATE, AnthropicMessagesProvider, CHARS_PER_TOKEN_ESTIMATE, FILE_TOKEN_ESTIMATE,
     HeuristicTokenCounter, IMAGE_TOKEN_ESTIMATE, Modality, ModelCapabilities, ModelInfo,
     TokenCounter, TokenEstimate, VIDEO_TOKEN_ESTIMATE, estimate_request_tokens,
 };
@@ -161,7 +161,7 @@ async fn anthropic_count_tokens_calls_endpoint_and_parses_result() {
         .expect(1)
         .mount(&server)
         .await;
-    let provider = AnthropicProvider::from_api_key("test-key").with_base_url(server.uri());
+    let provider = AnthropicMessagesProvider::from_api_key("test-key").with_base_url(server.uri());
     let estimate = provider
         .count_tokens(&request(vec![Message::user("hello")]))
         .await
@@ -188,7 +188,7 @@ async fn anthropic_count_tokens_classifies_http_and_parse_errors() {
         .expect(1)
         .mount(&server)
         .await;
-    let provider = AnthropicProvider::from_api_key("test-key").with_base_url(server.uri());
+    let provider = AnthropicMessagesProvider::from_api_key("test-key").with_base_url(server.uri());
     let error = provider
         .count_tokens(&request(vec![Message::user("hello")]))
         .await
@@ -205,7 +205,7 @@ async fn anthropic_count_tokens_classifies_http_and_parse_errors() {
         .expect(1)
         .mount(&server)
         .await;
-    let provider = AnthropicProvider::from_api_key("test-key").with_base_url(server.uri());
+    let provider = AnthropicMessagesProvider::from_api_key("test-key").with_base_url(server.uri());
     let error = provider
         .count_tokens(&request(vec![Message::user("hello")]))
         .await
@@ -227,7 +227,7 @@ async fn streaming_still_works_with_token_helpers_enabled() {
         )
         .mount(&server)
         .await;
-    let provider = AnthropicProvider::from_api_key("test-key").with_base_url(server.uri());
+    let provider = AnthropicMessagesProvider::from_api_key("test-key").with_base_url(server.uri());
     let events: Vec<ModelEvent> =
         futures::StreamExt::collect(provider.stream(request(vec![Message::user("hi")]))).await;
     assert!(

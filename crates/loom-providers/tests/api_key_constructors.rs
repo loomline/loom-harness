@@ -1,6 +1,6 @@
 use futures::StreamExt;
 use loom_core::{CancellationToken, Message, ModelEvent, ModelParams, ModelProvider, ModelRequest};
-use loom_providers::{AnthropicProvider, OpenAiProvider, OpenAiResponsesProvider};
+use loom_providers::{AnthropicMessagesProvider, OpenAiProvider, OpenAiResponsesProvider};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -23,7 +23,7 @@ fn sse_template(body: &str) -> ResponseTemplate {
 #[test]
 fn from_api_key_mirrors_env_default_base_urls() {
     assert_eq!(
-        AnthropicProvider::from_api_key("key").base_url(),
+        AnthropicMessagesProvider::from_api_key("key").base_url(),
         "https://api.anthropic.com"
     );
     assert_eq!(
@@ -54,7 +54,7 @@ data: {"type":"message_stop"}
         .await;
 
     // Trailing slash on the configured base URL must not double the path separator.
-    let provider = AnthropicProvider::from_api_key("explicit-anthropic-key")
+    let provider = AnthropicMessagesProvider::from_api_key("explicit-anthropic-key")
         .with_base_url(format!("{}/", server.uri()));
     let events: Vec<ModelEvent> = provider.stream(request()).collect().await;
     assert!(

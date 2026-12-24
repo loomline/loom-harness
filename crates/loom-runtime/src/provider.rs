@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use loom_core::{LoomError, ModelProvider, ProviderHeaderContext};
 use loom_providers::{
-    AnthropicProvider, ApiKeyStore, OpenAiCompat, OpenAiProvider, OpenAiResponsesProvider,
+    AnthropicMessagesProvider, ApiKeyStore, OpenAiCompat, OpenAiProvider, OpenAiResponsesProvider,
     ProviderRequestContext, RequestHeaderHook, WireApi,
 };
 
@@ -155,7 +155,7 @@ pub fn build_provider(
                     .as_deref()
                     .unwrap_or("ANTHROPIC_API_KEY");
                 let key = key_value(options.keys, key_env)?;
-                let mut provider = AnthropicProvider::from_api_key(key)
+                let mut provider = AnthropicMessagesProvider::from_api_key(key)
                     .with_prompt_cache(effective_prompt_cache)
                     .with_model_capabilities(model_caps);
                 if let Some(base_url) = base_url {
@@ -209,7 +209,7 @@ pub fn build_provider(
         match resolved.provider.as_str() {
             "anthropic" => {
                 let key = key_value(options.keys, "ANTHROPIC_API_KEY")?;
-                let mut provider = AnthropicProvider::from_api_key(key)
+                let mut provider = AnthropicMessagesProvider::from_api_key(key)
                     .with_prompt_cache(effective_prompt_cache)
                     .with_model_capabilities(model_caps);
                 if let Some(base_url) = &resolved.base_url {

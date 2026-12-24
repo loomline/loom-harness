@@ -6,7 +6,7 @@ use loom_core::{
     CancellationToken, ErrorKind, Message, ModelEvent, ModelParams, ModelProvider, ModelRequest,
 };
 use loom_providers::{
-    AnthropicProvider, MemoryCredentialStore, OAuthConfig, OAuthToken, OpenAiProvider,
+    AnthropicMessagesProvider, MemoryCredentialStore, OAuthConfig, OAuthToken, OpenAiProvider,
     OpenAiResponsesProvider, ProviderAuth,
 };
 use wiremock::matchers::{header, method, path};
@@ -131,7 +131,7 @@ async fn static_api_key_and_custom_headers_apply_to_all_adapters() {
         .mount(&server)
         .await;
 
-    let anthropic = AnthropicProvider::from_api_key("anthropic-key")
+    let anthropic = AnthropicMessagesProvider::from_api_key("anthropic-key")
         .with_header("x-custom", "yes")
         .with_base_url(server.uri());
     let openai = OpenAiProvider::from_api_key("openai-key")
@@ -176,7 +176,7 @@ async fn custom_headers_override_colliding_auth_headers_case_insensitively() {
         .mount(&server)
         .await;
 
-    let anthropic = AnthropicProvider::from_api_key("ignored")
+    let anthropic = AnthropicMessagesProvider::from_api_key("ignored")
         .with_header("X-Api-Key", "override-anthropic")
         .with_base_url(server.uri());
     let openai = OpenAiProvider::from_api_key("ignored")
@@ -220,7 +220,7 @@ async fn oauth_stored_token_is_sent_as_bearer_for_all_adapters() {
             .await;
     }
 
-    let anthropic = AnthropicProvider::from_api_key("ignored")
+    let anthropic = AnthropicMessagesProvider::from_api_key("ignored")
         .with_auth(auth.clone())
         .with_base_url(server.uri());
     let openai = OpenAiProvider::from_api_key("ignored")
@@ -286,7 +286,7 @@ async fn expired_oauth_token_refreshes_persists_and_uses_new_bearer() {
             .with_scopes(["read", "write"]),
         store.clone(),
     );
-    let provider = AnthropicProvider::from_api_key("ignored")
+    let provider = AnthropicMessagesProvider::from_api_key("ignored")
         .with_auth(auth)
         .with_base_url(server.uri());
 
@@ -356,7 +356,7 @@ async fn refresh_without_expires_in_uses_bounded_default_lifetime() {
         OAuthConfig::new(format!("{}/oauth/token", server.uri()), "client-id"),
         store.clone(),
     );
-    let provider = AnthropicProvider::from_api_key("ignored")
+    let provider = AnthropicMessagesProvider::from_api_key("ignored")
         .with_auth(auth)
         .with_base_url(server.uri());
 
@@ -414,7 +414,7 @@ async fn refresh_with_empty_rotated_refresh_token_preserves_old_token() {
         OAuthConfig::new(format!("{}/oauth/token", server.uri()), "client-id"),
         store.clone(),
     );
-    let provider = AnthropicProvider::from_api_key("ignored")
+    let provider = AnthropicMessagesProvider::from_api_key("ignored")
         .with_auth(auth)
         .with_base_url(server.uri());
 
@@ -487,7 +487,7 @@ async fn unexpired_oauth_token_does_not_call_token_endpoint() {
         OAuthConfig::new(format!("{}/oauth/token", server.uri()), "client-id"),
         store,
     );
-    let provider = AnthropicProvider::from_api_key("ignored")
+    let provider = AnthropicMessagesProvider::from_api_key("ignored")
         .with_auth(auth)
         .with_base_url(server.uri());
 
@@ -526,7 +526,7 @@ async fn refresh_failure_returns_auth_error_without_model_request() {
         OAuthConfig::new(format!("{}/oauth/token", server.uri()), "client-id"),
         store,
     );
-    let provider = AnthropicProvider::from_api_key("ignored")
+    let provider = AnthropicMessagesProvider::from_api_key("ignored")
         .with_auth(auth)
         .with_base_url(server.uri());
 
@@ -576,7 +576,7 @@ async fn refresh_transient_http_failures_are_retryably_classified() {
             OAuthConfig::new(format!("{}/oauth/token", server.uri()), "client-id"),
             store,
         );
-        let provider = AnthropicProvider::from_api_key("ignored")
+        let provider = AnthropicMessagesProvider::from_api_key("ignored")
             .with_auth(auth)
             .with_base_url(server.uri());
 
@@ -620,7 +620,7 @@ async fn refresh_transport_failure_returns_network_error_without_model_request()
         OAuthConfig::new(format!("http://{closed_addr}/oauth/token"), "client-id"),
         store,
     );
-    let provider = AnthropicProvider::from_api_key("ignored")
+    let provider = AnthropicMessagesProvider::from_api_key("ignored")
         .with_auth(auth)
         .with_base_url(server.uri());
 

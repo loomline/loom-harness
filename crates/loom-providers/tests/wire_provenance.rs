@@ -3,7 +3,7 @@ use loom_core::{
     ModelRequest, ToolDefinition,
 };
 use loom_providers::{
-    build_anthropic_request_with_cache, build_openai_request, build_responses_request,
+    build_anthropic_messages_request_with_cache, build_openai_request, build_responses_request,
 };
 use serde_json::{Value, json};
 
@@ -94,7 +94,7 @@ fn formatted_s3_provenance_envelopes_render_identically_across_all_three_provide
     );
 
     // 1. Anthropic Messages API (prompt cache enabled).
-    let anthropic = build_anthropic_request_with_cache(&req, true).unwrap();
+    let anthropic = build_anthropic_messages_request_with_cache(&req, true).unwrap();
     let anthropic_messages = anthropic["messages"].as_array().unwrap();
     assert_eq!(anthropic_messages.len(), 3, "{anthropic_messages:?}");
     // Trailing S2 tool_result merges with S3 user items into messages[2];

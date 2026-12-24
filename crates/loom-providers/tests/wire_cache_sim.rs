@@ -2,7 +2,7 @@ use loom_core::{
     CancellationToken, ContentBlock, Message, ModelParams, ModelRequest, ToolDefinition,
 };
 use loom_providers::{
-    build_anthropic_request_with_cache, build_openai_request, build_responses_request,
+    build_anthropic_messages_request_with_cache, build_openai_request, build_responses_request,
 };
 use loom_testing::{WireProviderFormat, simulate_wire_cache};
 use serde_json::{Value, json};
@@ -121,7 +121,7 @@ fn make_request(
 fn encode_all(requests: &[ModelRequest]) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
     let anthropic = requests
         .iter()
-        .map(|req| build_anthropic_request_with_cache(req, true).unwrap())
+        .map(|req| build_anthropic_messages_request_with_cache(req, true).unwrap())
         .collect();
     let openai_chat = requests
         .iter()

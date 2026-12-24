@@ -7,7 +7,7 @@ use loom_core::{
     ModelProvider, ModelRequest, ThinkingConfig,
 };
 use loom_providers::{
-    AnthropicProvider, ApiKeyStore, AuthMode, ChainedApiKeyStore, EnvApiKeyStore,
+    AnthropicMessagesProvider, ApiKeyStore, AuthMode, ChainedApiKeyStore, EnvApiKeyStore,
     MemoryApiKeyStore, Modality, ModelCapabilities, ModelCatalog, ModelCatalogOverlay, ModelInfo,
     ModelOverride, ModelPricing, ModelSelection, ModelSelectionDecision, ModelSelectionHook,
     ModelSelectionHookChain, OpenAiProvider, OpenAiResponsesProvider, ProviderAuth,
@@ -704,7 +704,7 @@ async fn header_hooks_apply_to_all_adapters_after_auth_and_custom_headers() {
         .await;
 
     let contexts = Arc::new(Mutex::new(Vec::new()));
-    let anthropic = AnthropicProvider::from_api_key("original-key")
+    let anthropic = AnthropicMessagesProvider::from_api_key("original-key")
         .with_header("x-custom", "custom")
         .with_header_hook(Arc::new(RecordingHeaderHook {
             contexts: contexts.clone(),
@@ -768,7 +768,7 @@ async fn static_header_hook_adds_headers() {
         .expect(1)
         .mount(&server)
         .await;
-    let provider = AnthropicProvider::from_api_key("key")
+    let provider = AnthropicMessagesProvider::from_api_key("key")
         .with_header_hook(Arc::new(StaticHeaderHook::new([(
             "x-static".to_string(),
             "yes".to_string(),
@@ -788,7 +788,7 @@ async fn header_hook_errors_end_stream_without_sending_request() {
         .mount(&server)
         .await;
 
-    let failing = AnthropicProvider::from_api_key("key")
+    let failing = AnthropicMessagesProvider::from_api_key("key")
         .with_header_hook(Arc::new(FailingHeaderHook))
         .with_base_url(server.uri());
     let events = collect(&failing, "claude-sonnet-4-5").await;
@@ -804,7 +804,7 @@ async fn header_hook_errors_end_stream_without_sending_request() {
     }
 
     let invalid_name = StaticHeaderHook::new([("bad header".to_string(), "value".into())]);
-    let provider = AnthropicProvider::from_api_key("key")
+    let provider = AnthropicMessagesProvider::from_api_key("key")
         .with_header_hook(Arc::new(invalid_name))
         .with_base_url(server.uri());
     let events = collect(&provider, "claude-sonnet-4-5").await;
@@ -929,7 +929,7 @@ async fn api_key_auth_built_from_store_authenticates_provider_request() {
     let store = MemoryApiKeyStore::new();
     store.insert("provider-key", "stored-key");
     let auth: ProviderAuth = build_api_key_auth(&store, "provider-key").unwrap();
-    let provider = AnthropicProvider::from_api_key("ignored")
+    let provider = AnthropicMessagesProvider::from_api_key("ignored")
         .with_auth(auth)
         .with_base_url(server.uri());
     let events = collect(&provider, "claude-sonnet-4-5").await;

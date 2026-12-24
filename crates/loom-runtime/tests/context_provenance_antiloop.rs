@@ -10,7 +10,7 @@ use loom_core::{
     StopReason, Tool, ToolContext, ToolResult,
 };
 use loom_providers::{
-    build_anthropic_request_with_cache, build_openai_request, build_responses_request,
+    build_anthropic_messages_request_with_cache, build_openai_request, build_responses_request,
 };
 use loom_runtime::{
     AntiLoopConfig, AntiLoopHook, ContextReport, ContextReportObserver, DefaultProvenanceFormatter,
@@ -258,7 +258,7 @@ async fn default_provenance_formatter_wraps_s3_escapes_spoof_is_idempotent_and_l
     // Strip the image block for the text-focused wire equality check across all 3 encoders.
     req_for_wire.ephemeral_tail[0].content.truncate(1);
     let expected_envelope = text_of(&req_for_wire.ephemeral_tail[1]);
-    let anthropic = build_anthropic_request_with_cache(&req_for_wire, true).unwrap();
+    let anthropic = build_anthropic_messages_request_with_cache(&req_for_wire, true).unwrap();
     let openai_chat = build_openai_request(&req_for_wire).unwrap();
     let openai_resp = build_responses_request(&req_for_wire).unwrap();
 

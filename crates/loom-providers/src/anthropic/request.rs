@@ -3,7 +3,7 @@
 use loom_core::{ContentBlock, LoomError, MediaKind, MediaSource, Message, ModelRequest, Role};
 use serde_json::{Map, Value, json};
 
-use crate::anthropic::REDACTED_THINKING_TEXT;
+use super::REDACTED_THINKING_TEXT;
 use crate::catalog::{ModelCapabilities, StructuredOutputSupport};
 use crate::params::{insert_anthropic_tool_choice, insert_stop, insert_top_p, merge_extra};
 use crate::shared::{
@@ -17,8 +17,8 @@ const PDF_MEDIA_TYPE: &str = "application/pdf";
 /// re-attached after all tool_result blocks with this caption.
 const DETACHED_MEDIA_CAPTION: &str = "(media from failed tool results is attached here)";
 
-pub fn build_anthropic_request(request: &ModelRequest) -> Result<Value, LoomError> {
-    build_anthropic_request_with_cache(request, false)
+pub fn build_anthropic_messages_request(request: &ModelRequest) -> Result<Value, LoomError> {
+    build_anthropic_messages_request_with_cache(request, false)
 }
 
 /// Build an Anthropic Messages request, optionally adding ephemeral prompt
@@ -36,11 +36,11 @@ pub fn build_anthropic_request(request: &ModelRequest) -> Result<Value, LoomErro
 /// `ModelParams::response_schema` is intentionally ignored: the Messages API
 /// has no native schema-constrained output mode, so structured output relies
 /// on the schema-carrying fallback tool provided by `Agent::run_structured`.
-pub fn build_anthropic_request_with_cache(
+pub fn build_anthropic_messages_request_with_cache(
     request: &ModelRequest,
     prompt_cache: bool,
 ) -> Result<Value, LoomError> {
-    build_anthropic_request_with_capabilities(request, prompt_cache, None)
+    build_anthropic_messages_request_with_capabilities(request, prompt_cache, None)
 }
 
 /// Build an Anthropic Messages request with optional prompt caching and
@@ -48,15 +48,15 @@ pub fn build_anthropic_request_with_cache(
 /// `capabilities` declares [`StructuredOutputSupport::Native`]; otherwise
 /// structured output relies on `loom_structured`'s `final_answer` tool
 /// fallback.
-pub fn build_anthropic_request_with_capabilities(
+pub fn build_anthropic_messages_request_with_capabilities(
     request: &ModelRequest,
     prompt_cache: bool,
     capabilities: Option<&ModelCapabilities>,
 ) -> Result<Value, LoomError> {
-    build_anthropic_request_for_provider(request, prompt_cache, capabilities, "anthropic")
+    build_anthropic_messages_request_for_provider(request, prompt_cache, capabilities, "anthropic")
 }
 
-pub(crate) fn build_anthropic_request_for_provider(
+pub(crate) fn build_anthropic_messages_request_for_provider(
     request: &ModelRequest,
     prompt_cache: bool,
     capabilities: Option<&ModelCapabilities>,

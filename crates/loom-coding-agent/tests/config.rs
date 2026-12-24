@@ -10,7 +10,7 @@ use loom_core::{
     ToolChoice,
 };
 use loom_providers::{
-    Modality, ModelCapabilities, ModelCatalog, ModelInfo, build_anthropic_request,
+    Modality, ModelCapabilities, ModelCatalog, ModelInfo, build_anthropic_messages_request,
 };
 
 const FULL_TOML: &str = r#"
@@ -638,7 +638,7 @@ fn resolve_defaults_anthropic_max_tokens_to_catalog_output_limit() {
     };
     let mut resolved = resolve_model_with_env(&thinking_config, &catalog, &no_env).unwrap();
     resolved.params.thinking = resolved_thinking(&thinking_config).unwrap();
-    let body = build_anthropic_request(&ModelRequest {
+    let body = build_anthropic_messages_request(&ModelRequest {
         model: resolved.model.clone(),
         system: None,
         messages: vec![Message::user("hi")],
