@@ -1,5 +1,8 @@
+mod body;
 mod builder;
+mod bundle;
 mod bundled;
+mod cache;
 pub mod diagnostics;
 pub mod discovery;
 pub mod filter;
@@ -12,14 +15,27 @@ mod resources;
 mod tool;
 mod validate;
 
+pub use body::{
+    DEFAULT_MAX_SKILL_FILE_BYTES, DEFAULT_SKILL_BODY_MAX_BYTES, PagedSlice, SkillBodyReader,
+    VerifiedSkillBodyReader, expand_skill_args, paginate_utf8, read_verified_skill_body,
+    read_verified_skill_body_sync,
+};
 pub use builder::{
     BuiltSkill, DiskSkillNameRule, InlineSkillInput, MAX_SKILL_COMPATIBILITY_LEN,
     MAX_SKILL_EXTRA_BYTES, MAX_SKILL_EXTRA_KEYS, MAX_SKILL_FRONTMATTER_BYTES,
     MAX_SKILL_METADATA_BYTES, MAX_SKILL_METADATA_ENTRIES, SkillBuildError, SkillBuilder,
     WARN_SKILL_BODY_BYTES, WARN_SKILL_BODY_LINES, compute_frontmatter_digest,
 };
+pub use bundle::{
+    ALLOWED_BUNDLE_SUBDIRS, BundleManifestOptions, BundleManifestRender,
+    DEFAULT_SKILL_BUNDLE_MAX_BYTES, DEFAULT_SKILL_BUNDLE_MAX_DEPTH,
+    DEFAULT_SKILL_BUNDLE_MAX_ENTRIES, build_bundle_manifest,
+};
 pub use bundled::{
     load_package_resources, load_package_resources_with_origin, load_package_resources_with_themes,
+};
+pub use cache::{
+    BoundedSkillLoadCache, DEFAULT_SKILL_CACHE_MAX_ENTRIES, SkillCacheKey, SkillLoadCache,
 };
 pub use diagnostics::{
     ResourceDiagnostic, ResourceDiagnosticCode, ResourceDiagnosticSeverity, sort_diagnostics,
@@ -44,5 +60,5 @@ pub use resources::{
     ResourceLoadOptions, ResourceLoader, ResourceSet, SkillDirSpec, SkillsMetadataRender, Theme,
     load_resources, load_resources_with_options,
 };
-pub use tool::{DEFAULT_SKILL_BODY_MAX_BYTES, SkillTool};
+pub use tool::SkillTool;
 pub use validate::{MAX_SKILL_DESCRIPTION_LEN, MAX_SKILL_NAME_LEN, normalize_skill_description};

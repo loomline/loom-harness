@@ -1,5 +1,5 @@
-use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::fmt;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -7,31 +7,40 @@ use serde_json::{Value, json};
 
 use loom_core::{Tool, ToolAnnotations, ToolContext, ToolResult, parse_tool_args};
 
+use crate::body::{
+    DEFAULT_MAX_SKILL_FILE_BYTES, DEFAULT_SKILL_BODY_MAX_BYTES, SkillBodyReader, expand_skill_args,
+    paginate_utf8, read_verified_skill_body,
+};
 use crate::builder::sha256_hex;
+use crate::bundle::{BundleManifestOptions, build_bundle_manifest};
+use crate::cache::{BoundedSkillLoadCache, SkillCacheKey, SkillLoadCache};
+use crate::model::SKILL_PATH_GUIDANCE;
 use crate::resources::ResourceSet;
 
-/// Default single-load cap for expanded skill bodies returned by [`SkillTool`].
-pub const DEFAULT_SKILL_BODY_MAX_BYTES: usize = 8 * 1024;
-
-fn truncate_utf8_at_byte_cap(text: &str, max_bytes: usize) -> &str {
-    if text.len() <= max_bytes {
-        return text;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
-}
-
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SkillTool {
     set: Arc<ResourceSet>,
     description: String,
     parameters: Value,
     deduplicate: bool,
     max_body_bytes: usize,
-    loaded_digests: Arc<Mutex<HashSet<(String, String)>>>,
+    max_file_bytes: usize,
+    bundle_options: BundleManifestOptions,
+    cache: Arc<dyn SkillLoadCache>,
+    body_reader: Option<Arc<dyn SkillBodyReader>>,
+}
+
+impl fmt::Debug for SkillTool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SkillTool")
+            .field("deduplicate", &self.deduplicate)
+            .field("max_body_bytes", &self.max_body_bytes)
+            .field("max_file_bytes", &self.max_file_bytes)
+            .field("bundle_options", &self.bundle_options)
+            .field("cache_len", &self.cache.len())
+            .field("custom_body_reader", &self.body_reader.is_some())
+            .finish()
+    }
 }
 
 impl SkillTool {
@@ -55,6 +64,15 @@ impl SkillTool {
                 "args": {
                     "type": "string",
                     "description": "Optional arguments for the skill"
+                },
+                "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Optional UTF-8 byte offset into the expanded skill body for paging"
+                },
+                "refresh": {
+                    "type": "boolean",
+                    "description": "Bypass the session deduplication cache and reload the skill page"
                 }
             },
             "required": ["name"]
@@ -65,8 +83,24 @@ impl SkillTool {
             parameters,
             deduplicate: true,
             max_body_bytes: DEFAULT_SKILL_BODY_MAX_BYTES,
-            loaded_digests: Arc::new(Mutex::new(HashSet::new())),
+            max_file_bytes: DEFAULT_MAX_SKILL_FILE_BYTES,
+            bundle_options: BundleManifestOptions::default(),
+            cache: Arc::new(BoundedSkillLoadCache::new()),
+            body_reader: None,
         }
+    }
+
+    /// Inject a shared or custom [`SkillLoadCache`] implementation.
+    pub fn with_cache(mut self, cache: Arc<dyn SkillLoadCache>) -> Self {
+        self.cache = cache;
+        self
+    }
+
+    /// Inject a custom [`SkillBodyReader`] strategy for reading and verifying
+    /// skill bodies.
+    pub fn with_body_reader(mut self, reader: Arc<dyn SkillBodyReader>) -> Self {
+        self.body_reader = Some(reader);
+        self
     }
 
     /// Enable or disable per-session content-digest deduplication (enabled by
@@ -76,20 +110,36 @@ impl SkillTool {
         self
     }
 
-    /// Override the single-load body cap (defaults to
+    /// Override the single-page body cap (defaults to
     /// [`DEFAULT_SKILL_BODY_MAX_BYTES`]).
     pub fn with_max_body_bytes(mut self, max_body_bytes: usize) -> Self {
         self.max_body_bytes = max_body_bytes;
         self
     }
 
-    /// Reset the recorded `(skill_name, sha256)` cache for this session so
-    /// subsequent loads return the full expanded skill body again.
+    /// Override the Level 3 bundle manifest limits (defaults to
+    /// [`BundleManifestOptions::default`]).
+    pub fn with_bundle_options(mut self, options: BundleManifestOptions) -> Self {
+        self.bundle_options = options;
+        self
+    }
+
+    /// Override the hard maximum file size read for file-backed skills
+    /// (defaults to [`DEFAULT_MAX_SKILL_FILE_BYTES`]).
+    pub fn with_max_file_bytes(mut self, max_file_bytes: usize) -> Self {
+        self.max_file_bytes = max_file_bytes;
+        self
+    }
+
+    /// Reset the session deduplication cache so subsequent loads return the
+    /// full skill page again.
     pub fn clear_loaded_cache(&self) {
-        self.loaded_digests
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
+        self.cache.clear();
+    }
+
+    /// Access the configured [`SkillLoadCache`].
+    pub fn cache(&self) -> &Arc<dyn SkillLoadCache> {
+        &self.cache
     }
 }
 
@@ -98,6 +148,10 @@ struct SkillArgs {
     name: String,
     #[serde(default)]
     args: Option<String>,
+    #[serde(default)]
+    offset: Option<usize>,
+    #[serde(default)]
+    refresh: bool,
 }
 
 #[async_trait]
@@ -130,51 +184,92 @@ impl Tool for SkillTool {
             Ok(args) => args,
             Err(err) => return err,
         };
-        match self.set.skill(&args.name) {
-            Some(skill) if skill.disable_model_invocation => ToolResult::error(format!(
+        let Some(skill) = self.set.skill(&args.name) else {
+            return ToolResult::error(format!("unknown skill: {}", args.name));
+        };
+        if skill.disable_model_invocation {
+            return ToolResult::error(format!(
                 "skill `{}` has disable-model-invocation set and cannot be invoked by the model; use /skill:{}",
                 skill.name, skill.name
-            )),
-            Some(skill) => {
-                let expanded = match skill.expand_async(args.args.as_deref().unwrap_or("")).await {
-                    Ok(expanded) => expanded,
-                    Err(err) => return ToolResult::error(err.to_string()),
-                };
-                if self.deduplicate {
-                    let digest = sha256_hex(expanded.as_bytes());
-                    let key = (skill.name.clone(), digest.clone());
-                    let mut loaded = self
-                        .loaded_digests
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if !loaded.insert(key) {
-                        return ToolResult::text(format!(
-                            "[skill `{}` already loaded in this session (sha256:{}); refer to the earlier skill output instead of repeating the full body]",
-                            skill.name,
-                            &digest[..12]
-                        ));
-                    }
-                }
-                if expanded.len() > self.max_body_bytes {
-                    let total_bytes = expanded.len();
-                    let head = truncate_utf8_at_byte_cap(&expanded, self.max_body_bytes);
-                    let notice = match skill.filesystem_directory() {
-                        Some(dir) => format!(
-                            "\n\n[truncated: skill body exceeded {} bytes (total {total_bytes} bytes); read full files under `{}` with paged tools]",
-                            self.max_body_bytes,
-                            dir.display()
-                        ),
-                        None => format!(
-                            "\n\n[truncated: skill body exceeded {} bytes (total {total_bytes} bytes)]",
-                            self.max_body_bytes
-                        ),
-                    };
-                    ToolResult::text(format!("{head}{notice}"))
-                } else {
-                    ToolResult::text(expanded)
-                }
-            }
-            None => ToolResult::error(format!("unknown skill: {}", args.name)),
+            ));
         }
+
+        let body = match &self.body_reader {
+            Some(reader) => reader.read_verified_body(skill).await,
+            None => read_verified_skill_body(skill, self.max_file_bytes).await,
+        };
+        let body = match body {
+            Ok(body) => body,
+            Err(err) => return ToolResult::error(err.to_string()),
+        };
+
+        let expanded = expand_skill_args(&body, args.args.as_deref().unwrap_or(""));
+        let expanded_digest = sha256_hex(expanded.as_bytes());
+        let requested_offset = args.offset.unwrap_or(0);
+        let page = paginate_utf8(&expanded, requested_offset, self.max_body_bytes);
+
+        let key = SkillCacheKey::new(
+            skill.name.clone(),
+            expanded_digest,
+            page.snapped_offset,
+            self.max_body_bytes,
+        );
+        let short_digest = &key.expanded_digest[..12];
+        if self.deduplicate && !args.refresh && self.cache.contains(&key) {
+            return ToolResult::text(format!(
+                "[skill `{}` already loaded in this session (sha256:{short_digest}, offset={}); refer to the earlier skill output instead of repeating the full body, or call with refresh: true to reload]",
+                skill.name, page.snapped_offset
+            ));
+        }
+
+        let bundle_manifest = if page.snapped_offset == 0 {
+            match build_bundle_manifest(skill, &self.bundle_options) {
+                Ok(manifest) => manifest,
+                Err(err) => return ToolResult::error(err.to_string()),
+            }
+        } else {
+            None
+        };
+
+        // Strict layout order ensures OutputBudgetMiddleware head+tail
+        // truncation always preserves the paging footer on the very last line:
+        // (1) directory header (directory-backed skills only)
+        // (2) body page slice
+        // (3) bounded bundle manifest (offset == 0 only)
+        // (4) paging footer (very last line when paged or offset > 0)
+        let mut output = String::new();
+        if let Some(dir) = skill.filesystem_directory() {
+            output.push_str(&format!(
+                "Skill directory: {}\n{}\n\n",
+                dir.display(),
+                SKILL_PATH_GUIDANCE
+            ));
+        }
+        output.push_str(page.slice);
+        if let Some(manifest) = bundle_manifest
+            && !manifest.body.is_empty()
+        {
+            if !output.is_empty() {
+                output.push_str("\n\n");
+            }
+            output.push_str("Bundle resources:\n");
+            output.push_str(&manifest.body);
+        }
+        if let Some(next) = page.next_offset {
+            output.push_str(&format!(
+                "\n\n[skill page: bytes {}..{} of {}; next_offset={next}; sha256:{short_digest}; call skill(name=\"{}\", offset={next}) for next page]",
+                page.snapped_offset, page.end_offset, page.total_bytes, skill.name
+            ));
+        } else if page.snapped_offset > 0 {
+            output.push_str(&format!(
+                "\n\n[skill page: bytes {}..{} of {} (end); sha256:{short_digest}]",
+                page.snapped_offset, page.end_offset, page.total_bytes
+            ));
+        }
+
+        if self.deduplicate {
+            self.cache.record(key);
+        }
+        ToolResult::text(output)
     }
 }

@@ -149,84 +149,32 @@ impl SkillBuilder {
     ) -> Result<BuiltSkill, SkillBuildError> {
         let diag_path = origin.diagnostic_path();
         let scanned = scan_skill_file(&skill_md, &diag_path)?;
-        let fields = &scanned.frontmatter;
-
-        let explicit_name = fields
-            .get_str("name")
-            .map_err(|msg| SkillBuildError::parse(None, diag_path.clone(), msg))?;
-        let name = resolve_disk_name(explicit_name, &name_rule)
-            .map_err(|(n, msg)| SkillBuildError::parse(n, diag_path.clone(), msg))?;
-
-        let description = required_field(fields, "description")
-            .and_then(|value| validate_skill_description(&value).map(|()| value))
-            .map_err(|msg| SkillBuildError::parse(Some(name.clone()), diag_path.clone(), msg))?;
-
-        let disable_model_invocation = fields
-            .get_bool("disable-model-invocation")
-            .map_err(|msg| SkillBuildError::parse(Some(name.clone()), diag_path.clone(), msg))?
-            .unwrap_or(false);
-        let disable_slash_command = fields
-            .get_bool("disable-slash-command")
-            .map_err(|msg| SkillBuildError::parse(Some(name.clone()), diag_path.clone(), msg))?
-            .unwrap_or(false);
-
-        let license =
-            parse_optional_license(fields.get_str("license").map_err(|msg| {
-                SkillBuildError::parse(Some(name.clone()), diag_path.clone(), msg)
-            })?)
-            .map_err(|msg| SkillBuildError::parse(Some(name.clone()), diag_path.clone(), msg))?;
-
-        let compatibility =
-            parse_optional_compatibility(fields.get_str("compatibility").map_err(|msg| {
-                SkillBuildError::parse(Some(name.clone()), diag_path.clone(), msg)
-            })?)
-            .map_err(|msg| SkillBuildError::parse(Some(name.clone()), diag_path.clone(), msg))?;
-
-        let metadata = parse_yaml_metadata(fields)
-            .map_err(|msg| SkillBuildError::parse(Some(name.clone()), diag_path.clone(), msg))?;
-
-        let allowed_tools = parse_allowed_tools(fields)
-            .map_err(|msg| SkillBuildError::parse(Some(name.clone()), diag_path.clone(), msg))?;
-
-        let extra = parse_yaml_extra(fields)
-            .map_err(|msg| SkillBuildError::parse(Some(name.clone()), diag_path.clone(), msg))?;
-
-        let frontmatter_digest = compute_frontmatter_digest(
-            &name,
-            &description,
-            license.as_deref(),
-            compatibility.as_deref(),
-            &metadata,
-            allowed_tools.as_deref(),
-            &extra,
-            disable_model_invocation,
-            disable_slash_command,
-        );
+        let validated = validate_yaml_frontmatter(&scanned.frontmatter, &name_rule, &diag_path)?;
 
         let warnings = collect_warnings(
-            &name,
+            &validated.name,
             &diag_path,
-            disable_model_invocation,
-            disable_slash_command,
+            validated.disable_model_invocation,
+            validated.disable_slash_command,
             scanned.body_bytes,
             scanned.body_lines,
         );
 
         let skill = Skill {
-            name,
-            description,
-            license,
-            compatibility,
-            metadata,
-            allowed_tools,
-            extra,
-            disable_model_invocation,
-            disable_slash_command,
+            name: validated.name,
+            description: validated.description,
+            license: validated.license,
+            compatibility: validated.compatibility,
+            metadata: validated.metadata,
+            allowed_tools: validated.allowed_tools,
+            extra: validated.extra,
+            disable_model_invocation: validated.disable_model_invocation,
+            disable_slash_command: validated.disable_slash_command,
             origin,
             body_source: SkillBodySource::File {
                 skill_md,
                 bundle_root,
-                frontmatter_digest,
+                frontmatter_digest: validated.frontmatter_digest,
                 integrity,
             },
         };
@@ -428,6 +376,90 @@ impl SkillBuilder {
 
         Ok(BuiltSkill { skill, warnings })
     }
+}
+
+pub(crate) struct ValidatedFrontmatter {
+    pub(crate) name: String,
+    pub(crate) description: String,
+    pub(crate) license: Option<String>,
+    pub(crate) compatibility: Option<String>,
+    pub(crate) metadata: BTreeMap<String, String>,
+    pub(crate) allowed_tools: Option<Vec<String>>,
+    pub(crate) extra: BTreeMap<String, serde_json::Value>,
+    pub(crate) disable_model_invocation: bool,
+    pub(crate) disable_slash_command: bool,
+    pub(crate) frontmatter_digest: String,
+}
+
+pub(crate) fn validate_yaml_frontmatter(
+    fields: &ParsedFrontmatter,
+    name_rule: &DiskSkillNameRule,
+    diag_path: &Path,
+) -> Result<ValidatedFrontmatter, SkillBuildError> {
+    let explicit_name = fields
+        .get_str("name")
+        .map_err(|msg| SkillBuildError::parse(None, diag_path.to_path_buf(), msg))?;
+    let name = resolve_disk_name(explicit_name, name_rule)
+        .map_err(|(n, msg)| SkillBuildError::parse(n, diag_path.to_path_buf(), msg))?;
+
+    let description = required_field(fields, "description")
+        .and_then(|value| validate_skill_description(&value).map(|()| value))
+        .map_err(|msg| SkillBuildError::parse(Some(name.clone()), diag_path.to_path_buf(), msg))?;
+
+    let disable_model_invocation = fields
+        .get_bool("disable-model-invocation")
+        .map_err(|msg| SkillBuildError::parse(Some(name.clone()), diag_path.to_path_buf(), msg))?
+        .unwrap_or(false);
+    let disable_slash_command = fields
+        .get_bool("disable-slash-command")
+        .map_err(|msg| SkillBuildError::parse(Some(name.clone()), diag_path.to_path_buf(), msg))?
+        .unwrap_or(false);
+
+    let license =
+        parse_optional_license(fields.get_str("license").map_err(|msg| {
+            SkillBuildError::parse(Some(name.clone()), diag_path.to_path_buf(), msg)
+        })?)
+        .map_err(|msg| SkillBuildError::parse(Some(name.clone()), diag_path.to_path_buf(), msg))?;
+
+    let compatibility =
+        parse_optional_compatibility(fields.get_str("compatibility").map_err(|msg| {
+            SkillBuildError::parse(Some(name.clone()), diag_path.to_path_buf(), msg)
+        })?)
+        .map_err(|msg| SkillBuildError::parse(Some(name.clone()), diag_path.to_path_buf(), msg))?;
+
+    let metadata = parse_yaml_metadata(fields)
+        .map_err(|msg| SkillBuildError::parse(Some(name.clone()), diag_path.to_path_buf(), msg))?;
+
+    let allowed_tools = parse_allowed_tools(fields)
+        .map_err(|msg| SkillBuildError::parse(Some(name.clone()), diag_path.to_path_buf(), msg))?;
+
+    let extra = parse_yaml_extra(fields)
+        .map_err(|msg| SkillBuildError::parse(Some(name.clone()), diag_path.to_path_buf(), msg))?;
+
+    let frontmatter_digest = compute_frontmatter_digest(
+        &name,
+        &description,
+        license.as_deref(),
+        compatibility.as_deref(),
+        &metadata,
+        allowed_tools.as_deref(),
+        &extra,
+        disable_model_invocation,
+        disable_slash_command,
+    );
+
+    Ok(ValidatedFrontmatter {
+        name,
+        description,
+        license,
+        compatibility,
+        metadata,
+        allowed_tools,
+        extra,
+        disable_model_invocation,
+        disable_slash_command,
+        frontmatter_digest,
+    })
 }
 
 struct ScannedSkillFile {

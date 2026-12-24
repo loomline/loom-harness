@@ -139,7 +139,7 @@ pub(crate) fn strip_line_ending(line: &str) -> &str {
 
 /// Strip one leading line break (when present) and trailing whitespace while
 /// preserving internal newlines.
-fn normalize_body(raw: &str) -> String {
+pub(crate) fn normalize_body(raw: &str) -> String {
     let raw = if let Some(rest) = raw.strip_prefix("\r\n") {
         rest
     } else if let Some(rest) = raw.strip_prefix('\n') {

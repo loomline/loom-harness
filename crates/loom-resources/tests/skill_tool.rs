@@ -88,6 +88,15 @@ fn skill_tool_exposes_name_description_and_schema() {
             "args": {
                 "type": "string",
                 "description": "Optional arguments for the skill"
+            },
+            "offset": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Optional UTF-8 byte offset into the expanded skill body for paging"
+            },
+            "refresh": {
+                "type": "boolean",
+                "description": "Bypass the session deduplication cache and reload the skill page"
             }
         },
         "required": ["name"]
@@ -219,8 +228,16 @@ fn execute_deduplicates_identical_skill_loads_by_content_digest() {
         "expected compact digest reference, got: {second_text}"
     );
     assert!(
+        second_text.contains("offset=0"),
+        "deduplicated output should include offset: {second_text}"
+    );
+    assert!(
+        second_text.contains("refresh: true"),
+        "deduplicated output should include refresh recovery hint: {second_text}"
+    );
+    assert!(
         second_text
-            .contains("refer to the earlier skill output instead of repeating the full body]"),
+            .contains("refer to the earlier skill output instead of repeating the full body"),
         "unexpected deduplicated output: {second_text}"
     );
     assert!(

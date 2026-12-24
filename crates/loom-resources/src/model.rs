@@ -3,17 +3,19 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use loom_core::{ErrorKind, LoomError};
+use loom_core::LoomError;
 use serde::{Deserialize, Serialize};
 
+use crate::body::{
+    DEFAULT_MAX_SKILL_FILE_BYTES, expand_skill_args, read_verified_skill_body,
+    read_verified_skill_body_sync,
+};
 use crate::builder::compute_frontmatter_digest;
 use crate::filter::ResourceScope;
-use crate::frontmatter::parse_markdown;
 
 pub(crate) const SKILL_PATH_GUIDANCE: &str = "Resolve relative paths in a skill against that skill's directory (the parent of SKILL.md); use absolute paths in tool calls.";
 
@@ -398,68 +400,41 @@ impl Skill {
         }
     }
 
-    /// Read the skill's markdown body synchronously (re-reading from disk for
-    /// [`SkillBodySource::File`] or cloning the inline body).
+    /// Read and verify the skill's markdown body synchronously using the
+    /// default [`DEFAULT_MAX_SKILL_FILE_BYTES`] cap.
     pub fn read_body_sync(&self) -> Result<String, LoomError> {
-        match &self.body_source {
-            SkillBodySource::File { skill_md, .. } => {
-                let raw = fs::read_to_string(skill_md).map_err(|err| {
-                    LoomError::new(
-                        ErrorKind::Internal,
-                        format!(
-                            "failed to read skill `{}` at {}: {err}",
-                            self.name,
-                            skill_md.display()
-                        ),
-                    )
-                })?;
-                let parsed = parse_markdown(&raw).map_err(|err| {
-                    LoomError::new(
-                        ErrorKind::Config,
-                        format!(
-                            "failed to parse skill `{}` at {}: {err}",
-                            self.name,
-                            skill_md.display()
-                        ),
-                    )
-                })?;
-                Ok(parsed.body)
-            }
-            SkillBodySource::Inline { body, .. } => Ok(body.clone()),
-            SkillBodySource::Custom(_) => Err(LoomError::new(
-                ErrorKind::InvalidRequest,
-                format!(
-                    "skill `{}` uses an async custom body provider; use read_body().await",
-                    self.name
-                ),
-            )),
-        }
+        self.read_body_verified_sync(DEFAULT_MAX_SKILL_FILE_BYTES)
     }
 
-    /// Read the skill's markdown body asynchronously, supporting file, inline,
-    /// and [`SkillBodySource::Custom`] providers.
+    /// Read and verify the skill's markdown body synchronously with an
+    /// explicit maximum file size cap.
+    pub fn read_body_verified_sync(&self, max_file_bytes: usize) -> Result<String, LoomError> {
+        read_verified_skill_body_sync(self, max_file_bytes)
+    }
+
+    /// Read and verify the skill's markdown body asynchronously, supporting
+    /// file, inline, and [`SkillBodySource::Custom`] providers.
     pub async fn read_body(&self) -> Result<String, LoomError> {
-        match &self.body_source {
-            SkillBodySource::Custom(provider) => provider.read_body().await,
-            SkillBodySource::File { .. } | SkillBodySource::Inline { .. } => self.read_body_sync(),
-        }
+        self.read_body_verified(DEFAULT_MAX_SKILL_FILE_BYTES).await
+    }
+
+    /// Read and verify the skill's markdown body asynchronously with an
+    /// explicit maximum file size cap.
+    pub async fn read_body_verified(&self, max_file_bytes: usize) -> Result<String, LoomError> {
+        read_verified_skill_body(self, max_file_bytes).await
     }
 
     fn format_expanded(&self, body: &str, args: &str) -> String {
-        let mut expanded = match self.filesystem_directory() {
+        let expanded_body = expand_skill_args(body, args);
+        match self.filesystem_directory() {
             Some(dir) => format!(
                 "Skill directory: {}\n{}\n\n{}",
                 dir.display(),
                 SKILL_PATH_GUIDANCE,
-                body
+                expanded_body
             ),
-            None => body.to_string(),
-        };
-        if !args.trim().is_empty() {
-            expanded.push_str("\n\nArguments:\n");
-            expanded.push_str(args);
+            None => expanded_body,
         }
-        expanded
     }
 
     /// Expand this skill synchronously, propagating body read errors.

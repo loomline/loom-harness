@@ -1,8 +1,8 @@
-//! Phase 4B proofs for `loom-resources`:
+//! Validation and paging proofs for `loom-resources`:
 //! - `SKILL.md` frontmatter validation (`name`, `description`, `allowed-tools`
 //!   metadata-only),
 //! - symlink rejection,
-//! - UTF-8-safe 8 KiB single-load body cap with tail notice,
+//! - UTF-8-safe 24,000-byte single-page body paging with tail footer,
 //! - project trust gating and session deduplication.
 
 use std::fs;
@@ -154,8 +154,8 @@ fn symlinked_skill_dirs_and_files_are_rejected() {
 }
 
 #[test]
-fn skill_tool_enforces_utf8_safe_body_cap_and_deduplicates() {
-    assert_eq!(DEFAULT_SKILL_BODY_MAX_BYTES, 8 * 1024);
+fn skill_tool_enforces_utf8_safe_body_paging_and_deduplicates() {
+    assert_eq!(DEFAULT_SKILL_BODY_MAX_BYTES, 24_000);
 
     let dir = tempdir().unwrap();
     let workspace = dir.path().join("ws");
@@ -163,8 +163,8 @@ fn skill_tool_enforces_utf8_safe_body_cap_and_deduplicates() {
     let skills = config.join("skills");
     fs::create_dir_all(&workspace).unwrap();
 
-    // Multibyte UTF-8 characters (4 bytes each) past the default 8 KiB cap.
-    let big_body = "🚀".repeat(3000);
+    // Multibyte UTF-8 characters (4 bytes each) past the default 24,000-byte page cap.
+    let big_body = "🚀".repeat(7000);
     write_skill(
         &skills,
         "big-utf8",
@@ -179,29 +179,45 @@ fn skill_tool_enforces_utf8_safe_body_cap_and_deduplicates() {
     let first = block_on(tool.execute(json!({"name": "big-utf8"}), ToolContext::default()));
     assert!(!first.is_error);
     let output = content_text(&first.content);
-    assert!(output.contains("truncated:"), "{output}");
     let expected_dir = fs::canonicalize(skills.join("big-utf8"))
         .unwrap()
         .display()
         .to_string();
     assert!(
         output.contains(&expected_dir),
-        "tail notice must point to skill directory: {output}"
+        "header must point to skill directory: {output}"
     );
-    let head = output.split("\n\n[truncated:").next().unwrap();
-    assert!(head.len() <= DEFAULT_SKILL_BODY_MAX_BYTES);
+    assert!(
+        output.contains("[skill page: bytes 0..24000 of 28000; next_offset=24000;"),
+        "tail paging footer missing or incorrect: {output}"
+    );
 
-    // Custom cap splitting right inside a multibyte char stays valid UTF-8.
+    // Custom cap splitting right inside a multibyte char snaps to valid UTF-8 boundary.
     let small_cap = SkillTool::new(set).with_max_body_bytes(197);
     let capped = block_on(small_cap.execute(json!({"name": "big-utf8"}), ToolContext::default()));
     assert!(!capped.is_error);
     let capped_text = content_text(&capped.content);
-    assert!(capped_text.contains("exceeded 197 bytes"), "{capped_text}");
+    assert!(
+        capped_text.contains("[skill page: bytes 0..196 of 28000; next_offset=196;"),
+        "{capped_text}"
+    );
 
-    // Second invocation with identical content deduplicates.
+    // Second invocation of page 0 with identical content deduplicates.
     let second = block_on(tool.execute(json!({"name": "big-utf8"}), ToolContext::default()));
     assert!(!second.is_error);
     assert!(content_text(&second.content).contains("already loaded in this session"));
+
+    // Requesting page 1 via `offset` succeeds without deduplicating against page 0.
+    let page_two = block_on(tool.execute(
+        json!({"name": "big-utf8", "offset": 24_000}),
+        ToolContext::default(),
+    ));
+    assert!(!page_two.is_error);
+    let page_two_text = content_text(&page_two.content);
+    assert!(
+        page_two_text.contains("[skill page: bytes 24000..28000 of 28000 (end);"),
+        "{page_two_text}"
+    );
 }
 
 #[test]
