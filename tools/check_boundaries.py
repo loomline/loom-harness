@@ -9,7 +9,7 @@ tables and ``[dependencies.<crate>]`` sub-tables, with ``package =`` renames).
 Harness crates may not depend on ``loom-coding-agent`` (extension test crates
 may dev-depend); crates with declared forbidden edges (``loom-ext``,
 ``loom-ext-host``, ``loom-packages``, ``loom-app-server``, ``loom-ext-rpc``,
-``loom-runtime``, ``loom-embed``) may not take them; ``loom-core`` keeps a
+``loom-runtime``, ``loom-embed``, ``loom-subagent``) may not take them; ``loom-core`` keeps a
 core-safe dependency allowlist with no I/O crates; ``loom-ui-contract`` stays
 pure serde/error types with zero ``loom-core`` or I/O crates; ``loom-protocol``
 stays limited to ``loom-core``, ``loom-ui-contract``, and a small wire-support
@@ -114,6 +114,7 @@ FORBIDDEN_EDGES = {
     },
     "loom-runtime": {"loom-script", CODING_AGENT},
     "loom-embed": {CODING_AGENT},
+    "loom-subagent": {"loom-resources", CODING_AGENT},
 }
 
 # loom-core owns the loop and contracts and must stay free of I/O crates.

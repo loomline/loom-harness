@@ -190,6 +190,32 @@ class DependencyEdgeTests(unittest.TestCase):
             self.fx.errors(),
         )
 
+    def test_loom_subagent_rejects_loom_resources_dependency(self):
+        for kind, kwarg in (
+            ("normal", "normal"),
+            ("dev", "dev"),
+            ("build", "build"),
+        ):
+            with self.subTest(kind=kind):
+                tmp = tempfile.TemporaryDirectory()
+                try:
+                    fx = Fixture(Path(tmp.name))
+                    fx.write_crate(
+                        "loom-subagent",
+                        **{kwarg: 'loom-resources = { path = "../loom-resources" }'},
+                    )
+                    errors = fx.errors()
+                    self.assertTrue(
+                        any(
+                            "'loom-subagent' must not depend on 'loom-resources'" in e
+                            and f"({kind} dependency)" in e
+                            for e in errors
+                        ),
+                        errors,
+                    )
+                finally:
+                    tmp.cleanup()
+
     def test_renamed_dependency_uses_package_name(self):
         self.fx.write_crate(
             "loom-ext",
@@ -491,6 +517,7 @@ class DependencyEdgeTests(unittest.TestCase):
             ("loom-ext-rpc", "loom-script"),
             ("loom-ext-rpc", "loom-runtime"),
             ("loom-ext-rpc", "loom-app-server"),
+            ("loom-subagent", "loom-resources"),
         ]
         for crate, dep in cases:
             with self.subTest(crate=crate, dep=dep):

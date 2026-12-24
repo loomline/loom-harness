@@ -20,6 +20,7 @@ mod keymap;
 mod mouse;
 mod notifications;
 mod permissions;
+mod resources;
 mod subagent;
 mod vim;
 pub use extensions::{
@@ -41,6 +42,7 @@ pub use mouse::resolved_ui_mouse;
 pub use notifications::{UiNotificationsSettings, resolved_ui_notifications};
 pub(crate) use permissions::append_permission_rule;
 pub use permissions::{permission_rules, validate_tool_groups};
+pub use resources::ResourcesSettings;
 pub use subagent::{
     detect_git_repo_root, discover_coding_subagents, resolve_subagent_model,
     validate_subagent_config,
@@ -169,43 +171,6 @@ pub struct UiSettings {
 pub struct PackagesSettings {
     #[serde(default)]
     pub registry: Option<String>,
-}
-
-/// `[resources]`: visibility filters, extra skill roots, `.agents/skills`
-/// discovery toggle, and prompt metadata budget over loaded skills, prompts,
-/// and themes. User settings always apply; project settings apply only when
-/// the project is trusted (enforced by [`Config::merged_with`]).
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ResourcesSettings {
-    #[serde(default)]
-    pub filters: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub extra_skill_dirs: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub include_agents_skills: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub skills_metadata_max_bytes: Option<usize>,
-    #[serde(skip)]
-    pub project_extra_skill_dirs: Vec<String>,
-}
-
-impl ResourcesSettings {
-    fn merged_with(&self, overlay: &ResourcesSettings) -> ResourcesSettings {
-        let mut filters = self.filters.clone();
-        filters.extend(overlay.filters.iter().cloned());
-        let mut project_extra_skill_dirs = self.project_extra_skill_dirs.clone();
-        project_extra_skill_dirs.extend(overlay.extra_skill_dirs.iter().cloned());
-        project_extra_skill_dirs.extend(overlay.project_extra_skill_dirs.iter().cloned());
-        ResourcesSettings {
-            filters,
-            extra_skill_dirs: self.extra_skill_dirs.clone(),
-            include_agents_skills: overlay.include_agents_skills.or(self.include_agents_skills),
-            skills_metadata_max_bytes: overlay
-                .skills_metadata_max_bytes
-                .or(self.skills_metadata_max_bytes),
-            project_extra_skill_dirs,
-        }
-    }
 }
 
 /// `[builtins]`: built-in resources disabled by selector (`<kind>:<name>`).
@@ -453,7 +418,8 @@ impl Config {
             options = options.with_user_agents_skills_dir(home_dir.join(".agents").join("skills"));
         }
         for raw in &self.resources.extra_skill_dirs {
-            let resolved = resolve_extra_skill_dir(raw, config_dir, home.as_deref());
+            let resolved =
+                resources::resolve_user_extra_skill_dir(raw, config_dir, home.as_deref());
             options = options.with_extra_skill_dir(loom_resources::SkillDirSpec::new(
                 resolved,
                 loom_resources::ResourceSource::User,
@@ -461,29 +427,24 @@ impl Config {
             ));
         }
         for raw in &self.resources.project_extra_skill_dirs {
-            let resolved = resolve_extra_skill_dir(raw, workspace, home.as_deref());
-            options = options.with_extra_skill_dir(loom_resources::SkillDirSpec::new(
-                resolved,
-                loom_resources::ResourceSource::Project,
-                true,
-            ));
+            match resources::resolve_project_extra_skill_dir(raw, workspace) {
+                Ok(resolved) => {
+                    options = options.with_extra_skill_dir(loom_resources::SkillDirSpec::new(
+                        resolved,
+                        loom_resources::ResourceSource::Project,
+                        true,
+                    ));
+                }
+                Err(reason) => {
+                    tracing::warn!(
+                        entry = %raw,
+                        reason,
+                        "ignoring rejected project extra_skill_dirs entry"
+                    );
+                }
+            }
         }
         options
-    }
-}
-
-fn resolve_extra_skill_dir(raw: &str, base: &Path, home: Option<&Path>) -> PathBuf {
-    let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("~/")
-        && let Some(home_dir) = home
-    {
-        return home_dir.join(rest);
-    }
-    let path = PathBuf::from(trimmed);
-    if path.is_absolute() {
-        path
-    } else {
-        base.join(path)
     }
 }
 
