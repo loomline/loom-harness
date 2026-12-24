@@ -16,7 +16,7 @@ async fn delegate_worktree_isolates_writes_and_reports_diff() {
         assistant_calls(vec![(
             "call_delegate",
             "delegate",
-            json!({"prompt": "write", "worktree": true}),
+            json!({"prompt": "write", "subagent": "general-purpose", "worktree": true}),
         )]),
         assistant_calls(vec![(
             "call_write",
@@ -87,7 +87,7 @@ async fn delegate_worktree_handles_relative_workspace_path() {
         assistant_calls(vec![(
             "call_delegate",
             "delegate",
-            json!({"prompt": "write", "worktree": true}),
+            json!({"prompt": "write", "subagent": "general-purpose", "worktree": true}),
         )]),
         assistant_calls(vec![(
             "call_write",
@@ -165,7 +165,7 @@ async fn delegate_worktree_reports_staging_failure_warning() {
         assistant_calls(vec![(
             "call_delegate",
             "delegate",
-            json!({"prompt": "lock", "worktree": true}),
+            json!({"prompt": "lock", "subagent": "general-purpose", "worktree": true}),
         )]),
         assistant_calls(vec![(
             "call_lock",
@@ -217,7 +217,7 @@ async fn delegate_child_prompt_respects_parent_session_workspace_trust() {
             assistant_calls(vec![(
                 "call_delegate",
                 "delegate",
-                json!({"prompt": "child task"}),
+                json!({"prompt": "child task", "subagent": "general-purpose"}),
             )]),
             assistant_text("child done"),
             assistant_text("parent done"),
@@ -305,7 +305,7 @@ async fn delegate_child_keeps_parent_ask_rule_and_fails_closed_without_broker() 
         assistant_calls(vec![(
             "call_delegate",
             "delegate",
-            json!({"prompt": "run shell"}),
+            json!({"prompt": "run shell", "subagent": "general-purpose"}),
         )]),
         assistant_calls(vec![(
             "call_bash",
@@ -360,7 +360,11 @@ async fn delegate_child_inherits_parent_plan_mode_restrictions() {
     let provider = Arc::new(ScriptedProvider::new(vec![
         assistant_calls(vec![
             ("call_enter", "enter_plan_mode", json!({})),
-            ("call_delegate", "delegate", json!({"prompt": "mutate"})),
+            (
+                "call_delegate",
+                "delegate",
+                json!({"prompt": "mutate", "subagent": "general-purpose"}),
+            ),
         ]),
         assistant_calls(vec![
             (
@@ -414,7 +418,7 @@ async fn delegate_child_keeps_parent_deny_rule() {
         assistant_calls(vec![(
             "call_delegate",
             "delegate",
-            json!({"prompt": "run shell"}),
+            json!({"prompt": "run shell", "subagent": "general-purpose"}),
         )]),
         assistant_calls(vec![(
             "call_bash",

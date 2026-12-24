@@ -221,21 +221,21 @@ async fn register_subagent_validates_definition_fields() {
         (
             "invalid_name.lua",
             "loom.register_subagent{ name = \" padded \" }\n",
-            "leading or trailing whitespace",
+            "[a-z0-9-]",
         ),
         (
             "zero_turns.lua",
-            "loom.register_subagent{ name = \"zero_turns\", max_turns = 0 }\n",
+            "loom.register_subagent{ name = \"zero-turns\", max_turns = 0 }\n",
             "max_turns must be at least 1",
         ),
         (
             "bad_mode.lua",
-            "loom.register_subagent{ name = \"bad_mode\", permission_mode = \"yolo\" }\n",
+            "loom.register_subagent{ name = \"bad-mode\", permission_mode = \"yolo\" }\n",
             "unsupported permission_mode",
         ),
         (
             "bad_tools.lua",
-            "loom.register_subagent{ name = \"bad_tools\", tools = \"read\" }\n",
+            "loom.register_subagent{ name = \"bad-tools\", tools = \"read\" }\n",
             "expected a sequence",
         ),
     ];

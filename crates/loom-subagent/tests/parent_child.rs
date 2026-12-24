@@ -23,7 +23,7 @@ fn parent_child_record_carries_definition_and_omits_absent_optionals() {
 
     let default_spec = ChildSessionSpec::new("parent", ChildSessionMode::Fresh);
     let default_record = ParentChildRecord::from_spec(&default_spec, "child");
-    assert_eq!(default_record.definition.as_deref(), Some("default"));
+    assert_eq!(default_record.definition.as_deref(), Some("subagent"));
 
     let blank_spec = ChildSessionSpec::new("parent", ChildSessionMode::Fresh)
         .with_definition(SubagentDefinition::named("  "));

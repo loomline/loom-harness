@@ -2,14 +2,19 @@
 
 mod budget;
 mod contracts;
+mod define_subagent_tool;
 mod definition;
+mod definition_parse;
 mod delegation_tools;
+mod discovery;
+mod discovery_paths;
 mod execution_spec;
 mod extension;
 mod host;
 mod isolation;
 mod manifest;
 mod notifications;
+mod overrides;
 mod reconciliation;
 mod runner;
 mod runtime;
@@ -27,13 +32,24 @@ pub use contracts::{
     ChildSessionLauncher, ChildSessionMode, ChildSessionSpec, ChildState, ChildStatus,
     ChildSummary, ParentChildRecord, SubAgentEvent, TaskSpawner,
 };
+pub use define_subagent_tool::{DEFINE_SUBAGENT_TOOL_NAME, DefineSubagentTool};
 pub use definition::{
-    SubagentDefinition, SubagentRegistry, merge_subagent_definitions, validate_definition,
+    DefinitionSource, LoadedDefinition, MAX_SUBAGENT_NAME_LEN, MIN_SUBAGENT_NAME_LEN, ResolvedRule,
+    SubagentDefinition, SubagentDependencies, SubagentRegistry, merge_subagent_definitions,
+    validate_definition, validate_definition_name,
+};
+pub use definition_parse::{
+    DefinitionDiagnostic, DiagnosticSeverity, ParseOptions, ParsedSubagentFile,
+    estimate_prompt_tokens, parse_subagent_markdown,
 };
 pub use delegation_tools::{
     DelegateTool, LIST_SUBAGENTS_TOOL_NAME, ListSubagentsTool, RuntimeSubagentToolHost,
     SEND_MESSAGE_TOOL_NAME, STOP_SUBAGENT_TOOL_NAME, SendMessageTool, StopSubagentTool,
     SubagentToolHost,
+};
+pub use discovery::{
+    AgentsManifest, DEFAULT_AGENTS_MANIFEST_FILENAME, DiscoveryConfig, DiscoveryReport,
+    ShadowedDefinition, discover_subagents,
 };
 pub use execution_spec::{
     ChildBrokerGatedPolicy, ChildExecutionSpec, ChildServiceGrants, build_agent_path,
@@ -61,6 +77,7 @@ pub use notifications::{
     ParentNotificationDispatcher, SubagentNotifications, notification_sink, status_event_sink,
     truncate_status_text,
 };
+pub use overrides::{SubagentOverride, apply_overrides};
 pub use reconciliation::{
     reconcile_orphan_running_children, reconstruct_rollout_budget_from_sessions,
 };
@@ -73,10 +90,12 @@ pub use runtime::{
     SubagentRuntime,
 };
 pub use settings::{
-    ChildSessionCleanup, DEFAULT_MAX_BACKGROUND_CHILDREN, SubagentBudgetSettings,
-    SubagentDefinitionConfig, SubagentSettings, WorktreeCleanup,
+    ChildSessionCleanup, DEFAULT_MAX_BACKGROUND_CHILDREN, DEFAULT_SUBAGENT_MAX_DEPTH,
+    DEFAULT_SUBAGENT_TIMEOUT_MS, HARD_MAX_SUBAGENT_DEPTH, SubagentBudgetSettings,
+    SubagentDefinitionConfig, SubagentSettings, WorktreeCleanup, resolve_timeout_ms,
 };
 pub use tools::{
-    DELEGATE_TOOL_NAME, apply_tool_filter, apply_tool_filter_with_delegation_names,
+    DELEGATE_TOOL_NAME, McpToolMetadata, McpToolMetadataResolver, apply_tool_filter,
+    apply_tool_filter_with_delegation_names, apply_tool_filter_with_options,
     ensure_toolset_non_empty,
 };

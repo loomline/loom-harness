@@ -119,13 +119,14 @@ fn upgrade_host(inner: &Weak<HostInner>) -> Result<SubagentHost, LoomError> {
 pub(crate) struct HostChildLauncher {
     inner: Weak<HostInner>,
     worktree: bool,
+    record_parent: bool,
 }
 
 #[async_trait]
 impl ChildSessionLauncher for HostChildLauncher {
     async fn spawn_child(&self, spec: ChildSessionSpec) -> Result<ChildSessionHandle, LoomError> {
         upgrade_host(&self.inner)?
-            .spawn_child_with_worktree_inner(spec, self.worktree, false)
+            .spawn_child_with_worktree_inner(spec, self.worktree, self.record_parent)
             .await
     }
 
@@ -225,6 +226,15 @@ impl SubagentHost {
         Arc::new(HostChildLauncher {
             inner: Arc::downgrade(&self.inner),
             worktree,
+            record_parent: false,
+        })
+    }
+
+    pub(crate) fn foreground_launcher(&self, worktree: bool) -> Arc<dyn ChildSessionLauncher> {
+        Arc::new(HostChildLauncher {
+            inner: Arc::downgrade(&self.inner),
+            worktree,
+            record_parent: true,
         })
     }
 
@@ -455,7 +465,7 @@ impl SubagentHost {
             spec.context_manifest.as_ref(),
             resume,
         );
-        let context = derive_child_context_with_scope(
+        let mut context = derive_child_context_with_scope(
             self,
             parent_context,
             child_session_id,
@@ -465,7 +475,6 @@ impl SubagentHost {
             &handle_policy,
             &scoped_blob_store,
         )?;
-        let _context_guard = self.register_child_context(child_session_id, context.clone());
         let child_workspace = context.workspace.clone();
         let definitions: Vec<ToolDefinition> = context
             .toolkit
@@ -475,18 +484,41 @@ impl SubagentHost {
             .collect();
         let tool_names = tool_names_from_definitions(&definitions);
         let max_depth = self.inner.runtime.limits().max_depth;
-        let mut system_prompt = crate::prompt::build_system_prompt_sections_with_trust(
-            &child_workspace,
-            &definitions,
-            &context.resources,
-            context.config.trust_project,
-        );
-        let subagent_prompt = if spec.depth < max_depth {
-            SUBAGENT_PROMPT
+        let inject_context_files = definition
+            .inject_context_files
+            .unwrap_or(!definition.exclude_default_components);
+        let mut system_prompt = if definition.exclude_default_components {
+            loom_core::SystemPrompt::new()
+        } else if definition.name == super::SELF_SUBAGENT_NAME
+            && let Some(parent_sections) = &parent_context.parent_prompt_sections
+        {
+            let mut sections = parent_sections.clone();
+            if !inject_context_files {
+                sections.retain(|section| section.id != "context");
+            }
+            loom_core::SystemPrompt { sections }
         } else {
-            SUBAGENT_PROMPT_LEAF
+            let mut built = crate::prompt::build_system_prompt_sections_with_trust(
+                &child_workspace,
+                &definitions,
+                &context.resources,
+                context.config.trust_project,
+            );
+            if !inject_context_files {
+                built.sections.retain(|section| section.id != "context");
+            }
+            built
         };
-        system_prompt.push(PromptSection::new("subagent", "Subagent", subagent_prompt));
+        if !definition.exclude_default_components {
+            let subagent_prompt = if spec.depth < max_depth {
+                SUBAGENT_PROMPT
+            } else {
+                SUBAGENT_PROMPT_LEAF
+            };
+            if !system_prompt.sections.iter().any(|s| s.id == "subagent") {
+                system_prompt.push(PromptSection::new("subagent", "Subagent", subagent_prompt));
+            }
+        }
         if let Some(definition_prompt) = definition
             .prompt
             .as_deref()
@@ -499,6 +531,21 @@ impl SubagentHost {
                 definition_prompt,
             ));
         }
+        if !context.resolved_rules.is_empty() {
+            let rules_body = context
+                .resolved_rules
+                .iter()
+                .map(|rule| format!("<!-- {} -->\n{}", rule.path.display(), rule.content.trim()))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            system_prompt.push(PromptSection::new(
+                "subagent_rules",
+                "Subagent Rules",
+                rules_body,
+            ));
+        }
+        context.parent_prompt_sections = Some(system_prompt.sections.clone());
+        let _context_guard = self.register_child_context(child_session_id, context.clone());
         let service_grants = ChildServiceGrants::deny_all();
         let policy: Arc<dyn loom_core::PermissionPolicy> = Arc::new(ChildBrokerGatedPolicy::new(
             child_session_id,

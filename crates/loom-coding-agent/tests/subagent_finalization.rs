@@ -397,9 +397,13 @@ async fn child_events_are_forwarded_after_persistence_exactly_once() {
         builtin_tool_names: Default::default(),
         extension_hooks: loom_core::HookRegistry::new(),
         extension_set: None,
+        mcp_servers_snapshot: None,
+        user_mcp_servers: None,
+        parent_prompt_sections: None,
+        resolved_rules: Vec::new(),
     };
     let host = SubagentHost::new(context).unwrap();
-    let definition = host.resolve_definition("default").unwrap();
+    let definition = host.resolve_definition("general-purpose").unwrap();
     let handle = host
         .spawn_child_with_worktree(
             ChildSessionSpec::new(parent.id.clone(), ChildSessionMode::Fresh)
@@ -827,6 +831,10 @@ fn fail_store_host(
         builtin_tool_names: Default::default(),
         extension_hooks: loom_core::HookRegistry::new(),
         extension_set: None,
+        mcp_servers_snapshot: None,
+        user_mcp_servers: None,
+        parent_prompt_sections: None,
+        resolved_rules: Vec::new(),
     };
     let host = SubagentHost::new(context).unwrap();
     (dir, store, parent.id, host)
@@ -839,7 +847,7 @@ async fn foreground_store_error_finalizer_cleans_worktree_and_deletes_failed_chi
     let tool = DelegateTool::new(host);
     let result = tool
         .execute(
-            json!({"prompt": "task", "worktree": true}),
+            json!({"prompt": "task", "worktree": true, "subagent": "general-purpose"}),
             ToolContext {
                 call_id: "call".to_string(),
                 tool_name: "delegate".to_string(),
@@ -883,7 +891,7 @@ async fn foreground_store_error_finalizer_cleans_worktree_and_deletes_failed_chi
 async fn background_store_error_finalizer_deletes_failed_child_and_cleans_worktree() {
     let (_dir, workspace) = git_repo();
     let (_sessions, store, parent_id, host) = fail_store_host(&workspace, "delete_on_failure");
-    let definition = host.resolve_definition("default").unwrap();
+    let definition = host.resolve_definition("general-purpose").unwrap();
     let spec = ChildSessionSpec::new(parent_id.clone(), ChildSessionMode::Fresh)
         .with_definition(definition)
         .with_depth(1);

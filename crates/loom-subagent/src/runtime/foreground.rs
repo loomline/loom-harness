@@ -34,7 +34,7 @@ impl SubagentRuntime {
         progress: Option<SubagentProgress>,
         events: Option<&(dyn Fn(SubAgentEvent) + Send + Sync)>,
     ) -> Result<SubagentOutcome, LoomError> {
-        let definition = SubagentDefinition::default();
+        let definition = SubagentDefinition::named("subagent");
         self.delegate_with_definition(
             launcher,
             runner,
@@ -49,7 +49,7 @@ impl SubagentRuntime {
         .await
     }
 
-    /// Run one delegation at `depth` using the default definition.
+    /// Run one delegation at `depth` using a generic placeholder definition.
     #[allow(clippy::too_many_arguments)]
     pub async fn delegate_with_depth(
         &self,
@@ -62,7 +62,7 @@ impl SubagentRuntime {
         progress: Option<SubagentProgress>,
         events: Option<&(dyn Fn(SubAgentEvent) + Send + Sync)>,
     ) -> Result<SubagentOutcome, LoomError> {
-        let definition = SubagentDefinition::default();
+        let definition = SubagentDefinition::named("subagent");
         self.delegate_with_definition(
             launcher,
             runner,
@@ -107,7 +107,8 @@ impl SubagentRuntime {
         definition.validate()?;
         validate_depth(&self.inner.limits, depth)?;
         let max_turns = definition.max_turns.unwrap_or(self.inner.limits.max_turns);
-        let timeout_ms = definition.timeout_ms;
+        // `timeout_ms: Some(0)` explicitly disables per-run timeout.
+        let timeout_ms = definition.timeout_ms.filter(|&ms| ms > 0);
         let permit = acquire_cancellable(&self.inner.semaphore, &cancel).await?;
         if cancel.is_cancelled() {
             drop(permit);
@@ -195,7 +196,10 @@ impl SubagentRuntime {
             let _ = guard.cancel_child_jobs().await;
         }
         let manifest_cap = context_manifest.as_ref().and_then(|m| m.return_budget);
-        let return_budget = self.return_budget().narrowed_by(manifest_cap);
+        let return_budget = self
+            .return_budget()
+            .narrowed_by(definition.return_budget)
+            .narrowed_by(manifest_cap);
         let def_name = {
             let name = definition.name.trim();
             (!name.is_empty()).then(|| name.to_string())

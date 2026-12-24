@@ -1,0 +1,485 @@
+//! Helper routines for child derivation: model/thinking resolution, MCP
+//! metadata inspection and validation, workspace tool rebinding, runtime
+//! middleware stack, and lifecycle event forwarding.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use loom_artifacts::{BlobStore, OutputBudgetConfig, OutputBudgetMiddleware};
+use loom_compaction::{CompactionHandler, CompactionMiddleware};
+use loom_core::{
+    ErrorKind, LoomError, Middleware, ModelParams, ModelProvider, ThinkingConfig, Tool,
+};
+use loom_ext::abi::AbiExecutionScope;
+use loom_mcp::{McpServerConfig, McpToolAdapter};
+use loom_providers::{ModelCatalog, ModelInfo};
+use loom_session::Summarizer;
+use loom_subagent::{DefinitionSource, LoadedDefinition, McpToolMetadata, SubagentDefinition};
+
+use crate::budget::BudgetMiddleware;
+use crate::compaction::{CodingCompactionHandler, ProviderSummarizer};
+use crate::config;
+use crate::media::MediaMiddleware;
+
+use super::{SubagentContext, SubagentHost};
+
+/// Inspect a `&dyn Tool` (including wrappers forwarding `Tool::as_any`) for
+/// original [`McpToolAdapter`] server name, remote tool name, and annotation
+/// trust state.
+pub(crate) fn resolve_mcp_tool_metadata(tool: &dyn Tool) -> Option<McpToolMetadata> {
+    let adapter = tool.as_any()?.downcast_ref::<McpToolAdapter>()?;
+    let server_name = adapter.server_name()?;
+    Some(McpToolMetadata::new(
+        server_name,
+        adapter.remote_name(),
+        adapter.annotations_trusted(),
+    ))
+}
+
+/// Validate per-agent `mcp_servers` entries before spawning a child.
+///
+/// Project-sourced definitions require `trust_project` and are checked with
+/// [`loom_mcp::validate_project_override`] so credentials, credential headers,
+/// `env_allowlist`, and `${VAR}` references fail closed. Reference entries
+/// (`null` or `true`) must exist and be enabled in the parent's startup MCP
+/// server snapshot.
+pub(crate) fn validate_child_mcp_servers(
+    loaded: Option<&LoadedDefinition>,
+    definition: &SubagentDefinition,
+    parent: &SubagentContext,
+) -> Result<(), LoomError> {
+    if definition.mcp_servers.is_empty() {
+        return Ok(());
+    }
+    let project_sourced = matches!(
+        loaded.map(|item| &item.source),
+        Some(DefinitionSource::Workspace | DefinitionSource::PersonalCustomization)
+    );
+    if project_sourced && !parent.config.trust_project {
+        return Err(LoomError::new(
+            ErrorKind::Permission,
+            format!(
+                "subagent `{}` declares mcp_servers in an untrusted project source",
+                definition.name
+            ),
+        ));
+    }
+    let origin_path = loaded
+        .and_then(|item| item.origin_path.as_deref())
+        .unwrap_or_else(|| Path::new("<subagent-definition>"));
+    for (server_name, raw_value) in &definition.mcp_servers {
+        if server_name.trim().is_empty() {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!(
+                    "subagent `{}` mcp_servers contains an empty server name",
+                    definition.name
+                ),
+            ));
+        }
+        if raw_value.is_null() || raw_value.as_bool() == Some(true) {
+            let Some(snapshot) = &parent.mcp_servers_snapshot else {
+                return Err(LoomError::new(
+                    ErrorKind::InvalidRequest,
+                    format!(
+                        "subagent `{}` references MCP server `{server_name}` but parent has no MCP server snapshot",
+                        definition.name
+                    ),
+                ));
+            };
+            match snapshot.get(server_name) {
+                Some(cfg) if !cfg.disabled => continue,
+                Some(_) => {
+                    return Err(LoomError::new(
+                        ErrorKind::InvalidRequest,
+                        format!(
+                            "subagent `{}` references disabled MCP server `{server_name}`",
+                            definition.name
+                        ),
+                    ));
+                }
+                None => {
+                    return Err(LoomError::new(
+                        ErrorKind::InvalidRequest,
+                        format!(
+                            "subagent `{}` references missing MCP server `{server_name}`",
+                            definition.name
+                        ),
+                    ));
+                }
+            }
+        }
+        if !raw_value.is_object() {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!(
+                    "subagent `{}` mcp_servers.`{server_name}` must be a server config object or reference",
+                    definition.name
+                ),
+            ));
+        }
+        let server_cfg: McpServerConfig =
+            serde_json::from_value(raw_value.clone()).map_err(|err| {
+                LoomError::new(
+                    ErrorKind::InvalidRequest,
+                    format!(
+                        "subagent `{}` has invalid MCP server `{server_name}`: {err}",
+                        definition.name
+                    ),
+                )
+            })?;
+        loom_mcp::validate_server_config(origin_path, server_name, &server_cfg)?;
+        if project_sourced {
+            let user_entry = parent
+                .user_mcp_servers
+                .as_ref()
+                .and_then(|servers| servers.get(server_name));
+            loom_mcp::validate_project_override(
+                server_name,
+                user_entry,
+                &server_cfg,
+                origin_path,
+                false,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) struct ResolvedChildModel {
+    pub(crate) provider: Arc<dyn ModelProvider>,
+    pub(crate) provider_name: String,
+    pub(crate) model: String,
+    pub(crate) params: ModelParams,
+    pub(crate) model_info: ModelInfo,
+}
+
+/// Resolve the child's effective provider, model, params, and capabilities,
+/// validating `definition.thought_level` against the resolved target model.
+pub(crate) fn resolve_child_model_and_thinking(
+    parent: &SubagentContext,
+    definition: &SubagentDefinition,
+    catalog: &ModelCatalog,
+) -> Result<ResolvedChildModel, LoomError> {
+    let (provider, provider_name, model, mut params, model_info): (_, _, _, _, ModelInfo) =
+        match definition.model.as_deref() {
+            Some(reference) => {
+                let resolved = crate::config::resolve_subagent_model(
+                    &parent.config,
+                    catalog,
+                    &parent.provider_name,
+                    reference,
+                )?;
+                let same_target =
+                    resolved.provider == parent.provider_name && resolved.model == parent.model;
+                let provider = if resolved.provider == parent.provider_name {
+                    parent.provider.clone()
+                } else if let Some(resolver) = &parent.provider_resolver {
+                    resolver(&resolved)?
+                } else if let Some(services) = &parent.services {
+                    let keys = services.api_key_store();
+                    let request = crate::config::ProviderBuildRequest::from_keys(keys.as_ref())
+                        .with_header_hook(Some(services.header_hook()))
+                        .with_factory(services.provider_factory());
+                    crate::config::build_provider(&parent.config, &resolved, request)?
+                } else {
+                    crate::config::build_provider(
+                        &parent.config,
+                        &resolved,
+                        crate::config::ProviderBuildRequest::from_env(),
+                    )?
+                };
+                let (params, model_info) = if same_target {
+                    (
+                        parent.params.clone(),
+                        parent
+                            .model_info
+                            .clone()
+                            .unwrap_or_else(|| resolved.info.clone()),
+                    )
+                } else {
+                    (resolved.params.clone(), resolved.info.clone())
+                };
+                (
+                    provider,
+                    resolved.provider,
+                    resolved.model,
+                    params,
+                    model_info,
+                )
+            }
+            None => {
+                let model_info = parent
+                    .model_info
+                    .clone()
+                    .or_else(|| catalog.get(&parent.model).cloned())
+                    .unwrap_or_else(|| {
+                        config::fallback_model_info(&parent.model, &parent.provider_name)
+                    });
+                (
+                    parent.provider.clone(),
+                    parent.provider_name.clone(),
+                    parent.model.clone(),
+                    parent.params.clone(),
+                    model_info,
+                )
+            }
+        };
+
+    if let Some(level) = definition.thought_level.as_deref() {
+        let mut thinking = ThinkingConfig::from_level(level).map_err(|err| {
+            LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!(
+                    "subagent `{}` has invalid thought_level `{level}`: {}",
+                    definition.name, err.message
+                ),
+            )
+        })?;
+        let caps = model_info.effective_capabilities();
+        if thinking.enabled && !caps.reasoning {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!(
+                    "subagent `{}` requests thought_level `{level}` but model `{model}` does not support reasoning",
+                    definition.name
+                ),
+            ));
+        }
+        if thinking.enabled
+            && let Some(budget) = thinking.budget_tokens
+        {
+            let catalog_limit = (caps.max_output_tokens > 0)
+                .then(|| u32::try_from(caps.max_output_tokens).unwrap_or(u32::MAX));
+            let limit = match (params.max_tokens, catalog_limit) {
+                (Some(max_tokens), Some(catalog)) => Some(max_tokens.min(catalog)),
+                (Some(max_tokens), None) => Some(max_tokens),
+                (None, Some(catalog)) => Some(catalog),
+                (None, None) => None,
+            };
+            if let Some(limit) = limit {
+                let allowed = limit.saturating_sub(1).max(1);
+                thinking.budget_tokens = Some(budget.min(allowed).max(1));
+            }
+        }
+        params.thinking = Some(thinking);
+    }
+
+    Ok(ResolvedChildModel {
+        provider,
+        provider_name,
+        model,
+        params,
+        model_info,
+    })
+}
+
+/// Runtime middleware chain for one child run, rebuilt from the child's own
+/// session id/store, resolved model capabilities, workspace, and scoped blob
+/// store.
+pub(crate) fn child_runtime_middlewares(
+    context: &SubagentContext,
+    scoped_blob_store: Arc<dyn BlobStore>,
+) -> Vec<Arc<dyn Middleware>> {
+    let catalog = match &context.services {
+        Some(services) => services.build_model_catalog(&context.config),
+        None => crate::config::build_catalog(&context.config),
+    };
+    let model_info = context
+        .model_info
+        .clone()
+        .or_else(|| catalog.get(&context.model).cloned())
+        .unwrap_or_else(|| config::fallback_model_info(&context.model, &context.provider_name));
+    let blob_store = scoped_blob_store;
+    // Mirrors `session_build::runtime_middlewares` order with child-bound
+    // components: media resolution and capability gating, retry, compaction
+    // against the child session, shared budget, output-budget artifacts in the
+    // child workspace, then inherited extension middlewares.
+    let disabled = context.config.disabled_builtins();
+    let mut child_compaction_middlewares = loom_core::MiddlewareRegistry::new();
+    for middleware in &context.middlewares {
+        child_compaction_middlewares.add(Arc::clone(middleware));
+    }
+    let mut middlewares: Vec<Arc<dyn Middleware>> = Vec::new();
+    if !disabled.is_middleware("media") {
+        middlewares.push(Arc::new(MediaMiddleware::new(
+            blob_store.clone(),
+            model_info.effective_capabilities().clone(),
+        )));
+    }
+    if !disabled.is_middleware("retry") {
+        middlewares.push(Arc::new(RetryMiddleware::new(
+            context.config.retry.resolved(),
+        )));
+    }
+    if !disabled.is_middleware("compaction") {
+        let summarizer: Arc<dyn Summarizer> = match &context.services {
+            Some(services) => {
+                let resolved = crate::config::ResolvedModel {
+                    model: context.model.clone(),
+                    provider: context.provider_name.clone(),
+                    base_url: None,
+                    params: context.params.clone(),
+                    info: model_info.clone(),
+                };
+                services.summarizer(
+                    context.provider.clone(),
+                    &resolved,
+                    context.budget.clone(),
+                    None,
+                )
+            }
+            None => Arc::new(
+                ProviderSummarizer::new(
+                    context.provider.clone(),
+                    context.model.clone(),
+                    context.params.clone(),
+                )
+                .with_budget(context.budget.clone()),
+            ),
+        };
+        let handler: Arc<dyn CompactionHandler> = Arc::new(
+            CodingCompactionHandler::new(
+                context.store.clone(),
+                context.session_id.clone(),
+                config::compaction_config_for_model_info(&model_info, &context.config),
+                summarizer,
+            )
+            .with_middlewares(child_compaction_middlewares),
+        );
+        middlewares.push(Arc::new(CompactionMiddleware::new(handler)));
+    }
+    if let Some(budget) = &context.budget
+        && !disabled.is_middleware("budget")
+    {
+        middlewares.push(Arc::new(BudgetMiddleware::new(Arc::clone(budget))));
+    }
+    if let Some(max_output_chars) = context.config.resolved_output_budget_chars()
+        && max_output_chars > 0
+        && !disabled.is_middleware("output_budget")
+    {
+        middlewares.push(Arc::new(OutputBudgetMiddleware::new(
+            OutputBudgetConfig::new(max_output_chars),
+            Some(blob_store),
+        )));
+    }
+    middlewares.extend(context.middlewares.iter().cloned());
+    middlewares
+}
+
+use loom_core::RetryMiddleware;
+
+pub(crate) fn wrap_child_tool(
+    tool: Arc<dyn Tool>,
+    config: &crate::config::Config,
+) -> Arc<dyn Tool> {
+    if config.tools.default_timeout_ms.is_some() || !config.tools.timeouts.is_empty() {
+        let timeout = config.tools.resolve_timeout(tool.name());
+        return Arc::new(crate::tools::TimeoutTool::new(tool, timeout));
+    }
+    tool
+}
+
+pub(crate) fn workspace_tool(
+    name: &str,
+    workspace: &Path,
+    image_config: crate::tools::ImageProcessingConfig,
+    config: &crate::config::Config,
+) -> Option<Arc<dyn Tool>> {
+    let tool: Arc<dyn Tool> = match name {
+        "read" => Arc::new(crate::tools::ReadTool::with_image_config(
+            workspace.to_path_buf(),
+            image_config,
+        )),
+        "write" => Arc::new(crate::tools::WriteTool::new(workspace.to_path_buf())),
+        "edit" => Arc::new(crate::tools::EditTool::new(workspace.to_path_buf())),
+        "bash" => Arc::new(crate::tools::BashTool::new(workspace.to_path_buf())),
+        "glob" => Arc::new(crate::tools::GlobTool::new(workspace.to_path_buf())),
+        "grep" => Arc::new(crate::tools::GrepTool::new(workspace.to_path_buf())),
+        _ => return None,
+    };
+    Some(wrap_child_tool(tool, config))
+}
+
+pub(crate) fn child_lifecycle_target(
+    host: &SubagentHost,
+    parent_context: &SubagentContext,
+    child_session_id: &str,
+    child_workspace: &Path,
+    child_model: &str,
+) -> Option<(
+    Arc<loom_ext_host::CompositeExtensionHost>,
+    AbiExecutionScope,
+)> {
+    let extension_host = host.extension_host()?;
+    let root_session_id = host
+        .snapshot()
+        .map(|root| root.session_id)
+        .unwrap_or_else(|| parent_context.session_id.clone());
+    let scope = AbiExecutionScope::child(
+        &AbiExecutionScope::root(&parent_context.session_id)
+            .with_workspace(parent_context.workspace.clone())
+            .with_model(parent_context.model.clone()),
+        child_session_id,
+    )
+    .with_agent_id(child_session_id)
+    .with_workspace(child_workspace.to_path_buf())
+    .with_model(child_model.to_string())
+    .with_trigger("subagent")
+    .with_host_metadata(
+        "root_session_id",
+        serde_json::Value::String(root_session_id),
+    );
+    Some((extension_host, scope))
+}
+
+pub(crate) fn child_agent_event_to_lifecycle(
+    event: &loom_core::AgentEvent,
+    child_model: &str,
+) -> Option<loom_ext::abi::LifecycleEvent> {
+    use loom_core::{AgentEvent, Role};
+    use loom_ext::abi::LifecycleEvent;
+    match event {
+        AgentEvent::MessageStart { message } if message.role == Role::Assistant => {
+            Some(LifecycleEvent::ModelCallStart {
+                model: child_model.to_string(),
+            })
+        }
+        AgentEvent::MessageEnd { message } if message.role == Role::Assistant => {
+            Some(LifecycleEvent::ModelCallEnd {
+                message: message.clone(),
+            })
+        }
+        AgentEvent::ToolExecutionStart {
+            tool_call_id,
+            tool_name,
+            arguments,
+        } => Some(LifecycleEvent::ToolCallStart {
+            tool_call_id: tool_call_id.clone(),
+            tool_name: tool_name.clone(),
+            arguments: arguments.clone(),
+        }),
+        AgentEvent::ToolExecutionEnd {
+            tool_call_id,
+            tool_name,
+            is_error,
+            ..
+        } => Some(LifecycleEvent::ToolCallEnd {
+            tool_call_id: tool_call_id.clone(),
+            tool_name: tool_name.clone(),
+            is_error: *is_error,
+        }),
+        _ => None,
+    }
+}
+
+pub(crate) async fn forward_child_lifecycle(
+    host: &loom_ext_host::CompositeExtensionHost,
+    event: &loom_core::AgentEvent,
+    child_model: &str,
+    scope: &AbiExecutionScope,
+) {
+    if let Some(lifecycle) = child_agent_event_to_lifecycle(event, child_model) {
+        let _ = host.dispatch_lifecycle(lifecycle, scope.clone()).await;
+    }
+}

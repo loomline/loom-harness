@@ -75,6 +75,10 @@ fn host_context_with_definitions(
         builtin_tool_names: Default::default(),
         extension_hooks: loom_core::HookRegistry::new(),
         extension_set: None,
+        mcp_servers_snapshot: None,
+        user_mcp_servers: None,
+        parent_prompt_sections: None,
+        resolved_rules: Vec::new(),
     }
 }
 
@@ -96,7 +100,7 @@ fn host_registry_applies_global_timeout_and_refreshes_on_context_update() {
     let mut config = test_config();
     config.subagent.timeout_ms = Some(700);
     config.subagents.insert(
-        "default".to_string(),
+        "general-purpose".to_string(),
         SubagentDefinitionConfig {
             description: "override default".to_string(),
             ..SubagentDefinitionConfig::default()
@@ -118,8 +122,11 @@ fn host_registry_applies_global_timeout_and_refreshes_on_context_update() {
         },
     );
     let host = SubagentHost::new(host_context(&workspace, config.clone())).unwrap();
-    assert_eq!(registry_names(&host), vec!["default", "fast", "reviewer"]);
-    let default = host.registry().default_definition().cloned().unwrap();
+    assert_eq!(
+        registry_names(&host),
+        vec!["fast", "general-purpose", "research", "reviewer", "self"]
+    );
+    let default = host.registry().get("general-purpose").cloned().unwrap();
     assert_eq!(default.description, "override default");
     assert_eq!(default.timeout_ms, Some(700));
     let reviewer = host.resolve_definition("reviewer").unwrap();
@@ -129,7 +136,9 @@ fn host_registry_applies_global_timeout_and_refreshes_on_context_update() {
     assert_eq!(host.registry().get("fast").unwrap().timeout_ms, Some(25));
     let error = host.resolve_definition("missing").unwrap_err();
     assert!(
-        error.message.contains("available: default, fast, reviewer"),
+        error
+            .message
+            .contains("available: fast, general-purpose, research, reviewer, self"),
         "{error}"
     );
 
@@ -140,7 +149,10 @@ fn host_registry_applies_global_timeout_and_refreshes_on_context_update() {
         .insert("extra".to_string(), SubagentDefinitionConfig::default());
     host.update_context(host_context(&workspace, updated))
         .unwrap();
-    assert_eq!(registry_names(&host), vec!["default", "extra", "reviewer"]);
+    assert_eq!(
+        registry_names(&host),
+        vec!["extra", "general-purpose", "research", "reviewer", "self"]
+    );
     assert_eq!(host.registry().get("extra").unwrap().timeout_ms, Some(700));
 }
 
@@ -156,7 +168,10 @@ fn host_registry_rejects_invalid_context_update_atomically() {
         vec![SubagentDefinition::named("lint").with_description("lint v1")],
     ))
     .unwrap();
-    assert_eq!(registry_names(&host), vec!["default", "lint"]);
+    assert_eq!(
+        registry_names(&host),
+        vec!["general-purpose", "lint", "research", "self"]
+    );
 
     let error = host
         .update_context(host_context_with_definitions(
@@ -173,7 +188,10 @@ fn host_registry_rejects_invalid_context_update_atomically() {
         error.message.contains("unknown model `missing-model`"),
         "{error}"
     );
-    assert_eq!(registry_names(&host), vec!["default", "lint"]);
+    assert_eq!(
+        registry_names(&host),
+        vec!["general-purpose", "lint", "research", "self"]
+    );
     assert_eq!(host.registry().get("lint").unwrap().description, "lint v1");
     assert!(host.registry().get("reviewer").is_none());
 
@@ -183,7 +201,10 @@ fn host_registry_rejects_invalid_context_update_atomically() {
         vec![SubagentDefinition::named("reviewer").with_description("reviewer v2")],
     ))
     .unwrap();
-    assert_eq!(registry_names(&host), vec!["default", "reviewer"]);
+    assert_eq!(
+        registry_names(&host),
+        vec!["general-purpose", "research", "reviewer", "self"]
+    );
 }
 
 #[test]
@@ -203,7 +224,7 @@ fn host_registry_merges_extension_definitions_below_config_and_validates_them() 
         },
     );
     let extension_definitions = vec![
-        SubagentDefinition::named("default")
+        SubagentDefinition::named("general-purpose")
             .with_description("extension default")
             .with_prompt("EXT DEFAULT")
             .with_max_turns(1),
@@ -221,8 +242,11 @@ fn host_registry_merges_extension_definitions_below_config_and_validates_them() 
         extension_definitions,
     ))
     .unwrap();
-    assert_eq!(registry_names(&host), vec!["default", "reviewer", "worker"]);
-    let default = host.registry().default_definition().cloned().unwrap();
+    assert_eq!(
+        registry_names(&host),
+        vec!["general-purpose", "research", "reviewer", "self", "worker"]
+    );
+    let default = host.registry().get("general-purpose").cloned().unwrap();
     assert_eq!(default.description, "extension default");
     assert_eq!(default.timeout_ms, Some(700));
     assert_eq!(default.max_turns, Some(1));
@@ -277,7 +301,7 @@ async fn run_timeout_case(global_ms: Option<u64>, definition_ms: Option<u64>) ->
         );
         "slow"
     } else {
-        "default"
+        "general-purpose"
     };
     let provider = Arc::new(ScriptedProvider::new(vec![
         vec![ModelEvent::Message(Message::assistant(vec![
@@ -464,7 +488,7 @@ async fn delegate_background_prunes_finished_children_before_next_delegation() {
     context.toolkit = Toolkit::new(vec![Arc::new(EchoTool)], Vec::new());
     let host = SubagentHost::new(context).unwrap();
     let spec = ChildSessionSpec::new(parent_id.clone(), ChildSessionMode::Fresh)
-        .with_definition(host.resolve_definition("default").unwrap());
+        .with_definition(host.resolve_definition("general-purpose").unwrap());
 
     let first = host
         .delegate_background(spec.clone(), "one", false, None)

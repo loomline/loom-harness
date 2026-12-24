@@ -15,7 +15,9 @@ use loom_ext::abi::{
     ABI_API_VERSION, AbiManifest, CapabilityGrant, HOST_VERSION, HostCapabilities,
     parse_abi_manifest_toml, validate_config_schema,
 };
-use loom_subagent::SubagentDefinition;
+use loom_subagent::{
+    DiagnosticSeverity, ParseOptions, SubagentDefinition, parse_subagent_markdown,
+};
 use serde_json::Value;
 
 use crate::error::{PackageResult, config_error, invalid_request, io_error, not_found};
@@ -311,8 +313,9 @@ fn validate_subagent_definition(path: &Path, package: &str, relative: &str) -> P
 }
 
 /// Parses and validates one package subagent definition file without
-/// executing package code. The file must be a `.json` object or `.toml` table
-/// matching [`SubagentDefinition`] and pass structural definition validation.
+/// executing package code. The file may be a `.md` file with YAML frontmatter,
+/// a `.json` object, or a `.toml` table matching [`SubagentDefinition`] and
+/// passing structural definition validation.
 pub fn parse_subagent_definition(path: &Path) -> PackageResult<SubagentDefinition> {
     let source = fs::read_to_string(path)
         .map_err(|error| io_error("read subagent definition", path, error))?;
@@ -321,6 +324,41 @@ pub fn parse_subagent_definition(path: &Path) -> PackageResult<SubagentDefinitio
         .and_then(|ext| ext.to_str())
         .map(|ext| ext.to_ascii_lowercase());
     match extension.as_deref() {
+        Some("md") => {
+            let fallback_name = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .and_then(|stem| {
+                    if stem.eq_ignore_ascii_case("agent") {
+                        path.parent()
+                            .and_then(|parent| parent.file_name())
+                            .and_then(|name| name.to_str())
+                    } else {
+                        Some(stem)
+                    }
+                });
+            let parsed = parse_subagent_markdown(
+                &source,
+                Some(path),
+                fallback_name,
+                &ParseOptions::default(),
+            );
+            match parsed.definition {
+                Some(definition) => Ok(definition),
+                None => {
+                    let message = parsed
+                        .diagnostics
+                        .into_iter()
+                        .filter(|diag| diag.severity == DiagnosticSeverity::Error)
+                        .map(|diag| diag.message)
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    Err(config_error(format!(
+                        "invalid subagent definition: {message}"
+                    )))
+                }
+            }
+        }
         Some("json") => {
             let value: Value = serde_json::from_str(&source).map_err(|error| {
                 config_error(format!("subagent definition is not valid JSON: {error}"))
@@ -350,7 +388,7 @@ pub fn parse_subagent_definition(path: &Path) -> PackageResult<SubagentDefinitio
             Ok(definition)
         }
         _ => Err(config_error(
-            "subagent definition must be a .json or .toml file",
+            "subagent definition must be a .md, .json, or .toml file",
         )),
     }
 }

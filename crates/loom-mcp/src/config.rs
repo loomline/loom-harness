@@ -327,7 +327,10 @@ fn is_credential_header(name: &str) -> bool {
     )
 }
 
-fn validate_project_override(
+/// Reject project-layer MCP server entries that redirect a credentialed user
+/// server, declare credential headers, forward host env vars, or reference
+/// `${VAR}` secrets unless `allow_project_credentials` is explicitly enabled.
+pub fn validate_project_override(
     name: &str,
     user_entry: Option<&McpServerConfig>,
     project_entry: &McpServerConfig,

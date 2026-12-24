@@ -4,6 +4,7 @@
 //! Runtime modules (`session`, `config`, `tools`, `extensions`, `builtins`,
 //! `mcp`, `packages`, `permission`, `prompt`) never depend on these modules.
 
+pub mod agents_cli;
 pub mod app_server;
 pub mod cli;
 pub mod cli_args;

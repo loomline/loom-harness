@@ -349,6 +349,7 @@ pub fn usage() -> String {
     );
     text.push_str("    loom --app-server [--workspace <dir>]\n");
     text.push_str("    loom ext <list|search|install|remove|update> ... [--workspace <dir>]\n");
+    text.push_str("    loom agents <list|show|validate|enable|disable> ... [--workspace <dir>]\n");
     text.push_str("    loom -h | --help\n");
     text.push_str("    loom -V | --version\n\n");
     text.push_str("OPTIONS:\n");

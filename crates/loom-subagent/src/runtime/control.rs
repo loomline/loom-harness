@@ -71,7 +71,7 @@ impl SubagentRuntime {
             .ok_or_else(spawner_missing_error)?;
         self.inner.check_background_capacity()?;
         let max_turns = definition.max_turns.unwrap_or(self.inner.limits.max_turns);
-        let timeout_ms = definition.timeout_ms;
+        let timeout_ms = definition.timeout_ms.filter(|&ms| ms > 0);
         let permit = acquire_cancellable(&self.inner.semaphore, &self.inner.shutdown_cancel)
             .await
             .map_err(|_| shutdown_error())?;
@@ -227,7 +227,7 @@ impl SubagentRuntime {
             .definition
             .max_turns
             .unwrap_or(self.inner.limits.max_turns);
-        let timeout_ms = spec.definition.timeout_ms;
+        let timeout_ms = spec.definition.timeout_ms.filter(|&ms| ms > 0);
         let setup = BackgroundChildRun {
             spec,
             runner,

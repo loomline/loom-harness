@@ -125,7 +125,7 @@ async fn delegate_records_parent_child_link_and_status_entries() {
         assistant_calls(vec![(
             "call_delegate",
             "delegate",
-            json!({"prompt": "do X"}),
+            json!({"prompt": "do X", "subagent": "general-purpose"}),
         )]),
         assistant_text("child done"),
         assistant_text("parent done"),
@@ -161,7 +161,7 @@ async fn delegate_records_parent_child_link_and_status_entries() {
                 "child_session_id": child_id,
                 "mode": "fresh",
                 "name": "do X",
-                "definition": "default"
+                "definition": "general-purpose"
             }),
             json!({
                 "record": "status",
@@ -185,7 +185,7 @@ async fn delegate_records_failed_status_when_child_errors() {
         assistant_calls(vec![(
             "call_delegate",
             "delegate",
-            json!({"prompt": "fail"}),
+            json!({"prompt": "fail", "subagent": "general-purpose"}),
         )]),
         vec![ModelEvent::Error(LoomError::new(
             ErrorKind::InvalidRequest,
@@ -205,7 +205,7 @@ async fn delegate_records_failed_status_when_child_errors() {
     assert_eq!(records.len(), 3, "{records:?}");
     assert_eq!(records[0]["parent_session_id"], parent_id);
     assert_eq!(records[0]["name"], "fail");
-    assert_eq!(records[0]["definition"], "default");
+    assert_eq!(records[0]["definition"], "general-purpose");
     let child_id = records[0]["child_session_id"].as_str().unwrap().to_string();
     assert_eq!(
         records[1],
@@ -352,6 +352,10 @@ fn host_context(
         builtin_tool_names: Default::default(),
         extension_hooks: loom_core::HookRegistry::new(),
         extension_set: None,
+        mcp_servers_snapshot: None,
+        user_mcp_servers: None,
+        parent_prompt_sections: None,
+        resolved_rules: Vec::new(),
     }
 }
 

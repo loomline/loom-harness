@@ -279,7 +279,7 @@ async fn failed_worktree_creation_leaves_no_child_session_or_metadata() {
         assistant_calls(vec![(
             "call_delegate",
             "delegate",
-            json!({"prompt": "write", "worktree": true}),
+            json!({"prompt": "write", "worktree": true, "subagent": "general-purpose"}),
         )]),
         assistant_text("parent done"),
     ]));
@@ -316,7 +316,7 @@ async fn worktree_diff_summary_does_not_mutate_real_index() {
         assistant_calls(vec![(
             "call_delegate",
             "delegate",
-            json!({"prompt": "write", "worktree": true}),
+            json!({"prompt": "write", "worktree": true, "subagent": "general-purpose"}),
         )]),
         assistant_calls(vec![(
             "call_write",
@@ -359,7 +359,7 @@ async fn clean_on_success_removes_worktree_and_keeps_diff_summary() {
         assistant_calls(vec![(
             "call_delegate",
             "delegate",
-            json!({"prompt": "write", "worktree": true}),
+            json!({"prompt": "write", "worktree": true, "subagent": "general-purpose"}),
         )]),
         assistant_calls(vec![(
             "call_write",
@@ -400,7 +400,7 @@ async fn clean_on_success_keeps_worktree_on_child_failure() {
         assistant_calls(vec![(
             "call_delegate",
             "delegate",
-            json!({"prompt": "fail", "worktree": true}),
+            json!({"prompt": "fail", "worktree": true, "subagent": "general-purpose"}),
         )]),
         vec![ModelEvent::Error(LoomError::new(
             ErrorKind::InvalidRequest,
@@ -435,7 +435,7 @@ async fn clean_removes_worktree_on_child_failure() {
         assistant_calls(vec![(
             "call_delegate",
             "delegate",
-            json!({"prompt": "fail", "worktree": true}),
+            json!({"prompt": "fail", "worktree": true, "subagent": "general-purpose"}),
         )]),
         vec![ModelEvent::Error(LoomError::new(
             ErrorKind::InvalidRequest,
@@ -682,6 +682,10 @@ fn host_context(
         builtin_tool_names: Default::default(),
         extension_hooks: loom_core::HookRegistry::new(),
         extension_set: None,
+        mcp_servers_snapshot: None,
+        user_mcp_servers: None,
+        parent_prompt_sections: None,
+        resolved_rules: Vec::new(),
     }
 }
 
@@ -727,7 +731,7 @@ async fn background_store_error_finalizes_worktree_and_notifies() {
         config.subagent.max_depth = Some(2);
         let host =
             SubagentHost::new(host_context(&workspace, store.clone(), &parent_id, config)).unwrap();
-        let definition = host.resolve_definition("default").unwrap();
+        let definition = host.resolve_definition("general-purpose").unwrap();
         let spec = ChildSessionSpec::new(parent_id.clone(), ChildSessionMode::Fresh)
             .with_definition(definition)
             .with_depth(1);
@@ -771,7 +775,7 @@ async fn foreground_store_error_propagates_and_applies_cleanup_policy() {
         config.subagent.max_depth = Some(2);
         let host =
             SubagentHost::new(host_context(&workspace, store.clone(), &parent_id, config)).unwrap();
-        let definition = host.resolve_definition("default").unwrap();
+        let definition = host.resolve_definition("general-purpose").unwrap();
         let spec = ChildSessionSpec::new(parent_id.clone(), ChildSessionMode::Fresh)
             .with_definition(definition.clone())
             .with_depth(1);
@@ -815,7 +819,7 @@ async fn cleanup_failure_warning_is_attached_to_run_error() {
     config.subagent.max_depth = Some(2);
     let host =
         SubagentHost::new(host_context(&workspace, store.clone(), &parent_id, config)).unwrap();
-    let definition = host.resolve_definition("default").unwrap();
+    let definition = host.resolve_definition("general-purpose").unwrap();
     let spec = ChildSessionSpec::new(parent_id.clone(), ChildSessionMode::Fresh)
         .with_definition(definition.clone())
         .with_depth(1);

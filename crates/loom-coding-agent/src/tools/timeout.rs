@@ -74,6 +74,10 @@ impl Tool for TimeoutTool {
         self.inner.is_concurrency_safe()
     }
 
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        self.inner.as_any()
+    }
+
     async fn execute(&self, args: serde_json::Value, ctx: ToolContext) -> ToolResult {
         self.inner.execute(args, ctx).await
     }

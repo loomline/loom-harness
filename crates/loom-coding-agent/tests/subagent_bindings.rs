@@ -257,7 +257,7 @@ async fn child_context_hook_rebinds_to_child_workspace() {
         assistant_calls(vec![(
             "call_delegate",
             "delegate",
-            json!({"prompt": "write agents", "worktree": true}),
+            json!({"prompt": "write agents", "worktree": true, "subagent": "general-purpose"}),
         )]),
         assistant_calls(vec![(
             "call_write",
@@ -314,7 +314,7 @@ async fn child_output_budget_stores_artifacts_in_child_workspace() {
         assistant_calls(vec![(
             "call_delegate",
             "delegate",
-            json!({"prompt": "print zeros", "worktree": true}),
+            json!({"prompt": "print zeros", "worktree": true, "subagent": "general-purpose"}),
         )]),
         assistant_calls(vec![(
             "call_bash",
@@ -492,6 +492,10 @@ fn host_context(
         builtin_tool_names: Default::default(),
         extension_hooks: loom_core::HookRegistry::new(),
         extension_set: None,
+        mcp_servers_snapshot: None,
+        user_mcp_servers: None,
+        parent_prompt_sections: None,
+        resolved_rules: Vec::new(),
     }
 }
 

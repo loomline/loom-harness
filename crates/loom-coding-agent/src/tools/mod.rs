@@ -8,26 +8,24 @@ use loom_core::Tool;
 use crate::permission::PlanModeState;
 
 pub mod ask_user;
-pub mod delegate;
 pub mod plan;
-pub mod send_message;
-pub mod stop_subagent;
 pub mod timeout;
 pub mod tool_search;
 
 pub use loom_tools::{bash, edit, file_lock, glob_tool, grep, image, read, write};
 
+pub use crate::subagent::CodingDelegateTool as DelegateTool;
 pub use ask_user::AskUserTool;
-pub use delegate::DelegateTool;
-pub(crate) use delegate::delegate_description;
-pub use loom_subagent::{RESPOND_TO_COORDINATOR_TOOL_NAME, RespondToCoordinatorTool};
+pub use loom_subagent::{
+    DEFINE_SUBAGENT_TOOL_NAME, DefineSubagentTool, LIST_SUBAGENTS_TOOL_NAME, ListSubagentsTool,
+    RESPOND_TO_COORDINATOR_TOOL_NAME, RespondToCoordinatorTool, SEND_MESSAGE_TOOL_NAME,
+    STOP_SUBAGENT_TOOL_NAME, SendMessageTool, StopSubagentTool,
+};
 pub use loom_tools::{
     BashTool, EditHunk, EditTool, GlobTool, GrepTool, ImageProcessingConfig, ReadTool, WriteTool,
     display_path, resolve_path, with_file_mutation_lock,
 };
 pub use plan::{EnterPlanModeTool, ExitPlanModeTool};
-pub use send_message::{SEND_MESSAGE_TOOL_NAME, SendMessageTool};
-pub use stop_subagent::{STOP_SUBAGENT_TOOL_NAME, StopSubagentTool};
 pub use timeout::TimeoutTool;
 pub use tool_search::{
     ToolSearchTool, toolkit_with_tool_search, toolkit_with_tool_search_with_origins,

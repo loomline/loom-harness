@@ -3,14 +3,16 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
-use loom_core::{ErrorKind, Tool, ToolContext, ToolResult};
+use loom_core::{ErrorKind, Tool, ToolAnnotations, ToolContext, ToolResult};
 use loom_subagent::{
-    SubagentDefinition, apply_tool_filter, apply_tool_filter_with_delegation_names,
+    McpToolMetadata, SubagentDefinition, apply_tool_filter,
+    apply_tool_filter_with_delegation_names, apply_tool_filter_with_options,
     ensure_toolset_non_empty,
 };
 
 struct NamedTool {
     name: String,
+    read_only_hint: bool,
 }
 
 #[async_trait]
@@ -27,6 +29,13 @@ impl Tool for NamedTool {
         json!({"type": "object", "properties": {}})
     }
 
+    fn annotations(&self) -> ToolAnnotations {
+        ToolAnnotations {
+            read_only_hint: self.read_only_hint,
+            ..Default::default()
+        }
+    }
+
     async fn execute(&self, _args: Value, _ctx: ToolContext) -> ToolResult {
         ToolResult::text(self.name.clone())
     }
@@ -38,6 +47,7 @@ fn tools(names: &[&str]) -> Vec<Arc<dyn Tool>> {
         .map(|name| {
             Arc::new(NamedTool {
                 name: (*name).to_string(),
+                read_only_hint: false,
             }) as Arc<dyn Tool>
         })
         .collect()
@@ -204,4 +214,61 @@ fn default_filter_only_treats_the_default_delegate_name_as_recursive() {
     let definition = SubagentDefinition::named("worker");
     let filtered = apply_tool_filter(source, &definition, 1, 1, &[]);
     assert_eq!(names(&filtered), vec!["read", "custom_delegate"]);
+}
+
+#[test]
+fn mcp_selectors_match_original_metadata_and_read_only_excludes_untrusted_mcp() {
+    let source: Vec<Arc<dyn Tool>> = vec![
+        Arc::new(NamedTool {
+            name: "read".to_string(),
+            read_only_hint: true,
+        }),
+        Arc::new(NamedTool {
+            name: "write".to_string(),
+            read_only_hint: false,
+        }),
+        Arc::new(NamedTool {
+            name: "hashed_docs_search_a1b2".to_string(),
+            read_only_hint: true,
+        }),
+        Arc::new(NamedTool {
+            name: "hashed_untrusted_fetch_c3d4".to_string(),
+            read_only_hint: true,
+        }),
+    ];
+    let resolver = |tool: &dyn Tool| match tool.name() {
+        "hashed_docs_search_a1b2" => Some(McpToolMetadata::new("docs", "search", true)),
+        "hashed_untrusted_fetch_c3d4" => Some(McpToolMetadata::new("untrusted", "fetch", false)),
+        _ => None,
+    };
+
+    let def = SubagentDefinition::named("reader-mcp")
+        .with_read_only(true)
+        .with_tools(vec![
+            "read".to_string(),
+            "write".to_string(),
+            "mcp__docs__search".to_string(),
+            "mcp__untrusted__fetch".to_string(),
+        ]);
+    let filtered =
+        apply_tool_filter_with_options(source, &def, 1, 10, &[], &["delegate"], Some(&resolver));
+    assert_eq!(names(&filtered), vec!["read", "hashed_docs_search_a1b2"]);
+
+    // Disallow via original MCP selector also takes precedence.
+    let deny_source: Vec<Arc<dyn Tool>> = vec![Arc::new(NamedTool {
+        name: "hashed_docs_search_a1b2".to_string(),
+        read_only_hint: true,
+    })];
+    let deny_def = SubagentDefinition::named("deny-mcp")
+        .with_disallowed_tools(vec!["mcp__docs__search".to_string()]);
+    let denied = apply_tool_filter_with_options(
+        deny_source,
+        &deny_def,
+        1,
+        10,
+        &[],
+        &["delegate"],
+        Some(&resolver),
+    );
+    assert!(denied.is_empty());
 }

@@ -2,26 +2,32 @@
 
 mod background;
 mod background_tracker;
+pub mod builtins;
 mod child;
 mod derive;
+mod derive_runtime;
 mod notifications;
 mod spawn;
+mod tool_host;
 mod worktree;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 
 use loom_core::{
-    ErrorKind, HookRegistry, LoomError, Middleware, ModelParams, ModelProvider, Toolkit,
+    ErrorKind, HookRegistry, LoomError, Middleware, ModelParams, ModelProvider, PromptSection,
+    Toolkit,
 };
+use loom_mcp::McpServerConfig;
 use loom_resources::ResourceSet;
 use loom_session::SessionStore;
 use loom_subagent::{
-    RolloutBudget, SubagentDefinition, SubagentRegistry, SubagentRuntime, TaskSpawner,
+    DiscoveryReport, LoadedDefinition, ResolvedRule, RolloutBudget, SubagentDefinition,
+    SubagentRegistry, SubagentRuntime, TaskSpawner,
 };
 
-use crate::config::{Config, ResolvedModel, build_catalog, build_subagent_registry};
+use crate::config::{Config, ResolvedModel, build_catalog, discover_coding_subagents};
 use crate::context_files::ContextPromptHook;
 use crate::permission::CodingPermissionSnapshot;
 use loom_ext_host::CompositeExtensionHost;
@@ -31,6 +37,12 @@ use loom_runtime::session::SteerHandle;
 use derive::derive_child_context;
 use spawn::{ChildMetadata, child_metadata};
 
+pub use builtins::{
+    GENERAL_PURPOSE_SUBAGENT_NAME, RESEARCH_SUBAGENT_NAME, SELF_SUBAGENT_NAME,
+    builtin_subagent_definitions,
+};
+pub use tool_host::CodingDelegateTool;
+
 /// Parent session id recorded in a child session's spawn metadata. Hosts use
 /// this through the generic `session/list` decorator hook.
 pub(crate) fn session_parent_id(session: &loom_session::Session) -> Option<String> {
@@ -39,7 +51,6 @@ pub(crate) fn session_parent_id(session: &loom_session::Session) -> Option<Strin
 }
 
 pub use background::SendMessageOutcome;
-pub(crate) use notifications::status_event_sink;
 pub use notifications::{ADVISORY_WAKE_TURN_LIMIT, SubagentNotifications};
 pub(crate) use worktree::worktree_path_for;
 
@@ -90,6 +101,16 @@ pub struct SubagentContext {
     /// Extension host, if any, for deriving scoped child tools, hooks, and
     /// middlewares.
     pub extension_set: Option<Arc<CompositeExtensionHost>>,
+    /// Configured MCP servers snapshotted at parent session startup for
+    /// `OnDemand` inheritance and reference validation.
+    pub mcp_servers_snapshot: Option<BTreeMap<String, McpServerConfig>>,
+    /// User-layer MCP servers used when validating project-sourced overrides.
+    pub user_mcp_servers: Option<BTreeMap<String, McpServerConfig>>,
+    /// Immediate parent's narrowed prompt sections used when cloning `self`.
+    pub parent_prompt_sections: Option<Vec<PromptSection>>,
+    /// Plain-text rule fragments resolved from this definition's
+    /// `dependencies.rules`.
+    pub resolved_rules: Vec<ResolvedRule>,
 }
 
 impl SubagentContext {
@@ -140,6 +161,7 @@ pub(crate) struct HostInner {
     pub(crate) runtime: Arc<SubagentRuntime>,
     pub(crate) contexts: StdMutex<HostContexts>,
     pub(crate) registry: StdMutex<SubagentRegistry>,
+    pub(crate) discovery_report: StdMutex<DiscoveryReport>,
     pub(crate) steers: StdMutex<HashMap<String, SteerHandle>>,
     pub(crate) background: background_tracker::BackgroundTracker,
     extension_controller: StdMutex<Option<Arc<RuntimeExtensionController>>>,
@@ -207,12 +229,18 @@ impl Drop for ChildContextGuard {
     }
 }
 
-fn registry_for_context(context: &SubagentContext) -> Result<SubagentRegistry, LoomError> {
+fn discovery_report_for_context(context: &SubagentContext) -> Result<DiscoveryReport, LoomError> {
     let catalog = match &context.services {
         Some(services) => services.build_model_catalog(&context.config),
         None => build_catalog(&context.config),
     };
-    build_subagent_registry(
+    let config_dir = context
+        .services
+        .as_ref()
+        .map(|services| services.config_dir().to_path_buf());
+    discover_coding_subagents(
+        &context.workspace,
+        config_dir.as_deref(),
         &context.config,
         &catalog,
         &context.provider_name,
@@ -223,7 +251,8 @@ fn registry_for_context(context: &SubagentContext) -> Result<SubagentRegistry, L
 impl SubagentHost {
     pub fn new(context: SubagentContext) -> Result<Self, LoomError> {
         let limits = context.config.subagent.resolved();
-        let registry = registry_for_context(&context)?;
+        let report = discovery_report_for_context(&context)?;
+        let registry = report.registry.clone();
         let max_background_children = context.config.subagent.resolved_max_background_children();
         let runtime = match &context.budget {
             Some(budget) => SubagentRuntime::with_spawner_and_budget(
@@ -243,6 +272,7 @@ impl SubagentHost {
                     next_token: 0,
                 }),
                 registry: StdMutex::new(registry),
+                discovery_report: StdMutex::new(report),
                 steers: StdMutex::new(HashMap::new()),
                 background: background_tracker::BackgroundTracker::default(),
                 extension_controller: StdMutex::new(None),
@@ -304,9 +334,10 @@ impl SubagentHost {
         }
     }
 
-    /// Clone the current definitions registry. Definitions are built-in
-    /// `default`, extension definitions, and config definitions in precedence
-    /// order with the global timeout applied.
+    /// Clone the current definitions registry. Definitions follow discovery
+    /// precedence (built-ins `general-purpose`/`research`/`self`, plugins,
+    /// global, workspace, personal customization, and config overrides) with
+    /// the global timeout applied.
     pub fn registry(&self) -> SubagentRegistry {
         self.inner
             .registry
@@ -315,9 +346,24 @@ impl SubagentHost {
             .clone()
     }
 
+    /// Clone the latest discovery report including diagnostics, shadowed
+    /// entries, sources, overrides, and token estimates.
+    pub fn discovery_report(&self) -> DiscoveryReport {
+        self.inner
+            .discovery_report
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
     /// Resolve one definition by name, listing available names on failure.
     pub fn resolve_definition(&self, name: &str) -> Result<SubagentDefinition, LoomError> {
         self.registry().resolve(name)
+    }
+
+    /// Resolve full [`LoadedDefinition`] metadata for a definition name.
+    pub fn resolve_loaded_definition(&self, name: &str) -> Option<LoadedDefinition> {
+        self.registry().get_loaded(name).cloned()
     }
 
     /// Clone the current root context, or `None` if the shared slot is
@@ -483,16 +529,22 @@ impl SubagentHost {
     /// mutating the host. Used by reload validation to fail closed before
     /// swapping extension generations.
     pub fn validate_context(&self, context: &SubagentContext) -> Result<(), LoomError> {
-        registry_for_context(context).map(|_| ())
+        discovery_report_for_context(context).map(|_| ())
     }
 
     /// Atomically replace the root context and its definitions registry.
     /// Invalid definitions return an error and leave both unchanged.
     pub fn update_context(&self, context: SubagentContext) -> Result<(), LoomError> {
-        let registry = registry_for_context(&context)?;
+        let report = discovery_report_for_context(&context)?;
+        let registry = report.registry.clone();
         let mut registry_guard = self
             .inner
             .registry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut report_guard = self
+            .inner
+            .discovery_report
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let mut contexts_guard = self
@@ -504,6 +556,7 @@ impl SubagentHost {
             contexts_guard.derived.clear();
         }
         *registry_guard = registry;
+        *report_guard = report;
         contexts_guard.root = context;
         Ok(())
     }

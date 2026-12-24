@@ -156,7 +156,7 @@ async fn background_and_foreground_runs_share_the_concurrency_limit() {
             background_runner.clone(),
             fresh_spec(),
             "background",
-            &SubagentDefinition::default(),
+            &SubagentDefinition::named("subagent"),
             1,
             None,
             None,

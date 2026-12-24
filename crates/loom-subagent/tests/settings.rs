@@ -1,7 +1,8 @@
 use loom_core::{ErrorKind, PermissionMode};
 use loom_subagent::{
-    ChildSessionCleanup, DEFAULT_MAX_BACKGROUND_CHILDREN, SubagentBudgetSettings,
-    SubagentDefinitionConfig, SubagentLimits, SubagentSettings, WorktreeCleanup,
+    ChildSessionCleanup, DEFAULT_MAX_BACKGROUND_CHILDREN, DEFAULT_SUBAGENT_TIMEOUT_MS,
+    HARD_MAX_SUBAGENT_DEPTH, SubagentBudgetSettings, SubagentDefinitionConfig, SubagentLimits,
+    SubagentSettings, WorktreeCleanup, resolve_timeout_ms,
 };
 use serde_json::json;
 
@@ -10,7 +11,17 @@ fn defaults_resolve_to_runtime_defaults_and_serialize_empty() {
     let settings = SubagentSettings::default();
     assert_eq!(serde_json::to_value(&settings).unwrap(), json!({}));
     assert_eq!(settings.resolved(), SubagentLimits::default());
-    assert_eq!(settings.resolved_timeout_ms(), None);
+    assert_eq!(
+        settings.resolved_timeout_ms(),
+        Some(DEFAULT_SUBAGENT_TIMEOUT_MS)
+    );
+    assert_eq!(resolve_timeout_ms(Some(0), Some(500)), None);
+    assert_eq!(resolve_timeout_ms(None, Some(0)), None);
+    assert_eq!(
+        resolve_timeout_ms(None, None),
+        Some(DEFAULT_SUBAGENT_TIMEOUT_MS)
+    );
+    assert_eq!(resolve_timeout_ms(Some(250), Some(500)), Some(250));
     assert_eq!(settings.resolved_worktree_cleanup(), WorktreeCleanup::Keep);
     assert_eq!(
         settings.resolved_child_session_cleanup(),
@@ -160,13 +171,22 @@ fn validation_rejects_zero_limits_and_invalid_budget_values() {
         assert_eq!(error.kind, ErrorKind::Config);
         assert_eq!(error.message, format!("subagent {key} must be at least 1"));
     }
+    // timeout_ms == Some(0) is valid and disables timeout.
     let timeout = SubagentSettings {
         timeout_ms: Some(0),
         ..SubagentSettings::default()
     };
-    let error = timeout.validate().unwrap_err();
+    timeout.validate().unwrap();
+    assert_eq!(timeout.resolved_timeout_ms(), None);
+
+    // max_depth above HARD_MAX_SUBAGENT_DEPTH is rejected.
+    let too_deep = SubagentSettings {
+        max_depth: Some(HARD_MAX_SUBAGENT_DEPTH + 1),
+        ..SubagentSettings::default()
+    };
+    let error = too_deep.validate().unwrap_err();
     assert_eq!(error.kind, ErrorKind::Config);
-    assert_eq!(error.message, "subagent timeout_ms must be at least 1");
+    assert!(error.message.contains("max_depth"));
 
     for (budget, expected) in [
         (

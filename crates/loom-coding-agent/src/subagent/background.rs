@@ -167,17 +167,20 @@ impl SubagentHost {
             &context.session_id.clone(),
             child_session_id,
             text,
+            true,
         )
     }
 
-    /// Like [`Self::send_message`] but attributes ownership and notifications
-    /// to `caller_session_id` (used by a child's own send_message tool).
-    pub(crate) fn send_message_from(
+    /// Queue input for a running child by default (`steer == false`), or steer
+    /// it immediately (`steer == true`), cold-resuming persisted finished
+    /// children owned by `caller_session_id`.
+    pub(crate) fn send_message_with_steer(
         &self,
         caller_session_id: &str,
         child_session_id: &str,
         text: &str,
-    ) -> Result<SendMessageOutcome, LoomError> {
+        steer: bool,
+    ) -> Result<SendInputOutcome, LoomError> {
         if text.trim().is_empty() {
             return Err(LoomError::new(
                 ErrorKind::InvalidRequest,
@@ -194,7 +197,7 @@ impl SubagentHost {
         } else {
             self.context_for(caller_session_id)?
         };
-        self.send_message_with_context(&context, caller_session_id, child_session_id, text)
+        self.send_input_with_context(&context, caller_session_id, child_session_id, text, steer)
     }
 
     fn send_message_with_context(
@@ -203,7 +206,28 @@ impl SubagentHost {
         caller_session_id: &str,
         child_session_id: &str,
         text: &str,
+        steer: bool,
     ) -> Result<SendMessageOutcome, LoomError> {
+        match self.send_input_with_context(
+            context,
+            caller_session_id,
+            child_session_id,
+            text,
+            steer,
+        )? {
+            SendInputOutcome::Queued | SendInputOutcome::Steered => Ok(SendMessageOutcome::Sent),
+            SendInputOutcome::Resumed => Ok(SendMessageOutcome::Resumed),
+        }
+    }
+
+    fn send_input_with_context(
+        &self,
+        context: &SubagentContext,
+        caller_session_id: &str,
+        child_session_id: &str,
+        text: &str,
+        steer: bool,
+    ) -> Result<SendInputOutcome, LoomError> {
         if text.trim().is_empty() {
             return Err(LoomError::new(
                 ErrorKind::InvalidRequest,
@@ -217,12 +241,11 @@ impl SubagentHost {
         if runtime.child_status(child_session_id).is_none() {
             self.cold_resume(context, link, caller_session_id, child_session_id)?;
         }
-        let outcome = runtime.send_input_with_outcome(child_session_id, text)?;
-        Ok(match outcome {
-            SendInputOutcome::Queued => SendMessageOutcome::Sent,
-            SendInputOutcome::Steered => SendMessageOutcome::Sent,
-            SendInputOutcome::Resumed => SendMessageOutcome::Resumed,
-        })
+        if steer {
+            runtime.send_input_with_outcome(child_session_id, text)
+        } else {
+            runtime.queue_input_with_outcome(child_session_id, text)
+        }
     }
 
     fn cold_resume(
@@ -245,10 +268,14 @@ impl SubagentHost {
         {
             Some(definition) => definition,
             None => {
-                let name = link
-                    .definition
-                    .clone()
-                    .unwrap_or_else(|| "default".to_string());
+                let name = link.definition.clone().ok_or_else(|| {
+                    LoomError::new(
+                        ErrorKind::InvalidRequest,
+                        format!(
+                            "child session `{child_session_id}` is missing subagent definition metadata"
+                        ),
+                    )
+                })?;
                 self.resolve_definition(&name)?
             }
         };
@@ -308,6 +335,22 @@ impl SubagentHost {
         self.runtime().stop_child(child_session_id)?;
         self.untrack_background(child_session_id);
         Ok(())
+    }
+
+    /// Stop a running child and its running descendant subtree owned by
+    /// `caller_session_id`.
+    pub(crate) fn stop_subtree_from(
+        &self,
+        caller_session_id: &str,
+        child_session_id: &str,
+    ) -> Result<Vec<String>, LoomError> {
+        let context = self.context()?;
+        find_parent_child_record(&context, caller_session_id, child_session_id)?;
+        let stopped = self.runtime().stop_subtree(child_session_id)?;
+        for id in &stopped {
+            self.untrack_background(id);
+        }
+        Ok(stopped)
     }
 
     /// Stop a running background child owned by the host's current session.

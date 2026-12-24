@@ -157,7 +157,7 @@ fn policy_api_covers_every_category_with_documented_limits() {
         "middleware:retry",
         "skill:review",
         "template:greet",
-        "subagent:default",
+        "subagent:general-purpose",
     ])
     .unwrap();
     assert!(disabled.is_tool("bash"));
@@ -166,7 +166,7 @@ fn policy_api_covers_every_category_with_documented_limits() {
     assert!(disabled.is_provider("openai"));
     assert!(disabled.is_hook("context"));
     assert!(disabled.is_middleware("retry"));
-    assert!(disabled.is_subagent("default"));
+    assert!(disabled.is_subagent("general-purpose"));
     for invalid in [
         "tool",
         "tool:",
@@ -174,6 +174,7 @@ fn policy_api_covers_every_category_with_documented_limits() {
         "tool:unknown",
         "ui:theme",
         "tool:respond_to_coordinator",
+        "subagent:default",
         "subagent:other",
     ] {
         assert!(
@@ -326,7 +327,9 @@ fn disabled_builtins_remove_tools_groups_commands_resources_and_default_subagent
         "middleware:output_budget".to_string(),
         "skill:review".to_string(),
         "template:greet".to_string(),
-        "subagent:default".to_string(),
+        "subagent:general-purpose".to_string(),
+        "subagent:research".to_string(),
+        "subagent:self".to_string(),
     ];
     let provider = Arc::new(ScriptedProvider::new(vec![]));
     let session = CodingSession::new_with_provider(&ws, config, provider).expect("session builds");
@@ -400,7 +403,11 @@ fn disabled_builtins_remove_tools_groups_commands_resources_and_default_subagent
 fn disabled_default_subagent_keeps_config_defined_subagents() {
     let (_dir, ws) = workspace();
     let mut config = test_config();
-    config.builtins.disabled = vec!["subagent:default".to_string()];
+    config.builtins.disabled = vec![
+        "subagent:general-purpose".to_string(),
+        "subagent:research".to_string(),
+        "subagent:self".to_string(),
+    ];
     config.subagents.insert(
         "custom".to_string(),
         SubagentDefinitionConfig {

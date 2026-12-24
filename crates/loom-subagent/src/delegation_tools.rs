@@ -3,13 +3,14 @@
 //! Secondary hosts can register, rename, wrap, or omit these tools without
 //! depending on `loom-coding-agent`.
 
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use loom_artifacts::parse_context_handle_ref;
 use loom_core::{
-    CancellationToken, ErrorKind, ExecutionMode, LoomError, Tool, ToolContext, ToolResult,
-    parse_tool_args,
+    CancellationToken, ErrorKind, ExecutionMode, LoomError, PermissionMode, Tool, ToolContext,
+    ToolResult, parse_tool_args,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -19,6 +20,7 @@ use crate::contracts::{
     ChildNotificationSink, ChildSessionLauncher, ChildSessionMode, ChildSessionSpec, ChildSummary,
 };
 use crate::definition::{SubagentDefinition, SubagentRegistry};
+use crate::host::mode_restrictiveness;
 use crate::runner::{ChildAgentRunner, SubagentProgress};
 use crate::runtime::{
     BackgroundHandle, SendInputOutcome, SubAgentEventSink, SubagentOutcome, SubagentRuntime,
@@ -76,6 +78,19 @@ pub trait SubagentToolHost: Send + Sync {
 
     /// List tracked children visible to `caller_session_id`.
     fn list_subagents(&self, caller_session_id: &str) -> Vec<ChildSummary>;
+
+    /// Register an immutable, session-temporary subagent definition.
+    /// Hosts that omit this capability keep the default unsupported error.
+    async fn define_subagent(
+        &self,
+        _caller_session_id: &str,
+        _definition: SubagentDefinition,
+    ) -> Result<SubagentDefinition, LoomError> {
+        Err(LoomError::new(
+            ErrorKind::InvalidRequest,
+            "host does not support define_subagent",
+        ))
+    }
 }
 
 /// Ready-to-use [`SubagentToolHost`] implementation over [`SubagentRuntime`].
@@ -83,11 +98,14 @@ pub struct RuntimeSubagentToolHost {
     runtime: Arc<SubagentRuntime>,
     launcher: Arc<dyn ChildSessionLauncher>,
     runner: Arc<dyn ChildAgentRunner>,
-    registry: SubagentRegistry,
+    registry: Arc<RwLock<SubagentRegistry>>,
     parent_session_id: String,
     notification_sink: ChildNotificationSink,
     events: Option<SubAgentEventSink>,
     default_background: bool,
+    parent_permission_mode: Option<PermissionMode>,
+    parent_tool_names: Option<BTreeSet<String>>,
+    parent_read_only: bool,
 }
 
 impl RuntimeSubagentToolHost {
@@ -103,11 +121,14 @@ impl RuntimeSubagentToolHost {
             runtime,
             launcher,
             runner,
-            registry,
+            registry: Arc::new(RwLock::new(registry)),
             parent_session_id: parent_session_id.into(),
             notification_sink,
             events: None,
             default_background: false,
+            parent_permission_mode: None,
+            parent_tool_names: None,
+            parent_read_only: false,
         }
     }
 
@@ -121,6 +142,31 @@ impl RuntimeSubagentToolHost {
         self
     }
 
+    /// Constrain `define_subagent` so it cannot widen beyond the parent's
+    /// effective permission mode.
+    pub fn with_parent_permission_mode(mut self, mode: PermissionMode) -> Self {
+        self.parent_permission_mode = Some(mode);
+        self
+    }
+
+    /// Constrain `define_subagent` so requested `tools` must be a subset of
+    /// the parent's toolset.
+    pub fn with_parent_tool_names<I, S>(mut self, tools: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.parent_tool_names = Some(tools.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Constrain `define_subagent` to `read_only = true` when the parent is
+    /// read-only.
+    pub fn with_parent_read_only(mut self, read_only: bool) -> Self {
+        self.parent_read_only = read_only;
+        self
+    }
+
     pub fn runtime(&self) -> &Arc<SubagentRuntime> {
         &self.runtime
     }
@@ -129,11 +175,17 @@ impl RuntimeSubagentToolHost {
 #[async_trait]
 impl SubagentToolHost for RuntimeSubagentToolHost {
     fn definitions(&self) -> Vec<SubagentDefinition> {
-        self.registry.iter().cloned().collect()
+        let registry = self.registry.read().unwrap_or_else(|e| e.into_inner());
+        registry
+            .iter_loaded()
+            .filter(|loaded| loaded.is_runnable_subagent())
+            .map(|loaded| loaded.definition.clone())
+            .collect()
     }
 
     fn resolve_definition(&self, name: &str) -> Result<SubagentDefinition, LoomError> {
-        self.registry.resolve(name)
+        let registry = self.registry.read().unwrap_or_else(|e| e.into_inner());
+        registry.resolve_subagent(name)
     }
 
     fn parent_session_id(&self) -> String {
@@ -184,7 +236,11 @@ impl SubagentToolHost for RuntimeSubagentToolHost {
         {
             envelope.changes_or_outputs.push(diff.to_string());
         }
-        let budget = self.runtime.return_budget().narrowed_by(manifest_cap);
+        let budget = self
+            .runtime
+            .return_budget()
+            .narrowed_by(definition.return_budget)
+            .narrowed_by(manifest_cap);
         let rendered = envelope.render_untrusted_markdown();
         let bounded = bound_subagent_payload(
             &rendered,
@@ -273,6 +329,63 @@ impl SubagentToolHost for RuntimeSubagentToolHost {
     fn list_subagents(&self, caller_session_id: &str) -> Vec<ChildSummary> {
         self.runtime.list_children(Some(caller_session_id))
     }
+
+    async fn define_subagent(
+        &self,
+        _caller_session_id: &str,
+        mut definition: SubagentDefinition,
+    ) -> Result<SubagentDefinition, LoomError> {
+        if let Some(parent_mode) = &self.parent_permission_mode {
+            if let Some(child_mode) = &definition.permission_mode
+                && mode_restrictiveness(child_mode) < mode_restrictiveness(parent_mode)
+            {
+                return Err(LoomError::new(
+                    ErrorKind::Permission,
+                    format!(
+                        "session-temporary subagent `{}` permission_mode `{child_mode}` cannot widen parent mode `{parent_mode}`",
+                        definition.name
+                    ),
+                ));
+            }
+            if definition.permission_mode.is_none() {
+                definition.permission_mode = Some(parent_mode.clone());
+            }
+        }
+        if self.parent_read_only && !definition.read_only {
+            return Err(LoomError::new(
+                ErrorKind::Permission,
+                format!(
+                    "session-temporary subagent `{}` must be read_only under a read-only parent",
+                    definition.name
+                ),
+            ));
+        }
+        if let Some(parent_tools) = &self.parent_tool_names {
+            match &definition.tools {
+                Some(requested) => {
+                    for tool in requested {
+                        if !parent_tools.contains(tool) {
+                            return Err(LoomError::new(
+                                ErrorKind::Permission,
+                                format!(
+                                    "session-temporary subagent `{}` cannot grant tool `{tool}` absent from parent toolset",
+                                    definition.name
+                                ),
+                            ));
+                        }
+                    }
+                }
+                None => {
+                    let mut inherited: Vec<String> = parent_tools.iter().cloned().collect();
+                    inherited.sort();
+                    definition.tools = Some(inherited);
+                }
+            }
+        }
+        let mut registry = self.registry.write().unwrap_or_else(|e| e.into_inner());
+        let loaded = registry.register_session_temporary(definition)?;
+        Ok(loaded.definition)
+    }
 }
 
 fn format_definition_list(definitions: &[SubagentDefinition]) -> String {
@@ -306,8 +419,7 @@ fn brief_name(prompt: &str) -> String {
 #[derive(Debug, Deserialize)]
 struct DelegateArgs {
     prompt: String,
-    #[serde(default)]
-    subagent: Option<String>,
+    subagent: String,
     #[serde(default)]
     run_in_background: Option<bool>,
     #[serde(default)]
@@ -359,6 +471,11 @@ impl DelegateTool {
         self.parent_session_id = Some(session_id.into());
         self
     }
+
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = description.into();
+        self
+    }
 }
 
 #[async_trait]
@@ -376,7 +493,7 @@ impl Tool for DelegateTool {
             "type": "object",
             "properties": {
                 "prompt": { "type": "string", "description": "Task brief for the child session." },
-                "subagent": { "type": "string", "description": "Named subagent definition; defaults to \"default\"." },
+                "subagent": { "type": "string", "description": "Required name of an enabled subagent definition." },
                 "run_in_background": { "type": "boolean", "description": "Run asynchronously and return a child handle immediately." },
                 "context_refs": { "type": "array", "items": { "type": "string" }, "description": "Canonical authorized handles (`blob:<sha256>` or `entry:<id>`)." },
                 "constraints": { "type": "array", "items": { "type": "string" } },
@@ -384,7 +501,7 @@ impl Tool for DelegateTool {
                 "return_contract": { "type": "string" },
                 "return_budget": { "type": "integer", "minimum": 1 }
             },
-            "required": ["prompt"]
+            "required": ["prompt", "subagent"]
         })
     }
 
@@ -411,12 +528,13 @@ impl Tool for DelegateTool {
                 "delegation prompt must not be empty",
             );
         }
-        let subagent_name = args
-            .subagent
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .unwrap_or("default");
+        let subagent_name = args.subagent.trim();
+        if subagent_name.is_empty() {
+            return ToolResult::error_kind(
+                ErrorKind::InvalidRequest,
+                "delegation requires a non-empty `subagent` name",
+            );
+        }
         let definition = match self.host.resolve_definition(subagent_name) {
             Ok(definition) => definition,
             Err(error) => {
@@ -466,6 +584,7 @@ impl Tool for DelegateTool {
         });
         let background = args
             .run_in_background
+            .or(spec.definition.background)
             .unwrap_or_else(|| self.host.default_background());
         if background {
             return match self
@@ -801,7 +920,7 @@ mod tests {
     fn foreground_delegate_respects_manifest_return_budget() {
         let runtime = Arc::new(SubagentRuntime::new(SubagentLimits::new(2, 4)));
         let mut reg = SubagentRegistry::new();
-        reg.register(SubagentDefinition::named("default")).unwrap();
+        reg.register(SubagentDefinition::named("worker")).unwrap();
         let host = Arc::new(RuntimeSubagentToolHost::new(
             runtime,
             Arc::new(SeqLauncher(AtomicUsize::new(0))),
@@ -812,7 +931,7 @@ mod tests {
         ));
         let tool = DelegateTool::new(host);
         let result = futures::executor::block_on(tool.execute(
-            json!({"prompt": "work", "return_budget": 300}),
+            json!({"prompt": "work", "subagent": "worker", "return_budget": 300}),
             ToolContext::default(),
         ));
         assert!(!result.is_error, "{result:?}");
@@ -828,13 +947,43 @@ mod tests {
     }
 
     #[test]
+    fn delegate_requires_explicit_subagent_name() {
+        let runtime = Arc::new(SubagentRuntime::new(SubagentLimits::new(2, 4)));
+        let mut reg = SubagentRegistry::new();
+        reg.register(SubagentDefinition::named("worker")).unwrap();
+        let host = Arc::new(RuntimeSubagentToolHost::new(
+            runtime,
+            Arc::new(SeqLauncher(AtomicUsize::new(0))),
+            Arc::new(VerboseOrBlockedRunner { block: false }),
+            reg,
+            "root",
+            Arc::new(|_| {}),
+        ));
+        let tool = DelegateTool::new(host);
+        let params = tool.parameters();
+        let required = params["required"].as_array().unwrap();
+        assert!(required.iter().any(|v| v == "subagent"));
+
+        let missing = futures::executor::block_on(
+            tool.execute(json!({"prompt": "work"}), ToolContext::default()),
+        );
+        assert!(missing.is_error);
+
+        let empty = futures::executor::block_on(tool.execute(
+            json!({"prompt": "work", "subagent": "   "}),
+            ToolContext::default(),
+        ));
+        assert!(empty.is_error);
+    }
+
+    #[test]
     fn sibling_cannot_message_or_stop_other_sibling() {
         let runtime = Arc::new(SubagentRuntime::with_spawner(
             SubagentLimits::new(4, 4).with_max_depth(2),
             Arc::new(ThreadSpawner),
         ));
         let mut reg = SubagentRegistry::new();
-        reg.register(SubagentDefinition::named("default")).unwrap();
+        reg.register(SubagentDefinition::named("worker")).unwrap();
         let host = Arc::new(RuntimeSubagentToolHost::new(
             runtime.clone(),
             Arc::new(SeqLauncher(AtomicUsize::new(0))),
@@ -844,7 +993,7 @@ mod tests {
             Arc::new(|_| {}),
         ));
         let spec_a = ChildSessionSpec::new("root", ChildSessionMode::Fresh)
-            .with_definition(SubagentDefinition::named("default"))
+            .with_definition(SubagentDefinition::named("worker"))
             .with_depth(1);
         let handle_a =
             futures::executor::block_on(host.delegate_background(spec_a, "a", None)).unwrap();

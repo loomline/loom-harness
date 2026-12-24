@@ -28,7 +28,7 @@ max_concurrent = 2
         SubagentLimits {
             max_concurrent: 2,
             max_turns: 20,
-            max_depth: 1,
+            max_depth: 10,
         }
     );
     assert_eq!(
@@ -36,7 +36,7 @@ max_concurrent = 2
         SubagentLimits {
             max_concurrent: 4,
             max_turns: 20,
-            max_depth: 1,
+            max_depth: 10,
         }
     );
 
@@ -109,7 +109,7 @@ async fn delegate_runs_fresh_child_with_restricted_tools_and_persists_session() 
         assistant_calls(vec![(
             "call_delegate",
             "delegate",
-            json!({"prompt": "do X"}),
+            json!({"prompt": "do X", "subagent": "general-purpose"}),
         )]),
         assistant_text("child done"),
         assistant_text("parent done"),
@@ -181,7 +181,7 @@ async fn delegate_runs_fresh_child_with_restricted_tools_and_persists_session() 
     assert!(
         child_messages
             .iter()
-            .any(|message| message.role == Role::User && text_of(message) == "do X")
+            .any(|message| message.role == Role::User && text_of(message).contains("do X"))
     );
     assert!(child_messages.iter().any(|message| {
         message.role == Role::Assistant && text_of(message).contains("child done")
@@ -203,12 +203,17 @@ async fn delegate_runs_fresh_child_with_restricted_tools_and_persists_session() 
             "bash",
             "glob",
             "grep",
+            "delegate",
+            "send_message",
+            "stop_subagent",
+            "list_subagents",
+            "define_subagent",
             "context_read",
             "tool_search",
             "respond_to_coordinator"
         ]
     );
-    assert!(!child_tools.contains(&"delegate".to_string()));
+    assert!(child_tools.contains(&"delegate".to_string()));
     assert!(!child_tools.contains(&"ask_user".to_string()));
     assert!(!child_tools.iter().any(|name| name.contains("plan")));
     let child_system = requests[1].system.as_deref().unwrap_or_default();
@@ -226,7 +231,7 @@ async fn delegate_child_error_becomes_tool_error_and_parent_continues() {
         assistant_calls(vec![(
             "call_delegate",
             "delegate",
-            json!({"prompt": "fail"}),
+            json!({"prompt": "fail", "subagent": "general-purpose"}),
         )]),
         vec![ModelEvent::Error(LoomError::new(
             ErrorKind::InvalidRequest,
@@ -293,14 +298,22 @@ max_turns = 2
         SubagentLimits {
             max_concurrent: 1,
             max_turns: 2,
-            max_depth: 1,
+            max_depth: 10,
         }
     );
 
     let provider = Arc::new(ScriptedProvider::new(vec![
         assistant_calls(vec![
-            ("call_one", "delegate", json!({"prompt": "one"})),
-            ("call_two", "delegate", json!({"prompt": "two"})),
+            (
+                "call_one",
+                "delegate",
+                json!({"prompt": "one", "subagent": "general-purpose"}),
+            ),
+            (
+                "call_two",
+                "delegate",
+                json!({"prompt": "two", "subagent": "general-purpose"}),
+            ),
         ]),
         assistant_text("child one"),
         assistant_text("child two"),
@@ -338,7 +351,7 @@ async fn delegate_keeps_last_non_empty_assistant_text() {
         assistant_calls(vec![(
             "call_delegate",
             "delegate",
-            json!({"prompt": "work"}),
+            json!({"prompt": "work", "subagent": "general-purpose"}),
         )]),
         vec![ModelEvent::Message(Message {
             provenance: None,
@@ -379,7 +392,7 @@ async fn delegate_model_change_records_logical_provider() {
         assistant_calls(vec![(
             "call_delegate",
             "delegate",
-            json!({"prompt": "check"}),
+            json!({"prompt": "check", "subagent": "general-purpose"}),
         )]),
         assistant_text("child done"),
         assistant_text("parent done"),
@@ -411,7 +424,11 @@ async fn delegate_model_change_records_logical_provider() {
 async fn empty_delegate_prompt_returns_tool_error_without_child_session() {
     let (_dir, workspace) = make_workspace();
     let provider = Arc::new(ScriptedProvider::new(vec![
-        assistant_calls(vec![("call_delegate", "delegate", json!({"prompt": "  "}))]),
+        assistant_calls(vec![(
+            "call_delegate",
+            "delegate",
+            json!({"prompt": "  ", "subagent": "general-purpose"}),
+        )]),
         assistant_text("parent done"),
     ]));
     let mut session =

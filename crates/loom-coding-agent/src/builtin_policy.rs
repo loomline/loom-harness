@@ -211,6 +211,20 @@ pub const BUILTIN_POLICY: &[BuiltinPolicyEntry] = &[
     ),
     entry(
         BuiltinKind::Tool,
+        "list_subagents",
+        true,
+        true,
+        "builtin subagent listing tool",
+    ),
+    entry(
+        BuiltinKind::Tool,
+        "define_subagent",
+        true,
+        true,
+        "builtin session-temporary subagent definition tool",
+    ),
+    entry(
+        BuiltinKind::Tool,
         "skill",
         true,
         true,
@@ -470,10 +484,24 @@ pub const BUILTIN_POLICY: &[BuiltinPolicyEntry] = &[
     ),
     entry(
         BuiltinKind::Subagent,
-        "default",
+        "general-purpose",
         true,
         true,
-        "builtin default subagent definition; extensions and config may replace it",
+        "builtin general-purpose subagent definition; extensions and config may replace or disable it",
+    ),
+    entry(
+        BuiltinKind::Subagent,
+        "research",
+        true,
+        true,
+        "builtin read-only research subagent definition; extensions and config may replace or disable it",
+    ),
+    entry(
+        BuiltinKind::Subagent,
+        "self",
+        true,
+        true,
+        "builtin caller-clone subagent definition; extensions and config may replace or disable it",
     ),
     entry(
         BuiltinKind::Ui,
@@ -703,7 +731,7 @@ mod tests {
             "middleware:retry",
             "skill:custom-skill",
             "template:custom-template",
-            "subagent:default",
+            "subagent:general-purpose",
         ])
         .unwrap();
         assert!(set.is_tool("bash"));
@@ -713,7 +741,7 @@ mod tests {
         assert!(set.is_hook("context"));
         assert!(set.is_middleware("retry"));
         assert!(set.contains(BuiltinKind::Skill, "custom-skill"));
-        assert!(set.is_subagent("default"));
+        assert!(set.is_subagent("general-purpose"));
 
         for invalid in [
             "tool",
@@ -722,6 +750,7 @@ mod tests {
             "tool:unknown",
             "ui:theme",
             "tool:respond_to_coordinator",
+            "subagent:default",
             "subagent:other",
         ] {
             assert!(

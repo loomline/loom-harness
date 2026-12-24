@@ -134,7 +134,7 @@ async fn zero_limits_fail_closed_before_spawning_or_acquiring() {
                 Arc::new(RecordingRunner::new()),
                 fresh_spec(),
                 "background",
-                &SubagentDefinition::default(),
+                &SubagentDefinition::named("subagent"),
                 1,
                 None,
                 None,
@@ -169,7 +169,7 @@ fn limits_store_zero_values_as_given() {
     let zeros = SubagentLimits::new(0, 0);
     assert_eq!(zeros.max_concurrent, 0);
     assert_eq!(zeros.max_turns, 0);
-    assert_eq!(zeros.max_depth, 1);
+    assert_eq!(zeros.max_depth, 10);
     assert_eq!(SubagentLimits::new(2, 3).with_max_depth(0).max_depth, 0);
     let runtime = SubagentRuntime::new(SubagentLimits {
         max_concurrent: 0,
@@ -201,7 +201,7 @@ async fn depth_zero_is_rejected_everywhere_before_work() {
             &runner,
             fresh_spec(),
             "foreground",
-            &SubagentDefinition::default(),
+            &SubagentDefinition::named("subagent"),
             0,
             CancellationToken::new(),
             None,
@@ -239,7 +239,7 @@ async fn depth_zero_is_rejected_everywhere_before_work() {
             Arc::new(RecordingRunner::new()),
             fresh_spec(),
             "background",
-            &SubagentDefinition::default(),
+            &SubagentDefinition::named("subagent"),
             0,
             None,
             None,
@@ -445,7 +445,7 @@ async fn background_timeout_drops_runner_future_before_events_notification_and_p
         .unwrap();
     assert_eq!(first.child_session_id, "child-1");
 
-    let default_definition = SubagentDefinition::default();
+    let default_definition = SubagentDefinition::named("subagent");
     let second = runtime.delegate_background(
         launcher.clone(),
         probe,

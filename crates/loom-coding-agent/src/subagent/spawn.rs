@@ -249,11 +249,7 @@ mod tests {
     }
 
     fn definition(name: &str) -> SubagentDefinition {
-        SubagentDefinition {
-            name: name.to_string(),
-            prompt: Some("pinned".to_string()),
-            ..SubagentDefinition::default()
-        }
+        SubagentDefinition::named(name).with_prompt("pinned")
     }
 
     #[test]

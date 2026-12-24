@@ -325,7 +325,7 @@ async fn foreground_child_exhaustion_ends_child_with_parent_continuing_then_fail
         assistant_calls(vec![(
             "call_delegate",
             "delegate",
-            serde_json::json!({"prompt": "task"}),
+            serde_json::json!({"prompt": "task", "subagent": "general-purpose"}),
         )]),
         usage_text("child reply", 10, 200),
         usage_text("parent reply", 0, 1),

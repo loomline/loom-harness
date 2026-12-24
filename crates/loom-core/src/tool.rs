@@ -566,6 +566,12 @@ pub trait Tool: Send + Sync {
         }
     }
 
+    /// Optional downcast hook for host-side metadata inspection (for example
+    /// reading original adapter metadata behind a wrapped tool name).
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
+
     async fn execute(&self, args: serde_json::Value, ctx: ToolContext) -> ToolResult;
 }
 

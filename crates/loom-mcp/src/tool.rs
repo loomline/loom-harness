@@ -70,6 +70,10 @@ impl McpToolAdapter {
         &self.remote_name
     }
 
+    pub fn annotations_trusted(&self) -> bool {
+        self.trust_annotations
+    }
+
     pub fn catalog_generation(&self) -> Option<u64> {
         self.catalog_generation
     }
@@ -158,6 +162,10 @@ impl Tool for McpToolAdapter {
                 .annotations
                 .as_ref()
                 .is_some_and(|annotations| annotations.read_only_hint == Some(true))
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
     }
 
     async fn execute(&self, args: Value, ctx: ToolContext) -> ToolResult {

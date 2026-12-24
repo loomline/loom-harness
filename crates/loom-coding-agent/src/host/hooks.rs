@@ -34,8 +34,9 @@ use crate::media::MediaMiddleware;
 use crate::permission::PlanModeState;
 use crate::prompt::PlanPromptHook;
 use crate::tools::{
-    AskUserTool, DelegateTool, EnterPlanModeTool, ExitPlanModeTool, SendMessageTool,
-    StopSubagentTool, TimeoutTool,
+    AskUserTool, DEFINE_SUBAGENT_TOOL_NAME, DefineSubagentTool, DelegateTool, EnterPlanModeTool,
+    ExitPlanModeTool, LIST_SUBAGENTS_TOOL_NAME, ListSubagentsTool, SEND_MESSAGE_TOOL_NAME,
+    STOP_SUBAGENT_TOOL_NAME, SendMessageTool, StopSubagentTool, TimeoutTool,
 };
 
 use super::commands::coding_command_handlers;
@@ -210,14 +211,36 @@ fn delegate_description_for(
         Some(services) => services.build_model_catalog(&candidate.config),
         None => crate::config::build_catalog(&candidate.config),
     };
-    crate::config::build_subagent_registry(
+    let report = crate::config::discover_coding_subagents(
+        state.workspace(),
+        Some(state.config_dir()),
         &candidate.config,
         &catalog,
         &candidate.provider_name,
         &candidate.extension_definitions,
     )
-    .ok()
-    .map(|registry| crate::tools::delegate_description(&registry))
+    .ok()?;
+    let defs: Vec<String> = report
+        .registry
+        .iter_loaded()
+        .filter(|loaded| loaded.is_runnable_subagent())
+        .map(|loaded| {
+            let desc = loaded.definition.description.trim();
+            if desc.is_empty() {
+                loaded.definition.name.clone()
+            } else {
+                format!("{}: {desc}", loaded.definition.name)
+            }
+        })
+        .collect();
+    let list = if defs.is_empty() {
+        "none".to_string()
+    } else {
+        defs.join("\n")
+    };
+    Some(format!(
+        "Delegate a bounded task to a fresh subagent.\nAvailable subagent definitions:\n{list}\nSet worktree=true to isolate writes in a git worktree."
+    ))
 }
 
 fn base_tools(
@@ -281,18 +304,31 @@ fn base_tools(
         tools.push(Arc::new(AskUserTool::new(Arc::clone(user_input_slot))));
     }
     let subagent = state.subagent().clone();
+    let subagent_tool_host: Arc<dyn loom_subagent::SubagentToolHost> = Arc::new(subagent.clone());
     if !disabled.is_tool("delegate") {
-        let mut delegate = DelegateTool::new(subagent.clone());
+        let mut delegate = DelegateTool::new(subagent);
         if let Some(description) = delegate_description {
             delegate = delegate.with_description(description);
         }
         tools.push(Arc::new(delegate));
     }
-    if !disabled.is_tool("send_message") {
-        tools.push(Arc::new(SendMessageTool::new(subagent.clone())));
+    if !disabled.is_tool(SEND_MESSAGE_TOOL_NAME) {
+        tools.push(Arc::new(SendMessageTool::new(Arc::clone(
+            &subagent_tool_host,
+        ))));
     }
-    if !disabled.is_tool("stop_subagent") {
-        tools.push(Arc::new(StopSubagentTool::new(subagent)));
+    if !disabled.is_tool(STOP_SUBAGENT_TOOL_NAME) {
+        tools.push(Arc::new(StopSubagentTool::new(Arc::clone(
+            &subagent_tool_host,
+        ))));
+    }
+    if !disabled.is_tool(LIST_SUBAGENTS_TOOL_NAME) {
+        tools.push(Arc::new(ListSubagentsTool::new(Arc::clone(
+            &subagent_tool_host,
+        ))));
+    }
+    if !disabled.is_tool(DEFINE_SUBAGENT_TOOL_NAME) {
+        tools.push(Arc::new(DefineSubagentTool::new(subagent_tool_host)));
     }
     if !disabled.is_tool("skill") && base_resources.has_model_invocable_skills() {
         tools.push(Arc::new(SkillTool::new(Arc::new(base_resources.clone()))));

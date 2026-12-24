@@ -26,7 +26,7 @@ async fn duplicate_background_child_id_aborts_launch_and_keeps_existing_entry() 
             runner.clone(),
             fresh_spec(),
             "first",
-            &SubagentDefinition::default(),
+            &SubagentDefinition::named("subagent"),
             1,
             None,
             Some(event_sink.clone()),
@@ -40,7 +40,7 @@ async fn duplicate_background_child_id_aborts_launch_and_keeps_existing_entry() 
             runner.clone(),
             fresh_spec(),
             "second",
-            &SubagentDefinition::default(),
+            &SubagentDefinition::named("subagent"),
             1,
             None,
             Some(event_sink),
@@ -79,7 +79,7 @@ async fn shutdown_after_background_launch_aborts_child_and_publishes_nothing() {
     let (mut notifications, sink) = notification_channel();
     let (events, event_sink) = event_recorder();
 
-    let definition = SubagentDefinition::default();
+    let definition = SubagentDefinition::named("subagent");
     let delegate = runtime.delegate_background(
         launcher.clone(),
         runner,
@@ -120,7 +120,7 @@ async fn shutdown_wakes_background_delegate_waiting_on_semaphore() {
             runner.clone(),
             fresh_spec(),
             "first",
-            &SubagentDefinition::default(),
+            &SubagentDefinition::named("subagent"),
             1,
             None,
             None,
@@ -130,7 +130,7 @@ async fn shutdown_wakes_background_delegate_waiting_on_semaphore() {
         .unwrap();
     assert_eq!(handle.child_session_id, "child-1");
 
-    let definition = SubagentDefinition::default();
+    let definition = SubagentDefinition::named("subagent");
     let delegate = runtime.delegate_background(
         launcher.clone(),
         runner.clone(),

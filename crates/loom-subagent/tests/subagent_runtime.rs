@@ -145,7 +145,7 @@ fn single_delegation_succeeds_with_events_and_forwarded_inputs() {
         SubagentLimits {
             max_concurrent: 2,
             max_turns: 7,
-            max_depth: 1,
+            max_depth: 10,
         }
     );
 
@@ -189,7 +189,7 @@ fn single_delegation_succeeds_with_events_and_forwarded_inputs() {
     assert_eq!(calls[0].child_session_id, "child-1");
     assert_eq!(calls[0].prompt, "find the bug");
     assert_eq!(calls[0].max_turns, 7);
-    assert_eq!(calls[0].definition, SubagentDefinition::default());
+    assert_eq!(calls[0].definition, SubagentDefinition::named("subagent"));
     assert_eq!(calls[0].depth, 1);
     assert_eq!(calls[0].timeout_ms, None);
     assert!(calls[0].saw_progress);
@@ -565,12 +565,12 @@ fn limits_defaults_store_values_as_given_without_clamping() {
     let default = SubagentLimits::default();
     assert_eq!(default.max_concurrent, 4);
     assert_eq!(default.max_turns, 20);
-    assert_eq!(default.max_depth, 1);
+    assert_eq!(default.max_depth, 10);
 
     let zeros = SubagentLimits::new(0, 0);
     assert_eq!(zeros.max_concurrent, 0);
     assert_eq!(zeros.max_turns, 0);
-    assert_eq!(zeros.max_depth, 1);
+    assert_eq!(zeros.max_depth, 10);
 
     let explicit = SubagentLimits::new(3, 12).with_max_depth(3);
     assert_eq!(explicit.max_concurrent, 3);
@@ -823,7 +823,7 @@ fn depth_over_limit_rejected_before_spawn_and_events() {
     let calls = runner.calls();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].depth, 2);
-    assert_eq!(calls[0].definition, SubagentDefinition::default());
+    assert_eq!(calls[0].definition, SubagentDefinition::named("subagent"));
     assert_eq!(launcher.specs.lock().unwrap()[0].depth, 2);
     assert_eq!(
         *events.lock().unwrap(),
@@ -925,7 +925,7 @@ fn per_run_timeout_cancels_child_emits_failed_and_releases_permit() {
         &recovery,
         fresh_spec(),
         "next",
-        &SubagentDefinition::default(),
+        &SubagentDefinition::named("subagent"),
         1,
         CancellationToken::new(),
         None,

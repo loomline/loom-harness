@@ -4,17 +4,43 @@
 //! `[subagents.<name>]` config tables. Hosts own loading and layering; the
 //! framework owns defaults, validation, and resolution into runtime types.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use loom_core::PermissionMode;
 use loom_core::error::LoomError;
 
 use crate::budget::RolloutBudgetConfig;
-use crate::definition::SubagentDefinition;
+use crate::definition::{SubagentDefinition, SubagentDependencies};
 use crate::runtime::SubagentLimits;
 
 /// Default cap on retained in-memory background child entries.
 pub const DEFAULT_MAX_BACKGROUND_CHILDREN: usize = 64;
+/// Default maximum delegation nesting depth.
+pub const DEFAULT_SUBAGENT_MAX_DEPTH: usize = 10;
+/// Hard ceiling on delegation nesting depth.
+pub const HARD_MAX_SUBAGENT_DEPTH: usize = 10;
+/// Default per-run timeout in milliseconds (30 minutes).
+pub const DEFAULT_SUBAGENT_TIMEOUT_MS: u64 = 1_800_000;
+
+/// Resolve an effective per-run timeout where `Some(0)` disables timeout and
+/// `None` falls back to `default_timeout` (or [`DEFAULT_SUBAGENT_TIMEOUT_MS`]).
+pub fn resolve_timeout_ms(
+    definition_timeout: Option<u64>,
+    default_timeout: Option<u64>,
+) -> Option<u64> {
+    match definition_timeout {
+        Some(0) => None,
+        Some(ms) => Some(ms),
+        None => match default_timeout {
+            Some(0) => None,
+            Some(ms) => Some(ms),
+            None => Some(DEFAULT_SUBAGENT_TIMEOUT_MS),
+        },
+    }
+}
 
 /// What to do with a delegated child's git worktree after its run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,8 +196,15 @@ impl SubagentSettings {
         .with_max_depth(self.max_depth.unwrap_or(defaults.max_depth))
     }
 
+    /// Resolve the default per-run timeout.
+    /// `Some(0)` explicitly disables timeout (`None`); `None` falls back to
+    /// [`DEFAULT_SUBAGENT_TIMEOUT_MS`].
     pub fn resolved_timeout_ms(&self) -> Option<u64> {
-        self.timeout_ms
+        match self.timeout_ms {
+            Some(0) => None,
+            Some(ms) => Some(ms),
+            None => Some(DEFAULT_SUBAGENT_TIMEOUT_MS),
+        }
     }
 
     pub fn resolved_worktree_cleanup(&self) -> WorktreeCleanup {
@@ -224,8 +257,12 @@ impl SubagentSettings {
                 )));
             }
         }
-        if self.timeout_ms == Some(0) {
-            return Err(LoomError::config("subagent timeout_ms must be at least 1"));
+        if let Some(max_depth) = self.max_depth
+            && max_depth > HARD_MAX_SUBAGENT_DEPTH
+        {
+            return Err(LoomError::config(format!(
+                "subagent max_depth must be between 1 and {HARD_MAX_SUBAGENT_DEPTH}"
+            )));
         }
         if let Some(budget) = &self.budget {
             budget.validate()?;
@@ -267,16 +304,68 @@ pub struct SubagentDefinitionConfig {
     pub prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(
+        default,
+        alias = "thoughtLevel",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub thought_level: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        alias = "disallowedTools",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub disallowed_tools: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "readOnly", skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
+    #[serde(
+        default,
+        alias = "permissionMode",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub permission_mode: Option<PermissionMode>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "maxTurns", skip_serializing_if = "Option::is_none")]
     pub max_turns: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "timeoutMs", skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<bool>,
+    #[serde(
+        default,
+        alias = "injectContextFiles",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub inject_context_files: Option<bool>,
+    #[serde(
+        default,
+        alias = "mcpServers",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub mcp_servers: BTreeMap<String, Value>,
+    #[serde(
+        default,
+        alias = "returnBudget",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub return_budget: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(
+        default,
+        alias = "excludeDefaultComponents",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub exclude_default_components: Option<bool>,
+    #[serde(default, alias = "mainAgent", skip_serializing_if = "Option::is_none")]
+    pub main_agent: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<bool>,
+    #[serde(default, skip_serializing_if = "SubagentDependencies::is_empty")]
+    pub dependencies: SubagentDependencies,
 }
 
 impl SubagentDefinitionConfig {
@@ -286,11 +375,23 @@ impl SubagentDefinitionConfig {
             description: self.description.clone(),
             prompt: self.prompt.clone(),
             model: self.model.clone(),
+            thought_level: self.thought_level.clone(),
             tools: self.tools.clone(),
             disallowed_tools: self.disallowed_tools.clone(),
+            read_only: self.read_only.unwrap_or(false),
             permission_mode: self.permission_mode.clone(),
             max_turns: self.max_turns,
             timeout_ms: self.timeout_ms,
+            background: self.background,
+            inject_context_files: self.inject_context_files,
+            mcp_servers: self.mcp_servers.clone(),
+            return_budget: self.return_budget,
+            enabled: self.enabled.unwrap_or(true),
+            color: self.color.clone(),
+            exclude_default_components: self.exclude_default_components.unwrap_or(false),
+            main_agent: self.main_agent.unwrap_or(false),
+            subagent: self.subagent.unwrap_or(true),
+            dependencies: self.dependencies.clone(),
         }
     }
 }

@@ -466,7 +466,7 @@ fn child_derivation_rejects_empty_toolset_and_bad_responder_name() {
     let error = derive_child_context(
         &parent,
         "child-1",
-        &SubagentDefinition::default(),
+        &SubagentDefinition::named("subagent"),
         &options,
         bad_responder,
     )
@@ -514,7 +514,7 @@ fn host_supplied_delegation_tools_are_removed_at_max_depth() {
     let child = derive_child_context(
         &parent,
         "child-1",
-        &SubagentDefinition::default(),
+        &SubagentDefinition::named("subagent"),
         &below,
         responder.clone(),
     )
@@ -542,7 +542,7 @@ fn host_supplied_delegation_tools_are_removed_at_max_depth() {
     let child = derive_child_context(
         &parent,
         "child-1",
-        &SubagentDefinition::default(),
+        &SubagentDefinition::named("subagent"),
         &at_limit,
         responder,
     )
@@ -583,7 +583,7 @@ fn default_options_do_not_hardcode_host_tool_exclusions() {
     let child_default = derive_child_context(
         &parent,
         "child-1",
-        &SubagentDefinition::default(),
+        &SubagentDefinition::named("subagent"),
         &ChildDerivationOptions::default(),
         responder.clone(),
     )
@@ -607,7 +607,7 @@ fn default_options_do_not_hardcode_host_tool_exclusions() {
     let child_excluded = derive_child_context(
         &parent,
         "child-1",
-        &SubagentDefinition::default(),
+        &SubagentDefinition::named("subagent"),
         &ChildDerivationOptions::default().with_framework_excluded(&host_excluded),
         responder,
     )

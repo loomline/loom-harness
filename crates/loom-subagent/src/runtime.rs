@@ -18,7 +18,9 @@ use crate::contracts::{
 use crate::isolation::ChildJobGuard;
 use crate::runner::{ChildAgentRunner, ChildRunResult, SubagentProgress};
 use crate::semaphore::Semaphore;
-use crate::settings::DEFAULT_MAX_BACKGROUND_CHILDREN;
+use crate::settings::{
+    DEFAULT_MAX_BACKGROUND_CHILDREN, DEFAULT_SUBAGENT_MAX_DEPTH, HARD_MAX_SUBAGENT_DEPTH,
+};
 
 mod background;
 mod control;
@@ -40,7 +42,7 @@ impl Default for SubagentLimits {
         Self {
             max_concurrent: 4,
             max_turns: 20,
-            max_depth: 1,
+            max_depth: DEFAULT_SUBAGENT_MAX_DEPTH,
         }
     }
 }
@@ -50,7 +52,7 @@ impl SubagentLimits {
         Self {
             max_concurrent,
             max_turns,
-            max_depth: 1,
+            max_depth: DEFAULT_SUBAGENT_MAX_DEPTH,
         }
     }
 
@@ -457,6 +459,12 @@ fn validate_limits(limits: &SubagentLimits) -> Result<(), LoomError> {
             ));
         }
     }
+    if limits.max_depth > HARD_MAX_SUBAGENT_DEPTH {
+        return Err(LoomError::new(
+            ErrorKind::Config,
+            format!("subagent max_depth must be between 1 and {HARD_MAX_SUBAGENT_DEPTH}"),
+        ));
+    }
     Ok(())
 }
 
@@ -491,6 +499,12 @@ fn validate_depth(limits: &SubagentLimits, depth: usize) -> Result<(), LoomError
                 "subagent depth {depth} exceeds max_depth {}",
                 limits.max_depth
             ),
+        ));
+    }
+    if limits.max_depth > HARD_MAX_SUBAGENT_DEPTH {
+        return Err(LoomError::new(
+            ErrorKind::Config,
+            format!("subagent max_depth must be between 1 and {HARD_MAX_SUBAGENT_DEPTH}"),
         ));
     }
     Ok(())

@@ -114,6 +114,9 @@ struct CodingHostInner {
     permission_rules: Mutex<Vec<PermissionRule>>,
     media_capabilities: Mutex<ModelCapabilities>,
     middlewares: Mutex<Vec<Weak<dyn Middleware>>>,
+    mcp_servers_snapshot:
+        Mutex<Option<std::collections::BTreeMap<String, loom_mcp::McpServerConfig>>>,
+    user_mcp_servers: Mutex<Option<std::collections::BTreeMap<String, loom_mcp::McpServerConfig>>>,
 }
 
 /// Shared coding-agent host state for a [`RuntimeSession`] built by
@@ -155,6 +158,8 @@ impl CodingHostState {
                 permission_rules: Mutex::new(init.permission_rules),
                 media_capabilities: Mutex::new(init.media_capabilities),
                 middlewares: Mutex::new(Vec::new()),
+                mcp_servers_snapshot: Mutex::new(None),
+                user_mcp_servers: Mutex::new(None),
             }),
         }
     }
@@ -495,10 +500,61 @@ impl CodingHostState {
             task_notifications.set_owner(session.session_id().to_string());
         }
         self.sync_mirrors_from_session(session);
+        self.capture_startup_mcp_snapshot(session);
         self.inner
             .notifications
             .set_owner(session.session_id().to_string());
         self.refresh_subagent_context_from_session(session)
+    }
+
+    fn capture_startup_mcp_snapshot(&self, session: &RuntimeSession) {
+        let mut slot = self
+            .inner
+            .mcp_servers_snapshot
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if slot.is_some() {
+            return;
+        }
+        if let Some(manager) = session.mcp_manager() {
+            let enabled: std::collections::BTreeMap<String, loom_mcp::McpServerConfig> = manager
+                .settings()
+                .servers
+                .iter()
+                .filter(|(_, cfg)| !cfg.disabled)
+                .map(|(name, cfg)| (name.clone(), cfg.clone()))
+                .collect();
+            *slot = Some(enabled);
+            if let Some(user_path) = manager.user_config_path()
+                && let Ok(Some(user_settings)) = loom_mcp::load_mcp_file(user_path)
+            {
+                *self
+                    .inner
+                    .user_mcp_servers
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = Some(user_settings.servers);
+            }
+        }
+    }
+
+    fn mcp_servers_snapshot(
+        &self,
+    ) -> Option<std::collections::BTreeMap<String, loom_mcp::McpServerConfig>> {
+        self.inner
+            .mcp_servers_snapshot
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn user_mcp_servers(
+        &self,
+    ) -> Option<std::collections::BTreeMap<String, loom_mcp::McpServerConfig>> {
+        self.inner
+            .user_mcp_servers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     pub(crate) fn sync_mirrors_from_session(&self, session: &RuntimeSession) {
@@ -570,6 +626,22 @@ impl CodingHostState {
             }
             None => (HookRegistry::new(), Vec::new()),
         };
+        let parent_prompt_sections = {
+            let definitions: Vec<loom_core::ToolDefinition> = session
+                .tools()
+                .iter()
+                .map(|tool| loom_core::ToolDefinition::from(&tool.spec()))
+                .collect();
+            let prompt = crate::prompt::system_prompt_for_with_trust_and_config_dir_and_budget(
+                &self.inner.workspace,
+                &definitions,
+                session.resources(),
+                config.trust_project,
+                self.inner.services.config_dir(),
+                config.resolved_skills_metadata_max_bytes(),
+            );
+            Some(prompt.sections)
+        };
         let context = SubagentContext {
             workspace: self.inner.workspace.clone(),
             services: Some(self.inner.services.clone()),
@@ -607,6 +679,10 @@ impl CodingHostState {
             ),
             extension_hooks,
             extension_set,
+            mcp_servers_snapshot: self.mcp_servers_snapshot(),
+            user_mcp_servers: self.user_mcp_servers(),
+            parent_prompt_sections,
+            resolved_rules: Vec::new(),
         };
         self.inner.subagent.update_context(context)?;
         Ok(())
@@ -638,6 +714,22 @@ impl CodingHostState {
                 .iter()
                 .map(|(tool, origin)| (tool.name().to_string(), origin.clone())),
         );
+        let parent_prompt_sections = {
+            let definitions: Vec<loom_core::ToolDefinition> = view
+                .tools_with_origins
+                .iter()
+                .map(|(tool, _)| loom_core::ToolDefinition::from(&tool.spec()))
+                .collect();
+            let prompt = crate::prompt::system_prompt_for_with_trust_and_config_dir_and_budget(
+                &self.inner.workspace,
+                &definitions,
+                view.resources,
+                config.trust_project,
+                self.inner.services.config_dir(),
+                config.resolved_skills_metadata_max_bytes(),
+            );
+            Some(prompt.sections)
+        };
         SubagentContext {
             workspace: self.inner.workspace.clone(),
             services: Some(self.inner.services.clone()),
@@ -670,6 +762,10 @@ impl CodingHostState {
             builtin_tool_names,
             extension_hooks,
             extension_set,
+            mcp_servers_snapshot: self.mcp_servers_snapshot(),
+            user_mcp_servers: self.user_mcp_servers(),
+            parent_prompt_sections,
+            resolved_rules: Vec::new(),
         }
     }
 
@@ -776,6 +872,9 @@ pub(crate) fn coding_config_from_runtime(base: &Config, runtime: &RuntimeConfig)
         media: runtime.media.clone(),
         subagent: base.subagent.clone(),
         subagents: base.subagents.clone(),
+        user_subagents: base.user_subagents.clone(),
+        project_subagents: base.project_subagents.clone(),
+        subagent_layers_tracked: base.subagent_layers_tracked,
         resources: base.resources.clone(),
         ui: base.ui.clone(),
         extensions: runtime.extensions.clone(),
@@ -913,6 +1012,10 @@ mod tests {
             builtin_tool_names: HashSet::new(),
             extension_hooks: HookRegistry::new(),
             extension_set: None,
+            mcp_servers_snapshot: None,
+            user_mcp_servers: None,
+            parent_prompt_sections: None,
+            resolved_rules: Vec::new(),
         })
         .unwrap();
         let state = CodingHostState::new(CodingHostStateInit {

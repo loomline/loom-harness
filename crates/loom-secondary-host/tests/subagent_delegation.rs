@@ -293,7 +293,7 @@ async fn secondary_host_enables_replaces_and_disables_subagent_delegation() {
     let derived = derive_child_context(
         &disabled_parent,
         "sec-child-2",
-        &SubagentDefinition::default(),
+        &SubagentDefinition::named("secondary-worker"),
         &ChildDerivationOptions::default(),
         responder,
     )

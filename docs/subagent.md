@@ -2,9 +2,9 @@
 
 English | [中文](zh/subagent.md)
 
-> Companion design record: [2026-12-23-subagent-system.md](../.agents/notes/proposed/architecture/2026-12-23-subagent-system.md)
+> Companion design records: [2026-12-23-subagent-system.md](../.agents/notes/proposed/architecture/2026-12-23-subagent-system.md) and [2026-12-24-subagent-and-multi-agent-collaboration.md](../.agents/notes/proposed/architecture/2026-12-24-subagent-and-multi-agent-collaboration.md)
 >
-> Status: **Partially Implemented**. On `main`: `ChildContextManifest`, `ScopedBlobStore` (`blob:` allowlist), unified 6,000-character return budget, and child deferred tool discipline are implemented. Remaining target items: `ChildExecutionSpec`, removing hardcoded tool names from `loom-subagent`, evolving `ScopedBlobStore` into `ScopedHandleReader` (adding `entry:` support), reusable delegation tools in `loom-subagent`, `subagent.*` hooks, and restart reconciliation.
+> Status: **Slice 1a/1b Implemented**. `loom-subagent` ships Markdown + YAML `SubagentDefinition`, host-parameterized discovery with `agents.json` manifests and dependency confinement, override resolution with monotonic user disable, `ChildContextManifest`, `ScopedBlobStore`, unified 6,000-character return budget, child deferred tool discipline, reusable delegation tools (`delegate`, `send_message`, `stop_subagent`, `list_subagents`, `define_subagent`), and restart reconciliation utilities. `loom-coding-agent` default-enables `scripting`, ships `general-purpose`, `research`, and `self` built-ins (no implicit `default`), wires `.agents/agents/` repo-root discovery, `injectAgentsMd` alias, `excludeDefaultComponents`, `thoughtLevel` validation, MCP metadata/override checks, consolidated delegation tools, resume reconciliation, and the `loom agents` CLI. Remaining slices cover permit-yielding nesting states/pause/kill, approval bubbling, interactive single-owner child protocol sessions, TUI subsession views, `loom-collab`, and Lua workflows.
 >
 > Cross-cutting contracts, conflict resolutions, and delivery phases are governed by the [System Optimization Plan](system-optimization-plan.md). Delegation composes [Context Engineering](context-engineering.md) (§7), [Execution Context](execution-context.md) (§10), [Session Persistence](session-persistence.md), [Approval](approval.md) (§7), [Hooks](hooks.md) (§4), [Middleware](middleware.md) (§8.3), and [Tools, Skills, and MCP](tools-skills-mcp.md) (§6.2); those documents own the general mechanisms and this one owns their delegation-specific contract.
 
@@ -165,45 +165,66 @@ memory.
 
 ## 3. Definitions, Discovery, and Roles
 
-### 3.1 `SubagentDefinition`
+### 3.1 `SubagentDefinition` (Markdown + YAML frontmatter)
 
-A definition is the static, reusable description of an agent type. It is
-capability-reducing by construction.
+A definition is the static, reusable description of a delegated child or main-agent
+profile. Files use Markdown (system prompt body) with YAML frontmatter. Names
+must match lowercase `[a-z0-9-]{3,50}`. Unknown frontmatter fields are ignored
+with a diagnostic; invalid known fields fail closed for that definition without
+blocking the session.
 
 | Field | Type | Meaning |
 | :--- | :--- | :--- |
-| `name` | required string | Stable identifier; non-empty, no surrounding whitespace, unique per scope |
-| `description` | required string | Used by the model to decide when to delegate; concise, differentiated |
-| `prompt` | optional string | Stable system prompt for the child; defaults to a generic delegation prompt |
-| `model` | optional opaque string | Host resolves it to provider/model/params; harness never parses model ids |
-| `tools` | optional allowlist | `None` inherits the parent's effective ceiling; `Some([])` is invalid |
-| `disallowed_tools` | list | Removed before `tools` matching; deny wins on overlap |
-| `permission_mode` | optional | May only narrow the parent's effective snapshot |
-| `max_turns` | optional | Local cap; execution spec narrows to the minimum |
-| `timeout_ms` | optional | Local deadline; execution spec narrows to the minimum |
-| `default_background` | optional bool | Convenience default when the caller omits foreground/background |
+| `name` | required string | Lowercase `[a-z0-9-]{3,50}` identifier |
+| `description` | optional string | Concise description shown in `delegate` and `loom agents list` |
+| `prompt` | optional string | Markdown body appended after base system prompt (or sole body when `excludeDefaultComponents = true`) |
+| `model` | optional opaque string | Host resolves `provider/model` or bare model id |
+| `thoughtLevel` (`thought_level`) | optional string | Validated against the resolved target model's reasoning capabilities |
+| `tools` | optional allowlist | Exact names or `mcp__<server>__<tool>` matched against original `(server_name, remote_name)` metadata; `None` inherits |
+| `disallowedTools` (`disallowed_tools`) | list | Removed before `tools` matching; deny wins on overlap |
+| `readOnly` (`read_only`) | bool | Filters by `read_only_hint`; untrusted MCP tools without `trust_annotations` are excluded |
+| `permissionMode` (`permission_mode`) | optional | Narrowing-only; hosts intersect it with the parent |
+| `maxTurns` (`max_turns`) | optional | Local cap (`>= 1`); execution spec narrows to the minimum |
+| `timeoutMs` (`timeout_ms`) | optional | Per-run deadline in ms (`0` disables timeout; default `1_800_000`) |
+| `background` | optional bool | Preferred background mode when a delegation call omits it |
+| `injectContextFiles` (`inject_context_files`) | optional bool | Coding-agent alias: `injectAgentsMd`. `false` skips `AGENTS.md` injection |
+| `mcpServers` (`mcp_servers`) | map | Per-agent MCP server configs or references to the parent's startup snapshot; project entries require `trust_project` and pass `loom_mcp::validate_project_override` |
+| `returnBudget` (`return_budget`) | optional usize | Narrowing-only return character cap (`>= 1`, default `6000`) |
+| `enabled` | bool | Defaults to `true`; user-layer `enabled = false` is monotonic |
+| `color` | optional string | Semantic theme token for frontends |
+| `excludeDefaultComponents` (`exclude_default_components`) | bool | Omits default host prompt boilerplate (`role`/`guidelines`/`workspace`/`skills`/`tool_search`) and suppresses `ContextPromptHook` boilerplate re-injection; never disables safety floors |
+| `mainAgent` (`main_agent`) | bool | Selectable as a root session profile |
+| `subagent` | bool | Selectable via delegation (default `true`) |
+| `dependencies` | object | `skills`, `agents` (named or confined relative / `//` paths), `rules` (plain-text fragments injected into child prompt), `plugins` and `hooks` (installed package/extension IDs only) |
 
-### 3.2 Sources and precedence
+### 3.2 Sources, `agents.json`, overrides, and built-ins
 
-Definitions merge deterministically with later sources winning:
-`builtin < extension/package < user config < project config`. Hosts may add
-builtin definitions directly. Extensions and packages contribute definitions
-through the `subagent:register` contribution (`SUBAGENT_DEFINITION_KIND`),
-which is validated before acceptance; invalid entries are ignored with a
-diagnostic and never partially registered. Project-layer `[subagent]` and
-`[subagents.<name>]` configuration and project-provided extension definitions
-require `trust_project`; package definitions also follow package consent and
-lockfile verification. A project definition cannot gain tools, permissions, or
-secrets the parent does not already hold.
+Precedence (highest wins):
+`PersonalCustomization` > `Workspace` (closer ancestor beats farther) >
+`Global` > `Plugin` > `BuiltIn`.
 
-The harness ships one builtin `default` definition. Domain roles belong to the
-reference host or extensions: `loom-coding-agent` may ship `explorer`
-(read-only research over the inherited tool ceiling) and `worker` (writable
-implementation), both as builtin extension metadata rather than harness
-special cases. Role configs follow the capability-reducing rule observed in Codex roles: they
-may change prompt, model, reasoning hints, and disable capabilities, but never
-enable permissions, approval modes, or out-of-ceiling tools. OS/process
-isolation is an external host concern applied outside the harness.
+- In `loom-coding-agent`, workspace discovery scans `.agents/agents/<name>.md`
+  and `.agents/agents/<name>/agent.md`, walking ancestors up to the detected
+  `.git` repository root (stopping there). Global definitions live in
+  `<config_dir>/agents/`. Workspace definitions require `trust_project`.
+- An `agents.json` manifest inside a discovery directory supports `entries`,
+  `inherits`, `exclude`, `include_only` (no wildcards), and sanitized `{user}`
+  expansion for `personal_customization_dir`.
+- User preferences (`enabled`, `model`, `thoughtLevel`, `background`) live in
+  `[subagents.<name>]` config overrides. User-layer `enabled = false` is
+  monotonic and cannot be re-enabled by project overrides or `agents.json`.
+- Built-in definitions in `loom-coding-agent` are **`general-purpose`**,
+  **`research`** (`read_only = true`, `inject_context_files = false`), and
+  **`self`** (clones immediate parent's narrowed prompt/model/thinking/tools
+  minus `ToolScope::Main` and host exclusions, with a `Fresh` transcript).
+  There is no implicit `default` definition; `delegate` requires an explicit
+  `subagent` name.
+- `loom-coding-agent` provides the `loom agents` CLI:
+  `list`, `show <name>`, `validate` (exits non-zero on error diagnostics),
+  `enable <name> [--scope user|project]`, and
+  `disable <name> [--scope user|project]`. `--scope project` requires
+  `trust_project` and refuses to re-enable a definition disabled at the user
+  layer.
 
 Descriptions are always-on context for the parent's delegation decision.
 Keep each description short and differentiated; put detail in `prompt`, which
@@ -417,10 +438,11 @@ harness fields.
 
 | Tool | Behavior |
 | :--- | :--- |
-| `delegate` | Starts a child: `subagent`, `prompt`/manifest, `context_refs`, `return_budget`, foreground or background. Foreground blocks and holds a run permit; background returns after admission with a child handle. |
-| `send_message` | Targets a child by id or unique `agent_path`. Running child: default **queue** for delivery at the next safe boundary; explicit `steer` interrupts in-flight work and injects. Finished child: cold-resumes it with a new turn. Child still unwinding: queues a pending resume. |
+| `delegate` | Starts a child: required `subagent`, `prompt`/manifest, `context_refs`, `return_budget`, foreground or background (plus coding-agent's thin `worktree` flag wrapper). |
+| `send_message` | Targets a child by id. Running child: default **queue** for delivery at the next safe boundary; explicit `steer: true` interrupts in-flight work and injects. Finished child: cold-resumes it with a new turn. |
 | `stop_subagent` | Cancels the target child and its live descendants, finalizes each once, and emits a stopped notification. |
 | `list_subagents` | Lists children of the current session with id, name/path, depth, state, definition, and bounded diff summary, so the model can route follow-ups and avoid duplicate work. |
+| `define_subagent` | Registers an immutable, non-persisted, capability-narrowing session-temporary subagent definition. Rejects shadowing existing definitions, widening parent permissions/tools, `mcpServers`, `dependencies`, `mainAgent = true`, and `excludeDefaultComponents = true`. |
 
 Queue-by-default messaging preserves in-flight work and makes interruption an
 explicit, auditable choice; steering remains available when a child is
@@ -475,12 +497,13 @@ Defaults live in `[subagent]` and are validated positive:
 
 | Setting | Default | Meaning |
 | :--- | :--- | :--- |
-| `max_depth` | 1 | Direct children only; at the ceiling delegation tools are removed. Definitions and manifests cannot raise it |
+| `max_depth` | 10 | Maximum delegation nesting depth (hard cap 10); at the ceiling delegation tools are removed |
 | `max_concurrent` | 4 | Running child permits shared by foreground and background runs |
 | `max_turns` | 20 | Per-child turn cap, narrowed by definition |
-| `timeout_ms` | host default | Per-run deadline, narrowed by definition |
+| `timeout_ms` | 1,800,000 (30 min) | Per-run deadline (`0` disables timeout), narrowed by definition |
 | `max_background_children` | 64 | Registered background children; completed non-resumable entries are pruned first |
 | `default_background` | false | Whether callers default to background when they omit the flag |
+| `return_budget` | 6,000 chars | Unified return/notification character budget |
 
 Root does not consume a child permit; the permit bounds simultaneously
 executing children. A background child that has not yet been admitted never

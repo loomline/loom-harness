@@ -41,8 +41,10 @@ pub use mouse::resolved_ui_mouse;
 pub use notifications::{UiNotificationsSettings, resolved_ui_notifications};
 pub(crate) use permissions::append_permission_rule;
 pub use permissions::{permission_rules, validate_tool_groups};
-pub(crate) use subagent::build_subagent_registry;
-pub use subagent::{resolve_subagent_model, validate_subagent_config};
+pub use subagent::{
+    detect_git_repo_root, discover_coding_subagents, resolve_subagent_model,
+    validate_subagent_config,
+};
 pub use vim::resolved_ui_vim;
 
 pub const DEFAULT_MODEL: &str = "claude-sonnet-4-5";
@@ -105,6 +107,17 @@ pub struct Config {
     pub subagent: SubagentSettings,
     #[serde(default)]
     pub subagents: BTreeMap<String, SubagentDefinitionConfig>,
+    /// Raw user-layer `[subagents.<name>]` table preserved for override
+    /// tracking and monotonic user `enabled = false` enforcement.
+    #[serde(skip)]
+    pub user_subagents: BTreeMap<String, SubagentDefinitionConfig>,
+    /// Raw project-layer `[subagents.<name>]` table preserved for override
+    /// tracking and `trust_project` diagnostics.
+    #[serde(skip)]
+    pub project_subagents: BTreeMap<String, SubagentDefinitionConfig>,
+    /// Distinguishes layered file loads from direct in-memory `Config` values.
+    #[serde(skip)]
+    pub subagent_layers_tracked: bool,
     #[serde(default)]
     pub resources: ResourcesSettings,
     #[serde(default)]
@@ -304,9 +317,24 @@ impl Config {
             self.subagent.clone()
         };
         let mut subagents = self.subagents.clone();
+        let user_subagents = if self.subagent_layers_tracked {
+            self.user_subagents.clone()
+        } else {
+            self.subagents.clone()
+        };
+        let mut project_subagents = self.project_subagents.clone();
+        for (name, definition) in &overlay.subagents {
+            project_subagents.insert(name.clone(), definition.clone());
+        }
         if merge_provider_network {
             for (name, definition) in &overlay.subagents {
-                subagents.insert(name.clone(), definition.clone());
+                let user_disabled =
+                    user_subagents.get(name).and_then(|cfg| cfg.enabled) == Some(false);
+                let mut merged_def = definition.clone();
+                if user_disabled && merged_def.enabled == Some(true) {
+                    merged_def.enabled = Some(false);
+                }
+                subagents.insert(name.clone(), merged_def);
             }
         }
         Config {
@@ -340,6 +368,9 @@ impl Config {
             media: merged.media,
             subagent,
             subagents,
+            user_subagents,
+            project_subagents,
+            subagent_layers_tracked: true,
             resources: if merge_provider_network {
                 self.resources.merged_with(&overlay.resources)
             } else {

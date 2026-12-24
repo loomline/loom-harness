@@ -415,10 +415,23 @@ fn prepare_coding_host(
         .clone()
         .unwrap_or(default_input_slot);
     let budget_config = config.subagent.resolved_budget();
-    let budget: Option<Arc<RolloutBudget>> = budget_config
-        .as_ref()
-        .map(|settings| RolloutBudget::new(settings.clone()))
-        .transpose()?;
+    if let Some(spec) = &resume {
+        let _ = loom_subagent::reconcile_orphan_running_children(
+            underlying_store.as_ref(),
+            &spec.session_id,
+        )?;
+    }
+    let budget: Option<Arc<RolloutBudget>> = match (&budget_config, &resume) {
+        (Some(settings), Some(spec)) => {
+            Some(loom_subagent::reconstruct_rollout_budget_from_sessions(
+                underlying_store.as_ref(),
+                &spec.session_id,
+                settings.clone(),
+            )?)
+        }
+        (Some(settings), None) => Some(RolloutBudget::new(settings.clone())?),
+        (None, _) => None,
+    };
 
     let created_new = resume.is_none();
     let (pinned_store, session_id): (Arc<dyn SessionStore>, String) = match resume {
@@ -506,6 +519,10 @@ fn prepare_coding_host(
             builtin_tool_names: HashSet::new(),
             extension_hooks: loom_core::HookRegistry::new(),
             extension_set: None,
+            mcp_servers_snapshot: None,
+            user_mcp_servers: None,
+            parent_prompt_sections: None,
+            resolved_rules: Vec::new(),
         })?;
         let runtime_config = {
             let mut runtime = config.runtime_config();

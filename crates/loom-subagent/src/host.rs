@@ -24,7 +24,8 @@ use loom_policy::{
 use crate::budget::{ReturnBudget, bound_subagent_payload};
 use crate::definition::SubagentDefinition;
 use crate::tools::{
-    DELEGATE_TOOL_NAME, apply_tool_filter_with_delegation_names, ensure_toolset_non_empty,
+    DELEGATE_TOOL_NAME, McpToolMetadataResolver, apply_tool_filter_with_options,
+    ensure_toolset_non_empty,
 };
 
 /// Name of the child-only tool that reports messages to its coordinator.
@@ -182,7 +183,7 @@ impl Tool for RespondToCoordinatorTool {
     }
 }
 
-fn mode_restrictiveness(mode: &PermissionMode) -> u8 {
+pub(crate) fn mode_restrictiveness(mode: &PermissionMode) -> u8 {
     match mode.as_str() {
         PermissionMode::BYPASS => 0,
         PermissionMode::ACCEPT_EDITS => 1,
@@ -388,6 +389,7 @@ pub struct ChildDerivationOptions<'a> {
     pub max_depth: usize,
     pub framework_excluded: &'a [&'a str],
     pub delegation_tool_names: &'a [&'a str],
+    pub mcp_metadata: Option<&'a McpToolMetadataResolver<'a>>,
 }
 
 impl Default for ChildDerivationOptions<'_> {
@@ -397,6 +399,7 @@ impl Default for ChildDerivationOptions<'_> {
             max_depth: 1,
             framework_excluded: &[],
             delegation_tool_names: DEFAULT_DELEGATION_TOOL_NAMES.as_slice(),
+            mcp_metadata: None,
         }
     }
 }
@@ -419,6 +422,11 @@ impl<'a> ChildDerivationOptions<'a> {
 
     pub fn with_delegation_tool_names(mut self, names: &'a [&'a str]) -> Self {
         self.delegation_tool_names = names;
+        self
+    }
+
+    pub fn with_mcp_metadata(mut self, resolver: &'a McpToolMetadataResolver<'a>) -> Self {
+        self.mcp_metadata = Some(resolver);
         self
     }
 }
@@ -492,13 +500,14 @@ pub fn derive_child_context(
             candidate_tools.push(tool);
         }
     }
-    let filtered = apply_tool_filter_with_delegation_names(
+    let filtered = apply_tool_filter_with_options(
         candidate_tools,
         definition,
         options.depth,
         options.max_depth,
         options.framework_excluded,
         options.delegation_tool_names,
+        options.mcp_metadata,
     );
     ensure_toolset_non_empty(definition, &filtered)?;
     let mut child_pairs: Vec<(Arc<dyn Tool>, ToolOrigin)> = filtered
@@ -516,10 +525,15 @@ pub fn derive_child_context(
     let toolkit = Toolkit::new_with_origins(child_pairs, Vec::new());
     for (tool, _) in toolkit.all_tools_with_origins() {
         if tool.exposure() == ToolExposure::Deferred {
-            let explicitly_allowed = definition
-                .tools
-                .as_ref()
-                .is_some_and(|allowlist| allowlist.iter().any(|name| name == tool.name()));
+            let meta = options
+                .mcp_metadata
+                .and_then(|resolve| resolve(tool.as_ref()));
+            let explicitly_allowed = definition.tools.as_ref().is_some_and(|allowlist| {
+                allowlist.iter().any(|selector| {
+                    selector == tool.name()
+                        || meta.as_ref().is_some_and(|m| m.selector() == *selector)
+                })
+            });
             if explicitly_allowed || tool.default_active() {
                 let _ = toolkit.activate_tool(tool.name());
             }

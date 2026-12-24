@@ -31,7 +31,6 @@ pub struct ChildSessionSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Resolved definition pinned at spawn time.
-    #[serde(default)]
     pub definition: SubagentDefinition,
     /// Depth of the child being spawned (root agent is 0, direct child is 1).
     #[serde(default = "default_child_depth")]
@@ -49,7 +48,7 @@ impl ChildSessionSpec {
             parent_entry_id: None,
             mode,
             name: None,
-            definition: SubagentDefinition::default(),
+            definition: SubagentDefinition::named("subagent"),
             depth: default_child_depth(),
             context_manifest: None,
         }

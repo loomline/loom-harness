@@ -132,13 +132,13 @@ async fn send_message_steers_running_child() {
         tool_call(
             "call_send",
             "send_message",
-            json!({"child_session_id": child_id, "text": "follow up"}),
+            json!({"child_session_id": child_id, "text": "follow up", "steer": true}),
         ),
     );
     provider.push_text("test-model", "sent done");
     run(&mut session, "send follow up").await;
     let sent = tool_result_text(&session, "send_message");
-    assert_eq!(sent, format!("sent to {child_id}"));
+    assert_eq!(sent, format!("steered {child_id}"));
     assert_eq!(provider.request_count("child-model"), 1);
 
     provider.release_gate("child-model");

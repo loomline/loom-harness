@@ -310,7 +310,10 @@ impl BackgroundRun {
             .context_manifest
             .as_ref()
             .and_then(|manifest| manifest.return_budget);
-        let return_budget = inner.return_budget().narrowed_by(manifest_cap);
+        let return_budget = inner
+            .return_budget()
+            .narrowed_by(self.setup.spec.definition.return_budget)
+            .narrowed_by(manifest_cap);
         let definition = {
             let name = self.setup.spec.definition.name.trim();
             (!name.is_empty()).then(|| self.setup.spec.definition.name.clone())

@@ -125,6 +125,10 @@ async fn live_send_and_stop_reject_unowned_callers_and_allow_owner() {
         builtin_tool_names: Default::default(),
         extension_hooks: loom_core::HookRegistry::new(),
         extension_set: None,
+        mcp_servers_snapshot: None,
+        user_mcp_servers: None,
+        parent_prompt_sections: None,
+        resolved_rules: Vec::new(),
     };
     let host = SubagentHost::new(context).unwrap();
     let definition = host.resolve_definition("worker").unwrap();
@@ -148,7 +152,7 @@ async fn live_send_and_stop_reject_unowned_callers_and_allow_owner() {
     );
 
     for caller in [other.id.clone(), child_id.clone()] {
-        let send = SendMessageTool::new(host.clone()).with_caller_session(caller.clone());
+        let send = SendMessageTool::new(Arc::new(host.clone())).with_caller_session(caller.clone());
         let result = send
             .execute(
                 json!({"child_session_id": child_id, "text": "hijack"}),
@@ -163,7 +167,8 @@ async fn live_send_and_stop_reject_unowned_callers_and_allow_owner() {
             ChildState::Running
         );
 
-        let stop = StopSubagentTool::new(host.clone()).with_caller_session(caller.clone());
+        let stop =
+            StopSubagentTool::new(Arc::new(host.clone())).with_caller_session(caller.clone());
         let result = stop
             .execute(json!({"child_session_id": child_id}), tool_context())
             .await;
@@ -178,7 +183,7 @@ async fn live_send_and_stop_reject_unowned_callers_and_allow_owner() {
 
     let sent = host.send_message(&child_id, "owned follow up").unwrap();
     assert_eq!(sent, SendMessageOutcome::Sent);
-    let stop = StopSubagentTool::new(host.clone());
+    let stop = StopSubagentTool::new(Arc::new(host.clone()));
     let result = stop
         .execute(json!({"child_session_id": child_id}), tool_context())
         .await;
@@ -204,12 +209,12 @@ async fn live_send_and_stop_reject_unowned_callers_and_allow_owner() {
         .child_session_id;
     let started = wait_until(TIMEOUT, || provider.request_count("child-model") == 2).await;
     assert!(started, "grandchild did not start");
-    let root_stop = StopSubagentTool::new(host.clone())
+    let root_stop = StopSubagentTool::new(Arc::new(host.clone()))
         .execute(json!({"child_session_id": grandchild}), tool_context())
         .await;
     assert!(root_stop.is_error, "root must not stop a grandchild");
     assert!(tool_text(&root_stop).contains("unknown child session"));
-    let child_stop = StopSubagentTool::new(host.clone())
+    let child_stop = StopSubagentTool::new(Arc::new(host.clone()))
         .with_caller_session(child_id.clone())
         .execute(json!({"child_session_id": grandchild}), tool_context())
         .await;
@@ -250,7 +255,7 @@ async fn nested_child_stop_tool_is_scoped_to_the_child_session() {
             2 => subagent_support::assistant_calls(vec![(
                 "call_child_delegate",
                 "delegate",
-                json!({"prompt": "child task"}),
+                json!({"prompt": "child task", "subagent": "general-purpose"}),
             )]),
             3 => {
                 let sibling = shared_sibling
@@ -295,12 +300,12 @@ async fn leaf_and_non_leaf_child_tools_follow_max_depth() {
         subagent_support::assistant_calls(vec![(
             "call_parent",
             "delegate",
-            json!({"prompt": "child one"}),
+            json!({"prompt": "child one", "subagent": "general-purpose"}),
         )]),
         subagent_support::assistant_calls(vec![(
             "call_child",
             "delegate",
-            json!({"prompt": "leaf task"}),
+            json!({"prompt": "leaf task", "subagent": "general-purpose"}),
         )]),
         assistant_text("leaf done"),
         assistant_text("child done"),
@@ -350,17 +355,18 @@ async fn leaf_and_non_leaf_child_tools_follow_max_depth() {
 #[tokio::test]
 async fn default_leaf_child_excludes_coordination_tools() {
     let (_dir, ws) = workspace();
+    let mut config = test_config();
+    config.subagent.max_depth = Some(1);
     let provider = Arc::new(ScriptedProvider::new(vec![
         subagent_support::assistant_calls(vec![(
             "call_delegate",
             "delegate",
-            json!({"prompt": "leaf task"}),
+            json!({"prompt": "leaf task", "subagent": "general-purpose"}),
         )]),
         assistant_text("leaf done"),
         assistant_text("parent done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&ws, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::new_with_provider(&ws, config, provider.clone()).unwrap();
     assert_eq!(
         run(&mut session, "delegate").await,
         AgentEndReason::Completed
@@ -399,7 +405,7 @@ async fn nested_child_report_reaches_real_parent() {
         tool_call(
             "call_grandchild",
             "delegate",
-            json!({"prompt": "grandchild task"}),
+            json!({"prompt": "grandchild task", "subagent": "general-purpose"}),
         ),
     );
     provider.push_text("test-model", "grandchild done");
@@ -469,7 +475,7 @@ async fn cold_resume_uses_pinned_metadata_after_child_spawned_grandchild() {
         tool_call(
             "call_grandchild",
             "delegate",
-            json!({"prompt": "grandchild task"}),
+            json!({"prompt": "grandchild task", "subagent": "general-purpose"}),
         ),
     );
     provider.push_text("child-model", "grandchild done");

@@ -68,6 +68,10 @@ fn host_for(
         builtin_tool_names: Default::default(),
         extension_hooks: loom_core::HookRegistry::new(),
         extension_set: None,
+        mcp_servers_snapshot: None,
+        user_mcp_servers: None,
+        parent_prompt_sections: None,
+        resolved_rules: Vec::new(),
     };
     let host = SubagentHost::new(context).unwrap();
     (host, root.id, store)
@@ -201,7 +205,7 @@ async fn failed_spawn_and_child_run_exits_leave_no_derived_context() {
     // Worktree creation fails in a non-git workspace before any run starts.
     let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
     let (host, root_id, store) = host_for(&workspace, provider);
-    let definition = host.resolve_definition("default").unwrap();
+    let definition = host.resolve_definition("general-purpose").unwrap();
     let spawn_spec = ChildSessionSpec::new(root_id, ChildSessionMode::Fresh)
         .with_definition(definition.clone())
         .with_depth(1);
@@ -224,7 +228,7 @@ async fn failed_spawn_and_child_run_exits_leave_no_derived_context() {
     ] {
         let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(events));
         let (host, root_id, _store) = host_for(&workspace, provider);
-        let definition = host.resolve_definition("default").unwrap();
+        let definition = host.resolve_definition("general-purpose").unwrap();
         let handle = host
             .spawn_child_with_worktree(
                 ChildSessionSpec::new(root_id, ChildSessionMode::Fresh)
@@ -247,7 +251,7 @@ async fn failed_spawn_and_child_run_exits_leave_no_derived_context() {
 
     let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
     let (host, root_id, _store) = host_for(&workspace, provider);
-    let definition = host.resolve_definition("default").unwrap();
+    let definition = host.resolve_definition("general-purpose").unwrap();
     let handle = host
         .spawn_child_with_worktree(
             ChildSessionSpec::new(root_id, ChildSessionMode::Fresh)
@@ -303,7 +307,7 @@ async fn background_launcher_abort_removes_worktree_and_child_session() {
     let (_dir, workspace) = git_repo_workspace();
     let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
     let (host, root_id, store) = host_for(&workspace, provider);
-    let definition = host.resolve_definition("default").unwrap();
+    let definition = host.resolve_definition("general-purpose").unwrap();
     let spec = ChildSessionSpec::new(root_id.clone(), ChildSessionMode::Fresh)
         .with_definition(definition)
         .with_depth(1);
@@ -340,7 +344,7 @@ async fn background_launcher_abort_nested_worktree_uses_parent_workspace() {
         Vec::new(),
     );
     host.update_context(root_context).unwrap();
-    let definition = host.resolve_definition("default").unwrap();
+    let definition = host.resolve_definition("general-purpose").unwrap();
     let launcher = host.background_launcher(true);
     let parent_handle = launcher
         .spawn_child(
@@ -436,7 +440,7 @@ async fn host_finalizer_reports_diff_cleans_up_and_deletes_failed_or_timed_out_c
         &host,
         "[subagent]\nworktree_cleanup = \"clean\"\nchild_session_cleanup = \"delete_on_failure\"\n",
     );
-    let definition = host.resolve_definition("default").unwrap();
+    let definition = host.resolve_definition("general-purpose").unwrap();
     let runner = host.background_runner(true);
 
     for (kind, deleted) in [
@@ -473,7 +477,7 @@ async fn host_finalizer_second_call_has_no_double_cleanup_warning() {
     let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
     let (host, root_id, store) = host_for(&workspace, provider);
     set_subagent_config(&host, "[subagent]\nworktree_cleanup = \"clean\"\n");
-    let definition = host.resolve_definition("default").unwrap();
+    let definition = host.resolve_definition("general-purpose").unwrap();
     let (child_id, worktree) = spawn_worktree_child(&host, &root_id, &definition).await;
     let runner = host.background_runner(true);
     let result = ChildRunResult::default();
@@ -525,7 +529,7 @@ async fn dropped_foreground_future_finalizes_as_abandoned_and_cleans_worktree() 
         &host,
         "[subagent]\nworktree_cleanup = \"clean\"\nchild_session_cleanup = \"delete_on_failure\"\n",
     );
-    let definition = host.resolve_definition("default").unwrap();
+    let definition = host.resolve_definition("general-purpose").unwrap();
     let runtime = host.runtime();
     let launcher = host.background_launcher(true);
     let runner = host.background_runner(true);
@@ -710,9 +714,13 @@ async fn steer_child_rejects_input_after_loop_before_tail_persistence() {
         builtin_tool_names: Default::default(),
         extension_hooks: loom_core::HookRegistry::new(),
         extension_set: None,
+        mcp_servers_snapshot: None,
+        user_mcp_servers: None,
+        parent_prompt_sections: None,
+        resolved_rules: Vec::new(),
     };
     let host = SubagentHost::new(context).unwrap();
-    let definition = host.resolve_definition("default").unwrap();
+    let definition = host.resolve_definition("general-purpose").unwrap();
     let handle = host
         .spawn_child_with_worktree(
             ChildSessionSpec::new(parent.id.clone(), ChildSessionMode::Fresh)

@@ -261,7 +261,7 @@ fn c10_derivation_defaults_empty_and_uses_host_exclusions_and_predicate() {
     let derived = derive_child_context(
         &parent,
         "child-1",
-        &SubagentDefinition::default(),
+        &SubagentDefinition::named("subagent"),
         &ChildDerivationOptions::default().with_framework_excluded(&excluded),
         responder,
     )

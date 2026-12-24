@@ -10,6 +10,7 @@ use loom_core::{
 };
 
 use crate::config::{self, Config};
+use crate::frontend::agents_cli;
 use crate::frontend::app_server::run_app_server;
 use crate::frontend::cli_args::{CONNECT_NEEDS_TUI, MULTIPLE_WORKSPACES_NEED_TUI};
 use crate::frontend::connections::{LocalWorkspace, TuiLaunch, resolve_tui_settings};
@@ -53,6 +54,21 @@ pub async fn run(args: Vec<String>) -> i32 {
                     return 2;
                 }
                 ext_cli::ExtCliError::Failed(message) => {
+                    eprintln!("error: {message}");
+                    return 1;
+                }
+            }
+        }
+        return 0;
+    }
+    if args.first().map(String::as_str) == Some("agents") {
+        if let Err(error) = agents_cli::run_agents(&args[1..]).await {
+            match error {
+                agents_cli::AgentsCliError::Usage(message) => {
+                    eprintln!("error: {message}\n\n{}", agents_cli::usage());
+                    return 2;
+                }
+                agents_cli::AgentsCliError::Failed(message) => {
                     eprintln!("error: {message}");
                     return 1;
                 }
